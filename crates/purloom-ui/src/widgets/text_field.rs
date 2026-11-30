@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use purloom_gfx::{Color, Command, Point, Rect};
 
-use super::{snapped, Material, GLYPH_REACH};
+use super::{snapped, GLYPH_REACH};
 use crate::layout::{inset, tidy};
 use crate::theme::{SPACE_2, TEXT_13};
 use crate::{
@@ -223,19 +223,63 @@ impl Ui {
             radius: 0.0,
             color,
         };
-        let p = self.theme().palette;
-        let r_ctrl = self.theme().radius(self.theme().radii.control);
-        self.panel(rect, Material::Recessed);
-        self.scene().push(Command::Outline {
-            rect: snapped(rect),
-            radius: r_ctrl,
-            width: 1.0,
-            color: if focused {
-                p.border_focus
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let dark = theme.is_dark();
+        let r_ctrl = theme.radius(theme.radii.control);
+        let field_rect = snapped(rect);
+        {
+            let scene = self.scene();
+            // Luminous focus halo (2px subtle accent_selection glow) without adding extra Outlines.
+            if focused {
+                scene.push(Command::Shadow {
+                    rect: field_rect,
+                    radius: r_ctrl,
+                    blur: 5.0,
+                    spread: 1.5,
+                    offset: Point::new(0.0, 0.0),
+                    color: p
+                        .accent_selection
+                        .with_alpha(if dark { 0.34 } else { 0.22 }),
+                });
+            }
+            // Clean recessed input well with subtle top inner depth.
+            let well_top = p.shell_inset.mix(p.shadow, if dark { 0.20 } else { 0.05 });
+            let well_bot = if focused {
+                p.surface_panel
+                    .mix(p.shell_inset, if dark { 0.55 } else { 0.25 })
             } else {
-                p.border_strong
-            },
-        });
+                p.shell_inset
+            };
+            scene.push(Command::Gradient {
+                rect: field_rect,
+                radius: r_ctrl,
+                top: well_top,
+                bottom: well_bot,
+            });
+            if field_rect.width > r_ctrl * 2.0 + 2.0 {
+                scene.push(Command::Rect {
+                    rect: Rect::new(
+                        field_rect.x + r_ctrl,
+                        field_rect.y + 0.5,
+                        field_rect.width - r_ctrl * 2.0,
+                        1.0,
+                    ),
+                    radius: 0.0,
+                    color: p.shadow.with_alpha(if dark { 0.35 } else { 0.10 }),
+                });
+            }
+            scene.push(Command::Outline {
+                rect: field_rect,
+                radius: r_ctrl,
+                width: 1.0,
+                color: if focused {
+                    p.border_focus
+                } else {
+                    p.border_strong
+                },
+            });
+        }
         self.push_clip(inner);
         if let Some(range) = field.edit.selection().filter(|_| focused) {
             let (from, to) = (layout.caret_x(range.start), layout.caret_x(range.end));

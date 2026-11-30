@@ -9,11 +9,12 @@ use purloom_ui::views::{
     AutoInsertKind, AutoLatch, CellSpan, CompileStateView, ControlPhase, DeviceAction,
     DeviceCardView, DeviceChooserEntry, DeviceGraphAction, DeviceKey, DeviceKindView, DeviceMode,
     DeviceRackAction, DeviceRackView, ExposeTrayItem, GraphAction, GraphCompileSummaryView,
-    GraphNodeKind, GraphView, ModAction, ModRate, ModRingView, ModRouteKey, ModRouteRef, ModScope,
-    ModSourceKey, ModSourceSlot, ModulatorShape, NodeKey, NodeKind, NodeView, ParamControlView,
-    ParamKeyView, PeekTarget, PortDir, PortRef, PortView, RateView, RevChip, ShellLayout,
-    SuiteCrumb, SurfaceAction, SurfaceCellKey, SurfaceDesignerView, SurfaceSlot, SurfaceTelemetry,
-    SurfaceWidgetKind, TelemetrySlot, Tone, VoiceAggregation, WidthClass, WireKey, WireView,
+    GraphNodeKind, GraphView, LatencyView, ModAction, ModRate, ModRingView, ModRouteKey,
+    ModRouteRef, ModScope, ModSourceKey, ModSourceSlot, ModulatorShape, NodeKey, NodeKind,
+    NodeView, ParamControlView, ParamKeyView, PeekTarget, PortDir, PortRef, PortView, RateView,
+    RevChip, ShellLayout, SuiteCrumb, SurfaceAction, SurfaceCellKey, SurfaceDesignerView,
+    SurfaceSlot, SurfaceTelemetry, SurfaceWidgetKind, TelemetrySlot, Tone, VoiceAggregation,
+    WidthClass, WireKey, WireView,
 };
 use purloom_ui::{Align, Ui, WidgetId};
 
@@ -317,12 +318,21 @@ pub(super) fn build_device_cards(
                 .unwrap_or_default();
             let dev_summary = compile_summary_for_device(workbench, device.id, compile_summary);
             let grid = devices::panel_cells(device);
-            let width = if controls.len() >= 3 || grid.as_ref().is_some_and(|(cols, _)| *cols >= 3)
+            let width = if controls.len() >= 5 || grid.as_ref().is_some_and(|(cols, _)| *cols >= 4)
             {
+                WidthClass::ExtraWide
+            } else if controls.len() >= 3 || grid.as_ref().is_some_and(|(cols, _)| *cols >= 3) {
                 WidthClass::Wide
             } else {
                 WidthClass::Standard
             };
+            let latency = (dev_summary.total_latency_frames > 0).then_some(LatencyView {
+                intrinsic_samples: dev_summary.total_latency_frames,
+                pdc_align_samples: 0,
+                sample_rate: dev_summary.sample_rate,
+                constrained: false,
+                worst_contributor: None,
+            });
             DeviceCardView {
                 key: DeviceKey(device.id.0),
                 name: devices::device_name(device),
@@ -342,7 +352,7 @@ pub(super) fn build_device_cards(
                 width,
                 mode: workbench.detail.devices.mode,
                 controls,
-                latency: None,
+                latency,
                 rev: Some(RevChip {
                     editing_rev: dev_summary.editing_rev,
                     playing_rev: dev_summary.playing_rev,

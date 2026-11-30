@@ -1,7 +1,8 @@
 use purloom_gfx::{Command, Point, Rect};
 
-use super::{one_line, snapped, window_rect, Material};
+use super::{one_line, snapped, window_rect};
 use crate::layout::{extent, inset, tidy};
+use crate::paint::frosted_surface;
 use crate::theme::{
     MENU_CHECK_RADIUS, MENU_MAX_WIDTH, MENU_MIN_WIDTH, MENU_ROW_HEIGHT, MENU_SEPARATOR_HEIGHT,
     SPACE_1, SPACE_2, SPACE_3, SPACE_6, TEXT_13,
@@ -289,9 +290,19 @@ impl Ui {
 
     fn draw_popup(&mut self, items: &[MenuItem], popup: &Popup, highlighted: Option<usize>) {
         let rect = popup.rect;
-        let p = self.theme().palette;
-        let r_ctrl = self.theme().radius(self.theme().radii.control);
-        self.panel(rect, Material::Floating);
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let r_ctrl = theme.radius(theme.radii.control);
+        let r_panel = theme.radius(theme.radii.panel);
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            self.scene().push(Command::Rect {
+                rect,
+                radius: r_panel,
+                color: p.surface_floating,
+            });
+        } else {
+            frosted_surface(self.scene(), rect, r_panel, &theme, false);
+        }
         self.push_clip(rect);
         let (scene, system) = self.parts();
         for (index, item) in items.iter().enumerate().take(popup.shown) {

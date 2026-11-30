@@ -15,6 +15,7 @@ pub(super) const COLOR_BAR_HEIGHT: f32 = 3.0;
 pub(super) const GROUP_BRACKET_BAND: f32 = 6.0;
 pub(super) const RETURNS_SEPARATOR_WIDTH: f32 = 10.0;
 pub(super) const MASTER_DIVIDER_WIDTH: f32 = 2.0;
+const FLOATING_STRIP_GUTTER: f32 = 5.0;
 const MIN_FADER_SECTION_HEIGHT: f32 = 96.0;
 const MAX_VISIBLE_INSERTS: usize = 3;
 const MAX_VISIBLE_SENDS: usize = 6;
@@ -269,7 +270,7 @@ pub fn console_layout(
     );
 
     // Bottom horizontal scrollbar spans only the scrollable strips viewport; pinned Cue & Master stay right.
-    let gap = density.strip_gap();
+    let gap = density.strip_gap().max(FLOATING_STRIP_GUTTER);
     let master_slot_w = density.master_width() + 2.0 * gap;
     let (master_column, before_master) = split_right(main_area, master_slot_w);
     let (master_divider, before_master) = split_right(before_master, MASTER_DIVIDER_WIDTH);

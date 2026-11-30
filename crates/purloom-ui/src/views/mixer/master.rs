@@ -149,11 +149,18 @@ pub(super) fn draw_master_strip(
     // LUFS-ready Readout Panel (displays real telemetry or "--.- LUFS", NEVER fabricated)
     if layout.lufs_readout.height >= 12.0 {
         let lufs_rect = snapped_rect(layout.lufs_readout);
-        let radius = ui.theme().material.scaled_radius(ui.theme().radii.mark);
+        let dark = ui.theme().is_dark();
+        let radius = ui.theme().radius(4.0);
         ui.scene().push(Command::Rect {
             rect: lufs_rect,
             radius,
-            color: p.shell_inset,
+            color: p.shell_inset.with_alpha(if dark { 0.80 } else { 0.85 }),
+        });
+        ui.scene().push(Command::Outline {
+            rect: lufs_rect,
+            radius,
+            width: 1.0,
+            color: p.border_subtle.with_alpha(0.55),
         });
         let lufs_val = master
             .meter
@@ -282,7 +289,7 @@ pub(super) fn draw_master_strip(
         "M",
         master.mute,
         true,
-        p.accent_primary,
+        p.state_warn,
         false,
     );
     if mute_hit.clicked {

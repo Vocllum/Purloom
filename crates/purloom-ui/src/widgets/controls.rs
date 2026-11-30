@@ -1,8 +1,8 @@
 use purloom_gfx::{Color, Command, Point, Rect};
 
-use super::{meter_fraction, snapped, Align, Response, METER_CEILING_DB};
+use super::{meter_fraction, snapped, Align, Response};
 use crate::layout::{inset, row, tidy, Size};
-use crate::paint::raised_styled;
+use crate::paint::tactile_pill;
 use crate::theme::{SPACE_2, TEXT_12};
 use crate::{TextStyle, Ui, WidgetId};
 
@@ -39,21 +39,23 @@ impl Ui {
         padding: f32,
     ) -> Response {
         let rect = tidy(rect);
-        let p = self.theme().palette;
-        let r_ctrl = self.theme().radius(self.theme().radii.control);
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let dark = theme.is_dark();
+        let r_ctrl = theme.radius(theme.radii.control);
         if !enabled || kind == ButtonKind::Muted {
             let shape = snapped(rect);
             let scene = self.scene();
             scene.push(Command::Rect {
                 rect: shape,
                 radius: r_ctrl,
-                color: p.surface_panel,
+                color: p.surface_panel.with_alpha(if dark { 0.72 } else { 0.85 }),
             });
             scene.push(Command::Outline {
                 rect: shape,
                 radius: r_ctrl,
                 width: 1.0,
-                color: p.border_subtle,
+                color: p.border_subtle.with_alpha(0.55),
             });
             self.label(
                 inset(shape, padding, 0.0),
@@ -71,41 +73,82 @@ impl Ui {
         let interaction = self.interact(id, rect);
         let (hover, press) = self.feedback(id, &interaction);
         let shape = snapped(rect);
-        let lit = |color: Color| {
-            color
-                .mix(p.highlight, 0.14 * hover)
-                .mix(p.text_primary, 0.25 * press)
-        };
-        let (top, bottom, ink) = match kind {
+
+        let ink = match kind {
             ButtonKind::Plain | ButtonKind::Muted => {
-                let shade = |color: Color| {
-                    color
-                        .mix(p.surface_hover, hover)
-                        .mix(p.surface_active, 0.7 * press)
-                };
-                (shade(p.raised_top), shade(p.raised_bottom), p.text_primary)
+                tactile_pill(
+                    self.scene(),
+                    shape,
+                    r_ctrl,
+                    false,
+                    (hover + press * 0.35).min(1.0),
+                    &theme,
+                );
+                if press > 0.15 {
+                    self.scene().push(Command::Rect {
+                        rect: shape,
+                        radius: r_ctrl,
+                        color: p
+                            .shadow
+                            .with_alpha(if dark { 0.16 * press } else { 0.06 * press }),
+                    });
+                }
+                p.text_primary
             }
-            ButtonKind::Primary => (
-                lit(p.accent_primary.mix(p.highlight, 0.10)),
-                lit(p.accent_primary),
-                p.text_on_primary,
-            ),
-            ButtonKind::Selected => (
-                lit(p.accent_selection.mix(p.highlight, 0.10)),
-                lit(p.accent_selection),
-                p.text_on_selection,
-            ),
+            ButtonKind::Primary | ButtonKind::Selected => {
+                let (accent, text_ink) = if kind == ButtonKind::Primary {
+                    (p.accent_primary, p.text_on_primary)
+                } else {
+                    (p.accent_selection, p.text_on_selection)
+                };
+                let lit = |color: Color| {
+                    color
+                        .mix(p.highlight, 0.14 * hover)
+                        .mix(p.shadow, 0.20 * press)
+                };
+                let top = lit(accent.mix(p.highlight, 0.12));
+                let bottom = lit(accent);
+                let scene = self.scene();
+                scene.push(Command::Shadow {
+                    rect: shape,
+                    radius: r_ctrl,
+                    blur: if dark { 6.0 } else { 4.0 },
+                    spread: 0.0,
+                    offset: Point::new(0.0, 1.5),
+                    color: if dark {
+                        accent.with_alpha(0.24)
+                    } else {
+                        p.shadow.with_alpha(0.12)
+                    },
+                });
+                scene.push(Command::Gradient {
+                    rect: shape,
+                    radius: r_ctrl,
+                    top,
+                    bottom,
+                });
+                if shape.width > r_ctrl * 2.0 + 2.0 {
+                    scene.push(Command::Rect {
+                        rect: Rect::new(
+                            shape.x + r_ctrl,
+                            shape.y + 0.5,
+                            shape.width - r_ctrl * 2.0,
+                            1.0,
+                        ),
+                        radius: 0.0,
+                        color: p.highlight.with_alpha(if dark { 0.22 } else { 0.28 }),
+                    });
+                }
+                scene.push(Command::Outline {
+                    rect: shape,
+                    radius: r_ctrl,
+                    width: 1.0,
+                    color: accent.mix(p.shadow, if dark { 0.18 } else { 0.12 }),
+                });
+                text_ink
+            }
         };
-        raised_styled(
-            self.scene(),
-            shape,
-            r_ctrl,
-            top,
-            bottom,
-            p.highlight,
-            p.border_subtle,
-            p.shadow,
-        );
+
         let content = Rect::new(shape.x, shape.y + press.round(), shape.width, shape.height);
         self.label(
             inset(content, padding, 0.0),
@@ -142,14 +185,24 @@ impl Ui {
         if labels.is_empty() {
             return None;
         }
-        let p = self.theme().palette;
-        let r_ctrl = self.theme().radius(self.theme().radii.control);
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let r_ctrl = theme.radius(theme.radii.control);
         let track = snapped(rect);
-        self.scene().push(Command::Rect {
-            rect: track,
-            radius: r_ctrl,
-            color: p.shell_inset,
-        });
+        {
+            let scene = self.scene();
+            scene.push(Command::Rect {
+                rect: track,
+                radius: r_ctrl,
+                color: p.shell_inset,
+            });
+            scene.push(Command::Outline {
+                rect: track,
+                radius: r_ctrl,
+                width: 1.0,
+                color: p.border_subtle.with_alpha(0.50),
+            });
+        }
         let cells = row(track, &vec![Size::Fill(1.0); labels.len()], 0.0);
         let mut chosen = None;
         for (index, (cell, label)) in cells.iter().zip(labels).enumerate() {
@@ -159,22 +212,14 @@ impl Ui {
             }
             let shown = index == selected;
             let face = inset(*cell, 2.0, 2.0);
+            let inner_r = (r_ctrl - 1.5).max(2.0);
             if shown {
-                raised_styled(
-                    self.scene(),
-                    face,
-                    r_ctrl,
-                    p.raised_top,
-                    p.raised_bottom,
-                    p.highlight,
-                    p.border_subtle,
-                    p.shadow,
-                );
+                tactile_pill(self.scene(), face, inner_r, false, 0.0, &theme);
             } else if hit.hovered {
                 self.scene().push(Command::Rect {
                     rect: face,
-                    radius: (r_ctrl - 1.0).max(0.0),
-                    color: p.surface_hover.with_alpha(0.7),
+                    radius: inner_r,
+                    color: p.surface_hover.with_alpha(0.65),
                 });
             }
             let (style, ink) = if shown {
@@ -215,10 +260,11 @@ impl Ui {
         let left = from.max(0.0);
         let right = (from + width).min(track.width);
         if right > left {
-            scene.push(Command::Rect {
+            scene.push(Command::Gradient {
                 rect: Rect::new(track.x + left, track.y, right - left, track.height),
                 radius: r_mark,
-                color: p.accent_selection,
+                top: p.accent_selection.mix(p.highlight, 0.14),
+                bottom: p.accent_selection,
             });
         }
     }
@@ -228,38 +274,62 @@ impl Ui {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
-        let p = self.theme().palette;
-        let c = self.theme().components;
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let c = theme.components;
+        let dark = theme.is_dark();
         let bar = ((rect.height - 2.0) / 2.0).floor().max(1.0);
+        let mid_frac = meter_fraction(-6.0);
+        let high_frac = meter_fraction(0.0);
+        let well_fill = if dark {
+            p.shell_inset.mix(p.shadow, 0.38)
+        } else {
+            p.shell_inset.mix(p.text_primary, 0.08)
+        };
+        let cell_len = 2.5_f32;
+        let cell_gap = 1.0_f32;
+        let step = cell_len + cell_gap;
         let scene = self.scene();
         for (channel, level) in levels_db.into_iter().enumerate() {
             let y = rect.y + channel as f32 * (bar + 2.0);
-            let track = Rect::new(rect.x, y, rect.width, bar);
+            let h = bar.min((rect.bottom() - y).max(0.0));
+            if h <= 0.0 {
+                continue;
+            }
+            let track = Rect::new(rect.x, y, rect.width, h);
             scene.push(Command::Rect {
                 rect: track,
-                radius: 1.0,
-                color: p.shell_inset,
+                radius: 1.5,
+                color: well_fill,
             });
-            let mut drawn = 0.0;
-            for (until_db, color) in [
-                (-6.0, c.meter_low),
-                (0.0, c.meter_mid),
-                (METER_CEILING_DB, c.meter_high),
-            ] {
-                let reach = meter_fraction(level.min(until_db));
-                if reach > drawn {
-                    scene.push(Command::Rect {
-                        rect: Rect::new(
-                            track.x + drawn * track.width,
-                            track.y,
-                            (reach - drawn) * track.width,
-                            track.height,
-                        ),
-                        radius: 0.0,
-                        color,
-                    });
-                    drawn = reach;
+            let peak = meter_fraction(level);
+            if peak <= 0.0 || track.width < 1.0 {
+                continue;
+            }
+            let count = ((track.width + cell_gap) / step).floor().max(1.0) as usize;
+            for idx in 0..count {
+                let offset = idx as f32 * step;
+                let cell_start = offset / track.width;
+                if cell_start >= peak {
+                    break;
                 }
+                let w = cell_len.min((track.width - offset).max(0.0));
+                if w < 0.75 {
+                    break;
+                }
+                let frac = ((offset + w * 0.5) / track.width).clamp(0.0, 1.0);
+                let color = if frac < mid_frac {
+                    c.meter_low
+                } else if frac < high_frac {
+                    c.meter_mid
+                } else {
+                    c.meter_high
+                };
+                scene.push(Command::Rect {
+                    rect: Rect::new(track.x + offset, track.y, w, track.height),
+                    radius: 0.75,
+                    color,
+                });
             }
         }
     }

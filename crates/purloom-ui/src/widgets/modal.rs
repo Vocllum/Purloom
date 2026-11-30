@@ -1,7 +1,8 @@
 use purloom_gfx::{Command, Rect};
 
-use super::{window_rect, Align, Material};
+use super::{window_rect, Align};
 use crate::layout::{extent, inset, split_top};
+use crate::paint::frosted_surface;
 use crate::theme::{MODAL_TITLE_HEIGHT, SPACE_4, TEXT_15};
 use crate::{Event, Key, Ui, WidgetId};
 
@@ -73,7 +74,9 @@ impl Ui {
             height,
         );
         self.interact(id.child(DIALOG), dialog);
-        let p = self.theme().palette;
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let r_panel = theme.radius(theme.radii.panel);
         match backdrop {
             Backdrop::Scrim(alpha) => {
                 let color = p.modal_scrim.with_alpha(alpha.clamp(0.0, 1.0));
@@ -87,8 +90,34 @@ impl Ui {
                 // D29: zero blur and no opaque dimming so workspace changes preview live behind Settings.
             }
         }
-        self.panel(dialog, Material::Floating);
+        if dialog.width <= 0.0 || dialog.height <= 0.0 {
+            self.scene().push(Command::Rect {
+                rect: dialog,
+                radius: r_panel,
+                color: p.surface_floating,
+            });
+        } else {
+            frosted_surface(
+                self.scene(),
+                dialog,
+                r_panel,
+                &theme,
+                matches!(backdrop, Backdrop::Clear),
+            );
+        }
         let (head, body) = split_top(dialog, MODAL_TITLE_HEIGHT);
+        if dialog.width > 2.0 * SPACE_4 && dialog.height > MODAL_TITLE_HEIGHT {
+            self.scene().push(Command::Rect {
+                rect: Rect::new(
+                    dialog.x + SPACE_4,
+                    head.bottom() - 1.0,
+                    dialog.width - 2.0 * SPACE_4,
+                    1.0,
+                ),
+                radius: 0.0,
+                color: p.border_subtle.with_alpha(0.55),
+            });
+        }
         self.label(
             inset(head, SPACE_4, 0.0),
             title,

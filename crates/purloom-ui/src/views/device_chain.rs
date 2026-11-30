@@ -1,16 +1,49 @@
-use purloom_gfx::{Color, Command, Point, Rect};
+use std::f32::consts::PI;
+use std::sync::Arc;
+
+use purloom_gfx::{
+    Color, Command, LineCapStyle, LineJoinStyle, PathData, Point, Rect, StrokeStyle,
+};
 
 use super::grip::{grip_steps, Held};
 use super::ControlPhase;
 use crate::layout::{inset, row, split_bottom, split_left, split_top, tidy, Size};
 use crate::paint;
-use crate::theme::{RADIUS_CONTROL, RADIUS_MARK, SPACE_1, SPACE_2, TEXT_10, TEXT_11, TEXT_12};
+use crate::theme::{
+    ControlCraft, RADIUS_CONTROL, RADIUS_MARK, SPACE_1, SPACE_2, TEXT_10, TEXT_11, TEXT_12,
+};
 use crate::ui::{SlotId, TelemetrySlotKind};
 use crate::{dial_angle, Align, Button, Event, Key, Response, Ui, WidgetId, KNOB_DRAG_PIXELS};
 
 const CHIP_WIDTH: f32 = 176.0;
-const DIAL_START: f32 = 0.75 * std::f32::consts::PI;
-const DIAL_SWEEP: f32 = 1.5 * std::f32::consts::PI;
+const DIAL_START: f32 = 0.75 * PI;
+const DIAL_SWEEP: f32 = 1.5 * PI;
+const MICRO_TICK_COUNT: usize = 11;
+
+fn arc_path(center: Point, radius: f32, start: f32, sweep: f32) -> PathData {
+    let mut path = PathData::new();
+    let steps = ((sweep.abs() / (PI / 18.0)).ceil() as usize).clamp(4, 36);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let a = start + sweep * t;
+        let pt = Point::new(center.x + a.cos() * radius, center.y + a.sin() * radius);
+        if i == 0 {
+            path.move_to(pt);
+        } else {
+            path.line_to(pt);
+        }
+    }
+    path
+}
+
+fn dot_rect(center: Point, radius: f32) -> Rect {
+    Rect::new(
+        center.x - radius,
+        center.y - radius,
+        radius * 2.0,
+        radius * 2.0,
+    )
+}
 
 /// Maximum number of per-route modulation depth arcs painted around a single dial before `+n`.
 pub const MAX_VISIBLE_MOD_RINGS: usize = 3;
@@ -444,7 +477,6 @@ impl Ui {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return out;
         }
-        let palette = self.theme().palette;
         let base = sanitize_unit(spec.base);
         let default = sanitize_unit(spec.default);
 
@@ -692,28 +724,51 @@ impl Ui {
             self.hint(&hint);
         }
 
-        let compact = rect.height < 84.0;
-        let (label_style, value_style) = if compact {
-            (TEXT_10, TEXT_10.mono())
+        let theme = self.theme().clone();
+        let palette = theme.palette;
+        let components = theme.components;
+        let dark = theme.is_dark();
+        let hover = if interaction.hovered || interaction.active {
+            1.0_f32
         } else {
-            (TEXT_11, TEXT_11.mono())
+            0.0
         };
+
+        let compact = rect.height < 84.0;
+        let label_style = if compact {
+            TEXT_10.medium()
+        } else {
+            TEXT_11.medium()
+        };
+        let value_style = TEXT_10.mono().tabular();
         let line = label_style.line_height;
-        let (text, dial_area) = split_bottom(rect, 2.0 * line);
+        let val_line = value_style.line_height;
+        let (text, dial_area) = split_bottom(rect, (line + val_line).min(rect.height));
         let diameter = dial_area.width.min(dial_area.height).max(0.0);
         let center = Point::new(dial_area.center().x.round(), dial_area.center().y.round());
-        let dial_inset = if compact { 3.5 } else { 7.0 };
+        let has_routes = !rings.is_empty() || spec.assign_source.is_some();
+        let dial_inset = if compact {
+            4.5
+        } else if has_routes {
+            8.0
+        } else {
+            5.5
+        };
         let radius = (diameter / 2.0 - dial_inset).max(2.0);
-        let arc_width = if compact { 2.4 } else { 3.0 };
+        let arc_width = if compact { 2.2 } else { 2.5 };
 
         if let Some(slot) = spec.telemetry_slot {
-            let dot_rect = Rect::new(
+            let dot_rect_slot = Rect::new(
                 center.x - radius - 4.0,
                 center.y - radius - 4.0,
                 (radius + 4.0) * 2.0,
                 (radius + 4.0) * 2.0,
             );
-            self.register_telemetry_slot(SlotId::new(slot.0), dot_rect, TelemetrySlotKind::ModDot);
+            self.register_telemetry_slot(
+                SlotId::new(slot.0),
+                dot_rect_slot,
+                TelemetrySlotKind::ModDot,
+            );
         }
 
         let active_arc_color = match spec.latch {
@@ -722,22 +777,78 @@ impl Ui {
         };
         let scene = self.scene();
 
+        // 11 crisp radial micro-tick dots around the 270-degree sweep with lit/subtle contrast.
+        if radius >= 8.0 {
+            let tick_r = radius + if compact { 2.5 } else { 3.3 };
+            let origin: f32 = if spec.bipolar { 0.5 } else { 0.0 };
+            let lo = origin.min(shown_base);
+            let hi = origin.max(shown_base);
+            for i in 0..MICRO_TICK_COUNT {
+                let t = i as f32 / (MICRO_TICK_COUNT - 1) as f32;
+                let a = dial_angle(t);
+                let is_center = spec.bipolar && i == MICRO_TICK_COUNT / 2;
+                let lit = if spec.bipolar {
+                    is_center || (t >= lo - 0.015 && t <= hi + 0.015 && (hi - lo) > 0.01)
+                } else {
+                    shown_base > 0.008 && t <= shown_base + 0.015
+                };
+                let dot_r = if is_center {
+                    1.2
+                } else if i == 0 || i + 1 == MICRO_TICK_COUNT {
+                    0.95
+                } else {
+                    0.8
+                };
+                let tick_color = if lit {
+                    active_arc_color.with_alpha(if dark { 0.88 } else { 0.84 })
+                } else if is_center {
+                    palette.text_secondary.with_alpha(0.54)
+                } else {
+                    palette
+                        .text_muted
+                        .with_alpha(if dark { 0.34 } else { 0.32 })
+                };
+                let pt = Point::new(center.x + a.cos() * tick_r, center.y + a.sin() * tick_r);
+                scene.push(Command::Rect {
+                    rect: dot_rect(pt, dot_r),
+                    radius: dot_r,
+                    color: tick_color,
+                });
+            }
+        }
+
         if spec.assign_source.is_some() {
-            scene.push(Command::Arc {
-                center,
-                radius: radius + 6.0,
-                start: DIAL_START,
-                sweep: DIAL_SWEEP,
-                width: 1.5,
-                color: palette.accent_modulation.with_alpha(0.55),
+            scene.push(Command::Path {
+                path: Arc::new(arc_path(center, radius + 5.5, DIAL_START, DIAL_SWEEP)),
+                fill: None,
+                stroke: Some(StrokeStyle {
+                    width: 2.0,
+                    cap: LineCapStyle::Round,
+                    join: LineJoinStyle::Round,
+                    dash: None,
+                    color: palette.accent_modulation.with_alpha(0.62),
+                }),
             });
         }
 
         for (ring_idx, span) in rings.iter().enumerate() {
-            let ring_radius = radius + 2.8 + ring_idx as f32 * 2.2;
+            let ring_radius = radius + 2.8 + ring_idx as f32 * 2.1;
             let start = dial_angle(span.low);
             let sweep = dial_angle(span.high) - start;
             if sweep.abs() > 1.0e-4 {
+                if span.selected {
+                    scene.push(Command::Path {
+                        path: Arc::new(arc_path(center, ring_radius, start, sweep)),
+                        fill: None,
+                        stroke: Some(StrokeStyle {
+                            width: 4.2,
+                            cap: LineCapStyle::Round,
+                            join: LineJoinStyle::Round,
+                            dash: None,
+                            color: span.color.with_alpha(0.26),
+                        }),
+                    });
+                }
                 scene.push(Command::Arc {
                     center,
                     radius: ring_radius,
@@ -747,29 +858,76 @@ impl Ui {
                     color: if span.selected {
                         span.color
                     } else {
-                        span.color.with_alpha(0.82)
+                        span.color.with_alpha(0.84)
                     },
                 });
             }
         }
 
+        // Recessed base 270-degree sweep track
+        let track_color = match theme.craft {
+            ControlCraft::ArchitecturalPaper | ControlCraft::OrganicBotanical => {
+                palette.border_subtle.mix(palette.border_strong, 0.45)
+            }
+            ControlCraft::MoonlitGlass | ControlCraft::SeaGlass => {
+                palette.shell_inset.mix(palette.border_strong, 0.54)
+            }
+            ControlCraft::AnodizedAluminum => {
+                palette.shadow.with_alpha(if dark { 0.48 } else { 0.26 })
+            }
+        };
         scene.push(Command::Arc {
             center,
             radius,
             start: DIAL_START,
             sweep: DIAL_SWEEP,
             width: arc_width,
-            color: palette.border_strong,
+            color: track_color,
         });
+
         let origin = if spec.bipolar { 0.5 } else { 0.0 };
-        scene.push(Command::Arc {
-            center,
-            radius,
-            start: dial_angle(origin),
-            sweep: dial_angle(shown_base) - dial_angle(origin),
-            width: arc_width,
-            color: active_arc_color,
-        });
+        let value_start = dial_angle(origin);
+        let value_sweep = dial_angle(shown_base) - value_start;
+        if value_sweep.abs() > 1.0e-4 {
+            let glow_alpha = match theme.craft {
+                ControlCraft::MoonlitGlass | ControlCraft::SeaGlass => 0.22 + 0.08 * hover,
+                ControlCraft::AnodizedAluminum => 0.18 + 0.07 * hover,
+                ControlCraft::ArchitecturalPaper | ControlCraft::OrganicBotanical => {
+                    0.13 + 0.06 * hover
+                }
+            };
+            scene.push(Command::Path {
+                path: Arc::new(arc_path(center, radius, value_start, value_sweep)),
+                fill: None,
+                stroke: Some(StrokeStyle {
+                    width: arc_width + 3.0,
+                    cap: LineCapStyle::Round,
+                    join: LineJoinStyle::Round,
+                    dash: None,
+                    color: active_arc_color.with_alpha(glow_alpha),
+                }),
+            });
+            scene.push(Command::Arc {
+                center,
+                radius,
+                start: value_start,
+                sweep: value_sweep,
+                width: arc_width,
+                color: active_arc_color,
+            });
+            let end_r = arc_width * 0.5;
+            for end_a in [value_start, value_start + value_sweep] {
+                let pt = Point::new(
+                    center.x + end_a.cos() * radius,
+                    center.y + end_a.sin() * radius,
+                );
+                scene.push(Command::Rect {
+                    rect: dot_rect(pt, end_r),
+                    radius: end_r,
+                    color: active_arc_color,
+                });
+            }
+        }
 
         if spec.live_effective.is_some() || !rings.is_empty() {
             let eff_angle = dial_angle(live_value);
@@ -779,51 +937,171 @@ impl Ui {
             );
             scene.push(Command::Circle {
                 center: dot_pos,
-                radius: 3.2,
-                color: palette.surface_raised,
+                radius: 3.6,
+                color: palette.accent_modulation.with_alpha(0.28),
             });
             scene.push(Command::Circle {
                 center: dot_pos,
-                radius: 2.2,
+                radius: 2.3,
                 color: palette.accent_modulation,
             });
         }
 
-        let body = (radius - if compact { 3.5 } else { 4.5 }).max(0.0);
-        let border_col = if interaction.hovered {
-            palette.border_strong
-        } else {
-            palette.border_subtle
-        };
-        let face_col = if interaction.hovered {
-            palette.surface_hover
-        } else {
-            palette.surface_raised
-        };
-        scene.push(Command::Circle {
-            center,
-            radius: body,
-            color: border_col,
-        });
-        scene.push(Command::Circle {
-            center,
-            radius: (body - 1.0).max(0.0),
-            color: face_col,
-        });
-        let angle = dial_angle(shown_base);
-        let reach = (body - 2.5).max(0.0);
-        scene.push(Command::Line {
-            from: Point::new(
-                center.x + angle.cos() * reach * 0.32,
-                center.y + angle.sin() * reach * 0.32,
-            ),
-            to: Point::new(
-                center.x + angle.cos() * reach,
-                center.y + angle.sin() * reach,
-            ),
-            width: 2.0,
-            color: palette.text_primary,
-        });
+        // Soft contact shadow + tactile 5-craft sculpted hardware dial cap.
+        let body = (radius - if compact { 3.6 } else { 4.2 }).max(0.0);
+        if body > 0.5 {
+            scene.push(Command::Shadow {
+                rect: dot_rect(center, body),
+                radius: body,
+                blur: if dark { 5.0 } else { 3.5 },
+                spread: 0.0,
+                offset: Point::new(0.0, 1.5),
+                color: palette.shadow.with_alpha(if dark { 0.56 } else { 0.20 }),
+            });
+
+            let (rim_col, cap_top, cap_bottom, rim_catch_alpha) = match theme.craft {
+                ControlCraft::ArchitecturalPaper => (
+                    palette
+                        .border_subtle
+                        .mix(palette.border_strong, 0.35 + 0.45 * hover),
+                    palette
+                        .highlight
+                        .mix(components.control_fill, 0.28)
+                        .mix(palette.surface_hover, 0.25 * hover),
+                    palette.raised_bottom.mix(palette.shell_inset, 0.36),
+                    0.85,
+                ),
+                ControlCraft::MoonlitGlass => (
+                    palette
+                        .border_strong
+                        .mix(palette.highlight, 0.14 + 0.20 * hover),
+                    palette
+                        .raised_top
+                        .mix(palette.highlight, 0.08 + 0.07 * hover)
+                        .mix(palette.surface_hover, 0.35 * hover),
+                    palette.shell_inset.mix(palette.surface_panel, 0.42),
+                    0.24 + 0.10 * hover,
+                ),
+                ControlCraft::OrganicBotanical => (
+                    palette
+                        .border_subtle
+                        .mix(palette.accent_run, 0.25 + 0.35 * hover),
+                    palette
+                        .highlight
+                        .mix(palette.surface_panel, 0.35)
+                        .mix(palette.surface_hover, 0.25 * hover),
+                    palette.raised_bottom.mix(palette.shell_base, 0.32),
+                    0.72,
+                ),
+                ControlCraft::SeaGlass => (
+                    palette
+                        .border_strong
+                        .mix(palette.accent_selection, 0.34 + 0.36 * hover),
+                    palette
+                        .raised_top
+                        .mix(palette.accent_selection, 0.14 + 0.10 * hover)
+                        .mix(palette.highlight, 0.06),
+                    palette.surface_canvas.mix(palette.surface_panel, 0.48),
+                    0.30 + 0.12 * hover,
+                ),
+                ControlCraft::AnodizedAluminum => (
+                    palette
+                        .border_strong
+                        .mix(palette.highlight, 0.44 + 0.22 * hover),
+                    palette
+                        .raised_top
+                        .mix(palette.highlight, 0.30 + 0.10 * hover),
+                    palette.border_strong.mix(palette.raised_bottom, 0.52),
+                    0.48 + 0.12 * hover,
+                ),
+            };
+
+            scene.push(Command::Circle {
+                center,
+                radius: body,
+                color: rim_col,
+            });
+            let inner_r = (body - 1.0).max(0.0);
+            if inner_r > 0.5 {
+                scene.push(Command::Gradient {
+                    rect: dot_rect(center, inner_r),
+                    radius: inner_r,
+                    top: cap_top,
+                    bottom: cap_bottom,
+                });
+                if theme.craft == ControlCraft::AnodizedAluminum && inner_r >= 5.0 {
+                    let chamfer_r = inner_r - 2.2;
+                    scene.push(Command::Outline {
+                        rect: dot_rect(center, chamfer_r),
+                        radius: chamfer_r,
+                        width: 1.0,
+                        color: palette.highlight.with_alpha(if dark { 0.24 } else { 0.55 }),
+                    });
+                }
+                if inner_r >= 4.0 {
+                    let catch_r = (inner_r - 0.8).max(1.0);
+                    scene.push(Command::Path {
+                        path: Arc::new(arc_path(center, catch_r, -0.82 * PI, 0.64 * PI)),
+                        fill: None,
+                        stroke: Some(StrokeStyle {
+                            width: 1.0,
+                            cap: LineCapStyle::Round,
+                            join: LineJoinStyle::Round,
+                            dash: None,
+                            color: palette.highlight.with_alpha(rim_catch_alpha),
+                        }),
+                    });
+                }
+            }
+
+            let angle = dial_angle(shown_base);
+            let r_start = body * 0.25;
+            let r_end = body * 0.82;
+            if r_end > r_start + 0.5 {
+                let from = Point::new(
+                    center.x + angle.cos() * r_start,
+                    center.y + angle.sin() * r_start,
+                );
+                let to = Point::new(
+                    center.x + angle.cos() * r_end,
+                    center.y + angle.sin() * r_end,
+                );
+                let mut shadow_path = PathData::new();
+                shadow_path.move_to(Point::new(from.x, from.y + 0.7));
+                shadow_path.line_to(Point::new(to.x, to.y + 0.7));
+                scene.push(Command::Path {
+                    path: Arc::new(shadow_path),
+                    fill: None,
+                    stroke: Some(StrokeStyle {
+                        width: 2.1,
+                        cap: LineCapStyle::Round,
+                        join: LineJoinStyle::Round,
+                        dash: None,
+                        color: palette.shadow.with_alpha(if dark { 0.44 } else { 0.16 }),
+                    }),
+                });
+                let needle_col = match theme.craft {
+                    ControlCraft::MoonlitGlass | ControlCraft::SeaGlass => {
+                        palette.highlight.mix(active_arc_color, 0.22 * hover)
+                    }
+                    _ => components.control_ink.mix(active_arc_color, 0.18 * hover),
+                };
+                let mut needle = PathData::new();
+                needle.move_to(from);
+                needle.line_to(to);
+                scene.push(Command::Path {
+                    path: Arc::new(needle),
+                    fill: None,
+                    stroke: Some(StrokeStyle {
+                        width: 1.9,
+                        cap: LineCapStyle::Round,
+                        join: LineJoinStyle::Round,
+                        dash: None,
+                        color: needle_col,
+                    }),
+                });
+            }
+        }
 
         if overflow > 0 {
             let badge = Rect::new(rect.x + 1.0, rect.y + 1.0, 20.0, 13.0);
@@ -841,7 +1119,7 @@ impl Ui {
             self.label(
                 badge,
                 &format!("+{overflow}"),
-                TEXT_10.mono(),
+                TEXT_10.mono().tabular(),
                 palette.accent_modulation,
                 Align::Center,
             );
@@ -869,23 +1147,22 @@ impl Ui {
         }
 
         let (label_row, value_row) = split_top(text, line);
-        let emphasis = if interaction.hovered || interaction.active {
+        let label_ink = if interaction.hovered || interaction.active {
             palette.text_primary
         } else {
             palette.text_secondary
         };
-        self.label(
-            label_row,
-            spec.label,
-            label_style,
-            palette.text_secondary,
-            Align::Center,
-        );
+        let value_ink = if interaction.hovered || interaction.active {
+            palette.text_primary
+        } else {
+            palette.text_muted
+        };
+        self.label(label_row, spec.label, label_style, label_ink, Align::Center);
         self.label(
             value_row,
             spec.display,
             value_style,
-            emphasis,
+            value_ink,
             Align::Center,
         );
         out
@@ -926,11 +1203,23 @@ impl Ui {
             actions.push(ModAction::CancelAssign);
         }
 
-        let palette = self.theme().palette;
-        self.scene().push(Command::Rect {
+        let theme = self.theme().clone();
+        let palette = theme.palette;
+        let dark = theme.is_dark();
+        let bay_r = theme.radius(8.0);
+        self.scene().push(Command::Gradient {
             rect,
-            radius: RADIUS_CONTROL,
-            color: palette.shell_inset,
+            radius: bay_r,
+            top: palette.shell_inset,
+            bottom: palette.surface_canvas.mix(palette.shell_inset, 0.55),
+        });
+        self.scene().push(Command::Outline {
+            rect,
+            radius: bay_r,
+            width: 1.0,
+            color: palette
+                .border_subtle
+                .with_alpha(if dark { 0.45 } else { 0.60 }),
         });
         let content = inset(rect, SPACE_2, SPACE_1);
         let (title, list_area) = split_left(content, 86.0);
@@ -957,6 +1246,7 @@ impl Ui {
             &vec![Size::Fixed(CHIP_WIDTH); modulators.len()],
             SPACE_2,
         );
+        let card_r = theme.radius(8.0);
         for (chip, slot) in chips.into_iter().zip(modulators) {
             if chip.x > list_area.right() {
                 break;
@@ -986,26 +1276,61 @@ impl Ui {
                 newly_selected = Some(slot.key);
             }
 
-            let face = if armed {
-                palette.surface_active
-            } else if card_hit.hovered {
-                palette.surface_hover
+            let hover_mix = if card_hit.hovered { 0.45 } else { 0.0 };
+            let (top_col, bot_col) = if armed {
+                (
+                    palette.surface_active.mix(slot.color, 0.14),
+                    palette.surface_active,
+                )
             } else {
-                palette.surface_raised
+                (
+                    palette.raised_top.mix(palette.surface_hover, hover_mix),
+                    palette.raised_bottom.mix(palette.surface_hover, hover_mix),
+                )
             };
-            self.scene().push(Command::Rect {
+            self.scene().push(Command::Shadow {
                 rect: chip,
-                radius: RADIUS_CONTROL,
-                color: face,
+                radius: card_r,
+                blur: if dark { 8.0 } else { 5.0 },
+                spread: 0.0,
+                offset: Point::new(0.0, 1.5),
+                color: if selected {
+                    slot.color.with_alpha(if dark { 0.28 } else { 0.16 })
+                } else {
+                    palette.shadow.with_alpha(if dark { 0.36 } else { 0.07 })
+                },
+            });
+            self.scene().push(Command::Gradient {
+                rect: chip,
+                radius: card_r,
+                top: top_col,
+                bottom: bot_col,
+            });
+            // Subtle category-colored left pill bar on each modulator module card
+            self.scene().push(Command::Rect {
+                rect: Rect::new(
+                    chip.x + 3.0,
+                    chip.y + 6.0,
+                    2.5,
+                    (chip.height - 12.0).max(4.0),
+                ),
+                radius: 1.25,
+                color: if slot.enabled {
+                    slot.color
+                } else {
+                    palette.text_disabled
+                },
             });
             self.scene().push(Command::Outline {
                 rect: chip,
-                radius: RADIUS_CONTROL,
-                width: if selected { 1.8 } else { 1.0 },
+                radius: card_r,
+                width: if selected { 1.5 } else { 1.0 },
                 color: if selected {
                     slot.color
                 } else {
-                    palette.border_subtle
+                    palette
+                        .border_subtle
+                        .with_alpha(if dark { 0.50 } else { 0.65 })
                 },
             });
 
@@ -1016,7 +1341,7 @@ impl Ui {
             } else {
                 palette.text_disabled
             };
-            shape_glyph(self, inset(glyph_area, 2.0, 6.0), slot.shape, stroke);
+            shape_glyph(self, inset(glyph_area, 3.0, 6.0), slot.shape, stroke);
 
             let text_area = Rect::new(
                 rest.x + SPACE_1,
@@ -1046,15 +1371,21 @@ impl Ui {
             self.label(
                 bottom_row,
                 &detail,
-                TEXT_10.mono(),
+                TEXT_10.mono().tabular(),
                 palette.text_secondary,
                 Align::Start,
             );
 
             if let Some(level) = slot.live_output.filter(|v| v.is_finite()) {
                 let frac = level.clamp(0.0, 1.0);
-                let bar_y = chip.bottom() - 3.0;
-                let bar_rect = Rect::new(chip.x + 4.0, bar_y, (chip.width - 8.0) * frac, 2.0);
+                let bar_y = chip.bottom() - 4.0;
+                let bar_w = (chip.width - 12.0).max(0.0);
+                self.scene().push(Command::Rect {
+                    rect: Rect::new(chip.x + 6.0, bar_y, bar_w, 2.0),
+                    radius: 1.0,
+                    color: palette.shell_inset,
+                });
+                let bar_rect = Rect::new(chip.x + 6.0, bar_y, bar_w * frac, 2.0);
                 self.scene().push(Command::Rect {
                     rect: bar_rect,
                     radius: 1.0,
@@ -1063,29 +1394,42 @@ impl Ui {
                 if let Some(ts) = slot.telemetry_slot {
                     self.register_telemetry_slot(
                         SlotId::new(ts.0),
-                        Rect::new(chip.x + 4.0, bar_y, (chip.width - 8.0).max(0.0), 2.0),
+                        Rect::new(chip.x + 6.0, bar_y, bar_w, 2.0),
                         TelemetrySlotKind::MeterHorizontal,
                     );
                 }
             }
 
+            let assign_r = theme.radius(RADIUS_CONTROL);
+            if armed {
+                self.scene().push(Command::Shadow {
+                    rect: assign_rect,
+                    radius: assign_r,
+                    blur: 6.0,
+                    spread: 0.0,
+                    offset: Point::new(0.0, 0.0),
+                    color: slot.color.with_alpha(0.42),
+                });
+            }
             self.scene().push(Command::Rect {
                 rect: assign_rect,
-                radius: RADIUS_CONTROL,
+                radius: assign_r,
                 color: if armed {
                     slot.color
+                } else if assign_hit.hovered {
+                    palette.surface_hover
                 } else {
                     palette.surface_panel
                 },
             });
             self.scene().push(Command::Outline {
                 rect: assign_rect,
-                radius: RADIUS_CONTROL,
+                radius: assign_r,
                 width: 1.0,
                 color: if armed {
                     slot.color
                 } else {
-                    palette.border_strong
+                    palette.border_subtle.with_alpha(0.75)
                 },
             });
             let ink = if armed {
@@ -1114,40 +1458,62 @@ impl Ui {
 }
 
 pub(crate) fn shape_glyph(ui: &mut Ui, rect: Rect, shape: ModulatorShape, color: Color) {
-    let samples = 24;
-    let points: Vec<Point> = (0..=samples)
-        .map(|step| {
-            let t = step as f32 / samples as f32;
-            let level = match shape {
-                ModulatorShape::Sine => 0.5 - 0.5 * (t * std::f32::consts::TAU).sin(),
-                ModulatorShape::Envelope => {
-                    if t < 0.15 {
-                        1.0 - t / 0.15
-                    } else if t < 0.4 {
-                        0.35 * (t - 0.15) / 0.25
-                    } else if t < 0.8 {
-                        0.35
-                    } else {
-                        0.35 + 0.65 * (t - 0.8) / 0.2
-                    }
-                }
-                ModulatorShape::Random => {
-                    [0.3, 0.8, 0.1, 0.6, 0.45, 0.9][((t * 5.999) as usize).min(5)]
-                }
-                ModulatorShape::Steps => [0.7, 0.2, 0.5, 0.9][((t * 3.999) as usize).min(3)],
-            };
-            Point::new(rect.x + t * rect.width, rect.y + level * rect.height)
-        })
-        .collect();
-    let scene = ui.scene();
-    for pair in points.windows(2) {
-        scene.push(Command::Line {
-            from: pair[0],
-            to: pair[1],
-            width: 1.5,
-            color,
-        });
+    if rect.width <= 1.0 || rect.height <= 1.0 {
+        return;
     }
+    let samples = 24;
+    let mut path = PathData::new();
+    for step in 0..=samples {
+        let t = step as f32 / samples as f32;
+        let level = match shape {
+            ModulatorShape::Sine => 0.5 - 0.5 * (t * std::f32::consts::TAU).sin(),
+            ModulatorShape::Envelope => {
+                if t < 0.15 {
+                    1.0 - t / 0.15
+                } else if t < 0.4 {
+                    0.35 * (t - 0.15) / 0.25
+                } else if t < 0.8 {
+                    0.35
+                } else {
+                    0.35 + 0.65 * (t - 0.8) / 0.2
+                }
+            }
+            ModulatorShape::Random => {
+                [0.3, 0.8, 0.1, 0.6, 0.45, 0.9][((t * 5.999) as usize).min(5)]
+            }
+            ModulatorShape::Steps => [0.7, 0.2, 0.5, 0.9][((t * 3.999) as usize).min(3)],
+        };
+        let pt = Point::new(rect.x + t * rect.width, rect.y + level * rect.height);
+        if step == 0 {
+            path.move_to(pt);
+        } else {
+            path.line_to(pt);
+        }
+    }
+    let shared = Arc::new(path);
+    let scene = ui.scene();
+    scene.push(Command::Path {
+        path: Arc::clone(&shared),
+        fill: None,
+        stroke: Some(StrokeStyle {
+            width: 3.5,
+            cap: LineCapStyle::Round,
+            join: LineJoinStyle::Round,
+            dash: None,
+            color: color.with_alpha(0.18),
+        }),
+    });
+    scene.push(Command::Path {
+        path: shared,
+        fill: None,
+        stroke: Some(StrokeStyle {
+            width: 1.5,
+            cap: LineCapStyle::Round,
+            join: LineJoinStyle::Round,
+            dash: None,
+            color,
+        }),
+    });
 }
 
 #[cfg(test)]

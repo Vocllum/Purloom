@@ -13,8 +13,8 @@ use super::taper::{
     FADER_MIN_DB, FADER_SCALE_MARKS_DB, FADER_UNITY_UNIT,
 };
 use crate::layout::inset;
-use crate::paint::raised_styled;
-use crate::theme::{best_text_on, MIN_HIT_SLOP, TEXT_10, TEXT_11, TEXT_12};
+use crate::paint::tactile_pill;
+use crate::theme::{best_text_on, ControlCraft, MIN_HIT_SLOP, TEXT_10, TEXT_11, TEXT_12};
 use crate::ui::{SlotId, TelemetrySlotKind};
 use crate::{Align, Interaction, Modifiers, Response, Ui, WidgetId, FINE_WHEEL_STEP, WHEEL_STEP};
 
@@ -108,7 +108,8 @@ pub(super) struct StripShellStyle {
     pub left_group_stripe: Option<Color>,
 }
 
-/// Draws a theme-aware top 3px track color cap and strip card shell with kind-specific hierarchy.
+/// Draws a Dia-inspired floating mixer strip card (10px radius, ambient shadow, top specular catch,
+/// and 3px rounded pill track-color accent bar).
 pub(super) fn draw_strip_shell(
     ui: &mut Ui,
     outer: Rect,
@@ -117,39 +118,93 @@ pub(super) fn draw_strip_shell(
     selected: bool,
     style: StripShellStyle,
 ) {
-    let p = ui.theme().palette;
-    let radius = ui.theme().material.scaled_radius(ui.theme().radii.control);
+    let theme = ui.theme().clone();
+    let p = theme.palette;
+    let dark = theme.is_dark();
+    let radius = theme.radius(10.0);
     let shape = snapped_rect(outer);
-    ui.scene().push(Command::Gradient {
+    let scene = ui.scene();
+
+    // Soft floating card drop shadow.
+    scene.push(Command::Shadow {
         rect: shape,
         radius,
-        top: style.bg_top,
-        bottom: style.bg_bottom,
+        blur: if dark { 12.0 } else { 8.0 },
+        spread: 0.0,
+        offset: Point::new(0.0, if dark { 3.0 } else { 2.0 }),
+        color: p.shadow.with_alpha(if dark { 0.42 } else { 0.07 }),
     });
-    ui.scene().push(Command::Rect {
-        rect: snapped_rect(color_bar),
-        radius: 0.0,
-        color: strip_color,
+    if selected {
+        scene.push(Command::Shadow {
+            rect: shape,
+            radius,
+            blur: 6.0,
+            spread: 1.0,
+            offset: Point::new(0.0, 0.0),
+            color: p
+                .accent_selection
+                .with_alpha(if dark { 0.30 } else { 0.16 }),
+        });
+    }
+
+    let (top, bottom) = match theme.craft {
+        ControlCraft::SeaGlass => (
+            style.bg_top.with_alpha(0.92),
+            style.bg_bottom.with_alpha(0.90),
+        ),
+        ControlCraft::MoonlitGlass => (
+            style.bg_top.with_alpha(0.96),
+            style.bg_bottom.with_alpha(0.95),
+        ),
+        _ => (style.bg_top, style.bg_bottom),
+    };
+    scene.push(Command::Gradient {
+        rect: shape,
+        radius,
+        top,
+        bottom,
     });
-    if let Some(stripe_color) = style.left_group_stripe {
-        ui.scene().push(Command::Rect {
+
+    // Subtle top rim specular light catch.
+    if shape.width > radius * 2.0 + 4.0 {
+        scene.push(Command::Rect {
             rect: Rect::new(
-                shape.x,
-                shape.y + color_bar.height,
-                2.0,
-                (shape.height - color_bar.height).max(0.0),
+                shape.x + radius,
+                shape.y + 0.5,
+                shape.width - radius * 2.0,
+                1.0,
             ),
             radius: 0.0,
+            color: p.highlight.with_alpha(if dark { 0.10 } else { 0.72 }),
+        });
+    }
+
+    // Sleek 3px tall rounded pill track-color bar nestled cleanly inside top edge.
+    let pill_h = color_bar.height.max(3.0);
+    let pill_inset = (radius * 0.85).min(shape.width * 0.22);
+    let pill_w = (shape.width - pill_inset * 2.0).max(4.0);
+    scene.push(Command::Rect {
+        rect: Rect::new(shape.x + pill_inset, shape.y + 2.0, pill_w, pill_h),
+        radius: pill_h * 0.5,
+        color: strip_color,
+    });
+
+    if let Some(stripe_color) = style.left_group_stripe {
+        let stripe_h = (shape.height - radius * 2.0).max(4.0);
+        scene.push(Command::Rect {
+            rect: Rect::new(shape.x + 1.0, shape.y + radius, 2.0, stripe_h),
+            radius: 1.0,
             color: stripe_color.with_alpha(0.75),
         });
     }
+
     let outline_color = if selected {
         p.accent_selection
     } else {
-        style.border
+        style.border.with_alpha(if dark { 0.52 } else { 0.65 })
     };
-    let outline_width = if selected { 2.0 } else { 1.0 };
-    ui.scene().push(Command::Outline {
+    let outline_width = if selected { 1.5 } else { 1.0 };
+    scene.push(Command::Outline {
         rect: shape,
         radius,
         width: outline_width,
@@ -215,8 +270,9 @@ pub(super) fn draw_pdc_chip(
         return;
     };
     let hit = ui.interact(id, rect);
-    let p = ui.theme().palette;
-    let radius = ui.theme().material.scaled_radius(ui.theme().radii.mark);
+    let theme = ui.theme().clone();
+    let p = theme.palette;
+    let radius = theme.radius(4.0);
     let (bg, ink) = if latency.constrained {
         (p.latency_warn.with_alpha(0.20), p.latency_warn)
     } else {
@@ -239,7 +295,7 @@ pub(super) fn draw_pdc_chip(
     }
 }
 
-/// Draws a compact theme-aware toggle pill button (used for Mute/Solo/Arm/Monitor/Cue/Dim/Mono).
+/// Draws a sculpted tactile rounded toggle pill button (Mute/Solo/Arm/Monitor/Cue/Dim/Mono).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_pill_toggle(
     ui: &mut Ui,
@@ -251,22 +307,23 @@ pub(super) fn draw_pill_toggle(
     active_fill: Color,
     use_slop: bool,
 ) -> Interaction {
-    let p = ui.theme().palette;
-    let c = ui.theme().components;
-    let radius = ui.theme().material.scaled_radius(ui.theme().radii.control);
+    let theme = ui.theme().clone();
+    let p = theme.palette;
+    let dark = theme.is_dark();
+    let radius = theme.radius(5.0);
     let shape = snapped_rect(rect);
 
     if !enabled {
         ui.scene().push(Command::Rect {
             rect: shape,
             radius,
-            color: p.surface_panel,
+            color: p.surface_panel.with_alpha(if dark { 0.62 } else { 0.72 }),
         });
         ui.scene().push(Command::Outline {
             rect: shape,
             radius,
             width: 1.0,
-            color: p.border_subtle,
+            color: p.border_subtle.with_alpha(0.45),
         });
         ui.label(shape, label, TEXT_10, p.text_disabled, Align::Center);
         return Interaction::default();
@@ -277,39 +334,66 @@ pub(super) fn draw_pill_toggle(
     } else {
         ui.interact(id, rect)
     };
-    let (fill, ink, border) = if on {
+    let ink = if on {
         let hovered_fill = if hit.hovered {
-            active_fill.mix(p.highlight, 0.12)
+            active_fill.mix(p.highlight, 0.14)
         } else {
             active_fill
         };
         let ink = best_text_on(
             hovered_fill,
             Color::rgb(0xFF, 0xFF, 0xFF),
-            Color::rgb(0x11, 0x14, 0x18),
+            Color::rgb(0x0E, 0x12, 0x18),
         );
-        (hovered_fill, ink, active_fill)
+        let scene = ui.scene();
+        scene.push(Command::Shadow {
+            rect: shape,
+            radius,
+            blur: if dark { 6.0 } else { 4.0 },
+            spread: 0.0,
+            offset: Point::new(0.0, 0.0),
+            color: active_fill.with_alpha(if dark { 0.36 } else { 0.20 }),
+        });
+        scene.push(Command::Gradient {
+            rect: shape,
+            radius,
+            top: hovered_fill.mix(p.highlight, 0.15),
+            bottom: hovered_fill.mix(p.shadow, 0.08),
+        });
+        if shape.width > radius * 2.0 + 2.0 {
+            scene.push(Command::Rect {
+                rect: Rect::new(
+                    shape.x + radius,
+                    shape.y + 0.5,
+                    shape.width - radius * 2.0,
+                    1.0,
+                ),
+                radius: 0.0,
+                color: p.highlight.with_alpha(if dark { 0.25 } else { 0.34 }),
+            });
+        }
+        scene.push(Command::Outline {
+            rect: shape,
+            radius,
+            width: 1.0,
+            color: hovered_fill.mix(p.shadow, if dark { 0.22 } else { 0.16 }),
+        });
+        ink
     } else {
-        let base = if hit.active {
-            c.control_fill_on
+        let hover_amt = if hit.active {
+            0.9
         } else if hit.hovered {
-            c.control_fill_hover
+            0.6
         } else {
-            c.control_fill
+            0.0
         };
-        (base, p.text_secondary, c.control_border)
+        tactile_pill(ui.scene(), shape, radius, false, hover_amt, &theme);
+        if hit.hovered || hit.active {
+            p.text_primary
+        } else {
+            p.text_secondary
+        }
     };
-    ui.scene().push(Command::Rect {
-        rect: shape,
-        radius,
-        color: fill,
-    });
-    ui.scene().push(Command::Outline {
-        rect: shape,
-        radius,
-        width: 1.0,
-        color: border,
-    });
     ui.label(
         inset(shape, 2.0, 0.0),
         label,
@@ -336,8 +420,10 @@ pub(super) fn draw_insert_rack(
     if section.width <= 0.0 || section.height <= 0.0 {
         return;
     }
-    let p = ui.theme().palette;
-    let radius = ui.theme().material.scaled_radius(ui.theme().radii.mark);
+    let theme = ui.theme().clone();
+    let p = theme.palette;
+    let dark = theme.is_dark();
+    let radius = theme.radius(5.0);
 
     if inserts.is_empty() {
         let empty_h = add_rect.map_or(section.height, |a| (a.y - section.y).max(0.0));
@@ -381,16 +467,16 @@ pub(super) fn draw_insert_rack(
         }
 
         let well_bg = if insert.bypassed {
-            p.shell_inset.mix(p.surface_panel, 0.45)
+            p.shell_inset.mix(p.surface_panel, 0.50)
         } else if slot_hit.hovered || bypass_hit.hovered {
             p.surface_hover
         } else {
-            p.shell_inset
+            p.shell_inset.with_alpha(if dark { 0.82 } else { 0.88 })
         };
         let border = if insert.active {
             p.accent_selection
         } else {
-            p.border_subtle
+            p.border_subtle.with_alpha(0.60)
         };
         ui.scene().push(Command::Rect {
             rect: row_shape,
@@ -413,6 +499,14 @@ pub(super) fn draw_insert_rack(
                 color: p.text_disabled,
             });
         } else {
+            ui.scene().push(Command::Shadow {
+                rect: Rect::new(dot_center.x - 2.5, dot_center.y - 2.5, 5.0, 5.0),
+                radius: 2.5,
+                blur: 4.0,
+                spread: 0.5,
+                offset: Point::new(0.0, 0.0),
+                color: p.accent_run.with_alpha(if dark { 0.58 } else { 0.35 }),
+            });
             ui.scene().push(Command::Circle {
                 center: dot_center,
                 radius: 2.5,
@@ -519,8 +613,10 @@ fn draw_sends_rack(
     if section.width <= 0.0 || section.height <= 0.0 {
         return;
     }
-    let p = ui.theme().palette;
-    let radius = ui.theme().material.scaled_radius(ui.theme().radii.mark);
+    let theme = ui.theme().clone();
+    let p = theme.palette;
+    let dark = theme.is_dark();
+    let radius = theme.radius(5.0);
 
     // Allow paging through N sends via wheel when sends.len() exceeds visible slots.
     let max_offset = sends.len().saturating_sub(rows.len());
@@ -554,7 +650,7 @@ fn draw_sends_rack(
                 let ink = best_text_on(
                     bg,
                     Color::rgb(0xFF, 0xFF, 0xFF),
-                    Color::rgb(0x11, 0x14, 0x18),
+                    Color::rgb(0x0E, 0x12, 0x18),
                 );
                 (bg, ink)
             }
@@ -703,6 +799,14 @@ fn draw_sends_rack(
         }
         let dot_c = row_layout.enable.center();
         if send.enabled {
+            ui.scene().push(Command::Shadow {
+                rect: Rect::new(dot_c.x - 2.5, dot_c.y - 2.5, 5.0, 5.0),
+                radius: 2.5,
+                blur: 4.0,
+                spread: 0.5,
+                offset: Point::new(0.0, 0.0),
+                color: send.target_color.with_alpha(if dark { 0.55 } else { 0.30 }),
+            });
             ui.scene().push(Command::Circle {
                 center: dot_c,
                 radius: 2.5,
@@ -751,7 +855,7 @@ fn draw_sends_rack(
     }
 }
 
-/// Draws a commercial segmented-dB vertical fader (`-60/-24/-6/0/+6 dB`, double-click 0 dB reset).
+/// Draws a commercial segmented-dB vertical hardware fader (`-60/-24/-6/0/+6 dB`, double-click 0 dB reset).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_segmented_fader(
     ui: &mut Ui,
@@ -763,7 +867,9 @@ pub(super) fn draw_segmented_fader(
     accent: Color,
     compact: bool,
 ) -> (Response, f32) {
-    let p = ui.theme().palette;
+    let theme = ui.theme().clone();
+    let p = theme.palette;
+    let dark = theme.is_dark();
     let unit = segmented_gain_to_unit(gain);
     let hit = ui.interact(id, fader_rect);
     let changed = adjust_unit(
@@ -781,7 +887,8 @@ pub(super) fn draw_segmented_fader(
         const SCALE_GUTTER: f32 = 20.0;
         const SCALE_GAP: f32 = 6.0;
         let cap_w: f32 =
-            (if compact { 16.0_f32 } else { 18.0_f32 }).min(fader_rect.width.max(12.0));
+            (if compact { 18.0_f32 } else { 22.0_f32 }).min(fader_rect.width.max(12.0));
+        let cap_h: f32 = 12.0_f32.min((track_rect.height * 0.25).max(10.0));
         let half_cap = cap_w * 0.5;
         let show_labels = !compact && track_rect.width >= SCALE_GUTTER + SCALE_GAP + cap_w;
         let center_x = if show_labels {
@@ -797,6 +904,7 @@ pub(super) fn draw_segmented_fader(
         };
         let thumb_left = (center_x - half_cap).round();
 
+        // Crisp scale marks + highlighted 0 dB unity detent notch.
         for &mark_db in &FADER_SCALE_MARKS_DB {
             let mark_u = segmented_db_to_unit(mark_db);
             let y = (track_rect.bottom() - mark_u * track_rect.height).round();
@@ -804,12 +912,12 @@ pub(super) fn draw_segmented_fader(
             let tick_half = if is_unity {
                 half_cap
             } else {
-                (half_cap - 2.0).max(5.0)
+                (half_cap - 2.5).max(5.0)
             };
             let tick_color = if is_unity {
-                p.text_secondary
+                p.accent_selection.mix(p.text_primary, 0.35)
             } else {
-                p.border_strong
+                p.border_strong.with_alpha(if dark { 0.65 } else { 0.72 })
             };
             ui.scene().push(Command::Line {
                 from: Point::new((center_x - tick_half).max(track_rect.x), y),
@@ -835,7 +943,7 @@ pub(super) fn draw_segmented_fader(
                         lbl,
                         TEXT_10.mono().tabular(),
                         if is_unity {
-                            p.text_secondary
+                            p.text_primary
                         } else {
                             p.text_muted
                         },
@@ -845,6 +953,7 @@ pub(super) fn draw_segmented_fader(
             }
         }
 
+        // Deep recessed dark/inset beveled fader groove.
         let slot = snapped_rect(Rect::new(
             center_x - 2.0,
             track_rect.y,
@@ -852,49 +961,203 @@ pub(super) fn draw_segmented_fader(
             track_rect.height,
         ));
         let level_y = track_rect.bottom() - shown_unit * track_rect.height;
-        ui.scene().push(Command::Rect {
+        let groove_top = if dark {
+            p.shell_inset.mix(p.shadow, 0.52)
+        } else {
+            p.shell_inset.mix(p.text_primary, 0.14)
+        };
+        let groove_bot = if dark {
+            p.shell_inset.mix(p.shadow, 0.22)
+        } else {
+            p.shell_inset.mix(p.text_primary, 0.05)
+        };
+        let scene = ui.scene();
+        scene.push(Command::Gradient {
             rect: slot,
             radius: 2.0,
-            color: p.shell_inset,
+            top: groove_top,
+            bottom: groove_bot,
         });
-        if slot.bottom() > level_y {
-            ui.scene().push(Command::Rect {
-                rect: Rect::new(slot.x, level_y, slot.width, slot.bottom() - level_y),
-                radius: 2.0,
-                color: accent.with_alpha(0.85),
+        scene.push(Command::Outline {
+            rect: slot,
+            radius: 2.0,
+            width: 1.0,
+            color: if dark {
+                p.shadow.with_alpha(0.75)
+            } else {
+                p.border_strong.with_alpha(0.55)
+            },
+        });
+        if slot.bottom() > level_y + 1.0 {
+            scene.push(Command::Gradient {
+                rect: Rect::new(
+                    slot.x + 0.5,
+                    level_y,
+                    (slot.width - 1.0).max(1.0),
+                    (slot.bottom() - level_y - 0.5).max(0.0),
+                ),
+                radius: 1.5,
+                top: accent.mix(p.highlight, if dark { 0.22 } else { 0.14 }),
+                bottom: accent.with_alpha(0.84),
             });
         }
 
-        let thumb = snapped_rect(Rect::new(center_x - half_cap, level_y - 5.0, cap_w, 10.0));
-        let hover_mix = if hit.hovered || hit.active { 0.35 } else { 0.0 };
-        let cap_radius = ui.theme().material.scaled_radius(ui.theme().radii.mark);
-        raised_styled(
-            ui.scene(),
-            thumb,
-            cap_radius,
-            p.raised_top.mix(p.surface_hover, hover_mix),
-            p.raised_bottom.mix(p.surface_hover, hover_mix),
-            p.highlight,
-            if hit.active {
+        // Sculpted 3D hardware fader cap adapted to theme.craft.
+        let thumb = snapped_rect(Rect::new(
+            center_x - half_cap,
+            level_y - cap_h * 0.5,
+            cap_w,
+            cap_h,
+        ));
+        let cap_r = theme.radius(3.5).min(4.0);
+        scene.push(Command::Shadow {
+            rect: thumb,
+            radius: cap_r,
+            blur: if dark { 7.0 } else { 5.0 },
+            spread: 0.0,
+            offset: Point::new(0.0, 2.0),
+            color: p.shadow.with_alpha(if dark { 0.58 } else { 0.22 }),
+        });
+        let hover_mix = if hit.active {
+            0.55
+        } else if hit.hovered {
+            0.35
+        } else {
+            0.0
+        };
+        let (cap_top, cap_bot, cap_rim, cap_border) = match theme.craft {
+            ControlCraft::ArchitecturalPaper => (
+                p.raised_top
+                    .mix(p.highlight, 0.28)
+                    .mix(p.surface_hover, hover_mix),
+                p.raised_bottom
+                    .mix(p.border_subtle, 0.22)
+                    .mix(p.surface_hover, hover_mix * 0.7),
+                p.highlight.with_alpha(0.92),
+                p.border_strong.with_alpha(0.65),
+            ),
+            ControlCraft::MoonlitGlass => (
+                p.raised_top
+                    .mix(p.highlight, 0.14)
+                    .mix(p.accent_selection, hover_mix * 0.22),
+                p.raised_bottom.mix(p.shadow, 0.28),
+                p.highlight.with_alpha(0.22),
+                p.border_strong.with_alpha(0.75),
+            ),
+            ControlCraft::OrganicBotanical => (
+                p.raised_top
+                    .mix(p.highlight, 0.22)
+                    .mix(p.surface_hover, hover_mix),
+                p.raised_bottom.mix(p.border_subtle, 0.28),
+                p.highlight.with_alpha(0.78),
+                p.border_strong.with_alpha(0.62),
+            ),
+            ControlCraft::SeaGlass => (
+                p.raised_top
+                    .mix(p.highlight, 0.18)
+                    .mix(p.accent_selection, hover_mix * 0.22),
+                p.raised_bottom.mix(p.shadow, 0.22),
+                p.highlight.with_alpha(0.26),
+                p.border_strong.with_alpha(0.72),
+            ),
+            ControlCraft::AnodizedAluminum => (
+                p.raised_top
+                    .mix(p.highlight, 0.32)
+                    .mix(p.surface_hover, hover_mix * 0.6),
+                p.raised_bottom.mix(p.shadow, 0.26),
+                p.highlight.with_alpha(0.45),
+                p.border_strong.with_alpha(0.85),
+            ),
+        };
+        scene.push(Command::Gradient {
+            rect: thumb,
+            radius: cap_r,
+            top: cap_top,
+            bottom: cap_bot,
+        });
+        if thumb.width > cap_r * 2.0 + 2.0 {
+            scene.push(Command::Rect {
+                rect: Rect::new(
+                    thumb.x + cap_r,
+                    thumb.y + 0.5,
+                    thumb.width - cap_r * 2.0,
+                    1.0,
+                ),
+                radius: 0.0,
+                color: cap_rim,
+            });
+            scene.push(Command::Rect {
+                rect: Rect::new(
+                    thumb.x + cap_r,
+                    thumb.bottom() - 1.5,
+                    thumb.width - cap_r * 2.0,
+                    1.0,
+                ),
+                radius: 0.0,
+                color: p.shadow.with_alpha(if dark { 0.45 } else { 0.14 }),
+            });
+        }
+        if thumb.width >= 14.0 && thumb.height >= 11.0 {
+            let ridge_color = if dark {
+                p.shadow.with_alpha(0.48)
+            } else {
+                p.border_strong.with_alpha(0.32)
+            };
+            for ry in [thumb.y + 2.5, thumb.bottom() - 3.5] {
+                scene.push(Command::Rect {
+                    rect: Rect::new(thumb.x + 4.0, ry, thumb.width - 8.0, 1.0),
+                    radius: 0.0,
+                    color: ridge_color,
+                });
+            }
+        }
+        scene.push(Command::Rect {
+            rect: Rect::new(
+                thumb.x + 3.0,
+                thumb.center().y - 0.75,
+                (thumb.width - 6.0).max(0.0),
+                1.5,
+            ),
+            radius: 0.5,
+            color: if hit.active {
+                accent
+            } else {
+                p.text_primary.with_alpha(0.88)
+            },
+        });
+        scene.push(Command::Outline {
+            rect: thumb,
+            radius: cap_r,
+            width: 1.0,
+            color: if hit.active {
                 p.accent_selection
             } else {
-                p.border_strong
+                cap_border
             },
-            p.shadow,
-        );
-        ui.scene().push(Command::Rect {
-            rect: Rect::new(
-                thumb.x + 4.0,
-                thumb.center().y - 0.5,
-                (thumb.width - 8.0).max(0.0),
-                1.0,
-            ),
-            radius: 0.0,
-            color: p.text_primary,
         });
     }
 
     if readout_rect.height >= 10.0 {
+        let capsule = snapped_rect(inset(readout_rect, 1.0, 1.0));
+        if capsule.width >= 24.0 && capsule.height >= 11.0 {
+            let r_cap = theme.radius(3.5);
+            let scene = ui.scene();
+            scene.push(Command::Rect {
+                rect: capsule,
+                radius: r_cap,
+                color: p.shell_inset.with_alpha(if dark { 0.72 } else { 0.78 }),
+            });
+            scene.push(Command::Outline {
+                rect: capsule,
+                radius: r_cap,
+                width: 1.0,
+                color: if hit.active || hit.hovered {
+                    p.accent_selection.with_alpha(0.55)
+                } else {
+                    p.border_subtle.with_alpha(0.50)
+                },
+            });
+        }
         let readout = if compact {
             format_gain_db_short(shown_gain)
         } else {
@@ -908,7 +1171,7 @@ pub(super) fn draw_segmented_fader(
         ui.label(
             readout_rect,
             &readout,
-            TEXT_11.mono().tabular(),
+            TEXT_10.mono().tabular(),
             ink,
             Align::Center,
         );
@@ -924,7 +1187,7 @@ pub(super) fn draw_segmented_fader(
     (reply, shown_gain)
 }
 
-/// Draws a real-telemetry Stereo Peak + RMS + Peak-Hold + Clip LED meter (ZERO fake random levels).
+/// Draws a real-telemetry Segmented Gradient Studio LED Meter (ZERO fake random levels).
 /// Also registers a high-frequency `TelemetrySlotKind::MeterVertical` slot with `Ui`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_console_meter(
@@ -946,8 +1209,10 @@ pub(super) fn draw_console_meter(
         TelemetrySlotKind::MeterVertical,
     );
 
-    let p = ui.theme().palette;
-    let c = ui.theme().components;
+    let theme = ui.theme().clone();
+    let p = theme.palette;
+    let c = theme.components;
+    let dark = theme.is_dark();
     let snapped = snapped_rect(meter_rect);
     let gap = if snapped.width >= 10.0 { 2.0 } else { 1.0 };
     let bar_w = ((snapped.width - gap) * 0.5).floor().max(1.0);
@@ -955,6 +1220,13 @@ pub(super) fn draw_console_meter(
         Rect::new(snapped.x, snapped.y, bar_w, snapped.height),
         Rect::new(snapped.x + bar_w + gap, snapped.y, bar_w, snapped.height),
     ];
+
+    let well_fill = if dark {
+        p.shell_inset.mix(p.shadow, 0.42)
+    } else {
+        p.shell_inset.mix(p.text_primary, 0.08)
+    };
+    let well_rim = p.border_subtle.with_alpha(if dark { 0.58 } else { 0.65 });
 
     if clip_led_rect.height >= 3.0 && clip_led_rect.width >= 4.0 {
         let clip_hit = ui.interact(clip_id, clip_led_rect);
@@ -973,17 +1245,40 @@ pub(super) fn draw_console_meter(
             );
             let lit = telemetry.is_some_and(|m| m.channel_clipped(ch));
             if telemetry.is_some() {
-                ui.scene().push(Command::Rect {
-                    rect: led,
-                    radius: 1.0,
-                    color: if lit { c.meter_clip } else { p.shell_inset },
-                });
+                if lit {
+                    ui.scene().push(Command::Shadow {
+                        rect: led,
+                        radius: 2.0,
+                        blur: 5.0,
+                        spread: 0.5,
+                        offset: Point::new(0.0, 0.0),
+                        color: c.meter_clip.with_alpha(0.55),
+                    });
+                    ui.scene().push(Command::Rect {
+                        rect: led,
+                        radius: 2.0,
+                        color: c.meter_clip,
+                    });
+                } else {
+                    ui.scene().push(Command::Rect {
+                        rect: led,
+                        radius: 2.0,
+                        color: well_fill,
+                    });
+                    ui.scene().push(Command::Outline {
+                        rect: led,
+                        radius: 2.0,
+                        width: 1.0,
+                        color: well_rim,
+                    });
+                }
             } else {
+                // Strictly Outline-only when no telemetry is present.
                 ui.scene().push(Command::Outline {
                     rect: led,
-                    radius: 1.0,
+                    radius: 2.0,
                     width: 1.0,
-                    color: p.border_subtle,
+                    color: p.border_subtle.with_alpha(0.85),
                 });
             }
         }
@@ -994,9 +1289,9 @@ pub(super) fn draw_console_meter(
         for bar in bars {
             ui.scene().push(Command::Outline {
                 rect: bar,
-                radius: 1.0,
+                radius: 2.0,
                 width: 1.0,
-                color: p.border_subtle,
+                color: p.border_subtle.with_alpha(0.85),
             });
         }
         return;
@@ -1004,76 +1299,134 @@ pub(super) fn draw_console_meter(
 
     let now = ui.now();
     let hold_db = state.resolve_peak_hold(track, &m, now);
-    let zones = [
-        (-6.0_f32, c.meter_low),
-        (0.0_f32, c.meter_mid),
-        (super::taper::FADER_MAX_DB, c.meter_high),
-    ];
+    let mid_u = segmented_db_to_unit(-6.0);
+    let high_u = segmented_db_to_unit(0.0);
+    let unlit_led = if dark {
+        p.border_subtle.with_alpha(0.22)
+    } else {
+        p.border_strong.with_alpha(0.18)
+    };
+    const CELL_H: f32 = 2.5;
+    const CELL_GAP: f32 = 1.0;
+    const CELL_STEP: f32 = CELL_H + CELL_GAP;
 
     for (ch, bar) in bars.into_iter().enumerate() {
-        ui.scene().push(Command::Rect {
+        let scene = ui.scene();
+        scene.push(Command::Rect {
             rect: bar,
-            radius: 1.0,
-            color: p.shell_inset,
+            radius: 2.0,
+            color: well_fill,
+        });
+        scene.push(Command::Outline {
+            rect: bar,
+            radius: 2.0,
+            width: 1.0,
+            color: well_rim,
         });
 
         let peak_db = m.peak_db[ch];
-        let peak_alpha = if m.rms_db.is_some() { 0.55 } else { 1.0 };
+        let peak_u = if peak_db.is_finite() && peak_db > FADER_MIN_DB {
+            segmented_db_to_unit(peak_db)
+        } else {
+            0.0
+        };
+        let rms_u = m.rms_db.and_then(|rms| {
+            let v = rms[ch];
+            (v.is_finite() && v > FADER_MIN_DB).then(|| segmented_db_to_unit(v))
+        });
+        let has_rms = rms_u.is_some();
 
-        if peak_db.is_finite() && peak_db > FADER_MIN_DB {
-            let mut drawn = 0.0_f32;
-            for (until_db, color) in zones {
-                let top = segmented_db_to_unit(peak_db.min(until_db));
-                if top > drawn {
-                    let from = bar.bottom() - top * bar.height;
-                    let to = bar.bottom() - drawn * bar.height;
-                    ui.scene().push(Command::Rect {
-                        rect: Rect::new(bar.x, from, bar.width, (to - from).max(0.0)),
-                        radius: 0.0,
-                        color: color.with_alpha(peak_alpha),
-                    });
-                    drawn = top;
+        let span = (bar.height - 2.0).max(0.0);
+        let pad_x = if bar.width >= 4.0 { 1.0 } else { 0.0 };
+        let cell_w = (bar.width - pad_x * 2.0).max(1.0);
+        if span >= 2.0 {
+            let count = ((span + CELL_GAP) / CELL_STEP).floor().max(1.0) as usize;
+            for idx in 0..count {
+                let offset = idx as f32 * CELL_STEP;
+                let h = CELL_H.min((span - offset).max(0.0));
+                if h < 0.75 {
+                    break;
                 }
-            }
-        }
-
-        if let Some(rms) = m.rms_db {
-            let rms_db = rms[ch];
-            if rms_db.is_finite() && rms_db > FADER_MIN_DB {
-                let mut drawn = 0.0_f32;
-                for (until_db, color) in zones {
-                    let top = segmented_db_to_unit(rms_db.min(until_db));
-                    if top > drawn {
-                        let from = bar.bottom() - top * bar.height;
-                        let to = bar.bottom() - drawn * bar.height;
-                        ui.scene().push(Command::Rect {
-                            rect: Rect::new(bar.x, from, bar.width, (to - from).max(0.0)),
-                            radius: 0.0,
-                            color,
-                        });
-                        drawn = top;
+                let start_u = offset / span;
+                let mid_cell = ((offset + h * 0.5) / span).clamp(0.0, 1.0);
+                let cell_rect =
+                    Rect::new(bar.x + pad_x, bar.bottom() - 1.0 - offset - h, cell_w, h);
+                let color = if rms_u.is_some_and(|ru| start_u < ru) {
+                    console_led_color(
+                        mid_cell,
+                        mid_u,
+                        high_u,
+                        c.meter_low,
+                        c.meter_mid,
+                        c.meter_high,
+                    )
+                } else if start_u < peak_u {
+                    let base = console_led_color(
+                        mid_cell,
+                        mid_u,
+                        high_u,
+                        c.meter_low,
+                        c.meter_mid,
+                        c.meter_high,
+                    );
+                    if has_rms {
+                        base.with_alpha(0.55)
+                    } else {
+                        base
                     }
-                }
+                } else {
+                    unlit_led
+                };
+                scene.push(Command::Rect {
+                    rect: cell_rect,
+                    radius: 0.75,
+                    color,
+                });
             }
         }
 
         let hold = hold_db[ch];
         if hold.is_finite() && hold > FADER_MIN_DB {
             let hold_u = segmented_db_to_unit(hold);
-            let y = (bar.bottom() - hold_u * bar.height).clamp(bar.y, bar.bottom() - 1.5);
+            let y = (bar.bottom() - hold_u * bar.height).clamp(bar.y, bar.bottom() - 2.0);
             let tick_color = if hold > 0.0 {
                 c.meter_clip
             } else if hold > -6.0 {
                 c.meter_mid
             } else {
-                p.text_primary
+                c.meter_low.mix(p.highlight, if dark { 0.45 } else { 0.20 })
             };
-            ui.scene().push(Command::Rect {
-                rect: Rect::new(bar.x, y.round(), bar.width, 1.5),
-                radius: 0.0,
+            scene.push(Command::Rect {
+                rect: Rect::new(bar.x + pad_x, y.round(), cell_w, 2.0_f32.min(bar.height)),
+                radius: 0.5,
                 color: tick_color,
             });
         }
+    }
+}
+
+fn console_led_color(
+    frac: f32,
+    mid_u: f32,
+    high_u: f32,
+    low: Color,
+    mid: Color,
+    high: Color,
+) -> Color {
+    let low_end = (mid_u * 0.80).max(0.0);
+    let mid_end = (mid_u + (high_u - mid_u) * 0.55).min(high_u);
+    if frac <= low_end {
+        low
+    } else if frac < mid_u {
+        let t = ((frac - low_end) / (mid_u - low_end).max(1.0e-4)).clamp(0.0, 1.0);
+        low.mix(mid, t)
+    } else if frac <= mid_end {
+        mid
+    } else if frac < high_u {
+        let t = ((frac - mid_end) / (high_u - mid_end).max(1.0e-4)).clamp(0.0, 1.0);
+        mid.mix(high, t)
+    } else {
+        high
     }
 }
 
@@ -1089,8 +1442,10 @@ pub(super) fn draw_inline_bar_control(
     accent: Color,
     inline_text: Option<&str>,
 ) -> (Response, f32) {
-    let p = ui.theme().palette;
-    let radius = ui.theme().material.scaled_radius(ui.theme().radii.mark);
+    let theme = ui.theme().clone();
+    let p = theme.palette;
+    let dark = theme.is_dark();
+    let radius = theme.radius(5.0);
     let hit = ui.interact(id, rect);
     let changed = adjust_unit(
         unit.clamp(0.0, 1.0),
@@ -1102,11 +1457,12 @@ pub(super) fn draw_inline_bar_control(
     let reply = response_from_interaction(hit, changed);
     let shown = changed.unwrap_or(unit).clamp(0.0, 1.0);
     let shape = snapped_rect(rect);
-
-    ui.scene().push(Command::Rect {
+    let scene = ui.scene();
+    scene.push(Command::Gradient {
         rect: shape,
         radius,
-        color: p.shell_inset,
+        top: p.shell_inset.mix(p.shadow, if dark { 0.20 } else { 0.05 }),
+        bottom: p.shell_inset,
     });
     let origin_x = if bipolar {
         shape.x + shape.width * 0.5
@@ -1117,37 +1473,40 @@ pub(super) fn draw_inline_bar_control(
     let fill_left = origin_x.min(level_x);
     let fill_w = (level_x - origin_x).abs();
     if fill_w > 0.5 {
-        ui.scene().push(Command::Rect {
+        scene.push(Command::Gradient {
             rect: Rect::new(fill_left, shape.y, fill_w, shape.height),
             radius,
-            color: accent.with_alpha(0.45),
+            top: accent.with_alpha(if dark { 0.52 } else { 0.44 }),
+            bottom: accent.with_alpha(if dark { 0.34 } else { 0.30 }),
         });
     }
     let ref_x = (shape.x + default_unit * shape.width).round();
-    ui.scene().push(Command::Line {
-        from: Point::new(ref_x, shape.y + 1.0),
-        to: Point::new(ref_x, shape.bottom() - 1.0),
+    scene.push(Command::Line {
+        from: Point::new(ref_x, shape.y + 1.5),
+        to: Point::new(ref_x, shape.bottom() - 1.5),
         width: 1.0,
-        color: p.border_strong,
+        color: p.border_strong.with_alpha(0.75),
     });
-    ui.scene().push(Command::Rect {
+    scene.push(Command::Rect {
         rect: Rect::new(
-            (level_x - 1.0).clamp(shape.x, shape.right() - 2.0),
-            shape.y + 1.0,
-            2.0,
-            (shape.height - 2.0).max(0.0),
+            (level_x - 1.5).clamp(shape.x + 0.5, shape.right() - 3.5),
+            shape.y + 1.5,
+            3.0,
+            (shape.height - 3.0).max(0.0),
         ),
-        radius: 0.5,
-        color: accent,
+        radius: 1.5,
+        color: accent.mix(p.highlight, if hit.active { 0.25 } else { 0.10 }),
     });
-    ui.scene().push(Command::Outline {
+    scene.push(Command::Outline {
         rect: shape,
         radius,
         width: 1.0,
-        color: if hit.hovered || hit.active {
-            p.border_strong
+        color: if hit.active {
+            p.accent_selection
+        } else if hit.hovered {
+            p.border_strong.with_alpha(0.80)
         } else {
-            p.border_subtle
+            p.border_subtle.with_alpha(0.60)
         },
     });
     if let Some(text) = inline_text {
@@ -1418,7 +1777,7 @@ pub(super) fn draw_channel_strip(
         "M",
         strip.mute,
         true,
-        p.accent_primary,
+        p.state_warn,
         false,
     );
     if mute_hit.clicked {

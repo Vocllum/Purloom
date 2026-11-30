@@ -8,8 +8,9 @@ use super::grip::Held;
 use super::layout::{KNOB_CELL_HEIGHT, KNOB_CELL_WIDTH};
 use super::{ControlPhase, DeviceGraphAction, LayoutAction};
 use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tidy};
+use crate::paint::{frosted_surface, tactile_pill};
 use crate::theme::{
-    RADIUS_MARK, RADIUS_PANEL, SPACE_1, SPACE_2, TEXT_10, TEXT_11, TEXT_12, TEXT_13,
+    ControlCraft, RADIUS_MARK, SPACE_1, SPACE_2, TEXT_10, TEXT_11, TEXT_12, TEXT_13,
 };
 use crate::{wheel_offset, Align, Axis, Button, ButtonKind, Event, Key, Scroll, Ui, WidgetId};
 
@@ -653,27 +654,102 @@ impl Ui {
         state: &mut DeviceRackState,
         actions: &mut Vec<DeviceRackAction>,
     ) -> DeviceCardRects {
-        let palette = self.theme().palette;
+        let theme = self.theme().clone();
+        let palette = theme.palette;
+        let dark = theme.is_dark();
+        let card_r = theme.radius(10.0);
+        let pill_r = theme.radius(4.5);
         let card_id = view.rack.keyed(card.key.0);
+        let is_alert = matches!(card.kind, DeviceKindView::Plugin(ref s) if s.is_alert());
+
+        let category_accent = match &card.kind {
+            DeviceKindView::Plugin(PluginStatusView::Crashed { .. }) => palette.accent_record,
+            DeviceKindView::Plugin(PluginStatusView::Missing { .. }) => palette.state_warn,
+            DeviceKindView::Plugin(_) => palette.accent_info,
+            DeviceKindView::Rack => palette.accent_modulation,
+            DeviceKindView::Suite => view.color.mix(palette.accent_selection, 0.25),
+            DeviceKindView::Builtin => view.color,
+        };
+        let accent_bar_color = if card.enabled {
+            category_accent
+        } else {
+            category_accent.with_alpha(0.32)
+        };
         let border = if card.selected {
             palette.accent_selection
-        } else if matches!(card.kind, DeviceKindView::Plugin(ref s) if s.is_alert()) {
+        } else if is_alert {
             palette.accent_record
         } else {
-            palette.border_subtle
+            palette
+                .border_subtle
+                .with_alpha(if dark { 0.58 } else { 0.72 })
         };
 
-        self.scene().push(Command::Rect {
-            rect,
-            radius: RADIUS_PANEL,
-            color: palette.surface_panel,
-        });
-        self.scene().push(Command::Outline {
-            rect,
-            radius: RADIUS_PANEL,
-            width: if card.selected { 1.5 } else { 1.0 },
-            color: border,
-        });
+        // Sleek floating hardware module card (10px radius, ambient shadow, craft-aware surface).
+        {
+            let scene = self.scene();
+            scene.push(Command::Shadow {
+                rect,
+                radius: card_r,
+                blur: if dark { 14.0 } else { 10.0 },
+                spread: 0.0,
+                offset: Point::new(0.0, if dark { 3.0 } else { 2.0 }),
+                color: palette.shadow.with_alpha(if dark { 0.44 } else { 0.08 }),
+            });
+            if card.selected || is_alert {
+                let halo = if is_alert {
+                    palette.accent_record
+                } else {
+                    palette.accent_selection
+                };
+                scene.push(Command::Shadow {
+                    rect,
+                    radius: card_r,
+                    blur: 6.0,
+                    spread: 0.5,
+                    offset: Point::new(0.0, 0.0),
+                    color: halo.with_alpha(if dark { 0.28 } else { 0.14 }),
+                });
+            }
+            let (surf_top, surf_bot) = match theme.craft {
+                ControlCraft::SeaGlass => (
+                    palette.surface_panel.with_alpha(0.93),
+                    palette
+                        .surface_panel
+                        .mix(palette.shell_inset, 0.14)
+                        .with_alpha(0.91),
+                ),
+                ControlCraft::MoonlitGlass => (
+                    palette.surface_panel.with_alpha(0.97),
+                    palette
+                        .surface_panel
+                        .mix(palette.shell_inset, 0.18)
+                        .with_alpha(0.95),
+                ),
+                _ => (
+                    palette.surface_panel,
+                    palette.surface_panel.mix(palette.shell_inset, 0.10),
+                ),
+            };
+            scene.push(Command::Gradient {
+                rect,
+                radius: card_r,
+                top: surf_top,
+                bottom: surf_bot,
+            });
+            if rect.width > card_r * 2.0 + 4.0 {
+                scene.push(Command::Rect {
+                    rect: Rect::new(
+                        rect.x + card_r,
+                        rect.y + 0.5,
+                        rect.width - card_r * 2.0,
+                        1.0,
+                    ),
+                    radius: 0.0,
+                    color: palette.highlight.with_alpha(if dark { 0.10 } else { 0.72 }),
+                });
+            }
+        }
 
         let compact_card = rect.height < 180.0;
         let header_h = if compact_card { 24.0 } else { CARD_HEADER };
@@ -729,30 +805,90 @@ impl Ui {
             });
         }
 
-        self.scene().push(Command::Rect {
-            rect: header,
-            radius: RADIUS_PANEL,
-            color: if card.selected {
-                palette.surface_raised
+        // Subtle tinted header band + 2.5px category-colored top edge bar.
+        {
+            let scene = self.scene();
+            let head_bg = if card.selected {
+                palette
+                    .surface_raised
+                    .mix(category_accent, if dark { 0.08 } else { 0.05 })
             } else {
-                palette.shell_inset
-            },
-        });
-        self.scene().push(Command::Rect {
-            rect: Rect::new(rect.x, header.bottom() - 1.0, rect.width, 1.0),
-            radius: 0.0,
-            color: palette.border_subtle,
-        });
+                palette
+                    .shell_inset
+                    .with_alpha(if dark { 0.55 } else { 0.45 })
+            };
+            scene.push(Command::Rect {
+                rect: Rect::new(
+                    header.x + 1.0,
+                    header.y + 1.0,
+                    (header.width - 2.0).max(0.0),
+                    (header.height - 1.0).max(0.0),
+                ),
+                radius: (card_r - 1.0).max(2.0),
+                color: head_bg,
+            });
+            let bar_inset = (card_r * 0.85).min(rect.width * 0.16);
+            let bar_w = (rect.width - bar_inset * 2.0).max(6.0);
+            scene.push(Command::Rect {
+                rect: Rect::new(rect.x + bar_inset, rect.y + 1.5, bar_w, 2.5),
+                radius: 1.25,
+                color: accent_bar_color,
+            });
+            scene.push(Command::Rect {
+                rect: Rect::new(
+                    rect.x + 1.0,
+                    header.bottom() - 1.0,
+                    (rect.width - 2.0).max(0.0),
+                    1.0,
+                ),
+                radius: 0.0,
+                color: palette.border_subtle.with_alpha(0.55),
+            });
 
-        self.scene().push(Command::Circle {
-            center: power_rect.center(),
-            radius: 4.0,
-            color: if card.enabled {
-                palette.accent_selection
+            // Tactile power bypass LED switch (recessed socket + glowing emerald core).
+            let led_c = power_rect.center();
+            scene.push(Command::Circle {
+                center: led_c,
+                radius: 5.5,
+                color: palette
+                    .shell_inset
+                    .mix(palette.shadow, if dark { 0.35 } else { 0.08 }),
+            });
+            scene.push(Command::Outline {
+                rect: Rect::new(led_c.x - 5.5, led_c.y - 5.5, 11.0, 11.0),
+                radius: 5.5,
+                width: 1.0,
+                color: palette.border_subtle.with_alpha(0.65),
+            });
+            if card.enabled {
+                scene.push(Command::Shadow {
+                    rect: Rect::new(led_c.x - 3.5, led_c.y - 3.5, 7.0, 7.0),
+                    radius: 3.5,
+                    blur: 5.0,
+                    spread: 0.5,
+                    offset: Point::new(0.0, 0.0),
+                    color: palette
+                        .accent_run
+                        .with_alpha(if dark { 0.62 } else { 0.38 }),
+                });
+                scene.push(Command::Circle {
+                    center: led_c,
+                    radius: 3.5,
+                    color: palette.accent_run,
+                });
+                scene.push(Command::Circle {
+                    center: Point::new(led_c.x - 0.8, led_c.y - 0.9),
+                    radius: 1.1,
+                    color: palette.highlight.with_alpha(0.65),
+                });
             } else {
-                palette.text_disabled
-            },
-        });
+                scene.push(Command::Circle {
+                    center: led_c,
+                    radius: 3.2,
+                    color: palette.text_disabled.with_alpha(0.55),
+                });
+            }
+        }
 
         self.label(
             title_area,
@@ -767,28 +903,33 @@ impl Ui {
         );
 
         let peek_pill = inset(peek_rect, 1.0, if compact_card { 3.0 } else { 5.0 });
-        self.scene().push(Command::Rect {
-            rect: peek_pill,
-            radius: RADIUS_MARK,
-            color: if peek_hit.hovered {
-                palette.surface_hover
-            } else {
-                palette.surface_panel
-            },
-        });
-        self.scene().push(Command::Outline {
-            rect: peek_pill,
-            radius: RADIUS_MARK,
-            width: 1.0,
-            color: palette.border_subtle,
-        });
+        tactile_pill(
+            self.scene(),
+            peek_pill,
+            pill_r,
+            false,
+            if peek_hit.hovered { 0.75 } else { 0.0 },
+            &theme,
+        );
         self.label(
             peek_pill,
             "Peek",
-            TEXT_10,
-            palette.text_secondary,
+            TEXT_10.medium(),
+            if peek_hit.hovered {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            },
             Align::Center,
         );
+
+        // Card outer border drawn after header fill for crisp rounded rim.
+        self.scene().push(Command::Outline {
+            rect,
+            radius: card_r,
+            width: if card.selected { 1.5 } else { 1.0 },
+            color: border,
+        });
 
         if card.collapsed {
             return DeviceCardRects {
@@ -884,14 +1025,14 @@ impl Ui {
                 };
                 self.scene().push(Command::Rect {
                     rect: badge,
-                    radius: RADIUS_MARK,
-                    color: rev_color.with_alpha(0.16),
+                    radius: pill_r,
+                    color: rev_color.with_alpha(0.14),
                 });
                 self.scene().push(Command::Outline {
                     rect: badge,
-                    radius: RADIUS_MARK,
+                    radius: pill_r,
                     width: 1.0,
-                    color: rev_color,
+                    color: rev_color.with_alpha(0.65),
                 });
                 self.label(badge, &text, TEXT_10.mono(), rev_color, Align::Center);
                 if rev.is_dirty() && self.interact(rev_id, badge).clicked {
@@ -904,22 +1045,56 @@ impl Ui {
             }
         }
         let preset_avail = (right_edge - meta_x).max(0.0);
-        if preset_avail >= 68.0 {
-            let load_r = Rect::new(right_edge - 32.0, meta.y, 32.0, meta.height);
-            let save_r = Rect::new(load_r.x - 34.0, meta.y, 32.0, meta.height);
-            if self
-                .action_button(card_id.child(6), save_r, "Save", ButtonKind::Plain, true)
-                .clicked
-            {
+        if preset_avail >= 72.0 {
+            let load_r = Rect::new(right_edge - 34.0, meta.y, 34.0, meta.height);
+            let save_r = Rect::new(load_r.x - 37.0, meta.y, 34.0, meta.height);
+            let save_hit = self.interact(card_id.child(6), save_r);
+            tactile_pill(
+                self.scene(),
+                save_r,
+                pill_r,
+                false,
+                if save_hit.hovered { 0.75 } else { 0.0 },
+                &theme,
+            );
+            self.label(
+                inset(save_r, 2.0, 0.0),
+                "Save",
+                TEXT_10.medium(),
+                if save_hit.hovered {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                },
+                Align::Center,
+            );
+            if save_hit.clicked {
                 actions.push(DeviceRackAction::SavePreset {
                     device: card.key,
                     epoch: view.epoch,
                 });
             }
-            if self
-                .action_button(card_id.child(7), load_r, "Load", ButtonKind::Plain, true)
-                .clicked
-            {
+            let load_hit = self.interact(card_id.child(7), load_r);
+            tactile_pill(
+                self.scene(),
+                load_r,
+                pill_r,
+                false,
+                if load_hit.hovered { 0.75 } else { 0.0 },
+                &theme,
+            );
+            self.label(
+                inset(load_r, 2.0, 0.0),
+                "Load",
+                TEXT_10.medium(),
+                if load_hit.hovered {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                },
+                Align::Center,
+            );
+            if load_hit.clicked {
                 actions.push(DeviceRackAction::LoadPreset {
                     device: card.key,
                     epoch: view.epoch,
@@ -927,6 +1102,33 @@ impl Ui {
             }
         }
 
+        let controls_well = inset(
+            controls_area,
+            (SPACE_2 - 2.0).max(2.0),
+            if compact_card { 1.0 } else { 3.0 },
+        );
+        if controls_well.width >= 20.0 && controls_well.height >= 20.0 {
+            let well_r = theme.radius(7.0);
+            let scene = self.scene();
+            scene.push(Command::Gradient {
+                rect: controls_well,
+                radius: well_r,
+                top: palette
+                    .shell_inset
+                    .mix(palette.shadow, if dark { 0.22 } else { 0.03 }),
+                bottom: palette
+                    .shell_inset
+                    .with_alpha(if dark { 0.72 } else { 0.65 }),
+            });
+            scene.push(Command::Outline {
+                rect: controls_well,
+                radius: well_r,
+                width: 1.0,
+                color: palette
+                    .border_subtle
+                    .with_alpha(if dark { 0.42 } else { 0.52 }),
+            });
+        }
         let controls_body = inset(
             controls_area,
             SPACE_2,
@@ -1118,7 +1320,8 @@ impl Ui {
         if rect.width <= 40.0 || rect.height <= 40.0 {
             return None;
         }
-        let palette = self.theme().palette;
+        let theme = self.theme().clone();
+        let palette = theme.palette;
         let panel_w = 340.0_f32.min(rect.width - 16.0).max(160.0);
         let panel_h = (rect.height - 12.0).max(100.0);
         let panel = Rect::new(
@@ -1127,17 +1330,7 @@ impl Ui {
             panel_w,
             panel_h,
         );
-        self.scene().push(Command::Rect {
-            rect: panel,
-            radius: RADIUS_PANEL,
-            color: palette.surface_panel,
-        });
-        self.scene().push(Command::Outline {
-            rect: panel,
-            radius: RADIUS_PANEL,
-            width: 1.0,
-            color: palette.accent_selection,
-        });
+        frosted_surface(self.scene(), panel, theme.radius(12.0), &theme, false);
 
         let root = WidgetId::new("devices.chooser");
         let inner = inset(panel, SPACE_2, SPACE_2);
