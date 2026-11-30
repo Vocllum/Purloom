@@ -690,63 +690,94 @@ impl WorkbenchPaneHost<'_> {
                     let enabled = selected_card.is_some_and(|c| c.enabled);
                     let has_presets = selected_card.is_some_and(|c| !c.presets.is_empty());
                     let is_suite = selected_card.is_some_and(|c| c.can_edit);
-                    let buttons: [(&str, f32, ButtonKind, bool, DeviceAction); 7] = [
-                        (
-                            "Bypass",
-                            54.0,
-                            if enabled {
+                    struct DeviceBarButton {
+                        label: &'static str,
+                        icon: Option<Icon>,
+                        width: f32,
+                        kind: ButtonKind,
+                        active: bool,
+                        action: DeviceAction,
+                    }
+                    let buttons = [
+                        DeviceBarButton {
+                            label: "Bypass",
+                            icon: None,
+                            width: 58.0,
+                            kind: if enabled {
                                 ButtonKind::Plain
                             } else {
                                 ButtonKind::Selected
                             },
-                            true,
-                            DeviceAction::Bypass,
-                        ),
-                        ("<", 24.0, ButtonKind::Plain, true, DeviceAction::MoveLeft),
-                        (">", 24.0, ButtonKind::Plain, true, DeviceAction::MoveRight),
-                        (
-                            "Duplicate",
-                            68.0,
-                            ButtonKind::Plain,
-                            true,
-                            DeviceAction::Duplicate,
-                        ),
-                        (
-                            "Save Suite",
-                            74.0,
-                            ButtonKind::Plain,
-                            is_suite,
-                            DeviceAction::SaveSuite,
-                        ),
-                        (
-                            "Remove",
-                            60.0,
-                            ButtonKind::Plain,
-                            true,
-                            DeviceAction::Remove,
-                        ),
-                        (
-                            "Preset",
-                            54.0,
-                            ButtonKind::Plain,
-                            has_presets,
-                            DeviceAction::Preset(0),
-                        ),
+                            active: true,
+                            action: DeviceAction::Bypass,
+                        },
+                        DeviceBarButton {
+                            label: "",
+                            icon: Some(Icon::ChevronLeft),
+                            width: 26.0,
+                            kind: ButtonKind::Plain,
+                            active: true,
+                            action: DeviceAction::MoveLeft,
+                        },
+                        DeviceBarButton {
+                            label: "",
+                            icon: Some(Icon::ChevronRight),
+                            width: 26.0,
+                            kind: ButtonKind::Plain,
+                            active: true,
+                            action: DeviceAction::MoveRight,
+                        },
+                        DeviceBarButton {
+                            label: "Duplicate",
+                            icon: None,
+                            width: 74.0,
+                            kind: ButtonKind::Plain,
+                            active: true,
+                            action: DeviceAction::Duplicate,
+                        },
+                        DeviceBarButton {
+                            label: "Save Suite",
+                            icon: None,
+                            width: 82.0,
+                            kind: ButtonKind::Plain,
+                            active: is_suite,
+                            action: DeviceAction::SaveSuite,
+                        },
+                        DeviceBarButton {
+                            label: "Remove",
+                            icon: None,
+                            width: 66.0,
+                            kind: ButtonKind::Plain,
+                            active: true,
+                            action: DeviceAction::Remove,
+                        },
+                        DeviceBarButton {
+                            label: "Preset",
+                            icon: None,
+                            width: 58.0,
+                            kind: ButtonKind::Plain,
+                            active: has_presets,
+                            action: DeviceAction::Preset(0),
+                        },
                     ];
-                    for (idx, (lbl, w, kind, active, act)) in buttons.into_iter().enumerate() {
-                        if cursor.width < w {
+                    for (idx, btn) in buttons.into_iter().enumerate() {
+                        if cursor.width < btn.width {
                             break;
                         }
-                        let (slot, rest) = split_left(cursor, w);
-                        let reply = ui.action_button(
-                            DETAIL_BAR_ROOT.child(20 + idx as u64),
-                            slot,
-                            lbl,
-                            kind,
-                            active,
-                        );
-                        if reply.clicked && active {
-                            self.actions.device_actions.push(act);
+                        let (slot, rest) = split_left(cursor, btn.width);
+                        let reply = if let Some(ic) = btn.icon {
+                            ui.icon_button(DETAIL_BAR_ROOT.child(20 + idx as u64), slot, ic)
+                        } else {
+                            ui.action_button(
+                                DETAIL_BAR_ROOT.child(20 + idx as u64),
+                                slot,
+                                btn.label,
+                                btn.kind,
+                                btn.active,
+                            )
+                        };
+                        if reply.clicked && btn.active {
+                            self.actions.device_actions.push(btn.action);
                         }
                         let (_, after) = split_left(rest, SPACE_1);
                         cursor = after;
@@ -927,7 +958,7 @@ impl WorkbenchPaneHost<'_> {
                     let (hdr_r, rem) = split_top(rest, 18.0);
                     ui.label(hdr_r, "INPUT", TEXT_10.medium(), p.text_muted, Align::Start);
                     let (dev_r, rem) = split_top(rem, 26.0);
-                    let (refresh_r, dev_slot) = split_right(dev_r, 58.0);
+                    let (refresh_r, dev_slot) = split_right(dev_r, 64.0);
                     let (_, dev_drop_r) = split_right(dev_slot, SPACE_1);
                     if let Some(choice) = ui.dropdown(
                         INSPECTOR_ROOT.child(20),

@@ -41,25 +41,29 @@ const CALLBACK_FRAMES: usize = 512;
 const CALLBACK_SECONDS: f64 = CALLBACK_FRAMES as f64 / SAMPLE_RATE as f64;
 const CALLBACK_NS: u64 = 10_666_667;
 
-struct TempDir(PathBuf);
+struct TempDir {
+    root: PathBuf,
+    project: PathBuf,
+}
 
 impl TempDir {
     fn new(label: &str) -> Self {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
+        let root = std::env::temp_dir().join(format!(
             "purloom-r6-dia-proofs-{label}-{}-{}",
             std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp proof studio directory");
-        Self(path)
+        let project = root.join("Midnight_Tide");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&project).expect("create temp proof studio directory");
+        Self { root, project }
     }
 }
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -173,7 +177,7 @@ fn build_rich_studio_fixture(tag: &str, stage_ghost_proposal: bool) -> RichStudi
     let mut studio = Studio::from_project(
         Project::new(),
         BTreeMap::new(),
-        temp.0.clone(),
+        temp.project.clone(),
         Services::headless(),
     );
 
@@ -550,7 +554,8 @@ fn build_rich_studio_fixture(tag: &str, stage_ghost_proposal: bool) -> RichStudi
 
     // 2 bars @ 120 BPM = 4.0s = 192_000 frames placed cleanly on Bars 3..5 (non-overlapping with Take Lanes on Bars 1..3).
     let vocal_frames = SAMPLE_RATE as usize * 4;
-    let vocal_asset = import_synthesized_wav(&mut studio, &temp.0, "Vocal_Lead", vocal_frames, 0.3);
+    let vocal_asset =
+        import_synthesized_wav(&mut studio, &temp.project, "Vocal_Lead", vocal_frames, 0.3);
     let vocal_audio_clip = ClipId(
         studio
             .commit(Command::AddClip {
@@ -617,7 +622,7 @@ fn build_rich_studio_fixture(tag: &str, stage_ghost_proposal: bool) -> RichStudi
     // Real 3-pass vocal take lanes with active swipe-comp segments across Bars 1..3!
     let takes_frames = SAMPLE_RATE as usize * 12;
     let takes_asset =
-        import_synthesized_wav(&mut studio, &temp.0, "Vocal_Takes", takes_frames, 1.9);
+        import_synthesized_wav(&mut studio, &temp.project, "Vocal_Takes", takes_frames, 1.9);
     let take_report = studio
         .split_recording_into_take_lanes(vocal_track, takes_asset, Tick(0), Tick(BAR * 2), BAR * 6)
         .expect("split vocal recording into 3 take lanes");
@@ -852,7 +857,7 @@ fn build_rich_studio_fixture(tag: &str, stage_ghost_proposal: bool) -> RichStudi
 
     // Persist to project.purloom and reopen via Studio::open_folder so every audio asset is verified
     // on disk (AssetStatus::Ok) and waveform pyramids decode cleanly.
-    let project_file = temp.0.join("project.purloom");
+    let project_file = temp.project.join("project.purloom");
     studio
         .project()
         .save_atomic(&project_file)
@@ -861,7 +866,8 @@ fn build_rich_studio_fixture(tag: &str, stage_ghost_proposal: bool) -> RichStudi
     let devices = Devices::default();
     let mut services = Services::headless();
     services.playback = Some(sim_playback_factory(SAMPLE_RATE, &devices));
-    let mut studio = Studio::open_folder(&temp.0, services).expect("reopen rich proof project");
+    let mut studio =
+        Studio::open_folder(&temp.project, services).expect("reopen rich proof project");
     assert!(
         studio
             .statuses()

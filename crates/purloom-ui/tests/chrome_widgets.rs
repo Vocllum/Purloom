@@ -1,8 +1,8 @@
 mod chrome_rig;
 
 use chrome_rig::{at, press, Rig};
-use purloom_gfx::{Command, Rect};
-use purloom_ui::theme::{ACCENT_PRIMARY, ACCENT_SELECTION, TEXT_13};
+use purloom_gfx::{Color, Command, PathVerb, Rect};
+use purloom_ui::theme::{ACCENT_PRIMARY, ACCENT_SELECTION, TEXT_13, TEXT_ON_PRIMARY, TEXT_PRIMARY};
 use purloom_ui::{
     frame_chunks, ButtonKind, Event, Icon, Key, Modifiers, TextField, TextSystem, Ui, WidgetId,
 };
@@ -189,39 +189,72 @@ fn a_disabled_action_button_cannot_be_pressed_and_a_primary_one_is_lit() {
     let (_, plain) = rig.frame(&[], |ui| {
         ui.action_button(ID, rect, "Export", ButtonKind::Plain, true)
     });
-    let top = |scene: &purloom_gfx::Scene| {
+    let gradient = |scene: &purloom_gfx::Scene| {
         scene.commands().iter().find_map(|command| match command {
-            Command::Gradient { top, .. } => Some(*top),
+            Command::Gradient { top, bottom, .. } => Some((*top, *bottom)),
             _ => None,
         })
     };
-    let (lit_top, plain_top) = (top(&lit).unwrap(), top(&plain).unwrap());
+    let luma = |color: Color| 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+    let ((lit_top, lit_bottom), (plain_top, _)) =
+        (gradient(&lit).unwrap(), gradient(&plain).unwrap());
     assert_ne!(lit_top, plain_top);
-    assert!(lit_top.r > lit_top.g && lit_top.r > lit_top.b);
     let near = |a: f32, b: f32| (a - b).abs() < 0.2;
-    assert!(near(lit_top.r, ACCENT_PRIMARY.r));
+    assert!(
+        near(lit_bottom.r, ACCENT_PRIMARY.r)
+            && near(lit_bottom.g, ACCENT_PRIMARY.g)
+            && near(lit_bottom.b, ACCENT_PRIMARY.b)
+    );
+    assert!(
+        near(lit_top.r, ACCENT_PRIMARY.r)
+            && near(lit_top.g, ACCENT_PRIMARY.g)
+            && near(lit_top.b, ACCENT_PRIMARY.b)
+    );
+    assert!((luma(plain_top) - luma(lit_top)).abs() > 0.5);
+    assert!(lit.commands().iter().any(
+        |command| matches!(command, Command::Mask { color, .. } if *color == TEXT_ON_PRIMARY)
+    ));
+    assert!(plain
+        .commands()
+        .iter()
+        .any(|command| matches!(command, Command::Mask { color, .. } if *color == TEXT_PRIMARY)));
 }
 
 #[test]
 fn a_selected_button_takes_the_selection_colour_and_a_primary_one_the_primary_colour() {
     let mut rig = Rig::new();
     let rect = Rect::new(50.0, 50.0, 120.0, 32.0);
-    let mut top_of = |kind: ButtonKind| {
+    let mut gradient_of = |kind: ButtonKind| {
         let (_, scene) = rig.frame(&[], |ui| ui.action_button(ID, rect, "Tab", kind, true));
         scene
             .commands()
             .iter()
             .find_map(|command| match command {
-                Command::Gradient { top, .. } => Some(*top),
+                Command::Gradient { top, bottom, .. } => Some((*top, *bottom)),
                 _ => None,
             })
             .unwrap()
     };
-    let (primary, selected) = (top_of(ButtonKind::Primary), top_of(ButtonKind::Selected));
+    let ((primary_top, primary_bottom), (selected_top, selected_bottom)) = (
+        gradient_of(ButtonKind::Primary),
+        gradient_of(ButtonKind::Selected),
+    );
     let near = |a: f32, b: f32| (a - b).abs() < 0.2;
-    assert!(near(primary.r, ACCENT_PRIMARY.r) && near(primary.g, ACCENT_PRIMARY.g));
-    assert!(near(selected.b, ACCENT_SELECTION.b) && near(selected.g, ACCENT_SELECTION.g));
-    assert!(selected.b > selected.r && primary.r > primary.b);
+    assert_eq!(primary_bottom, ACCENT_PRIMARY);
+    assert_eq!(selected_bottom, ACCENT_SELECTION);
+    assert!(
+        near(primary_top.r, ACCENT_PRIMARY.r)
+            && near(primary_top.g, ACCENT_PRIMARY.g)
+            && near(primary_top.b, ACCENT_PRIMARY.b)
+    );
+    assert!(
+        near(selected_top.r, ACCENT_SELECTION.r)
+            && near(selected_top.g, ACCENT_SELECTION.g)
+            && near(selected_top.b, ACCENT_SELECTION.b)
+    );
+    assert_ne!(primary_top, selected_top);
+    assert!(selected_top.b > selected_top.r + 0.4);
+    assert!(primary_top.b < selected_top.b - 0.5);
 }
 
 #[test]
@@ -234,7 +267,7 @@ fn a_progress_bar_fills_from_the_left_and_a_sweep_moves_with_the_clock() {
             .commands()
             .iter()
             .filter_map(|command| match command {
-                Command::Rect { rect, .. } => Some(*rect),
+                Command::Rect { rect, .. } | Command::Gradient { rect, .. } => Some(*rect),
                 _ => None,
             })
             .collect();
@@ -334,21 +367,50 @@ fn a_lit_icon_button_differs_from_a_plain_one_and_a_disabled_tile_takes_no_click
         ui.icon_toggle(ID, rect, Icon::Loop, false);
     });
     assert_ne!(gradient(&on), gradient(&off));
+    let mut drawn = Vec::new();
     for icon in [Icon::Undo, Icon::Redo, Icon::Loop] {
         let (_, scene) = rig.frame(&[], |ui| {
             ui.icon_button(ID, rect, icon);
         });
-        let arcs = scene
+        let paths: Vec<_> = scene
             .commands()
             .iter()
-            .filter(|c| matches!(c, Command::Arc { .. }))
-            .count();
-        let heads = scene
-            .commands()
+            .filter(|c| matches!(c, Command::Path { .. }))
+            .cloned()
+            .collect();
+        let [Command::Path {
+            path,
+            fill: None,
+            stroke: Some(style),
+        }] = paths.as_slice()
+        else {
+            panic!("{icon:?}: expected a stroked vector path, got {paths:?}");
+        };
+        assert_eq!(style.color, TEXT_PRIMARY, "{icon:?}");
+        let bounds = paths[0].bounds(1.0).expect("icon path bounds");
+        assert!(
+            bounds.x >= rect.x
+                && bounds.y >= rect.y
+                && bounds.right() <= rect.right()
+                && bounds.bottom() <= rect.bottom(),
+            "{icon:?}: {bounds:?} outside {rect:?}"
+        );
+        let curves = path
+            .verbs()
             .iter()
-            .filter(|c| matches!(c, Command::Polygon { .. }))
+            .filter(|verb| matches!(verb, PathVerb::QuadTo(..) | PathVerb::CubicTo(..)))
             .count();
-        assert_eq!((arcs, heads), (1, 1), "{icon:?}");
+        let segments = path
+            .verbs()
+            .iter()
+            .filter(|verb| matches!(verb, PathVerb::LineTo(..)))
+            .count();
+        assert!(
+            curves >= 1 && segments >= 2,
+            "{icon:?}: ({curves}, {segments})"
+        );
+        assert!(!drawn.contains(&paths), "{icon:?} duplicates another icon");
+        drawn.push(paths);
     }
     let draw = |ui: &mut Ui| ui.icon_disabled(rect, Icon::Play);
     rig.idle(draw);

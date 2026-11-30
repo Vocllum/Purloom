@@ -1909,7 +1909,7 @@ impl Ui {
         let ops: [(&str, f32, bool, PianoRollAction); 6] = [
             (
                 "Arp",
-                36.0,
+                42.0,
                 false,
                 PianoRollAction::Arpeggiate {
                     step_ticks: 240,
@@ -1919,7 +1919,7 @@ impl Ui {
             ),
             (
                 "Ramp",
-                40.0,
+                48.0,
                 false,
                 PianoRollAction::VelocityRamp {
                     start_vel: 48,
@@ -1929,13 +1929,13 @@ impl Ui {
             ),
             (
                 "Legato",
-                46.0,
+                54.0,
                 false,
                 PianoRollAction::Legato { gap_ticks: 0 },
             ),
             (
                 "Scale",
-                42.0,
+                48.0,
                 false,
                 PianoRollAction::ScaleLockTranspose {
                     root_pitch_class: view.scale.map_or(0, |s| s.root),
@@ -1945,7 +1945,7 @@ impl Ui {
             ),
             (
                 "Human",
-                56.0,
+                64.0,
                 true,
                 PianoRollAction::Humanize {
                     timing_jitter_ticks: 20,
@@ -1954,7 +1954,7 @@ impl Ui {
             ),
             (
                 "Quant",
-                46.0,
+                52.0,
                 false,
                 PianoRollAction::Quantize {
                     grid_ticks: 240,

@@ -1613,7 +1613,7 @@ pub(super) fn draw_channel_strip(
     );
 
     let badge_label = if strip.frozen {
-        "FROZEN".to_owned()
+        "FRZ".to_owned()
     } else if strip.kind.is_group() && strip.folded && strip.child_count > 0 {
         format!("G+{}", strip.child_count)
     } else {

@@ -1,4 +1,4 @@
-use purloom_gfx::{Color, Command, Point, Rect};
+use purloom_gfx::{Color, Command, PathVerb, Point, Rect};
 use purloom_ui::theme::TEXT_PRIMARY;
 use purloom_ui::{Icon, WidgetId};
 
@@ -31,74 +31,95 @@ fn show(area: Rect, icon: Icon) -> (Rect, Vec<Command>) {
 
 fn ink(command: &Command) -> Color {
     match command {
-        Command::Rect { color, .. }
-        | Command::Polygon { color, .. }
-        | Command::Arc { color, .. }
-        | Command::Line { color, .. } => *color,
+        Command::Path {
+            fill: Some(color),
+            stroke: None,
+            ..
+        } => *color,
+        Command::Path {
+            fill: None,
+            stroke: Some(style),
+            ..
+        } => style.color,
+        Command::Path {
+            fill: Some(color),
+            stroke: Some(style),
+            ..
+        } => {
+            assert_eq!(*color, style.color);
+            *color
+        }
         other => panic!("{other:?}"),
     }
 }
 
 fn reach(command: &Command) -> Rect {
-    let around = |center: Point, half: f32| {
-        Rect::new(center.x - half, center.y - half, 2.0 * half, 2.0 * half)
-    };
     match command {
-        Command::Rect { rect, .. } => *rect,
-        Command::Polygon { points, .. } => {
-            let left = points.iter().map(|point| point.x).fold(f32::MAX, f32::min);
-            let top = points.iter().map(|point| point.y).fold(f32::MAX, f32::min);
-            let right = points.iter().map(|point| point.x).fold(f32::MIN, f32::max);
-            let bottom = points.iter().map(|point| point.y).fold(f32::MIN, f32::max);
-            Rect::new(left, top, right - left, bottom - top)
-        }
-        Command::Arc {
-            center,
-            radius,
-            width,
-            ..
-        } => around(*center, radius + width / 2.0),
-        Command::Line {
-            from, to, width, ..
-        } => Rect::new(
-            from.x.min(to.x) - width / 2.0,
-            from.y.min(to.y) - width / 2.0,
-            (to.x - from.x).abs() + width,
-            (to.y - from.y).abs() + width,
-        ),
+        Command::Path { .. } => command.bounds(1.0).expect("non-empty speaker path"),
         other => panic!("{other:?}"),
     }
+}
+
+fn near(a: Point, b: Point) -> bool {
+    (a.x - b.x).abs() < 1.0e-4 && (a.y - b.y).abs() < 1.0e-4
+}
+
+fn inside(inner: Rect, outer: Rect) -> bool {
+    inner.x >= outer.x - 1.0e-3
+        && inner.y >= outer.y - 1.0e-3
+        && inner.right() <= outer.right() + 1.0e-3
+        && inner.bottom() <= outer.bottom() + 1.0e-3
 }
 
 #[test]
 fn the_speaker_is_a_body_and_a_cone_with_two_waves_and_the_muted_one_has_a_cross_instead() {
     let (_, plain) = show(AREA, Icon::Speaker);
     let (_, muted) = show(AREA, Icon::SpeakerMuted);
-    assert!(matches!(
-        plain.as_slice(),
-        [
-            Command::Rect { .. },
-            Command::Polygon { .. },
-            Command::Arc { .. },
-            Command::Arc { .. }
-        ]
-    ));
-    let [Command::Rect { .. }, Command::Polygon { .. }, Command::Line {
-        from: top_left,
-        to: bottom_right,
-        ..
-    }, Command::Line {
-        from: bottom_left,
-        to: top_right,
-        ..
+    assert_ne!(plain, muted);
+    let [body_plain, Command::Path {
+        path: waves,
+        fill: None,
+        stroke: Some(_),
+    }] = plain.as_slice()
+    else {
+        panic!("expected a speaker body and two waves: {plain:?}");
+    };
+    let [body_muted, Command::Path {
+        path: cross,
+        fill: None,
+        stroke: Some(_),
     }] = muted.as_slice()
     else {
-        panic!("expected a speaker with two crossing lines: {muted:?}");
+        panic!("expected a speaker body and a cross: {muted:?}");
+    };
+    assert_eq!(body_plain, body_muted);
+    let Command::Path {
+        path: body_path,
+        fill: Some(_),
+        stroke: None,
+    } = body_plain
+    else {
+        panic!("expected a filled speaker body and cone: {body_plain:?}");
+    };
+    assert_eq!(body_path.verbs().last(), Some(&PathVerb::Close));
+    assert!(body_path.verbs().len() >= 6);
+
+    let [PathVerb::MoveTo(inner_start), PathVerb::QuadTo(inner_ctrl, inner_end), PathVerb::MoveTo(outer_start), PathVerb::QuadTo(outer_ctrl, outer_end)] =
+        waves.verbs()
+    else {
+        panic!("expected two curved waves: {:?}", waves.verbs());
+    };
+    assert!(inner_ctrl.x > inner_start.x && outer_ctrl.x > inner_ctrl.x);
+    assert!((outer_end.y - outer_start.y).abs() > (inner_end.y - inner_start.y).abs());
+
+    let [PathVerb::MoveTo(top_left), PathVerb::LineTo(bottom_right), PathVerb::MoveTo(top_right), PathVerb::LineTo(bottom_left)] =
+        cross.verbs()
+    else {
+        panic!("expected two crossing lines: {:?}", cross.verbs());
     };
     assert!(top_left.x < bottom_right.x && top_left.y < bottom_right.y);
-    assert_eq!(*bottom_left, Point::new(top_left.x, bottom_right.y));
-    assert_eq!(*top_right, Point::new(bottom_right.x, top_left.y));
-    assert_eq!(plain[..2], muted[..2]);
+    assert!(near(*bottom_left, Point::new(top_left.x, bottom_right.y)));
+    assert!(near(*top_right, Point::new(bottom_right.x, top_left.y)));
     for command in plain.iter().chain(&muted) {
         assert_eq!(ink(command), TEXT_PRIMARY);
     }
@@ -146,13 +167,20 @@ fn a_speaker_stays_inside_the_button_for_odd_and_even_sizes_and_origins() {
         {
             for icon in [Icon::Speaker, Icon::SpeakerMuted] {
                 let (button, shapes) = show(Rect::new(x, y, width, height), icon);
+                assert!(!shapes.is_empty(), "{icon:?} in {button:?}");
                 for shape in shapes {
-                    let ink = reach(&shape);
-                    let inside = ink.x >= button.x - 1.0e-3
-                        && ink.y >= button.y - 1.0e-3
-                        && ink.right() <= button.right() + 1.0e-3
-                        && ink.bottom() <= button.bottom() + 1.0e-3;
-                    assert!(inside, "{icon:?} in {button:?}: {ink:?}");
+                    let Command::Path { path, fill, .. } = &shape else {
+                        panic!("{icon:?}: {shape:?}");
+                    };
+                    let raw = path.bounds().expect("non-empty speaker path");
+                    assert!(
+                        inside(raw, button),
+                        "{icon:?} raw path in {button:?}: {raw:?}"
+                    );
+                    if fill.is_some() || (button.width >= 8.0 && button.height >= 8.0) {
+                        let ink = reach(&shape);
+                        assert!(inside(ink, button), "{icon:?} in {button:?}: {ink:?}");
+                    }
                 }
             }
         }

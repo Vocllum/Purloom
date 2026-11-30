@@ -1042,7 +1042,7 @@ impl Ui {
                             if let Some(take) =
                                 track.take_lanes.iter().find(|t| t.lane_id == take_id)
                             {
-                                let aud_w = 34.0_f32.min(lbl.width);
+                                let aud_w = 46.0_f32.min(lbl.width);
                                 let name_r = Rect::new(
                                     lbl.x,
                                     lbl.y,
@@ -2010,7 +2010,7 @@ impl Ui {
                 }
             }
             if !track.take_lanes.is_empty() {
-                let flat_w = 52.0_f32.min((rect.right() - sub_x - 10.0).max(0.0));
+                let flat_w = 58.0_f32.min((rect.right() - sub_x - 10.0).max(0.0));
                 if flat_w >= 36.0 {
                     let flat_r = Rect::new(sub_x, sub_y + 1.0, flat_w, 16.0);
                     if self

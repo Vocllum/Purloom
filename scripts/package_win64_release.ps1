@@ -426,8 +426,33 @@ if ($ZipParent -and -not (Test-Path -LiteralPath $ZipParent)) {
 if (Test-Path -LiteralPath $ZipPath) {
     Remove-Item -LiteralPath $ZipPath -Force
 }
-Compress-Archive -Path (Join-Path $CleanOutDir "*") -DestinationPath $ZipPath -Force
-Assert-True (Test-Path -LiteralPath $ZipPath -PathType Leaf) "Compress-Archive did not produce $ZipPath"
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zipStream = [System.IO.File]::Open($ZipPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+try {
+    $archive = [System.IO.Compression.ZipArchive]::new($zipStream, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+    try {
+        foreach ($item in (Get-ChildItem -LiteralPath $CleanOutDir -File | Sort-Object Name)) {
+            $entry = $archive.CreateEntry($item.Name, [System.IO.Compression.CompressionLevel]::Optimal)
+            $entryStream = $entry.Open()
+            try {
+                $srcStream = [System.IO.File]::Open($item.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                try {
+                    $srcStream.CopyTo($entryStream)
+                } finally {
+                    $srcStream.Dispose()
+                }
+            } finally {
+                $entryStream.Dispose()
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+} finally {
+    $zipStream.Dispose()
+}
+Assert-True (Test-Path -LiteralPath $ZipPath -PathType Leaf) "Zip packaging did not produce $ZipPath"
 
 $ZipInfo = Get-Item -LiteralPath $ZipPath
 $ZipSha = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()

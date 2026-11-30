@@ -5,8 +5,8 @@ use ask_rig::{solid, tap, text_at};
 use chrome_rig::{press, Rig};
 use purloom_gfx::{Command, Point, Rect, Scene};
 use purloom_ui::theme::{
-    BORDER_STRONG, SURFACE_PANEL, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    BORDER_STRONG, RADIUS_CONTROL, SURFACE_PANEL, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use purloom_ui::views::{
     BrowserAction, BrowserAsk, BrowserRow, BrowserState, BrowserView, CommandBarState,
@@ -199,10 +199,11 @@ fn ask_uses_a_fixed_browser_slot_while_the_legacy_search_still_uses_all_the_widt
     let mut fonts = TextSystem::bundled();
     let edge = |rect| Command::Outline {
         rect,
-        radius: 4.0,
+        radius: RADIUS_CONTROL,
         width: 1.0,
         color: BORDER_STRONG,
     };
+    let muted_surface = SURFACE_PANEL.with_alpha(0.85);
     assert!(plain
         .commands()
         .contains(&edge(Rect::new(380.0, 64.0, 248.0, 28.0))));
@@ -210,13 +211,13 @@ fn ask_uses_a_fixed_browser_slot_while_the_legacy_search_still_uses_all_the_widt
     assert!(empty
         .commands()
         .contains(&Command::PushClip(Rect::new(388.0, 64.0, 188.0, 28.0))));
-    assert!(solid(&empty, SURFACE_PANEL).contains(&ASK_BUTTON));
-    assert!(!solid(&plain, SURFACE_PANEL).contains(&ASK_BUTTON));
+    assert!(solid(&empty, muted_surface).contains(&ASK_BUTTON));
+    assert!(!solid(&plain, muted_surface).contains(&ASK_BUTTON));
     assert!(text_at(
         &empty,
         &mut fonts,
         "Ask",
-        TEXT_12.medium(),
+        TEXT_11.medium(),
         TEXT_DISABLED,
         None
     )
@@ -255,7 +256,7 @@ fn ask_uses_a_fixed_browser_slot_while_the_legacy_search_still_uses_all_the_widt
     assert!(browser.draw(&[press(Key::Tab)]).0 .0.is_empty());
     let ((actions, _), typed) = browser.draw(&[Event::Text("warm reverb".to_owned())]);
     assert_eq!(actions, [BrowserAction::Query("warm reverb".to_owned())]);
-    assert!(solid(&typed, SURFACE_PANEL).contains(&ASK_BUTTON));
+    assert!(solid(&typed, muted_surface).contains(&ASK_BUTTON));
     let no_matches = text_at(
         &typed,
         &mut fonts,
@@ -337,12 +338,13 @@ fn an_available_ask_uses_the_raised_button_style() {
         matches!(command, Command::Gradient { rect, .. } if *rect == ASK_BUTTON)
     }));
     assert!(!solid(&scene, SURFACE_PANEL).contains(&ASK_BUTTON));
+    assert!(!solid(&scene, SURFACE_PANEL.with_alpha(0.85)).contains(&ASK_BUTTON));
     let mut fonts = TextSystem::bundled();
     assert!(text_at(
         &scene,
         &mut fonts,
         "Ask",
-        TEXT_12.medium(),
+        TEXT_11.medium(),
         TEXT_PRIMARY,
         None
     )

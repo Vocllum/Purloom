@@ -3,7 +3,7 @@ mod chrome_rig;
 
 use ask_rig::{solid, tap, text_at, visible_masks};
 use chrome_rig::{press, Rig};
-use purloom_gfx::{Color, Command, Point, Rect, Scene};
+use purloom_gfx::{Color, Command, PathVerb, Point, Rect, Scene};
 use purloom_ui::theme::{
     ACCENT_SELECTION, MODAL_SCRIM, SHELL_BASE, SHELL_INSET, SURFACE_ACTIVE, SURFACE_RAISED,
     TEXT_10, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
@@ -962,23 +962,21 @@ fn inside(inner: Rect, outer: Rect) -> bool {
         && inner.bottom() <= outer.bottom()
 }
 
-fn point_inside(at: Point, area: Rect) -> bool {
-    at.x >= area.x && at.x <= area.right() && at.y >= area.y && at.y <= area.bottom()
-}
-
 fn marks_in(scene: &Scene, cell: Rect) -> Vec<(bool, Color)> {
     scene
         .commands()
         .iter()
         .filter_map(|command| match command {
-            Command::Line {
-                from, to, color, ..
-            } if point_inside(*from, cell) && point_inside(*to, cell) => Some((false, *color)),
-            Command::Polygon { points, color }
-                if points.iter().all(|&at| point_inside(at, cell)) =>
-            {
-                Some((true, *color))
-            }
+            Command::Path {
+                fill: Some(color),
+                stroke: None,
+                ..
+            } if command.bounds(1.0).is_some_and(|b| inside(b, cell)) => Some((true, *color)),
+            Command::Path {
+                fill: None,
+                stroke: Some(style),
+                ..
+            } if command.bounds(1.0).is_some_and(|b| inside(b, cell)) => Some((false, style.color)),
             _ => None,
         })
         .collect()
@@ -1095,84 +1093,111 @@ fn near(a: Point, b: (f32, f32)) -> bool {
 
 #[test]
 fn the_pins_follow_the_product_path_in_a_twelve_unit_box() {
-    let path = [
-        (4.4, 1.8),
-        (7.6, 1.8),
-        (7.1, 4.7),
-        (8.6, 6.2),
-        (3.4, 6.2),
-        (4.9, 4.7),
+    let head = [
+        (4.2, 1.8),
+        (7.8, 1.8),
+        (7.2, 4.8),
+        (8.7, 6.45),
+        (3.3, 6.45),
+        (4.8, 4.8),
     ];
-    let needle = [(6.0, 6.4), (6.0, 10.4)];
+    let needle = [(6.0, 6.45), (6.0, 10.35)];
     let rows = pin_rows();
     let scene = shown(&rows, Some(0), None);
     let box_at = |index: usize| {
         let cell = pin_cell_at(index);
-        (cell.x + 6.0, cell.y + 6.0)
+        Rect::new(cell.x + 6.0, cell.y + 6.0, 12.0, 12.0)
     };
-    let expected_lines = |index: usize| {
-        let (x, y) = box_at(index);
-        let at = |(px, py): (f32, f32)| (x + px, y + py);
-        let mut lines: Vec<_> = path
-            .iter()
-            .zip(path.iter().cycle().skip(1))
-            .map(|(&from, &to)| (at(from), at(to)))
-            .collect();
-        lines.push((at(needle[0]), at(needle[1])));
-        lines
-    };
-    let lines_in = |index: usize| -> Vec<(Point, Point, f32)> {
+    let paths_in = |index: usize| -> Vec<&Command> {
+        let cell = pin_cell_at(index);
         scene
             .commands()
             .iter()
-            .filter_map(|command| match command {
-                Command::Line {
-                    from, to, width, ..
-                } if point_inside(*from, pin_cell_at(index))
-                    && point_inside(*to, pin_cell_at(index)) =>
-                {
-                    Some((*from, *to, *width))
-                }
-                _ => None,
+            .filter(|command| {
+                matches!(command, Command::Path { .. })
+                    && command.bounds(1.0).is_some_and(|b| inside(b, cell))
             })
             .collect()
     };
-    for index in [0, 1] {
-        let drawn = lines_in(index);
-        let expected = expected_lines(index);
-        assert_eq!(drawn.len(), expected.len(), "pin {index}");
-        for (from, to) in expected {
+    let polyline_points = |verbs: &[PathVerb]| -> Vec<Point> {
+        assert_eq!(verbs.last(), Some(&PathVerb::Close));
+        verbs[..verbs.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(i, verb)| match (i, *verb) {
+                (0, PathVerb::MoveTo(p)) => p,
+                (1.., PathVerb::LineTo(p)) => p,
+                other => panic!("unexpected head verb: {other:?}"),
+            })
+            .collect()
+    };
+
+    for (index, filled, ink) in [(0, false, TEXT_MUTED), (1, true, ACCENT_SELECTION)] {
+        let square = box_at(index);
+        let drawn = paths_in(index);
+        assert_eq!(drawn.len(), 2, "pin {index}: {drawn:?}");
+        for command in &drawn {
+            let bounds = command.bounds(1.0).expect("pin path bounds");
             assert!(
-                drawn.iter().any(|&(a, b, width)| {
-                    (width - 1.3).abs() < 0.01
-                        && ((near(a, from) && near(b, to)) || (near(a, to) && near(b, from)))
-                }),
-                "pin {index}: {from:?} to {to:?}"
+                inside(bounds, square),
+                "pin {index} leaves 12px box: {bounds:?} vs {square:?}"
             );
         }
+        let Command::Path {
+            path: head_path,
+            fill: head_fill,
+            stroke: head_stroke,
+        } = drawn[0]
+        else {
+            unreachable!()
+        };
+        if filled {
+            assert_eq!(*head_fill, Some(ink), "pin {index} head fill");
+            assert!(head_stroke.is_none(), "pin {index} head stroke");
+        } else {
+            assert!(head_fill.is_none(), "pin {index} head fill");
+            let style = head_stroke.as_ref().expect("hollow pin head stroke");
+            assert_eq!(style.color, ink, "pin {index} head ink");
+            assert!(
+                (style.width - 1.1).abs() < 0.05,
+                "pin {index}: {}",
+                style.width
+            );
+        }
+        let head_pts = polyline_points(head_path.verbs());
+        assert_eq!(head_pts.len(), head.len(), "pin {index}");
+        for (point, &(px, py)) in head_pts.iter().zip(&head) {
+            assert!(
+                near(*point, (square.x + px, square.y + py)),
+                "pin {index}: {point:?} vs ({}, {})",
+                square.x + px,
+                square.y + py
+            );
+        }
+
+        let Command::Path {
+            path: needle_path,
+            fill: None,
+            stroke: Some(needle_stroke),
+        } = drawn[1]
+        else {
+            panic!("pin {index} expected stroked needle: {:?}", drawn[1]);
+        };
+        assert_eq!(needle_stroke.color, ink, "pin {index} needle ink");
+        assert!(
+            (needle_stroke.width - 1.125).abs() < 0.05,
+            "pin {index}: {}",
+            needle_stroke.width
+        );
+        let [PathVerb::MoveTo(from), PathVerb::LineTo(to)] = needle_path.verbs() else {
+            panic!("pin {index} needle verbs: {:?}", needle_path.verbs());
+        };
+        assert!(near(
+            *from,
+            (square.x + needle[0].0, square.y + needle[0].1)
+        ));
+        assert!(near(*to, (square.x + needle[1].0, square.y + needle[1].1)));
     }
-    let polygons: Vec<_> = scene
-        .commands()
-        .iter()
-        .filter_map(|command| match command {
-            Command::Polygon { points, .. }
-                if points.iter().all(|&at| point_inside(at, pin_cell_at(1))) =>
-            {
-                Some(points.clone())
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(polygons.len(), 1);
-    let (x, y) = box_at(1);
-    assert_eq!(polygons[0].len(), path.len());
-    for (point, &(px, py)) in polygons[0].iter().zip(&path) {
-        assert!(near(*point, (x + px, y + py)));
-    }
-    assert!(scene.commands().iter().all(|command| !matches!(
-        command,
-        Command::Polygon { points, .. } if points.iter().all(|&at| point_inside(at, pin_cell_at(0)))
-    )));
 }
 
 #[test]

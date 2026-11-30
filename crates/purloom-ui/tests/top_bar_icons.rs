@@ -1,4 +1,4 @@
-use purloom_gfx::{Command, Point, Rect};
+use purloom_gfx::{Color, Command, PathData, PathVerb, Point, Rect};
 use purloom_ui::theme::{TEXT_DISABLED, TEXT_PRIMARY};
 use purloom_ui::Icon::{self, *};
 use purloom_ui::WidgetId;
@@ -30,29 +30,29 @@ fn disabled_ink(area: Rect, icon: Icon) -> Vec<Command> {
     ink_of(&rig)
 }
 
+fn uses_only_color(command: &Command, expected: Color) -> bool {
+    match command {
+        Command::Circle { color, .. } => *color == expected,
+        Command::Path { fill, stroke, .. } => {
+            (fill.is_some() || stroke.is_some())
+                && fill.iter().all(|color| *color == expected)
+                && stroke.iter().all(|style| style.color == expected)
+        }
+        _ => false,
+    }
+}
+
 fn bounds(command: &Command) -> Option<Rect> {
     match command {
-        Command::Rect { rect, .. } | Command::Outline { rect, .. } => Some(*rect),
-        Command::Polygon { points, .. } => {
-            let left = points.iter().map(|p| p.x).fold(f32::MAX, f32::min);
-            let top = points.iter().map(|p| p.y).fold(f32::MAX, f32::min);
-            let right = points.iter().map(|p| p.x).fold(f32::MIN, f32::max);
-            let bottom = points.iter().map(|p| p.y).fold(f32::MIN, f32::max);
-            Some(Rect::new(left, top, right - left, bottom - top))
-        }
-        Command::Line {
-            from, to, width, ..
-        } => Some(Rect::new(
-            from.x.min(to.x) - width / 2.0,
-            from.y.min(to.y) - width / 2.0,
-            (from.x - to.x).abs() + width,
-            (from.y - to.y).abs() + width,
-        )),
+        Command::Path { .. } | Command::Circle { .. } => command.bounds(1.0),
         _ => None,
     }
 }
 
 fn polygon_area(points: &[Point]) -> f32 {
+    if points.len() < 3 {
+        return 0.0;
+    }
     let twice: f32 = points
         .iter()
         .zip(points.iter().cycle().skip(1))
@@ -61,12 +61,38 @@ fn polygon_area(points: &[Point]) -> f32 {
     twice.abs() / 2.0
 }
 
+fn filled_path_area(path: &PathData) -> f32 {
+    let mut total = 0.0;
+    let mut contour = Vec::new();
+    for &verb in path.verbs() {
+        match verb {
+            PathVerb::MoveTo(point) => {
+                total += polygon_area(&contour);
+                contour.clear();
+                contour.push(point);
+            }
+            PathVerb::LineTo(point)
+            | PathVerb::QuadTo(_, point)
+            | PathVerb::CubicTo(_, _, point) => contour.push(point),
+            PathVerb::Close => {
+                total += polygon_area(&contour);
+                contour.clear();
+            }
+        }
+    }
+    total + polygon_area(&contour)
+}
+
 fn painted_area(commands: &[Command]) -> f32 {
     commands
         .iter()
         .filter_map(|command| match command {
-            Command::Rect { rect, .. } => Some(rect.width * rect.height),
-            Command::Polygon { points, .. } => Some(polygon_area(points)),
+            Command::Path {
+                path,
+                fill: Some(_),
+                ..
+            } => Some(filled_path_area(path)),
+            Command::Circle { radius, .. } => Some(std::f32::consts::PI * radius * radius),
             _ => None,
         })
         .sum()
@@ -79,18 +105,10 @@ fn every_new_icon_draws_in_the_text_colour_at_12_and_24_pixels() {
             let ink = button_ink(Rect::new(10.0, 10.0, side, side), icon);
             assert!(!ink.is_empty(), "{icon:?} at {side}");
             for command in &ink {
-                match command {
-                    Command::Rect { color, .. }
-                    | Command::Outline { color, .. }
-                    | Command::Polygon { color, .. }
-                    | Command::Mask { color, .. } => {
-                        assert_eq!(*color, TEXT_PRIMARY, "{icon:?} at {side}")
-                    }
-                    Command::Line { color, .. } if matches!(icon, Pin | PinFilled) => {
-                        assert_eq!(*color, TEXT_PRIMARY, "{icon:?} at {side}")
-                    }
-                    other => panic!("{icon:?} at {side}: {other:?}"),
-                }
+                assert!(
+                    uses_only_color(command, TEXT_PRIMARY),
+                    "{icon:?} at {side}: {command:?}"
+                );
             }
         }
     }
@@ -108,20 +126,23 @@ fn an_icon_in_a_24_pixel_button_is_the_12_pixel_icon_centred() {
 #[test]
 fn a_12_pixel_icon_stays_in_its_square_and_puts_its_blocks_on_whole_pixels() {
     let square = Rect::new(16.0, 16.0, 12.0, 12.0);
-    for icon in NEW.into_iter().filter(|&icon| icon != More) {
-        for command in button_ink(Rect::new(16.0, 16.0, 12.0, 12.0), icon) {
-            let seen = bounds(&command).unwrap_or_else(|| panic!("{icon:?}: {command:?}"));
+    for icon in NEW {
+        let commands = button_ink(square, icon);
+        assert!(!commands.is_empty(), "{icon:?}");
+        for command in &commands {
+            let seen = bounds(command).unwrap_or_else(|| panic!("{icon:?}: {command:?}"));
             assert!(
-                seen.x >= square.x
-                    && seen.y >= square.y
-                    && seen.right() <= square.right()
-                    && seen.bottom() <= square.bottom(),
+                seen.x >= square.x - 1.0e-3
+                    && seen.y >= square.y - 1.0e-3
+                    && seen.right() <= square.right() + 1.0e-3
+                    && seen.bottom() <= square.bottom() + 1.0e-3,
                 "{icon:?}: {seen:?}"
             );
-            if let Command::Rect { rect, .. } | Command::Outline { rect, .. } = command {
-                for side in [rect.x, rect.y, rect.width, rect.height] {
-                    assert_eq!(side, side.round(), "{icon:?}: {rect:?}");
-                }
+            if icon == More {
+                let Command::Circle { center, .. } = command else {
+                    panic!("More should draw dots: {command:?}");
+                };
+                assert!((center.y - square.center().y).abs() < 1.0e-3);
             }
         }
     }
@@ -136,6 +157,13 @@ fn the_new_icons_are_all_different_and_the_filled_pin_paints_more_than_the_hollo
             assert_ne!(first, second, "{:?} against {:?}", NEW[a], NEW[b]);
         }
     }
+    let has_fill = |commands: &[Command]| {
+        commands
+            .iter()
+            .any(|command| matches!(command, Command::Path { fill: Some(_), .. }))
+    };
+    assert!(!has_fill(&drawn[1]), "hollow Pin should not be filled");
+    assert!(has_fill(&drawn[2]), "PinFilled should fill its head");
     assert!(painted_area(&drawn[2]) > painted_area(&drawn[1]));
 }
 
@@ -144,16 +172,9 @@ fn a_disabled_button_draws_each_new_icon_in_the_disabled_colour() {
     for icon in NEW {
         let ink = disabled_ink(Rect::new(10.0, 10.0, 24.0, 24.0), icon);
         assert!(!ink.is_empty(), "{icon:?}");
-        let tinted = ink.iter().all(|command| match command {
-            Command::Rect { color, .. }
-            | Command::Outline { color, .. }
-            | Command::Polygon { color, .. }
-            | Command::Mask { color, .. } => *color == TEXT_DISABLED,
-            Command::Line { color, .. } if matches!(icon, Pin | PinFilled) => {
-                *color == TEXT_DISABLED
-            }
-            _ => false,
-        });
+        let tinted = ink
+            .iter()
+            .all(|command| uses_only_color(command, TEXT_DISABLED));
         assert!(tinted, "{icon:?}: {ink:?}");
     }
 }

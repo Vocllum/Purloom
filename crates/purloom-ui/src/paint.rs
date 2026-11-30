@@ -400,8 +400,8 @@ pub fn floating_island(scene: &mut Scene, rect: Rect, radius: f32, theme: &Theme
     });
 
     let fill = match theme.craft {
-        ControlCraft::SeaGlass => p.surface_panel.with_alpha(0.92),
-        ControlCraft::MoonlitGlass => p.surface_panel.with_alpha(0.96),
+        ControlCraft::SeaGlass => p.surface_panel.with_alpha(0.84),
+        ControlCraft::MoonlitGlass => p.surface_panel.with_alpha(0.95),
         ControlCraft::AnodizedAluminum => p.surface_panel,
         ControlCraft::ArchitecturalPaper | ControlCraft::OrganicBotanical => p.surface_panel,
     };

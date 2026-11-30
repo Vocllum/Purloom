@@ -3,7 +3,7 @@ mod chrome_rig;
 use std::sync::Arc;
 
 use chrome_rig::{at, Rig};
-use purloom_gfx::{Color, Command, Mask, Point, Rect, Scene};
+use purloom_gfx::{Color, Command, Mask, PathVerb, Point, Rect, Scene};
 use purloom_ui::theme::{
     ACCENT_RECORD, ACCENT_SELECTION, RADIUS_CONTROL, SHELL_INSET, TEXT_11, TEXT_SECONDARY,
 };
@@ -348,18 +348,35 @@ fn list_background(scene: &Scene) -> Rect {
 
 fn speaker_shapes(scene: &Scene) -> (usize, usize) {
     let speaker = cells()[0];
-    let commands = scene.commands();
-    let arcs = commands
-        .iter()
-        .filter(
-            |command| matches!(command, Command::Arc { center, .. } if speaker.contains(*center)),
-        )
-        .count();
-    let lines = commands
-        .iter()
-        .filter(|command| matches!(command, Command::Line { from, .. } if speaker.contains(*from)))
-        .count();
-    (arcs, lines)
+    let mut bodies = 0;
+    let mut waves = 0;
+    let mut cross_lines = 0;
+    for command in scene.commands() {
+        let Command::Path { path, fill, stroke } = command else {
+            continue;
+        };
+        let Some(bounds) = path.bounds() else {
+            continue;
+        };
+        if !speaker.contains(bounds.center()) {
+            continue;
+        }
+        if fill.is_some() && stroke.is_none() {
+            bodies += 1;
+        } else if fill.is_none() && stroke.is_some() {
+            for verb in path.verbs() {
+                match verb {
+                    PathVerb::QuadTo(..) => waves += 1,
+                    PathVerb::LineTo(..) => cross_lines += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if bodies != 1 {
+        return (0, 0);
+    }
+    (waves, cross_lines)
 }
 
 #[test]

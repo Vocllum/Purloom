@@ -97,25 +97,25 @@ fn draw_ocean_waves(
     intensity: f32,
 ) {
     // Upper coastal skylight caustic wash visible through the floating header & island gutters.
-    let top_wash = Rect::new(rect.x, rect.y, rect.width, (rect.height * 0.36).max(120.0));
+    let top_wash = Rect::new(rect.x, rect.y, rect.width, (rect.height * 0.42).max(160.0));
     scene.push(Command::LinearGradient {
         rect: top_wash,
         radius: 0.0,
-        from: Point::new(rect.x + rect.width * 0.25, rect.y),
+        from: Point::new(rect.x + rect.width * 0.20, rect.y),
         to: Point::new(rect.x + rect.width * 0.55, top_wash.bottom()),
         stops: Arc::from([
-            (0.0, glint.with_alpha(0.16 * intensity)),
-            (0.5, glint.with_alpha(0.05 * intensity)),
+            (0.0, glint.with_alpha(0.24 * intensity)),
+            (0.45, glint.with_alpha(0.09 * intensity)),
             (1.0, glint.with_alpha(0.0)),
         ]),
     });
 
-    // Four layered cubic-Bezier sea-swell ribbons along the lower/mid shell horizon.
+    // Four layered cubic-Bezier sea-swell ribbons spanning header, mid-gutters, and lower horizon.
     let bands: [(f32, f32, f32, f32, f32); 4] = [
-        (0.18, 16.0, 1.0, 0.10, 0.20),
-        (0.42, 22.0, -0.7, 0.13, 0.17),
-        (0.68, 28.0, 1.3, 0.17, 0.14),
-        (0.86, 20.0, -1.1, 0.22, 0.12),
+        (0.07, 14.0, 1.0, 0.16, 0.34),
+        (0.32, 22.0, -0.7, 0.18, 0.26),
+        (0.62, 28.0, 1.3, 0.22, 0.22),
+        (0.84, 20.0, -1.1, 0.26, 0.18),
     ];
 
     let steps = 8_usize;

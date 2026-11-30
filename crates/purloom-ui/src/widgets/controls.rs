@@ -26,7 +26,12 @@ impl Ui {
         kind: ButtonKind,
         enabled: bool,
     ) -> Response {
-        self.action_button_with_padding(id, rect, label, kind, enabled, 10.0)
+        let padding = if rect.width < 72.0 || rect.height <= 22.0 {
+            4.0
+        } else {
+            10.0
+        };
+        self.action_button_with_padding(id, rect, label, kind, enabled, padding)
     }
 
     fn action_button_with_padding(
@@ -57,10 +62,15 @@ impl Ui {
                 width: 1.0,
                 color: p.border_subtle.with_alpha(0.55),
             });
+            let style = if rect.width < 72.0 || rect.height <= 22.0 {
+                crate::theme::TEXT_11.medium()
+            } else {
+                TEXT_12.medium()
+            };
             self.label(
                 inset(shape, padding, 0.0),
                 label,
-                TEXT_12.medium(),
+                style,
                 p.text_disabled,
                 Align::Center,
             );
@@ -150,10 +160,15 @@ impl Ui {
         };
 
         let content = Rect::new(shape.x, shape.y + press.round(), shape.width, shape.height);
+        let style = if rect.width < 72.0 || rect.height <= 22.0 {
+            crate::theme::TEXT_11.medium()
+        } else {
+            TEXT_12.medium()
+        };
         self.label(
             inset(content, padding, 0.0),
             label,
-            TEXT_12.medium(),
+            style,
             ink,
             Align::Center,
         );

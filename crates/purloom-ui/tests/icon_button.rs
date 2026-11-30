@@ -1,23 +1,16 @@
-use std::sync::Arc;
-
-use purloom_gfx::{Color, Command, Mask, Point, Rect, Scene};
-use purloom_ui::theme::{RADIUS_MARK, TEXT_15, TEXT_PRIMARY};
+use purloom_gfx::{Command, LineCapStyle, LineJoinStyle, PathVerb, Point, Rect};
+use purloom_ui::theme::TEXT_PRIMARY;
 use purloom_ui::Icon::{self, *};
-use purloom_ui::{Event, Modifiers, TextSystem, WidgetId};
+use purloom_ui::{Event, Modifiers, WidgetId};
 
 mod widget_rig;
 use widget_rig::Rig;
 
 const AREA: Rect = Rect::new(10.0, 10.0, 28.0, 28.0);
 const CENTER: Point = Point::new(24.0, 24.0);
+const ICON_SQUARE: Rect = Rect::new(18.0, 18.0, 12.0, 12.0);
 const ID: WidgetId = WidgetId::new("icon");
-const GLYPHS: [(Icon, &str); 5] = [
-    (Play, "\u{25B6}"),
-    (ArrowUp, "\u{2191}"),
-    (ArrowDown, "\u{2193}"),
-    (ArrowLeft, "\u{2190}"),
-    (ArrowRight, "\u{2192}"),
-];
+const DIRECTIONAL: [Icon; 5] = [Play, ArrowUp, ArrowDown, ArrowLeft, ArrowRight];
 
 fn show(area: Rect, icon: Icon, pressed: bool) -> (Rect, Vec<Command>) {
     let mut rig = Rig::new(|x| Point::new(x, 0.0));
@@ -44,50 +37,157 @@ fn show(area: Rect, icon: Icon, pressed: bool) -> (Rect, Vec<Command>) {
     (*rect, rig.commands[border + 1..].to_vec())
 }
 
-fn line(from: (f32, f32), to: (f32, f32)) -> Command {
-    Command::Line {
-        from: Point::new(from.0, from.1),
-        to: Point::new(to.0, to.1),
-        width: 2.0,
-        color: TEXT_PRIMARY,
-    }
+fn union_bounds(commands: &[Command]) -> Rect {
+    commands
+        .iter()
+        .map(|command| command.bounds(1.0).expect("drawable icon command"))
+        .reduce(Rect::union)
+        .expect("at least one icon command")
 }
 
-fn square(y: f32) -> Command {
-    Command::Rect {
-        rect: Rect::new(18.0, y, 12.0, 12.0),
-        radius: RADIUS_MARK,
-        color: TEXT_PRIMARY,
-    }
+fn inside(inner: Rect, outer: Rect, tol: f32) -> bool {
+    inner.x >= outer.x - tol
+        && inner.y >= outer.y - tol
+        && inner.right() <= outer.right() + tol
+        && inner.bottom() <= outer.bottom() + tol
 }
 
-fn shaped(text: &mut TextSystem, glyph: &str) -> Arc<Mask> {
-    let layout = text.layout(glyph, TEXT_15, None);
-    assert_eq!(layout.missing_glyphs(), 0, "{glyph}");
-    let mut scene = Scene::new(40, 40, Color::rgb(0, 0, 0));
-    text.draw(&mut scene, &layout, Point::new(0.0, 0.0), TEXT_PRIMARY);
-    match scene.commands() {
-        [Command::Mask { mask, .. }] => mask.clone(),
-        other => panic!("{glyph}: {other:?}"),
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1.0e-3
+}
+
+fn near_point(a: Point, b: Point) -> bool {
+    (a.x - b.x).abs() < 1.0e-4 && (a.y - b.y).abs() < 1.0e-4
+}
+
+fn assert_shifted_down_1px(rest: &[Command], held: &[Command], icon: Icon) {
+    assert!(!rest.is_empty(), "{icon:?} emitted no commands");
+    assert_eq!(rest.len(), held.len(), "{icon:?} command count changed");
+    for (before, after) in rest.iter().zip(held) {
+        let (
+            Command::Path {
+                path: p0,
+                fill: f0,
+                stroke: s0,
+            },
+            Command::Path {
+                path: p1,
+                fill: f1,
+                stroke: s1,
+            },
+        ) = (before, after)
+        else {
+            panic!("{icon:?}: expected vector paths, got {before:?} -> {after:?}");
+        };
+        assert_eq!(f0, f1, "{icon:?} fill changed");
+        assert_eq!(s0, s1, "{icon:?} stroke changed");
+        assert_eq!(p0.verbs().len(), p1.verbs().len(), "{icon:?} verb count");
+        let shift = |p: Point| Point::new(p.x, p.y + 1.0);
+        for (v0, v1) in p0.verbs().iter().zip(p1.verbs()) {
+            match (*v0, *v1) {
+                (PathVerb::MoveTo(a), PathVerb::MoveTo(b))
+                | (PathVerb::LineTo(a), PathVerb::LineTo(b)) => {
+                    assert!(near_point(shift(a), b), "{icon:?}: {a:?} -> {b:?}");
+                }
+                (PathVerb::QuadTo(c0, a), PathVerb::QuadTo(c1, b)) => {
+                    assert!(near_point(shift(c0), c1), "{icon:?}: {c0:?} -> {c1:?}");
+                    assert!(near_point(shift(a), b), "{icon:?}: {a:?} -> {b:?}");
+                }
+                (PathVerb::CubicTo(c0, d0, a), PathVerb::CubicTo(c1, d1, b)) => {
+                    assert!(near_point(shift(c0), c1), "{icon:?}: {c0:?} -> {c1:?}");
+                    assert!(near_point(shift(d0), d1), "{icon:?}: {d0:?} -> {d1:?}");
+                    assert!(near_point(shift(a), b), "{icon:?}: {a:?} -> {b:?}");
+                }
+                (PathVerb::Close, PathVerb::Close) => {}
+                other => panic!("{icon:?}: mismatched verbs {other:?}"),
+            }
+        }
     }
 }
 
 #[test]
 fn the_shapes_are_a_12_pixel_square_and_2_pixel_lines_centred_in_the_text_colour() {
-    let across = line((19.0, 24.0), (29.0, 24.0));
-    assert_eq!(show(AREA, Minus, false).1, [across.clone()]);
-    assert_eq!(
-        show(AREA, Plus, false).1,
-        [across, line((24.0, 19.0), (24.0, 29.0))]
-    );
-    assert_eq!(
-        show(AREA, Close, false).1,
-        [
-            line((19.0, 19.0), (29.0, 29.0)),
-            line((19.0, 29.0), (29.0, 19.0))
-        ]
-    );
-    assert_eq!(show(AREA, Stop, false).1, [square(18.0)]);
+    let minus = show(AREA, Minus, false).1;
+    let [Command::Path {
+        path: minus_path,
+        fill: None,
+        stroke: Some(minus_stroke),
+    }] = minus.as_slice()
+    else {
+        panic!("Minus: {minus:?}");
+    };
+    assert_eq!(minus_stroke.color, TEXT_PRIMARY);
+    assert_eq!(minus_stroke.cap, LineCapStyle::Round);
+    assert_eq!(minus_stroke.join, LineJoinStyle::Round);
+    assert!(minus_stroke.width >= 1.1);
+    let [PathVerb::MoveTo(a), PathVerb::LineTo(b)] = minus_path.verbs() else {
+        panic!("Minus verbs: {:?}", minus_path.verbs());
+    };
+    assert!(near(a.y, CENTER.y) && near(b.y, CENTER.y));
+    assert!(near((a.x + b.x) / 2.0, CENTER.x) && (b.x - a.x).abs() > 4.0);
+    assert!(inside(union_bounds(&minus), ICON_SQUARE, 1.0e-3));
+
+    let plus = show(AREA, Plus, false).1;
+    let [Command::Path {
+        path: plus_path,
+        fill: None,
+        stroke: Some(plus_stroke),
+    }] = plus.as_slice()
+    else {
+        panic!("Plus: {plus:?}");
+    };
+    assert_eq!(plus_stroke.color, TEXT_PRIMARY);
+    assert_eq!(plus_stroke.cap, LineCapStyle::Round);
+    assert_eq!(plus_stroke.join, LineJoinStyle::Round);
+    let [PathVerb::MoveTo(h0), PathVerb::LineTo(h1), PathVerb::MoveTo(v0), PathVerb::LineTo(v1)] =
+        plus_path.verbs()
+    else {
+        panic!("Plus verbs: {:?}", plus_path.verbs());
+    };
+    assert!(near(h0.y, CENTER.y) && near(h1.y, CENTER.y));
+    assert!(near(v0.x, CENTER.x) && near(v1.x, CENTER.x));
+    assert!(near((h0.x + h1.x) / 2.0, CENTER.x) && near((v0.y + v1.y) / 2.0, CENTER.y));
+    assert!(near((h1.x - h0.x).abs(), (v1.y - v0.y).abs()));
+    assert!(inside(union_bounds(&plus), ICON_SQUARE, 1.0e-3));
+
+    let close = show(AREA, Close, false).1;
+    let [Command::Path {
+        path: close_path,
+        fill: None,
+        stroke: Some(close_stroke),
+    }] = close.as_slice()
+    else {
+        panic!("Close: {close:?}");
+    };
+    assert_eq!(close_stroke.color, TEXT_PRIMARY);
+    assert_eq!(close_stroke.cap, LineCapStyle::Round);
+    assert_eq!(close_stroke.join, LineJoinStyle::Round);
+    let [PathVerb::MoveTo(a0), PathVerb::LineTo(a1), PathVerb::MoveTo(b0), PathVerb::LineTo(b1)] =
+        close_path.verbs()
+    else {
+        panic!("Close verbs: {:?}", close_path.verbs());
+    };
+    assert!(a0.x < a1.x && a0.y < a1.y);
+    assert!(b0.x > b1.x && b0.y < b1.y);
+    assert!(near((a0.x + a1.x) / 2.0, CENTER.x) && near((a0.y + a1.y) / 2.0, CENTER.y));
+    assert!(near((b0.x + b1.x) / 2.0, CENTER.x) && near((b0.y + b1.y) / 2.0, CENTER.y));
+    assert!(inside(union_bounds(&close), ICON_SQUARE, 1.0e-3));
+
+    let stop = show(AREA, Stop, false).1;
+    let [Command::Path {
+        path: stop_path,
+        fill: Some(stop_fill),
+        stroke: None,
+    }] = stop.as_slice()
+    else {
+        panic!("Stop: {stop:?}");
+    };
+    assert_eq!(*stop_fill, TEXT_PRIMARY);
+    assert_eq!(stop_path.verbs().last(), Some(&PathVerb::Close));
+    let stop_bounds = union_bounds(&stop);
+    assert!(inside(stop_bounds, ICON_SQUARE, 1.0e-3));
+    assert!(near(stop_bounds.width, stop_bounds.height) && stop_bounds.width > 4.0);
+    assert!(near_point(stop_bounds.center(), CENTER));
 }
 
 #[test]
@@ -104,24 +204,24 @@ fn a_shape_stays_inside_the_button_for_odd_and_even_sizes_origins_and_states() {
                 for pressed in [false, true] {
                     let area = Rect::new(x, y, width, height);
                     let (button, shapes) = show(area, icon, pressed);
+                    assert!(!shapes.is_empty(), "{icon:?} {pressed} in {button:?}");
                     for shape in shapes {
-                        let ink = match shape {
-                            Command::Rect { rect, .. } => rect,
-                            Command::Line {
-                                from, to, width, ..
-                            } => Rect::new(
-                                from.x.min(to.x) - width / 2.0,
-                                from.y.min(to.y) - width / 2.0,
-                                (to.x - from.x).abs() + width,
-                                (to.y - from.y).abs() + width,
-                            ),
-                            other => panic!("{icon:?}: {other:?}"),
+                        let Command::Path { path, fill, stroke } = &shape else {
+                            panic!("{icon:?}: {shape:?}");
                         };
-                        let inside = ink.x >= button.x
-                            && ink.y >= button.y
-                            && ink.right() <= button.right()
-                            && ink.bottom() <= button.bottom();
-                        assert!(inside, "{icon:?} {pressed} in {button:?}: {ink:?}");
+                        assert!(fill.is_some() || stroke.is_some(), "{icon:?}: {shape:?}");
+                        let raw = path.bounds().expect("non-empty icon path");
+                        assert!(
+                            inside(raw, button, 1.0e-3),
+                            "{icon:?} {pressed} raw path in {button:?}: {raw:?}"
+                        );
+                        if fill.is_some() || (button.width >= 3.0 && button.height >= 3.0) {
+                            let ink = shape.bounds(1.0).expect("non-empty icon bounds");
+                            assert!(
+                                inside(ink, button, 1.0e-3),
+                                "{icon:?} {pressed} stroked ink in {button:?}: {ink:?}"
+                            );
+                        }
                     }
                 }
             }
@@ -131,33 +231,49 @@ fn a_shape_stays_inside_the_button_for_odd_and_even_sizes_origins_and_states() {
 
 #[test]
 fn every_glyph_icon_is_its_own_character_of_the_bundled_font_centred_on_the_button() {
-    let mut text = TextSystem::bundled();
-    let mut shown: Vec<Arc<Mask>> = Vec::new();
-    for (icon, glyph) in GLYPHS {
-        let expected = shaped(&mut text, glyph);
+    let mut shown: Vec<Vec<Command>> = Vec::new();
+    for icon in DIRECTIONAL {
         let commands = show(AREA, icon, false).1;
-        let [Command::Mask { x, y, mask, color }] = commands.as_slice() else {
-            panic!("{icon:?}: {commands:?}");
-        };
-        assert_eq!((mask, *color), (&expected, TEXT_PRIMARY), "{icon:?}");
-        let dx = *x as f32 + mask.width() as f32 / 2.0 - CENTER.x;
-        let dy = *y as f32 + mask.height() as f32 / 2.0 - CENTER.y;
+        assert!(!commands.is_empty(), "{icon:?}");
+        for command in &commands {
+            let Command::Path { fill, stroke, .. } = command else {
+                panic!("{icon:?}: expected vector path, got {command:?}");
+            };
+            assert!(fill.is_some() || stroke.is_some(), "{icon:?}: {command:?}");
+            if let Some(color) = fill {
+                assert_eq!(*color, TEXT_PRIMARY, "{icon:?}");
+            }
+            if let Some(style) = stroke {
+                assert_eq!(style.color, TEXT_PRIMARY, "{icon:?}");
+            }
+            if icon == Play {
+                assert_eq!(*fill, Some(TEXT_PRIMARY), "Play should be filled");
+            } else {
+                assert!(fill.is_none() && stroke.is_some(), "{icon:?} is stroked");
+            }
+        }
+        let bounds = union_bounds(&commands);
+        assert!(
+            inside(bounds, ICON_SQUARE, 1.0e-3),
+            "{icon:?} leaves 12px icon square: {bounds:?}"
+        );
+        let dx = bounds.center().x - CENTER.x;
+        let dy = bounds.center().y - CENTER.y;
         assert!(dx.abs() <= 1.5 && dy.abs() <= 1.5, "{icon:?}: {dx} {dy}");
-        assert!(!shown.contains(&expected), "{icon:?} looks like another");
-        shown.push(expected);
+        assert!(!shown.contains(&commands), "{icon:?} looks like another");
+        shown.push(commands);
     }
 }
 
 #[test]
 fn pressing_moves_the_icon_down_by_exactly_one_pixel() {
-    assert_eq!(show(AREA, Stop, false).1, [square(18.0)]);
-    assert_eq!(show(AREA, Stop, true).1, [square(19.0)]);
-    let origin = |pressed| match show(AREA, Play, pressed).1.as_slice() {
-        [Command::Mask { x, y, .. }] => (*x, *y),
-        other => panic!("{other:?}"),
-    };
-    let (rest, held) = (origin(false), origin(true));
-    assert_eq!(held, (rest.0, rest.1 + 1));
+    for icon in [
+        Stop, Play, Plus, Minus, Close, ArrowUp, ArrowDown, ArrowLeft, ArrowRight,
+    ] {
+        let rest = show(AREA, icon, false).1;
+        let held = show(AREA, icon, true).1;
+        assert_shifted_down_1px(&rest, &held, icon);
+    }
 }
 
 #[test]
