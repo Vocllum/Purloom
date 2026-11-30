@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use tiny_skia::{IntSize, Pixmap};
 
-use crate::scene::{canonical_f32_bits, hash_rect, hash_scene, FnvHasher};
+use crate::scene::{canonical_f32_bits, hash_rect, hash_scene_static, FnvHasher};
 use crate::{
     Color, FrameScene, Image, OverlayScene, RasterError, RetainedLayer, WgpuPowerPreference,
     WgpuPresentMode,
@@ -90,6 +90,13 @@ impl GpuContext {
 
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
+    }
+
+    pub fn supports_render_target_readback(&self, format: wgpu::TextureFormat) -> bool {
+        self.adapter
+            .get_texture_format_features(format)
+            .allowed_usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC)
     }
 
     /// Creates a `GpuSurface` bound directly to a native window (`Arc<winit::window::Window>`).
@@ -187,19 +194,33 @@ impl GpuSurface {
     }
 }
 
+struct OverlayTargetPipelines {
+    sdf: wgpu::RenderPipeline,
+    atlas: wgpu::RenderPipeline,
+    path: wgpu::RenderPipeline,
+}
+
+struct PresentPipelines {
+    format: wgpu::TextureFormat,
+    present: wgpu::RenderPipeline,
+    overlay: Option<OverlayTargetPipelines>,
+}
+
 /// Hardware `wgpu` 2D UI renderer supporting analytic SDF shadows/inner-shadows, shader-side
 /// rounded clips, R8 glyph atlas, tessellated vector paths, Dual Kawase backdrop blur, and
 /// decoupled high-frequency overlays (playheads & live meters).
 pub struct GpuRenderer {
     ctx: Arc<GpuContext>,
     shader: wgpu::ShaderModule,
+    sdf_pl: wgpu::PipelineLayout,
+    atlas_pl: wgpu::PipelineLayout,
     viewport_buf: wgpu::Buffer,
     viewport_bg: wgpu::BindGroup,
     sdf_pipeline: wgpu::RenderPipeline,
     atlas_pipeline: wgpu::RenderPipeline,
     path_pipeline: wgpu::RenderPipeline,
     blur_pipelines: BlurPipelines,
-    present_pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    present_pipeline: Option<PresentPipelines>,
     linear_sampler: wgpu::Sampler,
     atlas: GpuAtlas,
     tess: PathTessellator,
@@ -216,6 +237,8 @@ pub struct GpuRenderer {
     last_viewport: (u32, u32),
     last_scale_bits: u32,
     last_bg: Option<Color>,
+    last_backdrop_time_bits: Option<u32>,
+    last_backdrop_time: Option<f32>,
     backdrop_blur_enabled: bool,
     last_timings: GpuFrameTimings,
 }
@@ -318,94 +341,26 @@ impl GpuRenderer {
             bind_group_layouts: &[&viewport_bgl],
             push_constant_ranges: &[],
         });
-        let sdf_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("purloom_sdf_pipeline"),
-            layout: Some(&sdf_pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_sdf_quad"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[SdfQuadInstance::vertex_buffer_layout()],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_sdf_quad"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
         let atlas_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("purloom_atlas_pl"),
             bind_group_layouts: &[&viewport_bgl, &atlas_bgl],
             push_constant_ranges: &[],
         });
-        let atlas_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("purloom_atlas_pipeline"),
-            layout: Some(&atlas_pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_atlas_quad"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[AtlasQuadInstance::vertex_buffer_layout()],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_atlas_quad"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
-        let path_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("purloom_path_pipeline"),
-            layout: Some(&sdf_pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_path"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[PathVertex::vertex_buffer_layout()],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_path"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
+        let (sdf_pipeline, atlas_pipeline, path_pipeline) = create_draw_pipelines(
+            device,
+            &shader,
+            &sdf_pl,
+            &atlas_pl,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
 
         let blur_pipelines = BlurPipelines::new(device, &shader);
 
         Self {
             ctx,
             shader,
+            sdf_pl,
+            atlas_pl,
             viewport_buf,
             viewport_bg,
             sdf_pipeline,
@@ -429,6 +384,8 @@ impl GpuRenderer {
             last_viewport: (0, 0),
             last_scale_bits: 0,
             last_bg: None,
+            last_backdrop_time_bits: None,
+            last_backdrop_time: None,
             backdrop_blur_enabled: true,
             last_timings: GpuFrameTimings::default(),
         }
@@ -459,8 +416,15 @@ impl GpuRenderer {
             .as_ref()
             .is_none_or(|t| t.width != width || t.height != height);
         if needs_new {
-            self.targets = Some(RenderTargets::new(self.ctx.device(), width, height));
+            self.targets = Some(RenderTargets::new(
+                self.ctx.device(),
+                width,
+                height,
+                &self.blur_pipelines,
+                &self.linear_sampler,
+            ));
             self.last_static_sig = None;
+            self.last_backdrop_time_bits = None;
         }
     }
 
@@ -468,14 +432,29 @@ impl GpuRenderer {
         let needs = self
             .present_pipeline
             .as_ref()
-            .is_none_or(|(f, _)| *f != format);
+            .is_none_or(|p| p.format != format);
         if needs {
-            let pipe = self.blur_pipelines.create_present_pipeline(
-                self.ctx.device(),
-                &self.shader,
+            let device = self.ctx.device();
+            let present = self
+                .blur_pipelines
+                .create_present_pipeline(device, &self.shader, format);
+            let overlay = if !format.is_srgb() && format != wgpu::TextureFormat::Rgba8Unorm {
+                let (sdf, atlas, path) = create_draw_pipelines(
+                    device,
+                    &self.shader,
+                    &self.sdf_pl,
+                    &self.atlas_pl,
+                    format,
+                );
+                Some(OverlayTargetPipelines { sdf, atlas, path })
+            } else {
+                None
+            };
+            self.present_pipeline = Some(PresentPipelines {
                 format,
-            );
-            self.present_pipeline = Some((format, pipe));
+                present,
+                overlay,
+            });
         }
     }
 
@@ -498,7 +477,7 @@ impl GpuRenderer {
         self.ensure_present_pipeline(format);
 
         let t0 = Instant::now();
-        let (static_hit, blur_passes) =
+        let (static_hit, backdrop_dirty, blur_passes) =
             self.prepare_frame_passes(frame, theme_epoch, playhead_color);
         let encode_us = t0.elapsed().as_micros() as u64;
 
@@ -523,10 +502,13 @@ impl GpuRenderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let srgb_present = format.is_srgb();
+        let backdrop_time = self.last_backdrop_time;
 
         let (draw_calls, executed_blurs) = self.submit_gpu_work(
             frame.base.background(),
             static_hit,
+            backdrop_dirty,
+            backdrop_time,
             Some(&swap_view),
             srgb_present,
         );
@@ -560,6 +542,19 @@ impl GpuRenderer {
         overlay: &OverlayScene,
         scale: f32,
     ) -> Result<GpuFrameTimings, RasterError> {
+        let backdrop_time = self.last_backdrop_time;
+        self.render_overlay_and_backdrop_to_surface(surface, overlay, scale, backdrop_time)
+    }
+
+    /// Presents an updated high-frequency overlay and optional `backdrop_time_sec` override atop
+    /// the cached `static_pass` GPU buffers with ZERO static CPU re-encoding or vertex uploads.
+    pub fn render_overlay_and_backdrop_to_surface(
+        &mut self,
+        surface: &mut GpuSurface,
+        overlay: &OverlayScene,
+        scale: f32,
+        backdrop_time_sec: Option<f32>,
+    ) -> Result<GpuFrameTimings, RasterError> {
         let Some(targets) = &self.targets else {
             return Err(RasterError::Backend(
                 "cannot present overlay before first static frame".to_owned(),
@@ -585,6 +580,12 @@ impl GpuRenderer {
             );
             enc.encode_overlay_scene(overlay);
         }
+        let backdrop_time = backdrop_time_sec.filter(|t| t.is_finite());
+        let backdrop_bits = backdrop_time.map(canonical_f32_bits);
+        let backdrop_dirty =
+            self.static_pass.has_backdrop && backdrop_bits != self.last_backdrop_time_bits;
+        self.last_backdrop_time = backdrop_time;
+        self.last_backdrop_time_bits = backdrop_bits;
         let encode_us = t0.elapsed().as_micros() as u64;
 
         let t_sub = Instant::now();
@@ -603,9 +604,12 @@ impl GpuRenderer {
         let swap_view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let (draw_calls, _) = self.submit_gpu_work(
-            Color::rgb(0, 0, 0),
+        let bg = self.last_bg.unwrap_or(Color::rgb(0, 0, 0));
+        let (draw_calls, executed_blurs) = self.submit_gpu_work(
+            bg,
             true,
+            backdrop_dirty,
+            backdrop_time,
             Some(&swap_view),
             format.is_srgb(),
         );
@@ -620,12 +624,97 @@ impl GpuRenderer {
             sdf_instances: self.overlay_pass.sdf_quads.len() as u32,
             atlas_instances: self.overlay_pass.atlas_quads.len() as u32,
             path_vertices: self.overlay_pass.path_verts.len() as u32,
-            blur_passes: 0,
+            blur_passes: executed_blurs,
             atlas_uploads: self.atlas.uploads_this_frame(),
             static_cache_hit: true,
         };
         self.last_timings = timings;
         Ok(timings)
+    }
+
+    /// Headless equivalent of `render_overlay_and_backdrop_to_surface` for fast-path testing.
+    pub fn render_overlay_and_backdrop_headless(
+        &mut self,
+        overlay: &OverlayScene,
+        scale: f32,
+        backdrop_time_sec: Option<f32>,
+    ) -> Result<(Image, GpuFrameTimings), RasterError> {
+        self.render_overlay_and_backdrop_headless_with_format(
+            overlay,
+            scale,
+            backdrop_time_sec,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+    }
+
+    /// Headless equivalent of `render_overlay_and_backdrop_to_surface` targeting an explicit texture format.
+    pub fn render_overlay_and_backdrop_headless_with_format(
+        &mut self,
+        overlay: &OverlayScene,
+        scale: f32,
+        backdrop_time_sec: Option<f32>,
+        format: wgpu::TextureFormat,
+    ) -> Result<(Image, GpuFrameTimings), RasterError> {
+        let Some(targets) = &self.targets else {
+            return Err(RasterError::Backend(
+                "cannot present overlay before first static frame".to_owned(),
+            ));
+        };
+        let (width, height) = (targets.width, targets.height);
+        self.ensure_present_pipeline(format);
+
+        let t0 = Instant::now();
+        self.atlas.begin_frame();
+        self.overlay_pass.clear();
+        {
+            let mut enc = SceneEncoder::new(
+                (width, height),
+                scale,
+                self.backdrop_blur_enabled,
+                self.ctx.queue(),
+                &mut self.atlas,
+                &mut self.tess,
+                &mut self.overlay_pass,
+            );
+            enc.encode_overlay_scene(overlay);
+        }
+        let backdrop_time = backdrop_time_sec.filter(|t| t.is_finite());
+        let backdrop_bits = backdrop_time.map(canonical_f32_bits);
+        let backdrop_dirty =
+            self.static_pass.has_backdrop && backdrop_bits != self.last_backdrop_time_bits;
+        self.last_backdrop_time = backdrop_time;
+        self.last_backdrop_time_bits = backdrop_bits;
+        let encode_us = t0.elapsed().as_micros() as u64;
+
+        let t_sub = Instant::now();
+        let readback_tex = self.create_headless_readback_texture(width, height, format);
+        let out_view = readback_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = self.last_bg.unwrap_or(Color::rgb(0, 0, 0));
+        let (draw_calls, executed_blurs) = self.submit_gpu_work(
+            bg,
+            true,
+            backdrop_dirty,
+            backdrop_time,
+            Some(&out_view),
+            format.is_srgb(),
+        );
+        let image = self.readback_texture(&readback_tex, width, height, format)?;
+        let submit_us = t_sub.elapsed().as_micros() as u64;
+
+        let timings = GpuFrameTimings {
+            encode_us,
+            submit_us,
+            total_us: t0.elapsed().as_micros() as u64,
+            draw_calls,
+            sdf_instances: self.overlay_pass.sdf_quads.len() as u32,
+            atlas_instances: self.overlay_pass.atlas_quads.len() as u32,
+            path_vertices: self.overlay_pass.path_verts.len() as u32,
+            blur_passes: executed_blurs,
+            atlas_uploads: self.atlas.uploads_this_frame(),
+            static_cache_hit: true,
+        };
+        self.last_timings = timings;
+        Ok((image, timings))
     }
 
     /// Renders `frame` offscreen on GPU and blocks until GPU completion without CPU pixel readback.
@@ -642,13 +731,20 @@ impl GpuRenderer {
         }
         self.ensure_targets(width, height);
         let t0 = Instant::now();
-        let (static_hit, blur_passes) =
+        let (static_hit, backdrop_dirty, blur_passes) =
             self.prepare_frame_passes(frame, theme_epoch, playhead_color);
         let encode_us = t0.elapsed().as_micros() as u64;
 
         let t_sub = Instant::now();
-        let (draw_calls, executed_blurs) =
-            self.submit_gpu_work(frame.base.background(), static_hit, None, false);
+        let backdrop_time = self.last_backdrop_time;
+        let (draw_calls, executed_blurs) = self.submit_gpu_work(
+            frame.base.background(),
+            static_hit,
+            backdrop_dirty,
+            backdrop_time,
+            None,
+            false,
+        );
         let _ = self.ctx.device().poll(wgpu::PollType::Wait);
         let submit_us = t_sub.elapsed().as_micros() as u64;
 
@@ -678,22 +774,76 @@ impl GpuRenderer {
         theme_epoch: u64,
         playhead_color: Color,
     ) -> Result<(Image, GpuFrameTimings), RasterError> {
+        self.render_headless_with_format(
+            frame,
+            theme_epoch,
+            playhead_color,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+    }
+
+    /// Renders `frame` on GPU into an offscreen texture of `format` and reads pixels back into RGBA8 `Image`.
+    pub fn render_headless_with_format(
+        &mut self,
+        frame: &FrameScene,
+        theme_epoch: u64,
+        playhead_color: Color,
+        format: wgpu::TextureFormat,
+    ) -> Result<(Image, GpuFrameTimings), RasterError> {
         let width = frame.width();
         let height = frame.height();
         if width == 0 || height == 0 {
             return Err(RasterError::Size);
         }
         self.ensure_targets(width, height);
-        self.ensure_present_pipeline(wgpu::TextureFormat::Rgba8Unorm);
+        self.ensure_present_pipeline(format);
 
         let t0 = Instant::now();
-        let (static_hit, blur_passes) =
+        let (static_hit, backdrop_dirty, blur_passes) =
             self.prepare_frame_passes(frame, theme_epoch, playhead_color);
         let encode_us = t0.elapsed().as_micros() as u64;
 
         let t_sub = Instant::now();
-        // Composite onto a dedicated output texture (so scene_tex stays clean without baked overlay).
-        let readback_tex = self.ctx.device().create_texture(&wgpu::TextureDescriptor {
+        let readback_tex = self.create_headless_readback_texture(width, height, format);
+        let out_view = readback_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let backdrop_time = self.last_backdrop_time;
+        let (draw_calls, executed_blurs) = self.submit_gpu_work(
+            frame.base.background(),
+            static_hit,
+            backdrop_dirty,
+            backdrop_time,
+            Some(&out_view),
+            format.is_srgb(),
+        );
+        let image = self.readback_texture(&readback_tex, width, height, format)?;
+        let submit_us = t_sub.elapsed().as_micros() as u64;
+
+        let timings = GpuFrameTimings {
+            encode_us,
+            submit_us,
+            total_us: t0.elapsed().as_micros() as u64,
+            draw_calls,
+            sdf_instances: (self.static_pass.sdf_quads.len() + self.overlay_pass.sdf_quads.len())
+                as u32,
+            atlas_instances: (self.static_pass.atlas_quads.len()
+                + self.overlay_pass.atlas_quads.len()) as u32,
+            path_vertices: (self.static_pass.path_verts.len() + self.overlay_pass.path_verts.len())
+                as u32,
+            blur_passes: executed_blurs.max(blur_passes),
+            atlas_uploads: self.atlas.uploads_this_frame(),
+            static_cache_hit: static_hit,
+        };
+        self.last_timings = timings;
+        Ok((image, timings))
+    }
+
+    fn create_headless_readback_texture(
+        &self,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::Texture {
+        self.ctx.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("purloom_headless_out"),
             size: wgpu::Extent3d {
                 width,
@@ -703,14 +853,19 @@ impl GpuRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        });
-        let out_view = readback_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let (draw_calls, executed_blurs) =
-            self.submit_gpu_work(frame.base.background(), static_hit, Some(&out_view), false);
+        })
+    }
 
+    fn readback_texture(
+        &self,
+        readback_tex: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Result<Image, RasterError> {
         let bytes_per_row = align_to(width * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buf_size = u64::from(bytes_per_row) * u64::from(height);
         let staging = self.ctx.device().create_buffer(&wgpu::BufferDescriptor {
@@ -727,7 +882,7 @@ impl GpuRenderer {
             });
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &readback_tex,
+                texture: readback_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -769,27 +924,19 @@ impl GpuRenderer {
         }
         drop(mapped);
         staging.unmap();
-        let submit_us = t_sub.elapsed().as_micros() as u64;
+
+        if matches!(
+            format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) {
+            for px in pixels.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+        }
 
         let size = IntSize::from_wh(width, height).ok_or(RasterError::Size)?;
         let pixmap = Pixmap::from_vec(pixels, size).ok_or(RasterError::Size)?;
-        let timings = GpuFrameTimings {
-            encode_us,
-            submit_us,
-            total_us: t0.elapsed().as_micros() as u64,
-            draw_calls,
-            sdf_instances: (self.static_pass.sdf_quads.len() + self.overlay_pass.sdf_quads.len())
-                as u32,
-            atlas_instances: (self.static_pass.atlas_quads.len()
-                + self.overlay_pass.atlas_quads.len()) as u32,
-            path_vertices: (self.static_pass.path_verts.len() + self.overlay_pass.path_verts.len())
-                as u32,
-            blur_passes: executed_blurs.max(blur_passes),
-            atlas_uploads: self.atlas.uploads_this_frame(),
-            static_cache_hit: static_hit,
-        };
-        self.last_timings = timings;
-        Ok((Image::from_pixmap(pixmap), timings))
+        Ok(Image::from_pixmap(pixmap))
     }
 
     fn prepare_frame_passes(
@@ -797,14 +944,16 @@ impl GpuRenderer {
         frame: &FrameScene,
         theme_epoch: u64,
         playhead_color: Color,
-    ) -> (bool, u32) {
+    ) -> (bool, bool, u32) {
         let width = frame.width();
         let height = frame.height();
         let scale = frame.scale();
         let scale_bits = canonical_f32_bits(scale);
         let bg = frame.base.background();
+        let backdrop_time = frame.backdrop_time_sec.filter(|t| t.is_finite());
+        let backdrop_bits = backdrop_time.map(canonical_f32_bits);
         let sig = compute_static_sig(
-            hash_scene(&frame.base),
+            hash_scene_static(&frame.base, backdrop_time.is_some()),
             &frame.layers,
             theme_epoch,
             self.backdrop_blur_enabled,
@@ -814,6 +963,11 @@ impl GpuRenderer {
             && self.last_viewport == (width, height)
             && self.last_scale_bits == scale_bits
             && self.last_bg == Some(bg);
+        let backdrop_dirty = if static_hit {
+            self.static_pass.has_backdrop && backdrop_bits != self.last_backdrop_time_bits
+        } else {
+            false
+        };
 
         self.atlas.begin_frame();
 
@@ -836,6 +990,8 @@ impl GpuRenderer {
             self.last_scale_bits = scale_bits;
             self.last_bg = Some(bg);
         }
+        self.last_backdrop_time = backdrop_time;
+        self.last_backdrop_time_bits = backdrop_bits;
 
         self.overlay_pass.clear();
         if !frame.overlay.is_empty() {
@@ -850,23 +1006,29 @@ impl GpuRenderer {
             );
             enc.encode_high_freq_overlay(&frame.overlay, playhead_color);
         }
-        (static_hit, 0)
+        (static_hit, backdrop_dirty, 0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_gpu_work(
         &mut self,
         bg: Color,
         static_hit: bool,
+        backdrop_dirty: bool,
+        backdrop_time: Option<f32>,
         present_target: Option<&wgpu::TextureView>,
         srgb_present: bool,
     ) -> (u32, u32) {
         let device = self.ctx.device();
         let queue = self.ctx.queue();
-        let Some(targets) = &self.targets else {
+        if self.targets.is_none() {
             return (0, 0);
+        }
+        let (width, height) = {
+            let t = self.targets.as_ref().expect("targets checked");
+            (t.width, t.height)
         };
-        let (width, height) = (targets.width, targets.height);
-        let vp_uniform = ViewportUniform::new(width, height, srgb_present);
+        let vp_uniform = ViewportUniform::new(width, height, srgb_present, backdrop_time);
         queue.write_buffer(&self.viewport_buf, 0, bytemuck::bytes_of(&vp_uniform));
 
         if !static_hit {
@@ -921,149 +1083,127 @@ impl GpuRenderer {
         });
         let mut draw_calls = 0u32;
         let mut blur_passes = 0u32;
+        let mut blur_slot_cursor = 0u32;
 
-        // 1. Render static scene into `scene_tex` ONLY when static scene changed.
-        if !static_hit {
-            let clear = wgpu::Color {
-                r: f64::from(bg.r * bg.a),
-                g: f64::from(bg.g * bg.a),
-                b: f64::from(bg.b * bg.a),
-                a: f64::from(bg.a),
-            };
-            let ops = &self.static_pass.ops;
-            let mut idx = 0usize;
-            let mut first_pass = true;
-            while idx < ops.len() || first_pass {
-                let load_op = if first_pass {
-                    first_pass = false;
-                    wgpu::LoadOp::Clear(clear)
-                } else {
-                    wgpu::LoadOp::Load
+        // 1. Render static scene into `scene_tex` ONLY when static scene changed or backdrop time ticked.
+        {
+            let targets = self.targets.as_ref().expect("targets checked");
+            if !static_hit || backdrop_dirty {
+                let clear = wgpu::Color {
+                    r: f64::from(bg.r * bg.a),
+                    g: f64::from(bg.g * bg.a),
+                    b: f64::from(bg.b * bg.a),
+                    a: f64::from(bg.a),
                 };
-                // Emit consecutive non-blur draw ops inside one single render pass.
-                {
-                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("purloom_scene_rpass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &targets.scene_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: load_op,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-                    while idx < ops.len() {
-                        match &ops[idx] {
-                            GpuOp::SdfQuads { range, scissor } => {
-                                if let Some((buf, _)) = &self.sdf_buf {
-                                    rpass.set_scissor_rect(
-                                        scissor[0], scissor[1], scissor[2], scissor[3],
-                                    );
-                                    rpass.set_pipeline(&self.sdf_pipeline);
-                                    rpass.set_bind_group(0, &self.viewport_bg, &[]);
-                                    rpass.set_vertex_buffer(0, buf.slice(..));
-                                    rpass.draw(0..6, range.clone());
-                                    draw_calls += 1;
+                let ops = &self.static_pass.ops;
+                let mut idx = 0usize;
+                let mut first_pass = true;
+                while idx < ops.len() || first_pass {
+                    let load_op = if first_pass {
+                        first_pass = false;
+                        wgpu::LoadOp::Clear(clear)
+                    } else {
+                        wgpu::LoadOp::Load
+                    };
+                    // Emit consecutive non-blur draw ops inside one single render pass.
+                    {
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("purloom_scene_rpass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &targets.scene_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: load_op,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        while idx < ops.len() {
+                            match &ops[idx] {
+                                GpuOp::SdfQuads { range, scissor } => {
+                                    if let Some((buf, _)) = &self.sdf_buf {
+                                        rpass.set_scissor_rect(
+                                            scissor[0], scissor[1], scissor[2], scissor[3],
+                                        );
+                                        rpass.set_pipeline(&self.sdf_pipeline);
+                                        rpass.set_bind_group(0, &self.viewport_bg, &[]);
+                                        rpass.set_vertex_buffer(0, buf.slice(..));
+                                        rpass.draw(0..6, range.clone());
+                                        draw_calls += 1;
+                                    }
+                                    idx += 1;
                                 }
-                                idx += 1;
-                            }
-                            GpuOp::AtlasQuads { range, scissor } => {
-                                if let Some((buf, _)) = &self.atlas_buf {
-                                    rpass.set_scissor_rect(
-                                        scissor[0], scissor[1], scissor[2], scissor[3],
-                                    );
-                                    rpass.set_pipeline(&self.atlas_pipeline);
-                                    rpass.set_bind_group(0, &self.viewport_bg, &[]);
-                                    rpass.set_bind_group(1, self.atlas.bind_group(), &[]);
-                                    rpass.set_vertex_buffer(0, buf.slice(..));
-                                    rpass.draw(0..6, range.clone());
-                                    draw_calls += 1;
+                                GpuOp::AtlasQuads { range, scissor } => {
+                                    if let Some((buf, _)) = &self.atlas_buf {
+                                        rpass.set_scissor_rect(
+                                            scissor[0], scissor[1], scissor[2], scissor[3],
+                                        );
+                                        rpass.set_pipeline(&self.atlas_pipeline);
+                                        rpass.set_bind_group(0, &self.viewport_bg, &[]);
+                                        rpass.set_bind_group(1, self.atlas.bind_group(), &[]);
+                                        rpass.set_vertex_buffer(0, buf.slice(..));
+                                        rpass.draw(0..6, range.clone());
+                                        draw_calls += 1;
+                                    }
+                                    idx += 1;
                                 }
-                                idx += 1;
-                            }
-                            GpuOp::Paths { range, scissor } => {
-                                if let Some((buf, _)) = &self.path_buf {
-                                    rpass.set_scissor_rect(
-                                        scissor[0], scissor[1], scissor[2], scissor[3],
-                                    );
-                                    rpass.set_pipeline(&self.path_pipeline);
-                                    rpass.set_bind_group(0, &self.viewport_bg, &[]);
-                                    rpass.set_vertex_buffer(0, buf.slice(..));
-                                    rpass.draw(range.clone(), 0..1);
-                                    draw_calls += 1;
+                                GpuOp::Paths { range, scissor } => {
+                                    if let Some((buf, _)) = &self.path_buf {
+                                        rpass.set_scissor_rect(
+                                            scissor[0], scissor[1], scissor[2], scissor[3],
+                                        );
+                                        rpass.set_pipeline(&self.path_pipeline);
+                                        rpass.set_bind_group(0, &self.viewport_bg, &[]);
+                                        rpass.set_vertex_buffer(0, buf.slice(..));
+                                        rpass.draw(range.clone(), 0..1);
+                                        draw_calls += 1;
+                                    }
+                                    idx += 1;
                                 }
-                                idx += 1;
-                            }
-                            GpuOp::BackdropBlur { .. } => {
-                                break;
+                                GpuOp::BackdropBlur { .. } => {
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                if idx < ops.len() {
-                    if let GpuOp::BackdropBlur {
-                        region,
-                        clip_rect,
-                        clip_radius,
-                        radius_px,
-                    } = ops[idx]
-                    {
-                        blur_passes += self.blur_pipelines.execute_backdrop_blur(
-                            device,
-                            queue,
-                            &mut encoder,
-                            targets,
-                            &self.linear_sampler,
+                    if idx < ops.len() {
+                        if let GpuOp::BackdropBlur {
                             region,
                             clip_rect,
                             clip_radius,
                             radius_px,
-                        );
-                        draw_calls += blur_passes;
-                        idx += 1;
+                            scissor,
+                        } = ops[idx]
+                        {
+                            let executed = self.blur_pipelines.execute_backdrop_blur(
+                                queue,
+                                &mut encoder,
+                                targets,
+                                &mut blur_slot_cursor,
+                                region,
+                                clip_rect,
+                                clip_radius,
+                                radius_px,
+                                scissor,
+                            );
+                            blur_passes += executed;
+                            draw_calls += executed;
+                            idx += 1;
+                        }
                     }
                 }
             }
         }
 
-        // 2. Present `scene_tex` (or persistent `overlay_tex` when HighFreqOverlay is active) to swapchain/readback target.
+        // 2. Present `scene_tex` to swapchain/readback target.
+        //    When `!srgb_present`, compose HighFreqOverlay directly inside `present_rpass`
+        //    (eliminating 33 MB `overlay_tex` copy & `overlay_rpass` VRAM traffic at 4K).
         if let Some(target_view) = present_target {
-            let source_view = if self.overlay_pass.ops.is_empty() {
-                &targets.scene_view
-            } else {
-                encoder.copy_texture_to_texture(
-                    targets.scene_tex.as_image_copy(),
-                    targets.overlay_tex.as_image_copy(),
-                    wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("purloom_overlay_rpass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &targets.overlay_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                draw_calls += self.emit_overlay_ops(&mut rpass);
-                &targets.overlay_view
-            };
-            if let Some((_, present_pipe)) = &self.present_pipeline {
+            if let Some(pp) = &self.present_pipeline {
                 let u = BlurUniform {
                     texel_size: [1.0 / width as f32, 1.0 / height as f32],
                     offset: 1.0,
@@ -1075,44 +1215,132 @@ impl GpuRenderer {
                     _pad0: 0.0,
                     _pad1: 0.0,
                 };
-                queue.write_buffer(&self.blur_pipelines.uniform_buf, 0, bytemuck::bytes_of(&u));
-                let present_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("purloom_present_bg"),
-                    layout: &self.blur_pipelines.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.blur_pipelines.uniform_buf.as_entire_binding(),
+                queue.write_buffer(
+                    &self.blur_pipelines.present_uniform_buf,
+                    0,
+                    bytemuck::bytes_of(&u),
+                );
+
+                if !srgb_present {
+                    let targets = self.targets.as_ref().expect("targets checked");
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("purloom_present_rpass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    rpass.set_pipeline(&pp.present);
+                    rpass.set_bind_group(0, &targets.present_scene_bg, &[0]);
+                    rpass.draw(0..3, 0..1);
+                    draw_calls += 1;
+
+                    if !self.overlay_pass.ops.is_empty() {
+                        let (sdf_pipe, atlas_pipe, path_pipe) = if let Some(ov_pipes) = &pp.overlay
+                        {
+                            (&ov_pipes.sdf, &ov_pipes.atlas, &ov_pipes.path)
+                        } else {
+                            (&self.sdf_pipeline, &self.atlas_pipeline, &self.path_pipeline)
+                        };
+                        draw_calls += self.emit_overlay_ops_with_pipelines(
+                            &mut rpass, sdf_pipe, atlas_pipe, path_pipe,
+                        );
+                    }
+                } else if self.overlay_pass.ops.is_empty() {
+                    let targets = self.targets.as_ref().expect("targets checked");
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("purloom_present_rpass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    rpass.set_pipeline(&pp.present);
+                    rpass.set_bind_group(0, &targets.present_scene_bg, &[0]);
+                    rpass.draw(0..3, 0..1);
+                    draw_calls += 1;
+                } else {
+                    {
+                        let targets = self.targets.as_mut().expect("targets checked");
+                        let _ = targets.ensure_overlay(
+                            device,
+                            &self.blur_pipelines,
+                            &self.linear_sampler,
+                        );
+                    }
+                    let targets = self.targets.as_ref().expect("targets checked");
+                    let overlay_target = targets
+                        .overlay_target
+                        .as_ref()
+                        .expect("overlay_target initialized");
+                    encoder.copy_texture_to_texture(
+                        targets.scene_tex.as_image_copy(),
+                        overlay_target.tex.as_image_copy(),
+                        wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
                         },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(source_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                        },
-                    ],
-                });
-                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("purloom_present_rpass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: target_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                rpass.set_pipeline(present_pipe);
-                rpass.set_bind_group(0, &present_bg, &[]);
-                rpass.draw(0..3, 0..1);
-                draw_calls += 1;
+                    );
+                    {
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("purloom_overlay_rpass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &overlay_target.view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        draw_calls += self.emit_overlay_ops_with_pipelines(
+                            &mut rpass,
+                            &self.sdf_pipeline,
+                            &self.atlas_pipeline,
+                            &self.path_pipeline,
+                        );
+                    }
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("purloom_present_rpass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    rpass.set_pipeline(&pp.present);
+                    rpass.set_bind_group(0, &overlay_target.present_bg, &[0]);
+                    rpass.draw(0..3, 0..1);
+                    draw_calls += 1;
+                }
             }
         }
 
@@ -1120,14 +1348,20 @@ impl GpuRenderer {
         (draw_calls, blur_passes)
     }
 
-    fn emit_overlay_ops<'a>(&'a self, rpass: &mut wgpu::RenderPass<'a>) -> u32 {
+    fn emit_overlay_ops_with_pipelines<'a>(
+        &'a self,
+        rpass: &mut wgpu::RenderPass<'a>,
+        sdf_pipe: &'a wgpu::RenderPipeline,
+        atlas_pipe: &'a wgpu::RenderPipeline,
+        path_pipe: &'a wgpu::RenderPipeline,
+    ) -> u32 {
         let mut draws = 0u32;
         for op in &self.overlay_pass.ops {
             match op {
                 GpuOp::SdfQuads { range, scissor } => {
                     if let Some((buf, _)) = &self.overlay_sdf_buf {
                         rpass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
-                        rpass.set_pipeline(&self.sdf_pipeline);
+                        rpass.set_pipeline(sdf_pipe);
                         rpass.set_bind_group(0, &self.viewport_bg, &[]);
                         rpass.set_vertex_buffer(0, buf.slice(..));
                         rpass.draw(0..6, range.clone());
@@ -1137,7 +1371,7 @@ impl GpuRenderer {
                 GpuOp::AtlasQuads { range, scissor } => {
                     if let Some((buf, _)) = &self.overlay_atlas_buf {
                         rpass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
-                        rpass.set_pipeline(&self.atlas_pipeline);
+                        rpass.set_pipeline(atlas_pipe);
                         rpass.set_bind_group(0, &self.viewport_bg, &[]);
                         rpass.set_bind_group(1, self.atlas.bind_group(), &[]);
                         rpass.set_vertex_buffer(0, buf.slice(..));
@@ -1148,7 +1382,7 @@ impl GpuRenderer {
                 GpuOp::Paths { range, scissor } => {
                     if let Some((buf, _)) = &self.overlay_path_buf {
                         rpass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
-                        rpass.set_pipeline(&self.path_pipeline);
+                        rpass.set_pipeline(path_pipe);
                         rpass.set_bind_group(0, &self.viewport_bg, &[]);
                         rpass.set_vertex_buffer(0, buf.slice(..));
                         rpass.draw(range.clone(), 0..1);
@@ -1160,6 +1394,95 @@ impl GpuRenderer {
         }
         draws
     }
+}
+
+fn create_draw_pipelines(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    sdf_pl: &wgpu::PipelineLayout,
+    atlas_pl: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+) -> (
+    wgpu::RenderPipeline,
+    wgpu::RenderPipeline,
+    wgpu::RenderPipeline,
+) {
+    let sdf = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("purloom_sdf_pipeline"),
+        layout: Some(sdf_pl),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_sdf_quad"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[SdfQuadInstance::vertex_buffer_layout()],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_sdf_quad"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    });
+    let atlas = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("purloom_atlas_pipeline"),
+        layout: Some(atlas_pl),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_atlas_quad"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[AtlasQuadInstance::vertex_buffer_layout()],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_atlas_quad"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    });
+    let path = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("purloom_path_pipeline"),
+        layout: Some(sdf_pl),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_path"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[PathVertex::vertex_buffer_layout()],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_path"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    });
+    (sdf, atlas, path)
 }
 
 fn upload_slice<T: bytemuck::Pod>(

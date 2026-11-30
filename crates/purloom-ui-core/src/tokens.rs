@@ -1,5 +1,6 @@
-//! Figma design tokens: four theme palettes, type scale, radii, spacing, clip colours (D31)
-//! and the colour-role rules from `Components & Motion`.
+//! Figma design tokens: five theme palettes (Day, Night, Meadow, Tide, Anodized Aluminum),
+//! type scale, radii, spacing, clip colours (D31) and the colour-role rules from
+//! `Components & Motion`.
 
 use purloom_gfx::Color;
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ const fn hexa(rgba: u32) -> Color {
     )
 }
 
-/// The four shipped themes. Default is Day, matching the Figma primary frame.
+/// The five shipped themes. Default is Day, matching the Figma primary frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ThemeId {
     #[default]
@@ -25,10 +26,27 @@ pub enum ThemeId {
     Night,
     Meadow,
     Tide,
+    Aluminum,
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 4] = [Self::Day, Self::Night, Self::Meadow, Self::Tide];
+    pub const ALL: [ThemeId; 5] = [
+        Self::Day,
+        Self::Night,
+        Self::Meadow,
+        Self::Tide,
+        Self::Aluminum,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Day => "Day",
+            Self::Night => "Night",
+            Self::Meadow => "Meadow",
+            Self::Tide => "Tide",
+            Self::Aluminum => "Aluminum",
+        }
+    }
 
     pub const fn is_dark(self) -> bool {
         matches!(self, Self::Night)
@@ -40,16 +58,42 @@ impl ThemeId {
             Self::Night => &NIGHT,
             Self::Meadow => &MEADOW,
             Self::Tide => &TIDE,
+            Self::Aluminum => &ALUMINUM,
         }
+    }
+
+    pub const fn has_backdrop_shader(self) -> bool {
+        !matches!(self, Self::Aluminum)
     }
 
     /// `BackdropShader` variant id understood by `purloom-gfx`.
     pub const fn backdrop_variant(self) -> u32 {
         match self {
-            Self::Day => 0,
+            Self::Day | Self::Aluminum => 0,
             Self::Night => 1,
             Self::Meadow => 2,
             Self::Tide => 3,
+        }
+    }
+}
+
+impl std::fmt::Display for ThemeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for ThemeId {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "day" => Ok(Self::Day),
+            "night" => Ok(Self::Night),
+            "meadow" => Ok(Self::Meadow),
+            "tide" => Ok(Self::Tide),
+            "aluminum" | "aluminium" => Ok(Self::Aluminum),
+            other => Err(format!("unknown theme: {other}")),
         }
     }
 }
@@ -149,6 +193,20 @@ pub const TIDE: Palette = Palette {
     footer_icon_on_bg: hex(0xFCFEFE), control_track: hex(0xB3C5CC),
 };
 
+#[rustfmt::skip]
+pub const ALUMINUM: Palette = Palette {
+    desk: hex(0xCDD3DA), sheet: hex(0xE8ECF0), sheet_2: hex(0xDFE4EA), sheet_3: hex(0xD6DCE3),
+    canvas: hex(0xEEF1F4), well: hex(0xCFD5DD), raised: hex(0xF4F6F9),
+    line: hex(0xBCC3CC), line_strong: hex(0x9FA8B4),
+    ink: hex(0x171B21), sub: hex(0x39414C), muted: hex(0x4B5562), on_primary: hex(0xFAFBFD),
+    primary: hex(0xA84B31), primary_soft: hex(0xECD9D2), select: hex(0x2B6B8E),
+    play: hex(0x22272F), play_on: hex(0xF4F6F9),
+    run: hex(0x3F7E4E), playhead: hex(0xA57A25), record: hex(0xC43E2B),
+    shade: hexa(0x10182428), shade_2: hexa(0x10182416), shade_3: hexa(0x1018240C), light: hexa(0xFFFFFFEB),
+    footer_bg: hex(0xDFE4EA), footer_icon: hex(0x4B5562), footer_icon_on: hex(0x171B21),
+    footer_icon_on_bg: hex(0xF4F6F9), control_track: hex(0x9FA8B4),
+};
+
 /// Colour roles: "colour follows the thing, not the screen".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColorRole {
@@ -172,6 +230,54 @@ pub enum ColorRole {
 }
 
 impl Palette {
+    /// Linearly interpolates every semantic token from `a` (`t = 0.0`) to `b` (`t = 1.0`)
+    /// for 240 ms theme cross-fades.
+    pub fn lerp(a: &Palette, b: &Palette, t: f32) -> Palette {
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if t <= 0.0 {
+            return *a;
+        }
+        if t >= 1.0 {
+            return *b;
+        }
+        Palette {
+            desk: a.desk.mix(b.desk, t),
+            sheet: a.sheet.mix(b.sheet, t),
+            sheet_2: a.sheet_2.mix(b.sheet_2, t),
+            sheet_3: a.sheet_3.mix(b.sheet_3, t),
+            canvas: a.canvas.mix(b.canvas, t),
+            well: a.well.mix(b.well, t),
+            raised: a.raised.mix(b.raised, t),
+            line: a.line.mix(b.line, t),
+            line_strong: a.line_strong.mix(b.line_strong, t),
+            ink: a.ink.mix(b.ink, t),
+            sub: a.sub.mix(b.sub, t),
+            muted: a.muted.mix(b.muted, t),
+            on_primary: a.on_primary.mix(b.on_primary, t),
+            primary: a.primary.mix(b.primary, t),
+            primary_soft: a.primary_soft.mix(b.primary_soft, t),
+            select: a.select.mix(b.select, t),
+            play: a.play.mix(b.play, t),
+            play_on: a.play_on.mix(b.play_on, t),
+            run: a.run.mix(b.run, t),
+            playhead: a.playhead.mix(b.playhead, t),
+            record: a.record.mix(b.record, t),
+            shade: a.shade.mix(b.shade, t),
+            shade_2: a.shade_2.mix(b.shade_2, t),
+            shade_3: a.shade_3.mix(b.shade_3, t),
+            light: a.light.mix(b.light, t),
+            footer_bg: a.footer_bg.mix(b.footer_bg, t),
+            footer_icon: a.footer_icon.mix(b.footer_icon, t),
+            footer_icon_on: a.footer_icon_on.mix(b.footer_icon_on, t),
+            footer_icon_on_bg: a.footer_icon_on_bg.mix(b.footer_icon_on_bg, t),
+            control_track: a.control_track.mix(b.control_track, t),
+        }
+    }
+
     /// Resolves a role to a theme colour. `Track` needs the track colour, so it falls back to
     /// `muted` here; call [`clip_tint`] with the track's own colour instead.
     pub fn role(&self, role: ColorRole) -> Color {

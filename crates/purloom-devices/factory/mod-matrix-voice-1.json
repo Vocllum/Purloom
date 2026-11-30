@@ -34,7 +34,12 @@
 {"key":"mod_depth","name":"Mod Depth","node":8,"target":"scale"}
 ],
 "panels":[{"id":21,"name":"Mod Matrix","schema":1,"bindings":[{"control":"cutoff","exposed":"cutoff"},{"control":"resonance","exposed":"resonance"},{"control":"mod_depth","exposed":"mod_depth"}],"blob":{"layout":"row"}}],
-"presets":[{"id":22,"name":"Init","values":{"cutoff":0.5663233399391174,"resonance":0.32644113380468137,"mod_depth":0.515625}}],
+"presets":[
+{"id":22,"name":"Init","values":{"cutoff":0.5663233399391174,"resonance":0.32644113380468137,"mod_depth":0.515625}},
+{"id":23,"name":"Acid Squelch","values":{"cutoff":0.38,"resonance":0.76,"mod_depth":0.82}},
+{"id":24,"name":"Glass Motion","values":{"cutoff":0.68,"resonance":0.44,"mod_depth":0.65}},
+{"id":25,"name":"Subtle Drift","values":{"cutoff":0.48,"resonance":0.25,"mod_depth":0.32}}
+],
 "origin":{"kind":"purloom.mod-matrix-voice","version":1}
 },
 "renames":[]

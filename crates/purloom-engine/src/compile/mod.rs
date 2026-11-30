@@ -6,9 +6,9 @@ use purloom_audio_io::{
     channels_dropped, AssetFailure, AssetStore, Pcm, WarpAlgorithm, WarpAnchor, WarpConfig, WarpMap,
 };
 use purloom_core::{
-    clamp_fade_curve, Asset, AssetId, Clip, ClipId, ClipPoolId, Device, DeviceId, EdgeFadeMode,
-    EdgeFades, LauncherClip, Project, RateMap, Target, Tick, Track, TrackId, TrackKind,
-    WarpStretchMode,
+    clamp_fade_curve, Asset, AssetId, Clip, ClipId, ClipPoolId, ContainerId, Device, DeviceId,
+    EdgeFadeMode, EdgeFades, LauncherClip, Project, RateMap, Target, Tick, Track, TrackId,
+    TrackKind, WarpStretchMode,
 };
 use purloom_devices::ModuleRegistry;
 
@@ -1284,6 +1284,162 @@ fn build_warp_anchors(
     anchors
 }
 
+struct CompSlice {
+    clip_id: ClipId,
+    orig_start: i64,
+    orig_end: i64,
+    f_start: i64,
+    f_end: i64,
+    audio_start: i64,
+    audio_end: i64,
+    fade_in: Option<(u32, f32)>,
+    fade_out: Option<(u32, f32)>,
+}
+
+struct PlacedCandidate {
+    subject: Subject,
+    clip: PlanClip,
+    warp: Option<WarpedAudioPlayer<ClipWarpSource>>,
+}
+
+fn comp_crossfade_frames(project: &Project, rate: u32) -> (u64, f32) {
+    let settings = project.studio_flags().comp_settings.sanitized();
+    let frames = if settings.auto_xfade && settings.crossfade_ms > 0.0 {
+        (f64::from(rate) * f64::from(settings.crossfade_ms) / 1_000.0)
+            .round()
+            .max(0.0) as u64
+    } else {
+        0
+    };
+    (frames, settings.curve)
+}
+
+fn clamp_slice_fades(
+    frames: u64,
+    raw_in: u64,
+    raw_out: u64,
+    has_seam_in: bool,
+    has_seam_out: bool,
+) -> (u32, u32) {
+    let max_u32 = u64::from(u32::MAX);
+    let mut fade_in = raw_in.min(frames).min(max_u32) as u32;
+    let mut fade_out = raw_out.min(frames).min(max_u32) as u32;
+    if u64::from(fade_in) + u64::from(fade_out) > frames {
+        match (has_seam_in, has_seam_out) {
+            (true, false) => {
+                fade_out = (frames - u64::from(fade_in)).min(max_u32) as u32;
+            }
+            (false, true) => {
+                fade_in = (frames - u64::from(fade_out)).min(max_u32) as u32;
+            }
+            _ => {
+                let half = (frames / 2).min(max_u32) as u32;
+                fade_in = fade_in.min(half);
+                fade_out = fade_out.min((frames - u64::from(fade_in)).min(max_u32) as u32);
+            }
+        }
+    }
+    (fade_in, fade_out)
+}
+
+fn merged_non_take_runs(
+    project: &Project,
+    track: TrackId,
+    suppressed: &BTreeSet<ClipId>,
+) -> Vec<Clip> {
+    let mut runs: Vec<Clip> = Vec::new();
+    let mut waiting: BTreeMap<(Option<ContainerId>, AssetId, i64, i64), Vec<usize>> =
+        BTreeMap::new();
+    for clip in project.clips_on_track(track) {
+        if suppressed.contains(&clip.id) {
+            continue;
+        }
+        if clip.stretch_length.is_some() {
+            runs.push(*clip);
+            continue;
+        }
+        let container = project.container_of_clip(clip.id);
+        let wanted = (container, clip.asset, clip.source_offset, clip.start.0);
+        let joined = waiting
+            .get_mut(&wanted)
+            .filter(|candidates| !candidates.is_empty())
+            .map(|candidates| candidates.remove(0));
+        let index = match joined {
+            Some(index) => {
+                let run = &mut runs[index];
+                run.source_frames = run.source_frames.saturating_add(clip.source_frames);
+                index
+            }
+            None => {
+                runs.push(*clip);
+                runs.len() - 1
+            }
+        };
+        if let Some(end) = project.clip_end(clip.id) {
+            let next = clip.source_offset.saturating_add(clip.source_frames);
+            let candidates = waiting
+                .entry((container, clip.asset, next, end.0))
+                .or_default();
+            let at = candidates.partition_point(|&other| other < index);
+            candidates.insert(at, index);
+        }
+    }
+    runs
+}
+
+fn apply_comp_seam_crossfades(slices: &mut [CompSlice], comp_xfade_frames: u64, comp_curve: f32) {
+    if comp_xfade_frames == 0 || slices.len() < 2 {
+        return;
+    }
+    let n = slices.len();
+    let mut has_left_seam = vec![false; n];
+    let mut has_right_seam = vec![false; n];
+    for i in 0..(n - 1) {
+        if slices[i].orig_end == slices[i + 1].orig_start {
+            has_right_seam[i] = true;
+            has_left_seam[i + 1] = true;
+        }
+    }
+    let interior_budget: Vec<u64> = (0..n)
+        .map(|idx| {
+            let len = (slices[idx].orig_end - slices[idx].orig_start) as u64;
+            if has_left_seam[idx] && has_right_seam[idx] {
+                len / 2
+            } else {
+                len
+            }
+        })
+        .collect();
+    let half_right = comp_xfade_frames / 2;
+    let half_left = comp_xfade_frames - half_right;
+    for i in 0..(n - 1) {
+        if !has_right_seam[i] {
+            continue;
+        }
+        let right_handle = (slices[i].audio_end - slices[i].orig_end).max(0) as u64;
+        let left_handle = (slices[i + 1].orig_start - slices[i + 1].audio_start).max(0) as u64;
+        let ext_right = half_right.min(right_handle).min(interior_budget[i + 1]);
+        let ext_left = half_left.min(left_handle).min(interior_budget[i]);
+        let overlap = ext_left + ext_right;
+        if overlap > 0 {
+            slices[i].f_end = slices[i].orig_end + ext_right as i64;
+            slices[i + 1].f_start = slices[i + 1].orig_start - ext_left as i64;
+            let fade = overlap.min(u64::from(u32::MAX)) as u32;
+            slices[i].fade_out = Some((fade, comp_curve));
+            slices[i + 1].fade_in = Some((fade, comp_curve));
+        } else {
+            let fade = comp_xfade_frames
+                .min(interior_budget[i])
+                .min(interior_budget[i + 1])
+                .min(u64::from(u32::MAX)) as u32;
+            if fade > 0 {
+                slices[i].fade_out = Some((fade, comp_curve));
+                slices[i + 1].fade_in = Some((fade, comp_curve));
+            }
+        }
+    }
+}
+
 fn place_track(
     project: &Project,
     track: &Track,
@@ -1292,88 +1448,214 @@ fn place_track(
     diagnostics: &mut Vec<Diagnostic>,
     edge_fades: ClipFades,
 ) -> Placed {
-    let take_ranges: Vec<(Tick, Tick, ClipId)> = project
+    let mut take_owned_clips: BTreeSet<ClipId> = BTreeSet::new();
+    let mut raw_take_ranges: Vec<(Tick, Tick, ClipId)> = Vec::new();
+    for lane in project
         .take_lanes()
         .values()
         .filter(|lane| lane.track == track.id)
-        .flat_map(|lane| lane.active_ranges.iter().copied())
-        .collect();
+    {
+        if let Some(source_clip) = lane.source_clip {
+            take_owned_clips.insert(source_clip);
+        }
+        for &(r_start, r_end, r_clip) in &lane.active_ranges {
+            take_owned_clips.insert(r_clip);
+            if r_end > r_start {
+                raw_take_ranges.push((r_start, r_end, r_clip));
+            }
+        }
+    }
+
     let mut layers = overlap::Layers::new();
     let mut placed = Placed {
         clips: Vec::new(),
         warps: Vec::new(),
         end: 0,
     };
-    for clip in &seam::merged_runs(project, track.id) {
-        let subject = Subject::Clip(clip.id);
-        if clip.stretch_length.is_some() && !layers.has_room(view.frame_at(clip.start)) {
-            diagnostics.push(Diagnostic::new(
-                subject,
-                DiagnosticKind::OverlapDepthExceeded,
-            ));
-            continue;
+
+    if take_owned_clips.is_empty() {
+        for clip in &seam::merged_runs(project, track.id) {
+            let subject = Subject::Clip(clip.id);
+            if clip.stretch_length.is_some() && !layers.has_room(view.frame_at(clip.start)) {
+                diagnostics.push(Diagnostic::new(
+                    subject,
+                    DiagnosticKind::OverlapDepthExceeded,
+                ));
+                continue;
+            }
+            let Some((audio, warp_player)) = sources.plan_clip(view, clip, diagnostics, edge_fades)
+            else {
+                continue;
+            };
+            let end = audio.end();
+            if !layers.admit(audio.start, end) {
+                diagnostics.push(Diagnostic::new(
+                    subject,
+                    DiagnosticKind::OverlapDepthExceeded,
+                ));
+                continue;
+            }
+            placed.end = placed.end.max(end);
+            let clip_index = placed.clips.len() as u32;
+            placed.clips.push(audio);
+            if let Some(player) = warp_player {
+                placed.warps.push(BusWarpClip {
+                    clip_index,
+                    player,
+                    last_timeline: None,
+                });
+            }
         }
+        return placed;
+    }
+
+    let mut candidates: Vec<PlacedCandidate> = Vec::new();
+    for clip in &merged_non_take_runs(project, track.id, &take_owned_clips) {
+        let subject = Subject::Clip(clip.id);
         let Some((audio, warp_player)) = sources.plan_clip(view, clip, diagnostics, edge_fades)
         else {
             continue;
         };
-        if take_ranges.iter().any(|&(_, _, id)| id == clip.id) {
-            for &(r_start, r_end, r_clip) in &take_ranges {
-                if r_clip != clip.id || r_end <= r_start {
-                    continue;
-                }
-                let f_start = view.frame_at(r_start).max(audio.start);
-                let f_end = view.frame_at(r_end).min(audio.end());
-                if f_end <= f_start {
-                    continue;
-                }
-                let delta = (f_start - audio.start) as u64;
-                let frames = (f_end - f_start) as u64;
-                let slice = Placement {
-                    start: f_start,
-                    pcm_start: audio.pcm_start + delta,
-                    frames,
-                };
-                let (fade_in, fade_out) = edge_fades.for_slice(view.rate(), &audio.pcm, slice);
-                let comp_clip = PlanClip {
-                    pcm: Arc::clone(&audio.pcm),
-                    start: f_start,
-                    pcm_start: audio.pcm_start + delta,
-                    frames,
-                    fade_in,
-                    fade_out,
-                    gain: audio.gain,
-                    fade_in_curve: audio.fade_in_curve,
-                    fade_out_curve: audio.fade_out_curve,
-                    reverse: audio.reverse,
-                    loop_frames: audio.loop_frames.map(|l| l.min(frames)),
-                    pitch_semitones: audio.pitch_semitones,
-                };
-                let end = comp_clip.end();
-                if !layers.admit(comp_clip.start, end) {
-                    diagnostics.push(Diagnostic::new(
-                        subject,
-                        DiagnosticKind::OverlapDepthExceeded,
-                    ));
-                    continue;
-                }
-                placed.end = placed.end.max(end);
-                placed.clips.push(comp_clip);
+        candidates.push(PlacedCandidate {
+            subject,
+            clip: audio,
+            warp: warp_player,
+        });
+    }
+
+    raw_take_ranges.sort_by_key(|&(start, end, clip_id)| (start, end, clip_id));
+    let mut comp_ranges: Vec<(Tick, Tick, ClipId)> = Vec::with_capacity(raw_take_ranges.len());
+    for (start, end, clip_id) in raw_take_ranges {
+        if let Some(last) = comp_ranges.last_mut() {
+            if last.1 == start && last.2 == clip_id {
+                last.1 = end;
+                continue;
             }
+        }
+        comp_ranges.push((start, end, clip_id));
+    }
+
+    let mut planned_takes: BTreeMap<ClipId, PlanClip> = BTreeMap::new();
+    for &(_, _, clip_id) in &comp_ranges {
+        if planned_takes.contains_key(&clip_id) {
             continue;
         }
-        let end = audio.end();
-        if !layers.admit(audio.start, end) {
+        let Some(clip) = project
+            .clips()
+            .get(&clip_id)
+            .filter(|clip| clip.track == track.id)
+        else {
+            continue;
+        };
+        if let Some((audio, _warp_player)) = sources.plan_clip(view, clip, diagnostics, edge_fades)
+        {
+            planned_takes.insert(clip_id, audio);
+        }
+    }
+
+    let mut slices: Vec<CompSlice> = Vec::with_capacity(comp_ranges.len());
+    for &(r_start, r_end, r_clip) in &comp_ranges {
+        let Some(audio) = planned_takes.get(&r_clip) else {
+            continue;
+        };
+        let max_pcm_frames = audio.pcm.available_frames().saturating_sub(audio.pcm_start);
+        let audio_end = audio
+            .end()
+            .min(
+                audio
+                    .start
+                    .saturating_add(i64::try_from(max_pcm_frames).unwrap_or(i64::MAX)),
+            )
+            .min(MAX_PLAN_FRAMES);
+        let f_start = view.frame_at(r_start).max(audio.start);
+        let f_end = view.frame_at(r_end).min(audio_end);
+        if f_end <= f_start {
+            continue;
+        }
+        slices.push(CompSlice {
+            clip_id: r_clip,
+            orig_start: f_start,
+            orig_end: f_end,
+            f_start,
+            f_end,
+            audio_start: audio.start,
+            audio_end,
+            fade_in: None,
+            fade_out: None,
+        });
+    }
+
+    let (comp_xfade_frames, comp_curve) = comp_crossfade_frames(project, view.rate());
+    apply_comp_seam_crossfades(&mut slices, comp_xfade_frames, comp_curve);
+
+    for comp in slices {
+        let Some(audio) = planned_takes.get(&comp.clip_id) else {
+            continue;
+        };
+        let delta = (comp.f_start - audio.start) as u64;
+        let frames = (comp.f_end - comp.f_start) as u64;
+        let pcm_start = audio.pcm_start + delta;
+        let slice = Placement {
+            start: comp.f_start,
+            pcm_start,
+            frames,
+        };
+        let (edge_in, edge_out) = edge_fades.for_slice(view.rate(), &audio.pcm, slice);
+        let (raw_in, fade_in_curve) = match comp.fade_in {
+            Some((fade, curve)) => (u64::from(fade), curve),
+            None => (u64::from(edge_in), audio.fade_in_curve),
+        };
+        let (raw_out, fade_out_curve) = match comp.fade_out {
+            Some((fade, curve)) => (u64::from(fade), curve),
+            None => (u64::from(edge_out), audio.fade_out_curve),
+        };
+        let (fade_in, fade_out) = clamp_slice_fades(
+            frames,
+            raw_in,
+            raw_out,
+            comp.fade_in.is_some(),
+            comp.fade_out.is_some(),
+        );
+        let available = audio.pcm.available_frames();
+        let loop_frames = audio
+            .loop_frames
+            .map(|l| l.min(frames).min(available.saturating_sub(pcm_start)))
+            .filter(|&l| l > 0);
+        let comp_clip = PlanClip {
+            pcm: Arc::clone(&audio.pcm),
+            start: comp.f_start,
+            pcm_start,
+            frames,
+            fade_in,
+            fade_out,
+            gain: audio.gain,
+            fade_in_curve,
+            fade_out_curve,
+            reverse: audio.reverse,
+            loop_frames,
+            pitch_semitones: audio.pitch_semitones,
+        };
+        candidates.push(PlacedCandidate {
+            subject: Subject::Clip(comp.clip_id),
+            clip: comp_clip,
+            warp: None,
+        });
+    }
+
+    candidates.sort_by_key(|candidate| candidate.clip.start);
+    for candidate in candidates {
+        let end = candidate.clip.end();
+        if !layers.admit(candidate.clip.start, end) {
             diagnostics.push(Diagnostic::new(
-                subject,
+                candidate.subject,
                 DiagnosticKind::OverlapDepthExceeded,
             ));
             continue;
         }
         placed.end = placed.end.max(end);
         let clip_index = placed.clips.len() as u32;
-        placed.clips.push(audio);
-        if let Some(player) = warp_player {
+        placed.clips.push(candidate.clip);
+        if let Some(player) = candidate.warp {
             placed.warps.push(BusWarpClip {
                 clip_index,
                 player,
@@ -1386,9 +1668,72 @@ fn place_track(
 
 #[cfg(test)]
 mod tests {
-    use purloom_core::{Meter, MeterMap, Tempo, TempoMap, Tick, PPQ};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::LaunchGrid;
+    use purloom_audio_io::{encode_wav, AssetStore, Dither, OutputFormat};
+    use purloom_core::{
+        hash_file, AssetId, ClipId, Command, CompSettings, History, LaneId, Meter, MeterMap,
+        Project, ProjectStudioFlags, Tempo, TempoMap, Tick, TrackId, PPQ,
+    };
+    use purloom_devices::ModuleRegistry;
+
+    use super::{compile, prepare_assets, LaunchGrid};
+    use crate::{render_offline, EngineConfig};
+
+    struct TempMediaDir(PathBuf);
+
+    impl TempMediaDir {
+        fn new(label: &str) -> Self {
+            static SERIAL: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "purloom-compile-comp-{label}-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempMediaDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const TEST_RATE: u32 = 48_000;
+
+    fn write_constant_asset(
+        project: &mut Project,
+        history: &mut History,
+        dir: &TempMediaDir,
+        name: &str,
+        frames: usize,
+        value: f32,
+    ) -> AssetId {
+        let samples = vec![value; frames * 2];
+        let bytes =
+            encode_wav(&samples, 2, TEST_RATE, OutputFormat::Float32, Dither::None).unwrap();
+        let path = dir.0.join(name);
+        fs::write(&path, bytes).unwrap();
+        let hash = hash_file(&path).unwrap();
+        let changes = history
+            .do_changes(
+                project,
+                Command::AddAsset {
+                    rel_path: name.to_owned(),
+                    content_hash: hash,
+                    channels: 2,
+                    sample_rate: TEST_RATE,
+                    frames: frames as i64,
+                },
+            )
+            .unwrap();
+        AssetId(changes.created[0])
+    }
 
     #[test]
     fn quantization_uses_meter_change_boundaries_and_the_engine_rate_map() {
@@ -1405,5 +1750,310 @@ mod tests {
         assert_eq!(grid.next_bar(frame(2 * PPQ) - 1), frame(2 * PPQ));
         assert_eq!(grid.next_bar(frame(2 * PPQ)), frame(5 * PPQ));
         assert_eq!(grid.next_bar(frame(5 * PPQ) + 1), frame(8 * PPQ));
+    }
+
+    #[test]
+    fn unused_take_source_clips_never_bleed_over_active_comp() {
+        const RATE: u32 = 48_000;
+        const FRAMES: usize = 2_400; // 96 ticks @ 120 BPM (25 frames/tick)
+        let dir = TempMediaDir::new("take-bleed");
+        let mut project = Project::new();
+        let mut history = History::new();
+
+        let track = TrackId(
+            history
+                .do_changes(
+                    &mut project,
+                    Command::AddTrack {
+                        name: "Vox".to_owned(),
+                    },
+                )
+                .unwrap()
+                .created[0],
+        );
+        let a1 = write_constant_asset(&mut project, &mut history, &dir, "t1.wav", FRAMES, 0.2);
+        let a2 = write_constant_asset(&mut project, &mut history, &dir, "t2.wav", FRAMES, 0.4);
+        let a3 = write_constant_asset(&mut project, &mut history, &dir, "t3.wav", FRAMES, 0.6);
+
+        let mut add_take = |asset: AssetId, name: &str| -> (ClipId, LaneId) {
+            let clip = ClipId(
+                history
+                    .do_changes(
+                        &mut project,
+                        Command::AddClip {
+                            track,
+                            asset,
+                            start: Tick(0),
+                            source_offset: 0,
+                            source_frames: FRAMES as i64,
+                        },
+                    )
+                    .unwrap()
+                    .created[0],
+            );
+            let lane = LaneId(
+                history
+                    .do_changes(
+                        &mut project,
+                        Command::AddTakeLane {
+                            track,
+                            name: name.to_owned(),
+                        },
+                    )
+                    .unwrap()
+                    .created[0],
+            );
+            history
+                .do_(
+                    &mut project,
+                    Command::SetTakeLaneSourceClip {
+                        id: lane,
+                        source_clip: Some(clip),
+                    },
+                )
+                .unwrap();
+            (clip, lane)
+        };
+
+        let (c1, l1) = add_take(a1, "Take 1");
+        let (_c2, _l2) = add_take(a2, "Take 2");
+        let (c3, l3) = add_take(a3, "Take 3");
+
+        // Only Take 3 is active over [0, 96); Take 1 and Take 2 have empty active_ranges.
+        history
+            .do_(
+                &mut project,
+                Command::SetCompRegion {
+                    take_lane: l3,
+                    active_ranges: vec![(Tick(0), Tick(96), c3)],
+                },
+            )
+            .unwrap();
+
+        let mut store = AssetStore::new(dir.0.clone(), 1 << 24);
+        let reg = ModuleRegistry::builtin();
+        prepare_assets(&project, &mut store, RATE).unwrap();
+        let compiled = compile(&project, &store, &reg, RATE).unwrap();
+        assert_eq!(compiled.plan.buses()[0].clips.len(), 1);
+        let out = render_offline(EngineConfig::new(RATE), compiled.plan, FRAMES).unwrap();
+        let mid = out[1_200 * 2];
+        assert!(
+            (mid - 0.6).abs() < 1e-4,
+            "expected only active Take 3 (0.6) without unused take bleed, got {mid}"
+        );
+
+        // Partial comp: Take 1 owns [0, 48), Take 3 owns [48, 96), Take 2 remains completely inactive.
+        history
+            .do_(
+                &mut project,
+                Command::SetCompRegion {
+                    take_lane: l1,
+                    active_ranges: vec![(Tick(0), Tick(48), c1)],
+                },
+            )
+            .unwrap();
+        history
+            .do_(
+                &mut project,
+                Command::SetCompRegion {
+                    take_lane: l3,
+                    active_ranges: vec![(Tick(48), Tick(96), c3)],
+                },
+            )
+            .unwrap();
+
+        let compiled = compile(&project, &store, &reg, RATE).unwrap();
+        assert_eq!(compiled.plan.buses()[0].clips.len(), 2);
+        let out = render_offline(EngineConfig::new(RATE), compiled.plan, FRAMES).unwrap();
+        assert!(
+            (out[400 * 2] - 0.2).abs() < 1e-4,
+            "expected Take 1 (0.2) in first half, got {}",
+            out[400 * 2]
+        );
+        assert!(
+            (out[2_000 * 2] - 0.6).abs() < 1e-4,
+            "expected Take 3 (0.6) in second half, got {}",
+            out[2_000 * 2]
+        );
+    }
+
+    #[test]
+    fn live_comp_compilation_applies_project_comp_settings_crossfade() {
+        const RATE: u32 = 48_000;
+        const FRAMES: usize = 2_400; // 96 ticks @ 120 BPM
+        let dir = TempMediaDir::new("comp-xfade");
+        let mut project = Project::new();
+        let mut history = History::new();
+
+        let track = TrackId(
+            history
+                .do_changes(
+                    &mut project,
+                    Command::AddTrack {
+                        name: "Vox".to_owned(),
+                    },
+                )
+                .unwrap()
+                .created[0],
+        );
+        let a1 = write_constant_asset(&mut project, &mut history, &dir, "a.wav", FRAMES, 1.0);
+        let a2 = write_constant_asset(&mut project, &mut history, &dir, "b.wav", FRAMES, 1.0);
+        let c1 = ClipId(
+            history
+                .do_changes(
+                    &mut project,
+                    Command::AddClip {
+                        track,
+                        asset: a1,
+                        start: Tick(0),
+                        source_offset: 0,
+                        source_frames: FRAMES as i64,
+                    },
+                )
+                .unwrap()
+                .created[0],
+        );
+        let c2 = ClipId(
+            history
+                .do_changes(
+                    &mut project,
+                    Command::AddClip {
+                        track,
+                        asset: a2,
+                        start: Tick(0),
+                        source_offset: 0,
+                        source_frames: FRAMES as i64,
+                    },
+                )
+                .unwrap()
+                .created[0],
+        );
+        let l1 = LaneId(
+            history
+                .do_changes(
+                    &mut project,
+                    Command::AddTakeLane {
+                        track,
+                        name: "Take 1".to_owned(),
+                    },
+                )
+                .unwrap()
+                .created[0],
+        );
+        let l2 = LaneId(
+            history
+                .do_changes(
+                    &mut project,
+                    Command::AddTakeLane {
+                        track,
+                        name: "Take 2".to_owned(),
+                    },
+                )
+                .unwrap()
+                .created[0],
+        );
+        history
+            .do_(
+                &mut project,
+                Command::SetTakeLaneSourceClip {
+                    id: l1,
+                    source_clip: Some(c1),
+                },
+            )
+            .unwrap();
+        history
+            .do_(
+                &mut project,
+                Command::SetTakeLaneSourceClip {
+                    id: l2,
+                    source_clip: Some(c2),
+                },
+            )
+            .unwrap();
+        history
+            .do_(
+                &mut project,
+                Command::SetCompRegion {
+                    take_lane: l1,
+                    active_ranges: vec![(Tick(0), Tick(48), c1)],
+                },
+            )
+            .unwrap();
+        history
+            .do_(
+                &mut project,
+                Command::SetCompRegion {
+                    take_lane: l2,
+                    active_ranges: vec![(Tick(48), Tick(96), c2)],
+                },
+            )
+            .unwrap();
+
+        // 10 ms at 48 kHz = 480 frames (+/-240 frames around seam at frame 1200), linear curve.
+        project
+            .set_studio_flags(ProjectStudioFlags {
+                comp_settings: CompSettings {
+                    crossfade_ms: 10.0,
+                    curve: 0.0,
+                    auto_xfade: true,
+                    ..CompSettings::default()
+                },
+                ..ProjectStudioFlags::default()
+            })
+            .unwrap();
+
+        let mut store = AssetStore::new(dir.0.clone(), 1 << 24);
+        let reg = ModuleRegistry::builtin();
+        prepare_assets(&project, &mut store, RATE).unwrap();
+        let compiled = compile(&project, &store, &reg, RATE).unwrap();
+        let clips = &compiled.plan.buses()[0].clips;
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0].start, 0);
+        assert_eq!(clips[0].end(), 1_440);
+        assert_eq!(clips[0].fade_out, 480);
+        assert_eq!(clips[1].start, 960);
+        assert_eq!(clips[1].end(), 2_400);
+        assert_eq!(clips[1].fade_in, 480);
+
+        let out = render_offline(EngineConfig::new(RATE), compiled.plan, FRAMES).unwrap();
+        let seam_sample = out[1_200 * 2];
+        assert!(
+            (seam_sample - 1.0).abs() < 0.01,
+            "linear overlapping crossfade at seam must stay near 1.0 instead of dipping to 0, got {seam_sample}"
+        );
+
+        // Equal-power curve (0.4 -> sqrt(t)) preserves curve metadata on seam clips.
+        project
+            .set_studio_flags(ProjectStudioFlags {
+                comp_settings: CompSettings {
+                    crossfade_ms: 10.0,
+                    curve: 0.4,
+                    auto_xfade: true,
+                    ..CompSettings::default()
+                },
+                ..ProjectStudioFlags::default()
+            })
+            .unwrap();
+        let compiled = compile(&project, &store, &reg, RATE).unwrap();
+        let clips = &compiled.plan.buses()[0].clips;
+        assert!((clips[0].fade_out_curve - 0.4).abs() < 1e-6);
+        assert!((clips[1].fade_in_curve - 0.4).abs() < 1e-6);
+
+        // Disabling auto_xfade restores non-overlapping abutting boundaries.
+        project
+            .set_studio_flags(ProjectStudioFlags {
+                comp_settings: CompSettings {
+                    crossfade_ms: 10.0,
+                    curve: 0.0,
+                    auto_xfade: false,
+                    ..CompSettings::default()
+                },
+                ..ProjectStudioFlags::default()
+            })
+            .unwrap();
+        let compiled = compile(&project, &store, &reg, RATE).unwrap();
+        let clips = &compiled.plan.buses()[0].clips;
+        assert_eq!(clips[0].end(), 1_200);
+        assert_eq!(clips[1].start, 1_200);
     }
 }

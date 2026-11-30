@@ -66,6 +66,46 @@ ui_strings! {
     Arrange => "Arrange", "Arrange";
     Mix => "Mix", "Mix";
     Edit => "Edit", "Edit";
+    Theme => "主题", "Theme";
+    ThemeDay => "Day", "Day";
+    ThemeNight => "Night", "Night";
+    ThemeMeadow => "Meadow", "Meadow";
+    ThemeTide => "Tide", "Tide";
+    ThemeAluminum => "Aluminum", "Aluminum";
+    AnodizedAluminum => "阳极氧化铝", "Anodized Aluminum";
+    AmbientMode => "环境氛围", "Ambient mode";
+    AmbientOff => "关闭", "Off";
+    AmbientStatic => "静态", "Static";
+    AmbientCalm => "柔和", "Calm";
+    ReducedMotion => "减弱动态效果", "Reduced motion";
+    ReduceTransparency => "降低透明度", "Reduce transparency";
+    AudioSettings => "音频引擎设置", "Audio engine settings";
+    AudioDevice => "音频设备", "Audio device";
+    SampleRate => "采样率", "Sample rate";
+    BufferSize => "缓冲区大小", "Buffer size";
+    AudioReady => "音频就绪", "Audio ready";
+    AudioOffline => "音频离线", "Audio offline";
+    Engine => "音频引擎", "Audio engine";
+    Ready => "就绪", "Ready";
+    Split => "分割", "Split";
+    Duplicate => "复制", "Duplicate";
+    Consolidate => "合并", "Consolidate";
+    Quantize => "量化", "Quantize";
+    Bounce => "并轨", "Bounce";
+    Delete => "删除", "Delete";
+    Undo => "撤销", "Undo";
+    Redo => "重做", "Redo";
+    Save => "保存", "Save";
+    Audition => "试听", "Audition";
+    Trim => "修剪", "Trim";
+    Crossfade => "交叉淡化", "Crossfade";
+    AutoCrossfade => "自动交叉淡化", "Auto crossfade";
+    HideUnused => "隐藏未用", "Hide unused";
+    FlattenComp => "固化拼接", "Flatten comp";
+    BounceNewClip => "拼接为新片段", "Bounce to new clip";
+    InputsOutputs => "输入/输出", "I/O";
+    Bypassed => "已旁通", "Bypassed";
+    All => "全部", "All";
 }
 
 impl UiStr {

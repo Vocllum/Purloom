@@ -35,7 +35,12 @@
 {"key":"release","name":"Release","node":5,"target":"release"}
 ],
 "panels":[{"id":22,"name":"Synth","schema":1,"bindings":[{"control":"cutoff","exposed":"cutoff"},{"control":"attack","exposed":"attack"},{"control":"release","exposed":"release"}],"blob":{"layout":"row"}}],
-"presets":[{"id":23,"name":"Init","values":{"cutoff":0.5663233399391174,"attack":0.17474250495433807,"release":0.5752574801445007}}],
+"presets":[
+{"id":23,"name":"Init","values":{"cutoff":0.5663233399391174,"attack":0.17474250495433807,"release":0.5752574801445007}},
+{"id":24,"name":"Warm Pad","values":{"cutoff":0.42,"attack":0.55,"release":0.78}},
+{"id":25,"name":"Pluck Lead","values":{"cutoff":0.78,"attack":0.02,"release":0.28}},
+{"id":26,"name":"Sub Bass","values":{"cutoff":0.26,"attack":0.01,"release":0.22}}
+],
 "origin":{"kind":"purloom.basic-synth","version":1}
 },
 "renames":[]

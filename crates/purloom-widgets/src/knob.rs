@@ -4,9 +4,9 @@
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use purloom_gfx::{Color, Command, Point, Rect};
-use purloom_ui_core::{type_scale, Elevation, TextAlign};
+use purloom_ui_core::{type_scale, TextAlign};
 
-use crate::{emit_focus_ring, PaintCtx, WidgetState};
+use crate::{emit_e1_box, emit_focus_ring, PaintCtx, WidgetState};
 
 /// 7:30 o'clock start angle in screen-space radians (`+x = 0`, clockwise `+y`).
 pub const KNOB_START_ANGLE: f32 = 3.0 * FRAC_PI_4;
@@ -129,20 +129,37 @@ pub fn draw_knob(
     }
     let pal = ctx.palette;
     let val = spec.value.clamp(0.0, 1.0);
+    let alpha_mul = if state.disabled { 0.45 } else { 1.0 };
     let v_pad = if rect.height >= 48.0 { 2.0 } else { 0.0 };
     let gap = if rect.height >= 54.0 { 3.0 } else { 1.5 };
     let label_h = if spec.label.is_some() { 13.0 } else { 0.0 };
     let readout_h = if spec.readout.is_some() { 13.0 } else { 0.0 };
+
+    // Prevent label/readout bands from colliding with the knob cap on short rects.
+    let mut show_label = spec.label;
+    let mut show_readout = spec.readout;
+    let avail_h = (rect.height - v_pad * 2.0).max(0.0);
+    let mut need_h = show_label.map_or(0.0, |_| label_h + gap)
+        + show_readout.map_or(0.0, |_| readout_h + gap);
+    if avail_h - need_h < 12.0 && show_label.is_some() && show_readout.is_some() {
+        show_label = None;
+        need_h = readout_h + gap;
+    }
+    if avail_h - need_h < 12.0 {
+        show_label = None;
+        show_readout = None;
+    }
+
     let knob_top = rect.y
         + v_pad
-        + if spec.label.is_some() {
+        + if show_label.is_some() {
             label_h + gap
         } else {
             0.0
         };
     let knob_bot = rect.bottom()
         - v_pad
-        - if spec.readout.is_some() {
+        - if show_readout.is_some() {
             readout_h + gap
         } else {
             0.0
@@ -162,15 +179,27 @@ pub fn draw_knob(
     let arc_r = (outer_d * 0.5 - arc_w * 0.5).max(4.0);
     let cap_r = (arc_r - arc_w - 2.0).max(3.5);
 
-    // 1. Track background arc
+    // 1. Track background arc + optional default detent tick
     ctx.cmds.push(Command::Arc {
         center,
         radius: arc_r,
         start: KNOB_START_ANGLE,
         sweep: KNOB_SWEEP_ANGLE,
         width: arc_w,
-        color: pal.control_track,
+        color: pal.control_track.with_alpha(pal.control_track.a * alpha_mul),
     });
+    if spec.bipolar || (spec.default_value > 0.01 && spec.default_value < 0.99) {
+        let da = knob_angle(spec.default_value);
+        let (ddx, ddy) = (da.cos(), da.sin());
+        let tick_r0 = arc_r + arc_w * 0.4;
+        let tick_r1 = arc_r + arc_w * 0.4 + 2.5;
+        ctx.cmds.push(Command::Line {
+            from: Point::new(center.x + ddx * tick_r0, center.y + ddy * tick_r0),
+            to: Point::new(center.x + ddx * tick_r1, center.y + ddy * tick_r1),
+            width: 1.25,
+            color: pal.muted.with_alpha(0.75 * alpha_mul),
+        });
+    }
 
     // 2. Active value sweep arc
     let (sweep_start, sweep_len) = if spec.bipolar {
@@ -191,7 +220,7 @@ pub fn draw_knob(
             start: sweep_start,
             sweep: sweep_len,
             width: arc_w + 0.25,
-            color: spec.accent,
+            color: spec.accent.with_alpha(spec.accent.a * alpha_mul),
         });
     }
 
@@ -207,45 +236,52 @@ pub fn draw_knob(
                 start: a0,
                 sweep: a1 - a0,
                 width: 1.5,
-                color: spec.accent.with_alpha(0.65),
+                color: spec.accent.with_alpha(0.65 * alpha_mul),
             });
         }
     }
 
-    // 4. Tactile E1 Raised circular cap
-    let cap_scale = if state.pressed { 0.96 } else { 1.0 };
+    // 4. Tactile E1 Raised circular cap (press collapses shadow & inverts inner shade)
+    let pressed = state.pressed && !state.disabled;
+    let cap_scale = if pressed { 0.96 } else { 1.0 };
     let r = cap_r * cap_scale;
     let cap_rect = Rect::new(center.x - r, center.y - r, r * 2.0, r * 2.0);
-    let cap_fill = if state.pressed {
+    let cap_fill = if pressed {
         pal.sheet_2
-    } else if state.hovered {
+    } else if state.hovered && !state.disabled {
         pal.raised
     } else {
         pal.raised.mix(pal.sheet, 0.12)
     };
-    Elevation::E1Raised.emit(cap_rect, r, cap_fill, pal, ctx.cmds);
-    ctx.cmds.push(Command::Outline {
-        rect: cap_rect,
-        radius: r,
-        width: if state.focused || state.pressed {
-            1.25
-        } else {
-            0.9
-        },
-        color: if state.focused || state.pressed {
-            pal.select
-        } else if state.hovered {
-            pal.line_strong
-        } else {
-            pal.line
-        },
-    });
+    let border_w = if state.focused || pressed { 1.25 } else { 0.9 };
+    let border_c = if state.focused || pressed {
+        pal.select
+    } else if state.hovered && !state.disabled {
+        pal.line_strong
+    } else {
+        pal.line
+    };
+    emit_e1_box(
+        ctx,
+        cap_rect,
+        r,
+        cap_fill.with_alpha(cap_fill.a * alpha_mul),
+        border_c.with_alpha(border_c.a * alpha_mul),
+        border_w,
+        pressed,
+        !pressed && !state.disabled,
+    );
 
     // 5. Crisp SDF pointer indicator line
     let angle = knob_angle(val);
     let (dx, dy) = (angle.cos(), angle.sin());
     let inner = r * 0.24;
     let outer = r * 0.82;
+    let pointer_c = if state.disabled {
+        pal.muted.with_alpha(pal.muted.a * alpha_mul)
+    } else {
+        pal.ink
+    };
     ctx.cmds.push(Command::Line {
         from: Point::new(center.x + dx * inner, center.y + dy * inner),
         to: Point::new(center.x + dx * outer, center.y + dy * outer),
@@ -253,38 +289,39 @@ pub fn draw_knob(
             KnobStyle::Standard => 1.75,
             KnobStyle::Mini => 1.4,
         },
-        color: if state.disabled { pal.muted } else { pal.ink },
+        color: pointer_c,
     });
 
     // 6. Optional label (above) & tabular mono readout (below) with clean vertical rhythm
-    if let Some(label) = spec.label {
+    if let Some(label) = show_label {
         let lr = Rect::new(rect.x, rect.y + v_pad, rect.width, label_h);
         ctx.text.draw_label(
             label,
             &type_scale::SMALL_10_5,
             lr,
             TextAlign::Center,
-            pal.muted,
+            pal.muted.with_alpha(pal.muted.a * alpha_mul),
             ctx.cmds,
         );
     }
-    if let Some(readout) = spec.readout {
+    if let Some(readout) = show_readout {
         let rr = Rect::new(
             rect.x,
             rect.bottom() - v_pad - readout_h,
             rect.width,
             readout_h,
         );
+        let readout_c = if pressed || (state.hovered && !state.disabled) {
+            pal.ink
+        } else {
+            pal.sub
+        };
         ctx.text.draw_label(
             readout,
             &type_scale::READOUT_11,
             rr,
             TextAlign::Center,
-            if state.pressed || state.hovered {
-                pal.ink
-            } else {
-                pal.sub
-            },
+            readout_c.with_alpha(readout_c.a * alpha_mul),
             ctx.cmds,
         );
     }

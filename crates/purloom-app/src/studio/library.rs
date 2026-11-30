@@ -826,6 +826,32 @@ fn capture_device_params(
     Ok(params)
 }
 
+pub(super) fn read_and_validate_preset_file(path: &Path) -> Result<DevicePreset, LibraryError> {
+    let meta = fs::metadata(path).map_err(|source| LibraryError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(LibraryError::InvalidPreset(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_PRESET_FILE_BYTES {
+        return Err(LibraryError::InvalidPreset(format!(
+            "preset file exceeds {MAX_PRESET_FILE_BYTES} bytes"
+        )));
+    }
+    let raw = fs::read(path).map_err(|source| LibraryError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let preset: DevicePreset = serde_json::from_slice(&raw)
+        .map_err(|err| LibraryError::InvalidPreset(err.to_string()))?;
+    preset.validate()?;
+    Ok(preset)
+}
+
 impl Studio {
     /// Captures the device's normalized parameters into a `.purloom-preset` file using an atomic
     /// temp-file + sync + rename write.
@@ -867,27 +893,7 @@ impl Studio {
         device_id: DeviceId,
         path: &Path,
     ) -> Result<DevicePreset, LibraryError> {
-        let meta = fs::metadata(path).map_err(|source| LibraryError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        if !meta.is_file() {
-            return Err(LibraryError::InvalidPreset(format!(
-                "{} is not a regular file",
-                path.display()
-            )));
-        }
-        if meta.len() > MAX_PRESET_FILE_BYTES {
-            return Err(LibraryError::InvalidPreset(format!(
-                "preset file exceeds {MAX_PRESET_FILE_BYTES} bytes"
-            )));
-        }
-        let raw = fs::read(path).map_err(|source| LibraryError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let preset: DevicePreset = serde_json::from_slice(&raw)
-            .map_err(|err| LibraryError::InvalidPreset(err.to_string()))?;
+        let preset = read_and_validate_preset_file(path)?;
         self.apply_device_preset(track_id, device_id, &preset)?;
         Ok(preset)
     }

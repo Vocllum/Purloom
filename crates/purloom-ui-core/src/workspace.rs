@@ -126,6 +126,14 @@ impl PanelSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AmbientMode {
+    Off,
+    Static,
+    #[default]
+    Calm,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Workspace {
@@ -143,6 +151,9 @@ pub struct Workspace {
     pub peeks: Vec<PeekState>,
     pub layout_edit_mode: bool,
     pub locale: Locale,
+    pub ambient_mode: AmbientMode,
+    pub reduced_motion: bool,
+    pub reduce_transparency: bool,
     /// Footer context line, e.g. `Ladder 24 › Cutoff 2.40 kHz [1.12 kHz]`. Not persisted.
     #[serde(skip)]
     pub hover_hint: Option<String>,
@@ -169,6 +180,9 @@ impl Default for Workspace {
             peeks: Vec::new(),
             layout_edit_mode: false,
             locale: Locale::ZhCn,
+            ambient_mode: AmbientMode::Calm,
+            reduced_motion: false,
+            reduce_transparency: false,
             hover_hint: None,
             preset_memory: ViewPreset::ALL.map(PanelSnapshot::preset_default),
             focus_restore: None,
@@ -203,6 +217,9 @@ pub enum WorkspaceMsg {
     /// Hide every panel; again restores them.
     ToggleFocusMode,
     SetLocale(Locale),
+    SetAmbientMode(AmbientMode),
+    SetReducedMotion(bool),
+    SetReduceTransparency(bool),
     SetHoverHint(Option<String>),
     /// Esc: closes the newest unpinned Peek, else leaves layout edit mode.
     Escape,
@@ -330,6 +347,9 @@ impl Workspace {
                 }
             },
             M::SetLocale(l) => self.locale = l,
+            M::SetAmbientMode(mode) => self.ambient_mode = mode,
+            M::SetReducedMotion(v) => self.reduced_motion = v,
+            M::SetReduceTransparency(v) => self.reduce_transparency = v,
             M::SetHoverHint(h) => self.hover_hint = h,
             M::Escape => {
                 if let Some(i) = self.peeks.iter().rposition(|p| !p.pinned) {

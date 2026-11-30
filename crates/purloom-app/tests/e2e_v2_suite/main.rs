@@ -1,0 +1,16 @@
+//! 4-Tier Opaque-Box E2E Verification Suite for Purloom Studio v2 (`lotus/r2-progression`).
+//!
+//! Coverage across all 18 `PROJECT.md` features:
+//! - Tier 1 (`tier1.rs`): 90 feature smoke tests (5 per feature F01..F18)
+//! - Tier 2 (`tier2.rs`): 90 boundary & invalid-input tests (5 per feature F01..F18)
+//! - Tier 3 (`tier3.rs`): 18 pairwise cross-feature combination tests
+//! - Tier 4 (`tier4.rs`): 10 real-world production & 4K GPU telemetry scenarios
+//!
+//! All tests enforce `PURLOOM_AUDIO=null` / `Services::null` (zero audible sound per D25)
+//! and clean up temporary directories on drop.
+
+mod harness;
+mod tier1;
+mod tier2;
+mod tier3;
+mod tier4;

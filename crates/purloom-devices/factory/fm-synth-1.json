@@ -26,7 +26,12 @@
 {"key":"release","name":"Release","node":2,"target":"release"}
 ],
 "panels":[{"id":20,"name":"FM Synth","schema":1,"bindings":[{"control":"algorithm","exposed":"algorithm"},{"control":"mod_index","exposed":"mod_index"},{"control":"feedback","exposed":"feedback"},{"control":"ratio2","exposed":"ratio2"},{"control":"attack","exposed":"attack"},{"control":"release","exposed":"release"}],"blob":{"layout":"row"}}],
-"presets":[{"id":21,"name":"Init","values":{"algorithm":0.4,"mod_index":0.45,"feedback":0.15,"ratio2":0.2,"attack":0.18899619579315186,"release":0.5927171111106873}}],
+"presets":[
+{"id":21,"name":"Init","values":{"algorithm":0.4,"mod_index":0.45,"feedback":0.15,"ratio2":0.2,"attack":0.18899619579315186,"release":0.5927171111106873}},
+{"id":22,"name":"Electric Piano","values":{"algorithm":0.8,"mod_index":0.34,"feedback":0.08,"ratio2":0.06666667,"attack":0.01,"release":0.54}},
+{"id":23,"name":"Crystal Chime","values":{"algorithm":0.6,"mod_index":0.62,"feedback":0.12,"ratio2":0.4,"attack":0.02,"release":0.82}},
+{"id":24,"name":"Donk Bass","values":{"algorithm":0.0,"mod_index":0.78,"feedback":0.42,"ratio2":0.2,"attack":0.0,"release":0.24}}
+],
 "origin":{"kind":"purloom.fm-synth","version":1}
 },
 "renames":[]

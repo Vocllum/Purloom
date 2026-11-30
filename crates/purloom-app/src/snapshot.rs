@@ -20,7 +20,7 @@ pub const SNAPSHOT_HEIGHT: u32 = 560;
 pub const V2_SNAPSHOT_WIDTH: u32 = 1_920;
 pub const V2_SNAPSHOT_HEIGHT: u32 = 1_080;
 const ARRANGEMENT_SNAPSHOT_HEIGHT: u32 = 800;
-pub const SNAPSHOT_USAGE: &str = "usage: purloom ui-snapshot <output-dir|out.png> [--project <folder>] [--gpu] [--v2 [--theme day|night|meadow|tide] [--view arrange|mix|edit|comp] [--peek]]";
+pub const SNAPSHOT_USAGE: &str = "usage: purloom ui-snapshot <output-dir|out.png> [--project <folder>] [--gpu] [--v2 [--theme day|night|meadow|tide|aluminum] [--view arrange|mix|edit|comp] [--peek]]";
 
 fn param(id: u64, label: &str, value: f32, display: &str) -> ParamControlView {
     ParamControlView {
@@ -384,25 +384,49 @@ fn write_v2_snapshot(
     opts: &V2SnapshotOpts,
     stdout: &mut dyn Write,
 ) -> Result<(), DemoError> {
-    let vm = if let Some(folder) = project {
+    let mut live_studio = if let Some(folder) = project {
         let mut studio =
             crate::studio::Studio::open_folder(folder, crate::studio::Services::headless())
                 .map_err(DemoError::Workbench)?;
         studio.start_waveforms();
         studio.wait_waveforms();
+        let _ = studio.poll(0.0);
         let mut sync = crate::v2_sync::V2SyncState::default();
         let mut vm = purloom_features::StudioViewModel::empty(None);
         crate::v2_sync::sync_from_studio(&mut studio, &mut vm, &mut sync, 0.0);
-        vm
+        Some((studio, sync, vm))
     } else {
-        purloom_features::StudioViewModel::showcase()
+        None
     };
-    let mut wb = purloom_features::V2Workbench::new(vm);
+
+    let initial_vm = match live_studio.as_mut() {
+        Some((_, _, vm)) => std::mem::take(vm),
+        None => purloom_features::StudioViewModel::showcase(),
+    };
+    let mut wb = purloom_features::V2Workbench::new(initial_vm);
+    // Snap theme palette and optional peek spring immediately so frame 1 does not capture a
+    // mid-lerp blend from the default Day theme.
+    wb.workspace.reduced_motion = true;
     wb.set_theme(opts.theme);
     wb.set_view_mode(opts.view);
+    if let Some((studio, sync, _)) = live_studio.as_mut() {
+        if opts.view == purloom_features::ViewMode::Comp && wb.vm.comp_takes.is_empty() {
+            if let Some(comp_tid) = studio
+                .project()
+                .tracks()
+                .iter()
+                .find(|t| !studio.take_lanes(t.id).is_empty())
+                .map(|t| t.id.0)
+            {
+                wb.vm.selected_track_id = comp_tid;
+            }
+        }
+        crate::v2_sync::sync_from_studio(studio, &mut wb.vm, sync, 0.0);
+    }
     if opts.peek {
         wb.open_showcase_peek();
     }
+    wb.workspace.reduced_motion = false;
     let out = wb.frame(opts.width, opts.height, opts.scale, 1.0 / 60.0, &[]);
 
     let image = if opts.use_cpu {
@@ -444,6 +468,7 @@ fn write_v2_snapshot(
             purloom_ui_core::ThemeId::Night => "night",
             purloom_ui_core::ThemeId::Meadow => "meadow",
             purloom_ui_core::ThemeId::Tide => "tide",
+            purloom_ui_core::ThemeId::Aluminum => "aluminum",
         };
         target.join(format!("v2_{view_s}_{theme_s}.png"))
     };
@@ -492,11 +517,19 @@ pub fn snapshot_command(
             }
             Some("--theme") => {
                 i += 1;
-                match args.get(i).and_then(|s| s.to_str()) {
+                match args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
                     Some("day") => theme = purloom_ui_core::ThemeId::Day,
                     Some("night") => theme = purloom_ui_core::ThemeId::Night,
                     Some("meadow") => theme = purloom_ui_core::ThemeId::Meadow,
                     Some("tide") => theme = purloom_ui_core::ThemeId::Tide,
+                    Some("aluminum" | "aluminium") => {
+                        theme = purloom_ui_core::ThemeId::Aluminum;
+                    }
                     _ => {
                         let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
                         return 2;
@@ -505,7 +538,12 @@ pub fn snapshot_command(
             }
             Some("--view") => {
                 i += 1;
-                match args.get(i).and_then(|s| s.to_str()) {
+                match args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
                     Some("arrange") => view = purloom_features::ViewMode::Arrange,
                     Some("mix") => view = purloom_features::ViewMode::Mix,
                     Some("edit") => view = purloom_features::ViewMode::Edit,
@@ -521,7 +559,8 @@ pub fn snapshot_command(
                 let Some(w) = args
                     .get(i)
                     .and_then(|s| s.to_str())
-                    .and_then(|s| s.parse().ok())
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&n| n > 0)
                 else {
                     let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
                     return 2;
@@ -533,7 +572,8 @@ pub fn snapshot_command(
                 let Some(h) = args
                     .get(i)
                     .and_then(|s| s.to_str())
-                    .and_then(|s| s.parse().ok())
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&n| n > 0)
                 else {
                     let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
                     return 2;

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, BufWriter};
@@ -10,10 +10,11 @@ use purloom_audio_io::{
     MIN_SAMPLE_RATE,
 };
 use purloom_core::{
-    path_key, validate_track_name, AssetId, Clip, ClipId, ClipMixProps, ClipWarpSpec, Command,
-    CueRouting, Device, DeviceId, ExprBreakpoint, LauncherClip, ModuleKind, NewNote, NoteClip,
-    NoteExpression, NoteId, Panel, PanelId, Project, SegmentCurve, Suite, SuiteInit, Target, Tick,
-    TrackId, TrackKind, TrackMix, WarpPin, WarpStretchMode, MAX_NAME_BYTES, MAX_TIME, SUITE_KIND,
+    path_key, validate_track_name, AssetId, ChangeSet, Clip, ClipId, ClipMixProps, ClipWarpSpec,
+    Command, CueRouting, Device, DeviceId, ExprBreakpoint, LauncherClip, ModuleKind, NewNote,
+    NoteClip, NoteExpression, NoteId, Panel, PanelId, Project, SegmentCurve, Suite, SuiteInit,
+    Target, Tick, TrackId, TrackKind, TrackMix, WarpPin, WarpStretchMode, MAX_NAME_BYTES, MAX_TIME,
+    SUITE_KIND,
 };
 use purloom_devices::ModuleRegistry;
 use purloom_engine::{
@@ -21,7 +22,8 @@ use purloom_engine::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{Studio, NO_PROJECT};
+use super::{refused, Studio, NO_PROJECT};
+use crate::editor::Applied;
 
 pub const FREEZE_SNAPSHOT_PANEL_NAME: &str = "purloom.track_freeze_snapshot";
 const FREEZE_SNAPSHOT_SCHEMA: u32 = 1;
@@ -921,6 +923,14 @@ fn mask_isolated_track_to_range(
                     velocity: note.velocity,
                 });
             }
+        }
+        if keep_start == nc.start && keep_end == nc_end {
+            if kept_notes.is_empty() {
+                let _ = isolated.apply(Command::RemoveNoteClip { id: nc.id });
+            } else {
+                has_audible = true;
+            }
+            continue;
         }
         if kept_notes.is_empty() {
             let _ = isolated.apply(Command::RemoveNoteClip { id: nc.id });
@@ -1960,5 +1970,383 @@ impl Studio {
             peak: rendered.peak,
             replaced_clips,
         })
+    }
+
+    pub fn consolidate_clips(&mut self, clips: &[ClipId], asset_dir: Option<&Path>) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        if clips.is_empty() {
+            return Applied::default();
+        }
+        let mut unique_ids = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &cid in clips {
+            if seen.insert(cid) {
+                unique_ids.push(cid);
+            }
+        }
+
+        let all_notes = unique_ids
+            .iter()
+            .all(|id| self.project.note_clip(*id).is_some());
+        if all_notes {
+            let Some(first) = self.project.note_clip(unique_ids[0]) else {
+                return Applied::default();
+            };
+            let track = first.track;
+            let mut min_start = i64::MAX;
+            let mut max_end = 0_i64;
+            for &id in &unique_ids {
+                let nc = self.project.note_clip(id).expect("checked");
+                if nc.track != track {
+                    return Applied::failed(
+                        &"cannot consolidate clips across different tracks",
+                    );
+                }
+                min_start = min_start.min(nc.start.0);
+                max_end = max_end.max(nc.start.0.saturating_add(nc.length.0));
+            }
+            let start_tick = Tick(min_start.max(0));
+            let length = Tick((max_end - start_tick.0).clamp(1, MAX_TIME - start_tick.0));
+
+            let mut merged_notes: Vec<(NewNote, Option<NoteExpression>)> = Vec::new();
+            for &id in &unique_ids {
+                let nc = self.project.note_clip(id).expect("checked");
+                let offset = nc.start.0 - start_tick.0;
+                for note in nc.notes() {
+                    let rel_start = note.start.0.saturating_add(offset).clamp(0, length.0 - 1);
+                    let max_len = (length.0 - rel_start).max(1);
+                    let expr = self
+                        .project
+                        .note_expression(note.id)
+                        .filter(|e| !e.is_default())
+                        .cloned();
+                    merged_notes.push((
+                        NewNote {
+                            start: Tick(rel_start),
+                            length: Tick(note.length.0.clamp(1, max_len)),
+                            key: note.key,
+                            velocity: note.velocity,
+                        },
+                        expr,
+                    ));
+                }
+            }
+            merged_notes.sort_by_key(|(n, _)| (n.start, n.key));
+
+            let mut sim = self.project.snapshot();
+            let new_clip_id = ClipId(sim.next_id());
+            let mut commands = Vec::new();
+            let add_clip = Command::AddNoteClip {
+                track,
+                start: start_tick,
+                length,
+            };
+            if let Err(err) = sim.apply(add_clip.clone()) {
+                return Applied::failed(&err);
+            }
+            commands.push(add_clip);
+
+            if !merged_notes.is_empty() {
+                let new_notes: Vec<NewNote> =
+                    merged_notes.iter().map(|(n, _)| *n).collect();
+                let first_new_note_id = sim.next_id();
+                let add_notes = Command::AddNotes {
+                    clip: new_clip_id,
+                    notes: new_notes,
+                };
+                if let Err(err) = sim.apply(add_notes.clone()) {
+                    return Applied::failed(&err);
+                }
+                commands.push(add_notes);
+                for (idx, (_, expr_opt)) in merged_notes.into_iter().enumerate() {
+                    if let Some(expr) = expr_opt {
+                        let nid = NoteId(first_new_note_id + idx as u64);
+                        commands.push(Command::SetNoteExpression {
+                            note: nid,
+                            expression: Some(expr),
+                        });
+                    }
+                }
+            }
+            if let Some(color) = self.project.clip_color(unique_ids[0]) {
+                commands.push(Command::SetClipColor {
+                    clip: new_clip_id,
+                    color: Some(color),
+                });
+            }
+            for &old_id in &unique_ids {
+                commands.push(Command::RemoveNoteClip { id: old_id });
+            }
+            return self.commit(Command::Batch(commands));
+        }
+
+        // Audio / mixed clip consolidation via offline render to WAV
+        let folder = match self
+            .folder
+            .clone()
+            .or_else(|| asset_dir.map(Path::to_path_buf))
+        {
+            Some(f) => f,
+            None => return Applied::failed(&FreezeError::MissingProjectFolder),
+        };
+        let mut target_track: Option<TrackId> = None;
+        let mut min_start = i64::MAX;
+        let mut max_end = 0_i64;
+        for &id in &unique_ids {
+            if let Some(ac) = self.project.audio_clip(id) {
+                if let Some(t) = target_track {
+                    if t != ac.track {
+                        return Applied::failed(
+                            &"cannot consolidate clips across different tracks",
+                        );
+                    }
+                } else {
+                    target_track = Some(ac.track);
+                }
+                let end = self.project.clip_end(id).unwrap_or(ac.start);
+                min_start = min_start.min(ac.start.0);
+                max_end = max_end.max(end.0);
+            } else if let Some(nc) = self.project.note_clip(id) {
+                if let Some(t) = target_track {
+                    if t != nc.track {
+                        return Applied::failed(
+                            &"cannot consolidate clips across different tracks",
+                        );
+                    }
+                } else {
+                    target_track = Some(nc.track);
+                }
+                min_start = min_start.min(nc.start.0);
+                max_end = max_end.max(nc.start.0.saturating_add(nc.length.0));
+            } else {
+                return Applied::failed(&purloom_core::Error::MissingClip(id));
+            }
+        }
+        let Some(track_id) = target_track else {
+            return Applied::default();
+        };
+        if self.is_track_frozen(track_id) {
+            return Applied::failed(&FreezeError::AlreadyFrozen(track_id));
+        }
+        if max_end <= min_start {
+            return Applied::default();
+        }
+        let start_tick = Tick(min_start.max(0));
+        let end_tick = Tick(max_end.min(MAX_TIME));
+
+        let mut isolated = match isolated_track_project(&self.project, track_id) {
+            Ok(p) => p,
+            Err(err) => return Applied::failed(&err),
+        };
+        let selected_set: BTreeSet<ClipId> = unique_ids.iter().copied().collect();
+        let drop_audio: Vec<ClipId> = isolated
+            .clips()
+            .keys()
+            .copied()
+            .filter(|id| !selected_set.contains(id))
+            .collect();
+        for id in drop_audio {
+            let _ = isolated.apply(Command::RemoveClip { id });
+        }
+        let drop_notes: Vec<ClipId> = isolated
+            .note_clips()
+            .keys()
+            .copied()
+            .filter(|id| !selected_set.contains(id))
+            .collect();
+        for id in drop_notes {
+            let _ = isolated.apply(Command::RemoveNoteClip { id });
+        }
+        if let Err(err) = mask_isolated_track_to_range(&mut isolated, track_id, start_tick, end_tick)
+        {
+            return Applied::failed(&err);
+        }
+
+        let rate = self.project.preferred_sample_rate();
+        let Ok(view) = self.project.tempo_map().at_rate(rate) else {
+            return Applied::failed(&"invalid project sample rate");
+        };
+        let start_frame = view.frame_at(start_tick).max(0);
+        let end_frame = view.frame_at(end_tick);
+        if end_frame <= start_frame {
+            return Applied::default();
+        }
+        let total_frames = (end_frame - start_frame) as u64;
+        let (rel_path, abs_path) = next_media_rel_path(
+            &folder,
+            &self.project,
+            "consolidate",
+            track_id,
+            self.revision.saturating_add(1),
+        );
+        let rendered = match render_isolated_to_wav(
+            &isolated,
+            &folder,
+            rel_path,
+            abs_path,
+            rate,
+            start_frame,
+            total_frames,
+            DEFAULT_BUDGET_BYTES,
+        ) {
+            Ok(r) => r,
+            Err(err) => return Applied::failed(&err),
+        };
+
+        let mut sim = self.project.snapshot();
+        let mut commands = Vec::new();
+        let asset_id = AssetId(sim.next_id());
+        let add_asset = Command::AddAsset {
+            rel_path: rendered.rel_path.clone(),
+            content_hash: rendered.content_hash.clone(),
+            channels: STEREO_CHANNELS,
+            sample_rate: rendered.sample_rate,
+            frames: rendered.frames,
+        };
+        if let Err(err) = sim.apply(add_asset.clone()) {
+            let _ = fs::remove_file(&rendered.abs_path);
+            return Applied::failed(&err);
+        }
+        commands.push(add_asset);
+
+        let new_clip_id = ClipId(sim.next_id());
+        let add_clip = Command::AddClip {
+            track: track_id,
+            asset: asset_id,
+            start: start_tick,
+            source_offset: 0,
+            source_frames: rendered.frames,
+        };
+        if let Err(err) = sim.apply(add_clip.clone()) {
+            let _ = fs::remove_file(&rendered.abs_path);
+            return Applied::failed(&err);
+        }
+        commands.push(add_clip);
+
+        if let Some(color) = self.project.clip_color(unique_ids[0]) {
+            commands.push(Command::SetClipColor {
+                clip: new_clip_id,
+                color: Some(color),
+            });
+        }
+
+        for &id in &unique_ids {
+            if self.project.audio_clip(id).is_some() {
+                commands.push(Command::RemoveClip { id });
+            } else if self.project.note_clip(id).is_some() {
+                commands.push(Command::RemoveNoteClip { id });
+            }
+        }
+
+        let applied = self.commit(Command::Batch(commands));
+        if !applied.changed {
+            let _ = fs::remove_file(&rendered.abs_path);
+            return applied;
+        }
+        self.adopt(vec![ImportedWav {
+            rel_path: rendered.rel_path,
+            content_hash: rendered.content_hash,
+            channels: STEREO_CHANNELS,
+            sample_rate: rendered.sample_rate,
+            frames: rendered.frames,
+            pyramid: rendered.pyramid,
+            existing: None,
+        }]);
+        applied
+    }
+
+    pub fn bounce_selection_or_track(
+        &mut self,
+        track: TrackId,
+        clips: &[ClipId],
+        out_dir: Option<&Path>,
+    ) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        if self.project.track(track).is_none() {
+            return Applied::failed(&FreezeError::MissingTrack(track));
+        }
+        let mut min_start = i64::MAX;
+        let mut max_end = 0_i64;
+        if clips.is_empty() {
+            for clip in self.project.clips_on_track(track) {
+                let end = self.project.clip_end(clip.id).unwrap_or(clip.start);
+                min_start = min_start.min(clip.start.0);
+                max_end = max_end.max(end.0);
+            }
+            for nc in self
+                .project
+                .note_clips()
+                .values()
+                .filter(|nc| nc.track == track)
+            {
+                min_start = min_start.min(nc.start.0);
+                max_end = max_end.max(nc.start.0.saturating_add(nc.length.0));
+            }
+        } else {
+            for &id in clips {
+                if let Some(ac) = self.project.audio_clip(id) {
+                    if ac.track != track {
+                        return Applied::failed(&"clip does not belong to target track");
+                    }
+                    let end = self.project.clip_end(id).unwrap_or(ac.start);
+                    min_start = min_start.min(ac.start.0);
+                    max_end = max_end.max(end.0);
+                } else if let Some(nc) = self.project.note_clip(id) {
+                    if nc.track != track {
+                        return Applied::failed(&"clip does not belong to target track");
+                    }
+                    min_start = min_start.min(nc.start.0);
+                    max_end = max_end.max(nc.start.0.saturating_add(nc.length.0));
+                } else {
+                    return Applied::failed(&purloom_core::Error::MissingClip(id));
+                }
+            }
+        }
+        if max_end <= min_start {
+            return Applied::failed(&FreezeError::EmptyTrack(track));
+        }
+        let start_tick = Tick(min_start.max(0));
+        let end_tick = Tick(max_end.min(MAX_TIME));
+        let restore_folder = if self.folder.is_none() {
+            if let Some(dir) = out_dir {
+                self.folder = Some(dir.to_path_buf());
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let result = self.bounce_range_in_place(
+            track,
+            start_tick,
+            end_tick,
+            BounceTarget::NewAudioTrack { name: None },
+            FreezeOptions::default(),
+        );
+        if restore_folder {
+            self.folder = None;
+        }
+        match result {
+            Ok(report) => Applied {
+                changed: true,
+                changes: ChangeSet {
+                    global: true,
+                    tracks: BTreeSet::from([report.target_track_id]),
+                    created: vec![
+                        report.target_track_id.0,
+                        report.asset_id.0,
+                        report.clip_id.0,
+                    ],
+                    ..ChangeSet::default()
+                },
+                ..Applied::default()
+            },
+            Err(err) => Applied::failed(&err),
+        }
     }
 }

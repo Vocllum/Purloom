@@ -238,6 +238,8 @@ pub(crate) struct TakeLaneDto {
     pub(crate) name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) active_ranges: Vec<CompRangeRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_clip: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -364,7 +366,7 @@ const CONTAINER_KEYS: [&str; 7] = [
     "sub_containers",
     "link",
 ];
-const TAKE_LANE_KEYS: [&str; 4] = ["id", "track", "name", "active_ranges"];
+const TAKE_LANE_KEYS: [&str; 5] = ["id", "track", "name", "active_ranges", "source_clip"];
 const COMP_RANGE_COLUMNS: usize = 3;
 const MIX_KEYS: [&str; 4] = ["gain", "pan", "mute", "solo"];
 const DEVICE_KEYS: [&str; 8] = [
@@ -564,6 +566,7 @@ impl FileV1 {
                         .iter()
                         .map(|&(s, e, cid)| CompRangeRow(s.0, e.0, cid.0))
                         .collect(),
+                    source_clip: lane.source_clip.map(|cid| cid.0),
                 })
                 .collect(),
             production: production_dto(&project.production),
@@ -610,6 +613,10 @@ impl FileV1 {
         if has_production && self.min_reader < PRODUCTION_EXTENSIONS_READER_VERSION {
             return Err(Error::InvariantViolation(InvariantViolation::MinReader));
         }
+        let has_take_source_clip = self
+            .take_lanes
+            .iter()
+            .any(|lane| lane.source_clip.is_some());
         within_cap(
             self.tracks.len(),
             MAX_TRACKS,
@@ -742,10 +749,17 @@ impl FileV1 {
                             .into_iter()
                             .map(|CompRangeRow(s, e, c)| (Tick(s), Tick(e), ClipId(c)))
                             .collect(),
+                        source_clip: dto.source_clip.map(ClipId),
                     },
                 )
             })
             .collect();
+        let production = build_production(self.production)?;
+        if (!production.is_v10_only() || has_take_source_clip)
+            && self.min_reader < crate::project_file::STUDIO_STATE_READER_VERSION
+        {
+            return Err(Error::InvariantViolation(InvariantViolation::MinReader));
+        }
         let mut project = Project {
             preferred_sample_rate: self.preferred_sample_rate,
             next_id: self.next_id,
@@ -772,7 +786,7 @@ impl FileV1 {
             containers,
             take_lanes,
             cue_routing,
-            production: build_production(self.production)?,
+            production,
             asset_refs: BTreeMap::new(),
             ids,
             stats: Default::default(),
@@ -1189,7 +1203,7 @@ mod tests {
             "children": [3], "sub_containers": [], "link": null
         }]);
         value["take_lanes"] = serde_json::json!([{
-            "id": 101, "track": 2, "name": "Comp", "active_ranges": [[0, 10, 3]]
+            "id": 101, "track": 2, "name": "Comp", "active_ranges": [[0, 10, 3]], "source_clip": 3
         }]);
         value["production"] = serde_json::json!({
             "clip_mix": [{
@@ -1226,6 +1240,39 @@ mod tests {
             "panel_surfaces": [{
                 "panel": 11,
                 "surface": { "columns": 2, "rows": 1, "controls": [] }
+            }],
+            "studio_flags": {
+                "metronome_enabled": true,
+                "automation_write_enabled": false,
+                "groove_pct": 25,
+                "key_signature": { "root_pitch_class": 0, "scale_code": 0 },
+                "snap_division": "1/16",
+                "grid_division": "1/16",
+                "comp_settings": {
+                    "crossfade_ms": 12.0,
+                    "curve": 0.0,
+                    "zero_cross": true,
+                    "auto_xfade": true,
+                    "hide_unused": false
+                }
+            },
+            "track_ui": [{
+                "track": 2,
+                "hue_index": 1,
+                "custom_color": [255, 128, 0, 255],
+                "folded": false,
+                "automation_open": true,
+                "active_automation_target": { "gain": 2 }
+            }],
+            "track_io": [{
+                "track": 2,
+                "input": { "kind": "all_midi", "channel": null },
+                "output": { "kind": "master" },
+                "sidechain_source": null
+            }],
+            "clip_colors": [{
+                "clip": 3,
+                "color": [255, 128, 0, 255]
             }]
         });
         expect(&value, &ROOT_KEYS);
@@ -1280,6 +1327,30 @@ mod tests {
         expect(
             &value["production"]["device_surfaces"][0]["surface"]["controls"][0],
             &crate::production_dto::SURFACE_CONTROL_KEYS,
+        );
+        expect(
+            &value["production"]["studio_flags"],
+            &crate::production_dto::STUDIO_FLAGS_KEYS,
+        );
+        expect(
+            &value["production"]["studio_flags"]["key_signature"],
+            &crate::production_dto::KEY_SIGNATURE_KEYS,
+        );
+        expect(
+            &value["production"]["studio_flags"]["comp_settings"],
+            &crate::production_dto::COMP_SETTINGS_KEYS,
+        );
+        expect(
+            &value["production"]["track_ui"][0],
+            &crate::production_dto::TRACK_UI_KEYS,
+        );
+        expect(
+            &value["production"]["track_io"][0],
+            &crate::production_dto::TRACK_IO_KEYS,
+        );
+        expect(
+            &value["production"]["clip_colors"][0],
+            &crate::production_dto::CLIP_COLOR_KEYS,
         );
         expect(&value["tempo_map"], &TEMPO_MAP_KEYS);
         expect(&value["tempo_map"]["changes"][0], &TEMPO_CHANGE_KEYS);
@@ -1402,7 +1473,49 @@ mod tests {
 
     #[test]
     fn pruning_removes_unknown_keys_at_every_level_and_keeps_known_ones() {
-        let original = sample();
+        let mut original = sample();
+        original["take_lanes"] = serde_json::json!([{
+            "id": 101,
+            "track": 2,
+            "name": "Comp",
+            "active_ranges": [[0, 10, 3]],
+            "source_clip": 3
+        }]);
+        original["production"] = serde_json::json!({
+            "studio_flags": {
+                "metronome_enabled": true,
+                "automation_write_enabled": false,
+                "groove_pct": 25,
+                "key_signature": { "root_pitch_class": 0, "scale_code": 0 },
+                "snap_division": "1/16",
+                "grid_division": "1/16",
+                "comp_settings": {
+                    "crossfade_ms": 12.0,
+                    "curve": 0.0,
+                    "zero_cross": true,
+                    "auto_xfade": true,
+                    "hide_unused": false
+                }
+            },
+            "track_ui": [{
+                "track": 2,
+                "hue_index": 1,
+                "custom_color": [255, 128, 0, 255],
+                "folded": false,
+                "automation_open": true,
+                "active_automation_target": { "gain": 2 }
+            }],
+            "track_io": [{
+                "track": 2,
+                "input": { "kind": "all_midi", "channel": null },
+                "output": { "kind": "master" },
+                "sidechain_source": null
+            }],
+            "clip_colors": [{
+                "clip": 3,
+                "color": [255, 128, 0, 255]
+            }]
+        });
         let mut value = original.clone();
         let extra = serde_json::json!("future");
         value["extra"] = extra.clone();
@@ -1421,7 +1534,18 @@ mod tests {
         value["lanes"][0]["target"]["extra"] = extra.clone();
         value["lanes"][0]["target"]["param"]["extra"] = extra.clone();
         let row = value["lanes"][0]["points"][0].as_array_mut().unwrap();
-        row.extend([extra.clone(), extra]);
+        row.extend([extra.clone(), extra.clone()]);
+        value["take_lanes"][0]["extra"] = extra.clone();
+        value["production"]["extra"] = extra.clone();
+        value["production"]["studio_flags"]["extra"] = extra.clone();
+        value["production"]["studio_flags"]["key_signature"]["extra"] = extra.clone();
+        value["production"]["studio_flags"]["comp_settings"]["extra"] = extra.clone();
+        value["production"]["track_ui"][0]["extra"] = extra.clone();
+        value["production"]["track_ui"][0]["active_automation_target"]["extra"] = extra.clone();
+        value["production"]["track_io"][0]["extra"] = extra.clone();
+        value["production"]["track_io"][0]["input"]["extra"] = extra.clone();
+        value["production"]["track_io"][0]["output"]["extra"] = extra.clone();
+        value["production"]["clip_colors"][0]["extra"] = extra;
         prune_unknown_fields(&mut value);
         assert_eq!(value, original);
     }

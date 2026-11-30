@@ -173,6 +173,7 @@ pub fn command_kind(command: &Command) -> usize {
         | Command::ResizeContainer { .. }
         | Command::UnpackContainer { .. }
         | Command::AddTakeLane { .. }
+        | Command::SetTakeLaneSourceClip { .. }
         | Command::SetCompRegion { .. }
         | Command::RemoveTakeLane { .. }
         | Command::AddTrackWithKind { .. }
@@ -186,7 +187,11 @@ pub fn command_kind(command: &Command) -> usize {
         | Command::SetCurveLane { .. }
         | Command::SetClipWarpSpec { .. }
         | Command::SetDeviceSurface { .. }
-        | Command::SetPanelSurface { .. } => {
+        | Command::SetPanelSurface { .. }
+        | Command::SetProjectStudioFlags { .. }
+        | Command::SetTrackUiMeta { .. }
+        | Command::SetTrackIo { .. }
+        | Command::SetClipColor { .. } => {
             unreachable!("the legacy generator does not produce this command")
         }
     }

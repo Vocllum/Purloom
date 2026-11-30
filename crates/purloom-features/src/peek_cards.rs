@@ -136,10 +136,19 @@ pub(crate) fn paint_device_peek(
     let body_r = Rect::new(r.x + 14.0, sub_y + 24.0, r.width - 28.0, 126.0);
     if let Some(d) = dev {
         let accent = if d.enabled { tcol } else { pal.muted };
-        let show_eq = matches!(d.kind, DeviceKindVm::Ladder24 | DeviceKindVm::TiltEq)
-            || matches!(&d.kind, DeviceKindVm::Generic { suite_id, .. } if suite_id.contains("peak-eq") || suite_id.contains("lowpass"));
-        let show_osc = matches!(d.kind, DeviceKindVm::PolySynth)
-            || matches!(&d.kind, DeviceKindVm::Generic { suite_id, .. } if suite_id.contains("basic-synth") || suite_id.contains("wavetable-synth"));
+        let show_eq = matches!(
+            d.kind,
+            DeviceKindVm::Ladder24 | DeviceKindVm::TiltEq | DeviceKindVm::PeakEq
+        ) || matches!(&d.kind, DeviceKindVm::Generic { suite_id, .. } if suite_id.contains("peak-eq") || suite_id.contains("lowpass"));
+        let show_osc = matches!(
+            d.kind,
+            DeviceKindVm::PolySynth
+                | DeviceKindVm::BasicSynth
+                | DeviceKindVm::FmSynth
+                | DeviceKindVm::WavetableSynth
+                | DeviceKindVm::AudioRateFm
+                | DeviceKindVm::ModMatrixVoice
+        ) || matches!(&d.kind, DeviceKindVm::Generic { suite_id, .. } if suite_id.contains("basic-synth") || suite_id.contains("wavetable-synth"));
         if show_eq {
             let cutoff = d.params.first().map_or(0.69, |p| p.value);
             let reso = d.params.get(1).map_or(0.18, |p| p.value);
@@ -190,6 +199,7 @@ pub(crate) fn paint_device_peek(
                 let kspec = KnobSpec::new(p.value, accent)
                     .bipolar(p.bipolar)
                     .default_value(p.default)
+                    .mod_range(p.mod_range)
                     .label(&p.label)
                     .readout(&p.readout)
                     .style(knob_style);

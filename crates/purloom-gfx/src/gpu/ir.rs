@@ -8,6 +8,7 @@ pub const SDF_KIND_INNER_SHADOW: f32 = 2.0;
 pub const SDF_KIND_CIRCLE_ARC: f32 = 3.0;
 pub const SDF_KIND_BACKDROP: f32 = 4.0;
 pub const SDF_KIND_LINE: f32 = 5.0;
+pub const SDF_KIND_BRUSHED_METAL: f32 = 6.0;
 
 pub const ATLAS_MODE_R8_GLYPH: f32 = 0.0;
 pub const ATLAS_MODE_R8_TILE: f32 = 1.0;
@@ -38,13 +39,27 @@ pub struct ViewportUniform {
 }
 
 impl ViewportUniform {
-    pub fn new(width: u32, height: u32, srgb_present: bool) -> Self {
+    pub fn new(
+        width: u32,
+        height: u32,
+        srgb_present: bool,
+        backdrop_time_sec: Option<f32>,
+    ) -> Self {
         let w = width.max(1) as f32;
         let h = height.max(1) as f32;
+        let (override_active, override_time) = match backdrop_time_sec {
+            Some(t) if t.is_finite() => (1.0, t),
+            _ => (0.0, 0.0),
+        };
         Self {
             size: [w, h],
             inv_size: [1.0 / w, 1.0 / h],
-            flags: [if srgb_present { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            flags: [
+                if srgb_present { 1.0 } else { 0.0 },
+                override_active,
+                override_time,
+                0.0,
+            ],
         }
     }
 }

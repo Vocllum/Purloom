@@ -9,13 +9,13 @@ use super::atlas::GpuAtlas;
 use super::ir::{
     color_to_array, rect_to_dev, AtlasQuadInstance, PathVertex, SdfQuadInstance,
     ATLAS_MODE_R8_GLYPH, ATLAS_MODE_R8_TILE, ATLAS_MODE_RGBA_LINEAR, ATLAS_MODE_RGBA_NEAREST,
-    SDF_KIND_BACKDROP, SDF_KIND_CIRCLE_ARC, SDF_KIND_FILL, SDF_KIND_INNER_SHADOW, SDF_KIND_LINE,
-    SDF_KIND_OUTER_SHADOW,
+    SDF_KIND_BACKDROP, SDF_KIND_BRUSHED_METAL, SDF_KIND_CIRCLE_ARC, SDF_KIND_FILL,
+    SDF_KIND_INNER_SHADOW, SDF_KIND_LINE, SDF_KIND_OUTER_SHADOW,
 };
 use super::tess::{PathTessellator, TessClip};
 
 const MAX_BLUR_RADIUS_PX: f32 = 64.0;
-const MAX_BLUR_OPS_PER_FRAME: usize = 8;
+pub(crate) const MAX_BLUR_OPS_PER_FRAME: usize = 8;
 
 #[derive(Clone, Debug)]
 pub enum GpuOp {
@@ -36,6 +36,7 @@ pub enum GpuOp {
         clip_rect: [f32; 4],
         clip_radius: f32,
         radius_px: f32,
+        scissor: [u32; 4],
     },
 }
 
@@ -53,6 +54,7 @@ pub struct EncodedPass {
     pub path_verts: Vec<PathVertex>,
     pub ops: Vec<GpuOp>,
     pub blur_count: usize,
+    pub has_backdrop: bool,
 }
 
 impl EncodedPass {
@@ -62,6 +64,7 @@ impl EncodedPass {
         self.path_verts.clear();
         self.ops.clear();
         self.blur_count = 0;
+        self.has_backdrop = false;
     }
 
     fn push_sdf(&mut self, inst: SdfQuadInstance, scissor: [u32; 4]) {
@@ -134,7 +137,9 @@ pub struct SceneEncoder<'a> {
     scale: f32,
     backdrop_blur_enabled: bool,
     clips: Vec<ClipEntry>,
+    clip_floor: usize,
     opacity_stack: Vec<f32>,
+    opacity_floor: usize,
     current_opacity: f32,
     queue: &'a wgpu::Queue,
     atlas: &'a mut GpuAtlas,
@@ -161,7 +166,9 @@ impl<'a> SceneEncoder<'a> {
             },
             backdrop_blur_enabled,
             clips: Vec::new(),
+            clip_floor: 0,
             opacity_stack: Vec::new(),
+            opacity_floor: 0,
             current_opacity: 1.0,
             queue,
             atlas,
@@ -170,21 +177,45 @@ impl<'a> SceneEncoder<'a> {
         }
     }
 
+    fn encode_scoped(&mut self, commands: &[Command]) {
+        let prev_clip_floor = self.clip_floor;
+        let prev_opacity_floor = self.opacity_floor;
+        let saved_clips = self.clips.len();
+        let saved_ops = self.opacity_stack.len();
+        let saved_opacity = self.current_opacity;
+
+        self.clip_floor = saved_clips;
+        self.opacity_floor = saved_ops;
+        self.encode_commands(commands);
+
+        self.clips.truncate(saved_clips);
+        self.opacity_stack.truncate(saved_ops);
+        self.current_opacity = saved_opacity;
+        self.clip_floor = prev_clip_floor;
+        self.opacity_floor = prev_opacity_floor;
+    }
+
     pub fn encode_static(&mut self, base: &Scene, layers: &[RetainedLayer]) {
-        self.encode_commands(base.commands());
+        self.encode_scoped(base.commands());
+
         for layer in layers {
             if layer.bounds.is_empty() {
                 continue;
             }
+            let saved_clips = self.clips.len();
+            let saved_ops = self.opacity_stack.len();
+            let saved_opacity = self.current_opacity;
             self.push_clip_rect(layer.bounds, 0.0);
-            self.encode_commands(&layer.commands);
-            self.pop_clip();
+            self.encode_scoped(&layer.commands);
+            self.clips.truncate(saved_clips);
+            self.opacity_stack.truncate(saved_ops);
+            self.current_opacity = saved_opacity;
         }
     }
 
     pub fn encode_high_freq_overlay(&mut self, overlay: &HighFreqOverlay, playhead_color: Color) {
         let cmds = overlay.to_commands(playhead_color);
-        self.encode_commands(&cmds);
+        self.encode_scoped(&cmds);
     }
 
     pub fn encode_overlay_scene(&mut self, overlay: &OverlayScene) {
@@ -194,7 +225,7 @@ impl<'a> SceneEncoder<'a> {
         for &(rect, color) in &overlay.playheads {
             self.encode_rect(rect, 0.0, color);
         }
-        self.encode_commands(&overlay.commands);
+        self.encode_scoped(&overlay.commands);
     }
 
     fn current_scissor(&self) -> [u32; 4] {
@@ -250,7 +281,17 @@ impl<'a> SceneEncoder<'a> {
     }
 
     fn pop_clip(&mut self) {
-        self.clips.pop();
+        if self.clips.len() > self.clip_floor {
+            self.clips.pop();
+        }
+    }
+
+    fn pop_layer(&mut self) {
+        if self.opacity_stack.len() > self.opacity_floor {
+            if let Some(prev) = self.opacity_stack.pop() {
+                self.current_opacity = prev;
+            }
+        }
     }
 
     fn encode_commands(&mut self, commands: &[Command]) {
@@ -291,25 +332,30 @@ impl<'a> SceneEncoder<'a> {
                 {
                     if let Some(Backdrop::Blur { radius }) = backdrop {
                         let r_px = (radius.max(0.0) * self.scale).min(MAX_BLUR_RADIUS_PX);
-                        if r_px >= 0.5 && !bounds.is_empty() {
+                        let cmd_scissor = self.current_scissor();
+                        if r_px >= 0.5 && !bounds.is_empty() && cmd_scissor[2] > 0 && cmd_scissor[3] > 0
+                        {
                             let region = rect_to_dev(*bounds, self.scale);
-                            let (clip_rect, clip_radius) = self.current_rounded_clip();
-                            self.out.ops.push(GpuOp::BackdropBlur {
-                                region,
-                                clip_rect,
-                                clip_radius,
-                                radius_px: r_px,
-                            });
-                            self.out.blur_count += 1;
+                            let region_sc = dev_rect_to_scissor(region, self.viewport);
+                            let scissor = intersect_scissor(cmd_scissor, region_sc);
+                            if scissor[2] > 0 && scissor[3] > 0 {
+                                let (clip_rect, clip_radius) = self.current_rounded_clip();
+                                self.out.ops.push(GpuOp::BackdropBlur {
+                                    region,
+                                    clip_rect,
+                                    clip_radius,
+                                    radius_px: r_px,
+                                    scissor,
+                                });
+                                self.out.blur_count += 1;
+                            }
                         }
                     }
                 }
                 return;
             }
             Command::PopLayer => {
-                if let Some(prev) = self.opacity_stack.pop() {
-                    self.current_opacity = prev;
-                }
+                self.pop_layer();
                 return;
             }
             _ => {}
@@ -400,6 +446,23 @@ impl<'a> SceneEncoder<'a> {
                 secondary,
             } => self
                 .encode_backdrop_shader(*rect, *radius, *variant, *time_sec, *primary, *secondary),
+            Command::BrushedMetal {
+                rect,
+                radius,
+                base,
+                tint,
+                chamfer_light,
+                chamfer_shade,
+                grain_strength,
+            } => self.encode_brushed_metal(
+                *rect,
+                *radius,
+                *base,
+                *tint,
+                *chamfer_light,
+                *chamfer_shade,
+                *grain_strength,
+            ),
             Command::Mask { x, y, mask, color } => {
                 let c = self.apply_opacity(*color);
                 if c.a <= 0.001 {
@@ -770,13 +833,18 @@ impl<'a> SceneEncoder<'a> {
         let spread_px = spread * self.scale;
         let ox = offset.x * self.scale;
         let oy = offset.y * self.scale;
-        let margin = spread_px.max(0.0) + blur_px * 1.8 + 2.0;
-        let bounds = [
-            dev[0] + ox - margin,
-            dev[1] + oy - margin,
-            dev[2] + margin * 2.0,
-            dev[3] + margin * 2.0,
-        ];
+        let blur_pad = blur_px * 1.6 + 1.5;
+        let eff_half_x = (dev[2] * 0.5 + spread_px).max(0.5);
+        let eff_half_y = (dev[3] * 0.5 + spread_px).max(0.5);
+        let cx = dev[0] + dev[2] * 0.5 + ox;
+        let cy = dev[1] + dev[3] * 0.5 + oy;
+        let qhx = eff_half_x + blur_pad;
+        let qhy = eff_half_y + blur_pad;
+        let raw_bounds = [cx - qhx, cy - qhy, qhx * 2.0, qhy * 2.0];
+        let scissor = self.current_scissor();
+        let Some(bounds) = clamp_bounds_to_scissor(raw_bounds, scissor) else {
+            return;
+        };
         let r = radius.max(0.0) * self.scale;
         let (clip_rect, clip_radius) = self.current_rounded_clip();
         self.out.push_sdf(
@@ -790,7 +858,7 @@ impl<'a> SceneEncoder<'a> {
                 color_b: [0.0; 4],
                 aux: [ox, oy, spread_px, 0.0],
             },
-            self.current_scissor(),
+            scissor,
         );
     }
 
@@ -814,19 +882,75 @@ impl<'a> SceneEncoder<'a> {
         let oy = offset.y * self.scale;
         let r = radius.max(0.0) * self.scale;
         let (clip_rect, clip_radius) = self.current_rounded_clip();
-        self.out.push_sdf(
-            SdfQuadInstance {
-                bounds: expand_aa(dev, 1.0),
-                shape_rect: dev,
-                radii: [r; 4],
-                clip_rect,
-                params: [clip_radius, 0.0, blur_px, SDF_KIND_INNER_SHADOW],
-                color_a: color_to_array(c),
-                color_b: [0.0; 4],
-                aux: [ox, oy, spread_px, 0.0],
-            },
-            self.current_scissor(),
-        );
+        let scissor = self.current_scissor();
+        let color_arr = color_to_array(c);
+        let full_quad = expand_aa(dev, 1.0);
+
+        // Compute guaranteed-zero safe interior to decompose large inner shadows/bevels into
+        // 4 disjoint perimeter strips (same draw call), skipping 80-98% of shaded pixels at 4K.
+        let sigma = blur_px * 0.5;
+        let blur_m = if sigma < 0.35 { 1.0 } else { 3.5 * sigma + 1.5 };
+        let inner_hx = (dev[2] * 0.5 - spread_px).max(0.5);
+        let inner_hy = (dev[3] * 0.5 - spread_px).max(0.5);
+        let inner_c = (r - spread_px).max(0.0).min(inner_hx).min(inner_hy);
+        let corner_m = 0.3 * inner_c;
+
+        let left_inset = (spread_px + ox + blur_m + corner_m).max(1.5);
+        let right_inset = (spread_px - ox + blur_m + corner_m).max(1.5);
+        let top_inset = (spread_px + oy + blur_m + corner_m).max(1.5);
+        let bot_inset = (spread_px - oy + blur_m + corner_m).max(1.5);
+
+        let ix0 = (dev[0] + left_inset).ceil();
+        let iy0 = (dev[1] + top_inset).ceil();
+        let ix1 = (dev[0] + dev[2] - right_inset).floor();
+        let iy1 = (dev[1] + dev[3] - bot_inset).floor();
+
+        if ix1 - ix0 >= 16.0 && iy1 - iy0 >= 16.0 {
+            let qx0 = full_quad[0];
+            let qy0 = full_quad[1];
+            let qx1 = qx0 + full_quad[2];
+            let qy1 = qy0 + full_quad[3];
+            let strips = [
+                [qx0, qy0, full_quad[2], (iy0 - qy0).max(0.0)],
+                [qx0, iy1, full_quad[2], (qy1 - iy1).max(0.0)],
+                [qx0, iy0, (ix0 - qx0).max(0.0), iy1 - iy0],
+                [ix1, iy0, (qx1 - ix1).max(0.0), iy1 - iy0],
+            ];
+            for strip in strips {
+                if let Some(clamped) = clamp_bounds_to_scissor(strip, scissor) {
+                    self.out.push_sdf(
+                        SdfQuadInstance {
+                            bounds: clamped,
+                            shape_rect: dev,
+                            radii: [r; 4],
+                            clip_rect,
+                            params: [clip_radius, 0.0, blur_px, SDF_KIND_INNER_SHADOW],
+                            color_a: color_arr,
+                            color_b: [0.0; 4],
+                            aux: [ox, oy, spread_px, 0.0],
+                        },
+                        scissor,
+                    );
+                }
+            }
+            return;
+        }
+
+        if let Some(clamped) = clamp_bounds_to_scissor(full_quad, scissor) {
+            self.out.push_sdf(
+                SdfQuadInstance {
+                    bounds: clamped,
+                    shape_rect: dev,
+                    radii: [r; 4],
+                    clip_rect,
+                    params: [clip_radius, 0.0, blur_px, SDF_KIND_INNER_SHADOW],
+                    color_a: color_arr,
+                    color_b: [0.0; 4],
+                    aux: [ox, oy, spread_px, 0.0],
+                },
+                scissor,
+            );
+        }
     }
 
     fn encode_circle(&mut self, center: Point, radius: f32, color: Color) {
@@ -906,6 +1030,7 @@ impl<'a> SceneEncoder<'a> {
         let dev = rect_to_dev(rect, self.scale);
         let r = radius.max(0.0) * self.scale;
         let (clip_rect, clip_radius) = self.current_rounded_clip();
+        self.out.has_backdrop = true;
         self.out.push_sdf(
             SdfQuadInstance {
                 bounds: expand_aa(dev, 1.0),
@@ -919,6 +1044,97 @@ impl<'a> SceneEncoder<'a> {
             },
             self.current_scissor(),
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_brushed_metal(
+        &mut self,
+        rect: Rect,
+        radius: [f32; 4],
+        base: Color,
+        tint: Color,
+        chamfer_light: Color,
+        chamfer_shade: Color,
+        grain_strength: f32,
+    ) {
+        let b_col = self.apply_opacity(base);
+        if rect.is_empty() || !b_col.a.is_finite() || b_col.a <= 0.001 {
+            return;
+        }
+        let t_col = tint;
+        let cl = chamfer_light;
+        let cs = chamfer_shade;
+        let dev = rect_to_dev(rect, self.scale);
+        let r4 = [
+            radius[0].max(0.0) * self.scale,
+            radius[1].max(0.0) * self.scale,
+            radius[2].max(0.0) * self.scale,
+            radius[3].max(0.0) * self.scale,
+        ];
+        let (clip_rect, clip_radius) = self.current_rounded_clip();
+        let cl_packed = pack_color_2x16(cl);
+        let cs_packed = pack_color_2x16(cs);
+        let gs = if grain_strength.is_finite() {
+            grain_strength.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        self.out.push_sdf(
+            SdfQuadInstance {
+                bounds: expand_aa(dev, 1.0),
+                shape_rect: dev,
+                radii: r4,
+                clip_rect,
+                params: [clip_radius, gs, self.scale, SDF_KIND_BRUSHED_METAL],
+                color_a: color_to_array(b_col),
+                color_b: color_to_array(t_col),
+                aux: [cl_packed[0], cl_packed[1], cs_packed[0], cs_packed[1]],
+            },
+            self.current_scissor(),
+        );
+    }
+}
+
+#[inline]
+fn pack_color_2x16(c: Color) -> [f32; 2] {
+    let norm = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let r = (norm(c.r) * 255.0).round() as u32;
+    let g = (norm(c.g) * 255.0).round() as u32;
+    let b = (norm(c.b) * 255.0).round() as u32;
+    let a = (norm(c.a) * 255.0).round() as u32;
+    [((r << 8) | g) as f32, ((b << 8) | a) as f32]
+}
+
+#[inline]
+fn dev_rect_to_scissor(dev: [f32; 4], viewport: (u32, u32)) -> [u32; 4] {
+    let x0 = dev[0].floor().max(0.0) as u32;
+    let y0 = dev[1].floor().max(0.0) as u32;
+    let x1 = (dev[0] + dev[2]).ceil().clamp(0.0, viewport.0 as f32) as u32;
+    let y1 = (dev[1] + dev[3]).ceil().clamp(0.0, viewport.1 as f32) as u32;
+    if x1 > x0 && y1 > y0 {
+        [x0, y0, x1 - x0, y1 - y0]
+    } else {
+        [0, 0, 0, 0]
+    }
+}
+
+#[inline]
+fn clamp_bounds_to_scissor(bounds: [f32; 4], scissor: [u32; 4]) -> Option<[f32; 4]> {
+    if scissor[2] == 0 || scissor[3] == 0 {
+        return None;
+    }
+    let sx0 = scissor[0] as f32;
+    let sy0 = scissor[1] as f32;
+    let sx1 = (scissor[0].saturating_add(scissor[2])) as f32;
+    let sy1 = (scissor[1].saturating_add(scissor[3])) as f32;
+    let x0 = bounds[0].max(sx0);
+    let y0 = bounds[1].max(sy0);
+    let x1 = (bounds[0] + bounds[2]).min(sx1);
+    let y1 = (bounds[1] + bounds[3]).min(sy1);
+    if x1 > x0 && y1 > y0 {
+        Some([x0, y0, x1 - x0, y1 - y0])
+    } else {
+        None
     }
 }
 

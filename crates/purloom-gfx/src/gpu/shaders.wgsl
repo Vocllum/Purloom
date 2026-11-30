@@ -4,7 +4,7 @@
 struct ViewportUniform {
     size: vec2<f32>,
     inv_size: vec2<f32>,
-    flags: vec4<f32>, // x: srgb_to_linear_on_present (0 or 1), yzw: reserved
+    flags: vec4<f32>, // x: srgb_to_linear_on_present (0 or 1), y: backdrop_time_override (0 or 1), z: backdrop_time_sec, w: reserved
 }
 
 @group(0) @binding(0)
@@ -59,6 +59,13 @@ fn rounded_box_shadow_alpha(
         let d = sd_rounded_box(p, half_size, vec4<f32>(radius));
         return clamp(0.5 - d, 0.0, 1.0);
     }
+    let d_box = sd_rounded_box(p, half_size, vec4<f32>(radius));
+    if (d_box > 3.5 * sigma + 1.0) {
+        return 0.0;
+    }
+    if (d_box < -3.5 * sigma - 1.0) {
+        return 1.0;
+    }
     let corner = min(radius, min(half_size.x, half_size.y));
     let low = p.y - half_size.y;
     let high = p.y + half_size.y;
@@ -87,6 +94,17 @@ fn hash21(p: vec2<f32>) -> f32 {
 
 fn premul(c: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(c.rgb * c.a, c.a);
+}
+
+fn unpack_color_2x16(hi: f32, lo: f32) -> vec4<f32> {
+    let rg = u32(max(hi, 0.0) + 0.5);
+    let ba = u32(max(lo, 0.0) + 0.5);
+    return vec4<f32>(
+        f32((rg >> 8u) & 255u) / 255.0,
+        f32(rg & 255u) / 255.0,
+        f32((ba >> 8u) & 255u) / 255.0,
+        f32(ba & 255u) / 255.0,
+    );
 }
 
 // ============================================================================
@@ -293,6 +311,58 @@ fn fs_sdf_quad(in: SdfQuadOut) -> @location(0) vec4<f32> {
         return premul(vec4<f32>(in.color_a.rgb, final_a));
     }
 
+    // KIND 6: Anodized Brushed Metal (anisotropic micro-streaks + SDF-conformal 1px top/bottom chamfers)
+    if (kind == 6u) {
+        let d_outer = sd_rounded_box(local_p, half_size, in.radii);
+        let outer_cov = clamp(0.5 - d_outer, 0.0, 1.0);
+        if (outer_cov <= 0.001) {
+            discard;
+        }
+        let metal_base = mix(in.color_a.rgb, in.color_b.rgb, 0.22 * in.color_b.a);
+        let uv = clamp((in.frag_pos - in.shape_rect.xy) / max(in.shape_rect.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+        let diag = clamp(uv.x * 0.35 + uv.y * 0.65, 0.0, 1.0);
+        let sheen = (1.0 - uv.y) * 0.032 - sin(diag * 3.14159265) * 0.018;
+
+        let scale = max(in.params.z, 0.5);
+        let lp = (in.frag_pos - in.shape_rect.xy) / scale;
+        let row = floor(in.frag_pos.y - in.shape_rect.y);
+        let x_cell = floor(lp.x * 0.04);
+        let x_frac = fract(lp.x * 0.04);
+        let x_smooth = x_frac * x_frac * (3.0 - 2.0 * x_frac);
+        let n1 = mix(hash21(vec2<f32>(x_cell, row)), hash21(vec2<f32>(x_cell + 1.0, row)), x_smooth) - 0.5;
+
+        let sx_cell = floor(lp.x * 0.015);
+        let sx_frac = fract(lp.x * 0.015);
+        let sx_smooth = sx_frac * sx_frac * (3.0 - 2.0 * sx_frac);
+        let sy_row = floor(lp.y * 0.35);
+        let n2 = mix(
+            hash21(vec2<f32>(sx_cell, sy_row + 19.0)),
+            hash21(vec2<f32>(sx_cell + 1.0, sy_row + 19.0)),
+            sx_smooth,
+        ) - 0.5;
+
+        let grain_strength = in.params.y;
+        let brush = (n1 * 0.65 + n2 * 0.35) * grain_strength * 0.07;
+        var rgb = clamp(metal_base + vec3<f32>(sheen + brush), vec3<f32>(0.0), vec3<f32>(1.0));
+
+        let chamfer_px = max(1.0, scale);
+        var top_mask = 0.0;
+        var bot_mask = 0.0;
+        if (in.shape_rect.w >= chamfer_px) {
+            let hole_top = clamp(0.5 - sd_rounded_box(local_p - vec2<f32>(0.0, chamfer_px), half_size, in.radii), 0.0, 1.0);
+            top_mask = clamp(1.0 - hole_top, 0.0, 1.0);
+        }
+        if (in.shape_rect.w >= 2.0 * chamfer_px) {
+            let hole_bot = clamp(0.5 - sd_rounded_box(local_p - vec2<f32>(0.0, -chamfer_px), half_size, in.radii), 0.0, 1.0);
+            bot_mask = clamp(1.0 - hole_bot, 0.0, 1.0);
+        }
+        let c_light = unpack_color_2x16(in.aux.x, in.aux.y);
+        let c_shade = unpack_color_2x16(in.aux.z, in.aux.w);
+        rgb = mix(rgb, c_light.rgb, c_light.a * top_mask);
+        rgb = mix(rgb, c_shade.rgb, c_shade.a * bot_mask);
+        return premul(vec4<f32>(rgb, in.color_a.a * outer_cov * clip_a));
+    }
+
     // KIND 4: Procedural GPU Atmosphere Backdrop (0=Day paper, 1=Night moonlit, 2=Meadow, 3=Tide ocean)
     let d_bg = sd_rounded_box(local_p, half_size, in.radii);
     let bg_cov = clamp(0.5 - d_bg, 0.0, 1.0);
@@ -300,7 +370,7 @@ fn fs_sdf_quad(in: SdfQuadOut) -> @location(0) vec4<f32> {
         discard;
     }
     let uv = clamp((in.frag_pos - in.shape_rect.xy) / max(in.shape_rect.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
-    let time = in.aux.x;
+    let time = select(in.aux.x, u_viewport.flags.z, u_viewport.flags.y > 0.5);
     let variant = u32(in.aux.y + 0.5);
     var rgb = mix(in.color_a.rgb, in.color_b.rgb, uv.y);
 
@@ -320,14 +390,32 @@ fn fs_sdf_quad(in: SdfQuadOut) -> @location(0) vec4<f32> {
         let sway = sin(uv.x * 4.5 + uv.y * 2.2 + time * 0.35) * 0.5 + 0.5;
         rgb = clamp(rgb + vec3<f32>(0.032, 0.036, 0.016) * sun + vec3<f32>(0.012, 0.016, 0.008) * sway, vec3<f32>(0.0), vec3<f32>(1.0));
     } else {
-        // Tide ocean: smooth layered living ocean waves & soft sunlit caustics
-        let w1 = sin(uv.x * 7.0 + time * 0.65 + sin(uv.y * 4.0 - time * 0.35) * 0.8);
-        let w2 = sin(uv.x * 13.0 - time * 0.45 + uv.y * 6.5);
-        let w3 = cos((uv.x * 4.2 - uv.y * 5.1) + time * 0.5);
-        let caustic = pow(clamp((w1 * 0.45 + w2 * 0.35 + w3 * 0.20) * 0.5 + 0.5, 0.0, 1.0), 2.4);
-        let ribbon = smoothstep(0.62, 0.96, 0.5 + 0.5 * sin((uv.y * 9.0 + w1 * 0.32) - time * 0.4));
-        let tint_wave = vec3<f32>(0.06, 0.16, 0.19) * caustic + vec3<f32>(0.05, 0.11, 0.13) * ribbon;
-        rgb = clamp(rgb + tint_wave * (0.45 + 0.55 * (1.0 - uv.y)), vec3<f32>(0.0), vec3<f32>(1.0));
+        // Tide ocean: #0C1821 / #1D6670 trough mixing + mix-bounded caustics/crests (calm focus, zero white clipping)
+        let deep_ocean = vec3<f32>(0.047, 0.094, 0.129); // #0C1821
+        let mid_teal = vec3<f32>(0.114, 0.400, 0.439);   // #1D6670
+        let sea_crest = vec3<f32>(0.90, 0.955, 0.965);
+        let phase = time * 0.392699; // 2*PI / 16.0s
+        let base_grad = mix(in.color_a.rgb, mix(in.color_b.rgb, mid_teal, 0.14), smoothstep(0.0, 1.0, uv.y));
+        let v_d = uv - vec2<f32>(0.5, 0.4);
+        let depth = clamp(0.06 * smoothstep(0.15, 1.0, uv.y) + 0.04 * dot(v_d, v_d), 0.0, 0.22);
+        rgb = mix(base_grad, deep_ocean, depth);
+
+        let s1 = sin(uv.x * 3.2 - uv.y * 1.4 + phase + sin(uv.y * 2.1 - phase * 0.5) * 0.45);
+        let s2 = sin(uv.x * 5.6 + uv.y * 2.3 - phase + 1.1);
+        let h = clamp((s1 * 0.62 + s2 * 0.38) * 0.5 + 0.5, 0.0, 1.0);
+        let trough = pow(1.0 - h, 1.8);
+        rgb = mix(rgb, mix(mid_teal, deep_ocean, 0.35), trough * 0.14);
+
+        let c1 = sin(uv.x * 7.5 + uv.y * 3.8 + phase);
+        let c2 = cos(uv.x * 5.2 - uv.y * 6.4 - phase * 0.7 + s1 * 0.6);
+        let caustic = pow(clamp((c1 * c2) * 0.5 + 0.5, 0.0, 1.0), 3.0);
+        let crest = smoothstep(0.66, 0.94, h);
+        let light_mask = 0.35 + 0.65 * (1.0 - uv.y);
+        rgb = mix(rgb, sea_crest, (crest * 0.18 + caustic * 0.10) * light_mask);
+
+        let s_d = uv - vec2<f32>(0.28, 0.12);
+        let sun = exp(-dot(s_d, s_d) * 2.8);
+        rgb = mix(rgb, sea_crest, sun * 0.08);
     }
     return premul(vec4<f32>(rgb, in.color_a.a * bg_cov * clip_a));
 }

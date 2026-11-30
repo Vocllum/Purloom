@@ -3,7 +3,8 @@
 use purloom_widgets::{FilterMode, OscWave};
 
 use crate::snapshot::{
-    BrowserItemVm, CompTakeVm, DeviceKindVm, DeviceParamVm, DeviceVm, MidiNoteVm,
+    BrowserCategory, BrowserItemVm, CompTakeVm, DeviceKindVm, DeviceParamVm, DevicePresetVm,
+    DeviceVm, MidiNoteVm,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +128,13 @@ pub(crate) fn showcase_midi_notes() -> Vec<MidiNoteVm> {
                 len_beats: l,
                 pitch: p,
                 velocity: v,
+                release_velocity: 64,
+                chance: 1.0,
+                gain_db: 0.0,
+                pan: 0.0,
+                timbre: if sel { 0.7 } else { 0.5 },
+                pressure: if sel { 0.71 } else { 0.0 },
+                pitch_bend_cents: 0.0,
                 selected: sel,
                 mpe_curve,
             }
@@ -191,6 +199,7 @@ pub(crate) fn showcase_comp_takes() -> Vec<CompTakeVm> {
             subtitle: s.subtitle.into(),
             usage_label: s.usage.into(),
             solo: false,
+            source_clip_id: None,
             active_ranges: s.ranges.to_vec(),
             peaks: synth_waveform_profile(s.seed, 640, s.density, WaveProfile::Guitar),
         })
@@ -219,6 +228,7 @@ pub(crate) fn showcase_browser_items() -> Vec<BrowserItemVm> {
             subtitle: sub.into(),
             icon_kind: ic,
             selected: false,
+            category: BrowserCategory::Devices,
         })
         .collect()
 }
@@ -241,6 +251,11 @@ pub(crate) fn showcase_devices() -> Vec<DeviceVm> {
                 param(103, "Glide", 0.0, 0.0, false, None, "0 ms"),
                 param(104, "Level", 0.65, 0.75, false, None, "-9.0 dB"),
             ],
+            presets: vec![
+                DevicePresetVm { name: "Glass".into(), is_user: false, category: "Factory".into() },
+                DevicePresetVm { name: "Warm Pad".into(), is_user: false, category: "Factory".into() },
+            ],
+            active_param_page: 0,
         },
         DeviceVm {
             id: 2,
@@ -258,6 +273,11 @@ pub(crate) fn showcase_devices() -> Vec<DeviceVm> {
                 param(203, "Drive", 0.38, 0.20, false, None, "+2.0 dB"),
                 param(204, "Mix", 1.0, 1.0, false, None, "100%"),
             ],
+            presets: vec![
+                DevicePresetVm { name: "Warm LP".into(), is_user: false, category: "Factory".into() },
+                DevicePresetVm { name: "Resonant Sweep".into(), is_user: false, category: "Factory".into() },
+            ],
+            active_param_page: 0,
         },
         DeviceVm {
             id: 3,
@@ -275,6 +295,10 @@ pub(crate) fn showcase_devices() -> Vec<DeviceVm> {
                 param(303, "Decay", 0.54, 0.50, false, None, "2.4 s"),
                 param(304, "Wet", 0.24, 0.30, false, None, "24%"),
             ],
+            presets: vec![
+                DevicePresetVm { name: "Space".into(), is_user: false, category: "Factory".into() },
+            ],
+            active_param_page: 0,
         },
         DeviceVm {
             id: 4,
@@ -291,6 +315,11 @@ pub(crate) fn showcase_devices() -> Vec<DeviceVm> {
                 param(402, "Freq", 0.80, 0.60, false, None, "5.2 kHz"),
                 param(403, "Output", 0.50, 0.50, true, None, "0.0 dB"),
             ],
+            presets: vec![
+                DevicePresetVm { name: "Air".into(), is_user: false, category: "Factory".into() },
+                DevicePresetVm { name: "Warm Tilt".into(), is_user: false, category: "Factory".into() },
+            ],
+            active_param_page: 0,
         },
     ]
 }

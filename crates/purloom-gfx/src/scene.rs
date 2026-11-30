@@ -1,4 +1,5 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::{Color, DamageRegionSet, Image, Point, RasterError, Rect};
@@ -7,6 +8,7 @@ const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// Default stroke miter limit matching `tiny_skia::Stroke::default().miter_limit`.
 pub(crate) const DEFAULT_MITER_LIMIT: f32 = 4.0;
+static NEXT_MASK_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RibbonPoint {
@@ -15,8 +17,10 @@ pub struct RibbonPoint {
 }
 
 /// Coverage bitmap, one byte per pixel, row-major.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Mask {
+    id: u64,
+    coverage_hash: u64,
     width: u32,
     height: u32,
     coverage: Vec<u8>,
@@ -25,11 +29,27 @@ pub struct Mask {
 impl Mask {
     pub fn new(width: u32, height: u32, coverage: Vec<u8>) -> Option<Self> {
         let expected = usize::try_from(u64::from(width) * u64::from(height)).ok()?;
-        (width > 0 && height > 0 && coverage.len() == expected).then_some(Self {
+        if width == 0 || height == 0 || coverage.len() != expected {
+            return None;
+        }
+        let mut h = FnvHasher::new();
+        h.write_bytes(&coverage);
+        let coverage_hash = h.finish();
+        Some(Self {
+            id: NEXT_MASK_ID.fetch_add(1, Ordering::Relaxed),
+            coverage_hash,
             width,
             height,
             coverage,
         })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn coverage_hash(&self) -> u64 {
+        self.coverage_hash
     }
 
     pub fn width(&self) -> u32 {
@@ -44,6 +64,17 @@ impl Mask {
         &self.coverage
     }
 }
+
+impl PartialEq for Mask {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.coverage_hash == other.coverage_hash
+            && self.coverage == other.coverage
+    }
+}
+
+impl Eq for Mask {}
 
 /// Premultiplied RGBA8 bitmap for `Command::Image`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,6 +377,16 @@ pub enum Command {
         primary: Color,
         secondary: Color,
     },
+    /// Anodized brushed-metal panel with anisotropic grain and 1 px top/bottom chamfers.
+    BrushedMetal {
+        rect: Rect,
+        radius: [f32; 4],
+        base: Color,
+        tint: Color,
+        chamfer_light: Color,
+        chamfer_shade: Color,
+        grain_strength: f32,
+    },
 }
 
 impl Command {
@@ -367,7 +408,8 @@ impl Command {
             | Self::Image { rect, .. }
             | Self::InnerShadow { rect, .. }
             | Self::RoundedRect { rect, .. }
-            | Self::BackdropShader { rect, .. } => (!rect.is_empty()).then_some(*rect),
+            | Self::BackdropShader { rect, .. }
+            | Self::BrushedMetal { rect, .. } => (!rect.is_empty()).then_some(*rect),
             Self::Line {
                 from, to, width, ..
             } => {
@@ -1158,6 +1200,7 @@ pub struct FrameScene {
     pub layers: Vec<RetainedLayer>,
     pub dirty_rects: Vec<Rect>,
     pub overlay: HighFreqOverlay,
+    pub backdrop_time_sec: Option<f32>,
 }
 
 impl FrameScene {
@@ -1167,6 +1210,7 @@ impl FrameScene {
             layers: Vec::new(),
             dirty_rects: Vec::new(),
             overlay: HighFreqOverlay::default(),
+            backdrop_time_sec: None,
         }
     }
 
@@ -1201,16 +1245,17 @@ impl FrameScene {
             self.base.scale(),
             self.base.background(),
         );
-        push_balanced(&mut flat, self.base.commands());
+        let backdrop_override = self.backdrop_time_sec.filter(|t| t.is_finite());
+        push_balanced(&mut flat, self.base.commands(), backdrop_override);
         for layer in &self.layers {
             if layer.bounds.is_empty() {
                 continue;
             }
             flat.push(Command::PushClip(layer.bounds));
-            push_balanced(&mut flat, &layer.commands);
+            push_balanced(&mut flat, &layer.commands, backdrop_override);
             flat.push(Command::PopClip);
         }
-        push_balanced(&mut flat, &self.overlay.to_commands(playhead_color));
+        push_balanced(&mut flat, &self.overlay.to_commands(playhead_color), None);
         flat
     }
 }
@@ -1221,7 +1266,7 @@ impl From<Scene> for FrameScene {
     }
 }
 
-fn push_balanced(scene: &mut Scene, commands: &[Command]) {
+fn push_balanced(scene: &mut Scene, commands: &[Command], backdrop_override: Option<f32>) {
     let mut clip_depth = 0usize;
     let mut layer_depth = 0usize;
     for command in commands {
@@ -1242,7 +1287,29 @@ fn push_balanced(scene: &mut Scene, commands: &[Command]) {
             }
             _ => {}
         }
-        scene.push(command.clone());
+        if let (
+            Some(override_t),
+            Command::BackdropShader {
+                rect,
+                radius,
+                variant,
+                primary,
+                secondary,
+                ..
+            },
+        ) = (backdrop_override, command)
+        {
+            scene.push(Command::BackdropShader {
+                rect: *rect,
+                radius: *radius,
+                variant: *variant,
+                time_sec: override_t,
+                primary: *primary,
+                secondary: *secondary,
+            });
+        } else {
+            scene.push(command.clone());
+        }
     }
     for _ in 0..layer_depth {
         scene.push(Command::PopLayer);
@@ -1257,13 +1324,17 @@ pub fn hash_commands(commands: &[Command]) -> u64 {
     let mut h = FnvHasher::new();
     h.write_u64(commands.len() as u64);
     for command in commands {
-        hash_command(&mut h, command);
+        hash_command(&mut h, command, false);
     }
     h.finish()
 }
 
 /// Deterministic canonical 64-bit hash of a `Scene`.
 pub fn hash_scene(scene: &Scene) -> u64 {
+    hash_scene_static(scene, false)
+}
+
+pub(crate) fn hash_scene_static(scene: &Scene, ignore_backdrop_time: bool) -> u64 {
     let mut h = FnvHasher::new();
     h.write_u32(scene.width());
     h.write_u32(scene.height());
@@ -1271,7 +1342,7 @@ pub fn hash_scene(scene: &Scene) -> u64 {
     hash_color(&mut h, scene.background());
     h.write_u64(scene.commands().len() as u64);
     for command in scene.commands() {
-        hash_command(&mut h, command);
+        hash_command(&mut h, command, ignore_backdrop_time);
     }
     h.finish()
 }
@@ -1344,7 +1415,7 @@ pub(crate) fn hash_rect(h: &mut FnvHasher, rect: Rect) {
     h.write_f32(rect.height);
 }
 
-fn hash_command(h: &mut FnvHasher, command: &Command) {
+fn hash_command(h: &mut FnvHasher, command: &Command, ignore_backdrop_time: bool) {
     match command {
         Command::Rect {
             rect,
@@ -1441,7 +1512,7 @@ fn hash_command(h: &mut FnvHasher, command: &Command) {
             h.write_i32(*y);
             h.write_u32(mask.width());
             h.write_u32(mask.height());
-            h.write_bytes(mask.coverage());
+            h.write_u64(mask.coverage_hash());
             hash_color(h, *color);
         }
         Command::Tile { rect, mask, color } => {
@@ -1449,7 +1520,7 @@ fn hash_command(h: &mut FnvHasher, command: &Command) {
             hash_rect(h, *rect);
             h.write_u32(mask.width());
             h.write_u32(mask.height());
-            h.write_bytes(mask.coverage());
+            h.write_u64(mask.coverage_hash());
             hash_color(h, *color);
         }
         Command::PushClip(rect) => {
@@ -1628,9 +1699,31 @@ fn hash_command(h: &mut FnvHasher, command: &Command) {
             hash_rect(h, *rect);
             h.write_f32(*radius);
             h.write_u32(*variant);
-            h.write_f32(*time_sec);
+            if !ignore_backdrop_time {
+                h.write_f32(*time_sec);
+            }
             hash_color(h, *primary);
             hash_color(h, *secondary);
+        }
+        Command::BrushedMetal {
+            rect,
+            radius,
+            base,
+            tint,
+            chamfer_light,
+            chamfer_shade,
+            grain_strength,
+        } => {
+            h.write_u8(23);
+            hash_rect(h, *rect);
+            for &r in radius {
+                h.write_f32(r);
+            }
+            hash_color(h, *base);
+            hash_color(h, *tint);
+            hash_color(h, *chamfer_light);
+            hash_color(h, *chamfer_shade);
+            h.write_f32(*grain_strength);
         }
     }
 }

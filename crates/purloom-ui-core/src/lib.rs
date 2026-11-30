@@ -19,7 +19,9 @@ pub mod text;
 pub mod tokens;
 pub mod workspace;
 
-pub use hit::{CursorIcon, HitRegion, HitStack, Sense, WidgetId};
+pub use hit::{
+    CursorIcon, HitRegion, HitStack, Sense, WidgetId, SMALL_TARGET_MAX_PX, SMALL_TARGET_SLOP,
+};
 pub use i18n::{Locale, UiStr};
 pub use input::{
     next_focus, InputEvent, InputState, Key, Modifiers, PointerButton, UiEvent, VelocityTracker,
@@ -38,11 +40,11 @@ pub use overlay::{
 pub use text::{ShapedGlyph, ShapedText, TextAlign, TextEngine, ELLIPSIS};
 pub use tokens::{
     adapt_custom_clip_color, clip_tint, radius, space, type_scale, ClayBudget, ClipHue, ClipTint,
-    ColorRole, FontRole, Palette, ThemeId, TypeStyle,
+    ColorRole, FontRole, Palette, ThemeId, TypeStyle, ALUMINUM,
 };
 pub use workspace::{
-    BottomTab, LeftTab, PanelSnapshot, PeekState, PeekTarget, RightTab, ViewPreset, Workspace,
-    WorkspaceMsg,
+    AmbientMode, BottomTab, LeftTab, PanelSnapshot, PeekState, PeekTarget, RightTab, ViewPreset,
+    Workspace, WorkspaceMsg,
 };
 
 pub use purloom_gfx as gfx;

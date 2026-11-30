@@ -39,6 +39,89 @@ function Assert-True {
     }
 }
 
+function Test-FileLocked {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $false
+    }
+    try {
+        $fs = [System.IO.File]::Open(
+            $Path,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::ReadWrite,
+            [System.IO.FileShare]::None
+        )
+        $fs.Dispose()
+        return $false
+    } catch [System.IO.IOException] {
+        return $true
+    } catch [System.UnauthorizedAccessException] {
+        return $true
+    }
+}
+
+function Assert-NoLockedReleaseFiles {
+    param(
+        [Parameter(Mandatory = $true)][string]$StageDir,
+        [Parameter(Mandatory = $true)][string]$ArchivePath,
+        [Parameter(Mandatory = $true)][hashtable[]]$BinarySpecs
+    )
+
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (Test-Path -LiteralPath $StageDir -PathType Container) {
+        foreach ($bin in $BinarySpecs) {
+            $p = Join-Path $StageDir $bin.File
+            if (Test-Path -LiteralPath $p -PathType Leaf) {
+                $candidates.Add($p)
+            }
+        }
+    }
+    if (Test-Path -LiteralPath $ArchivePath -PathType Leaf) {
+        $candidates.Add($ArchivePath)
+    }
+
+    $locked = New-Object System.Collections.Generic.List[string]
+    foreach ($path in $candidates) {
+        if (Test-FileLocked -Path $path) {
+            $locked.Add($path)
+        }
+    }
+
+    if ($locked.Count -gt 0) {
+        $running = @()
+        foreach ($bin in $BinarySpecs) {
+            $procs = @(Get-Process -Name $bin.Name -ErrorAction SilentlyContinue)
+            foreach ($p in $procs) {
+                $running += "$($p.ProcessName) (PID $($p.Id))"
+            }
+        }
+        $procHint = if ($running.Count -gt 0) {
+            " Running Purloom processes: $($running -join ', ')."
+        } else {
+            ""
+        }
+        throw ("Release output path is locked by another process: $($locked -join '; ').$procHint Close running instances and retry.")
+    }
+}
+
+function Set-Ccd1BuildAffinity {
+    if ([Environment]::ProcessorCount -ge 32) {
+        try {
+            $proc = Get-Process -Id $PID
+            $proc.ProcessorAffinity = [IntPtr]::new([long]0xFFFF0000)
+            Write-Step "Pinned build process to CCD1 (mask 0xFFFF0000, logical CPUs 16-31)."
+        } catch {
+            Write-Warning "Could not pin build affinity to CCD1: $_"
+        }
+        if (-not $env:CARGO_BUILD_JOBS) {
+            $env:CARGO_BUILD_JOBS = "16"
+        }
+        if (-not $env:RUST_TEST_THREADS) {
+            $env:RUST_TEST_THREADS = "16"
+        }
+    }
+}
+
 function Invoke-ProcessCapture {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
@@ -187,6 +270,16 @@ $Binaries = @(
     @{ Name = "purloom-plugin-worker"; File = "purloom-plugin-worker.exe" }
 )
 
+# 1b. Pin heavy Release builds to CCD1 on >=32-thread CPUs and keep smoke checks strictly silent.
+Set-Ccd1BuildAffinity
+$env:PURLOOM_AUDIO = "null"
+
+$CleanOutDir = $OutDir.TrimEnd('\', '/')
+$ZipPath = "$CleanOutDir.zip"
+
+# Check file locks up front before building or deleting staged output.
+Assert-NoLockedReleaseFiles -StageDir $CleanOutDir -ArchivePath $ZipPath -BinarySpecs $Binaries
+
 # 2. Build locked Release binaries.
 if (-not $SkipBuild) {
     Write-Step "Building Windows x64 Release binaries (--locked --release)..."
@@ -207,9 +300,7 @@ foreach ($bin in $Binaries) {
 }
 
 # 3. Stage clean portable output directory.
-$CleanOutDir = $OutDir.TrimEnd('\', '/')
-$ZipPath = "$CleanOutDir.zip"
-
+Assert-NoLockedReleaseFiles -StageDir $CleanOutDir -ArchivePath $ZipPath -BinarySpecs $Binaries
 Write-Step "Staging portable distribution in $CleanOutDir..."
 if (Test-Path -LiteralPath $CleanOutDir) {
     Remove-Item -LiteralPath $CleanOutDir -Recurse -Force
@@ -277,7 +368,7 @@ Included Executables
        .\purloom.exe export-midi <project.purloom> <out.mid> --json
        .\purloom.exe import-midi <in.mid> <out.purloom> --json
    - Headless UI snapshot:
-       .\purloom.exe ui-snapshot <output-dir> [--project <project-folder>]
+       .\purloom.exe ui-snapshot <output-dir> [--project <project-folder>] [--v2 --theme day|night|meadow|tide|aluminum]
 
 2. purloom-mcp.exe
    Model Context Protocol (MCP 2025-11-25) stdio server for inspection (Mode R)

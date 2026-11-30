@@ -1,4 +1,4 @@
-use purloom_gfx::{Backdrop, Command, Point, Rect};
+use purloom_gfx::{Backdrop, Color, Command, Point, Rect};
 use purloom_ui_core::{
     paper_grain_mask, ClayBudget, ClipHue, TextAlign, TextEngine, ThemeCraft, ThemeId,
 };
@@ -17,10 +17,14 @@ fn sheet_desk_backdrop_emits_shader_and_optional_grain() {
         let craft = ThemeCraft::for_theme(theme);
         let mut cmds = Vec::new();
         draw_desk_backdrop(rect, theme, &craft, 1.5, Some(&grain), &mut cmds);
-        assert!(matches!(
-            cmds.first(),
-            Some(Command::BackdropShader { variant, .. }) if *variant == theme.backdrop_variant()
-        ));
+        if let Some(expected_variant) = craft.backdrop_variant {
+            assert!(matches!(
+                cmds.first(),
+                Some(Command::BackdropShader { variant, .. }) if *variant == expected_variant
+            ));
+        } else {
+            assert!(matches!(cmds.first(), Some(Command::BrushedMetal { .. })));
+        }
         let has_tile = cmds.iter().any(|c| matches!(c, Command::Tile { .. }));
         assert_eq!(has_tile, craft.grain > 0.0);
     }
@@ -446,5 +450,722 @@ fn every_icon_emits_commands() {
         let mut cmds = Vec::new();
         draw_icon(icon, rect, color, &mut cmds);
         assert!(!cmds.is_empty(), "icon {icon:?} emitted no commands");
+    }
+}
+
+fn assert_pressed_e1_inverts_and_collapses_shadow(cmds: &[Command], label: &str) {
+    assert!(
+        !cmds.iter().any(|c| matches!(c, Command::Shadow { .. })),
+        "{label}: pressed E1 control must collapse outer drop shadows"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::InnerShadow { offset, .. } if (offset.y - 1.0).abs() < 0.01
+        )),
+        "{label}: pressed E1 control must emit top (0, 1) shade inner shadow"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::InnerShadow { offset, .. } if (offset.y + 1.0).abs() < 0.01
+        )),
+        "{label}: pressed E1 control must emit bottom (0, -1) light catchlight inversion"
+    );
+}
+
+fn assert_chamfer_after_outline(cmds: &[Command], label: &str) {
+    let last_outline = cmds
+        .iter()
+        .rposition(|c| matches!(c, Command::Outline { .. }));
+    let last_top_chamfer = cmds.iter().rposition(|c| {
+        matches!(
+            c,
+            Command::InnerShadow { offset, .. } if (offset.y - 1.0).abs() < 0.01
+        )
+    });
+    if let (Some(o), Some(ch)) = (last_outline, last_top_chamfer) {
+        assert!(
+            ch > o,
+            "{label}: 1px top chamfer InnerShadow ({ch}) must sit after Outline ({o})"
+        );
+    }
+}
+
+#[test]
+fn opaque_over_glass_and_reduce_transparency_force_unit_alpha() {
+    let rect = Rect::new(100.0, 100.0, 260.0, 180.0);
+    let night = ThemeId::Night;
+    let craft = ThemeCraft::for_theme(night);
+    let translucent_override = Color::rgba(0x20, 0x30, 0x40, 0x55);
+
+    for opts in [
+        FloatGlassOptions {
+            fill_override: Some(translucent_override),
+            ..Default::default()
+        }
+        .opaque_over_glass(true),
+        FloatGlassOptions {
+            fill_override: Some(translucent_override),
+            ..Default::default()
+        }
+        .reduce_transparency(true),
+    ] {
+        let mut cmds = Vec::new();
+        draw_float_glass(rect, opts, night.palette(), &craft, &mut cmds);
+        assert!(!cmds.iter().any(|c| matches!(
+            c,
+            Command::PushLayer {
+                backdrop: Some(Backdrop::Blur { .. }),
+                ..
+            }
+        )));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            Command::RoundedRect { fill, .. } if (fill.a - 1.0).abs() < 1e-4
+        )));
+    }
+}
+
+#[test]
+fn aluminum_surfaces_emit_brushed_metal_and_preserve_chamfer_order() {
+    let alu = ThemeId::Aluminum;
+    let craft = ThemeCraft::for_theme(alu);
+    let rect = Rect::new(16.0, 16.0, 280.0, 180.0);
+
+    let mut sheet_cmds = Vec::new();
+    draw_sheet(rect, 10.0, None, alu.palette(), &craft, &mut sheet_cmds);
+    assert!(sheet_cmds
+        .iter()
+        .any(|c| matches!(c, Command::BrushedMetal { .. })));
+    assert_chamfer_after_outline(&sheet_cmds, "Aluminum draw_sheet");
+
+    let mut glass_cmds = Vec::new();
+    draw_float_glass(
+        rect,
+        FloatGlassOptions::default(),
+        alu.palette(),
+        &craft,
+        &mut glass_cmds,
+    );
+    assert!(glass_cmds
+        .iter()
+        .any(|c| matches!(c, Command::BrushedMetal { .. })));
+    assert_chamfer_after_outline(&glass_cmds, "Aluminum draw_float_glass");
+
+    // Pressed neutral Aluminum controls keep BrushedMetal texture without bright top chamfer
+    let mut text = make_text();
+    let mut pressed_cmds = Vec::new();
+    let mut ctx = PaintCtx::new(alu, &craft, &mut text, &mut pressed_cmds);
+    draw_pill_button(
+        &mut ctx,
+        Rect::new(0.0, 0.0, 80.0, 24.0),
+        Some("Active"),
+        None,
+        PillVariant::Neutral,
+        WidgetState::NORMAL.active(true).pressed(true),
+    );
+    assert!(pressed_cmds.iter().any(|c| matches!(
+        c,
+        Command::BrushedMetal { chamfer_light, .. } if *chamfer_light == Color::TRANSPARENT
+    )));
+    assert_pressed_e1_inverts_and_collapses_shadow(&pressed_cmds, "Aluminum pressed neutral pill");
+}
+
+#[test]
+fn tactile_e1_controls_collapse_shadow_invert_shade_and_keep_chamfer() {
+    let theme = ThemeId::Day;
+    let craft = ThemeCraft::for_theme(theme);
+    let mut text = make_text();
+
+    // 1. Pill button (Primary pressed vs raised)
+    let mut cmds = Vec::new();
+    let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+    draw_pill_button(
+        &mut ctx,
+        Rect::new(0.0, 0.0, 88.0, 24.0),
+        Some("Keep"),
+        None,
+        PillVariant::Primary,
+        WidgetState::NORMAL.pressed(true),
+    );
+    assert_pressed_e1_inverts_and_collapses_shadow(&cmds, "draw_pill_button Primary");
+
+    cmds.clear();
+    let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+    draw_pill_button(
+        &mut ctx,
+        Rect::new(0.0, 0.0, 88.0, 24.0),
+        Some("Active"),
+        None,
+        PillVariant::Neutral,
+        WidgetState::NORMAL.active(true),
+    );
+    assert_chamfer_after_outline(&cmds, "draw_pill_button raised");
+
+    // 2. Segmented control (both active pressed and inactive pressed)
+    let items = [SegmentItem::text("Arrange"), SegmentItem::text("Mix")];
+    cmds.clear();
+    let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+    draw_segmented_control(
+        &mut ctx,
+        Rect::new(0.0, 0.0, 160.0, 26.0),
+        &items,
+        0,
+        None,
+        Some(0),
+        false,
+    );
+    assert_pressed_e1_inverts_and_collapses_shadow(&cmds, "segmented active pressed");
+
+    cmds.clear();
+    let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+    draw_segmented_control(
+        &mut ctx,
+        Rect::new(0.0, 0.0, 160.0, 26.0),
+        &items,
+        0,
+        None,
+        Some(1),
+        false,
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        Command::InnerShadow { offset, .. } if (offset.y + 1.0).abs() < 0.01
+    )));
+
+    // 3. Transport Play pressed
+    cmds.clear();
+    let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+    draw_transport_button(
+        &mut ctx,
+        Rect::new(0.0, 0.0, 32.0, 26.0),
+        TransportKind::Play,
+        false,
+        WidgetState::NORMAL.pressed(true),
+    );
+    assert_pressed_e1_inverts_and_collapses_shadow(&cmds, "transport Play pressed");
+
+    // 4. Knob pressed vs raised
+    let spec = KnobSpec::new(0.5, ClipHue::Blue.color(theme)).default_value(0.5);
+    cmds.clear();
+    let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+    draw_knob(
+        &mut ctx,
+        Rect::new(0.0, 0.0, 48.0, 48.0),
+        &spec,
+        WidgetState::NORMAL.pressed(true),
+    );
+    assert_pressed_e1_inverts_and_collapses_shadow(&cmds, "knob pressed");
+
+    cmds.clear();
+    let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+    draw_knob(
+        &mut ctx,
+        Rect::new(0.0, 0.0, 48.0, 48.0),
+        &spec,
+        WidgetState::NORMAL,
+    );
+    assert_chamfer_after_outline(&cmds, "knob raised");
+
+    // 5. Vertical fader pressed (cap collapses shadow & inverts inner shade; note I1Well has no Shadow)
+    cmds.clear();
+    let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+    draw_vertical_fader(
+        &mut ctx,
+        Rect::new(0.0, 0.0, 56.0, 140.0),
+        &FaderSpec {
+            db: 0.0,
+            accent: ClipHue::Blue.color(theme),
+            show_ticks: true,
+            readout: Some("0.0"),
+        },
+        WidgetState::NORMAL.pressed(true),
+    );
+    assert_pressed_e1_inverts_and_collapses_shadow(&cmds, "vertical fader pressed");
+
+    // 6. Toggle switch & checkbox pressed
+    cmds.clear();
+    let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+    draw_toggle_switch(
+        &mut ctx,
+        Rect::new(0.0, 0.0, 34.0, 18.0),
+        1.0,
+        None,
+        WidgetState::NORMAL.pressed(true),
+    );
+    assert_pressed_e1_inverts_and_collapses_shadow(&cmds, "toggle switch pressed");
+
+    cmds.clear();
+    let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+    draw_checkbox(
+        &mut ctx,
+        Rect::new(0.0, 0.0, 100.0, 18.0),
+        false,
+        Some("Check"),
+        WidgetState::NORMAL.pressed(true),
+    );
+    assert_pressed_e1_inverts_and_collapses_shadow(&cmds, "checkbox pressed");
+}
+
+#[test]
+fn narrow_labels_and_bounds_never_overflow_or_emit_stub_ellipsis() {
+    let theme = ThemeId::Tide;
+    let craft = ThemeCraft::for_theme(theme);
+    let mut text = make_text();
+
+    // Narrow icon+label pill falls back to centered icon with zero glyph masks.
+    let mut cmds = Vec::new();
+    let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+    let ideal = pill_ideal_width(ctx.text, Some("Consolidate"), true, 24.0);
+    assert!(ideal > 80.0);
+    draw_pill_button(
+        &mut ctx,
+        Rect::new(0.0, 0.0, 34.0, 24.0),
+        Some("Consolidate"),
+        Some(Icon::Duplicate),
+        PillVariant::Neutral,
+        WidgetState::NORMAL,
+    );
+    assert!(
+        !cmds.iter().any(|c| matches!(c, Command::Mask { .. })),
+        "34px pill with icon+label must fall back to icon-only without ellipsis masks"
+    );
+
+    // Narrow EQ curve sweeps 80..=160px: never overflows or overlaps adjacent frequency labels.
+    for w in [80.0_f32, 95.0, 96.0, 100.0, 104.0, 105.0, 108.0, 120.0, 160.0] {
+        cmds.clear();
+        let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+        let eq_rect = Rect::new(10.0, 10.0, w, 80.0);
+        draw_eq_curve(
+            &mut ctx,
+            eq_rect,
+            &EqCurveSpec::new(FilterMode::LowPass24, 0.5, 0.3, ClipHue::Teal.color(theme)),
+            false,
+            false,
+        );
+        let mut prev_right = f32::NEG_INFINITY;
+        let mut glyph_count = 0usize;
+        for cmd in &cmds {
+            if let Command::Mask { x, mask, .. } = cmd {
+                let left = *x as f32;
+                let right = left + mask.width() as f32;
+                assert!(
+                    left >= eq_rect.x - 0.5 && right <= eq_rect.right() + 0.5,
+                    "w={w}: EQ glyph [{left}, {right}] outside [{}, {}]",
+                    eq_rect.x,
+                    eq_rect.right()
+                );
+                assert!(
+                    left >= prev_right - 0.5,
+                    "w={w}: EQ label glyph left {left} overlaps prior glyph right {prev_right}"
+                );
+                prev_right = right;
+                glyph_count += 1;
+            }
+        }
+        if w >= 160.0 {
+            assert_eq!(glyph_count, 8, "160px EQ curve should render 100 + 1k + 10k");
+        }
+    }
+
+    // Select chip suppresses stub ellipsis when narrower than 28px.
+    cmds.clear();
+    let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+    draw_select_chip(
+        &mut ctx,
+        Rect::new(0.0, 0.0, 24.0, 22.0),
+        "1/16",
+        WidgetState::NORMAL,
+    );
+    assert!(
+        !cmds.iter().any(|c| matches!(c, Command::Mask { .. })),
+        "24px select chip must suppress stub ellipsis masks"
+    );
+
+    // Narrow color picker popover (10..=260px): swatches stay inside rect and zero OOB glyph masks.
+    for w in (10..=60).chain([90, 120, 232, 260]) {
+        let w = w as f32;
+        cmds.clear();
+        let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+        let r = Rect::new(10.0, 10.0, w, 180.0);
+        let hit = draw_color_picker_popover(
+            &mut ctx,
+            r,
+            ClipHue::Ochre.color(theme),
+            true,
+            None,
+            false,
+        );
+        for (sr, _) in hit.swatches {
+            if !sr.is_empty() {
+                assert!(
+                    sr.x >= r.x && sr.right() <= r.right() + 0.01,
+                    "w={w}: swatch {sr:?} overflows {r:?}"
+                );
+            }
+        }
+        for cmd in &cmds {
+            if let Command::Mask { x, mask, .. } = cmd {
+                let left = *x as f32;
+                let right = left + mask.width() as f32;
+                assert!(
+                    left >= r.x - 0.5 && right <= r.right() + 0.5,
+                    "ColorPicker w={w}: glyph [{left}, {right}] outside [{}, {}]",
+                    r.x,
+                    r.right()
+                );
+            }
+        }
+    }
+
+    // Narrow checkbox (10..=60px): zero OOB glyph masks, and suppresses stub ellipsis when tr < 10px.
+    for w in 10..=60 {
+        let w = w as f32;
+        cmds.clear();
+        let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+        let r = Rect::new(10.0, 10.0, w, 18.0);
+        draw_checkbox(&mut ctx, r, false, Some("Apply to track"), WidgetState::NORMAL);
+        for cmd in &cmds {
+            if let Command::Mask { x, mask, .. } = cmd {
+                let left = *x as f32;
+                let right = left + mask.width() as f32;
+                assert!(
+                    left >= r.x - 0.5 && right <= r.right() + 0.5,
+                    "Checkbox w={w}: glyph [{left}, {right}] outside [{}, {}]",
+                    r.x,
+                    r.right()
+                );
+            }
+        }
+        // box_s=15, gap=6 => label width < 10 when w < 31.
+        if w < 31.0 {
+            assert!(
+                !cmds.iter().any(|c| matches!(c, Command::Mask { .. })),
+                "Checkbox w={w} (< 31px) must suppress stub ellipsis masks"
+            );
+        }
+    }
+
+    // LUFS meter keeps >= 2px right margin for target label.
+    cmds.clear();
+    let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+    let lufs_rect = Rect::new(0.0, 0.0, 64.0, 140.0);
+    draw_lufs_meter(
+        &mut ctx,
+        lufs_rect,
+        &LufsMeterSpec {
+            integrated_lufs: -14.0,
+            target_lufs: -14.0,
+            target_label: "-14",
+        },
+    );
+    for cmd in &cmds {
+        if let Command::Mask { x, mask, .. } = cmd {
+            let right = (*x as f32) + mask.width() as f32;
+            assert!(
+                right <= lufs_rect.right() - 1.5,
+                "LUFS label glyph right {right} encroaches on right edge {}",
+                lufs_rect.right()
+            );
+        }
+    }
+}
+
+fn assert_all_alphas_le(cmds: &[Command], max_alpha: f32, context: &str) {
+    let eps = 1e-4;
+    let check = |a: f32, kind: &str| {
+        assert!(
+            a <= max_alpha + eps,
+            "{context}: {kind} alpha {a} exceeds {max_alpha}"
+        );
+    };
+    for cmd in cmds {
+        match cmd {
+            Command::Rect { color, .. } => check(color.a, "Rect"),
+            Command::Outline { color, .. } => check(color.a, "Outline"),
+            Command::Gradient { top, bottom, .. } => {
+                check(top.a, "Gradient.top");
+                check(bottom.a, "Gradient.bottom");
+            }
+            Command::Line { color, .. } => check(color.a, "Line"),
+            Command::Circle { color, .. } => check(color.a, "Circle"),
+            Command::Arc { color, .. } => check(color.a, "Arc"),
+            Command::Ribbon { color, .. } => check(color.a, "Ribbon"),
+            Command::Polygon { color, .. } => check(color.a, "Polygon"),
+            Command::Mask { color, .. } => check(color.a, "Mask"),
+            Command::Tile { color, .. } => check(color.a, "Tile"),
+            Command::Shadow { color, .. } => check(color.a, "Shadow"),
+            Command::InnerShadow { color, .. } => check(color.a, "InnerShadow"),
+            Command::RoundedRect {
+                fill, border_color, ..
+            } => {
+                check(fill.a, "RoundedRect.fill");
+                check(border_color.a, "RoundedRect.border_color");
+            }
+            Command::LinearGradient { stops, .. } => {
+                for (_, c) in stops.iter() {
+                    check(c.a, "LinearGradient.stop");
+                }
+            }
+            Command::Path { fill, stroke, .. } => {
+                if let Some(c) = fill {
+                    check(c.a, "Path.fill");
+                }
+                if let Some(s) = stroke {
+                    check(s.color.a, "Path.stroke");
+                }
+            }
+            Command::BrushedMetal {
+                base,
+                tint,
+                chamfer_light,
+                chamfer_shade,
+                ..
+            } => {
+                check(base.a, "BrushedMetal.base");
+                check(tint.a, "BrushedMetal.tint");
+                check(chamfer_light.a, "BrushedMetal.chamfer_light");
+                check(chamfer_shade.a, "BrushedMetal.chamfer_shade");
+            }
+            Command::BackdropShader {
+                primary, secondary, ..
+            } => {
+                check(primary.a, "BackdropShader.primary");
+                check(secondary.a, "BackdropShader.secondary");
+            }
+            Command::PushLayer { opacity, .. } => check(*opacity, "PushLayer.opacity"),
+            Command::PushClip(_)
+            | Command::PopClip
+            | Command::Image { .. }
+            | Command::PushRoundedClip { .. }
+            | Command::PopLayer => {}
+        }
+    }
+}
+
+#[test]
+fn disabled_controls_ignore_hover_press_and_dim_uniformly() {
+    let mut text = make_text();
+    let disabled = WidgetState::NORMAL.disabled(true);
+    let disabled_pressed = WidgetState::NORMAL.disabled(true).pressed(true).hovered(true);
+
+    for theme in ThemeId::ALL {
+        let craft = ThemeCraft::for_theme(theme);
+
+        for variant in [
+            PillVariant::Primary,
+            PillVariant::Neutral,
+            PillVariant::Ghost,
+            PillVariant::Tinted(ClipHue::Blue.color(theme)),
+        ] {
+            let mut a = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut a);
+            draw_pill_button(
+                &mut ctx,
+                Rect::new(0.0, 0.0, 88.0, 24.0),
+                Some("Save"),
+                None,
+                variant,
+                disabled,
+            );
+            let mut b = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut b);
+            draw_pill_button(
+                &mut ctx,
+                Rect::new(0.0, 0.0, 88.0, 24.0),
+                Some("Save"),
+                None,
+                variant,
+                disabled_pressed,
+            );
+            assert_eq!(a, b, "{theme:?} disabled {variant:?} pill leaked hover/press");
+            assert_all_alphas_le(&a, 0.45, &format!("{theme:?} disabled pill {variant:?}"));
+        }
+
+        for kind in [
+            TransportKind::Play,
+            TransportKind::Stop,
+            TransportKind::Record,
+            TransportKind::Loop,
+        ] {
+            let mut a = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut a);
+            draw_transport_button(&mut ctx, Rect::new(0.0, 0.0, 28.0, 24.0), kind, false, disabled);
+            let mut b = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut b);
+            draw_transport_button(
+                &mut ctx,
+                Rect::new(0.0, 0.0, 28.0, 24.0),
+                kind,
+                false,
+                disabled_pressed,
+            );
+            assert_eq!(a, b, "{theme:?} disabled transport {kind:?} leaked hover/press");
+            assert_all_alphas_le(&a, 0.45, &format!("{theme:?} disabled transport {kind:?}"));
+        }
+
+        for checked in [false, true] {
+            let mut a = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut a);
+            draw_checkbox(
+                &mut ctx,
+                Rect::new(0.0, 0.0, 120.0, 18.0),
+                checked,
+                Some("Enable"),
+                disabled,
+            );
+            let mut b = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut b);
+            draw_checkbox(
+                &mut ctx,
+                Rect::new(0.0, 0.0, 120.0, 18.0),
+                checked,
+                Some("Enable"),
+                disabled_pressed,
+            );
+            assert_eq!(
+                a, b,
+                "{theme:?} disabled checkbox (checked={checked}) leaked hover/press"
+            );
+            assert_all_alphas_le(
+                &a,
+                0.45,
+                &format!("{theme:?} disabled checkbox checked={checked}"),
+            );
+        }
+
+        for anim_t in [0.0_f32, 1.0] {
+            let mut a = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut a);
+            draw_toggle_switch(
+                &mut ctx,
+                Rect::new(0.0, 0.0, 32.0, 18.0),
+                anim_t,
+                Some(ClipHue::Teal.color(theme)),
+                disabled,
+            );
+            let mut b = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut b);
+            draw_toggle_switch(
+                &mut ctx,
+                Rect::new(0.0, 0.0, 32.0, 18.0),
+                anim_t,
+                Some(ClipHue::Teal.color(theme)),
+                disabled_pressed,
+            );
+            assert_eq!(
+                a, b,
+                "{theme:?} disabled toggle_switch (anim_t={anim_t}) leaked hover/press"
+            );
+            assert_all_alphas_le(
+                &a,
+                0.45,
+                &format!("{theme:?} disabled toggle_switch anim_t={anim_t}"),
+            );
+        }
+
+        for style in [KnobStyle::Standard, KnobStyle::Mini] {
+            let spec = KnobSpec::new(0.65, ClipHue::Ochre.color(theme))
+                .bipolar(true)
+                .mod_range(Some(-0.25))
+                .label("Cutoff")
+                .readout("2.4 kHz")
+                .style(style);
+            let mut a = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut a);
+            draw_knob(&mut ctx, Rect::new(0.0, 0.0, 64.0, 68.0), &spec, disabled);
+            let mut b = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut b);
+            draw_knob(
+                &mut ctx,
+                Rect::new(0.0, 0.0, 64.0, 68.0),
+                &spec,
+                disabled_pressed,
+            );
+            assert_eq!(a, b, "{theme:?} disabled knob ({style:?}) leaked hover/press");
+            assert_all_alphas_le(&a, 0.45, &format!("{theme:?} disabled knob {style:?}"));
+        }
+
+        {
+            let mut a = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut a);
+            draw_horizontal_slider(
+                &mut ctx,
+                Rect::new(0.0, 0.0, 120.0, 16.0),
+                0.65,
+                ClipHue::Green.color(theme),
+                disabled,
+            );
+            let mut b = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut b);
+            draw_horizontal_slider(
+                &mut ctx,
+                Rect::new(0.0, 0.0, 120.0, 16.0),
+                0.65,
+                ClipHue::Green.color(theme),
+                disabled_pressed,
+            );
+            assert_eq!(a, b, "{theme:?} disabled horizontal_slider leaked hover/press");
+            assert_all_alphas_le(&a, 0.45, &format!("{theme:?} disabled horizontal_slider"));
+        }
+
+        for active in [false, true] {
+            let mut a = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut a);
+            draw_select_chip(
+                &mut ctx,
+                Rect::new(0.0, 0.0, 96.0, 24.0),
+                "1/16",
+                disabled.active(active),
+            );
+            let mut b = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut b);
+            draw_select_chip(
+                &mut ctx,
+                Rect::new(0.0, 0.0, 96.0, 24.0),
+                "1/16",
+                disabled_pressed.active(active),
+            );
+            assert_eq!(
+                a, b,
+                "{theme:?} disabled select_chip (active={active}) leaked hover/press"
+            );
+            assert_all_alphas_le(
+                &a,
+                0.45,
+                &format!("{theme:?} disabled select_chip active={active}"),
+            );
+        }
+
+        for show_ticks in [false, true] {
+            let mut fader_a = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut fader_a);
+            let spec = FaderSpec {
+                db: 0.0,
+                accent: ClipHue::Blue.color(theme),
+                show_ticks,
+                readout: Some("0.0"),
+            };
+            draw_vertical_fader(&mut ctx, Rect::new(0.0, 0.0, 56.0, 140.0), &spec, disabled);
+
+            let mut fader_b = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut fader_b);
+            draw_vertical_fader(
+                &mut ctx,
+                Rect::new(0.0, 0.0, 56.0, 140.0),
+                &spec,
+                disabled_pressed,
+            );
+            assert_eq!(
+                fader_a, fader_b,
+                "{theme:?} disabled fader (show_ticks={show_ticks}) leaked hover/press"
+            );
+            assert_all_alphas_le(
+                &fader_a,
+                0.45,
+                &format!("{theme:?} disabled fader show_ticks={show_ticks}"),
+            );
+        }
     }
 }

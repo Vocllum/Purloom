@@ -37,11 +37,22 @@ impl Default for FloatGlassOptions {
     }
 }
 
-/// Paints the living theme desk underlay via `Command::BackdropShader` (0=Day, 1=Night,
-/// 2=Meadow, 3=Tide Ocean) plus optional paper/fibre grain tile.
-pub fn draw_desk_backdrop(
+impl FloatGlassOptions {
+    pub const fn opaque_over_glass(mut self, opaque: bool) -> Self {
+        self.opaque_over_glass = opaque;
+        self
+    }
+
+    pub const fn reduce_transparency(mut self, reduce: bool) -> Self {
+        self.reduce_transparency = reduce;
+        self
+    }
+}
+
+/// Paints the living theme desk underlay using an explicit (possibly cross-faded) [`Palette`].
+pub fn draw_desk_backdrop_with_palette(
     rect: Rect,
-    theme: ThemeId,
+    palette: &Palette,
     craft: &ThemeCraft,
     time_sec: f32,
     grain: Option<&Arc<Mask>>,
@@ -50,8 +61,20 @@ pub fn draw_desk_backdrop(
     if rect.is_empty() {
         return;
     }
-    let palette = theme.palette();
     cmds.extend(craft.desk_commands(rect, palette, time_sec, grain));
+}
+
+/// Paints the living theme desk underlay via `Command::BackdropShader` (0=Day, 1=Night,
+/// 2=Meadow, 3=Tide Ocean) or anodized aluminum brushed desk, plus optional paper/fibre grain.
+pub fn draw_desk_backdrop(
+    rect: Rect,
+    theme: ThemeId,
+    craft: &ThemeCraft,
+    time_sec: f32,
+    grain: Option<&Arc<Mask>>,
+    cmds: &mut Vec<Command>,
+) {
+    draw_desk_backdrop_with_palette(rect, theme.palette(), craft, time_sec, grain, cmds);
 }
 
 /// Paints an `E2 Sheet` container (Inspector, Arranger, Bottom Dock, Right Sidebar)
@@ -85,8 +108,18 @@ pub fn draw_sheet(
             rect,
             radius,
             width: 1.0,
-            color: palette.line,
+            color: palette.line.with_alpha(0.55),
         });
+        for l in layers.iter().filter(|l| l.kind == ShadowKind::Inner) {
+            cmds.push(Command::InnerShadow {
+                rect,
+                radius,
+                blur: l.blur,
+                spread: l.spread,
+                offset: l.offset,
+                color: l.color,
+            });
+        }
     } else {
         cmds.push(Command::RoundedRect {
             rect,
@@ -201,7 +234,8 @@ pub fn draw_float_glass(
     }
 
     let base_fill = opts.fill_override.unwrap_or(palette.raised);
-    let fill = if backdrop.is_some() {
+    let border = opts.border_color.unwrap_or(palette.line_strong);
+    if backdrop.is_some() {
         // Dark smoked glass (blur >= 20, Night) lets blurred clips softly show through at ~0.72
         // while keeping inner opaque `I1 Well` displays and high-contrast ink crisp.
         let alpha = if craft.float_blur >= 20.0 {
@@ -209,19 +243,33 @@ pub fn draw_float_glass(
         } else {
             (craft.float_opacity - 0.05).clamp(0.76, 0.94)
         };
-        base_fill.with_alpha(alpha)
+        cmds.push(Command::RoundedRect {
+            rect,
+            radii: [opts.radius; 4],
+            fill: base_fill.with_alpha(alpha),
+            border_width: 1.0,
+            border_color: border,
+        });
     } else {
-        base_fill
-    };
-    let border = opts.border_color.unwrap_or(palette.line_strong);
-
-    cmds.push(Command::RoundedRect {
-        rect,
-        radii: [opts.radius; 4],
-        fill,
-        border_width: 1.0,
-        border_color: border,
-    });
+        let fill = base_fill.with_alpha(1.0);
+        if craft.brushed.is_some() && opts.fill_override.is_none() {
+            cmds.extend(craft.surface_commands(rect, opts.radius, fill));
+            cmds.push(Command::Outline {
+                rect,
+                radius: opts.radius,
+                width: 1.0,
+                color: border.with_alpha(border.a * 0.65),
+            });
+        } else {
+            cmds.push(Command::RoundedRect {
+                rect,
+                radii: [opts.radius; 4],
+                fill,
+                border_width: 1.0,
+                border_color: border,
+            });
+        }
+    }
     for l in layers.iter().filter(|l| l.kind == ShadowKind::Inner) {
         cmds.push(Command::InnerShadow {
             rect,

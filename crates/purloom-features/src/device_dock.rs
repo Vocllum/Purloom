@@ -5,18 +5,21 @@ mod cards;
 
 pub use cards::parallel_chain_row_rects;
 
-use purloom_gfx::{Command, Point, Rect};
+use purloom_gfx::{Color, Command, HighFreqOverlay, Point, Rect};
 use purloom_ui_core::{
     radius, type_scale, BottomTab, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign,
-    WidgetId, Workspace, ZLayer,
+    WidgetId, Workspace, ZLayer, PPQ, SMALL_TARGET_SLOP,
 };
 use purloom_widgets::{
-    draw_icon, draw_layout_edit_outline, draw_pill_button, draw_segmented_control, draw_sheet,
-    Icon, PaintCtx, PillVariant, SegmentItem, WidgetState,
+    draw_icon, draw_knob, draw_layout_edit_outline, draw_pill_button, draw_segmented_control,
+    draw_sheet, draw_well, Icon, KnobSpec, KnobStyle, PaintCtx, PillVariant, SegmentItem,
+    WidgetState,
 };
 
-use crate::mixer::{layout_mixer, paint_mixer, register_mixer_hits, MixerLayout};
-use crate::snapshot::{DeviceKindVm, StudioViewModel};
+use crate::mixer::{
+    layout_mixer, paint_mixer_with_overlay, register_mixer_hits, MixerLayout,
+};
+use crate::snapshot::{ClipKindVm, DeviceKindVm, StudioViewModel};
 
 pub const ID_TAB_DEVICES: WidgetId = WidgetId::named("dock.tab.devices");
 pub const ID_TAB_CLIP: WidgetId = WidgetId::named("dock.tab.clip");
@@ -24,17 +27,39 @@ pub const ID_TAB_MIXER: WidgetId = WidgetId::named("dock.tab.mixer");
 pub const ID_DEV_CARD_BASE: WidgetId = WidgetId::named("dock.dev.card");
 pub const ID_DEV_BYPASS_BASE: WidgetId = WidgetId::named("dock.dev.bypass");
 pub const ID_DEV_PARAM_BASE: WidgetId = WidgetId::named("dock.dev.param");
+pub const ID_DEV_PRESET_BASE: WidgetId = WidgetId::named("dock.dev.preset");
 pub const ID_WAVE_BASE: WidgetId = WidgetId::named("dock.wave");
 pub const ID_FILTER_BASE: WidgetId = WidgetId::named("dock.filter");
+pub const ID_MIX_TOGGLE_IO: WidgetId = WidgetId::named("dock.mix.io");
+pub const ID_MIX_TOGGLE_SENDS: WidgetId = WidgetId::named("dock.mix.sends");
+pub const ID_MIX_TOGGLE_INSERTS: WidgetId = WidgetId::named("dock.mix.inserts");
+pub const ID_CLIP_DOCK_GAIN: WidgetId = WidgetId::named("dock.clip.gain");
+pub const ID_CLIP_DOCK_TRANSPOSE: WidgetId = WidgetId::named("dock.clip.transpose");
+pub const ID_CLIP_DOCK_FADE_IN: WidgetId = WidgetId::named("dock.clip.fade_in");
+pub const ID_CLIP_DOCK_FADE_OUT: WidgetId = WidgetId::named("dock.clip.fade_out");
+pub const ID_CLIP_DOCK_LOOP: WidgetId = WidgetId::named("dock.clip.loop");
+pub const ID_CLIP_DOCK_OPEN_EDIT: WidgetId = WidgetId::named("dock.clip.open_edit");
 
 #[derive(Clone, Debug)]
 pub struct DeviceCardLayout {
     pub device_id: u64,
     pub rect: Rect,
     pub bypass_dot: Rect,
+    pub preset_rect: Rect,
     pub knob_rects: Vec<(u64, Rect)>,
     pub mode_rects: Vec<(u8, Rect)>,
     pub is_poly_synth: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClipDockLayout {
+    pub clip_id: u64,
+    pub gain_knob: Rect,
+    pub transpose_knob: Rect,
+    pub fade_in_knob: Rect,
+    pub fade_out_knob: Rect,
+    pub loop_btn: Rect,
+    pub open_edit_btn: Rect,
 }
 
 /// Shared column geometry for `ParallelRack` (`(macro_x, macro_w, chains_x, chains_w)`).
@@ -71,6 +96,29 @@ pub struct DockLayout {
     pub body: Rect,
     pub cards: Vec<DeviceCardLayout>,
     pub mixer: Option<MixerLayout>,
+    pub mixer_toggles: [Rect; 3],
+    pub clip_editor: Option<ClipDockLayout>,
+}
+
+fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> {
+    let clip = vm
+        .selected_clip()
+        .or_else(|| vm.clips.first())?;
+    let pad = 10.0;
+    let ky = body.y + 52.0;
+    let kh = (body.height - 62.0).clamp(36.0, 82.0);
+    let kw = ((body.width - 260.0) / 4.0).clamp(48.0, 96.0);
+    let kx = body.x + pad;
+    let btn_x = (kx + kw * 4.0 + 18.0).min((body.right() - 160.0).max(kx + 8.0));
+    Some(ClipDockLayout {
+        clip_id: clip.id,
+        gain_knob: Rect::new(kx, ky, kw, kh),
+        transpose_knob: Rect::new(kx + kw + 6.0, ky, kw, kh),
+        fade_in_knob: Rect::new(kx + (kw + 6.0) * 2.0, ky, kw, kh),
+        fade_out_knob: Rect::new(kx + (kw + 6.0) * 3.0, ky, kw, kh),
+        loop_btn: Rect::new(btn_x, ky + 6.0, 74.0, 24.0),
+        open_edit_btn: Rect::new(btn_x, ky + 38.0, 96.0, 24.0),
+    })
 }
 
 pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayout {
@@ -90,6 +138,13 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
     );
 
     if ws.bottom_tab == BottomTab::Mixer {
+        let mut tx = header.right() - 12.0;
+        let hy = header.y + 6.0;
+        let mut mixer_toggles = [Rect::ZERO; 3];
+        for (idx, w) in [76.0_f32, 46.0, 46.0].into_iter().enumerate() {
+            tx -= w + 4.0;
+            mixer_toggles[idx] = Rect::new(tx, hy, w, 22.0);
+        }
         return DockLayout {
             header,
             tab_bar,
@@ -97,6 +152,21 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
             body,
             cards: Vec::new(),
             mixer: Some(layout_mixer(body, vm)),
+            mixer_toggles,
+            clip_editor: None,
+        };
+    }
+
+    if ws.bottom_tab == BottomTab::Clip {
+        return DockLayout {
+            header,
+            tab_bar,
+            tab_rects,
+            body,
+            cards: Vec::new(),
+            mixer: None,
+            mixer_toggles: [Rect::ZERO; 3],
+            clip_editor: layout_clip_dock(body, vm),
         };
     }
 
@@ -136,6 +206,16 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
             14.0_f32.min((card_r.width - 10.0).max(0.0)),
             14.0_f32.min((card_r.height - 9.0).max(0.0)),
         );
+        let preset_rect = if card_r.width >= 90.0 {
+            Rect::new(
+                card_r.x + card_r.width * 0.60,
+                card_r.y + 5.0,
+                card_r.width * 0.36,
+                22.0,
+            )
+        } else {
+            Rect::ZERO
+        };
         let mut knob_rects = Vec::new();
         let mut mode_rects = Vec::new();
         let is_poly_synth = dev.kind == DeviceKindVm::PolySynth;
@@ -211,8 +291,22 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
                     }
                 }
             }
-            DeviceKindVm::Generic { .. } => {
-                let count = dev.params.len().min(8);
+            DeviceKindVm::BasicSynth
+            | DeviceKindVm::FmSynth
+            | DeviceKindVm::WavetableSynth
+            | DeviceKindVm::AudioRateFm
+            | DeviceKindVm::ModMatrixVoice
+            | DeviceKindVm::DrumKit
+            | DeviceKindVm::DrumMachine
+            | DeviceKindVm::PeakEq
+            | DeviceKindVm::Compressor
+            | DeviceKindVm::Chorus
+            | DeviceKindVm::Delay
+            | DeviceKindVm::FeedbackEcho
+            | DeviceKindVm::Reverb
+            | DeviceKindVm::Gain
+            | DeviceKindVm::Generic { .. } => {
+                let count = dev.params.len();
                 if count > 0 {
                     let pad_x = if card_r.width < 64.0 { 4.0 } else { 8.0 };
                     let inner_w = (card_r.width - pad_x * 2.0).max(0.0);
@@ -232,7 +326,7 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
                             let kw = inner_w / count as f32;
                             let knob_h = inner_h.min(82.0);
                             if kw >= 2.0 {
-                                for (pi, p) in dev.params.iter().take(count).enumerate() {
+                                for (pi, p) in dev.params.iter().enumerate() {
                                     knob_rects.push((
                                         p.id,
                                         Rect::new(
@@ -245,13 +339,19 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
                                 }
                             }
                         } else {
-                            let cols = count.div_ceil(2).max(1);
-                            let row_gap = if inner_h < 40.0 { 2.0 } else { 6.0 };
-                            let avail_h = (inner_h - row_gap).max(0.0);
-                            let row_h = (avail_h * 0.5).min(70.0);
+                            let max_cols = ((inner_w / 32.0).floor() as usize).clamp(2, 6);
+                            let cols = if count <= 8 {
+                                count.div_ceil(2).max(1)
+                            } else {
+                                max_cols.min(count)
+                            };
+                            let rows = count.div_ceil(cols).max(1);
+                            let row_gap = if inner_h < 40.0 || rows > 2 { 2.0 } else { 6.0 };
+                            let avail_h = (inner_h - row_gap * rows.saturating_sub(1) as f32).max(0.0);
+                            let row_h = (avail_h / rows as f32).min(70.0);
                             let kw = inner_w / cols as f32;
                             if row_h >= 6.0 && kw >= 2.0 {
-                                for (pi, p) in dev.params.iter().take(count).enumerate() {
+                                for (pi, p) in dev.params.iter().enumerate() {
                                     let row = (pi / cols) as f32;
                                     let col = (pi % cols) as f32;
                                     knob_rects.push((
@@ -274,6 +374,7 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
             device_id: dev.id,
             rect: card_r,
             bypass_dot,
+            preset_rect,
             knob_rects,
             mode_rects,
             is_poly_synth,
@@ -288,6 +389,8 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
         body,
         cards: cards_out,
         mixer: None,
+        mixer_toggles: [Rect::ZERO; 3],
+        clip_editor: None,
     }
 }
 
@@ -304,18 +407,81 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
         );
     }
     if let Some(mixer) = &layout.mixer {
+        for (id, r) in [
+            (ID_MIX_TOGGLE_IO, layout.mixer_toggles[0]),
+            (ID_MIX_TOGGLE_SENDS, layout.mixer_toggles[1]),
+            (ID_MIX_TOGGLE_INSERTS, layout.mixer_toggles[2]),
+        ] {
+            hits.add(
+                HitRegion::new(id, r, Sense::CLICK)
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Pointer),
+            );
+        }
         register_mixer_hits(mixer, hits);
         return;
     }
+    if let Some(clip) = &layout.clip_editor {
+        for (id, r) in [
+            (ID_CLIP_DOCK_GAIN, clip.gain_knob),
+            (ID_CLIP_DOCK_TRANSPOSE, clip.transpose_knob),
+            (ID_CLIP_DOCK_FADE_IN, clip.fade_in_knob),
+            (ID_CLIP_DOCK_FADE_OUT, clip.fade_out_knob),
+        ] {
+            hits.add(
+                HitRegion::new(id, r, Sense::CLICK | Sense::DRAG | Sense::SCROLL | Sense::FOCUS)
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::ResizeNs)
+                    .auto_slop(),
+            );
+        }
+        for (id, r) in [
+            (ID_CLIP_DOCK_LOOP, clip.loop_btn),
+            (ID_CLIP_DOCK_OPEN_EDIT, clip.open_edit_btn),
+        ] {
+            hits.add(
+                HitRegion::new(id, r, Sense::CLICK)
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Pointer),
+            );
+        }
+        return;
+    }
     for card in &layout.cards {
-        hits.add(
-            HitRegion::new(
-                ID_DEV_CARD_BASE.child(card.device_id),
-                card.rect,
-                Sense::CLICK,
-            )
-            .layer(ZLayer::Base),
-        );
+        // Carve bypass_dot, preset_rect, and knob_rects (+ slop) out of ID_DEV_CARD_BASE
+        // so small-target slop hits are never shadowed by exact card hits.
+        let header_x = (card.bypass_dot.right() + SMALL_TARGET_SLOP).min(card.rect.right());
+        let header_right = if card.preset_rect.width > 0.0 {
+            card.preset_rect.x - SMALL_TARGET_SLOP
+        } else {
+            card.rect.right()
+        };
+        if header_right > header_x + 2.0 {
+            hits.add(
+                HitRegion::new(
+                    ID_DEV_CARD_BASE.child(card.device_id),
+                    Rect::new(header_x, card.rect.y, header_right - header_x, 28.0),
+                    Sense::CLICK,
+                )
+                .layer(ZLayer::Base),
+            );
+        }
+        let knobs_top = card
+            .knob_rects
+            .iter()
+            .map(|(_, r)| r.y)
+            .fold(card.rect.bottom(), f32::min);
+        let body_h = (knobs_top - SMALL_TARGET_SLOP - (card.rect.y + 30.0)).max(0.0);
+        if body_h > 4.0 {
+            hits.add(
+                HitRegion::new(
+                    ID_DEV_CARD_BASE.child(card.device_id),
+                    Rect::new(card.rect.x, card.rect.y + 30.0, card.rect.width, body_h),
+                    Sense::CLICK,
+                )
+                .layer(ZLayer::Base),
+            );
+        }
         hits.add(
             HitRegion::new(
                 ID_DEV_BYPASS_BASE.child(card.device_id),
@@ -324,8 +490,20 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
             )
             .layer(ZLayer::Base)
             .cursor(CursorIcon::Pointer)
-            .slop(4.0),
+            .slop(SMALL_TARGET_SLOP),
         );
+        if card.preset_rect.width > 0.0 {
+            hits.add(
+                HitRegion::new(
+                    ID_DEV_PRESET_BASE.child(card.device_id),
+                    card.preset_rect,
+                    Sense::CLICK,
+                )
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer)
+                .auto_slop(),
+            );
+        }
         for &(pid, kr) in &card.knob_rects {
             hits.add(
                 HitRegion::new(
@@ -335,7 +513,7 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                 )
                 .layer(ZLayer::Base)
                 .cursor(CursorIcon::ResizeNs)
-                .slop(4.0),
+                .auto_slop(),
             );
         }
         for &(m, mr) in &card.mode_rects {
@@ -360,6 +538,18 @@ pub fn paint_dock(
     vm: &StudioViewModel,
     ws: &Workspace,
     input: &InputState,
+) {
+    paint_dock_with_overlay(ctx, rect, layout, vm, ws, input, None);
+}
+
+pub(crate) fn paint_dock_with_overlay(
+    ctx: &mut PaintCtx<'_>,
+    rect: Rect,
+    layout: &DockLayout,
+    vm: &StudioViewModel,
+    ws: &Workspace,
+    input: &InputState,
+    overlay: Option<&mut HighFreqOverlay>,
 ) {
     let pal = ctx.palette;
     draw_sheet(rect, radius::SHEET, None, pal, ctx.craft, ctx.cmds);
@@ -398,19 +588,40 @@ pub fn paint_dock(
 
     let track_color = vm.track_color(vm.selected_track_id, ctx.theme);
     if ws.bottom_tab == BottomTab::Mixer {
-        let mut x = layout.header.right() - 12.0;
-        let hy = layout.header.y + 6.0;
-        for (lbl, w) in [("输入/输出", 76.0), ("发送", 46.0), ("插入", 46.0)] {
-            x -= w + 4.0;
+        let toggles = [
+            (ID_MIX_TOGGLE_IO, "输入/输出", vm.mixer_show_io),
+            (ID_MIX_TOGGLE_SENDS, "发送", vm.mixer_show_sends),
+            (ID_MIX_TOGGLE_INSERTS, "插入", vm.mixer_show_inserts),
+        ];
+        for (idx, (wid, lbl, active)) in toggles.into_iter().enumerate() {
             draw_pill_button(
                 ctx,
-                Rect::new(x, hy, w, 22.0),
+                layout.mixer_toggles[idx],
                 Some(lbl),
                 None,
                 PillVariant::Neutral,
-                WidgetState::NORMAL.active(true),
+                WidgetState::from_input(wid, input).active(active),
             );
         }
+    } else if ws.bottom_tab == BottomTab::Clip {
+        let dot_x = layout.tab_bar.right() + 14.0;
+        ctx.cmds.push(Command::Circle {
+            center: Point::new(dot_x, layout.header.center().y),
+            radius: 3.0,
+            color: track_color,
+        });
+        let clip_name = vm
+            .selected_clip()
+            .or_else(|| vm.clips.first())
+            .map_or("未选择片段", |c| c.title.as_str());
+        ctx.text.draw_label(
+            clip_name,
+            &type_scale::LABEL_12,
+            Rect::new(dot_x + 8.0, layout.header.y, 180.0, layout.header.height),
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
+        );
     } else {
         let dot_x = layout.tab_bar.right() + 14.0;
         ctx.cmds.push(Command::Circle {
@@ -450,7 +661,9 @@ pub fn paint_dock(
     }
 
     if let Some(mixer) = &layout.mixer {
-        paint_mixer(ctx, layout.body, mixer, vm, input);
+        paint_mixer_with_overlay(ctx, layout.body, mixer, vm, input, overlay);
+    } else if let Some(clip_ed) = &layout.clip_editor {
+        paint_clip_dock_editor(ctx, layout.body, clip_ed, vm, track_color, input);
     } else {
         for (idx, card) in layout.cards.iter().enumerate() {
             if let Some(dev) = vm.devices.iter().find(|d| d.id == card.device_id) {
@@ -467,4 +680,86 @@ pub fn paint_dock(
         }
     }
     ctx.cmds.push(Command::PopClip);
+}
+
+fn paint_clip_dock_editor(
+    ctx: &mut PaintCtx<'_>,
+    body: Rect,
+    clip_ed: &ClipDockLayout,
+    vm: &StudioViewModel,
+    track_color: Color,
+    input: &InputState,
+) {
+    let pal = ctx.palette;
+    draw_well(body, radius::CARD, Some(pal.raised), pal, ctx.cmds);
+    let Some(clip) = vm
+        .clips
+        .iter()
+        .find(|c| c.id == clip_ed.clip_id)
+    else {
+        return;
+    };
+    let is_midi = clip.kind == ClipKindVm::Midi;
+    let start_beats = clip.start_tick / PPQ;
+    let length_beats = clip.length_ticks / PPQ;
+    let fade_in_beats = (clip.fade_in_ticks / PPQ) as f32;
+    let fade_out_beats = (clip.fade_out_ticks / PPQ) as f32;
+    let title = format!(
+        "{} · {}  起 {:.1} 拍  长 {:.1} 拍",
+        clip.title,
+        if is_midi { "MIDI 片段" } else { "音频片段" },
+        start_beats,
+        length_beats
+    );
+    ctx.text.draw_label(
+        &title,
+        &type_scale::LABEL_12,
+        Rect::new(body.x + 12.0, body.y + 10.0, (body.width - 24.0).max(40.0), 22.0),
+        TextAlign::Start,
+        pal.ink,
+        ctx.cmds,
+    );
+    let gain_n = ((clip.gain_db + 24.0) / 36.0).clamp(0.0, 1.0);
+    let gain_txt = format!("{:+.1} dB", clip.gain_db);
+    let trans_n = ((clip.transpose as f32 + 24.0) / 48.0).clamp(0.0, 1.0);
+    let trans_txt = format!("{:+} st", clip.transpose);
+    let fi_n = (fade_in_beats / 4.0).clamp(0.0, 1.0);
+    let fi_txt = format!("{:.2} b", fade_in_beats);
+    let fo_n = (fade_out_beats / 4.0).clamp(0.0, 1.0);
+    let fo_txt = format!("{:.2} b", fade_out_beats);
+
+    for (wid, rect, val, def, bip, lbl, ro) in [
+        (ID_CLIP_DOCK_GAIN, clip_ed.gain_knob, gain_n, 24.0 / 36.0, true, "增益", gain_txt.as_str()),
+        (ID_CLIP_DOCK_TRANSPOSE, clip_ed.transpose_knob, trans_n, 0.5, true, "移调", trans_txt.as_str()),
+        (ID_CLIP_DOCK_FADE_IN, clip_ed.fade_in_knob, fi_n, 0.0, false, "淡入", fi_txt.as_str()),
+        (ID_CLIP_DOCK_FADE_OUT, clip_ed.fade_out_knob, fo_n, 0.0, false, "淡出", fo_txt.as_str()),
+    ] {
+        let _ = draw_knob(
+            ctx,
+            rect,
+            &KnobSpec::new(val, track_color)
+                .default_value(def)
+                .bipolar(bip)
+                .style(KnobStyle::Standard)
+                .label(lbl)
+                .readout(ro),
+            WidgetState::from_input(wid, input),
+        );
+    }
+    draw_pill_button(
+        ctx,
+        clip_ed.loop_btn,
+        Some(if clip.loop_enabled { "循环 开" } else { "循环 关" }),
+        None,
+        PillVariant::Neutral,
+        WidgetState::from_input(ID_CLIP_DOCK_LOOP, input).active(clip.loop_enabled),
+    );
+    draw_pill_button(
+        ctx,
+        clip_ed.open_edit_btn,
+        Some(if is_midi { "打开编辑器" } else { "打开编配" }),
+        None,
+        PillVariant::Primary,
+        WidgetState::from_input(ID_CLIP_DOCK_OPEN_EDIT, input),
+    );
 }

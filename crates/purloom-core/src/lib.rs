@@ -74,18 +74,19 @@ pub use names::{validate_track_name, ModuleKind, ParamKey};
 pub use notes::{NewNote, Note, NoteClip};
 pub use production::{
     clamp_curve_tension, clamp_fade_curve, eval_curve_progress, eval_curve_segment, eval_fade_gain,
-    ClipMixProps, ClipWarpSpec, CurveLaneExt, ExprBreakpoint, NoteExpression, ProductionMeta,
-    SegmentCurve, SurfaceControlDef, SurfaceDef, SurfaceWidgetKind, WarpPin, WarpStretchMode,
-    CLIP_GAIN_MAX_DB, CLIP_GAIN_MIN_DB, CLIP_PITCH_MAX_SEMITONES, CLIP_PITCH_MIN_SEMITONES,
-    MAX_CURVE_SEGMENTS_PER_LANE, MAX_EXPR_BREAKPOINTS, MAX_PRODUCTION_SURFACES,
-    MAX_SURFACE_COLUMNS, MAX_SURFACE_CONTROLS, MAX_SURFACE_LABEL_BYTES, MAX_SURFACE_ROWS,
-    MAX_WARP_PINS_PER_CLIP, NOTE_GAIN_MAX_DB, NOTE_GAIN_MIN_DB, NOTE_PITCH_BEND_MAX_CENTS,
-    NOTE_PITCH_BEND_MIN_CENTS,
+    ClipMixProps, ClipWarpSpec, CompSettings, CurveLaneExt, ExprBreakpoint, KeySignatureSpec,
+    NoteExpression, ProductionMeta, ProjectStudioFlags, SegmentCurve, SurfaceControlDef,
+    SurfaceDef, SurfaceWidgetKind, TrackInputSource, TrackIoRoute, TrackOutputDest, TrackUiMeta,
+    WarpPin, WarpStretchMode, CLIP_GAIN_MAX_DB, CLIP_GAIN_MIN_DB, CLIP_PITCH_MAX_SEMITONES,
+    CLIP_PITCH_MIN_SEMITONES, MAX_CURVE_SEGMENTS_PER_LANE, MAX_EXPR_BREAKPOINTS,
+    MAX_PRODUCTION_SURFACES, MAX_SURFACE_COLUMNS, MAX_SURFACE_CONTROLS, MAX_SURFACE_LABEL_BYTES,
+    MAX_SURFACE_ROWS, MAX_WARP_PINS_PER_CLIP, NOTE_GAIN_MAX_DB, NOTE_GAIN_MIN_DB,
+    NOTE_PITCH_BEND_MAX_CENTS, NOTE_PITCH_BEND_MIN_CENTS,
 };
 pub(crate) use project_file::{load_from_str, read_project_source};
 pub use project_file::{
     required_reader, save_atomic, save_atomic_overwriting_newer, save_to_string,
-    PRODUCTION_EXTENSIONS_READER_VERSION,
+    PRODUCTION_EXTENSIONS_READER_VERSION, STUDIO_STATE_READER_VERSION,
 };
 pub use project_open::{hash_file, open_project, AssetStatus, OpenedProject};
 pub use suite::{

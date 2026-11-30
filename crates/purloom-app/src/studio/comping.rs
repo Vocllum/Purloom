@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use purloom_core::{
-    AssetId, ClipId, ClipMixProps, Command, LaneId, Project, TakeLane, Tick, TrackId,
-    MAX_COMP_REGIONS, MAX_TAKE_LANES, MAX_TIME,
+    clamp_fade_curve, AssetId, ChangeSet, ClipId, ClipMixProps, Command, LaneId, Project, RateMap,
+    TakeLane, Tick, TrackId, MAX_COMP_REGIONS, MAX_TAKE_LANES, MAX_TIME,
 };
 
-use super::Studio;
+use super::{refused, Studio};
+use crate::editor::Applied;
 use crate::lifecycle::Generation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -375,6 +376,10 @@ impl Studio {
                 track: track_id,
                 name: name.clone(),
             });
+            commands.push(Command::SetTakeLaneSourceClip {
+                id: lane_id,
+                source_clip: Some(clip_id),
+            });
 
             passes.push(TakePassInfo {
                 lane_index,
@@ -495,7 +500,9 @@ impl Studio {
             .project
             .clip_end(target_clip_id)
             .ok_or(CompingError::MissingTakeClip(target_clip_id))?;
-        if start_tick < target_clip.start || end_tick > clip_end {
+        let clamped_start = start_tick.max(target_clip.start);
+        let clamped_end = end_tick.min(clip_end);
+        if clamped_start >= clamped_end {
             return Err(CompingError::RangeOutsideTakeClip {
                 start: start_tick,
                 end: end_tick,
@@ -503,6 +510,8 @@ impl Studio {
                 clip_end,
             });
         }
+        let start_tick = clamped_start;
+        let end_tick = clamped_end;
 
         let mut commands = Vec::new();
         for (idx, lane) in lanes.iter().enumerate() {
@@ -557,6 +566,7 @@ impl Studio {
             self.comp_audition.clear_track(track_id);
             return;
         }
+        let prev = self.audition_take_lane(track_id);
         let generation = self.generation();
         match lane_index {
             Some(index) => {
@@ -570,6 +580,11 @@ impl Studio {
             None => {
                 self.comp_audition.clear_track(track_id);
             }
+        }
+        if self.audition_take_lane(track_id) != prev {
+            let mut changes = ChangeSet::default();
+            changes.tracks.insert(track_id);
+            self.audio.project_changed(&self.project, &changes);
         }
     }
 
@@ -639,6 +654,102 @@ impl Studio {
         track_id: TrackId,
         crossfade_ticks: i64,
     ) -> Result<FlattenCompReport, CompingError> {
+        let curve = self.comp_settings().curve;
+        self.flatten_comp_with_curve(track_id, crossfade_ticks, curve)
+    }
+
+    pub fn commit_comp_to_new_clip(
+        &mut self,
+        track_id: TrackId,
+        crossfade_ticks: i64,
+        curve: f32,
+    ) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        match self.flatten_comp_with_curve(track_id, crossfade_ticks, curve) {
+            Ok(report) => Applied {
+                changed: true,
+                changes: ChangeSet {
+                    global: true,
+                    tracks: BTreeSet::from([track_id]),
+                    created: report.clips.iter().map(|c| c.clip_id.0).collect(),
+                    ..ChangeSet::default()
+                },
+                ..Applied::default()
+            },
+            Err(err) => Applied::failed(&err),
+        }
+    }
+
+    pub fn prune_unused_take_lanes(&mut self, track_id: TrackId) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        if self.project.track(track_id).is_none() {
+            return Applied::failed(&CompingError::MissingTrack(track_id));
+        }
+        let lanes = self.take_lanes(track_id);
+        let used_clips: BTreeSet<ClipId> = lanes
+            .iter()
+            .flat_map(|lane| lane.active_ranges.iter().map(|&(_, _, cid)| cid))
+            .collect();
+        let mut lane_commands = Vec::new();
+        let mut clip_commands = Vec::new();
+        let mut removed_clips = BTreeSet::new();
+        for (idx, lane) in lanes.iter().enumerate() {
+            if !lane.active_ranges.is_empty() {
+                continue;
+            }
+            lane_commands.push(Command::RemoveTakeLane { id: lane.id });
+            if let Some(clip_id) = resolve_take_lane_clip(&self.project, track_id, &lanes, idx) {
+                if !used_clips.contains(&clip_id)
+                    && self.project.clips().contains_key(&clip_id)
+                    && removed_clips.insert(clip_id)
+                {
+                    clip_commands.push(Command::RemoveClip { id: clip_id });
+                }
+            }
+        }
+        let mut commands = lane_commands;
+        commands.extend(clip_commands);
+        if commands.is_empty() {
+            return Applied::default();
+        }
+        let applied = self.commit(Command::Batch(commands));
+        if applied.changed {
+            self.comp_audition.clear_track(track_id);
+        }
+        applied
+    }
+
+    pub fn trim_comp_range(&mut self, lane_id: LaneId, start: Tick, end: Tick) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        if start >= end || start.0 < 0 || end.0 > MAX_TIME {
+            return Applied::failed(&CompingError::InvalidCompRange { start, end });
+        }
+        let Some(lane) = self.project.take_lanes().get(&lane_id).cloned() else {
+            return Applied::failed(&purloom_core::Error::MissingLane(lane_id));
+        };
+        let trimmed = subtract_range(&lane.active_ranges, start, end);
+        if trimmed == lane.active_ranges {
+            return Applied::default();
+        }
+        self.commit(Command::SetCompRegion {
+            take_lane: lane_id,
+            active_ranges: trimmed,
+        })
+    }
+
+    fn flatten_comp_with_curve(
+        &mut self,
+        track_id: TrackId,
+        crossfade_ticks: i64,
+        crossfade_curve: f32,
+    ) -> Result<FlattenCompReport, CompingError> {
+        let crossfade_curve = clamp_fade_curve(crossfade_curve);
         if !self.is_open() {
             return Err(CompingError::NoProject);
         }
@@ -668,16 +779,6 @@ impl Studio {
             }
         }
         let segments = coalesce_adjacent_same_clip(raw_segments);
-
-        struct PlannedClip {
-            source_lane_index: usize,
-            asset_id: AssetId,
-            start: Tick,
-            end: Tick,
-            source_offset: i64,
-            source_frames: i64,
-            mix_props: ClipMixProps,
-        }
 
         let mut planned = Vec::with_capacity(segments.len());
         let tempo_map = self.project.tempo_map();
@@ -739,11 +840,12 @@ impl Studio {
                     })?;
             let clip_source_end = source_clip
                 .source_offset
-                .saturating_add(source_clip.source_frames);
-            if source_end > clip_source_end || source_end > asset.frames {
+                .saturating_add(source_clip.source_frames)
+                .min(asset.frames);
+            if source_end > clip_source_end {
                 return Err(CompingError::AssetTooShort {
                     required_frames: source_end,
-                    available_frames: asset.frames.min(clip_source_end),
+                    available_frames: clip_source_end,
                 });
             }
 
@@ -760,6 +862,13 @@ impl Studio {
             planned.push(PlannedClip {
                 source_lane_index: seg.lane_index,
                 asset_id: source_clip.asset,
+                sample_rate: asset.sample_rate,
+                clip_start: source_clip.start,
+                clip_end,
+                clip_source_offset: source_clip.source_offset,
+                clip_source_end,
+                orig_start: seg.start,
+                orig_end: seg.end,
                 start: seg.start,
                 end: seg.end,
                 source_offset,
@@ -768,20 +877,22 @@ impl Studio {
             });
         }
 
-        // Compute symmetric anti-click fades at abutting internal seams without overlapping fades.
+        // Extend abutting internal seams by half the crossfade duration (clamped to available
+        // source audio handles and interior fade budgets) so adjacent flattened clips overlap and
+        // crossfade smoothly instead of dipping to silence at the seam.
         if crossfade_ticks > 0 && planned.len() >= 2 {
             let n = planned.len();
             let mut has_left_seam = vec![false; n];
             let mut has_right_seam = vec![false; n];
             for i in 0..(n - 1) {
-                if planned[i].end == planned[i + 1].start {
+                if planned[i].orig_end == planned[i + 1].orig_start {
                     has_right_seam[i] = true;
                     has_left_seam[i + 1] = true;
                 }
             }
-            let max_fade: Vec<i64> = (0..n)
+            let interior_budget: Vec<i64> = (0..n)
                 .map(|idx| {
-                    let len = planned[idx].end.0 - planned[idx].start.0;
+                    let len = planned[idx].orig_end.0 - planned[idx].orig_start.0;
                     if has_left_seam[idx] && has_right_seam[idx] {
                         len / 2
                     } else {
@@ -789,14 +900,90 @@ impl Studio {
                     }
                 })
                 .collect();
+            let half_right = crossfade_ticks / 2;
+            let half_left = crossfade_ticks - half_right;
+
             for i in 0..(n - 1) {
-                if has_right_seam[i] {
-                    let fade = crossfade_ticks.min(max_fade[i]).min(max_fade[i + 1]);
+                if !has_right_seam[i] {
+                    continue;
+                }
+                let left_rate = tempo_map
+                    .at_rate(planned[i].sample_rate)
+                    .map_err(|err| CompingError::CommitFailed(err.to_string()))?;
+                let right_rate = tempo_map
+                    .at_rate(planned[i + 1].sample_rate)
+                    .map_err(|err| CompingError::CommitFailed(err.to_string()))?;
+
+                let ext_right = max_right_extension_ticks(
+                    &left_rate,
+                    &planned[i],
+                    half_right.min(interior_budget[i + 1]),
+                );
+                let ext_left = max_left_extension_ticks(
+                    &right_rate,
+                    &planned[i + 1],
+                    half_left.min(interior_budget[i]),
+                );
+
+                let overlap = ext_left + ext_right;
+                if overlap > 0 {
+                    planned[i].end = Tick(planned[i].orig_end.0 + ext_right);
+                    planned[i + 1].start = Tick(planned[i + 1].orig_start.0 - ext_left);
+                    planned[i].mix_props.fade_out_ticks = Tick(overlap);
+                    planned[i].mix_props.fade_out_curve = crossfade_curve;
+                    planned[i + 1].mix_props.fade_in_ticks = Tick(overlap);
+                    planned[i + 1].mix_props.fade_in_curve = crossfade_curve;
+                } else {
+                    let fade = crossfade_ticks
+                        .min(interior_budget[i])
+                        .min(interior_budget[i + 1]);
                     if fade > 0 {
                         planned[i].mix_props.fade_out_ticks = Tick(fade);
+                        planned[i].mix_props.fade_out_curve = crossfade_curve;
                         planned[i + 1].mix_props.fade_in_ticks = Tick(fade);
+                        planned[i + 1].mix_props.fade_in_curve = crossfade_curve;
                     }
                 }
+            }
+
+            for item in &mut planned {
+                if item.start == item.orig_start && item.end == item.orig_end {
+                    continue;
+                }
+                let rate_map = tempo_map
+                    .at_rate(item.sample_rate)
+                    .map_err(|err| CompingError::CommitFailed(err.to_string()))?;
+                let clip_start_frame = rate_map.frame_at(item.clip_start);
+                let start_frame = rate_map.frame_at(item.start);
+                let end_frame = rate_map.frame_at(item.end);
+                let delta_frames = start_frame - clip_start_frame;
+                let source_frames = end_frame - start_frame;
+                if delta_frames < 0 || source_frames <= 0 {
+                    return Err(CompingError::InvalidCompRange {
+                        start: item.start,
+                        end: item.end,
+                    });
+                }
+                let source_offset = item.clip_source_offset.checked_add(delta_frames).ok_or(
+                    CompingError::InvalidCompRange {
+                        start: item.start,
+                        end: item.end,
+                    },
+                )?;
+                let source_end = source_offset.checked_add(source_frames).ok_or(
+                    CompingError::AssetTooShort {
+                        required_frames: i64::MAX,
+                        available_frames: item.clip_source_end,
+                    },
+                )?;
+                if source_end > item.clip_source_end {
+                    return Err(CompingError::AssetTooShort {
+                        required_frames: source_end,
+                        available_frames: item.clip_source_end,
+                    });
+                }
+                item.source_offset = source_offset;
+                item.source_frames = source_frames;
             }
         }
 
@@ -877,6 +1064,13 @@ impl Studio {
             removed_take_clips,
             clips,
         })
+    }
+
+    pub(super) fn take_lane_source_clip(&self, lane_id: LaneId) -> Option<ClipId> {
+        let lane = self.project.take_lanes().get(&lane_id)?;
+        let lanes = self.take_lanes(lane.track);
+        let idx = lanes.iter().position(|candidate| candidate.id == lane_id)?;
+        resolve_take_lane_clip(&self.project, lane.track, &lanes, idx)
     }
 }
 
@@ -960,6 +1154,15 @@ fn resolve_take_lane_clip(
     lane_index: usize,
 ) -> Option<ClipId> {
     let lane = lanes.get(lane_index)?;
+    if let Some(clip_id) = lane.source_clip {
+        if project
+            .clips()
+            .get(&clip_id)
+            .is_some_and(|clip| clip.track == track_id)
+        {
+            return Some(clip_id);
+        }
+    }
     if let Some(&(_, _, clip_id)) = lane.active_ranges.first() {
         if project
             .clips()
@@ -984,6 +1187,12 @@ fn resolve_take_lane_clip(
         .enumerate()
         .filter(|(idx, _)| *idx != lane_index)
         .flat_map(|(_, other)| {
+            let explicit = other.source_clip.filter(|cid| {
+                project
+                    .clips()
+                    .get(cid)
+                    .is_some_and(|clip| clip.track == track_id)
+            });
             let direct = other.active_ranges.first().map(|&(_, _, cid)| cid);
             let paired = other.id.0.checked_sub(1).map(ClipId).filter(|cid| {
                 project
@@ -991,7 +1200,7 @@ fn resolve_take_lane_clip(
                     .get(cid)
                     .is_some_and(|clip| clip.track == track_id)
             });
-            direct.into_iter().chain(paired)
+            explicit.into_iter().chain(direct).chain(paired)
         })
         .collect();
     let mut candidates: Vec<ClipId> = project
@@ -1004,4 +1213,397 @@ fn resolve_take_lane_clip(
         .get(lane_index)
         .or_else(|| candidates.first())
         .copied()
+}
+
+struct PlannedClip {
+    source_lane_index: usize,
+    asset_id: AssetId,
+    sample_rate: u32,
+    clip_start: Tick,
+    clip_end: Tick,
+    clip_source_offset: i64,
+    clip_source_end: i64,
+    orig_start: Tick,
+    orig_end: Tick,
+    start: Tick,
+    end: Tick,
+    source_offset: i64,
+    source_frames: i64,
+    mix_props: ClipMixProps,
+}
+
+fn max_right_extension_ticks(rate_map: &RateMap, clip: &PlannedClip, wanted_ticks: i64) -> i64 {
+    let max_ticks = wanted_ticks
+        .min((clip.clip_end.0 - clip.orig_end.0).max(0))
+        .min((MAX_TIME - clip.orig_end.0).max(0))
+        .max(0);
+    if max_ticks == 0 {
+        return 0;
+    }
+    let clip_start_frame = rate_map.frame_at(clip.clip_start);
+    let max_timeline_frame = clip_start_frame
+        .saturating_add(clip.clip_source_end.saturating_sub(clip.clip_source_offset));
+    let frame_capped_end = rate_map.tick_at(max_timeline_frame);
+    let mut ext = max_ticks.min((frame_capped_end.0 - clip.orig_end.0).max(0));
+    while ext > 0 && rate_map.frame_at(Tick(clip.orig_end.0 + ext)) > max_timeline_frame {
+        ext -= 1;
+    }
+    ext
+}
+
+fn max_left_extension_ticks(rate_map: &RateMap, clip: &PlannedClip, wanted_ticks: i64) -> i64 {
+    let max_ticks = wanted_ticks
+        .min((clip.orig_start.0 - clip.clip_start.0).max(0))
+        .min(clip.orig_start.0.max(0))
+        .max(0);
+    if max_ticks == 0 {
+        return 0;
+    }
+    let clip_start_frame = rate_map.frame_at(clip.clip_start);
+    let mut ext = max_ticks;
+    while ext > 0 {
+        let candidate_start = Tick(clip.orig_start.0 - ext);
+        let delta = rate_map.frame_at(candidate_start) - clip_start_frame;
+        if delta >= 0
+            && clip
+                .clip_source_offset
+                .checked_add(delta)
+                .is_some_and(|off| off >= 0)
+        {
+            return ext;
+        }
+        ext -= 1;
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use purloom_core::{
+        validate_project, AssetId, ClipId, Command, CompSettings, LaneId, Project, Tick, TrackId,
+        PPQ,
+    };
+
+    use super::Studio;
+    use crate::studio::Services;
+
+    const SAMPLE_RATE: u32 = 48_000;
+    const BAR_TICKS: i64 = PPQ * 4;
+    const BAR_FRAMES: i64 = 96_000;
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            static SERIAL: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "purloom-comping-unit-{label}-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn studio_with_track(dir: &ScratchDir) -> (Studio, TrackId) {
+        let mut studio = Studio::from_project(
+            Project::new(),
+            BTreeMap::new(),
+            dir.0.clone(),
+            Services::headless(),
+        );
+        let applied = studio.commit(Command::AddTrack {
+            name: "Vox".to_owned(),
+        });
+        assert!(applied.changed);
+        (studio, TrackId(applied.changes.created[0]))
+    }
+
+    fn add_asset(studio: &mut Studio, rel_path: &str, hash_char: char, frames: i64) -> AssetId {
+        let applied = studio.commit(Command::AddAsset {
+            rel_path: rel_path.to_owned(),
+            content_hash: hash_char.to_string().repeat(64),
+            channels: 2,
+            sample_rate: SAMPLE_RATE,
+            frames,
+        });
+        assert!(applied.changed);
+        AssetId(applied.changes.created[0])
+    }
+
+    #[test]
+    fn flatten_comp_overlaps_seams_by_half_crossfade_with_handles() {
+        let dir = ScratchDir::new("overlap");
+        let (mut studio, track) = studio_with_track(&dir);
+        let asset = add_asset(&mut studio, "audio/takes.wav", 'a', BAR_FRAMES * 3);
+
+        studio
+            .split_recording_into_take_lanes(track, asset, Tick(0), Tick(BAR_TICKS), BAR_TICKS * 3)
+            .expect("3-pass split");
+        studio
+            .swipe_comp_range(track, 0, Tick(0), Tick(PPQ))
+            .expect("swipe lane 0");
+        studio
+            .swipe_comp_range(track, 1, Tick(PPQ), Tick(PPQ * 3))
+            .expect("swipe lane 1");
+
+        // Equal-power-like curve (0.4 -> sqrt(t)).
+        assert!(
+            studio
+                .set_comp_settings(CompSettings {
+                    curve: 0.4,
+                    ..CompSettings::default()
+                })
+                .changed
+        );
+
+        let report = studio
+            .flatten_comp_to_clips(track, 48)
+            .expect("flatten should succeed");
+        assert_eq!(report.clips.len(), 3);
+
+        let beat_frames = BAR_FRAMES / 4; // 24_000 frames per beat (25 frames/tick)
+        let half_frames = 24 * 25; // 600 frames
+        let expected = [
+            (
+                0,
+                Tick(0),
+                Tick(PPQ + 24),
+                0,
+                beat_frames + half_frames,
+                Tick(0),
+                Tick(48),
+            ),
+            (
+                1,
+                Tick(PPQ - 24),
+                Tick(PPQ * 3 + 24),
+                BAR_FRAMES + beat_frames - half_frames,
+                beat_frames * 2 + half_frames * 2,
+                Tick(48),
+                Tick(48),
+            ),
+            (
+                2,
+                Tick(PPQ * 3 - 24),
+                Tick(PPQ * 4),
+                BAR_FRAMES * 2 + beat_frames * 3 - half_frames,
+                beat_frames + half_frames,
+                Tick(48),
+                Tick(0),
+            ),
+        ];
+
+        for (flat, (lane_idx, start, end, offset, frames, fade_in, fade_out)) in
+            report.clips.iter().zip(expected)
+        {
+            assert_eq!(flat.source_lane_index, lane_idx);
+            assert_eq!(flat.start, start);
+            assert_eq!(flat.end, end);
+            assert_eq!(flat.source_offset, offset);
+            assert_eq!(flat.source_frames, frames);
+            assert_eq!(flat.fade_in_ticks, fade_in);
+            assert_eq!(flat.fade_out_ticks, fade_out);
+            assert_eq!(studio.project().clip_end(flat.clip_id), Some(end));
+
+            let mix = studio
+                .project()
+                .clip_mix_props(flat.clip_id)
+                .expect("flattened clip must carry ClipMixProps");
+            if fade_in.0 > 0 {
+                assert!((mix.fade_in_curve - 0.4).abs() < 1e-6);
+            }
+            if fade_out.0 > 0 {
+                assert!((mix.fade_out_curve - 0.4).abs() < 1e-6);
+            }
+        }
+
+        // Adjacent clips truly overlap over the full crossfade span.
+        assert_eq!(report.clips[0].end.0 - report.clips[1].start.0, 48);
+        assert_eq!(report.clips[1].end.0 - report.clips[2].start.0, 48);
+
+        validate_project(studio.project()).expect("flattened overlapping clips must validate");
+        assert!(studio.undo().changed);
+        assert_eq!(studio.take_lanes(track).len(), 3);
+    }
+
+    #[test]
+    fn flatten_comp_clamps_overlap_to_available_source_handles() {
+        let dir = ScratchDir::new("clamped-handles");
+        let (mut studio, track) = studio_with_track(&dir);
+        let beat_frames = BAR_FRAMES / 4; // 24_000 frames = PPQ (960) ticks
+        let ten_tick_frames = 10 * 25; // 250 frames
+
+        // Take A has only 10 ticks of right handle past PPQ; Take B has 0 left handle before PPQ.
+        let asset_a = add_asset(
+            &mut studio,
+            "audio/a.wav",
+            'a',
+            beat_frames + ten_tick_frames,
+        );
+        let asset_b = add_asset(&mut studio, "audio/b.wav", 'b', beat_frames);
+        let clip_a = ClipId(
+            studio
+                .commit(Command::AddClip {
+                    track,
+                    asset: asset_a,
+                    start: Tick(0),
+                    source_offset: 0,
+                    source_frames: beat_frames + ten_tick_frames,
+                })
+                .changes
+                .created[0],
+        );
+        let clip_b = ClipId(
+            studio
+                .commit(Command::AddClip {
+                    track,
+                    asset: asset_b,
+                    start: Tick(PPQ),
+                    source_offset: 0,
+                    source_frames: beat_frames,
+                })
+                .changes
+                .created[0],
+        );
+        let lane_a = LaneId(
+            studio
+                .commit(Command::AddTakeLane {
+                    track,
+                    name: "Take 1".to_owned(),
+                })
+                .changes
+                .created[0],
+        );
+        let lane_b = LaneId(
+            studio
+                .commit(Command::AddTakeLane {
+                    track,
+                    name: "Take 2".to_owned(),
+                })
+                .changes
+                .created[0],
+        );
+        studio.commit(Command::SetTakeLaneSourceClip {
+            id: lane_a,
+            source_clip: Some(clip_a),
+        });
+        studio.commit(Command::SetTakeLaneSourceClip {
+            id: lane_b,
+            source_clip: Some(clip_b),
+        });
+        studio.commit(Command::SetCompRegion {
+            take_lane: lane_a,
+            active_ranges: vec![(Tick(0), Tick(PPQ), clip_a)],
+        });
+        studio.commit(Command::SetCompRegion {
+            take_lane: lane_b,
+            active_ranges: vec![(Tick(PPQ), Tick(PPQ * 2), clip_b)],
+        });
+
+        let report = studio
+            .flatten_comp_to_clips(track, 48)
+            .expect("flatten with clamped handles should succeed");
+        assert_eq!(report.clips.len(), 2);
+        assert_eq!(report.clips[0].start, Tick(0));
+        assert_eq!(report.clips[0].end, Tick(PPQ + 10));
+        assert_eq!(report.clips[0].source_frames, beat_frames + ten_tick_frames);
+        assert_eq!(report.clips[0].fade_out_ticks, Tick(10));
+        assert_eq!(report.clips[1].start, Tick(PPQ));
+        assert_eq!(report.clips[1].end, Tick(PPQ * 2));
+        assert_eq!(report.clips[1].source_offset, 0);
+        assert_eq!(report.clips[1].source_frames, beat_frames);
+        assert_eq!(report.clips[1].fade_in_ticks, Tick(10));
+        validate_project(studio.project()).expect("clamped overlap project must validate");
+    }
+
+    #[test]
+    fn flatten_comp_falls_back_cleanly_when_zero_handles_exist() {
+        let dir = ScratchDir::new("zero-handles");
+        let (mut studio, track) = studio_with_track(&dir);
+        let beat_frames = BAR_FRAMES / 4;
+        let asset_a = add_asset(&mut studio, "audio/z1.wav", 'c', beat_frames);
+        let asset_b = add_asset(&mut studio, "audio/z2.wav", 'd', beat_frames);
+        let clip_a = ClipId(
+            studio
+                .commit(Command::AddClip {
+                    track,
+                    asset: asset_a,
+                    start: Tick(0),
+                    source_offset: 0,
+                    source_frames: beat_frames,
+                })
+                .changes
+                .created[0],
+        );
+        let clip_b = ClipId(
+            studio
+                .commit(Command::AddClip {
+                    track,
+                    asset: asset_b,
+                    start: Tick(PPQ),
+                    source_offset: 0,
+                    source_frames: beat_frames,
+                })
+                .changes
+                .created[0],
+        );
+        let lane_a = LaneId(
+            studio
+                .commit(Command::AddTakeLane {
+                    track,
+                    name: "Take 1".to_owned(),
+                })
+                .changes
+                .created[0],
+        );
+        let lane_b = LaneId(
+            studio
+                .commit(Command::AddTakeLane {
+                    track,
+                    name: "Take 2".to_owned(),
+                })
+                .changes
+                .created[0],
+        );
+        studio.commit(Command::SetTakeLaneSourceClip {
+            id: lane_a,
+            source_clip: Some(clip_a),
+        });
+        studio.commit(Command::SetTakeLaneSourceClip {
+            id: lane_b,
+            source_clip: Some(clip_b),
+        });
+        studio.commit(Command::SetCompRegion {
+            take_lane: lane_a,
+            active_ranges: vec![(Tick(0), Tick(PPQ), clip_a)],
+        });
+        studio.commit(Command::SetCompRegion {
+            take_lane: lane_b,
+            active_ranges: vec![(Tick(PPQ), Tick(PPQ * 2), clip_b)],
+        });
+
+        let report = studio
+            .flatten_comp_to_clips(track, 48)
+            .expect("flatten with zero handles should fall back cleanly");
+        assert_eq!(report.clips.len(), 2);
+        assert_eq!(report.clips[0].end, Tick(PPQ));
+        assert_eq!(report.clips[1].start, Tick(PPQ));
+        assert_eq!(report.clips[0].fade_out_ticks, Tick(48));
+        assert_eq!(report.clips[1].fade_in_ticks, Tick(48));
+        validate_project(studio.project()).expect("zero-handle fallback must validate");
+    }
 }

@@ -47,6 +47,13 @@ impl Studio {
         self.editor = Editor::default();
         self.statuses = statuses;
         self.folder = Some(folder.clone());
+        self.waves = None;
+        self.retained_peaks.clear();
+        self.opened_wave_keys.clear();
+        self.master_peak_cache = None;
+        self.meter_bank.reset();
+        self.active_device_presets.clear();
+        self.seed_library_roots();
         self.start_waveforms();
         self.bind_audio();
         self.events.push(StudioEvent::Opened { folder });
@@ -153,6 +160,7 @@ impl Studio {
         self.lifecycle.replace_open();
         let _ = Self::clear_recovery(&folder);
         self.revision = self.revision.saturating_add(1);
+        self.seed_library_roots();
         self.start_waveforms();
         self.bind_audio();
         self.events.push(StudioEvent::Opened { folder });
@@ -205,7 +213,9 @@ impl Studio {
             );
             if !changed {
                 self.statuses.insert(id, AssetStatus::Ok);
-                self.waveform_worker().insert(id, wav.pyramid);
+                let pyramid = std::sync::Arc::new(wav.pyramid);
+                self.retain_peak(id, std::sync::Arc::clone(&pyramid));
+                self.waveform_worker().insert(id, (*pyramid).clone());
             }
         }
         added

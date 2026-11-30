@@ -36,7 +36,12 @@
 {"key":"release","name":"Release","node":7,"target":"release"}
 ],
 "panels":[{"id":23,"name":"FM","schema":1,"bindings":[{"control":"fm_index","exposed":"fm_index"},{"control":"mod_tune","exposed":"mod_tune"},{"control":"release","exposed":"release"}],"blob":{"layout":"row"}}],
-"presets":[{"id":24,"name":"Init","values":{"fm_index":0.515625,"mod_tune":0.75,"release":0.5}}],
+"presets":[
+{"id":24,"name":"Init","values":{"fm_index":0.515625,"mod_tune":0.75,"release":0.5}},
+{"id":25,"name":"Metallic Bell","values":{"fm_index":0.72,"mod_tune":0.85,"release":0.76}},
+{"id":26,"name":"FM Bass Growl","values":{"fm_index":0.64,"mod_tune":0.25,"release":0.22}},
+{"id":27,"name":"Soft Sine Key","values":{"fm_index":0.18,"mod_tune":0.5,"release":0.45}}
+],
 "origin":{"kind":"purloom.audio-rate-fm","version":1}
 },
 "renames":[]

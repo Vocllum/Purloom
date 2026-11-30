@@ -106,6 +106,16 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
         border_width: 0.0,
         border_color: Color::TRANSPARENT,
     });
+    ctx.cmds.push(Command::InnerShadow {
+        rect: header_rect,
+        radius: r,
+        blur: 0.0,
+        spread: 0.0,
+        offset: Point::new(0.0, 1.0),
+        color: Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(
+            (if ctx.theme.is_dark() { 0.14 } else { 0.28 }) * mute_mul,
+        ),
+    });
 
     if rect.width > 16.0 && !spec.title.is_empty() {
         let text_rect = Rect::new(

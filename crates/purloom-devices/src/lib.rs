@@ -1,4 +1,5 @@
 mod builtin;
+pub mod catalog;
 mod descriptor;
 mod effect;
 mod error;
@@ -17,6 +18,10 @@ mod spec;
 mod wire;
 
 pub use builtin::EffectModule;
+pub use catalog::{
+    all_factory_device_meta, factory_device_meta, factory_presets, resolve_preset_params,
+    FactoryCategory, FactoryDeviceMeta, FactoryPresetSummary,
+};
 pub use descriptor::{
     aggregate_voices, BoundaryPolicy, FeedbackDomain, FeedbackPair, ModTier, ModuleDescriptor,
     ModuleOrigin, ModuleVersionId, PortSchema, RateCapability, SignalDomain, SignalRate,

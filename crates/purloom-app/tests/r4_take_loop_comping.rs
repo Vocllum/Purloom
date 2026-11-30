@@ -308,26 +308,36 @@ fn flatten_comp_to_clips_materializes_crossfaded_clips_roundtrips_and_undoes_ato
         "unrelated track clip must be preserved"
     );
 
-    // Verify contiguous boundaries, frame-accurate source offsets, and internal seam fades.
+    // Verify true half-crossfade seam overlap, frame-accurate source offsets, and internal seam fades.
     let beat_frames = BAR_FRAMES / 4; // 24_000 frames per beat
+    let half_fade_ticks = crossfade_ticks / 2; // 24 ticks
+    let half_fade_frames = half_fade_ticks * (BAR_FRAMES / BAR_TICKS); // 600 frames
     let expected = [
-        (0, Tick(0), Tick(PPQ), 0, beat_frames, Tick(0), Tick(48)),
+        (
+            0,
+            Tick(0),
+            Tick(PPQ + half_fade_ticks),
+            0,
+            beat_frames + half_fade_frames,
+            Tick(0),
+            Tick(crossfade_ticks),
+        ),
         (
             1,
-            Tick(PPQ),
-            Tick(PPQ * 3),
-            BAR_FRAMES + beat_frames,
-            beat_frames * 2,
-            Tick(48),
-            Tick(48),
+            Tick(PPQ - half_fade_ticks),
+            Tick(PPQ * 3 + half_fade_ticks),
+            BAR_FRAMES + beat_frames - half_fade_frames,
+            beat_frames * 2 + half_fade_frames * 2,
+            Tick(crossfade_ticks),
+            Tick(crossfade_ticks),
         ),
         (
             2,
-            Tick(PPQ * 3),
+            Tick(PPQ * 3 - half_fade_ticks),
             Tick(PPQ * 4),
-            BAR_FRAMES * 2 + beat_frames * 3,
-            beat_frames,
-            Tick(48),
+            BAR_FRAMES * 2 + beat_frames * 3 - half_fade_frames,
+            beat_frames + half_fade_frames,
+            Tick(crossfade_ticks),
             Tick(0),
         ),
     ];

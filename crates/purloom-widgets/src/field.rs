@@ -1,13 +1,13 @@
 //! Recessed `I1 Well` scrub numeric fields, select chips, search inputs, clip colour swatches,
 //! and the 16-colour user-owned clip colour picker popover.
 
-use purloom_gfx::{Color, Command, Rect};
+use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{radius, type_scale, ClipHue, Palette, TextAlign, ThemeId};
 
 use crate::button::draw_checkbox;
 use crate::icons::{draw_icon, Icon};
 use crate::sheet::{draw_float_glass, draw_well, FloatGlassOptions};
-use crate::{emit_focus_ring, PaintCtx, WidgetState};
+use crate::{emit_focus_ring, press_rect, split_inline_pair, PaintCtx, WidgetState};
 
 /// Converts vertical pointer scrub distance (`dy_px`, dragging up is negative -> increases)
 /// into a stepped delta, with 0.1× precision when Shift is held.
@@ -85,42 +85,82 @@ pub fn draw_select_chip(ctx: &mut PaintCtx<'_>, rect: Rect, value: &str, state: 
     }
     let pal = ctx.palette;
     let r = radius::CONTROL;
-    let fill = if state.hovered || state.pressed {
+    let pressed = state.pressed && !state.disabled;
+    let draw_r = press_rect(rect, pressed);
+    let alpha_mul = if state.disabled { 0.45 } else { 1.0 };
+    let fill = if (state.hovered || pressed) && !state.disabled {
         pal.sheet_3
     } else {
         pal.well
     };
-    draw_well(rect, r, Some(fill), pal, ctx.cmds);
+    if state.disabled {
+        ctx.cmds.push(Command::RoundedRect {
+            rect: draw_r,
+            radii: [r; 4],
+            fill: fill.with_alpha(fill.a * alpha_mul),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        });
+        ctx.cmds.push(Command::Outline {
+            rect: draw_r,
+            radius: r,
+            width: 1.0,
+            color: pal.line.with_alpha(0.65 * alpha_mul),
+        });
+    } else {
+        draw_well(draw_r, r, Some(fill), pal, ctx.cmds);
+    }
+    if pressed {
+        ctx.cmds.push(Command::InnerShadow {
+            rect: draw_r,
+            radius: r,
+            blur: 2.0,
+            spread: 0.0,
+            offset: Point::new(0.0, 1.0),
+            color: pal.shade,
+        });
+    }
     if state.focused || state.active {
         ctx.cmds.push(Command::Outline {
-            rect,
+            rect: draw_r,
             radius: r,
             width: 1.25,
-            color: pal.select,
+            color: pal.select.with_alpha(pal.select.a * alpha_mul),
         });
     }
 
-    let chevron_s = 10.0;
-    let pad_x = 7.0;
-    let text_w = (rect.width - pad_x * 2.0 - chevron_s - 4.0).max(0.0);
-    let tr = Rect::new(rect.x + pad_x, rect.y, text_w, rect.height);
-    let fg = if state.disabled { pal.muted } else { pal.ink };
-    ctx.text.draw_label(
-        value,
-        &type_scale::SMALL_10_5,
-        tr,
-        TextAlign::Start,
-        fg,
+    let pad_x = if draw_r.width < 52.0 { 4.0 } else { 7.0 };
+    let chevron_s = if draw_r.width < 52.0 { 8.0 } else { 10.0 };
+    let text_w = (draw_r.width - pad_x * 2.0 - chevron_s - 3.0).max(0.0);
+    if text_w >= 10.0 {
+        let tr = Rect::new(draw_r.x + pad_x, draw_r.y, text_w, draw_r.height);
+        let fg = if state.disabled {
+            pal.muted.with_alpha(pal.muted.a * alpha_mul)
+        } else {
+            pal.ink
+        };
+        ctx.text.draw_label(
+            value,
+            &type_scale::SMALL_10_5,
+            tr,
+            TextAlign::Start,
+            fg,
+            ctx.cmds,
+        );
+    }
+
+    let cx = if draw_r.width >= pad_x * 2.0 + chevron_s {
+        draw_r.right() - pad_x - chevron_s
+    } else {
+        draw_r.center().x - chevron_s * 0.5
+    };
+    let cr = Rect::new(cx, draw_r.center().y - chevron_s * 0.5, chevron_s, chevron_s);
+    draw_icon(
+        Icon::Collapse,
+        cr,
+        pal.muted.with_alpha(pal.muted.a * alpha_mul),
         ctx.cmds,
     );
-
-    let cr = Rect::new(
-        rect.right() - pad_x - chevron_s,
-        rect.center().y - chevron_s * 0.5,
-        chevron_s,
-        chevron_s,
-    );
-    draw_icon(Icon::Collapse, cr, pal.muted, ctx.cmds);
 }
 
 /// Hit rects returned by [`draw_search_field`].
@@ -295,76 +335,93 @@ pub fn draw_color_picker_popover(
 
     let pal = ctx.palette;
     let pad = 12.0;
-    let header_r = Rect::new(rect.x + pad, rect.y + pad, rect.width - pad * 2.0, 18.0);
-    ctx.text.draw_label(
-        "Clip colour",
-        &type_scale::LABEL_12,
-        header_r,
-        TextAlign::Start,
-        pal.ink,
-        ctx.cmds,
+    let header_r = Rect::new(
+        rect.x + pad,
+        rect.y + pad,
+        (rect.width - pad * 2.0).max(0.0),
+        18.0,
     );
-    let default_btn = Rect::new(header_r.right() - 52.0, header_r.y, 52.0, header_r.height);
-    ctx.text.draw_label(
-        "Default",
-        &type_scale::SMALL_10_5,
-        default_btn,
-        TextAlign::End,
-        pal.muted,
-        ctx.cmds,
-    );
-
-    // 2 × 8 swatch grid
-    let grid_y = header_r.bottom() + 8.0;
-    let gap = 5.0;
-    let cell = (((rect.width - pad * 2.0) - gap * 7.0) / 8.0).clamp(14.0, 26.0);
-    for (idx, &col) in colors.iter().enumerate() {
-        let row = idx / 8;
-        let c = idx % 8;
-        let sr = Rect::new(
-            rect.x + pad + c as f32 * (cell + gap),
-            grid_y + row as f32 * (cell + gap),
-            cell,
-            cell,
+    let (title_r, default_btn) = split_inline_pair(header_r, 0.0, 4.0, 52.0, 44.0);
+    if title_r.width >= 10.0 {
+        ctx.text.draw_label(
+            "Clip colour",
+            &type_scale::LABEL_12,
+            title_r,
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
         );
-        swatches[idx] = (sr, col);
-        draw_color_swatch(
-            sr,
-            col,
-            color_close(col, current),
-            hovered_swatch == Some(idx),
-            pal,
+    }
+    if default_btn.width >= 10.0 {
+        ctx.text.draw_label(
+            "Default",
+            &type_scale::SMALL_10_5,
+            default_btn,
+            TextAlign::End,
+            pal.muted,
             ctx.cmds,
         );
     }
 
+    // 2 × 8 swatch grid
+    let grid_y = header_r.bottom() + 8.0;
+    let gap = 5.0;
+    let max_cell = ((rect.width - pad * 2.0 - gap * 7.0) / 8.0).max(0.0);
+    let cell = max_cell.min(26.0);
+    if cell >= 4.0 {
+        for (idx, &col) in colors.iter().enumerate() {
+            let row = idx / 8;
+            let c = idx % 8;
+            let sr = Rect::new(
+                rect.x + pad + c as f32 * (cell + gap),
+                grid_y + row as f32 * (cell + gap),
+                cell,
+                cell,
+            );
+            swatches[idx] = (sr, col);
+            draw_color_swatch(
+                sr,
+                col,
+                color_close(col, current),
+                hovered_swatch == Some(idx),
+                pal,
+                ctx.cmds,
+            );
+        }
+    }
+
     // Custom hex readout row
     let custom_y = grid_y + cell * 2.0 + gap + 10.0;
-    let chip_r = Rect::new(rect.x + pad, custom_y, rect.width - pad * 2.0, 24.0);
+    let chip_w = (rect.width - pad * 2.0).max(0.0);
+    let chip_r = Rect::new(rect.x + pad, custom_y, chip_w, 24.0);
     draw_well(chip_r, radius::CONTROL, None, pal, ctx.cmds);
-    let dot_r = Rect::new(chip_r.x + 6.0, chip_r.center().y - 6.0, 12.0, 12.0);
-    draw_color_swatch(dot_r, current, false, false, pal, ctx.cmds);
-    let hex_label = format!("Custom  {}", format_hex(current));
-    let hex_r = Rect::new(
-        dot_r.right() + 7.0,
-        chip_r.y,
-        (chip_r.right() - dot_r.right() - 12.0).max(0.0),
-        chip_r.height,
-    );
-    ctx.text.draw_label(
-        &hex_label,
-        &type_scale::MONO_10_5,
-        hex_r,
-        TextAlign::Start,
-        pal.sub,
-        ctx.cmds,
-    );
+    if chip_w >= 20.0 {
+        let dot_r = Rect::new(chip_r.x + 6.0, chip_r.center().y - 6.0, 12.0, 12.0);
+        draw_color_swatch(dot_r, current, false, false, pal, ctx.cmds);
+        let hex_label = format!("Custom  {}", format_hex(current));
+        let hex_r = Rect::new(
+            dot_r.right() + 7.0,
+            chip_r.y,
+            (chip_r.right() - dot_r.right() - 12.0).max(0.0),
+            chip_r.height,
+        );
+        if hex_r.width >= 10.0 {
+            ctx.text.draw_label(
+                &hex_label,
+                &type_scale::MONO_10_5,
+                hex_r,
+                TextAlign::Start,
+                pal.sub,
+                ctx.cmds,
+            );
+        }
+    }
 
     // Apply-to-track checkbox
     let check_r = Rect::new(
         rect.x + pad,
         chip_r.bottom() + 8.0,
-        rect.width - pad * 2.0,
+        chip_w,
         18.0,
     );
     draw_checkbox(
@@ -378,15 +435,22 @@ pub fn draw_color_picker_popover(
     // Subtle D31 caption
     let note_y = check_r.bottom() + 6.0;
     if note_y + 12.0 <= rect.bottom() - 6.0 {
-        let note_r = Rect::new(rect.x + pad, note_y, rect.width - pad * 2.0, 14.0);
-        ctx.text.draw_label(
-            "Same hue in every theme; tone adapts.",
-            &type_scale::CAPTION_10,
-            note_r,
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
+        let note_r = Rect::new(
+            rect.x + pad,
+            note_y,
+            (rect.width - pad * 2.0).max(0.0),
+            14.0,
         );
+        if note_r.width >= 10.0 {
+            ctx.text.draw_label(
+                "Same hue in every theme; tone adapts.",
+                &type_scale::CAPTION_10,
+                note_r,
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+        }
     }
 
     emit_focus_ring(rect, radius::FLOAT, false, pal, ctx.cmds);

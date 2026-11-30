@@ -74,6 +74,11 @@ pub enum CursorIcon {
     NotAllowed,
 }
 
+/// Canonical Fitts slop margin applied to small 12-18 px targets.
+pub const SMALL_TARGET_SLOP: f32 = 6.0;
+/// Maximum shortest-side size (logical px) considered a small Fitts target.
+pub const SMALL_TARGET_MAX_PX: f32 = 18.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HitRegion {
     pub id: WidgetId,
@@ -98,6 +103,11 @@ impl HitRegion {
         }
     }
 
+    /// Convenience builder for small 12-18 px targets with [`SMALL_TARGET_SLOP`] (6.0 px).
+    pub fn small_target(id: WidgetId, rect: Rect, sense: Sense) -> Self {
+        Self::new(id, rect, sense).slop(SMALL_TARGET_SLOP)
+    }
+
     pub fn layer(mut self, layer: ZLayer) -> Self {
         self.layer = layer;
         self
@@ -110,6 +120,14 @@ impl HitRegion {
 
     pub fn slop(mut self, slop: f32) -> Self {
         self.slop = slop.max(0.0);
+        self
+    }
+
+    /// Applies at least [`SMALL_TARGET_SLOP`] when either dimension is `<= SMALL_TARGET_MAX_PX`.
+    pub fn auto_slop(mut self) -> Self {
+        if self.rect.width.min(self.rect.height) <= SMALL_TARGET_MAX_PX {
+            self.slop = self.slop.max(SMALL_TARGET_SLOP);
+        }
         self
     }
 }

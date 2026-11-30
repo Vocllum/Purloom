@@ -1,9 +1,11 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use purloom_core::{
-    ClipId, ClipMixProps, ClipWarpSpec, Command, DeviceId, Meter, NoteExpression, NoteId,
-    SegmentCurve, SurfaceDef, Target, Tick, TrackId,
+    ClipId, ClipMixProps, ClipWarpSpec, Command, CompSettings, DeviceId, ExprBreakpoint,
+    KeySignatureSpec, Meter, Note, NoteExpression, NoteId, ProjectStudioFlags, SegmentCurve,
+    SurfaceDef, Target, Tick, TrackId, TrackUiMeta,
 };
 use purloom_engine::{
     HostedPluginMonitor, HostedPluginSlot, PluginDescriptor, PluginError, PluginHostBackend,
@@ -11,8 +13,48 @@ use purloom_engine::{
     WorkerGeneration, WorkerPluginSpec, WorkerSupervisorBackend, MAX_DAG_WORKERS,
 };
 
-use super::{HostedPluginRecord, Studio};
+use super::{
+    refused, AutomationTarget, HostedPluginRecord, RecordingInputChoices, Studio,
+};
+use crate::audio::DeviceListing;
 use crate::editor::Applied;
+use crate::playback::PlaybackState;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioEngineSummary {
+    pub driver_state: PlaybackState,
+    pub sample_rate: u32,
+    pub preferred_sample_rate: u32,
+    pub buffer_frames: Option<u32>,
+    pub latency_ms: f32,
+    pub cpu_pct: f32,
+    pub dag_workers: usize,
+    pub muted: bool,
+    pub deadline_misses: u64,
+    pub late_callbacks: u64,
+    pub max_callback_ns: u64,
+    pub output_devices: DeviceListing,
+    pub input_choices: RecordingInputChoices,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NoteExprField {
+    Velocity(u8),
+    ReleaseVelocity(u8),
+    Chance(f32),
+    GainDb(f32),
+    Pan(f32),
+    Timbre(f32),
+    Pressure(f32),
+    PitchBendCents(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteExprEnvelopeKind {
+    Pitch,
+    Pressure,
+    Timbre,
+}
 
 impl Studio {
     pub fn clip_mix_props(&self, clip: ClipId) -> ClipMixProps {
@@ -238,6 +280,400 @@ impl Studio {
         self.audio()
             .filter(|status| status.playing)
             .map_or_else(|| self.editor.play_start(), |status| status.position)
+    }
+
+    pub fn studio_flags(&self) -> ProjectStudioFlags {
+        if !self.is_open() {
+            return ProjectStudioFlags::default();
+        }
+        self.project.studio_flags().clone()
+    }
+
+    pub fn metronome_enabled(&self) -> bool {
+        self.is_open() && self.project.studio_flags().metronome_enabled
+    }
+
+    pub fn set_metronome_enabled(&mut self, enabled: bool) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let mut flags = self.project.studio_flags().clone();
+        if flags.metronome_enabled == enabled {
+            return Applied::default();
+        }
+        flags.metronome_enabled = enabled;
+        self.commit(Command::SetProjectStudioFlags { flags })
+    }
+
+    pub fn automation_write_enabled(&self) -> bool {
+        self.is_open() && self.project.studio_flags().automation_write_enabled
+    }
+
+    pub fn set_automation_write_enabled(&mut self, enabled: bool) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let mut flags = self.project.studio_flags().clone();
+        if flags.automation_write_enabled == enabled {
+            return Applied::default();
+        }
+        flags.automation_write_enabled = enabled;
+        self.commit(Command::SetProjectStudioFlags { flags })
+    }
+
+    pub fn groove_pct(&self) -> u32 {
+        if !self.is_open() {
+            return 0;
+        }
+        self.project.studio_flags().groove_pct
+    }
+
+    pub fn set_groove_pct(&mut self, pct: u32) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let clamped = pct.min(100);
+        let mut flags = self.project.studio_flags().clone();
+        if flags.groove_pct == clamped {
+            return Applied::default();
+        }
+        flags.groove_pct = clamped;
+        self.commit(Command::SetProjectStudioFlags { flags })
+    }
+
+    pub fn key_signature(&self) -> Option<KeySignatureSpec> {
+        if !self.is_open() {
+            return None;
+        }
+        self.project.studio_flags().key_signature
+    }
+
+    pub fn set_key_signature(&mut self, key: Option<KeySignatureSpec>) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let mut flags = self.project.studio_flags().clone();
+        if flags.key_signature == key {
+            return Applied::default();
+        }
+        flags.key_signature = key;
+        self.commit(Command::SetProjectStudioFlags { flags })
+    }
+
+    pub fn snap_and_grid_labels(&self) -> (Option<&str>, Option<&str>) {
+        if !self.is_open() {
+            return (None, None);
+        }
+        let flags = self.project.studio_flags();
+        (
+            flags.snap_division.as_deref(),
+            flags.grid_division.as_deref(),
+        )
+    }
+
+    pub fn set_snap_and_grid_labels(
+        &mut self,
+        snap: Option<String>,
+        grid: Option<String>,
+    ) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let mut flags = self.project.studio_flags().clone();
+        if flags.snap_division == snap && flags.grid_division == grid {
+            return Applied::default();
+        }
+        flags.snap_division = snap;
+        flags.grid_division = grid;
+        self.commit(Command::SetProjectStudioFlags { flags })
+    }
+
+    pub fn comp_settings(&self) -> CompSettings {
+        if !self.is_open() {
+            return CompSettings::default();
+        }
+        self.project.studio_flags().comp_settings
+    }
+
+    pub fn set_comp_settings(&mut self, settings: CompSettings) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let mut flags = self.project.studio_flags().clone();
+        let sanitized = settings.sanitized();
+        if flags.comp_settings == sanitized {
+            return Applied::default();
+        }
+        flags.comp_settings = sanitized;
+        self.commit(Command::SetProjectStudioFlags { flags })
+    }
+
+    pub fn track_ui_meta(&self, track: TrackId) -> TrackUiMeta {
+        if !self.is_open() {
+            return TrackUiMeta::default();
+        }
+        self.project
+            .track_ui_meta(track)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_track_hue(
+        &mut self,
+        track: TrackId,
+        hue_index: Option<u8>,
+        custom_color: Option<[u8; 4]>,
+    ) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let mut meta = self.track_ui_meta(track);
+        meta.hue_index = hue_index;
+        meta.custom_color = custom_color;
+        self.commit(Command::SetTrackUiMeta {
+            track,
+            meta: if meta.is_default() { None } else { Some(meta) },
+        })
+    }
+
+    pub fn set_track_folded(&mut self, track: TrackId, folded: bool) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let mut meta = self.track_ui_meta(track);
+        if meta.folded == folded {
+            return Applied::default();
+        }
+        meta.folded = folded;
+        self.commit(Command::SetTrackUiMeta {
+            track,
+            meta: if meta.is_default() { None } else { Some(meta) },
+        })
+    }
+
+    pub fn set_track_automation_open(&mut self, track: TrackId, open: bool) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let mut meta = self.track_ui_meta(track);
+        if meta.automation_open == open {
+            return Applied::default();
+        }
+        meta.automation_open = open;
+        self.commit(Command::SetTrackUiMeta {
+            track,
+            meta: if meta.is_default() { None } else { Some(meta) },
+        })
+    }
+
+    pub fn set_track_automation_target(
+        &mut self,
+        track: TrackId,
+        target: Option<Target>,
+    ) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let mut meta = self.track_ui_meta(track);
+        if meta.active_automation_target == target {
+            return Applied::default();
+        }
+        meta.active_automation_target = target;
+        self.commit(Command::SetTrackUiMeta {
+            track,
+            meta: if meta.is_default() { None } else { Some(meta) },
+        })
+    }
+
+    pub fn track_automation_targets(&self, track: TrackId) -> Vec<AutomationTarget> {
+        if !self.is_open() {
+            return Vec::new();
+        }
+        self.automation_targets(track)
+    }
+
+    pub fn clip_color(&self, clip: ClipId) -> Option<[u8; 4]> {
+        if !self.is_open() {
+            return None;
+        }
+        self.project.clip_color(clip)
+    }
+
+    pub fn set_clip_color(&mut self, clip: ClipId, color: Option<[u8; 4]>) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        self.commit(Command::SetClipColor { clip, color })
+    }
+
+    pub fn audio_engine_summary(&mut self) -> AudioEngineSummary {
+        let preferred_sample_rate = if self.is_open() {
+            self.project.preferred_sample_rate()
+        } else {
+            48_000
+        };
+        let status = self.audio().cloned();
+        let output_devices = crate::audio::enumerate_output_devices();
+        let input_choices = self.recording_input_choices();
+        let (
+            driver_state,
+            sample_rate,
+            buffer_frames,
+            latency_ms,
+            cpu_pct,
+            muted,
+            deadline_misses,
+            late_callbacks,
+            max_callback_ns,
+        ) = match status {
+            Some(status) => (
+                status.state,
+                status.rate.unwrap_or(preferred_sample_rate),
+                status.buffer_frames,
+                status.latency_ms,
+                status.cpu_pct,
+                status.muted,
+                status.deadline_misses,
+                status.late_callbacks,
+                status.max_callback_ns,
+            ),
+            None => (
+                PlaybackState::Unavailable,
+                preferred_sample_rate,
+                None,
+                0.0,
+                0.0,
+                false,
+                0,
+                0,
+                0,
+            ),
+        };
+        AudioEngineSummary {
+            driver_state,
+            sample_rate,
+            preferred_sample_rate,
+            buffer_frames,
+            latency_ms,
+            cpu_pct,
+            dag_workers: self.dag_workers,
+            muted,
+            deadline_misses,
+            late_callbacks,
+            max_callback_ns,
+            output_devices,
+            input_choices,
+        }
+    }
+
+    pub fn set_notes_expression_field(
+        &mut self,
+        clip: ClipId,
+        notes: &[NoteId],
+        field: NoteExprField,
+    ) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let Some(note_clip) = self.project.note_clip(clip) else {
+            return Applied::failed(&purloom_core::Error::MissingNoteClip(clip));
+        };
+        if notes.is_empty() {
+            return Applied::default();
+        }
+        let wanted: BTreeSet<NoteId> = notes.iter().copied().collect();
+        if let NoteExprField::Velocity(vel) = field {
+            let clamped = vel.clamp(1, purloom_core::MAX_NOTE_VELOCITY);
+            let edited: Vec<Note> = note_clip
+                .notes()
+                .iter()
+                .filter(|note| wanted.contains(&note.id))
+                .map(|note| Note {
+                    velocity: clamped,
+                    ..*note
+                })
+                .collect();
+            if edited.is_empty() {
+                return Applied::default();
+            }
+            return self.commit(Command::EditNotes {
+                clip,
+                notes: edited,
+            });
+        }
+        let mut commands = Vec::new();
+        for note in note_clip.notes() {
+            if !wanted.contains(&note.id) {
+                continue;
+            }
+            let mut expr = self.note_expression(note.id);
+            match field {
+                NoteExprField::Velocity(_) => unreachable!(),
+                NoteExprField::ReleaseVelocity(rv) => expr.release_velocity = rv,
+                NoteExprField::Chance(c) => expr.chance = c,
+                NoteExprField::GainDb(db) => expr.gain_db = db,
+                NoteExprField::Pan(pan) => expr.pan = pan,
+                NoteExprField::Timbre(t) => expr.timbre = t,
+                NoteExprField::Pressure(p) => expr.pressure = p,
+                NoteExprField::PitchBendCents(cents) => expr.pitch_bend_cents = cents,
+            }
+            let sanitized = expr.sanitized();
+            let expression = (!sanitized.is_default()).then_some(sanitized);
+            commands.push(Command::SetNoteExpression {
+                note: note.id,
+                expression,
+            });
+        }
+        if commands.is_empty() {
+            return Applied::default();
+        }
+        if commands.len() == 1 {
+            self.commit(commands.remove(0))
+        } else {
+            self.commit(Command::Batch(commands))
+        }
+    }
+
+    pub fn set_note_expression_envelope(
+        &mut self,
+        note: NoteId,
+        kind: NoteExprEnvelopeKind,
+        points: Vec<ExprBreakpoint>,
+    ) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        if !self
+            .project
+            .note_clips()
+            .values()
+            .any(|clip| clip.notes().iter().any(|candidate| candidate.id == note))
+        {
+            return Applied::failed(&purloom_core::Error::MissingNote(note));
+        }
+        let mut expr = self.note_expression(note);
+        match kind {
+            NoteExprEnvelopeKind::Pitch => expr.pitch_envelope = points,
+            NoteExprEnvelopeKind::Pressure => expr.pressure_envelope = points,
+            NoteExprEnvelopeKind::Timbre => expr.timbre_envelope = points,
+        }
+        let sanitized = expr.sanitized();
+        let expression = (!sanitized.is_default()).then_some(sanitized);
+        self.commit(Command::SetNoteExpression { note, expression })
+    }
+
+    pub fn clip_note_expressions(&self, clip: ClipId) -> Vec<(Note, NoteExpression)> {
+        if !self.is_open() {
+            return Vec::new();
+        }
+        let Some(note_clip) = self.project.note_clip(clip) else {
+            return Vec::new();
+        };
+        note_clip
+            .notes()
+            .iter()
+            .map(|note| (*note, self.note_expression(note.id)))
+            .collect()
     }
 }
 

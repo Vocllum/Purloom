@@ -221,7 +221,18 @@ impl Edit {
                             .sum::<usize>()
                 })
             }
+            Self::SetProjectStudioFlags { flags } => {
+                flags.snap_division.as_ref().map_or(0, String::len)
+                    + flags.grid_division.as_ref().map_or(0, String::len)
+            }
+            Self::SetTrackUiMeta { meta, .. } => meta
+                .as_ref()
+                .and_then(|m| m.active_automation_target.as_ref())
+                .map_or(0, target_bytes),
             Self::SetClipMixProps { .. }
+            | Self::SetTakeLaneSourceClip { .. }
+            | Self::SetTrackIo { .. }
+            | Self::SetClipColor { .. }
             | Self::RemoveLane { .. }
             | Self::RemoveNoteClip { .. }
             | Self::MoveNoteClip { .. }

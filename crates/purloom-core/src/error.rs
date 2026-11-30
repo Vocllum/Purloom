@@ -77,6 +77,8 @@ pub enum InvariantViolation {
     WarpPinOrder,
     SurfaceDef,
     SurfaceOverlap,
+    StudioState,
+    TrackIo,
 }
 
 #[derive(Debug)]

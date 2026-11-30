@@ -38,6 +38,11 @@ fn chinese_ui_strings_have_no_missing_glyphs() {
         assert_eq!(shaped.missing_glyphs, 0, "tofu in {s}");
         assert!(shaped.width > 10.0, "{s} has no advance");
     }
+    for &ui in crate::i18n::UiStr::ALL {
+        let zh = ui.zh();
+        let shaped = e.shape_line(zh, &type_scale::LABEL_12, None);
+        assert_eq!(shaped.missing_glyphs, 0, "tofu in UiStr::{ui:?} ({zh})");
+    }
     let mixed = e.shape_line("Ladder 24 › 截止 2.40 kHz", &type_scale::BODY_12, None);
     assert_eq!(mixed.missing_glyphs, 0);
 }
@@ -79,4 +84,32 @@ fn truncation_inserts_ellipsis_within_width() {
     let fits = e.shape_line("Kick", &type_scale::LABEL_12, Some(200.0));
     assert!(!fits.truncated);
     assert_eq!(&*fits.text, "Kick");
+
+    let empty_neg = e.shape_line("", &type_scale::LABEL_12, Some(-10.0));
+    assert!(!empty_neg.truncated);
+    assert_eq!(&*empty_neg.text, "");
+}
+
+#[test]
+fn shape_cache_returns_same_arc_and_evicts_lru_without_cliff() {
+    let mut e = TextEngine::bundled_only();
+    let a1 = e.shape_line("Hot entry", &type_scale::LABEL_12, None);
+    let a2 = e.shape_line("Hot entry", &type_scale::LABEL_12, None);
+    assert!(Arc::ptr_eq(&a1, &a2), "cache hit must share Arc");
+
+    // Fill past SHAPE_CACHE_LIMIT while periodically touching "Hot entry".
+    for i in 0..(SHAPE_CACHE_LIMIT + 128) {
+        if i % 64 == 0 {
+            let hot = e.shape_line("Hot entry", &type_scale::LABEL_12, None);
+            assert!(Arc::ptr_eq(&a1, &hot));
+        }
+        let s = format!("Cold_{i}");
+        e.shape_line(&s, &type_scale::LABEL_12, None);
+    }
+    assert_eq!(e.shaped.len(), SHAPE_CACHE_LIMIT);
+    let hot_after = e.shape_line("Hot entry", &type_scale::LABEL_12, None);
+    assert!(
+        Arc::ptr_eq(&a1, &hot_after),
+        "recently used hot entry must survive LRU eviction"
+    );
 }

@@ -149,6 +149,8 @@ pub fn draw_eq_curve(
     });
 
     if spec.show_freq_grid {
+        let show_labels = rect.width >= 96.0;
+        let mut last_label_right = f32::NEG_INFINITY;
         for &(hz, label) in &[(100.0, "100"), (1_000.0, "1k"), (10_000.0, "10k")] {
             let x = plot.x + freq_hz_to_norm(hz) * plot.width;
             ctx.cmds.push(Command::Line {
@@ -157,15 +159,39 @@ pub fn draw_eq_curve(
                 width: 0.75,
                 color: pal.line.with_alpha(0.45),
             });
-            let lr = Rect::new(x + 3.0, rect.bottom() - 14.0, 28.0, 12.0);
-            ctx.text.draw_label(
-                label,
-                &type_scale::CAPTION_10,
-                lr,
-                TextAlign::Start,
-                pal.muted,
-                ctx.cmds,
-            );
+            if show_labels {
+                let tw = ctx.text.measure(label, &type_scale::CAPTION_10).0;
+                let (lr, align, actual_left, actual_right) = if x + 26.0 > plot.right() {
+                    let lr = Rect::new((x - 27.0).max(plot.x), rect.bottom() - 14.0, 24.0, 12.0);
+                    let right = lr.right();
+                    let left = (right - tw).max(lr.x);
+                    (lr, TextAlign::End, left, right)
+                } else {
+                    let lr = Rect::new(
+                        x + 3.0,
+                        rect.bottom() - 14.0,
+                        (plot.right() - (x + 3.0)).clamp(0.0, 28.0),
+                        12.0,
+                    );
+                    let left = lr.x;
+                    let right = (left + tw).min(lr.right());
+                    (lr, TextAlign::Start, left, right)
+                };
+                if lr.width >= tw
+                    && actual_left >= last_label_right + 3.0
+                    && actual_right <= plot.right() + 0.01
+                {
+                    ctx.text.draw_label(
+                        label,
+                        &type_scale::CAPTION_10,
+                        lr,
+                        align,
+                        pal.muted,
+                        ctx.cmds,
+                    );
+                    last_label_right = actual_right;
+                }
+            }
         }
     }
 

@@ -1,14 +1,24 @@
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use purloom_core::{
-    AssetId, AssetStatus, Command, DeviceId, ModuleKind, PortDir, PortDomain, SuiteDef, Tick,
-    TrackId, SUITE_KIND,
+    AssetId, AssetStatus, Command, DeviceId, ModuleKind, NewNote, ParamKey, PortDir, PortDomain,
+    SuiteDef, Tick, TrackId, MAX_TIME, SUITE_KIND,
 };
-use purloom_devices::ModuleDescription;
+use purloom_devices::{
+    all_factory_device_meta, factory_device_meta, factory_presets, resolve_preset_params,
+    FactoryCategory, ModuleDescription,
+};
 use purloom_engine::factory_definitions;
 
-use super::{refused, Studio};
+use super::interchange::import_project_smf;
+use super::library::{
+    read_and_validate_preset_file, DevicePreset, LibraryCategory, LibraryError, LibrarySource,
+    RefreshStats,
+};
+use super::{refused, Input, Studio};
 use crate::editor::Applied;
+use crate::lifecycle::ImportDestination;
 use crate::workbench::{asset_name, display_text};
 
 pub(super) use crate::device_params::registry;
@@ -25,6 +35,39 @@ pub struct BrowserEntry {
     pub id: BrowserId,
     pub name: String,
     pub detail: String,
+    pub status: Option<AssetStatus>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CatalogCategory {
+    All,
+    Instruments,
+    Effects,
+    Modulators,
+    Presets,
+    Samples,
+    Files,
+    Midi,
+    ProjectAssets,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CatalogEntryId {
+    FactoryDevice { kind: String, version: u32 },
+    FactoryPreset { device_kind: String, preset_name: String },
+    UserPreset { path: PathBuf, device_kind: String },
+    SampleFile(PathBuf),
+    MidiFile(PathBuf),
+    ProjectFile(PathBuf),
+    ProjectAsset(AssetId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogEntry {
+    pub id: CatalogEntryId,
+    pub name: String,
+    pub category: CatalogCategory,
+    pub subtitle: String,
     pub status: Option<AssetStatus>,
 }
 
@@ -265,6 +308,407 @@ impl Studio {
                 inner: None,
             }),
             Err(error) => Applied::failed(&error),
+        }
+    }
+
+    pub(super) fn seed_library_roots(&mut self) {
+        if let Some(folder) = self.folder.clone() {
+            for sub in ["Presets", "media"] {
+                let path = folder.join(sub);
+                if path.is_dir() {
+                    self.library.add_root(path);
+                }
+            }
+            self.library.refresh();
+        }
+    }
+
+    pub fn add_library_root(&mut self, root: impl Into<PathBuf>) -> RefreshStats {
+        self.library.add_root(root);
+        self.library.refresh()
+    }
+
+    pub fn refresh_library(&mut self) -> RefreshStats {
+        self.library.refresh()
+    }
+
+    pub fn catalog_entries(&self, query: &str, category: CatalogCategory) -> Vec<CatalogEntry> {
+        let q = query.trim().to_lowercase();
+        let matches = |a: &str, b: &str| {
+            q.is_empty() || a.to_lowercase().contains(&q) || b.to_lowercase().contains(&q)
+        };
+        let mut out = Vec::new();
+
+        let include_devices = matches!(
+            category,
+            CatalogCategory::All
+                | CatalogCategory::Instruments
+                | CatalogCategory::Effects
+                | CatalogCategory::Modulators
+        );
+        if include_devices {
+            for meta in all_factory_device_meta() {
+                let entry_cat = match meta.category {
+                    FactoryCategory::Instrument => CatalogCategory::Instruments,
+                    FactoryCategory::Effect => CatalogCategory::Effects,
+                    FactoryCategory::Modulator | FactoryCategory::Utility => {
+                        CatalogCategory::Modulators
+                    }
+                };
+                if category != CatalogCategory::All && entry_cat != category {
+                    continue;
+                }
+                if matches(meta.name, meta.kind) || matches(meta.subtitle, meta.short_tag) {
+                    out.push(CatalogEntry {
+                        id: CatalogEntryId::FactoryDevice {
+                            kind: meta.kind.to_owned(),
+                            version: meta.version,
+                        },
+                        name: meta.name.to_owned(),
+                        category: entry_cat,
+                        subtitle: meta.subtitle.to_owned(),
+                        status: None,
+                    });
+                }
+            }
+        }
+
+        if matches!(category, CatalogCategory::All | CatalogCategory::Presets) {
+            for meta in all_factory_device_meta() {
+                for preset in factory_presets(meta.kind) {
+                    if matches(&preset.name, meta.name) || matches(&preset.name, meta.kind) {
+                        out.push(CatalogEntry {
+                            id: CatalogEntryId::FactoryPreset {
+                                device_kind: meta.kind.to_owned(),
+                                preset_name: preset.name,
+                            },
+                            name: String::new(),
+                            category: CatalogCategory::Presets,
+                            subtitle: format!("{} · Factory", meta.name),
+                            status: None,
+                        });
+                        if let Some(last) = out.last_mut() {
+                            if let CatalogEntryId::FactoryPreset { preset_name, .. } = &last.id {
+                                last.name = preset_name.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            for entry in self.library.search(query, LibraryCategory::Presets) {
+                if let LibrarySource::UserPreset(path) = entry.source {
+                    let device_kind = std::fs::read(&path)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<DevicePreset>(&bytes).ok())
+                        .map(|p| p.device_kind)
+                        .unwrap_or_default();
+                    let dev_name = factory_device_meta(&device_kind)
+                        .map(|m| m.name.to_owned())
+                        .unwrap_or_else(|| display_text(&device_kind));
+                    out.push(CatalogEntry {
+                        id: CatalogEntryId::UserPreset { path, device_kind },
+                        name: entry.display_name,
+                        category: CatalogCategory::Presets,
+                        subtitle: if dev_name.is_empty() {
+                            "User Preset".to_owned()
+                        } else {
+                            format!("{dev_name} · User")
+                        },
+                        status: None,
+                    });
+                }
+            }
+        }
+
+        if matches!(category, CatalogCategory::All | CatalogCategory::Samples) {
+            for entry in self.library.search(query, LibraryCategory::Samples) {
+                if let LibrarySource::LocalFile(path) = entry.source {
+                    out.push(CatalogEntry {
+                        id: CatalogEntryId::SampleFile(path.clone()),
+                        name: entry.display_name,
+                        category: CatalogCategory::Samples,
+                        subtitle: path.display().to_string(),
+                        status: None,
+                    });
+                }
+            }
+        }
+
+        if matches!(
+            category,
+            CatalogCategory::All | CatalogCategory::Midi | CatalogCategory::Files
+        ) {
+            for entry in self.library.search(query, LibraryCategory::Midi) {
+                if let LibrarySource::LocalFile(path) = entry.source {
+                    out.push(CatalogEntry {
+                        id: CatalogEntryId::MidiFile(path.clone()),
+                        name: entry.display_name,
+                        category: CatalogCategory::Midi,
+                        subtitle: path.display().to_string(),
+                        status: None,
+                    });
+                }
+            }
+        }
+
+        if matches!(category, CatalogCategory::All | CatalogCategory::Files) {
+            for entry in self.library.search(query, LibraryCategory::Projects) {
+                if let LibrarySource::LocalFile(path) = entry.source {
+                    out.push(CatalogEntry {
+                        id: CatalogEntryId::ProjectFile(path.clone()),
+                        name: entry.display_name,
+                        category: CatalogCategory::Files,
+                        subtitle: path.display().to_string(),
+                        status: None,
+                    });
+                }
+            }
+        }
+
+        if matches!(
+            category,
+            CatalogCategory::All | CatalogCategory::ProjectAssets | CatalogCategory::Files
+        ) {
+            for asset in self.project.assets().values() {
+                let name = asset_name(&asset.rel_path);
+                if matches(&name, &asset.rel_path) {
+                    out.push(CatalogEntry {
+                        id: CatalogEntryId::ProjectAsset(asset.id),
+                        name,
+                        category: CatalogCategory::ProjectAssets,
+                        subtitle: display_text(&asset.rel_path),
+                        status: self.statuses.get(&asset.id).cloned(),
+                    });
+                }
+            }
+        }
+
+        out
+    }
+
+    fn insert_device_with_preset_params(
+        &mut self,
+        track: TrackId,
+        position: usize,
+        device_kind: &str,
+        preset_name: String,
+        params: std::collections::BTreeMap<String, f32>,
+    ) -> Applied {
+        let predicted_dev = DeviceId(self.project.next_id());
+        let mut commands = Vec::with_capacity(1 + params.len());
+
+        if let Some(result) = purloom_engine::factory_def(device_kind, 1) {
+            let def = match result {
+                Ok(def) => def,
+                Err(error) => return Applied::failed(&error),
+            };
+            let module_kind = match ModuleKind::new(SUITE_KIND) {
+                Ok(kind) => kind,
+                Err(error) => return Applied::failed(&error),
+            };
+            for (key_str, &val) in &params {
+                if !def.suite.0.exposed.iter().any(|e| e.key.as_str() == key_str) {
+                    return Applied::failed(&LibraryError::UnknownParameter {
+                        device_kind: device_kind.to_owned(),
+                        key: key_str.clone(),
+                    });
+                }
+                if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+                    return Applied::failed(&LibraryError::InvalidParameterValue {
+                        key: key_str.clone(),
+                        value: val,
+                    });
+                }
+            }
+            commands.push(Command::AddSuiteDevice {
+                track,
+                position,
+                kind: module_kind,
+                module_version: def.suite_version,
+                params: Default::default(),
+                inner: def.suite,
+            });
+        } else if let Some(desc) = self.graph_module(device_kind, 1) {
+            let module_kind = match ModuleKind::new(desc.kind) {
+                Ok(kind) => kind,
+                Err(error) => return Applied::failed(&error),
+            };
+            for (key_str, &val) in &params {
+                if desc.params.get(key_str).is_none() {
+                    return Applied::failed(&LibraryError::UnknownParameter {
+                        device_kind: device_kind.to_owned(),
+                        key: key_str.clone(),
+                    });
+                }
+                if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+                    return Applied::failed(&LibraryError::InvalidParameterValue {
+                        key: key_str.clone(),
+                        value: val,
+                    });
+                }
+            }
+            commands.push(Command::AddDevice {
+                track,
+                position,
+                kind: module_kind,
+                module_version: desc.version,
+                enabled: true,
+                params: Default::default(),
+            });
+        } else {
+            return Applied::failed(&format_args!("unknown factory device {device_kind}"));
+        }
+
+        for (key_str, raw_val) in params {
+            let key = match ParamKey::new(key_str.as_str()) {
+                Ok(key) => key,
+                Err(_) => return Applied::failed(&LibraryError::InvalidParameterKey(key_str)),
+            };
+            let normalized = if raw_val == 0.0 { 0.0 } else { raw_val };
+            commands.push(Command::SetDeviceParam {
+                id: predicted_dev,
+                key,
+                value: f64::from(normalized),
+            });
+        }
+
+        let applied = if commands.len() == 1 {
+            self.commit(commands.remove(0))
+        } else {
+            self.commit(Command::Batch(commands))
+        };
+        if applied.changed {
+            self.active_device_presets
+                .insert(predicted_dev, preset_name);
+        }
+        applied
+    }
+
+    pub fn insert_catalog_entry(
+        &mut self,
+        id: &CatalogEntryId,
+        track: TrackId,
+        start: Tick,
+    ) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let Some(owner) = self.project.track(track) else {
+            return Applied::failed(&purloom_core::Error::MissingTrack(track));
+        };
+        let dev_count = owner.devices.len();
+        match id {
+            CatalogEntryId::FactoryDevice { kind, .. } => {
+                self.insert_factory_device(kind, track, Some(dev_count))
+            }
+            CatalogEntryId::FactoryPreset {
+                device_kind,
+                preset_name,
+            } => {
+                let values = resolve_preset_params(device_kind, preset_name).or_else(|| {
+                    let def = purloom_engine::factory_def(device_kind, 1)?.ok()?;
+                    let found = def
+                        .suite
+                        .0
+                        .presets
+                        .iter()
+                        .find(|p| p.name == *preset_name)?;
+                    Some(
+                        found
+                            .values
+                            .iter()
+                            .map(|(k, &v)| (k.as_str().to_owned(), v as f32))
+                            .collect(),
+                    )
+                });
+                let Some(params) = values else {
+                    return Applied::failed(&format_args!(
+                        "factory preset '{}' not found for '{}'",
+                        preset_name, device_kind
+                    ));
+                };
+                self.insert_device_with_preset_params(
+                    track,
+                    dev_count,
+                    device_kind,
+                    preset_name.clone(),
+                    params,
+                )
+            }
+            CatalogEntryId::UserPreset { path, device_kind } => {
+                let preset = match read_and_validate_preset_file(path) {
+                    Ok(preset) => preset,
+                    Err(err) => return Applied::failed(&err),
+                };
+                if !device_kind.trim().is_empty() && preset.device_kind != *device_kind {
+                    return Applied::failed(&LibraryError::DeviceKindMismatch {
+                        expected: device_kind.clone(),
+                        actual: preset.device_kind,
+                    });
+                }
+                self.insert_device_with_preset_params(
+                    track,
+                    dev_count,
+                    &preset.device_kind.clone(),
+                    preset.name,
+                    preset.params,
+                )
+            }
+            CatalogEntryId::ProjectAsset(asset_id) => {
+                let Some(asset) = self.project.assets().get(asset_id) else {
+                    return Applied::failed(&purloom_core::Error::MissingAsset(*asset_id));
+                };
+                self.commit(Command::AddClip {
+                    track,
+                    asset: *asset_id,
+                    start,
+                    source_offset: 0,
+                    source_frames: asset.frames,
+                })
+            }
+            CatalogEntryId::SampleFile(path) => self.feed(Input::ImportTo {
+                destination: ImportDestination::Arrangement,
+                files: vec![path.clone()],
+            }),
+            CatalogEntryId::ProjectFile(_) => {
+                Applied::failed(&"opening project files from catalog is not supported on a track")
+            }
+            CatalogEntryId::MidiFile(path) => match import_project_smf(path, &Default::default()) {
+                Ok((imported, _)) => {
+                    let notes: Vec<NewNote> = imported
+                        .note_clips()
+                        .values()
+                        .flat_map(|nc| {
+                            nc.notes().iter().map(|n| NewNote {
+                                start: Tick(n.start.0.saturating_add(nc.start.0).clamp(0, MAX_TIME)),
+                                length: n.length,
+                                key: n.key,
+                                velocity: n.velocity,
+                            })
+                        })
+                        .collect();
+                    let length = notes
+                        .iter()
+                        .map(|n| n.start.0.saturating_add(n.length.0))
+                        .max()
+                        .unwrap_or(3_840)
+                        .clamp(1, MAX_TIME);
+                    let clip_id = purloom_core::ClipId(self.project.next_id());
+                    let mut cmds = vec![Command::AddNoteClip {
+                        track,
+                        start,
+                        length: Tick(length),
+                    }];
+                    if !notes.is_empty() {
+                        cmds.push(Command::AddNotes {
+                            clip: clip_id,
+                            notes,
+                        });
+                    }
+                    self.commit(Command::Batch(cmds))
+                }
+                Err(err) => Applied::failed(&err),
+            },
         }
     }
 }

@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::model::{within_cap, Device};
 use crate::{
     ClipId, DeviceId, Error, InvariantViolation, LaneId, LauncherClip, NoteId, Panel, PanelId,
-    ParamKey, Project, Result, Shape, Target, Tick, MAX_CLIPS, MAX_LANES, MAX_NOTES_PER_PROJECT,
-    MAX_NOTE_VELOCITY, MAX_TIME,
+    ParamKey, Project, Result, Shape, Target, Tick, TrackId, MAX_CLIPS, MAX_LANES,
+    MAX_NOTES_PER_PROJECT, MAX_NOTE_VELOCITY, MAX_TIME, MAX_TRACKS,
 };
 
 pub const CLIP_GAIN_MIN_DB: f32 = -60.0;
@@ -662,7 +662,242 @@ impl SurfaceDef {
     }
 }
 
-/// Companion R3 production metadata container attached to `Project`.
+pub const MAX_STUDIO_LABEL_BYTES: usize = 64;
+pub const COMP_CROSSFADE_MAX_MS: f32 = 500.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeySignatureSpec {
+    pub root_pitch_class: u8,
+    pub scale_code: u8,
+}
+
+impl KeySignatureSpec {
+    pub fn validate(&self) -> Result<()> {
+        if self.root_pitch_class >= 12 || self.scale_code > 7 {
+            return Err(Error::InvariantViolation(InvariantViolation::StudioState));
+        }
+        Ok(())
+    }
+
+    pub fn sanitized(self) -> Self {
+        Self {
+            root_pitch_class: self.root_pitch_class % 12,
+            scale_code: self.scale_code.min(7),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompSettings {
+    pub crossfade_ms: f32,
+    pub curve: f32,
+    pub zero_cross: bool,
+    pub auto_xfade: bool,
+    pub hide_unused: bool,
+}
+
+impl Default for CompSettings {
+    fn default() -> Self {
+        Self {
+            crossfade_ms: 12.0,
+            curve: 0.0,
+            zero_cross: true,
+            auto_xfade: true,
+            hide_unused: false,
+        }
+    }
+}
+
+impl CompSettings {
+    pub fn is_default(&self) -> bool {
+        self.crossfade_ms == 12.0
+            && self.curve == 0.0
+            && self.zero_cross
+            && self.auto_xfade
+            && !self.hide_unused
+    }
+
+    pub fn sanitized(self) -> Self {
+        Self {
+            crossfade_ms: sanitize_range_f32(self.crossfade_ms, 0.0, COMP_CROSSFADE_MAX_MS, 12.0),
+            curve: clamp_fade_curve(self.curve),
+            zero_cross: self.zero_cross,
+            auto_xfade: self.auto_xfade,
+            hide_unused: self.hide_unused,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_range_f32(
+            self.crossfade_ms,
+            0.0,
+            COMP_CROSSFADE_MAX_MS,
+            InvariantViolation::StudioState,
+        )?;
+        validate_range_f32(self.curve, -1.0, 1.0, InvariantViolation::StudioState)?;
+        Ok(())
+    }
+}
+
+fn validate_studio_label(label: &str) -> Result<()> {
+    if label.is_empty()
+        || label.len() > MAX_STUDIO_LABEL_BYTES
+        || label.chars().any(char::is_control)
+    {
+        return Err(Error::InvariantViolation(InvariantViolation::StudioState));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProjectStudioFlags {
+    pub metronome_enabled: bool,
+    pub automation_write_enabled: bool,
+    pub groove_pct: u32,
+    pub key_signature: Option<KeySignatureSpec>,
+    pub snap_division: Option<String>,
+    pub grid_division: Option<String>,
+    pub comp_settings: CompSettings,
+}
+
+impl ProjectStudioFlags {
+    pub fn is_default(&self) -> bool {
+        !self.metronome_enabled
+            && !self.automation_write_enabled
+            && self.groove_pct == 0
+            && self.key_signature.is_none()
+            && self.snap_division.is_none()
+            && self.grid_division.is_none()
+            && self.comp_settings.is_default()
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.groove_pct = self.groove_pct.min(100);
+        self.key_signature = self.key_signature.map(KeySignatureSpec::sanitized);
+        self.snap_division = self
+            .snap_division
+            .map(|s| {
+                let trimmed = s.trim();
+                trimmed
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(MAX_STUDIO_LABEL_BYTES)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+        self.grid_division = self
+            .grid_division
+            .map(|s| {
+                let trimmed = s.trim();
+                trimmed
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(MAX_STUDIO_LABEL_BYTES)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+        self.comp_settings = self.comp_settings.sanitized();
+        self
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.groove_pct > 100 {
+            return Err(Error::InvariantViolation(InvariantViolation::StudioState));
+        }
+        if let Some(key) = &self.key_signature {
+            key.validate()?;
+        }
+        if let Some(snap) = &self.snap_division {
+            validate_studio_label(snap)?;
+        }
+        if let Some(grid) = &self.grid_division {
+            validate_studio_label(grid)?;
+        }
+        self.comp_settings.validate()?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackUiMeta {
+    pub hue_index: Option<u8>,
+    pub custom_color: Option<[u8; 4]>,
+    pub folded: bool,
+    pub automation_open: bool,
+    pub active_automation_target: Option<Target>,
+}
+
+impl TrackUiMeta {
+    pub fn is_default(&self) -> bool {
+        self.hue_index.is_none()
+            && self.custom_color.is_none()
+            && !self.folded
+            && !self.automation_open
+            && self.active_automation_target.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrackInputSource {
+    #[default]
+    None,
+    AllMidi {
+        channel: Option<u8>,
+    },
+    StereoAudio {
+        pair: u16,
+    },
+    MonoAudio {
+        channel: u16,
+    },
+    TrackOutput {
+        track: TrackId,
+    },
+}
+
+impl TrackInputSource {
+    pub fn validate(&self) -> Result<()> {
+        if let Self::AllMidi { channel: Some(ch) } = self {
+            if *ch == 0 || *ch > 16 {
+                return Err(Error::InvariantViolation(InvariantViolation::TrackIo));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrackOutputDest {
+    #[default]
+    ParentOrMaster,
+    Master,
+    Track(TrackId),
+    HardwareStereo {
+        pair: u16,
+    },
+    None,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrackIoRoute {
+    pub input: TrackInputSource,
+    pub output: TrackOutputDest,
+    pub sidechain_source: Option<TrackId>,
+}
+
+impl TrackIoRoute {
+    pub fn is_default(&self) -> bool {
+        self.input == TrackInputSource::None
+            && self.output == TrackOutputDest::ParentOrMaster
+            && self.sidechain_source.is_none()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.input.validate()
+    }
+}
+
+/// Companion R3/M3 production metadata container attached to `Project`.
 /// Empty by default so `v1..v9` projects serialize byte-for-byte identically.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProductionMeta {
@@ -672,9 +907,20 @@ pub struct ProductionMeta {
     pub clip_warps: BTreeMap<ClipId, ClipWarpSpec>,
     pub device_surfaces: BTreeMap<DeviceId, SurfaceDef>,
     pub panel_surfaces: BTreeMap<PanelId, SurfaceDef>,
+    pub studio_flags: ProjectStudioFlags,
+    pub track_ui: BTreeMap<TrackId, TrackUiMeta>,
+    pub track_io: BTreeMap<TrackId, TrackIoRoute>,
+    pub clip_colors: BTreeMap<ClipId, [u8; 4]>,
 }
 
 impl ProductionMeta {
+    pub fn is_v10_only(&self) -> bool {
+        self.studio_flags.is_default()
+            && self.track_ui.is_empty()
+            && self.track_io.is_empty()
+            && self.clip_colors.is_empty()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.clip_mix.is_empty()
             && self.note_expressions.is_empty()
@@ -682,6 +928,7 @@ impl ProductionMeta {
             && self.clip_warps.is_empty()
             && self.device_surfaces.is_empty()
             && self.panel_surfaces.is_empty()
+            && self.is_v10_only()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -694,6 +941,21 @@ impl ProductionMeta {
             self.clip_warps.len(),
             MAX_CLIPS,
             InvariantViolation::ClipCount,
+        )?;
+        within_cap(
+            self.clip_colors.len(),
+            MAX_CLIPS,
+            InvariantViolation::ClipCount,
+        )?;
+        within_cap(
+            self.track_ui.len(),
+            MAX_TRACKS,
+            InvariantViolation::TrackCount,
+        )?;
+        within_cap(
+            self.track_io.len(),
+            MAX_TRACKS,
+            InvariantViolation::TrackCount,
         )?;
         if self.note_expressions.len() > MAX_NOTES_PER_PROJECT {
             return Err(Error::LimitExceeded("note expressions"));
@@ -727,12 +989,33 @@ impl ProductionMeta {
         for surface in self.panel_surfaces.values() {
             surface.validate()?;
         }
+        self.studio_flags.validate()?;
+        for io in self.track_io.values() {
+            io.validate()?;
+        }
         Ok(())
     }
 }
 
 pub(crate) fn validate_production(project: &Project) -> Result<()> {
-    project.production.validate()
+    project.production.validate()?;
+    for &track in project.production.track_ui.keys() {
+        if project.track(track).is_none() {
+            return Err(Error::MissingTrack(track));
+        }
+    }
+    for (&track, io) in &project.production.track_io {
+        if project.track(track).is_none() {
+            return Err(Error::MissingTrack(track));
+        }
+        project.validate_track_io_route(track, io)?;
+    }
+    for &clip in project.production.clip_colors.keys() {
+        if !project.has_any_clip(clip) {
+            return Err(Error::MissingClip(clip));
+        }
+    }
+    Ok(())
 }
 
 fn collect_device_and_panel_ids(
@@ -994,8 +1277,139 @@ impl Project {
         }
     }
 
-    /// Removes orphaned R3 production metadata entries whose referenced clip, note, lane target,
-    /// device, or panel no longer exists in the project. Returns the number of removed entries.
+    pub fn studio_flags(&self) -> &ProjectStudioFlags {
+        &self.production.studio_flags
+    }
+
+    pub fn set_studio_flags(
+        &mut self,
+        flags: ProjectStudioFlags,
+    ) -> Result<ProjectStudioFlags> {
+        flags.validate()?;
+        Ok(std::mem::replace(&mut self.production.studio_flags, flags))
+    }
+
+    pub fn track_ui_meta(&self, track: TrackId) -> Option<&TrackUiMeta> {
+        self.production.track_ui.get(&track)
+    }
+
+    pub fn set_track_ui_meta(
+        &mut self,
+        track: TrackId,
+        meta: Option<TrackUiMeta>,
+    ) -> Result<Option<TrackUiMeta>> {
+        match meta {
+            Some(meta) if !meta.is_default() => {
+                if self.track(track).is_none() {
+                    return Err(Error::MissingTrack(track));
+                }
+                if self.production.track_ui.len() >= MAX_TRACKS
+                    && !self.production.track_ui.contains_key(&track)
+                {
+                    return Err(Error::InvariantViolation(InvariantViolation::TrackCount));
+                }
+                Ok(self.production.track_ui.insert(track, meta))
+            }
+            Some(_) | None => Ok(self.production.track_ui.remove(&track)),
+        }
+    }
+
+    pub fn track_io_route(&self, track: TrackId) -> Option<&TrackIoRoute> {
+        self.production.track_io.get(&track)
+    }
+
+    pub fn validate_track_io_route(
+        &self,
+        track: TrackId,
+        io: &TrackIoRoute,
+    ) -> Result<()> {
+        io.validate()?;
+        if let TrackInputSource::TrackOutput { track: src } = io.input {
+            if src == track {
+                return Err(Error::InvariantViolation(InvariantViolation::TrackIo));
+            }
+            if self.track(src).is_none() {
+                return Err(Error::MissingTrack(src));
+            }
+        }
+        if let Some(sc) = io.sidechain_source {
+            if sc == track {
+                return Err(Error::InvariantViolation(InvariantViolation::TrackIo));
+            }
+            if self.track(sc).is_none() {
+                return Err(Error::MissingTrack(sc));
+            }
+        }
+        if let TrackOutputDest::Track(dst) = io.output {
+            if dst == track {
+                return Err(Error::InvariantViolation(InvariantViolation::TrackRoutingCycle));
+            }
+            if self.track(dst).is_none() {
+                return Err(Error::MissingTrack(dst));
+            }
+            let mut cursor = Some(dst);
+            let mut visited = BTreeSet::from([track]);
+            while let Some(cur) = cursor {
+                if !visited.insert(cur) {
+                    return Err(Error::InvariantViolation(
+                        InvariantViolation::TrackRoutingCycle,
+                    ));
+                }
+                cursor = self.production.track_io.get(&cur).and_then(|route| {
+                    match route.output {
+                        TrackOutputDest::Track(next) => Some(next),
+                        _ => None,
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_track_io_route(
+        &mut self,
+        track: TrackId,
+        io: Option<TrackIoRoute>,
+    ) -> Result<Option<TrackIoRoute>> {
+        match io {
+            Some(io) if !io.is_default() => {
+                if self.track(track).is_none() {
+                    return Err(Error::MissingTrack(track));
+                }
+                self.validate_track_io_route(track, &io)?;
+                if self.production.track_io.len() >= MAX_TRACKS
+                    && !self.production.track_io.contains_key(&track)
+                {
+                    return Err(Error::InvariantViolation(InvariantViolation::TrackCount));
+                }
+                Ok(self.production.track_io.insert(track, io))
+            }
+            Some(_) | None => Ok(self.production.track_io.remove(&track)),
+        }
+    }
+
+    pub fn clip_color(&self, clip: ClipId) -> Option<[u8; 4]> {
+        self.production.clip_colors.get(&clip).copied()
+    }
+
+    pub fn set_clip_color(
+        &mut self,
+        clip: ClipId,
+        color: Option<[u8; 4]>,
+    ) -> Result<Option<[u8; 4]>> {
+        match color {
+            Some(rgba) => {
+                if !self.has_any_clip(clip) {
+                    return Err(Error::MissingClip(clip));
+                }
+                Ok(self.production.clip_colors.insert(clip, rgba))
+            }
+            None => Ok(self.production.clip_colors.remove(&clip)),
+        }
+    }
+
+    /// Removes orphaned R3/M3 production metadata entries whose referenced clip, note, lane target,
+    /// track, device, or panel no longer exists in the project. Returns the number of removed entries.
     pub fn prune_orphans(&mut self) -> usize {
         let mut live_audio_clips = BTreeSet::new();
         let mut live_any_clips = BTreeSet::new();
@@ -1028,9 +1442,11 @@ impl Project {
         let live_targets: BTreeSet<&Target> =
             self.lanes.values().map(|lane| &lane.target).collect();
 
+        let mut live_tracks = BTreeSet::new();
         let mut live_devices = BTreeSet::new();
         let mut live_panels = BTreeSet::new();
         for track in &self.tracks {
+            live_tracks.insert(track.id);
             for device in &track.devices {
                 collect_device_and_panel_ids(device, &mut live_devices, &mut live_panels);
             }
@@ -1073,6 +1489,58 @@ impl Project {
             .panel_surfaces
             .retain(|id, _| live_panels.contains(id));
         pruned += before - self.production.panel_surfaces.len();
+
+        let before = self.production.clip_colors.len();
+        self.production
+            .clip_colors
+            .retain(|id, _| live_any_clips.contains(id));
+        pruned += before - self.production.clip_colors.len();
+
+        let before = self.production.track_ui.len();
+        self.production.track_ui.retain(|id, meta| {
+            if !live_tracks.contains(id) {
+                return false;
+            }
+            if let Some(target) = &meta.active_automation_target {
+                let target_alive = match target {
+                    Target::Gain(t) | Target::Pan(t) => live_tracks.contains(t),
+                    Target::Param(addr) => live_devices.contains(&addr.device),
+                };
+                if !target_alive {
+                    meta.active_automation_target = None;
+                    pruned += 1;
+                }
+            }
+            !meta.is_default()
+        });
+        pruned += before - self.production.track_ui.len();
+
+        let before = self.production.track_io.len();
+        self.production.track_io.retain(|id, io| {
+            if !live_tracks.contains(id) {
+                return false;
+            }
+            if let TrackInputSource::TrackOutput { track } = io.input {
+                if !live_tracks.contains(&track) {
+                    io.input = TrackInputSource::None;
+                    pruned += 1;
+                }
+            }
+            if let TrackOutputDest::Track(track) = io.output {
+                if !live_tracks.contains(&track) {
+                    io.output = TrackOutputDest::ParentOrMaster;
+                    pruned += 1;
+                }
+            }
+            if let Some(sc) = io.sidechain_source {
+                if !live_tracks.contains(&sc) {
+                    io.sidechain_source = None;
+                    pruned += 1;
+                }
+            }
+            !io.is_default()
+        });
+        pruned += before - self.production.track_io.len();
 
         pruned
     }

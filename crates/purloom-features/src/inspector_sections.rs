@@ -9,7 +9,7 @@ use purloom_widgets::{
 
 use crate::inspector::{
     draw_section_header, InspectorHits, ID_ADD_DEVICE, ID_ADD_SEND, ID_DEVICE_ROW_BASE,
-    ID_SEND_KNOB_BASE,
+    ID_INSP_AUTO_MODE, ID_INSP_AUTO_TARGET, ID_SEND_KNOB_BASE,
 };
 use crate::snapshot::{StudioViewModel, ViewMode};
 
@@ -164,7 +164,7 @@ pub(crate) fn paint_lower_sections(
             ctx,
             Rect::new(rect.x + pad, fy + 14.0, half, 22.0),
             auto_state,
-            WidgetState::NORMAL,
+            WidgetState::from_input(ID_INSP_AUTO_TARGET, input),
         );
         ctx.text.draw_label(
             "模式",
@@ -178,7 +178,7 @@ pub(crate) fn paint_lower_sections(
             ctx,
             Rect::new(rect.x + pad + half + 6.0, fy + 14.0, half, 22.0),
             auto_mode,
-            WidgetState::NORMAL,
+            WidgetState::from_input(ID_INSP_AUTO_MODE, input),
         );
     }
 }

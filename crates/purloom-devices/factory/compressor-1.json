@@ -27,7 +27,12 @@
 {"control":"makeup_db","exposed":"makeup_db"},
 {"control":"mix","exposed":"mix"}
 ],"blob":{"layout":"row"}}],
-"presets":[{"id":5,"name":"Init","values":{"threshold_db":0.7,"ratio":0.4627564263195186,"knee_db":0.25,"attack_ms":0.6058715014174888,"release_ms":0.5,"makeup_db":0.3333333333333333,"mix":1.0}}],
+"presets":[
+{"id":5,"name":"Init","values":{"threshold_db":0.7,"ratio":0.4627564263195186,"knee_db":0.25,"attack_ms":0.6058715014174888,"release_ms":0.5,"makeup_db":0.3333333333333333,"mix":1.0}},
+{"id":6,"name":"Mix Bus Glue","values":{"threshold_db":0.75,"ratio":0.231378,"knee_db":0.45,"attack_ms":0.75,"release_ms":0.55,"makeup_db":0.38,"mix":1.0}},
+{"id":7,"name":"Percussion Punch","values":{"threshold_db":0.58,"ratio":0.62,"knee_db":0.15,"attack_ms":0.68,"release_ms":0.38,"makeup_db":0.46,"mix":0.75}},
+{"id":8,"name":"Vocal Control","values":{"threshold_db":0.62,"ratio":0.48,"knee_db":0.35,"attack_ms":0.48,"release_ms":0.46,"makeup_db":0.42,"mix":1.0}}
+],
 "origin":{"kind":"purloom.compressor","version":1}
 },
 "renames":[]

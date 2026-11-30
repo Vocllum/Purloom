@@ -19,7 +19,12 @@
 {"key":"drive","name":"Drive","node":1,"target":"drive"}
 ],
 "panels":[{"id":20,"name":"Drum Machine","schema":1,"bindings":[{"control":"gain","exposed":"gain"},{"control":"tune","exposed":"tune"},{"control":"decay","exposed":"decay"},{"control":"tone","exposed":"tone"},{"control":"drive","exposed":"drive"}],"blob":{"layout":"row"}}],
-"presets":[{"id":21,"name":"Init","values":{"gain":0.5,"tune":0.5,"decay":0.6666666865348816,"tone":0.5,"drive":0.15}}],
+"presets":[
+{"id":21,"name":"Init","values":{"gain":0.5,"tune":0.5,"decay":0.6666666865348816,"tone":0.5,"drive":0.15}},
+{"id":22,"name":"Crispy 808","values":{"gain":0.62,"tune":0.46,"decay":0.82,"tone":0.64,"drive":0.36}},
+{"id":23,"name":"Tight Electro","values":{"gain":0.58,"tune":0.56,"decay":0.35,"tone":0.72,"drive":0.28}},
+{"id":24,"name":"Saturated Boom","values":{"gain":0.68,"tune":0.38,"decay":0.9,"tone":0.36,"drive":0.72}}
+],
 "origin":{"kind":"purloom.drum-machine","version":1}
 },
 "renames":[]

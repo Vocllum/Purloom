@@ -47,11 +47,31 @@ impl LayoutTree {
         Self::default()
     }
 
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            taffy: TaffyTree::with_capacity(capacity),
+            rects: HashMap::with_capacity(capacity),
+        }
+    }
+
     pub fn leaf(&mut self, style: Style) -> Result<NodeKey, LayoutError> {
         Ok(NodeKey(self.taffy.new_leaf(style)?))
     }
 
     pub fn node(&mut self, style: Style, children: &[NodeKey]) -> Result<NodeKey, LayoutError> {
+        if children.is_empty() {
+            return Ok(NodeKey(self.taffy.new_with_children(style, &[])?));
+        }
+        if children.len() <= 16 {
+            let mut buf = [children[0].0; 16];
+            for (dst, src) in buf.iter_mut().zip(children.iter()) {
+                *dst = src.0;
+            }
+            return Ok(NodeKey(
+                self.taffy
+                    .new_with_children(style, &buf[..children.len()])?,
+            ));
+        }
         let ids: Vec<NodeId> = children.iter().map(|c| c.0).collect();
         Ok(NodeKey(self.taffy.new_with_children(style, &ids)?))
     }
@@ -61,6 +81,16 @@ impl LayoutTree {
     }
 
     pub fn set_children(&mut self, node: NodeKey, children: &[NodeKey]) -> Result<(), LayoutError> {
+        if children.is_empty() {
+            return Ok(self.taffy.set_children(node.0, &[])?);
+        }
+        if children.len() <= 16 {
+            let mut buf = [children[0].0; 16];
+            for (dst, src) in buf.iter_mut().zip(children.iter()) {
+                *dst = src.0;
+            }
+            return Ok(self.taffy.set_children(node.0, &buf[..children.len()])?);
+        }
         let ids: Vec<NodeId> = children.iter().map(|c| c.0).collect();
         Ok(self.taffy.set_children(node.0, &ids)?)
     }
@@ -365,5 +395,27 @@ mod tests {
         assert!(grid * v.px_per_tick >= 12.0);
         let snapped = v.snap_tick(PPQ * 1.02, PPQ, Some(8.0));
         assert_eq!(snapped, PPQ);
+    }
+
+    #[test]
+    fn layout_tree_clear_reuses_and_handles_many_children() {
+        let mut t = LayoutTree::with_capacity(32);
+        let bounds = Rect::new(0.0, 0.0, 1280.0, 720.0);
+        let mut first_rects = Vec::new();
+        for pass in 0..3 {
+            t.clear();
+            let mut kids = Vec::with_capacity(20);
+            for _ in 0..20 {
+                kids.push(t.leaf(sty::fixed(40.0, 20.0)).unwrap());
+            }
+            let root = t.node(sty::row().gap(4.0), &kids).unwrap();
+            t.compute(root, bounds).unwrap();
+            let pass_rects: Vec<Rect> = kids.iter().map(|&k| t.rect(k)).collect();
+            if pass == 0 {
+                first_rects = pass_rects;
+            } else {
+                assert_eq!(pass_rects, first_rects);
+            }
+        }
     }
 }

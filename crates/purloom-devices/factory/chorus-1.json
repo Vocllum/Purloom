@@ -27,7 +27,12 @@
 {"control":"width","exposed":"width"},
 {"control":"mix","exposed":"mix"}
 ],"blob":{"layout":"row"}}],
-"presets":[{"id":5,"name":"Init","values":{"mode":0.0,"rate_hz":0.4689992089262371,"depth":0.5,"delay_ms":0.6771752157600729,"feedback":0.631578947368421,"width":1.0,"mix":0.5}}],
+"presets":[
+{"id":5,"name":"Init","values":{"mode":0.0,"rate_hz":0.4689992089262371,"depth":0.5,"delay_ms":0.6771752157600729,"feedback":0.631578947368421,"width":1.0,"mix":0.5}},
+{"id":6,"name":"Lush Ensemble","values":{"mode":0.0,"rate_hz":0.38,"depth":0.68,"delay_ms":0.74,"feedback":0.55,"width":1.0,"mix":0.55}},
+{"id":7,"name":"Jet Flanger","values":{"mode":1.0,"rate_hz":0.28,"depth":0.78,"delay_ms":0.32,"feedback":0.86,"width":0.9,"mix":0.5}},
+{"id":8,"name":"Subtle Widener","values":{"mode":0.0,"rate_hz":0.22,"depth":0.28,"delay_ms":0.58,"feedback":0.5,"width":1.0,"mix":0.32}}
+],
 "origin":{"kind":"purloom.chorus","version":1}
 },
 "renames":[]

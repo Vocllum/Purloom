@@ -459,6 +459,7 @@ impl Studio {
             self.pull_once();
             self.check_preview();
             self.poll_recording();
+            self.poll_meters(now);
             self.audio.last_poll = Some(now);
         }
         self.polled()

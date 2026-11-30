@@ -4,7 +4,7 @@
 use purloom_gfx::{Command, Point, Rect};
 use purloom_ui_core::{
     radius, type_scale, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign, WidgetId,
-    Workspace, ZLayer,
+    Workspace, ZLayer, SMALL_TARGET_SLOP,
 };
 use purloom_widgets::{
     draw_icon, draw_pill_button, draw_segmented_control, Icon, PaintCtx, PillVariant, SegmentItem,
@@ -96,14 +96,22 @@ pub fn register_footer_hits(layout: &FooterLayout, hits: &mut HitStack) {
                 .cursor(CursorIcon::Pointer),
         );
     };
+    let add_small = |id: WidgetId, r: Rect, hits: &mut HitStack| {
+        hits.add(
+            HitRegion::new(id, r, Sense::CLICK | Sense::FOCUS)
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer)
+                .slop(SMALL_TARGET_SLOP),
+        );
+    };
     add(ID_VIEW_ARRANGE, layout.view_rects[0], hits);
     add(ID_VIEW_MIX, layout.view_rects[1], hits);
     add(ID_VIEW_EDIT, layout.view_rects[2], hits);
-    add(ID_TOGGLE_LEFT, layout.toggle_left, hits);
-    add(ID_TOGGLE_BOTTOM, layout.toggle_bottom, hits);
-    add(ID_TOGGLE_RIGHT, layout.toggle_right, hits);
-    add(ID_TOGGLE_COMP, layout.toggle_comp, hits);
-    add(ID_TOGGLE_LAYOUT_EDIT, layout.toggle_layout_edit, hits);
+    add_small(ID_TOGGLE_LEFT, layout.toggle_left, hits);
+    add_small(ID_TOGGLE_BOTTOM, layout.toggle_bottom, hits);
+    add_small(ID_TOGGLE_RIGHT, layout.toggle_right, hits);
+    add_small(ID_TOGGLE_COMP, layout.toggle_comp, hits);
+    add_small(ID_TOGGLE_LAYOUT_EDIT, layout.toggle_layout_edit, hits);
     add(ID_ENGINE_GEAR, layout.engine_rect, hits);
 }
 
@@ -282,14 +290,30 @@ pub fn paint_footer(
         );
     }
 
-    // Right: engine CPU & latency readout
-    let gear = Rect::new(layout.engine_rect.x, rect.center().y - 6.0, 12.0, 12.0);
-    draw_icon(Icon::Gear, gear, pal.muted, ctx.cmds);
+    // Right: engine CPU & latency readout (clickable for Engine Settings popover)
+    let eng_hovered = input.hovered() == Some(ID_ENGINE_GEAR);
+    let eng_pressed = input.is_pressed(ID_ENGINE_GEAR);
+    if eng_hovered || eng_pressed {
+        ctx.cmds.push(Command::RoundedRect {
+            rect: layout.engine_rect.inflate_xy(-2.0, -4.0),
+            radii: [radius::CONTROL; 4],
+            fill: if eng_pressed { pal.sheet_3 } else { pal.sheet_2 },
+            border_width: 1.0,
+            border_color: pal.line,
+        });
+    }
+    let gear = Rect::new(layout.engine_rect.x + 4.0, rect.center().y - 6.0, 12.0, 12.0);
+    draw_icon(
+        Icon::Gear,
+        gear,
+        if eng_hovered { pal.ink } else { pal.muted },
+        ctx.cmds,
+    );
     let eng_text = format!("{:.0}%  {:.1} ms", vm.cpu_pct, vm.latency_ms);
     let eng_r = Rect::new(
         gear.right() + 5.0,
         rect.y,
-        (layout.engine_rect.right() - gear.right() - 5.0).max(0.0),
+        (layout.engine_rect.right() - gear.right() - 7.0).max(0.0),
         rect.height,
     );
     ctx.text.draw_label(
@@ -297,7 +321,7 @@ pub fn paint_footer(
         &type_scale::MONO_10_5,
         eng_r,
         TextAlign::End,
-        pal.muted,
+        if eng_hovered { pal.ink } else { pal.muted },
         ctx.cmds,
     );
 }

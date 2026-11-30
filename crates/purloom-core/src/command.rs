@@ -9,7 +9,8 @@ use crate::lanes::{Lane, LanePoint};
 use crate::model::{validate_mix, validate_param_value, CueRouting, SendSpec, TrackKind};
 use crate::notes::{NewNote, Note, NoteClip};
 use crate::production::{
-    ClipMixProps, ClipWarpSpec, CurveLaneExt, NoteExpression, SegmentCurve, SurfaceDef,
+    ClipMixProps, ClipWarpSpec, CurveLaneExt, NoteExpression, ProjectStudioFlags, SegmentCurve,
+    SurfaceDef, TrackIoRoute, TrackUiMeta,
 };
 use crate::replace::Instance;
 use crate::stretch::AudioRange;
@@ -322,6 +323,10 @@ pub enum Command {
         track: TrackId,
         name: String,
     },
+    SetTakeLaneSourceClip {
+        id: LaneId,
+        source_clip: Option<ClipId>,
+    },
     SetCompRegion {
         take_lane: LaneId,
         active_ranges: Vec<(Tick, Tick, ClipId)>,
@@ -377,6 +382,21 @@ pub enum Command {
     SetPanelSurface {
         panel: PanelId,
         surface: Option<SurfaceDef>,
+    },
+    SetProjectStudioFlags {
+        flags: ProjectStudioFlags,
+    },
+    SetTrackUiMeta {
+        track: TrackId,
+        meta: Option<TrackUiMeta>,
+    },
+    SetTrackIo {
+        id: TrackId,
+        io: TrackIoRoute,
+    },
+    SetClipColor {
+        clip: ClipId,
+        color: Option<[u8; 4]>,
     },
     Batch(Vec<Command>),
 }
@@ -620,6 +640,10 @@ pub(crate) enum Edit {
     RemoveTakeLane {
         id: LaneId,
     },
+    SetTakeLaneSourceClip {
+        id: LaneId,
+        source_clip: Option<ClipId>,
+    },
     SetCompRegion {
         id: LaneId,
         active_ranges: Vec<(Tick, Tick, ClipId)>,
@@ -667,6 +691,21 @@ pub(crate) enum Edit {
     SetPanelSurface {
         panel: PanelId,
         surface: Option<SurfaceDef>,
+    },
+    SetProjectStudioFlags {
+        flags: ProjectStudioFlags,
+    },
+    SetTrackUiMeta {
+        track: TrackId,
+        meta: Option<TrackUiMeta>,
+    },
+    SetTrackIo {
+        id: TrackId,
+        io: Option<TrackIoRoute>,
+    },
+    SetClipColor {
+        clip: ClipId,
+        color: Option<[u8; 4]>,
     },
 }
 
@@ -950,6 +989,7 @@ impl Edit {
             | Self::SetContainer { .. }
             | Self::RestoreTakeLane { .. }
             | Self::RemoveTakeLane { .. }
+            | Self::SetTakeLaneSourceClip { .. }
             | Self::SetCompRegion { .. } => project.apply_clip_pool_edit(self)?,
             Self::SetTrackKind { id, kind } => Self::SetTrackKind {
                 id: *id,
@@ -998,6 +1038,21 @@ impl Edit {
             Self::SetPanelSurface { panel, surface } => Self::SetPanelSurface {
                 panel: *panel,
                 surface: project.set_panel_surface(*panel, surface.clone())?,
+            },
+            Self::SetProjectStudioFlags { flags } => Self::SetProjectStudioFlags {
+                flags: project.set_studio_flags(flags.clone())?,
+            },
+            Self::SetTrackUiMeta { track, meta } => Self::SetTrackUiMeta {
+                track: *track,
+                meta: project.set_track_ui_meta(*track, meta.clone())?,
+            },
+            Self::SetTrackIo { id, io } => Self::SetTrackIo {
+                id: *id,
+                io: project.set_track_io_route(*id, *io)?,
+            },
+            Self::SetClipColor { clip, color } => Self::SetClipColor {
+                clip: *clip,
+                color: project.set_clip_color(*clip, *color)?,
             },
         })
     }
@@ -1107,7 +1162,8 @@ impl Project {
                 steps: self.apply_crop_stretched_with_pool(id, start, end)?,
                 key: None,
             }),
-            command @ (Command::MoveNoteClip { .. }
+            command @ (Command::DuplicateNoteClip { .. }
+            | Command::MoveNoteClip { .. }
             | Command::MoveNoteClipTo { .. }
             | Command::ResizeNoteClip { .. }
             | Command::SplitNoteClip { .. }
@@ -1146,6 +1202,7 @@ impl Project {
                 key: None,
             }),
             command @ (Command::AddTakeLane { .. }
+            | Command::SetTakeLaneSourceClip { .. }
             | Command::SetCompRegion { .. }
             | Command::RemoveTakeLane { .. }) => Ok(Applied {
                 steps: self.apply_take_lane_command(command)?,
@@ -1443,6 +1500,46 @@ impl Project {
                     },
                 )
             }
+            Command::SetProjectStudioFlags { flags } => {
+                let old = self.set_studio_flags(flags.clone())?;
+                step(
+                    Edit::SetProjectStudioFlags { flags },
+                    Edit::SetProjectStudioFlags { flags: old },
+                )
+            }
+            Command::SetTrackUiMeta { track, meta } => {
+                let normalized = meta.filter(|m| !m.is_default());
+                let old = self.set_track_ui_meta(track, normalized.clone())?;
+                owned_step(
+                    track,
+                    Edit::SetTrackUiMeta {
+                        track,
+                        meta: normalized,
+                    },
+                    Edit::SetTrackUiMeta { track, meta: old },
+                )
+            }
+            Command::SetTrackIo { id, io } => {
+                let normalized = (!io.is_default()).then_some(io);
+                let old = self.set_track_io_route(id, normalized)?;
+                owned_step(
+                    id,
+                    Edit::SetTrackIo {
+                        id,
+                        io: normalized,
+                    },
+                    Edit::SetTrackIo { id, io: old },
+                )
+            }
+            Command::SetClipColor { clip, color } => {
+                let track = self.clip_track(clip);
+                let old = self.set_clip_color(clip, color)?;
+                Step {
+                    forward: Edit::SetClipColor { clip, color },
+                    inverse: Edit::SetClipColor { clip, color: old },
+                    track,
+                }
+            }
             Command::RemoveTrack { id } => {
                 let (track, position) = self.remove_track(id)?;
                 step(
@@ -1511,6 +1608,9 @@ impl Project {
             }
             Command::MoveClip { id, track, start } => {
                 let old = self.clip(id)?;
+                if track != old.track && self.clip_referenced_by_take_lane(id) {
+                    return Err(Error::InvariantViolation(InvariantViolation::TakeLaneRange));
+                }
                 if self.container_of_clip(id).is_some() {
                     let preview = Clip {
                         track,
@@ -1685,9 +1785,7 @@ impl Project {
                 };
                 self.apply_replace(id, instance)?
             }
-            Command::AddNoteClip { .. } | Command::DuplicateNoteClip { .. } => {
-                self.apply_note_command(command)?
-            }
+            Command::AddNoteClip { .. } => self.apply_note_command(command)?,
             command @ (Command::AddLane { .. }
             | Command::RemoveLane { .. }
             | Command::RetargetLane { .. }
@@ -1706,6 +1804,7 @@ impl Project {
             | Command::SplitStretchedClip { .. }
             | Command::SetClipStretch { .. }
             | Command::CropStretchedClip { .. }
+            | Command::DuplicateNoteClip { .. }
             | Command::MoveNoteClip { .. }
             | Command::MoveNoteClipTo { .. }
             | Command::ResizeNoteClip { .. }
@@ -1722,6 +1821,7 @@ impl Project {
             | Command::ResizeContainer { .. }
             | Command::UnpackContainer { .. }
             | Command::AddTakeLane { .. }
+            | Command::SetTakeLaneSourceClip { .. }
             | Command::SetCompRegion { .. }
             | Command::RemoveTakeLane { .. }
             | Command::SetNodePosition { .. }
@@ -1750,6 +1850,16 @@ impl Project {
                 inverse: Edit::SetClipWarpSpec {
                     clip,
                     warp: Some(old),
+                },
+                track,
+            });
+        }
+        if let Some(old) = self.production.clip_colors.remove(&clip) {
+            steps.push(Step {
+                forward: Edit::SetClipColor { clip, color: None },
+                inverse: Edit::SetClipColor {
+                    clip,
+                    color: Some(old),
                 },
                 track,
             });
@@ -1828,7 +1938,7 @@ impl Project {
         };
         let (device_ids, panel_ids) = self.device_subtree_ids(device);
         let mut steps = Vec::new();
-        for device in device_ids {
+        for &device in &device_ids {
             if let Some(old) = self.production.device_surfaces.remove(&device) {
                 steps.push(step(
                     Edit::SetDeviceSurface {
@@ -1852,6 +1962,41 @@ impl Project {
                     Edit::SetPanelSurface {
                         panel,
                         surface: Some(old),
+                    },
+                ));
+            }
+        }
+        let tracks_to_update: Vec<TrackId> = self
+            .production
+            .track_ui
+            .iter()
+            .filter_map(|(&track, ui)| match &ui.active_automation_target {
+                Some(Target::Param(addr)) if device_ids.contains(&addr.device) => Some(track),
+                _ => None,
+            })
+            .collect();
+        for track in tracks_to_update {
+            if let Some(old) = self.production.track_ui.get(&track).cloned() {
+                let mut next = old.clone();
+                next.active_automation_target = None;
+                let normalized = (!next.is_default()).then_some(next);
+                match &normalized {
+                    Some(ui) => {
+                        self.production.track_ui.insert(track, ui.clone());
+                    }
+                    None => {
+                        self.production.track_ui.remove(&track);
+                    }
+                }
+                steps.push(owned_step(
+                    track,
+                    Edit::SetTrackUiMeta {
+                        track,
+                        meta: normalized,
+                    },
+                    Edit::SetTrackUiMeta {
+                        track,
+                        meta: Some(old),
                     },
                 ));
             }
@@ -1912,6 +2057,74 @@ impl Project {
         let mut steps = Vec::new();
         for device in device_ids {
             steps.extend(self.clear_device_production_steps(device));
+        }
+        if let Some(old) = self.production.track_ui.remove(&id) {
+            steps.push(owned_step(
+                id,
+                Edit::SetTrackUiMeta {
+                    track: id,
+                    meta: None,
+                },
+                Edit::SetTrackUiMeta {
+                    track: id,
+                    meta: Some(old),
+                },
+            ));
+        }
+        if let Some(old) = self.production.track_io.remove(&id) {
+            steps.push(owned_step(
+                id,
+                Edit::SetTrackIo { id, io: None },
+                Edit::SetTrackIo { id, io: Some(old) },
+            ));
+        }
+        let referencing_tracks: Vec<TrackId> = self
+            .production
+            .track_io
+            .iter()
+            .filter_map(|(&other, io)| {
+                let refs_id = matches!(
+                    io.input,
+                    crate::TrackInputSource::TrackOutput { track } if track == id
+                ) || matches!(io.output, crate::TrackOutputDest::Track(t) if t == id)
+                    || io.sidechain_source == Some(id);
+                refs_id.then_some(other)
+            })
+            .collect();
+        for other in referencing_tracks {
+            if let Some(old) = self.production.track_io.get(&other).copied() {
+                let mut next = old;
+                if matches!(next.input, crate::TrackInputSource::TrackOutput { track } if track == id)
+                {
+                    next.input = crate::TrackInputSource::None;
+                }
+                if matches!(next.output, crate::TrackOutputDest::Track(t) if t == id) {
+                    next.output = crate::TrackOutputDest::ParentOrMaster;
+                }
+                if next.sidechain_source == Some(id) {
+                    next.sidechain_source = None;
+                }
+                let normalized = (!next.is_default()).then_some(next);
+                match normalized {
+                    Some(io) => {
+                        self.production.track_io.insert(other, io);
+                    }
+                    None => {
+                        self.production.track_io.remove(&other);
+                    }
+                }
+                steps.push(owned_step(
+                    other,
+                    Edit::SetTrackIo {
+                        id: other,
+                        io: normalized,
+                    },
+                    Edit::SetTrackIo {
+                        id: other,
+                        io: Some(old),
+                    },
+                ));
+            }
         }
         steps
     }

@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use purloom_gfx::{Backdrop, Color, Command, Mask, Point, Rect};
 
-use crate::tokens::{Palette, ThemeId};
+use crate::tokens::{Palette, ThemeId, ALUMINUM};
+use crate::workspace::AmbientMode;
 
 /// Figma elevation effect styles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -198,7 +199,21 @@ impl ThemeCraft {
                 ambient_period: 16.0,
                 brushed: None,
             },
+            ThemeId::Aluminum => Self::anodized_aluminum(Color {
+                a: 0.28,
+                ..ALUMINUM.select
+            }),
         }
+    }
+
+    /// Forces opaque floating surfaces (`float_blur = 0.0`, `float_opacity = 1.0`) when
+    /// `reduce` is `true` (accessibility Reduce Transparency).
+    pub const fn with_reduce_transparency(mut self, reduce: bool) -> Self {
+        if reduce {
+            self.float_blur = 0.0;
+            self.float_opacity = 1.0;
+        }
+        self
     }
 
     /// Whether the desk backdrop moves over time (only Tide today).
@@ -206,7 +221,7 @@ impl ThemeCraft {
         self.ambient_period > 0.0
     }
 
-    /// Hook for the future Anodized Aluminum theme; usable today for previews.
+    /// Hook for the Anodized Aluminum theme; usable for previews and live rendering.
     pub const fn anodized_aluminum(dye: Color) -> Self {
         Self {
             material: Material::AnodizedAluminum,
@@ -231,17 +246,51 @@ impl ThemeCraft {
         time: f32,
         grain: Option<&Arc<Mask>>,
     ) -> Vec<Command> {
+        self.desk_commands_with_mode(rect, p, time, AmbientMode::Calm, grain)
+    }
+
+    /// Desk underlay honoring [`AmbientMode`]: `Off` emits a flat desk fill (no shader/grain),
+    /// `Static` pins shader time to `0.0`, and `Calm` uses `time`.
+    pub fn desk_commands_with_mode(
+        &self,
+        rect: Rect,
+        p: &Palette,
+        time: f32,
+        mode: AmbientMode,
+        grain: Option<&Arc<Mask>>,
+    ) -> Vec<Command> {
+        if mode == AmbientMode::Off {
+            return vec![Command::Rect {
+                rect,
+                radius: 0.0,
+                color: p.desk,
+            }];
+        }
+        let shader_time = match mode {
+            AmbientMode::Off => 0.0,
+            AmbientMode::Static => 0.0,
+            AmbientMode::Calm => time,
+        };
         let mut out = Vec::new();
-        match self.backdrop_variant {
-            Some(variant) => out.push(Command::BackdropShader {
+        match (self.backdrop_variant, self.brushed) {
+            (Some(variant), _) => out.push(Command::BackdropShader {
                 rect,
                 radius: 0.0,
                 variant,
-                time_sec: time,
+                time_sec: shader_time,
                 primary: p.desk,
                 secondary: p.sheet_3,
             }),
-            None => out.push(Command::Rect {
+            (None, Some(metal)) => out.push(Command::BrushedMetal {
+                rect,
+                radius: [0.0; 4],
+                base: p.desk,
+                tint: metal.dye,
+                chamfer_light: Color::TRANSPARENT,
+                chamfer_shade: Color::TRANSPARENT,
+                grain_strength: metal.streak * 0.5,
+            }),
+            (None, None) => out.push(Command::Rect {
                 rect,
                 radius: 0.0,
                 color: p.desk,
@@ -257,8 +306,8 @@ impl ThemeCraft {
         out
     }
 
-    /// Material treatment for a raised surface. Aluminium gets brushing + chamfer; others
-    /// return the plain fill so callers can always route through here.
+    /// Material treatment for a raised surface. Aluminium gets GPU brushed metal + chamfer;
+    /// others return the plain fill so callers can always route through here.
     pub fn surface_commands(&self, rect: Rect, radius: f32, fill: Color) -> Vec<Command> {
         let Some(metal) = self.brushed else {
             return vec![Command::Rect {
@@ -267,36 +316,15 @@ impl ThemeCraft {
                 color: fill,
             }];
         };
-        let base = fill.mix(metal.dye, 0.22);
-        let hi = base.mix(Color::rgb(0xFF, 0xFF, 0xFF), 0.18 * metal.streak);
-        let lo = base.mix(Color::rgb(0x00, 0x00, 0x00), 0.10 * metal.streak);
-        let stops: Arc<[(f32, Color)]> =
-            Arc::from(vec![(0.0, hi), (0.45, base), (0.55, lo), (1.0, base)]);
-        vec![
-            Command::LinearGradient {
-                rect,
-                radius,
-                from: Point::new(rect.x, rect.y),
-                to: Point::new(rect.right(), rect.bottom()),
-                stops,
-            },
-            Command::InnerShadow {
-                rect,
-                radius,
-                blur: 0.0,
-                spread: 0.0,
-                offset: Point::new(0.0, 1.0),
-                color: Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(metal.chamfer),
-            },
-            Command::InnerShadow {
-                rect,
-                radius,
-                blur: 0.0,
-                spread: 0.0,
-                offset: Point::new(0.0, -1.0),
-                color: Color::rgb(0x00, 0x00, 0x00).with_alpha(metal.chamfer * 0.35),
-            },
-        ]
+        vec![Command::BrushedMetal {
+            rect,
+            radius: [radius; 4],
+            base: fill,
+            tint: metal.dye,
+            chamfer_light: Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(metal.chamfer),
+            chamfer_shade: Color::rgb(0x00, 0x00, 0x00).with_alpha(metal.chamfer * 0.35),
+            grain_strength: metal.streak,
+        }]
     }
 }
 
@@ -336,6 +364,39 @@ impl AmbientClock {
             self.advance(dt, bpm, mood, reduced_motion)
         } else {
             self.time
+        }
+    }
+
+    /// Advances and returns the decoupled `FrameScene::backdrop_time_sec` uniform override for
+    /// `craft` and `mode`, leaving `Scene` geometry static so GPU static caches never invalidate.
+    pub fn advance_with_mode(
+        &mut self,
+        craft: &ThemeCraft,
+        mode: AmbientMode,
+        dt: f32,
+        bpm: f32,
+        mood: TransportMood,
+        reduced_motion: bool,
+    ) -> Option<f32> {
+        if !craft.is_animated() {
+            return None;
+        }
+        match mode {
+            AmbientMode::Off => None,
+            AmbientMode::Static => Some(0.0),
+            AmbientMode::Calm => Some(self.advance(dt, bpm, mood, reduced_motion)),
+        }
+    }
+
+    /// Reads the current decoupled `FrameScene::backdrop_time_sec` override without advancing.
+    pub const fn backdrop_time_for(&self, craft: &ThemeCraft, mode: AmbientMode) -> Option<f32> {
+        if !craft.is_animated() {
+            return None;
+        }
+        match mode {
+            AmbientMode::Off => None,
+            AmbientMode::Static => Some(0.0),
+            AmbientMode::Calm => Some(self.time),
         }
     }
 

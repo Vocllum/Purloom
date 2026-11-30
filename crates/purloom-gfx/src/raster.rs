@@ -650,6 +650,23 @@ impl Painter {
                 secondary,
                 ..
             } => self.gradient(*rect, *radius, *primary, *secondary),
+            Command::BrushedMetal {
+                rect,
+                radius,
+                base,
+                tint,
+                chamfer_light,
+                chamfer_shade,
+                grain_strength,
+            } => self.brushed_metal(
+                *rect,
+                *radius,
+                *base,
+                *tint,
+                *chamfer_light,
+                *chamfer_shade,
+                *grain_strength,
+            ),
             Command::PushClip(_)
             | Command::PushRoundedClip { .. }
             | Command::PopClip
@@ -808,6 +825,146 @@ impl Painter {
             ..Paint::default()
         };
         self.fill(rounded_rect(rect, radius), &paint);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn brushed_metal(
+        &mut self,
+        rect: Rect,
+        radii: [f32; 4],
+        base: Color,
+        tint: Color,
+        chamfer_light: Color,
+        chamfer_shade: Color,
+        grain_strength: f32,
+    ) {
+        if !positive(rect.width) || !positive(rect.height) || !base.a.is_finite() {
+            return;
+        }
+        let base_a = base.a.clamp(0.0, 1.0);
+        if base_a <= 0.001 {
+            return;
+        }
+        if base_a < 0.999 {
+            let dev_bounds = rect.inflate(1.0).to_device(self.scale);
+            let local_dev = local_device_rect(
+                dev_bounds,
+                self.origin,
+                (self.pixmap.width(), self.pixmap.height()),
+            );
+            if local_dev.is_empty() {
+                return;
+            }
+            let Some(child_pixmap) = Pixmap::new(local_dev.width, local_dev.height) else {
+                return;
+            };
+            let child_origin = (
+                self.origin.0.saturating_add(local_dev.x),
+                self.origin.1.saturating_add(local_dev.y),
+            );
+            let mut sub = Painter::new(
+                child_pixmap,
+                self.scale,
+                child_origin,
+                None,
+                None,
+                self.backdrop_blur_enabled,
+            );
+            sub.brushed_metal(
+                rect,
+                radii,
+                base.with_alpha(1.0),
+                tint,
+                chamfer_light,
+                chamfer_shade,
+                grain_strength,
+            );
+            let child_pixmap = sub.finish();
+            let clip_mask = self
+                .clip_active
+                .then_some(self.clip_mask_buf.as_ref())
+                .flatten();
+            let paint = PixmapPaint {
+                opacity: base_a,
+                ..PixmapPaint::default()
+            };
+            self.pixmap.draw_pixmap(
+                local_dev.x,
+                local_dev.y,
+                child_pixmap.as_ref(),
+                &paint,
+                Transform::identity(),
+                clip_mask,
+            );
+            return;
+        }
+        let metal_base = base
+            .mix(tint, 0.22 * tint.a.clamp(0.0, 1.0))
+            .with_alpha(1.0);
+        let streak = if grain_strength.is_finite() {
+            grain_strength.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        let hi = metal_base
+            .mix(
+                Color::rgb(0xFF, 0xFF, 0xFF),
+                (0.032 + 0.015 * streak).min(0.15),
+            )
+            .with_alpha(1.0);
+        let lo = metal_base
+            .mix(
+                Color::rgb(0x00, 0x00, 0x00),
+                (0.012 + 0.010 * streak).min(0.12),
+            )
+            .with_alpha(1.0);
+        let path = rounded_rect_per_corner(rect, radii);
+        if let Some(shader) = LinearGradient::new(
+            tiny_skia::Point::from_xy(rect.x, rect.y),
+            tiny_skia::Point::from_xy(rect.x, rect.y + rect.height),
+            vec![
+                GradientStop::new(0.0, skia_color(hi)),
+                GradientStop::new(1.0, skia_color(lo)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let grad_paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Paint::default()
+            };
+            self.fill(path, &grad_paint);
+        } else {
+            self.fill(path, &paint(metal_base));
+        }
+        let edge_h = 1.0_f32.min(rect.height);
+        if chamfer_light.a > 0.001 && rect.height >= 1.0 {
+            let tl_inset = (radii[0].max(0.0) * 0.5).min(rect.width * 0.25);
+            let tr_inset = (radii[1].max(0.0) * 0.5).min(rect.width * 0.25);
+            let top_strip = Rect::new(
+                rect.x + tl_inset,
+                rect.y,
+                (rect.width - tl_inset - tr_inset).max(0.0),
+                edge_h,
+            );
+            if !top_strip.is_empty() {
+                self.fill(rounded_rect(top_strip, 0.0), &paint(chamfer_light));
+            }
+        }
+        if chamfer_shade.a > 0.001 && rect.height >= 2.0 {
+            let bl_inset = (radii[3].max(0.0) * 0.5).min(rect.width * 0.25);
+            let br_inset = (radii[2].max(0.0) * 0.5).min(rect.width * 0.25);
+            let bot_strip = Rect::new(
+                rect.x + bl_inset,
+                rect.bottom() - edge_h,
+                (rect.width - bl_inset - br_inset).max(0.0),
+                edge_h,
+            );
+            if !bot_strip.is_empty() {
+                self.fill(rounded_rect(bot_strip, 0.0), &paint(chamfer_shade));
+            }
+        }
     }
 
     fn linear_gradient(
@@ -1687,48 +1844,52 @@ fn positive(value: f32) -> bool {
 }
 
 fn rounded_rect(rect: Rect, radius: f32) -> Option<Path> {
+    rounded_rect_per_corner(rect, [radius; 4])
+}
+
+fn rounded_rect_per_corner(rect: Rect, radii: [f32; 4]) -> Option<Path> {
     if !positive(rect.width) || !positive(rect.height) {
         return None;
     }
-    let radius = if radius.is_finite() {
-        radius.clamp(0.0, rect.width.min(rect.height) / 2.0)
-    } else {
-        0.0
+    let max_r = rect.width.min(rect.height) / 2.0;
+    let clamp_r = |r: f32| {
+        if r.is_finite() {
+            r.clamp(0.0, max_r)
+        } else {
+            0.0
+        }
     };
-    let handle = radius * (1.0 - QUARTER_CIRCLE_HANDLE);
+    let [r_tl, r_tr, r_br, r_bl] = [
+        clamp_r(radii[0]),
+        clamp_r(radii[1]),
+        clamp_r(radii[2]),
+        clamp_r(radii[3]),
+    ];
+    let k = 1.0 - QUARTER_CIRCLE_HANDLE;
     let (left, top) = (rect.x, rect.y);
     let (right, bottom) = (rect.x + rect.width, rect.y + rect.height);
     let mut builder = PathBuilder::new();
-    builder.move_to(left + radius, top);
-    builder.line_to(right - radius, top);
-    builder.cubic_to(
-        right - handle,
-        top,
-        right,
-        top + handle,
-        right,
-        top + radius,
-    );
-    builder.line_to(right, bottom - radius);
-    builder.cubic_to(
-        right,
-        bottom - handle,
-        right - handle,
-        bottom,
-        right - radius,
-        bottom,
-    );
-    builder.line_to(left + radius, bottom);
-    builder.cubic_to(
-        left + handle,
-        bottom,
-        left,
-        bottom - handle,
-        left,
-        bottom - radius,
-    );
-    builder.line_to(left, top + radius);
-    builder.cubic_to(left, top + handle, left + handle, top, left + radius, top);
+    builder.move_to(left + r_tl, top);
+    builder.line_to(right - r_tr, top);
+    if r_tr > 0.0 {
+        let h = r_tr * k;
+        builder.cubic_to(right - h, top, right, top + h, right, top + r_tr);
+    }
+    builder.line_to(right, bottom - r_br);
+    if r_br > 0.0 {
+        let h = r_br * k;
+        builder.cubic_to(right, bottom - h, right - h, bottom, right - r_br, bottom);
+    }
+    builder.line_to(left + r_bl, bottom);
+    if r_bl > 0.0 {
+        let h = r_bl * k;
+        builder.cubic_to(left + h, bottom, left, bottom - h, left, bottom - r_bl);
+    }
+    builder.line_to(left, top + r_tl);
+    if r_tl > 0.0 {
+        let h = r_tl * k;
+        builder.cubic_to(left, top + h, left + h, top, left + r_tl, top);
+    }
     builder.close();
     builder.finish()
 }

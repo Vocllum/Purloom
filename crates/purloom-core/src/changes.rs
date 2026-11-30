@@ -234,7 +234,9 @@ impl Edit {
             Self::RestoreTakeLane { lane } => {
                 out.tracks.insert(lane.track);
             }
-            Self::RemoveTakeLane { .. } | Self::SetCompRegion { .. } => {
+            Self::RemoveTakeLane { .. }
+            | Self::SetTakeLaneSourceClip { .. }
+            | Self::SetCompRegion { .. } => {
                 if self != before {
                     out.touch(track);
                     out.global = true;
@@ -253,8 +255,18 @@ impl Edit {
             | Self::SetCurveLane { .. } => {
                 out.global |= self != before;
             }
-            Self::SetDeviceSurface { .. } | Self::SetPanelSurface { .. } => {
+            Self::SetDeviceSurface { .. }
+            | Self::SetPanelSurface { .. }
+            | Self::SetProjectStudioFlags { .. }
+            | Self::SetTrackUiMeta { .. }
+            | Self::SetClipColor { .. } => {
                 out.presentation |= self != before;
+            }
+            Self::SetTrackIo { .. } => {
+                if self != before {
+                    out.touch(track);
+                    out.global = true;
+                }
             }
         }
     }
@@ -355,6 +367,7 @@ impl Edit {
             | Self::RemoveContainer { .. }
             | Self::SetContainer { .. }
             | Self::RemoveTakeLane { .. }
+            | Self::SetTakeLaneSourceClip { .. }
             | Self::SetCompRegion { .. }
             | Self::SetTrackKind { .. }
             | Self::SetTrackParent { .. }
@@ -366,7 +379,11 @@ impl Edit {
             | Self::SetCurveLane { .. }
             | Self::SetClipWarpSpec { .. }
             | Self::SetDeviceSurface { .. }
-            | Self::SetPanelSurface { .. } => Vec::new(),
+            | Self::SetPanelSurface { .. }
+            | Self::SetProjectStudioFlags { .. }
+            | Self::SetTrackUiMeta { .. }
+            | Self::SetTrackIo { .. }
+            | Self::SetClipColor { .. } => Vec::new(),
         }
     }
 }

@@ -5,7 +5,10 @@ mod lanes;
 
 use std::sync::Arc;
 
-use purloom_gfx::{Command, LineCapStyle, LineJoinStyle, PathData, Point, Rect, StrokeStyle};
+use purloom_gfx::{
+    Color, Command, HighFreqOverlay, LineCapStyle, LineJoinStyle, PathData, Point, Rect,
+    StrokeStyle,
+};
 use purloom_ui_core::{
     radius, type_scale, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign, WidgetId,
     Workspace, ZLayer, PPQ,
@@ -15,7 +18,12 @@ use purloom_widgets::{
     PillVariant, SegmentItem, WidgetState,
 };
 
-use crate::snapshot::{EditTool, ExprLaneKind, StudioViewModel};
+pub use lanes::{
+    expr_lane_is_bipolar, expr_norm_to_value, expr_norm_to_y, expr_note_norm, expr_point_child_id,
+    expr_y_to_norm, EXPR_GAIN_MAX_DB, EXPR_LANES, EXPR_PITCH_MAX_CENTS,
+};
+
+use crate::snapshot::{ClipKindVm, EditTool, ExprLaneKind, StudioViewModel};
 
 pub const ID_PR_DRAW: WidgetId = WidgetId::named("pr.tool.draw");
 pub const ID_PR_SELECT: WidgetId = WidgetId::named("pr.tool.select");
@@ -23,9 +31,40 @@ pub const ID_PR_SLICE: WidgetId = WidgetId::named("pr.tool.slice");
 pub const ID_PR_GRID: WidgetId = WidgetId::named("pr.grid");
 pub const ID_PR_NOTE_BASE: WidgetId = WidgetId::named("pr.note");
 pub const ID_PR_EXPR_BASE: WidgetId = WidgetId::named("pr.expr");
+pub const ID_PR_EXPR_PLOT: WidgetId = WidgetId::named("pr.expr.plot");
 pub const ID_PR_EXPR_STEM_BASE: WidgetId = WidgetId::named("pr.expr.stem");
+pub const ID_PR_EXPR_POINT_BASE: WidgetId = WidgetId::named("pr.expr.point");
+pub const ID_PR_SNAP: WidgetId = WidgetId::named("pr.snap");
+pub const ID_PR_SCALE: WidgetId = WidgetId::named("pr.scale");
+pub const ID_PR_FOLD: WidgetId = WidgetId::named("pr.fold");
+pub const ID_PR_GHOST: WidgetId = WidgetId::named("pr.ghost");
+pub const ID_PR_EXPR_TOGGLE: WidgetId = WidgetId::named("pr.expr_toggle");
+pub const ID_PR_FOLLOW: WidgetId = WidgetId::named("pr.follow");
+pub const ID_PR_AUDITION: WidgetId = WidgetId::named("pr.audition");
+pub const ID_PR_AUTO_PLOT: WidgetId = WidgetId::named("pr.auto_plot");
 
-const KEY_COL_W: f32 = 44.0;
+const KEY_COL_W: f32 = 48.0;
+
+const SCALE_MAJOR: &[i32] = &[0, 2, 4, 5, 7, 9, 11];
+const SCALE_NATURAL_MINOR: &[i32] = &[0, 2, 3, 5, 7, 8, 10];
+const SCALE_HARMONIC_MINOR: &[i32] = &[0, 2, 3, 5, 7, 8, 11];
+const SCALE_DORIAN: &[i32] = &[0, 2, 3, 5, 7, 9, 10];
+const SCALE_PHRYGIAN: &[i32] = &[0, 1, 3, 5, 7, 8, 10];
+const SCALE_LYDIAN: &[i32] = &[0, 2, 4, 6, 7, 9, 11];
+const SCALE_MIXOLYDIAN: &[i32] = &[0, 2, 4, 5, 7, 9, 10];
+const SCALE_LOCRIAN: &[i32] = &[0, 1, 3, 5, 6, 8, 10];
+const SCALE_PENT_MAJOR: &[i32] = &[0, 2, 4, 7, 9];
+const SCALE_PENT_MINOR: &[i32] = &[0, 3, 5, 7, 10];
+const SCALE_BLUES: &[i32] = &[0, 3, 5, 6, 7, 10];
+const SCALE_CHROMATIC: &[i32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+
+/// Transient live ghost note shown while dragging a new note in `EditTool::Draw`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoteDrawPreview {
+    pub start_tick: i64,
+    pub length_ticks: i64,
+    pub key: u8,
+}
 
 #[derive(Clone, Debug)]
 pub struct PianoRollLayout {
@@ -33,25 +72,263 @@ pub struct PianoRollLayout {
     pub lower_sheet: Rect,
     pub tool_seg: Rect,
     pub tool_rects: [Rect; 3],
+    pub snap_rect: Rect,
+    pub scale_rect: Rect,
+    pub toggle_rects: [Rect; 5],
     pub grid_rect: Rect,
     pub pitch_min: i32,
     pub pitch_max: i32,
+    pub visible_pitches: Vec<i32>,
     pub clip_start_beat: f32,
     pub clip_beats: f32,
     pub note_rects: Vec<(u64, Rect)>,
     pub expr_list: Vec<(ExprLaneKind, Rect)>,
     pub expr_plot: Rect,
     pub expr_stems: Vec<(u64, Rect)>,
+    pub expr_points: Vec<(u64, usize, Rect)>,
     pub auto_plot: Rect,
+}
+
+impl PianoRollLayout {
+    pub fn row_count(&self) -> usize {
+        if !self.visible_pitches.is_empty() {
+            self.visible_pitches.len()
+        } else {
+            (self.pitch_max - self.pitch_min + 1).max(1) as usize
+        }
+    }
+
+    pub fn row_height(&self) -> f32 {
+        (self.grid_rect.height / self.row_count().max(1) as f32).max(1.0)
+    }
+
+    pub fn pitch_to_row(&self, pitch: i32) -> Option<usize> {
+        if !self.visible_pitches.is_empty() {
+            self.visible_pitches.iter().position(|&p| p == pitch)
+        } else if (self.pitch_min..=self.pitch_max).contains(&pitch) {
+            Some((self.pitch_max - pitch) as usize)
+        } else {
+            None
+        }
+    }
+
+    pub fn pitch_to_y(&self, pitch: i32) -> Option<f32> {
+        Some(self.grid_rect.y + self.pitch_to_row(pitch)? as f32 * self.row_height())
+    }
+
+    pub fn y_to_pitch(&self, y: f32) -> u8 {
+        let row_idx = ((y - self.grid_rect.y) / self.row_height()).floor() as isize;
+        if !self.visible_pitches.is_empty() {
+            let max_idx = self.visible_pitches.len().saturating_sub(1) as isize;
+            self.visible_pitches[row_idx.clamp(0, max_idx) as usize].clamp(0, 127) as u8
+        } else {
+            (self.pitch_max - row_idx as i32).clamp(0, 127) as u8
+        }
+    }
+}
+
+fn push_line(
+    cmds: &mut Vec<Command>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    width: f32,
+    color: Color,
+) {
+    cmds.push(Command::Line {
+        from: Point::new(x0, y0),
+        to: Point::new(x1, y1),
+        width,
+        color,
+    });
+}
+
+fn push_rect(cmds: &mut Vec<Command>, rect: Rect, r: f32, color: Color) {
+    cmds.push(Command::Rect {
+        rect,
+        radius: r,
+        color,
+    });
+}
+
+fn push_rrect(
+    cmds: &mut Vec<Command>,
+    rect: Rect,
+    r: f32,
+    fill: Color,
+    border_width: f32,
+    border_color: Color,
+) {
+    cmds.push(Command::RoundedRect {
+        rect,
+        radii: [r; 4],
+        fill,
+        border_width,
+        border_color,
+    });
+}
+
+/// Parses a formatted key signature (e.g. `"D 小调"`, `"C 大调"`, `"F# Dorian"`, `"B♭ Minor"`)
+/// into `(root_pitch_class, scale_intervals)`.
+pub fn parse_key_signature(sig: &str) -> Option<(i32, &'static [i32])> {
+    let trimmed = sig.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let base = match chars.next()?.to_ascii_uppercase() {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let rest = chars.as_str();
+    let (root, mode_str) = if let Some(after) = rest
+        .strip_prefix('#')
+        .or_else(|| rest.strip_prefix('\u{266F}'))
+    {
+        ((base + 1) % 12, after.trim())
+    } else if let Some(after) = rest
+        .strip_prefix('\u{266D}')
+        .or_else(|| rest.strip_prefix('b'))
+    {
+        ((base + 11) % 12, after.trim())
+    } else {
+        (base, rest.trim())
+    };
+    let lower = mode_str.to_ascii_lowercase();
+    let intervals = if lower.contains("dorian") {
+        SCALE_DORIAN
+    } else if lower.contains("phrygian") {
+        SCALE_PHRYGIAN
+    } else if lower.contains("lydian") {
+        SCALE_LYDIAN
+    } else if lower.contains("mixolydian") {
+        SCALE_MIXOLYDIAN
+    } else if lower.contains("locrian") {
+        SCALE_LOCRIAN
+    } else if lower.contains("harmonic") || mode_str.contains("和声") {
+        SCALE_HARMONIC_MINOR
+    } else if lower.contains("blues") || mode_str.contains("布鲁斯") {
+        SCALE_BLUES
+    } else if lower.contains("pentatonic") || mode_str.contains("五声") {
+        if lower.contains("min") || mode_str.contains("小") {
+            SCALE_PENT_MINOR
+        } else {
+            SCALE_PENT_MAJOR
+        }
+    } else if lower.contains("chromatic") || mode_str.contains("半音") {
+        SCALE_CHROMATIC
+    } else if mode_str.contains("小")
+        || lower.contains("min")
+        || lower.contains("aeolian")
+        || lower == "m"
+    {
+        SCALE_NATURAL_MINOR
+    } else {
+        SCALE_MAJOR
+    };
+    Some((root, intervals))
+}
+
+/// Returns whether MIDI `pitch` belongs to the given `(root, intervals)` scale.
+pub fn pitch_in_scale(pitch: i32, root: i32, intervals: &[i32]) -> bool {
+    intervals.contains(&(pitch - root).rem_euclid(12))
+}
+
+/// Converts a snap division label (`"1/16"`, `"1/8T"`, `"1/4"`, `"1 Bar"`, `"自适应"`, `"关闭"`)
+/// into beat step size (`0.0` when snap is off).
+pub fn snap_label_to_beats(label: &str, bar_beats: f32, beat_w: f32) -> f32 {
+    let trimmed = label.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "关闭" || trimmed == "无" || lower == "off" {
+        return 0.0;
+    }
+    if trimmed == "自适应" || lower == "adaptive" {
+        return if beat_w >= 96.0 {
+            0.25
+        } else if beat_w >= 48.0 {
+            0.5
+        } else {
+            1.0
+        };
+    }
+    if lower == "1 bar" || lower == "bar" || trimmed == "1 小节" || trimmed == "1/1" {
+        return bar_beats.max(1.0);
+    }
+    match lower.as_str() {
+        "1/2" => 2.0,
+        "1/2t" => 4.0 / 3.0,
+        "1/4" => 1.0,
+        "1/4t" => 2.0 / 3.0,
+        "1/8" => 0.5,
+        "1/8t" => 1.0 / 3.0,
+        "1/16" => 0.25,
+        "1/16t" => 1.0 / 6.0,
+        "1/32" => 0.125,
+        "1/32t" => 1.0 / 12.0,
+        "1/64" => 0.0625,
+        _ => {
+            if let Some(rest) = lower.strip_prefix("1/") {
+                let (num_str, triplet) = match rest.strip_suffix('t') {
+                    Some(s) => (s, true),
+                    None => (rest, false),
+                };
+                if let Ok(denom) = num_str.parse::<f32>() {
+                    if denom >= 1.0 && denom.is_finite() {
+                        let base = 4.0 / denom;
+                        return if triplet { base * (2.0 / 3.0) } else { base };
+                    }
+                }
+            }
+            0.25
+        }
+    }
+}
+
+/// Resolves the active snap step in quarter-note beats for `vm.snap_label`.
+pub fn snap_beats_for_vm(vm: &StudioViewModel, beat_w: f32) -> f32 {
+    snap_label_to_beats(
+        &vm.snap_label,
+        (vm.bar_ticks() / PPQ).max(1.0) as f32,
+        beat_w,
+    )
 }
 
 pub fn piano_roll_bounds(vm: &StudioViewModel) -> (i32, i32, f32, f32) {
     let (pitch_min, pitch_max) = if vm.midi_notes.is_empty() {
         (48, 72)
     } else {
-        let lo = vm.midi_notes.iter().map(|n| n.pitch).min().unwrap_or(60).clamp(0, 127);
-        let hi = vm.midi_notes.iter().map(|n| n.pitch).max().unwrap_or(60).clamp(0, 127);
-        if (50..=74).contains(&lo) && (50..=74).contains(&hi) {
+        let lo = vm
+            .midi_notes
+            .iter()
+            .map(|n| n.pitch)
+            .min()
+            .unwrap_or(60)
+            .clamp(0, 127);
+        let hi = vm
+            .midi_notes
+            .iter()
+            .map(|n| n.pitch)
+            .max()
+            .unwrap_or(60)
+            .clamp(0, 127);
+        if vm.pr_fold {
+            let has_scale = parse_key_signature(&vm.key_signature).is_some();
+            if has_scale && (50..=74).contains(&lo) && (50..=74).contains(&hi) {
+                (50, 74)
+            } else {
+                let (pad, min_span) = if has_scale { (3, 12) } else { (2, 8) };
+                let p_min = (lo - pad).clamp(0, 127 - min_span);
+                let p_max = (hi + pad).max(p_min + min_span).min(127);
+                (p_min, p_max)
+            }
+        } else if (50..=74).contains(&lo) && (50..=74).contains(&hi) {
             (50, 74)
         } else {
             let span = (hi - lo + 4).clamp(24, 127);
@@ -77,30 +354,67 @@ pub fn piano_roll_bounds(vm: &StudioViewModel) -> (i32, i32, f32, f32) {
     (pitch_min, pitch_max, clip_start_beat, clip_beats)
 }
 
-pub(crate) fn grid_pos_to_note(layout: &PianoRollLayout, pos: Point, snap_beats: f32) -> (i64, u8) {
+fn compute_visible_pitches(vm: &StudioViewModel, pitch_min: i32, pitch_max: i32) -> Vec<i32> {
+    let lo = pitch_min.min(pitch_max).clamp(0, 127);
+    let hi = pitch_max.max(pitch_min).clamp(0, 127);
+    let out: Vec<i32> = if !vm.pr_fold {
+        (lo..=hi).rev().collect()
+    } else if let Some((root, intervals)) = parse_key_signature(&vm.key_signature) {
+        (lo..=hi)
+            .rev()
+            .filter(|&p| {
+                pitch_in_scale(p, root, intervals) || vm.midi_notes.iter().any(|n| n.pitch == p)
+            })
+            .collect()
+    } else {
+        let used: Vec<i32> = (lo..=hi)
+            .rev()
+            .filter(|&p| vm.midi_notes.iter().any(|n| n.pitch == p))
+            .collect();
+        if used.len() >= 4 {
+            used
+        } else {
+            (lo..=hi).rev().collect()
+        }
+    };
+    if out.is_empty() {
+        vec![60]
+    } else {
+        out
+    }
+}
+
+pub fn grid_pos_to_note(layout: &PianoRollLayout, pos: Point, snap_beats: f32) -> (i64, u8) {
     let beat_w = (layout.grid_rect.width / layout.clip_beats.max(1.0)).max(1.0);
-    let raw_beat = ((pos.x - layout.grid_rect.x) / beat_w).clamp(0.0, layout.clip_beats);
-    let snapped = (raw_beat / snap_beats.max(0.0625)).floor() * snap_beats.max(0.0625);
+    let raw_beat = ((pos.x - layout.grid_rect.x) / beat_w).clamp(0.0, layout.clip_beats.max(0.0));
+    let snapped = if snap_beats > 0.0 {
+        let step = snap_beats.max(0.0625);
+        (raw_beat / step).floor() * step
+    } else {
+        raw_beat
+    };
     let start_tick = (f64::from(snapped) * PPQ).round().max(0.0) as i64;
-    let rows = (layout.pitch_max - layout.pitch_min + 1).max(1) as f32;
-    let row_h = (layout.grid_rect.height / rows).max(1.0);
-    let row_idx = ((pos.y - layout.grid_rect.y) / row_h).floor() as i32;
-    let key = (layout.pitch_max - row_idx).clamp(0, 127) as u8;
-    (start_tick, key)
+    (start_tick, layout.y_to_pitch(pos.y))
 }
 
 pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
     let gap = 8.0;
-    let upper_h = (rect.height * 0.68).max(240.0);
+    let upper_h = if vm.pr_expr_visible {
+        (rect.height * 0.66).max(240.0)
+    } else {
+        (rect.height * 0.80).max(260.0)
+    };
     let upper_sheet = Rect::new(rect.x, rect.y, rect.width, upper_h);
     let lower_sheet = Rect::new(
         rect.x,
         upper_sheet.bottom() + gap,
         rect.width,
-        (rect.height - upper_h - gap).max(140.0),
+        (rect.height - upper_h - gap).max(76.0),
     );
 
-    let tool_seg = Rect::new(upper_sheet.x + 10.0, upper_sheet.y + 8.0, 144.0, 24.0);
+    let compact = upper_sheet.width < 600.0;
+    let seg_w = if compact { 120.0 } else { 136.0 };
+    let tool_seg = Rect::new(upper_sheet.x + 10.0, upper_sheet.y + 8.0, seg_w, 24.0);
     let sw = (tool_seg.width - 4.0) / 3.0;
     let tool_rects = [
         Rect::new(tool_seg.x + 2.0, tool_seg.y + 2.0, sw, 20.0),
@@ -108,16 +422,32 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
         Rect::new(tool_seg.x + 2.0 + sw * 2.0, tool_seg.y + 2.0, sw, 20.0),
     ];
 
+    let ty = upper_sheet.y + 9.0;
+    let (pill_gap, snap_w, scale_w, toggle_widths) = if compact {
+        (4.0, 60.0, 76.0, [38.0_f32, 56.0, 38.0, 38.0, 38.0])
+    } else {
+        (6.0, 68.0, 88.0, [44.0_f32, 64.0, 44.0, 44.0, 44.0])
+    };
+    let snap_rect = Rect::new(tool_seg.right() + pill_gap + 2.0, ty, snap_w, 22.0);
+    let scale_rect = Rect::new(snap_rect.right() + pill_gap, ty, scale_w, 22.0);
+    let mut tx = scale_rect.right() + pill_gap;
+    let t_gap = if compact { 2.0 } else { 4.0 };
+    let mut toggle_rects = [Rect::ZERO; 5];
+    for (i, w) in toggle_widths.into_iter().enumerate() {
+        toggle_rects[i] = Rect::new(tx, ty, w, 22.0);
+        tx += w + t_gap;
+    }
+
     let grid_top = upper_sheet.y + 88.0;
     let grid_rect = Rect::new(
         upper_sheet.x + KEY_COL_W,
         grid_top,
         (upper_sheet.width - KEY_COL_W - 8.0).max(60.0),
-        (upper_sheet.bottom() - grid_top - 12.0).max(80.0),
+        (upper_sheet.bottom() - grid_top - 10.0).max(80.0),
     );
     let (pitch_min, pitch_max, clip_start_beat, clip_beats) = piano_roll_bounds(vm);
-    let rows = (pitch_max - pitch_min + 1).max(1) as f32;
-    let row_h = (grid_rect.height / rows).max(1.0);
+    let visible_pitches = compute_visible_pitches(vm, pitch_min, pitch_max);
+    let row_h = (grid_rect.height / visible_pitches.len().max(1) as f32).max(1.0);
     let beat_w = grid_rect.width / clip_beats.max(1.0);
     let note_pad = if row_h >= 6.0 { 1.0 } else { 0.0 };
     let note_h = if row_h >= 6.0 {
@@ -125,83 +455,42 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
     } else {
         (row_h - 0.5).max(1.0).min(row_h.max(1.0))
     };
+
     let mut note_rects = Vec::with_capacity(vm.midi_notes.len());
     for note in &vm.midi_notes {
-        if !(pitch_min..=pitch_max).contains(&note.pitch) {
+        let Some(row_idx) = visible_pitches.iter().position(|&p| p == note.pitch) else {
             continue;
-        }
+        };
         let nr = Rect::new(
             grid_rect.x + note.start_beat * beat_w,
-            grid_rect.y + (pitch_max - note.pitch) as f32 * row_h + note_pad,
+            grid_rect.y + row_idx as f32 * row_h + note_pad,
             (note.len_beats * beat_w).max(6.0),
             note_h,
         );
         note_rects.push((note.id, nr));
     }
 
-    let expr_h = (lower_sheet.height * 0.62).max(84.0);
-    let kinds = [
-        ExprLaneKind::Velocity,
-        ExprLaneKind::Chance,
-        ExprLaneKind::Gain,
-        ExprLaneKind::Pan,
-        ExprLaneKind::Timbre,
-        ExprLaneKind::Pressure,
-        ExprLaneKind::Pitch,
-    ];
-    let item_h = ((expr_h - 28.0) / kinds.len() as f32).clamp(13.0, 20.0);
-    let expr_list = kinds
-        .iter()
-        .enumerate()
-        .map(|(i, &k)| {
-            (
-                k,
-                Rect::new(
-                    lower_sheet.x + 8.0,
-                    lower_sheet.y + 26.0 + i as f32 * item_h,
-                    54.0,
-                    item_h,
-                ),
-            )
-        })
-        .collect();
-    let expr_plot = Rect::new(
-        lower_sheet.x + 68.0,
-        lower_sheet.y + 26.0,
-        (lower_sheet.width - 78.0).max(40.0),
-        (expr_h - 32.0).max(40.0),
-    );
-    let expr_beat_w = expr_plot.width / clip_beats.max(1.0);
-    let mut expr_stems = Vec::with_capacity(vm.midi_notes.len());
-    for sel_pass in [false, true] {
-        for n in vm.midi_notes.iter().filter(|n| n.selected == sel_pass) {
-            let sx = expr_plot.x + n.start_beat * expr_beat_w + 3.0;
-            expr_stems.push((n.id, Rect::new(sx - 4.0, expr_plot.y, 8.0, expr_plot.height)));
-        }
-    }
-    let auto_top = lower_sheet.y + expr_h + 22.0;
-    let auto_plot = Rect::new(
-        lower_sheet.x + 68.0,
-        auto_top,
-        (lower_sheet.width - 78.0).max(40.0),
-        (lower_sheet.bottom() - auto_top - 6.0).max(28.0),
-    );
-
+    let lower = lanes::layout_lower_lanes(lower_sheet, vm, clip_beats);
     PianoRollLayout {
         upper_sheet,
         lower_sheet,
         tool_seg,
         tool_rects,
+        snap_rect,
+        scale_rect,
+        toggle_rects,
         grid_rect,
         pitch_min,
         pitch_max,
+        visible_pitches,
         clip_start_beat,
         clip_beats,
         note_rects,
-        expr_list,
-        expr_plot,
-        expr_stems,
-        auto_plot,
+        expr_list: lower.expr_list,
+        expr_plot: lower.expr_plot,
+        expr_stems: lower.expr_stems,
+        expr_points: lower.expr_points,
+        auto_plot: lower.auto_plot,
     }
 }
 
@@ -210,13 +499,22 @@ pub fn register_piano_roll_hits(layout: &PianoRollLayout, hits: &mut HitStack) {
         (ID_PR_DRAW, layout.tool_rects[0]),
         (ID_PR_SELECT, layout.tool_rects[1]),
         (ID_PR_SLICE, layout.tool_rects[2]),
+        (ID_PR_SNAP, layout.snap_rect),
+        (ID_PR_SCALE, layout.scale_rect),
+        (ID_PR_FOLD, layout.toggle_rects[0]),
+        (ID_PR_GHOST, layout.toggle_rects[1]),
+        (ID_PR_EXPR_TOGGLE, layout.toggle_rects[2]),
+        (ID_PR_FOLLOW, layout.toggle_rects[3]),
+        (ID_PR_AUDITION, layout.toggle_rects[4]),
     ] {
         hits.add(
             HitRegion::new(id, r, Sense::CLICK)
                 .layer(ZLayer::Base)
-                .cursor(CursorIcon::Pointer),
+                .cursor(CursorIcon::Pointer)
+                .auto_slop(),
         );
     }
+
     hits.push_clip(layout.grid_rect);
     hits.add(
         HitRegion::new(
@@ -235,31 +533,13 @@ pub fn register_piano_roll_hits(layout: &PianoRollLayout, hits: &mut HitStack) {
                 Sense::CLICK | Sense::DRAG | Sense::FOCUS,
             )
             .layer(ZLayer::Base)
-            .cursor(CursorIcon::Grab),
+            .cursor(CursorIcon::Grab)
+            .auto_slop(),
         );
     }
     hits.pop_clip();
-    for (idx, &(_, er)) in layout.expr_list.iter().enumerate() {
-        hits.add(
-            HitRegion::new(ID_PR_EXPR_BASE.child(idx as u64), er, Sense::CLICK)
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::Pointer),
-        );
-    }
-    hits.push_clip(layout.expr_plot);
-    for &(nid, sr) in &layout.expr_stems {
-        hits.add(
-            HitRegion::new(
-                ID_PR_EXPR_STEM_BASE.child(nid),
-                sr,
-                Sense::CLICK | Sense::DRAG | Sense::FOCUS,
-            )
-            .layer(ZLayer::Base)
-            .cursor(CursorIcon::ResizeNs)
-            .slop(3.0),
-        );
-    }
-    hits.pop_clip();
+
+    lanes::register_lower_lane_hits(layout, hits);
 }
 
 pub fn paint_piano_roll(
@@ -268,6 +548,18 @@ pub fn paint_piano_roll(
     vm: &StudioViewModel,
     ws: &Workspace,
     input: &InputState,
+) {
+    paint_piano_roll_with_overlay(ctx, layout, vm, ws, input, None, None);
+}
+
+pub fn paint_piano_roll_with_overlay(
+    ctx: &mut PaintCtx<'_>,
+    layout: &PianoRollLayout,
+    vm: &StudioViewModel,
+    ws: &Workspace,
+    input: &InputState,
+    draw_preview: Option<NoteDrawPreview>,
+    mut overlay: Option<&mut HighFreqOverlay>,
 ) {
     let pal = ctx.palette;
     let track_color = vm.track_color(vm.selected_track_id, ctx.theme);
@@ -289,260 +581,54 @@ pub fn paint_piano_roll(
     });
 
     let tb = Rect::new(up.x, up.y, up.width, 40.0);
-    ctx.cmds.push(Command::Rect {
-        rect: tb,
-        radius: 0.0,
-        color: pal.sheet,
-    });
-    let active_tool = match vm.edit_tool {
-        EditTool::Draw => 0,
-        EditTool::Pointer => 1,
-        EditTool::Slice => 2,
-    };
-    let _ = draw_segmented_control(
-        ctx,
-        layout.tool_seg,
-        &[
-            SegmentItem::text("绘制"),
-            SegmentItem::text("选择"),
-            SegmentItem::text("切片"),
-        ],
-        active_tool,
-        None,
-        None,
-        false,
-    );
-    let mut tx = layout.tool_seg.right() + 12.0;
-    let ty = tb.center().y - 11.0;
-    let snap_txt = format!("吸附 {}", vm.snap_label);
-    ctx.text.draw_label(
-        &snap_txt,
-        &type_scale::SMALL_10_5,
-        Rect::new(tx, tb.y, 58.0, tb.height),
-        TextAlign::Start,
-        pal.sub,
-        ctx.cmds,
-    );
-    tx += 64.0;
-    let scale_txt = if vm.key_signature.is_empty() {
-        "音阶 未设".to_owned()
-    } else {
-        format!("音阶 {}", vm.key_signature)
-    };
-    draw_pill_button(
-        ctx,
-        Rect::new(tx, ty, 78.0, 22.0),
-        Some(&scale_txt),
-        None,
-        PillVariant::Tinted(pal.select),
-        WidgetState::NORMAL.active(!vm.key_signature.is_empty()),
-    );
-    tx += 86.0;
-    for (lbl, active) in [
-        ("折叠", true),
-        ("幽灵音符", false),
-        ("表情", true),
-        ("跟随", vm.follow_playhead),
-        ("试听", false),
-    ] {
-        let w = if lbl.len() > 6 { 64.0 } else { 46.0 };
-        draw_pill_button(
-            ctx,
-            Rect::new(tx, ty, w, 22.0),
-            Some(lbl),
-            None,
-            if active {
-                PillVariant::Tinted(pal.select)
-            } else {
-                PillVariant::Ghost
-            },
-            WidgetState::NORMAL.active(active),
-        );
-        tx += w + 4.0;
-    }
-    let bar_ticks = vm.bar_ticks();
-    let clip_banner = if let Some(c) = vm.selected_clip() {
-        let s_bar = (c.start_tick / bar_ticks).floor() as u32 + 1;
-        let e_bar = ((c.start_tick + c.length_ticks) / bar_ticks)
-            .ceil()
-            .max(f64::from(s_bar)) as u32;
-        format!("• {} · {}–{} 小节", c.title, s_bar, e_bar)
-    } else {
-        "未选择 MIDI 片段".to_owned()
-    };
-    ctx.text.draw_label(
-        &clip_banner,
-        &type_scale::SMALL_10_5,
-        Rect::new(up.right() - 196.0, tb.y, 184.0, tb.height),
-        TextAlign::End,
-        pal.sub,
-        ctx.cmds,
-    );
-    ctx.cmds.push(Command::Line {
-        from: Point::new(up.x, tb.bottom() - 0.5),
-        to: Point::new(up.right(), tb.bottom() - 0.5),
-        width: 1.0,
-        color: pal.line,
-    });
+    paint_toolbar(ctx, tb, layout, vm, input);
 
     let g = layout.grid_rect;
     let ruler_y = tb.bottom();
     let beat_w = g.width / layout.clip_beats.max(1.0);
-    let beat_q = (vm.beat_ticks() / PPQ) as f32;
-    let bar_q = (bar_ticks / PPQ) as f32;
-    let start_bar = (layout.clip_start_beat / bar_q).floor() as u32 + 1;
-    let num_bars = (layout.clip_beats / bar_q).ceil().max(1.0) as u32;
-    for bar in 0..num_bars {
-        let bx = g.x + bar as f32 * bar_q * beat_w;
-        let lbl = format!("{}", start_bar + bar);
-        ctx.text.draw_label(
-            &lbl,
-            &type_scale::MONO_10_5,
-            Rect::new(bx + 4.0, ruler_y + 2.0, 28.0, 18.0),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
-    }
-    let chord_y = ruler_y + 22.0;
-    ctx.text.draw_label(
-        "和弦",
-        &type_scale::CAPTION_10,
-        Rect::new(up.x + 8.0, chord_y, KEY_COL_W - 12.0, 24.0),
-        TextAlign::Start,
-        pal.muted,
-        ctx.cmds,
-    );
-    for ch in &vm.chords {
-        let cr = Rect::new(
-            g.x + ch.start_beat * beat_w + 2.0,
-            chord_y + 2.0,
-            ch.len_beats * beat_w - 6.0,
-            20.0,
-        );
-        ctx.cmds.push(Command::RoundedRect {
-            rect: cr,
-            radii: [radius::CHIP; 4],
-            fill: pal.sheet_2,
-            border_width: 1.0,
-            border_color: pal.line,
-        });
-        let label = format!("{}  {}", ch.name, ch.roman);
-        ctx.text.draw_label(
-            &label,
-            &type_scale::LABEL_12,
-            cr.inflate_xy(-8.0, 0.0),
-            TextAlign::Start,
-            pal.ink,
-            ctx.cmds,
-        );
-    }
-
-    let rows = (layout.pitch_max - layout.pitch_min + 1).max(1) as f32;
-    let row_h = (g.height / rows).max(1.0);
-    for p in (layout.pitch_min..=layout.pitch_max).rev() {
-        let y = g.y + (layout.pitch_max - p) as f32 * row_h;
-        if matches!(p.rem_euclid(12), 1 | 3 | 6 | 8 | 10) {
-            ctx.cmds.push(Command::Rect {
-                rect: Rect::new(g.x, y, g.width, row_h),
-                radius: 0.0,
-                color: pal.sheet_2.with_alpha(0.45),
-            });
-        }
-        ctx.cmds.push(Command::Line {
-            from: Point::new(up.x, y),
-            to: Point::new(g.right(), y),
-            width: 0.75,
-            color: pal.line.with_alpha(0.55),
-        });
-        let show_label = if row_h >= 11.0 {
-            true
-        } else if row_h * 12.0 >= 11.0 {
-            p.rem_euclid(12) == 0
-        } else {
-            p.rem_euclid(24) == 0
-        };
-        if show_label {
-            if let Some(name) = pitch_label(p) {
-                ctx.text.draw_label(
-                    &name,
-                    &type_scale::CAPTION_10,
-                    Rect::new(up.x + 8.0, y, KEY_COL_W - 14.0, row_h.max(12.0)),
-                    TextAlign::Start,
-                    pal.muted,
-                    ctx.cmds,
-                );
-            }
-        }
-    }
-    let total_beats = (layout.clip_beats / beat_q).ceil().max(1.0) as i32;
-    let meter_i = i32::from(vm.meter_num.max(1));
-    for b in 0..=total_beats {
-        let bx = g.x + b as f32 * beat_q * beat_w;
-        ctx.cmds.push(Command::Line {
-            from: Point::new(bx, g.y),
-            to: Point::new(bx, g.bottom()),
-            width: if b % meter_i == 0 { 1.0 } else { 0.75 },
-            color: if b % meter_i == 0 {
-                pal.line_strong.with_alpha(0.65)
-            } else {
-                pal.line.with_alpha(0.4)
-            },
-        });
-    }
-
-    for &(nid, nr) in &layout.note_rects {
-        if let Some(note) = vm.midi_notes.iter().find(|n| n.id == nid) {
-            let fill = if input.hovered() == Some(ID_PR_NOTE_BASE.child(nid)) {
-                track_color.mix(pal.raised, 0.14)
-            } else {
-                track_color
-            };
-            ctx.cmds.push(Command::RoundedRect {
-                rect: nr,
-                radii: [3.0; 4],
-                fill,
-                border_width: if note.selected { 1.5 } else { 0.75 },
-                border_color: if note.selected {
-                    pal.select
-                } else {
-                    track_color.mix(pal.ink, 0.25)
-                },
-            });
-            if note.selected && note.mpe_curve.len() >= 2 {
-                let mut path = PathData::new();
-                for (i, &(tn, off)) in note.mpe_curve.iter().enumerate() {
-                    let pt = Point::new(
-                        nr.x + 3.0 + tn * (nr.width - 6.0).max(2.0),
-                        nr.center().y - off * nr.height * 0.9,
-                    );
-                    if i == 0 {
-                        path.move_to(pt);
-                    } else {
-                        path.line_to(pt);
-                    }
-                }
-                let mut st = StrokeStyle::new(1.5, pal.select);
-                st.cap = LineCapStyle::Round;
-                st.join = LineJoinStyle::Round;
-                ctx.cmds.push(Command::Path {
-                    path: Arc::new(path),
-                    fill: None,
-                    stroke: Some(st),
-                });
-            }
-        }
-    }
-
+    let beat_q = (vm.beat_ticks() / PPQ).max(0.25) as f32;
+    let bar_q = (vm.bar_ticks() / PPQ).max(1.0) as f32;
     let ph_beats = (vm.playhead_tick / PPQ) as f32 - layout.clip_start_beat;
-    if ph_beats >= 0.0 && ph_beats <= layout.clip_beats {
+
+    paint_ruler_and_chords(ctx, up, g, ruler_y, beat_w, bar_q, ph_beats, layout, vm);
+
+    let active_preview = resolve_draw_preview(draw_preview, layout, vm, input, beat_w);
+    let active_scale = parse_key_signature(&vm.key_signature);
+    paint_pitch_rows_and_keys(
+        ctx,
+        up,
+        g,
+        layout,
+        vm,
+        active_scale,
+        active_preview.map(|p| i32::from(p.key)),
+        track_color,
+    );
+
+    ctx.cmds.push(Command::PushClip(g));
+    paint_vertical_grid(ctx, g, beat_w, beat_q, bar_q, layout, vm);
+    if vm.pr_ghost_notes {
+        paint_ghost_clips(ctx, g, beat_w, layout, vm);
+    }
+    paint_notes(ctx, layout, vm, input, track_color);
+    if let Some(preview) = active_preview {
+        paint_draw_preview_ghost(ctx, g, beat_w, layout, preview, track_color);
+    }
+    ctx.cmds.push(Command::PopClip);
+
+    if (0.0..=layout.clip_beats).contains(&ph_beats) {
         let ph_x = g.x + ph_beats * beat_w;
-        ctx.cmds.push(Command::Line {
-            from: Point::new(ph_x, ruler_y + 16.0),
-            to: Point::new(ph_x, g.bottom()),
-            width: 1.5,
-            color: pal.playhead,
-        });
+        let ph_rect = Rect::new(
+            ph_x - 0.75,
+            ruler_y + 16.0,
+            1.5,
+            (g.bottom() - (ruler_y + 16.0)).max(0.0),
+        );
+        if let Some(ov) = overlay.as_mut() {
+            ov.push_playhead(ph_rect);
+        } else {
+            push_rect(ctx.cmds, ph_rect, 0.0, pal.playhead);
+        }
     }
     ctx.cmds.push(Command::PopClip);
 
@@ -559,18 +645,663 @@ pub fn paint_piano_roll(
         rect: lo,
         radius: radius::SHEET,
     });
-    lanes::paint_expression_and_automation(ctx, layout, vm, track_color);
+    lanes::paint_expression_and_automation(ctx, layout, vm, input, track_color, overlay);
     ctx.cmds.push(Command::PopClip);
+}
+
+fn paint_toolbar(
+    ctx: &mut PaintCtx<'_>,
+    tb: Rect,
+    layout: &PianoRollLayout,
+    vm: &StudioViewModel,
+    input: &InputState,
+) {
+    let pal = ctx.palette;
+    push_rect(ctx.cmds, tb, 0.0, pal.sheet);
+
+    let active_tool = match vm.edit_tool {
+        EditTool::Draw => 0,
+        EditTool::Pointer => 1,
+        EditTool::Slice => 2,
+    };
+    let tool_ids = [ID_PR_DRAW, ID_PR_SELECT, ID_PR_SLICE];
+    let hov_tool = tool_ids.iter().position(|&id| input.hovered() == Some(id));
+    let prs_tool = tool_ids.iter().position(|&id| input.is_pressed(id));
+    let _ = draw_segmented_control(
+        ctx,
+        layout.tool_seg,
+        &[
+            SegmentItem::text("绘制"),
+            SegmentItem::text("选择"),
+            SegmentItem::text("切片"),
+        ],
+        active_tool,
+        hov_tool,
+        prs_tool,
+        false,
+    );
+
+    let snap_lbl = if vm.snap_label.trim().is_empty() {
+        "吸附 关".to_owned()
+    } else {
+        format!("吸附 {}", vm.snap_label)
+    };
+    let snap_on = snap_beats_for_vm(vm, 64.0) > 0.0;
+    draw_pill_button(
+        ctx,
+        layout.snap_rect,
+        Some(&snap_lbl),
+        None,
+        if snap_on {
+            PillVariant::Neutral
+        } else {
+            PillVariant::Ghost
+        },
+        WidgetState::from_input(ID_PR_SNAP, input).active(snap_on),
+    );
+
+    let scale_txt = if vm.key_signature.is_empty() {
+        "音阶 未设".to_owned()
+    } else {
+        format!("音阶 {}", vm.key_signature)
+    };
+    draw_pill_button(
+        ctx,
+        layout.scale_rect,
+        Some(&scale_txt),
+        None,
+        if vm.pr_scale_lock {
+            PillVariant::Tinted(pal.select)
+        } else {
+            PillVariant::Neutral
+        },
+        WidgetState::from_input(ID_PR_SCALE, input).active(vm.pr_scale_lock),
+    );
+
+    for (idx, (wid, lbl, active)) in [
+        (ID_PR_FOLD, "折叠", vm.pr_fold),
+        (ID_PR_GHOST, "幽灵音符", vm.pr_ghost_notes),
+        (ID_PR_EXPR_TOGGLE, "表情", vm.pr_expr_visible),
+        (ID_PR_FOLLOW, "跟随", vm.pr_follow),
+        (ID_PR_AUDITION, "试听", vm.pr_audition),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        draw_pill_button(
+            ctx,
+            layout.toggle_rects[idx],
+            Some(lbl),
+            None,
+            if active {
+                PillVariant::Tinted(pal.select)
+            } else {
+                PillVariant::Ghost
+            },
+            WidgetState::from_input(wid, input).active(active),
+        );
+    }
+
+    let banner_x = layout.toggle_rects[4].right() + 8.0;
+    let banner_w = (tb.right() - 10.0 - banner_x).max(0.0);
+    if banner_w >= 48.0 {
+        let bar_ticks = vm.bar_ticks().max(1.0);
+        let clip_banner = if let Some(c) = vm.selected_clip() {
+            let s_bar = (c.start_tick / bar_ticks).floor() as u32 + 1;
+            let e_bar = ((c.start_tick + c.length_ticks) / bar_ticks)
+                .ceil()
+                .max(f64::from(s_bar)) as u32;
+            format!("• {} · {s_bar}–{e_bar} 小节", c.title)
+        } else {
+            "未选择 MIDI 片段".to_owned()
+        };
+        ctx.text.draw_label(
+            &clip_banner,
+            &type_scale::SMALL_10_5,
+            Rect::new(banner_x, tb.y, banner_w, tb.height),
+            TextAlign::End,
+            pal.sub,
+            ctx.cmds,
+        );
+    }
+
+    push_line(
+        ctx.cmds,
+        tb.x,
+        tb.bottom() - 0.5,
+        tb.right(),
+        tb.bottom() - 0.5,
+        1.0,
+        pal.line,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_ruler_and_chords(
+    ctx: &mut PaintCtx<'_>,
+    up: Rect,
+    g: Rect,
+    ruler_y: f32,
+    beat_w: f32,
+    bar_q: f32,
+    ph_beats: f32,
+    layout: &PianoRollLayout,
+    vm: &StudioViewModel,
+) {
+    let pal = ctx.palette;
+    let chord_y = ruler_y + 22.0;
+
+    let start_bar = (layout.clip_start_beat / bar_q).floor() as u32 + 1;
+    let num_bars = (layout.clip_beats / bar_q).ceil().max(1.0) as u32;
+    for bar in 0..num_bars {
+        let bx = g.x + bar as f32 * bar_q * beat_w;
+        if bx > g.right() {
+            break;
+        }
+        let lbl = (start_bar + bar).to_string();
+        ctx.text.draw_label(
+            &lbl,
+            &type_scale::MONO_10_5,
+            Rect::new(bx + 4.0, ruler_y + 2.0, 28.0, 18.0),
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+        push_line(
+            ctx.cmds,
+            bx,
+            ruler_y + 14.0,
+            bx,
+            chord_y,
+            0.75,
+            pal.line_strong.with_alpha(0.6),
+        );
+    }
+
+    push_line(
+        ctx.cmds,
+        up.x,
+        chord_y,
+        up.right(),
+        chord_y,
+        0.75,
+        pal.line.with_alpha(0.65),
+    );
+    push_rect(
+        ctx.cmds,
+        Rect::new(up.x, chord_y, up.width, (g.y - chord_y).max(0.0)),
+        0.0,
+        pal.sheet.with_alpha(0.55),
+    );
+    ctx.text.draw_label(
+        "和弦",
+        &type_scale::CAPTION_10,
+        Rect::new(up.x + 8.0, chord_y, KEY_COL_W - 12.0, 24.0),
+        TextAlign::Start,
+        pal.muted,
+        ctx.cmds,
+    );
+
+    if vm.chords.is_empty() {
+        ctx.text.draw_label(
+            "—",
+            &type_scale::CAPTION_10,
+            Rect::new(g.x + 6.0, chord_y + 2.0, 24.0, 20.0),
+            TextAlign::Start,
+            pal.muted.with_alpha(0.65),
+            ctx.cmds,
+        );
+    } else {
+        for ch in &vm.chords {
+            let x0 = (g.x + ch.start_beat * beat_w + 2.0).max(g.x);
+            let x1 = (g.x + (ch.start_beat + ch.len_beats) * beat_w - 3.0).min(g.right());
+            let w = x1 - x0;
+            if w < 14.0 {
+                continue;
+            }
+            let cr = Rect::new(x0, chord_y + 2.0, w, 20.0);
+            let active = (ch.start_beat..ch.start_beat + ch.len_beats).contains(&ph_beats);
+            push_rrect(
+                ctx.cmds,
+                cr,
+                radius::CHIP,
+                if active {
+                    pal.sheet_2.mix(pal.select, 0.14)
+                } else {
+                    pal.sheet_2
+                },
+                1.0,
+                if active {
+                    pal.select.with_alpha(0.6)
+                } else {
+                    pal.line
+                },
+            );
+            let full_lbl;
+            let text = if !ch.roman.is_empty() && w >= 54.0 {
+                full_lbl = format!("{}  {}", ch.name, ch.roman);
+                full_lbl.as_str()
+            } else {
+                ch.name.as_str()
+            };
+            ctx.text.draw_label(
+                text,
+                &type_scale::LABEL_12,
+                cr.inflate_xy(-6.0, 0.0),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+        }
+    }
+
+    push_line(
+        ctx.cmds,
+        up.x,
+        g.y - 0.5,
+        up.right(),
+        g.y - 0.5,
+        1.0,
+        pal.line,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_pitch_rows_and_keys(
+    ctx: &mut PaintCtx<'_>,
+    up: Rect,
+    g: Rect,
+    layout: &PianoRollLayout,
+    vm: &StudioViewModel,
+    active_scale: Option<(i32, &'static [i32])>,
+    highlighted_pitch: Option<i32>,
+    track_color: Color,
+) {
+    let pal = ctx.palette;
+    let row_h = layout.row_height();
+
+    for (row_idx, &p) in layout.visible_pitches.iter().enumerate() {
+        let y = g.y + row_idx as f32 * row_h;
+        let is_black = matches!(p.rem_euclid(12), 1 | 3 | 6 | 8 | 10);
+        let is_tonic = active_scale.is_some_and(|(root, _)| (p - root).rem_euclid(12) == 0);
+        let in_scale = active_scale.is_none_or(|(root, iv)| pitch_in_scale(p, root, iv));
+        let is_hl = highlighted_pitch == Some(p);
+
+        let row_bg = if is_hl {
+            Some(pal.select.with_alpha(0.11))
+        } else if vm.pr_fold {
+            if is_tonic {
+                Some(track_color.with_alpha(0.08))
+            } else if row_idx % 2 == 1 {
+                Some(pal.sheet_2.with_alpha(0.35))
+            } else {
+                None
+            }
+        } else if !in_scale && (vm.pr_scale_lock || active_scale.is_some()) {
+            Some(pal.well.with_alpha(0.45))
+        } else if is_black {
+            Some(pal.sheet_2.with_alpha(0.45))
+        } else if is_tonic {
+            Some(track_color.with_alpha(0.06))
+        } else {
+            None
+        };
+        if let Some(bg) = row_bg {
+            push_rect(ctx.cmds, Rect::new(g.x, y, g.width, row_h), 0.0, bg);
+        }
+
+        let key_fill = if is_hl {
+            pal.select.with_alpha(0.24)
+        } else if is_black {
+            pal.sheet_3.with_alpha(0.85)
+        } else {
+            pal.sheet
+        };
+        push_rect(
+            ctx.cmds,
+            Rect::new(up.x, y, KEY_COL_W, row_h),
+            0.0,
+            key_fill,
+        );
+        if is_tonic {
+            push_rect(
+                ctx.cmds,
+                Rect::new(up.x + 2.0, y + 1.5, 2.5, (row_h - 3.0).max(2.0)),
+                1.0,
+                if vm.pr_scale_lock {
+                    pal.select
+                } else {
+                    track_color
+                },
+            );
+        }
+
+        let line_w = if is_tonic || p.rem_euclid(12) == 0 {
+            0.85
+        } else {
+            0.55
+        };
+        let line_c = if is_tonic {
+            pal.line_strong.with_alpha(0.6)
+        } else {
+            pal.line.with_alpha(0.5)
+        };
+        push_line(ctx.cmds, up.x, y, g.right(), y, line_w, line_c);
+
+        let show_label = row_h >= 11.0
+            || (row_h * 12.0 >= 11.0 && (p.rem_euclid(12) == 0 || is_tonic))
+            || p.rem_euclid(24) == 0;
+        if show_label {
+            if let Some(name) = pitch_label(p) {
+                let lbl_col = if is_hl || is_tonic {
+                    pal.ink
+                } else if !in_scale && !vm.pr_fold {
+                    pal.muted.with_alpha(0.5)
+                } else {
+                    pal.muted
+                };
+                ctx.text.draw_label(
+                    &name,
+                    &type_scale::CAPTION_10,
+                    Rect::new(up.x + 7.0, y, KEY_COL_W - 11.0, row_h.max(12.0)),
+                    TextAlign::Start,
+                    lbl_col,
+                    ctx.cmds,
+                );
+            }
+        }
+    }
+
+    push_line(
+        ctx.cmds,
+        g.x,
+        g.y,
+        g.x,
+        g.bottom(),
+        1.0,
+        pal.line_strong.with_alpha(0.75),
+    );
+}
+
+fn paint_vertical_grid(
+    ctx: &mut PaintCtx<'_>,
+    g: Rect,
+    beat_w: f32,
+    beat_q: f32,
+    bar_q: f32,
+    layout: &PianoRollLayout,
+    vm: &StudioViewModel,
+) {
+    let pal = ctx.palette;
+    let num_bars = (layout.clip_beats / bar_q).ceil().max(1.0) as u32;
+    for bar in 0..num_bars {
+        if bar % 2 == 1 {
+            let x0 = g.x + bar as f32 * bar_q * beat_w;
+            let w = (bar_q * beat_w).min((g.right() - x0).max(0.0));
+            if w > 0.5 {
+                push_rect(
+                    ctx.cmds,
+                    Rect::new(x0, g.y, w, g.height),
+                    0.0,
+                    pal.sheet_2.with_alpha(0.20),
+                );
+            }
+        }
+    }
+
+    let sub_beats = snap_beats_for_vm(vm, beat_w);
+    if sub_beats > 0.0 && sub_beats < beat_q && sub_beats * beat_w >= 4.5 {
+        let total_subs = ((layout.clip_beats / sub_beats).ceil() as usize).min(512);
+        let sub_col = pal.line.with_alpha(0.28);
+        for s in 1..total_subs {
+            let b = s as f32 * sub_beats;
+            let beat_ratio = b / beat_q;
+            if (beat_ratio - beat_ratio.round()).abs() < 1e-3 {
+                continue;
+            }
+            let sx = g.x + b * beat_w;
+            if sx >= g.right() {
+                break;
+            }
+            push_line(ctx.cmds, sx, g.y, sx, g.bottom(), 0.5, sub_col);
+        }
+    }
+
+    let total_beats = ((layout.clip_beats / beat_q).ceil().max(1.0) as i32).min(512);
+    let meter_i = i32::from(vm.meter_num.max(1));
+    for b in 0..=total_beats {
+        let bx = g.x + b as f32 * beat_q * beat_w;
+        if bx > g.right() + 0.5 {
+            break;
+        }
+        let is_bar = b % meter_i == 0;
+        push_line(
+            ctx.cmds,
+            bx,
+            g.y,
+            bx,
+            g.bottom(),
+            if is_bar { 1.0 } else { 0.75 },
+            if is_bar {
+                pal.line_strong.with_alpha(0.70)
+            } else {
+                pal.line.with_alpha(0.45)
+            },
+        );
+    }
+}
+
+fn paint_ghost_clips(
+    ctx: &mut PaintCtx<'_>,
+    g: Rect,
+    beat_w: f32,
+    layout: &PianoRollLayout,
+    vm: &StudioViewModel,
+) {
+    let pal = ctx.palette;
+    let ghost_h = (layout.row_height() - 2.0).max(3.0);
+
+    for clip in &vm.clips {
+        if clip.kind != ClipKindVm::Midi || clip.id == vm.selected_clip_id {
+            continue;
+        }
+        let clip_start_b = (clip.start_tick / PPQ) as f32 - layout.clip_start_beat;
+        let clip_len_b = (clip.length_ticks / PPQ).max(0.25) as f32;
+        if clip_start_b + clip_len_b <= 0.0 || clip_start_b >= layout.clip_beats {
+            continue;
+        }
+        let ghost_col = clip.color(ctx.theme).mix(pal.muted, 0.55).with_alpha(0.26);
+        if !clip.mini_notes.is_empty() {
+            for mn in &clip.mini_notes {
+                let pitch = (36.0 + mn.pitch_norm * 48.0).round() as i32 + clip.transpose;
+                let Some(y) = layout.pitch_to_y(pitch) else {
+                    continue;
+                };
+                let gx = g.x + (clip_start_b + mn.start_norm * clip_len_b) * beat_w;
+                let gw = (mn.len_norm * clip_len_b * beat_w).max(5.0);
+                push_rect(
+                    ctx.cmds,
+                    Rect::new(gx, y + 1.0, gw, ghost_h),
+                    2.0,
+                    ghost_col,
+                );
+            }
+        } else {
+            let pitch = (60 + clip.transpose).clamp(layout.pitch_min, layout.pitch_max);
+            if let Some(y) = layout.pitch_to_y(pitch) {
+                let gx = g.x + clip_start_b * beat_w;
+                push_rect(
+                    ctx.cmds,
+                    Rect::new(gx, y + 1.0, (clip_len_b * beat_w).max(8.0), ghost_h),
+                    2.0,
+                    ghost_col,
+                );
+            }
+        }
+    }
+}
+
+fn paint_notes(
+    ctx: &mut PaintCtx<'_>,
+    layout: &PianoRollLayout,
+    vm: &StudioViewModel,
+    input: &InputState,
+    track_color: Color,
+) {
+    let pal = ctx.palette;
+    for &(nid, nr) in &layout.note_rects {
+        let Some(note) = vm.midi_notes.iter().find(|n| n.id == nid) else {
+            continue;
+        };
+        let vel_t = (f32::from(note.velocity) / 127.0).clamp(0.25, 1.0);
+        let base_fill = track_color.with_alpha(0.58 + vel_t * 0.42);
+        let fill = if input.hovered() == Some(ID_PR_NOTE_BASE.child(nid)) {
+            base_fill.mix(pal.raised, 0.16)
+        } else {
+            base_fill
+        };
+        push_rrect(
+            ctx.cmds,
+            nr,
+            3.0,
+            fill,
+            if note.selected { 1.5 } else { 0.75 },
+            if note.selected {
+                pal.select
+            } else {
+                track_color.mix(pal.ink, 0.25)
+            },
+        );
+        if nr.width >= 26.0 && nr.height >= 12.0 {
+            if let Some(lbl) = pitch_label(note.pitch) {
+                ctx.text.draw_label(
+                    &lbl,
+                    &type_scale::CAPTION_10,
+                    Rect::new(nr.x + 4.0, nr.y, (nr.width - 6.0).max(0.0), nr.height),
+                    TextAlign::Start,
+                    pal.on_primary.with_alpha(0.92),
+                    ctx.cmds,
+                );
+            }
+        }
+        if note.selected && note.mpe_curve.len() >= 2 {
+            let mut path = PathData::new();
+            for (i, &(tn, off)) in note.mpe_curve.iter().enumerate() {
+                let pt = Point::new(
+                    nr.x + 3.0 + tn.clamp(0.0, 1.0) * (nr.width - 6.0).max(2.0),
+                    nr.center().y - (off - 0.5) * nr.height * 0.85,
+                );
+                if i == 0 {
+                    path.move_to(pt);
+                } else {
+                    path.line_to(pt);
+                }
+            }
+            let mut st = StrokeStyle::new(1.5, pal.select);
+            st.cap = LineCapStyle::Round;
+            st.join = LineJoinStyle::Round;
+            ctx.cmds.push(Command::Path {
+                path: Arc::new(path),
+                fill: None,
+                stroke: Some(st),
+            });
+        }
+    }
+}
+
+fn resolve_draw_preview(
+    explicit: Option<NoteDrawPreview>,
+    layout: &PianoRollLayout,
+    vm: &StudioViewModel,
+    input: &InputState,
+    beat_w: f32,
+) -> Option<NoteDrawPreview> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    if vm.edit_tool != EditTool::Draw {
+        return None;
+    }
+    if input.hovered() != Some(ID_PR_GRID) && !input.is_pressed(ID_PR_GRID) {
+        return None;
+    }
+    let ptr = input.pointer?;
+    if !layout.grid_rect.contains(ptr) {
+        return None;
+    }
+    let snap = snap_beats_for_vm(vm, beat_w);
+    let (start_tick, key) = grid_pos_to_note(layout, ptr, snap);
+    let default_beats = if snap > 0.0 { snap.max(0.25) } else { 0.5 };
+    let length_ticks = (f64::from(default_beats) * PPQ).round().max(120.0) as i64;
+    Some(NoteDrawPreview {
+        start_tick,
+        length_ticks,
+        key,
+    })
+}
+
+fn paint_draw_preview_ghost(
+    ctx: &mut PaintCtx<'_>,
+    g: Rect,
+    beat_w: f32,
+    layout: &PianoRollLayout,
+    preview: NoteDrawPreview,
+    track_color: Color,
+) {
+    let pal = ctx.palette;
+    let Some(y) = layout.pitch_to_y(i32::from(preview.key)) else {
+        return;
+    };
+    let row_h = layout.row_height();
+    let pad = if row_h >= 6.0 { 1.0 } else { 0.0 };
+    let h = if row_h >= 6.0 {
+        (row_h - 2.0).max(4.0)
+    } else {
+        (row_h - 0.5).max(1.0).min(row_h.max(1.0))
+    };
+    let start_b = (preview.start_tick as f64 / PPQ) as f32;
+    let len_b = (preview.length_ticks.max(1) as f64 / PPQ) as f32;
+    let nr = Rect::new(
+        g.x + start_b * beat_w,
+        y + pad,
+        (len_b * beat_w).max(8.0),
+        h,
+    );
+
+    push_rrect(
+        ctx.cmds,
+        nr,
+        3.0,
+        track_color.with_alpha(0.32),
+        1.25,
+        pal.select.with_alpha(0.90),
+    );
+    if nr.width >= 24.0 && nr.height >= 11.0 {
+        if let Some(lbl) = pitch_label(i32::from(preview.key)) {
+            ctx.text.draw_label(
+                &lbl,
+                &type_scale::CAPTION_10,
+                Rect::new(nr.x + 4.0, nr.y, (nr.width - 6.0).max(0.0), nr.height),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+        }
+    }
 }
 
 pub(crate) fn pitch_label(pitch: i32) -> Option<String> {
     let octave = pitch.div_euclid(12) - 1;
     let name = match pitch.rem_euclid(12) {
         0 => "C",
+        1 => "C\u{266F}",
         2 => "D",
+        3 => "E\u{266D}",
         4 => "E",
         5 => "F",
+        6 => "F\u{266F}",
         7 => "G",
+        8 => "A\u{266D}",
         9 => "A",
         10 => "B\u{266D}",
         11 => "B",

@@ -631,3 +631,392 @@ fn unpack_container_cleans_up_empty_container_pool_and_reloads_cleanly() {
     assert!(loaded.clip_pools().is_empty());
     validate_project(&loaded).unwrap();
 }
+
+#[test]
+fn remove_clip_cascades_take_lane_refs_and_cross_track_move_clip_rejects() {
+    let dir = common::TestDirectory::new();
+    let path = dir.path().join("take-lane-invariants.purloom");
+
+    let mut project = Project::new();
+    let mut history = History::new();
+    let asset = project
+        .add_asset("audio/take.wav", "a".repeat(64), 2, 48_000, 96_000)
+        .unwrap();
+    let t1 = TrackId(
+        history
+            .do_changes(&mut project, Command::AddTrack { name: "Vox".into() })
+            .unwrap()
+            .created[0],
+    );
+    let t2 = TrackId(
+        history
+            .do_changes(&mut project, Command::AddTrack { name: "Other".into() })
+            .unwrap()
+            .created[0],
+    );
+    let take_clip = ClipId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddClip {
+                    track: t1,
+                    asset,
+                    start: Tick(0),
+                    source_offset: 0,
+                    source_frames: 48_000,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let lane_id = LaneId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTakeLane {
+                    track: t1,
+                    name: "Take 1".into(),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    history
+        .do_(
+            &mut project,
+            Command::SetTakeLaneSourceClip {
+                id: lane_id,
+                source_clip: Some(take_clip),
+            },
+        )
+        .unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::SetCompRegion {
+                take_lane: lane_id,
+                active_ranges: vec![(Tick(0), Tick(960), take_clip)],
+            },
+        )
+        .unwrap();
+    validate_project(&project).unwrap();
+
+    // Moving a TakeLane-referenced clip to a different track must be rejected cleanly.
+    let before_move = project.snapshot();
+    assert!(matches!(
+        history.do_(
+            &mut project,
+            Command::MoveClip {
+                id: take_clip,
+                track: t2,
+                start: Tick(0),
+            }
+        ),
+        Err(Error::InvariantViolation(InvariantViolation::TakeLaneRange))
+    ));
+    assert_eq!(project, before_move);
+    validate_project(&project).unwrap();
+
+    // Moving on the same track stays valid.
+    history
+        .do_(
+            &mut project,
+            Command::MoveClip {
+                id: take_clip,
+                track: t1,
+                start: Tick(480),
+            },
+        )
+        .unwrap();
+    validate_project(&project).unwrap();
+
+    // Removing a TakeLane-referenced clip cascade-clears source_clip and active_ranges cleanly.
+    history
+        .do_(&mut project, Command::RemoveClip { id: take_clip })
+        .unwrap();
+    assert!(project.audio_clip(take_clip).is_none());
+    let lane = project.take_lanes().get(&lane_id).unwrap();
+    assert_eq!(lane.source_clip, None);
+    assert!(lane.active_ranges.is_empty());
+    validate_project(&project).unwrap();
+    purloom_core::save_atomic(&project, &path).unwrap();
+    let reopened = purloom_core::open_project(&path).unwrap().project;
+    assert_eq!(reopened, project);
+
+    // Undo restores clip, source_clip, and active_ranges cleanly.
+    assert!(history.undo(&mut project).unwrap());
+    assert!(project.audio_clip(take_clip).is_some());
+    let lane = project.take_lanes().get(&lane_id).unwrap();
+    assert_eq!(lane.source_clip, Some(take_clip));
+    assert_eq!(lane.active_ranges, vec![(Tick(0), Tick(960), take_clip)]);
+    validate_project(&project).unwrap();
+
+    // Redo re-removes clip and clears TakeLane refs cleanly.
+    assert!(history.redo(&mut project).unwrap());
+    assert!(project.audio_clip(take_clip).is_none());
+    let lane = project.take_lanes().get(&lane_id).unwrap();
+    assert_eq!(lane.source_clip, None);
+    assert!(lane.active_ranges.is_empty());
+    validate_project(&project).unwrap();
+}
+
+#[test]
+fn move_container_cross_track_rejects_take_lane_referenced_descendants_and_same_track_allows() {
+    let mut project = Project::new();
+    let mut history = History::new();
+    let asset = project
+        .add_asset("audio/takes.wav", "c".repeat(64), 2, 48_000, 96_000)
+        .unwrap();
+    let t1 = TrackId(
+        history
+            .do_changes(&mut project, Command::AddTrack { name: "T1".into() })
+            .unwrap()
+            .created[0],
+    );
+    let t2 = TrackId(
+        history
+            .do_changes(&mut project, Command::AddTrack { name: "T2".into() })
+            .unwrap()
+            .created[0],
+    );
+
+    // 1. Nested Audio take container: inner_audio_cont(take_audio) inside outer_audio_cont(sibling_audio)
+    let take_audio = ClipId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddClip {
+                    track: t1,
+                    asset,
+                    start: Tick(0),
+                    source_offset: 0,
+                    source_frames: 48_000,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let sibling_audio = ClipId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddClip {
+                    track: t1,
+                    asset,
+                    start: Tick(960),
+                    source_offset: 0,
+                    source_frames: 48_000,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let audio_lane = LaneId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTakeLane {
+                    track: t1,
+                    name: "Audio Take".into(),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    history
+        .do_(
+            &mut project,
+            Command::SetTakeLaneSourceClip {
+                id: audio_lane,
+                source_clip: Some(take_audio),
+            },
+        )
+        .unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::SetCompRegion {
+                take_lane: audio_lane,
+                active_ranges: vec![(Tick(0), Tick(960), take_audio)],
+            },
+        )
+        .unwrap();
+
+    let inner_audio_cont = ContainerId(
+        history
+            .do_changes(
+                &mut project,
+                Command::NestClipsToContainer {
+                    track: t1,
+                    children: vec![take_audio],
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let outer_audio_cont = ContainerId(
+        history
+            .do_changes(
+                &mut project,
+                Command::NestClipsToContainer {
+                    track: t1,
+                    children: vec![sibling_audio],
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    history
+        .do_(
+            &mut project,
+            Command::ResizeContainer {
+                id: outer_audio_cont,
+                length: Tick(1_920),
+            },
+        )
+        .unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::MoveContainer {
+                id: outer_audio_cont,
+                track: t1,
+                start: Tick(0),
+            },
+        )
+        .unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::AddContainerChild {
+                container: outer_audio_cont,
+                child: ContainerChild::Container(inner_audio_cont),
+            },
+        )
+        .unwrap();
+    validate_project(&project).unwrap();
+
+    let before_cross = project.snapshot();
+    assert!(matches!(
+        history.do_(
+            &mut project,
+            Command::MoveContainer {
+                id: outer_audio_cont,
+                track: t2,
+                start: Tick(0),
+            }
+        ),
+        Err(Error::InvariantViolation(InvariantViolation::TakeLaneRange))
+    ));
+    assert_eq!(project, before_cross);
+    validate_project(&project).unwrap();
+
+    // Same-track MoveContainer is allowed and undo/redo preserve validity
+    history
+        .do_(
+            &mut project,
+            Command::MoveContainer {
+                id: outer_audio_cont,
+                track: t1,
+                start: Tick(480),
+            },
+        )
+        .unwrap();
+    assert_eq!(project.audio_clip(take_audio).unwrap().start, Tick(480));
+    validate_project(&project).unwrap();
+
+    assert!(history.undo(&mut project).unwrap());
+    assert_eq!(project.audio_clip(take_audio).unwrap().start, Tick(0));
+    validate_project(&project).unwrap();
+
+    assert!(history.redo(&mut project).unwrap());
+    assert_eq!(project.audio_clip(take_audio).unwrap().start, Tick(480));
+    validate_project(&project).unwrap();
+
+    // 2. Nested NoteClip take container: cross-track MoveContainer must also be rejected
+    let take_note = ClipId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddNoteClip {
+                    track: t1,
+                    start: Tick(0),
+                    length: Tick(480),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    history
+        .do_(
+            &mut project,
+            Command::AddNotes {
+                clip: take_note,
+                notes: vec![NewNote {
+                    start: Tick(0),
+                    length: Tick(240),
+                    key: 60,
+                    velocity: 100,
+                }],
+            },
+        )
+        .unwrap();
+    let note_lane = LaneId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTakeLane {
+                    track: t1,
+                    name: "Note Take".into(),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    history
+        .do_(
+            &mut project,
+            Command::SetTakeLaneSourceClip {
+                id: note_lane,
+                source_clip: Some(take_note),
+            },
+        )
+        .unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::SetCompRegion {
+                take_lane: note_lane,
+                active_ranges: vec![(Tick(0), Tick(480), take_note)],
+            },
+        )
+        .unwrap();
+    let note_cont = ContainerId(
+        history
+            .do_changes(
+                &mut project,
+                Command::NestClipsToContainer {
+                    track: t1,
+                    children: vec![take_note],
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    validate_project(&project).unwrap();
+
+    let before_note_cross = project.snapshot();
+    assert!(matches!(
+        history.do_(
+            &mut project,
+            Command::MoveContainer {
+                id: note_cont,
+                track: t2,
+                start: Tick(0),
+            }
+        ),
+        Err(Error::InvariantViolation(InvariantViolation::TakeLaneRange))
+    ));
+    assert_eq!(project, before_note_cross);
+    validate_project(&project).unwrap();
+}

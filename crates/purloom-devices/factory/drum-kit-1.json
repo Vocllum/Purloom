@@ -42,7 +42,12 @@
 "ports":[{"key":"notes","domain":"event","dir":"in","channels":1},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
 "exposed":[{"key":"kick_gain","name":"Kick gain","node":1,"target":"gain"},{"key":"snare_gain","name":"Snare gain","node":2,"target":"gain"}],
 "panels":[{"id":34,"name":"Drum Kit","schema":1,"bindings":[{"control":"kick_gain","exposed":"kick_gain"},{"control":"snare_gain","exposed":"snare_gain"}],"blob":{"layout":"row"}}],
-"presets":[{"id":35,"name":"Init","values":{"kick_gain":0.5,"snare_gain":0.5}}],
+"presets":[
+{"id":35,"name":"Init","values":{"kick_gain":0.5,"snare_gain":0.5}},
+{"id":36,"name":"Punchy Club","values":{"kick_gain":0.72,"snare_gain":0.62}},
+{"id":37,"name":"Snare Forward","values":{"kick_gain":0.45,"snare_gain":0.78}},
+{"id":38,"name":"Soft Pocket","values":{"kick_gain":0.38,"snare_gain":0.42}}
+],
 "origin":{"kind":"purloom.drum-kit","version":1}
 },
 "renames":[]

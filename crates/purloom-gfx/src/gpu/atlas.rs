@@ -11,10 +11,9 @@ const PADDING: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct MaskKey {
-    ptr: usize,
+    id: u64,
     width: u32,
     height: u32,
-    hash: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -178,10 +177,9 @@ impl GpuAtlas {
             return None;
         }
         let key = MaskKey {
-            ptr: Arc::as_ptr(mask) as usize,
+            id: mask.id(),
             width: w,
             height: h,
-            hash: hash_bytes_fast(mask.coverage()),
         };
         if let Some(entry) = self.r8_entries.get_mut(&key) {
             entry.last_frame = self.frame_index;

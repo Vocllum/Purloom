@@ -8,28 +8,31 @@ mod dispatch;
 
 use std::sync::Arc;
 
-use purloom_gfx::{Color, Command, FrameScene, HighFreqOverlay, Mask, Point, Rect, Scene};
+use purloom_gfx::{
+    Color, Command, FrameScene, HighFreqOverlay, Mask, MotionPolicy, Point, Rect, Scene, SpringSpec,
+};
 use purloom_ui_core::layout::sty::{self, StyleExt};
 use purloom_ui_core::{
-    paper_grain_mask, place_popover, radius, type_scale, AmbientClock, ClayBudget, ClipHue,
-    CursorIcon, Dismiss, HitRegion, HitStack, InputEvent, InputState, LayoutTree, OverlayEntry,
-    OverlayId, OverlayStack, PeekState, PeekTarget, Sense, Side, SpringClock, TextAlign,
-    TextEngine, ThemeCraft, ThemeId, TransportMood, WidgetId, Workspace, WorkspaceMsg, ZLayer,
+    paper_grain_mask, place_popover, radius, springs, type_scale, AmbientClock, AmbientMode,
+    AnimKey, ClayBudget, ClipHue, CursorIcon, Dismiss, HitRegion, HitStack, InputEvent, InputState,
+    LayoutTree, OverlayEntry, OverlayId, OverlayStack, Palette, PeekState, PeekTarget, Sense, Side,
+    SpringClock, TextAlign, TextEngine, ThemeCraft, ThemeId, TransportMood, WidgetId, Workspace,
+    WorkspaceMsg, ZLayer,
 };
 use purloom_widgets::{
-    clip_picker_palette, draw_color_picker_popover, draw_desk_backdrop, draw_float_glass,
-    draw_splitter, FloatGlassOptions, Orientation, PaintCtx,
+    clip_picker_palette, draw_color_picker_popover, draw_float_glass, draw_icon, draw_splitter,
+    FloatGlassOptions, Icon, Orientation, PaintCtx,
 };
 
 use crate::arranger;
 use crate::comping;
-use crate::device_dock;
-use crate::footer::{self, FOOTER_H};
+use crate::device_dock::{self, DockLayout};
+use crate::footer::{self, FooterLayout, FOOTER_H};
 use crate::inspector::{self, InspectorHits};
 use crate::peek::{self, PeekLayout};
 use crate::piano_roll;
 use crate::sidebar;
-use crate::snapshot::{StudioViewModel, V2Action, ViewMode};
+use crate::snapshot::{ClipKindVm, StudioViewModel, TrackKindVm, V2Action, ViewMode};
 use crate::topbar::{self, TopBarLayout, TOPBAR_H};
 use dispatch::ActiveDrag;
 
@@ -41,12 +44,35 @@ pub(crate) const ID_MENU_ITEM_BASE: WidgetId = WidgetId::named("shell.popover.it
 pub(crate) const ID_COLOR_SWATCH_BASE: WidgetId = WidgetId::named("shell.color.swatch");
 pub(crate) const ID_COLOR_APPLY_TRACK: WidgetId = WidgetId::named("shell.color.apply_track");
 pub(crate) const ID_COLOR_DEFAULT: WidgetId = WidgetId::named("shell.color.default");
+pub(crate) const ID_TOAST_DISMISS: WidgetId = WidgetId::named("shell.toast.dismiss");
+pub(crate) const ID_PEEK_XFADE_LEN: WidgetId = WidgetId::named("peek.xfade.len");
+
+pub(crate) const ANIM_THEME_LERP: AnimKey = AnimKey(0x5448_454D_4501);
+pub(crate) const ANIM_PRESS: AnimKey = AnimKey(0x5052_4553_5301);
+pub(crate) const ANIM_ARR_OVERSCROLL: AnimKey = AnimKey(0x4F56_4552_5301);
+pub(crate) const ANIM_TOAST: AnimKey = AnimKey(0x544F_4153_5401);
+pub(crate) const ANIM_PEEK_BASE: u64 = 0x5045_454B_0000_0000;
 
 const OVL_FILE_MENU: OverlayId = OverlayId(1_000_001);
 const OVL_EXPORT_MENU: OverlayId = OverlayId(1_000_002);
 const OVL_ADD_TRACK_MENU: OverlayId = OverlayId(1_000_003);
 const OVL_ADD_DEVICE_MENU: OverlayId = OverlayId(1_000_004);
 const OVL_COLOR_PICKER: OverlayId = OverlayId(1_000_005);
+const OVL_THEME_MENU: OverlayId = OverlayId(1_000_006);
+const OVL_ENGINE_MENU: OverlayId = OverlayId(1_000_007);
+const OVL_DEVICE_PRESET_MENU: OverlayId = OverlayId(1_000_008);
+const OVL_TOAST: OverlayId = OverlayId(1_000_009);
+
+pub(crate) const ENGINE_SAMPLE_RATES: [u32; 4] = [44_100, 48_000, 88_200, 96_000];
+pub(crate) const ENGINE_BUFFER_SIZES: [u32; 5] = [64, 128, 256, 512, 1024];
+
+/// Transient toast notice rendered on `ZLayer::Toast`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToastNotice {
+    pub message: String,
+    pub is_error: bool,
+    pub remaining_sec: f32,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ActivePopover {
@@ -56,6 +82,9 @@ pub(crate) enum ActivePopover {
     ExportMenu,
     AddTrackMenu,
     AddDeviceMenu,
+    ThemeMenu,
+    EngineMenu,
+    DevicePresetMenu(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -63,7 +92,7 @@ pub(crate) struct PopoverLayout {
     pub overlay_id: OverlayId,
     pub rect: Rect,
     pub anchor: Rect,
-    pub items: Vec<(Rect, &'static str, &'static str)>,
+    pub items: Vec<(Rect, String, String, bool)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -113,6 +142,14 @@ pub(crate) const ADD_DEVICE_MENU_ITEMS: &[(&str, &str)] = &[
     ("Chorus", "purloom.chorus"),
 ];
 
+pub(crate) const THEME_MENU_ITEMS: &[(ThemeId, &str, &str)] = &[
+    (ThemeId::Day, "Day", "棉纸亮色"),
+    (ThemeId::Night, "Night", "月夜深灰"),
+    (ThemeId::Meadow, "Meadow", "草甸柔光"),
+    (ThemeId::Tide, "Tide", "潮汐海玻"),
+    (ThemeId::Aluminum, "Aluminum", "阳极氧化铝"),
+];
+
 /// Output of one `V2Workbench::frame` tick.
 pub struct V2FrameOutput {
     pub frame: FrameScene,
@@ -127,7 +164,9 @@ pub struct V2FrameOutput {
 pub struct V2Workbench {
     pub workspace: Workspace,
     pub vm: StudioViewModel,
+    pub toast: Option<ToastNotice>,
     pub(crate) text: TextEngine,
+    pub(crate) layout_tree: LayoutTree,
     pub(crate) hits: HitStack,
     pub(crate) input: InputState,
     pub(crate) springs: SpringClock,
@@ -136,11 +175,19 @@ pub struct V2Workbench {
     pub(crate) clay_budget: ClayBudget,
     pub(crate) grain: Arc<Mask>,
     pub(crate) theme_epoch: u64,
+    pub(crate) last_theme: ThemeId,
+    pub(crate) theme_from: Option<Palette>,
+    pub(crate) last_palette: Palette,
     pub(crate) next_peek_id: u64,
+    pub(crate) known_peeks: Vec<u64>,
     pub(crate) drag: Option<ActiveDrag>,
     pub(crate) drag_active: bool,
     pub(crate) last_press_pos: Option<Point>,
     pub(crate) popover: ActivePopover,
+    pub(crate) frame_mod_ring: Option<(Rect, f32)>,
+    pub(crate) frame_drag_ghost: Option<Rect>,
+    pub(crate) auditioning_browser_item: Option<u64>,
+    pub(crate) last_frame_layout_passes: usize,
 }
 
 impl V2Workbench {
@@ -153,10 +200,14 @@ impl V2Workbench {
     }
 
     fn with_text(vm: StudioViewModel, text: TextEngine) -> Self {
+        let workspace = Workspace::default();
+        let initial_theme = workspace.theme;
         Self {
-            workspace: Workspace::default(),
+            workspace,
             vm,
+            toast: None,
             text,
+            layout_tree: LayoutTree::with_capacity(16),
             hits: HitStack::new(),
             input: InputState::new(),
             springs: SpringClock::new(),
@@ -165,18 +216,102 @@ impl V2Workbench {
             clay_budget: ClayBudget::new(),
             grain: paper_grain_mask(96, 0x5055_524C),
             theme_epoch: 1,
+            last_theme: initial_theme,
+            theme_from: None,
+            last_palette: *initial_theme.palette(),
             next_peek_id: 1,
+            known_peeks: Vec::new(),
             drag: None,
             drag_active: false,
             last_press_pos: None,
             popover: ActivePopover::None,
+            frame_mod_ring: None,
+            frame_drag_ghost: None,
+            auditioning_browser_item: None,
+            last_frame_layout_passes: 0,
         }
+    }
+
+    pub fn show_notice(&mut self, message: impl Into<String>, is_error: bool) {
+        let msg = message.into();
+        if msg.is_empty() {
+            return;
+        }
+        self.toast = Some(ToastNotice {
+            message: msg,
+            is_error,
+            remaining_sec: if is_error { 5.0 } else { 3.0 },
+        });
+        if self.workspace.reduced_motion {
+            self.springs.set(ANIM_TOAST, 1.0);
+        } else {
+            self.springs.set(ANIM_TOAST, 0.0);
+            self.springs.animate_to(ANIM_TOAST, 1.0, springs::panel());
+        }
+    }
+
+    pub fn clear_notice(&mut self) {
+        self.toast = None;
+        self.springs.remove(ANIM_TOAST);
+    }
+
+    pub fn active_toast(&self) -> Option<&ToastNotice> {
+        self.toast.as_ref()
+    }
+
+    pub fn hit_stack(&self) -> &HitStack {
+        &self.hits
     }
 
     pub fn set_theme(&mut self, theme: ThemeId) {
         if self.workspace.update(WorkspaceMsg::SetTheme(theme)) {
+            self.last_theme = theme;
             self.theme_epoch = self.theme_epoch.wrapping_add(1);
+            self.theme_from = None;
+            self.last_palette = *theme.palette();
+            self.springs.set(ANIM_THEME_LERP, 1.0);
         }
+    }
+
+    pub(crate) fn switch_theme_animated(&mut self, theme: ThemeId) {
+        if self.workspace.update(WorkspaceMsg::SetTheme(theme)) {
+            self.begin_theme_transition(theme);
+        }
+    }
+
+    pub(crate) fn begin_theme_transition(&mut self, theme: ThemeId) {
+        self.last_theme = theme;
+        self.theme_epoch = self.theme_epoch.wrapping_add(1);
+        if self.workspace.reduced_motion {
+            self.theme_from = None;
+            self.last_palette = *theme.palette();
+            self.springs.set(ANIM_THEME_LERP, 1.0);
+        } else {
+            self.theme_from = Some(self.last_palette);
+            self.springs.set(ANIM_THEME_LERP, 0.0);
+            self.springs.animate_to(
+                ANIM_THEME_LERP,
+                1.0,
+                SpringSpec::new(0.24, 1.0).with_rest_epsilons(0.002, 0.01),
+            );
+        }
+    }
+
+    pub(crate) fn open_peek_with_anchor(&mut self, target: PeekTarget, anchor: Rect) -> u64 {
+        let pid = self.next_peek_id;
+        self.next_peek_id += 1;
+        let anchor_arr = [anchor.x, anchor.y, anchor.width, anchor.height];
+        self.workspace
+            .update(WorkspaceMsg::OpenPeek(PeekState::new(pid, target, anchor_arr)));
+        self.known_peeks.push(pid);
+        let key = AnimKey(ANIM_PEEK_BASE ^ pid);
+        if self.workspace.reduced_motion {
+            self.springs.set(key, 1.0);
+        } else {
+            self.springs.set(key, 0.0);
+            self.springs.animate_to(key, 1.0, springs::peek());
+        }
+        pid
     }
 
     pub fn set_view_mode(&mut self, mode: ViewMode) {
@@ -203,9 +338,27 @@ impl V2Workbench {
                 .vm
                 .tracks
                 .iter()
-                .find(|t| t.kind != crate::snapshot::TrackKindVm::Master)
+                .find(|t| t.kind != TrackKindVm::Master)
                 .or_else(|| self.vm.tracks.first())
                 .map_or(0, |t| t.id);
+        }
+        if mode == ViewMode::Edit {
+            let has_midi_sel = self
+                .vm
+                .selected_clip()
+                .is_some_and(|c| c.kind == ClipKindVm::Midi);
+            if !has_midi_sel {
+                if let Some(mc) = self
+                    .vm
+                    .clips
+                    .iter()
+                    .find(|c| c.kind == ClipKindVm::Midi && c.track_id == self.vm.selected_track_id)
+                    .or_else(|| self.vm.clips.iter().find(|c| c.kind == ClipKindVm::Midi))
+                {
+                    self.vm.selected_clip_id = mc.id;
+                    self.vm.selected_track_id = mc.track_id;
+                }
+            }
         }
     }
 
@@ -216,10 +369,41 @@ impl V2Workbench {
             ViewMode::Comp => PeekTarget::Crossfade(1),
             ViewMode::Edit => return,
         };
-        let id = self.next_peek_id;
-        self.next_peek_id += 1;
-        self.workspace
-            .update(WorkspaceMsg::OpenPeek(PeekState::new(id, target, [0.0; 4])));
+        self.open_peek_with_anchor(target, Rect::ZERO);
+    }
+
+    fn panel_geom_signature(&self) -> (bool, u32, bool, u32, bool, u32) {
+        (
+            self.workspace.left_open,
+            self.workspace.left_width.to_bits(),
+            self.workspace.bottom_open,
+            self.workspace.bottom_height.to_bits(),
+            self.workspace.right_open,
+            self.workspace.right_width.to_bits(),
+        )
+    }
+
+    fn sync_peek_springs(&mut self) {
+        let reduced = self.workspace.reduced_motion;
+        for p in &self.workspace.peeks {
+            if !self.known_peeks.contains(&p.id) {
+                self.known_peeks.push(p.id);
+                let key = AnimKey(ANIM_PEEK_BASE ^ p.id);
+                if reduced {
+                    self.springs.set(key, 1.0);
+                } else {
+                    self.springs.set(key, 0.0);
+                    self.springs.animate_to(key, 1.0, springs::peek());
+                }
+            }
+        }
+        self.known_peeks.retain(|&pid| {
+            let alive = self.workspace.peeks.iter().any(|p| p.id == pid);
+            if !alive {
+                self.springs.remove(AnimKey(ANIM_PEEK_BASE ^ pid));
+            }
+            alive
+        });
     }
 
     /// Composes one frame from logical dimensions `(width, height)` at DPI `scale`.
@@ -256,6 +440,11 @@ impl V2Workbench {
         } else {
             1.0
         };
+        let safe_dt = if dt.is_finite() && dt > 0.0 {
+            dt.min(0.1)
+        } else {
+            0.0
+        };
         let phys_w = phys_width.max(1);
         let phys_h = phys_height.max(1);
         let w = (phys_w as f32 / scale).max(320.0);
@@ -263,77 +452,80 @@ impl V2Workbench {
         let win = Rect::new(0.0, 0.0, w, h);
         self.text.set_scale(scale);
 
-        let regions = compute_shell_regions(win, &self.workspace);
-        let top_l = topbar::layout_topbar(regions.topbar);
-        let foot_l = footer::layout_footer(regions.footer, self.vm.view_mode == ViewMode::Comp);
-        let insp_l = regions
+        self.last_frame_layout_passes = 0;
+        self.frame_mod_ring = None;
+        self.frame_drag_ghost = None;
+
+        if self.workspace.theme != self.last_theme {
+            self.begin_theme_transition(self.workspace.theme);
+        }
+        self.sync_peek_springs();
+
+        let geom_before = self.panel_geom_signature();
+        let mut regions = compute_shell_regions(&mut self.layout_tree, win, &self.workspace);
+        self.last_frame_layout_passes += 1;
+
+        let mut top_l = topbar::layout_topbar(regions.topbar);
+        let mut foot_l = footer::layout_footer(regions.footer, self.vm.view_mode == ViewMode::Comp);
+        let mut insp_l = regions
             .left
-            .map(|r| inspector::layout_inspector(r, &self.vm));
-        let side_l = regions.right.map(|r| sidebar::layout_sidebar(r, &self.vm));
-        let dock_l = regions
+            .map(|r| inspector::layout_inspector_for(r, &self.vm, &self.workspace));
+        let mut side_l = regions.right.map(|r| sidebar::layout_sidebar(r, &self.vm));
+        let mut dock_l = regions
             .bottom
             .map(|r| device_dock::layout_dock(r, &self.vm, &self.workspace));
-        let arr_l = matches!(self.vm.view_mode, ViewMode::Arrange | ViewMode::Mix)
+        let mut arr_l = matches!(self.vm.view_mode, ViewMode::Arrange | ViewMode::Mix)
             .then(|| arranger::layout_arranger(regions.center, &self.vm));
-        let pr_l = (self.vm.view_mode == ViewMode::Edit)
+        let mut pr_l = (self.vm.view_mode == ViewMode::Edit)
             .then(|| piano_roll::layout_piano_roll(regions.center, &self.vm));
-        let comp_l = (self.vm.view_mode == ViewMode::Comp)
+        let mut comp_l = (self.vm.view_mode == ViewMode::Comp)
             .then(|| comping::layout_comping(regions.center, &self.vm));
-        let peek_ls: Vec<PeekLayout> = self
+        let mut peek_ls: Vec<PeekLayout> = self
             .workspace
             .peeks
             .iter()
-            .map(|p| peek::layout_peek(p, win, &self.vm))
+            .map(|p| {
+                let st = self.springs.get(AnimKey(ANIM_PEEK_BASE ^ p.id)).unwrap_or(1.0);
+                peek::layout_peek_scaled(p, win, &self.vm, st)
+            })
             .collect();
-        let pop_l = layout_active_popover(
+        let mut pop_l = layout_active_popover(
             self.popover,
             win,
             &top_l,
+            &foot_l,
             &arr_l,
             &insp_l,
+            &dock_l,
+            &self.vm,
+            &self.workspace,
         );
-        let color_l = self
+        let mut color_l = self
             .vm
             .color_picker_open
             .then(|| insp_l.as_ref().map(|il| layout_color_picker(il.swatch_rect, win)))
             .flatten();
+        let mut toast_rect = self
+            .toast
+            .as_ref()
+            .map(|t| layout_toast_rect(win, regions.footer, &t.message, &mut self.text, 1.0));
 
-        self.sync_overlays(&peek_ls, &pop_l, &color_l);
-
-        self.hits.begin_frame();
-        if let Some(floor) = self.overlays.modal_floor() {
-            self.hits.set_floor(floor);
-        }
-        topbar::register_topbar_hits(&top_l, &mut self.hits);
-        if let Some(l) = &insp_l {
-            inspector::register_inspector_hits(l, &mut self.hits);
-        }
-        if let Some(l) = &arr_l {
-            arranger::register_arranger_hits(l, &mut self.hits);
-        }
-        if let Some(l) = &pr_l {
-            piano_roll::register_piano_roll_hits(l, &mut self.hits);
-        }
-        if let Some(l) = &comp_l {
-            comping::register_comping_hits(l, &mut self.hits);
-        }
-        if let Some(l) = &dock_l {
-            device_dock::register_dock_hits(l, &mut self.hits);
-        }
-        if let Some(l) = &side_l {
-            sidebar::register_sidebar_hits(l, &self.workspace, &mut self.hits);
-        }
-        footer::register_footer_hits(&foot_l, &mut self.hits);
-        register_splitter_hits(&regions, &mut self.hits);
-        for pl in &peek_ls {
-            peek::register_peek_hits(pl, &mut self.hits);
-        }
-        if let Some(pl) = &pop_l {
-            register_popover_hits(pl, &mut self.hits);
-        }
-        if let Some(cl) = &color_l {
-            register_color_picker_hits(cl, &mut self.hits);
-        }
+        self.sync_overlays(&peek_ls, &pop_l, &color_l, toast_rect);
+        self.rebuild_hits(&ShellFrameLayouts {
+            regions: &regions,
+            top_l: &top_l,
+            foot_l: &foot_l,
+            insp_l: &insp_l,
+            arr_l: &arr_l,
+            pr_l: &pr_l,
+            comp_l: &comp_l,
+            dock_l: &dock_l,
+            side_l: &side_l,
+            peek_ls: &peek_ls,
+            pop_l: &pop_l,
+            color_l: &color_l,
+            toast_rect,
+        });
 
         let mut actions = Vec::new();
         let mut ui_events = Vec::new();
@@ -342,12 +534,18 @@ impl V2Workbench {
                 for closed in self.overlays.click_outside(pos) {
                     if matches!(
                         closed,
-                        OVL_FILE_MENU | OVL_EXPORT_MENU | OVL_ADD_TRACK_MENU | OVL_ADD_DEVICE_MENU
+                        OVL_FILE_MENU
+                            | OVL_EXPORT_MENU
+                            | OVL_ADD_TRACK_MENU
+                            | OVL_ADD_DEVICE_MENU
+                            | OVL_THEME_MENU
+                            | OVL_ENGINE_MENU
+                            | OVL_DEVICE_PRESET_MENU
                     ) {
                         self.popover = ActivePopover::None;
                     } else if closed == OVL_COLOR_PICKER {
                         self.vm.color_picker_open = false;
-                    } else {
+                    } else if closed != OVL_TOAST {
                         self.workspace.update(WorkspaceMsg::ClosePeek(closed.0));
                     }
                 }
@@ -355,9 +553,118 @@ impl V2Workbench {
             ui_events.extend(self.input.handle(ev, &self.hits));
         }
         self.input.refresh_hover(&self.hits, &mut ui_events);
-        self.dispatch_ui_events(&ui_events, &arr_l, &pr_l, &dock_l, &peek_ls, &mut actions);
+        self.dispatch_ui_events(
+            &ui_events,
+            &arr_l,
+            &pr_l,
+            &comp_l,
+            &dock_l,
+            &side_l,
+            &peek_ls,
+            &mut actions,
+        );
 
-        let springs_active = self.springs.tick(dt);
+        // Tick springs & accessibility motion policy
+        self.springs.policy = if self.workspace.reduced_motion {
+            MotionPolicy::Instant
+        } else {
+            MotionPolicy::Spring
+        };
+        if self.workspace.theme != self.last_theme {
+            self.begin_theme_transition(self.workspace.theme);
+        }
+        self.sync_peek_springs();
+        let springs_active = self.springs.tick(safe_dt);
+
+        // Recover rubber-banded arranger horizontal overscroll smoothly back to 0.
+        if let Some(ov_tick) = self.springs.get(ANIM_ARR_OVERSCROLL) {
+            if ov_tick.abs() < 0.25 && !springs_active {
+                self.vm.arranger_overscroll_tick = 0.0;
+                self.springs.remove(ANIM_ARR_OVERSCROLL);
+            } else {
+                self.vm.arranger_overscroll_tick = f64::from(ov_tick);
+            }
+        }
+
+        // Tick transient toast TTL
+        if let Some(toast) = self.toast.as_mut() {
+            toast.remaining_sec -= safe_dt;
+            if toast.remaining_sec <= 0.0 {
+                self.toast = None;
+                self.springs.remove(ANIM_TOAST);
+            }
+        }
+
+        // Only re-run Taffy layout if event dispatch actually changed panel geometry!
+        let panel_geom_changed = self.panel_geom_signature() != geom_before;
+        if panel_geom_changed {
+            regions = compute_shell_regions(&mut self.layout_tree, win, &self.workspace);
+            self.last_frame_layout_passes += 1;
+        }
+        if panel_geom_changed || !events.is_empty() || springs_active {
+            top_l = topbar::layout_topbar(regions.topbar);
+            foot_l = footer::layout_footer(regions.footer, self.vm.view_mode == ViewMode::Comp);
+            insp_l = regions
+                .left
+                .map(|r| inspector::layout_inspector_for(r, &self.vm, &self.workspace));
+            side_l = regions.right.map(|r| sidebar::layout_sidebar(r, &self.vm));
+            dock_l = regions
+                .bottom
+                .map(|r| device_dock::layout_dock(r, &self.vm, &self.workspace));
+            arr_l = matches!(self.vm.view_mode, ViewMode::Arrange | ViewMode::Mix)
+                .then(|| arranger::layout_arranger(regions.center, &self.vm));
+            pr_l = (self.vm.view_mode == ViewMode::Edit)
+                .then(|| piano_roll::layout_piano_roll(regions.center, &self.vm));
+            comp_l = (self.vm.view_mode == ViewMode::Comp)
+                .then(|| comping::layout_comping(regions.center, &self.vm));
+            peek_ls = self
+                .workspace
+                .peeks
+                .iter()
+                .map(|p| {
+                    let st = self.springs.get(AnimKey(ANIM_PEEK_BASE ^ p.id)).unwrap_or(1.0);
+                    peek::layout_peek_scaled(p, win, &self.vm, st)
+                })
+                .collect();
+            pop_l = layout_active_popover(
+                self.popover,
+                win,
+                &top_l,
+                &foot_l,
+                &arr_l,
+                &insp_l,
+                &dock_l,
+                &self.vm,
+                &self.workspace,
+            );
+            color_l = self
+                .vm
+                .color_picker_open
+                .then(|| insp_l.as_ref().map(|il| layout_color_picker(il.swatch_rect, win)))
+                .flatten();
+            let toast_t = self.springs.get(ANIM_TOAST).unwrap_or(1.0);
+            toast_rect = self
+                .toast
+                .as_ref()
+                .map(|t| layout_toast_rect(win, regions.footer, &t.message, &mut self.text, toast_t));
+            self.sync_overlays(&peek_ls, &pop_l, &color_l, toast_rect);
+            self.rebuild_hits(&ShellFrameLayouts {
+                regions: &regions,
+                top_l: &top_l,
+                foot_l: &foot_l,
+                insp_l: &insp_l,
+                arr_l: &arr_l,
+                pr_l: &pr_l,
+                comp_l: &comp_l,
+                dock_l: &dock_l,
+                side_l: &side_l,
+                peek_ls: &peek_ls,
+                pop_l: &pop_l,
+                color_l: &color_l,
+                toast_rect,
+            });
+        }
+
         let mood = if self.vm.recording {
             TransportMood::Recording
         } else if self.vm.playing {
@@ -366,21 +673,60 @@ impl V2Workbench {
             TransportMood::Idle
         };
         let theme = self.workspace.theme;
-        let pal = theme.palette();
-        let craft = ThemeCraft::for_theme(theme);
-        let shader_t = self
-            .ambient
-            .advance_for(&craft, dt, self.vm.bpm as f32, mood, false);
+        let target_pal = *theme.palette();
+        let effective_pal = if let Some(from_pal) = self.theme_from {
+            let t = self.springs.get(ANIM_THEME_LERP).unwrap_or(1.0);
+            if self.workspace.reduced_motion || t >= 0.999 || !self.springs.is_animating() {
+                self.theme_from = None;
+                target_pal
+            } else {
+                Palette::lerp(&from_pal, &target_pal, t)
+            }
+        } else {
+            target_pal
+        };
+        self.last_palette = effective_pal;
 
-        let regions = compute_shell_regions(win, &self.workspace);
+        let craft = ThemeCraft::for_theme(theme)
+            .with_reduce_transparency(self.workspace.reduce_transparency);
+        let backdrop_time_sec = self.ambient.advance_with_mode(
+            &craft,
+            self.workspace.ambient_mode,
+            safe_dt,
+            self.vm.bpm as f32,
+            mood,
+            self.workspace.reduced_motion,
+        );
+
         self.clay_budget.reset();
 
         let mut cmds = Vec::with_capacity(2048);
-        draw_desk_backdrop(win, theme, &craft, shader_t, Some(&self.grain), &mut cmds);
+        // Pin desk backdrop shader time to 0.0 inside static Scene commands so GPU static caches
+        // stay hot while `FrameScene.backdrop_time_sec` drives live ocean wave animation.
+        cmds.extend(craft.desk_commands_with_mode(
+            win,
+            &effective_pal,
+            0.0,
+            self.workspace.ambient_mode,
+            Some(&self.grain),
+        ));
 
         let mut overlay = HighFreqOverlay::default();
+        let popover_opaque_over_glass = self.overlays.has_glass_below(ZLayer::Popover);
+        let toast_opaque_over_glass = self.overlays.has_glass_below(ZLayer::Toast);
+        let track_color = self.vm.track_color(self.vm.selected_track_id, theme);
+        let draw_preview = self.active_note_draw_preview();
+
         {
-            let mut ctx = PaintCtx::new(theme, &craft, &mut self.text, &mut cmds);
+            let mut ctx = PaintCtx::with_palette(
+                theme,
+                &effective_pal,
+                &craft,
+                &mut self.text,
+                &mut cmds,
+            )
+            .with_reduce_transparency(self.workspace.reduce_transparency);
+
             topbar::paint_topbar(
                 &mut ctx,
                 regions.topbar,
@@ -401,30 +747,39 @@ impl V2Workbench {
                     &self.workspace,
                     &self.input,
                 ) {
-                    if self.workspace.peeks.is_empty() {
-                        overlay.push_playhead(ph);
-                    } else {
-                        ctx.cmds.push(Command::Rect {
-                            rect: ph,
-                            radius: 0.0,
-                            color: pal.playhead,
-                        });
-                    }
+                    overlay.push_playhead(ph);
                 }
             } else if let Some(l) = &pr_l {
-                piano_roll::paint_piano_roll(&mut ctx, l, &self.vm, &self.workspace, &self.input);
+                piano_roll::paint_piano_roll_with_overlay(
+                    &mut ctx,
+                    l,
+                    &self.vm,
+                    &self.workspace,
+                    &self.input,
+                    draw_preview,
+                    Some(&mut overlay),
+                );
             } else if let Some(l) = &comp_l {
-                comping::paint_comping(
+                comping::paint_comping_with_overlay(
                     &mut ctx,
                     l,
                     &self.vm,
                     &self.workspace,
                     &mut self.clay_budget,
                     &self.input,
+                    Some(&mut overlay),
                 );
             }
             if let (Some(r), Some(l)) = (regions.bottom, &dock_l) {
-                device_dock::paint_dock(&mut ctx, r, l, &self.vm, &self.workspace, &self.input);
+                device_dock::paint_dock_with_overlay(
+                    &mut ctx,
+                    r,
+                    l,
+                    &self.vm,
+                    &self.workspace,
+                    &self.input,
+                    Some(&mut overlay),
+                );
             }
             if let (Some(r), Some(l)) = (regions.right, &side_l) {
                 sidebar::paint_sidebar(&mut ctx, r, l, &self.vm, &self.workspace, &self.input);
@@ -437,7 +792,7 @@ impl V2Workbench {
                 &self.workspace,
                 &self.input,
             );
-            paint_splitters(&regions, &self.workspace, &self.input, pal, ctx.cmds);
+            paint_splitters(&regions, &self.workspace, &self.input, &effective_pal, ctx.cmds);
 
             for (p, pl) in self.workspace.peeks.iter().zip(peek_ls.iter()) {
                 peek::paint_peek(&mut ctx, pl, p, &self.vm, &self.input);
@@ -457,28 +812,94 @@ impl V2Workbench {
                     cur,
                     self.vm.color_apply_to_track,
                     hovered_sw,
-                    false,
+                    popover_opaque_over_glass,
                 );
             }
             if let Some(pl) = &pop_l {
-                paint_popover_menu(&mut ctx, pl, &self.input);
+                paint_popover_menu(&mut ctx, pl, &self.input, popover_opaque_over_glass);
+            }
+            if let (Some(toast), Some(tr)) = (&self.toast, toast_rect) {
+                paint_toast_pill(&mut ctx, tr, toast, &self.input, toast_opaque_over_glass);
             }
         }
 
-        let mut scene = Scene::with_scale(phys_w, phys_h, scale, pal.desk);
+        if let Some((ring_r, frac)) = self.frame_mod_ring {
+            overlay.push_ring(ring_r, frac, 2.0, track_color);
+        }
+        if let Some(ghost_r) = self.frame_drag_ghost {
+            overlay.push_highlight(ghost_r, radius::CONTROL, effective_pal.select.with_alpha(0.24));
+        }
+
+        let mut scene = Scene::with_scale(phys_w, phys_h, scale, effective_pal.desk);
         for cmd in cmds {
             scene.push(cmd);
         }
         let mut frame = FrameScene::new(scene);
         frame.overlay = overlay;
+        frame.backdrop_time_sec = backdrop_time_sec;
+
+        let ambient_animating = craft.is_animated()
+            && self.workspace.ambient_mode == AmbientMode::Calm
+            && !self.workspace.reduced_motion
+            && !self.vm.recording;
+        let toast_active = self.toast.is_some();
 
         V2FrameOutput {
             frame,
-            playhead_color: pal.playhead,
+            playhead_color: effective_pal.playhead,
             theme_epoch: self.theme_epoch,
             cursor: self.input.cursor(&self.hits),
             actions,
-            wants_redraw: springs_active || self.vm.playing || craft.is_animated(),
+            wants_redraw: springs_active
+                || self.vm.playing
+                || self.vm.recording
+                || ambient_animating
+                || toast_active,
+        }
+    }
+
+    fn rebuild_hits(&mut self, l: &ShellFrameLayouts<'_>) {
+        self.hits.begin_frame();
+        if let Some(floor) = self.overlays.modal_floor() {
+            self.hits.set_floor(floor);
+        }
+        topbar::register_topbar_hits(l.top_l, &mut self.hits);
+        if let Some(insp) = l.insp_l {
+            inspector::register_inspector_hits(insp, &mut self.hits);
+        }
+        if let Some(arr) = l.arr_l {
+            arranger::register_arranger_hits(arr, &mut self.hits);
+        }
+        if let Some(pr) = l.pr_l {
+            piano_roll::register_piano_roll_hits(pr, &mut self.hits);
+        }
+        if let Some(comp) = l.comp_l {
+            comping::register_comping_hits(comp, &mut self.hits);
+        }
+        if let Some(dock) = l.dock_l {
+            device_dock::register_dock_hits(dock, &mut self.hits);
+        }
+        if let Some(side) = l.side_l {
+            sidebar::register_sidebar_hits(side, &self.workspace, &mut self.hits);
+        }
+        footer::register_footer_hits(l.foot_l, &mut self.hits);
+        register_splitter_hits(l.regions, &mut self.hits);
+        for pl in l.peek_ls {
+            peek::register_peek_hits(pl, &mut self.hits);
+            register_peek_extra_hits(pl, &mut self.hits);
+        }
+        if let Some(pl) = l.pop_l {
+            register_popover_hits(pl, &mut self.hits);
+        }
+        if let Some(cl) = l.color_l {
+            register_color_picker_hits(cl, &mut self.hits);
+        }
+        if let Some(tr) = l.toast_rect {
+            self.hits.add(
+                HitRegion::new(ID_TOAST_DISMISS, tr, Sense::CLICK)
+                    .layer(ZLayer::Toast)
+                    .cursor(CursorIcon::Pointer),
+            );
         }
     }
 
@@ -487,6 +908,7 @@ impl V2Workbench {
         peeks: &[PeekLayout],
         popover: &Option<PopoverLayout>,
         color_picker: &Option<ColorPickerLayout>,
+        toast_rect: Option<Rect>,
     ) {
         self.overlays = OverlayStack::new();
         for pl in peeks {
@@ -516,29 +938,61 @@ impl V2Workbench {
                     .dismiss(Dismiss::TRANSIENT),
             );
         }
+        if let Some(tr) = toast_rect {
+            self.overlays.open(
+                OverlayEntry::new(OVL_TOAST, ZLayer::Toast, tr).dismiss(Dismiss::PINNED),
+            );
+        }
     }
 }
 
+struct ShellFrameLayouts<'a> {
+    regions: &'a ShellRegions,
+    top_l: &'a TopBarLayout,
+    foot_l: &'a FooterLayout,
+    insp_l: &'a Option<InspectorHits>,
+    arr_l: &'a Option<arranger::ArrangerLayout>,
+    pr_l: &'a Option<piano_roll::PianoRollLayout>,
+    comp_l: &'a Option<comping::CompLayout>,
+    dock_l: &'a Option<DockLayout>,
+    side_l: &'a Option<sidebar::SidebarHits>,
+    peek_ls: &'a [PeekLayout],
+    pop_l: &'a Option<PopoverLayout>,
+    color_l: &'a Option<ColorPickerLayout>,
+    toast_rect: Option<Rect>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn layout_active_popover(
     popover: ActivePopover,
     win: Rect,
     top_l: &TopBarLayout,
-    arr_l: &Option<crate::arranger::ArrangerLayout>,
+    foot_l: &FooterLayout,
+    arr_l: &Option<arranger::ArrangerLayout>,
     insp_l: &Option<InspectorHits>,
+    dock_l: &Option<DockLayout>,
+    vm: &StudioViewModel,
+    ws: &Workspace,
 ) -> Option<PopoverLayout> {
     let (overlay_id, anchor, raw_items, width, side) = match popover {
         ActivePopover::None => return None,
         ActivePopover::FileMenu => (
             OVL_FILE_MENU,
             top_l.menu,
-            FILE_MENU_ITEMS,
+            FILE_MENU_ITEMS
+                .iter()
+                .map(|&(l, s)| (l.to_owned(), s.to_owned(), false))
+                .collect(),
             214.0_f32,
             Side::Below,
         ),
         ActivePopover::ExportMenu => (
             OVL_EXPORT_MENU,
             top_l.export,
-            EXPORT_MENU_ITEMS,
+            EXPORT_MENU_ITEMS
+                .iter()
+                .map(|&(l, s)| (l.to_owned(), s.to_owned(), false))
+                .collect(),
             196.0_f32,
             Side::Below,
         ),
@@ -547,7 +1001,10 @@ fn layout_active_popover(
             (
                 OVL_ADD_TRACK_MENU,
                 anchor,
-                ADD_TRACK_MENU_ITEMS,
+                ADD_TRACK_MENU_ITEMS
+                    .iter()
+                    .map(|&(l, s)| (l.to_owned(), s.to_owned(), false))
+                    .collect(),
                 168.0_f32,
                 Side::Below,
             )
@@ -557,9 +1014,95 @@ fn layout_active_popover(
             (
                 OVL_ADD_DEVICE_MENU,
                 anchor,
-                ADD_DEVICE_MENU_ITEMS,
+                ADD_DEVICE_MENU_ITEMS
+                    .iter()
+                    .map(|&(l, s)| (l.to_owned(), s.to_owned(), false))
+                    .collect(),
                 216.0_f32,
                 Side::Right,
+            )
+        }
+        ActivePopover::ThemeMenu => (
+            OVL_THEME_MENU,
+            top_l.preset_btn,
+            THEME_MENU_ITEMS
+                .iter()
+                .map(|&(tid, l, s)| (l.to_owned(), s.to_owned(), ws.theme == tid))
+                .collect(),
+            188.0_f32,
+            Side::Below,
+        ),
+        ActivePopover::EngineMenu => {
+            let cur_sr = vm.audio_summary.sample_rate;
+            let cur_buf = vm.buffer_frames.unwrap_or(vm.audio_summary.buffer_size);
+            let mut items = Vec::with_capacity(12);
+            for sr in ENGINE_SAMPLE_RATES {
+                let lbl = format!("采样率 {:.1} kHz", sr as f32 / 1000.0);
+                let active = cur_sr == sr;
+                items.push((lbl, if active { "当前".to_owned() } else { String::new() }, active));
+            }
+            for buf in ENGINE_BUFFER_SIZES {
+                let lbl = format!("缓冲区 {buf} smp");
+                let active = cur_buf == buf;
+                items.push((lbl, if active { "当前".to_owned() } else { String::new() }, active));
+            }
+            let amb_sub = match ws.ambient_mode {
+                AmbientMode::Off => "关闭",
+                AmbientMode::Static => "静态",
+                AmbientMode::Calm => "平静",
+            };
+            items.push((
+                "背景环境动画".to_owned(),
+                amb_sub.to_owned(),
+                ws.ambient_mode != AmbientMode::Off,
+            ));
+            items.push((
+                "减少动态效果".to_owned(),
+                if ws.reduced_motion { "开" } else { "关" }.to_owned(),
+                ws.reduced_motion,
+            ));
+            items.push((
+                "降低透明度".to_owned(),
+                if ws.reduce_transparency { "开" } else { "关" }.to_owned(),
+                ws.reduce_transparency,
+            ));
+            (
+                OVL_ENGINE_MENU,
+                foot_l.engine_rect,
+                items,
+                228.0_f32,
+                Side::Above,
+            )
+        }
+        ActivePopover::DevicePresetMenu(dev_id) => {
+            let card = dock_l
+                .as_ref()?
+                .cards
+                .iter()
+                .find(|c| c.device_id == dev_id)?;
+            let dev = vm.devices.iter().find(|d| d.id == dev_id)?;
+            let items = if dev.presets.is_empty() {
+                vec![(dev.preset.clone(), "默认".to_owned(), true)]
+            } else {
+                dev.presets
+                    .iter()
+                    .map(|p| {
+                        let active = p.name == dev.preset;
+                        let sub = if p.is_user {
+                            "用户".to_owned()
+                        } else {
+                            p.category.clone()
+                        };
+                        (p.name.clone(), sub, active)
+                    })
+                    .collect()
+            };
+            (
+                OVL_DEVICE_PRESET_MENU,
+                card.preset_rect,
+                items,
+                192.0_f32,
+                Side::Above,
             )
         }
     };
@@ -568,14 +1111,14 @@ fn layout_active_popover(
     let h = pad * 2.0 + raw_items.len() as f32 * row_h;
     let placed = place_popover(anchor, (width, h), win, side, 6.0, 8.0);
     let mut items = Vec::with_capacity(raw_items.len());
-    for (idx, &(lbl, sub)) in raw_items.iter().enumerate() {
+    for (idx, (lbl, sub, active)) in raw_items.into_iter().enumerate() {
         let ir = Rect::new(
             placed.rect.x + pad,
             placed.rect.y + pad + idx as f32 * row_h,
             placed.rect.width - pad * 2.0,
             row_h,
         );
-        items.push((ir, lbl, sub));
+        items.push((ir, lbl, sub, active));
     }
     Some(PopoverLayout {
         overlay_id,
@@ -583,6 +1126,22 @@ fn layout_active_popover(
         anchor,
         items,
     })
+}
+
+fn layout_toast_rect(
+    win: Rect,
+    footer: Rect,
+    message: &str,
+    text: &mut TextEngine,
+    anim_t: f32,
+) -> Rect {
+    let text_w = text.measure(message, &type_scale::BODY_12).0.ceil();
+    let w = (text_w + 54.0).clamp(160.0, (win.width - 32.0).clamp(160.0, 440.0));
+    let h = 30.0;
+    let x = win.center().x - w * 0.5;
+    let slide = (1.0 - anim_t.clamp(0.0, 1.0)) * 12.0;
+    let y = (footer.y - h - 10.0 + slide).clamp(win.y + 8.0, (win.bottom() - h - 8.0).max(win.y + 8.0));
+    Rect::new(x, y, w, h)
 }
 
 fn layout_color_picker(anchor: Rect, win: Rect) -> ColorPickerLayout {
@@ -623,11 +1182,11 @@ fn layout_color_picker(anchor: Rect, win: Rect) -> ColorPickerLayout {
 
 fn register_popover_hits(layout: &PopoverLayout, hits: &mut HitStack) {
     hits.add(HitRegion::new(ID_POPOVER_BG, layout.rect, Sense::CLICK).layer(ZLayer::Popover));
-    for (idx, &(ir, _, _)) in layout.items.iter().enumerate() {
+    for (idx, (ir, _, _, _)) in layout.items.iter().enumerate() {
         hits.add(
             HitRegion::new(
                 ID_MENU_ITEM_BASE.child(idx as u64),
-                ir,
+                *ir,
                 Sense::CLICK | Sense::FOCUS,
             )
             .layer(ZLayer::Popover)
@@ -657,23 +1216,46 @@ fn register_color_picker_hits(layout: &ColorPickerLayout, hits: &mut HitStack) {
     );
 }
 
-fn paint_popover_menu(ctx: &mut PaintCtx<'_>, layout: &PopoverLayout, input: &InputState) {
+fn register_peek_extra_hits(layout: &PeekLayout, hits: &mut HitStack) {
+    if matches!(layout.target, PeekTarget::Crossfade(_)) {
+        let len_r = Rect::new(layout.rect.right() - 68.0, layout.rect.y + 100.0, 56.0, 20.0);
+        hits.add(
+            HitRegion::new(ID_PEEK_XFADE_LEN, len_r, Sense::CLICK | Sense::DRAG)
+                .layer(ZLayer::FloatPeek)
+                .cursor(CursorIcon::ResizeNs),
+        );
+    }
+}
+
+fn paint_popover_menu(
+    ctx: &mut PaintCtx<'_>,
+    layout: &PopoverLayout,
+    input: &InputState,
+    opaque_over_glass: bool,
+) {
     let pal = ctx.palette;
     let opts = FloatGlassOptions {
         radius: radius::FLOAT,
+        opaque_over_glass,
         reduce_transparency: ctx.reduce_transparency,
         ..FloatGlassOptions::default()
     };
     draw_float_glass(layout.rect, opts, pal, ctx.craft, ctx.cmds);
-    for (idx, &(ir, lbl, sub)) in layout.items.iter().enumerate() {
+    for (idx, (ir, lbl, sub, active)) in layout.items.iter().enumerate() {
         let wid = ID_MENU_ITEM_BASE.child(idx as u64);
         let hovered = input.hovered() == Some(wid);
         let pressed = input.is_pressed(wid);
-        if hovered || pressed {
+        if hovered || pressed || *active {
             ctx.cmds.push(Command::RoundedRect {
-                rect: ir,
+                rect: *ir,
                 radii: [radius::CONTROL; 4],
-                fill: if pressed { pal.sheet_3 } else { pal.select.with_alpha(0.16) },
+                fill: if pressed {
+                    pal.sheet_3
+                } else if hovered {
+                    pal.select.with_alpha(0.16)
+                } else {
+                    pal.select.with_alpha(0.10)
+                },
                 border_width: 0.0,
                 border_color: Color::TRANSPARENT,
             });
@@ -685,7 +1267,11 @@ fn paint_popover_menu(ctx: &mut PaintCtx<'_>, layout: &PopoverLayout, input: &In
         };
         ctx.text.draw_label(
             lbl,
-            &type_scale::BODY_12,
+            if *active {
+                &type_scale::LABEL_12
+            } else {
+                &type_scale::BODY_12
+            },
             Rect::new(ir.x + 8.0, ir.y, text_w, ir.height),
             TextAlign::Start,
             pal.ink,
@@ -695,13 +1281,59 @@ fn paint_popover_menu(ctx: &mut PaintCtx<'_>, layout: &PopoverLayout, input: &In
             ctx.text.draw_label(
                 sub,
                 &type_scale::CAPTION_10,
-                Rect::new(ir.x + 8.0 + text_w, ir.y, (ir.width - 16.0 - text_w).max(0.0), ir.height),
+                Rect::new(
+                    ir.x + 8.0 + text_w,
+                    ir.y,
+                    (ir.width - 16.0 - text_w).max(0.0),
+                    ir.height,
+                ),
                 TextAlign::End,
-                pal.muted,
+                if *active { pal.select } else { pal.muted },
                 ctx.cmds,
             );
         }
     }
+}
+
+fn paint_toast_pill(
+    ctx: &mut PaintCtx<'_>,
+    rect: Rect,
+    toast: &ToastNotice,
+    input: &InputState,
+    opaque_over_glass: bool,
+) {
+    let pal = ctx.palette;
+    let accent = if toast.is_error { pal.record } else { pal.select };
+    let opts = FloatGlassOptions {
+        radius: radius::FLOAT,
+        border_color: Some(accent.with_alpha(0.75)),
+        opaque_over_glass,
+        reduce_transparency: ctx.reduce_transparency,
+        ..FloatGlassOptions::default()
+    };
+    draw_float_glass(rect, opts, pal, ctx.craft, ctx.cmds);
+    ctx.cmds.push(Command::Circle {
+        center: Point::new(rect.x + 14.0, rect.center().y),
+        radius: 3.5,
+        color: accent,
+    });
+    let text_r = Rect::new(rect.x + 24.0, rect.y, (rect.width - 48.0).max(20.0), rect.height);
+    ctx.text.draw_label(
+        &toast.message,
+        &type_scale::BODY_12,
+        text_r,
+        TextAlign::Start,
+        pal.ink,
+        ctx.cmds,
+    );
+    let close_r = Rect::new(rect.right() - 20.0, rect.center().y - 6.0, 12.0, 12.0);
+    let hovered = input.hovered() == Some(ID_TOAST_DISMISS);
+    draw_icon(
+        Icon::Close,
+        close_r,
+        if hovered { pal.ink } else { pal.muted },
+        ctx.cmds,
+    );
 }
 
 pub(crate) fn color_picker_swatch_color(theme: ThemeId, idx: usize) -> (Color, ClipHue) {
@@ -724,8 +1356,8 @@ struct ShellRegions {
     split_bottom: Option<Rect>,
 }
 
-fn compute_shell_regions(win: Rect, ws: &Workspace) -> ShellRegions {
-    let mut tree = LayoutTree::new();
+fn compute_shell_regions(tree: &mut LayoutTree, win: Rect, ws: &Workspace) -> ShellRegions {
+    tree.clear();
     let topbar_n = tree.leaf(sty::basis(TOPBAR_H)).expect("taffy leaf");
     let footer_n = tree.leaf(sty::basis(FOOTER_H)).expect("taffy leaf");
     let left_n = ws.left_open.then(|| {
@@ -742,27 +1374,38 @@ fn compute_shell_regions(win: Rect, ws: &Workspace) -> ShellRegions {
             .expect("bottom")
     });
 
-    let mut mid_children = vec![center_top_n];
-    if let Some(bn) = bottom_n {
-        mid_children.push(bn);
-    }
+    let mut mid_children = [center_top_n; 2];
+    let mid_len = if let Some(bn) = bottom_n {
+        mid_children[1] = bn;
+        2
+    } else {
+        1
+    };
     let mut mid_style = sty::column().gap(8.0);
     mid_style.flex_grow = 1.0;
     mid_style.flex_basis = purloom_ui_core::layout::taffy::prelude::Dimension::length(0.0);
-    let mid_col_n = tree.node(mid_style, &mid_children).expect("mid_col");
+    let mid_col_n = tree
+        .node(mid_style, &mid_children[..mid_len])
+        .expect("mid_col");
 
-    let mut body_children = Vec::new();
+    let mut body_children = [mid_col_n; 3];
+    let mut body_len = 0;
     if let Some(ln) = left_n {
-        body_children.push(ln);
+        body_children[body_len] = ln;
+        body_len += 1;
     }
-    body_children.push(mid_col_n);
+    body_children[body_len] = mid_col_n;
+    body_len += 1;
     if let Some(rn) = right_n {
-        body_children.push(rn);
+        body_children[body_len] = rn;
+        body_len += 1;
     }
     let mut body_style = sty::row().gap(8.0).pad(8.0);
     body_style.flex_grow = 1.0;
     body_style.flex_basis = purloom_ui_core::layout::taffy::prelude::Dimension::length(0.0);
-    let body_n = tree.node(body_style, &body_children).expect("body");
+    let body_n = tree
+        .node(body_style, &body_children[..body_len])
+        .expect("body");
 
     let root = tree
         .node(sty::column(), &[topbar_n, body_n, footer_n])
@@ -815,7 +1458,7 @@ fn paint_splitters(
     r: &ShellRegions,
     ws: &Workspace,
     input: &InputState,
-    pal: &purloom_ui_core::Palette,
+    pal: &Palette,
     cmds: &mut Vec<Command>,
 ) {
     if let Some(sr) = r.split_left {

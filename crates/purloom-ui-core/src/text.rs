@@ -4,7 +4,9 @@
 //! `fontdb::Database::load_system_fonts` cover CJK so Chinese UI strings never tofu.
 //! Rasterised glyphs are cached as `Arc<Mask>` and emitted as device-pixel `Command::Mask`.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use cosmic_text::fontdb;
@@ -26,6 +28,7 @@ const SERIF_ITALIC: &[u8] = include_bytes!("../fonts/InstrumentSerif-Italic.ttf"
 
 pub const ELLIPSIS: &str = "…";
 const SHAPE_CACHE_LIMIT: usize = 4096;
+const RASTER_CACHE_LIMIT: usize = 8192;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TextAlign {
@@ -96,12 +99,189 @@ struct RasterGlyph {
     top: i32,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+trait ShapeLookup {
+    fn as_tuple(&self) -> (&str, [u32; 5], Option<u32>, bool);
+}
+
+#[derive(Clone)]
 struct ShapeKey {
     text: Arc<str>,
     style: [u32; 5],
     max_width: Option<u32>,
     wrap: bool,
+}
+
+impl ShapeLookup for ShapeKey {
+    fn as_tuple(&self) -> (&str, [u32; 5], Option<u32>, bool) {
+        (&self.text, self.style, self.max_width, self.wrap)
+    }
+}
+
+impl PartialEq for ShapeKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_tuple() == other.as_tuple()
+    }
+}
+
+impl Eq for ShapeKey {}
+
+impl Hash for ShapeKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_tuple().hash(state);
+    }
+}
+
+struct ShapeKeyRef<'a> {
+    text: &'a str,
+    style: [u32; 5],
+    max_width: Option<u32>,
+    wrap: bool,
+}
+
+impl ShapeLookup for ShapeKeyRef<'_> {
+    fn as_tuple(&self) -> (&str, [u32; 5], Option<u32>, bool) {
+        (self.text, self.style, self.max_width, self.wrap)
+    }
+}
+
+impl PartialEq for dyn ShapeLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_tuple() == other.as_tuple()
+    }
+}
+
+impl Eq for dyn ShapeLookup + '_ {}
+
+impl Hash for dyn ShapeLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_tuple().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn ShapeLookup + 'a> for ShapeKey {
+    fn borrow(&self) -> &(dyn ShapeLookup + 'a) {
+        self
+    }
+}
+
+fn canonical_width(max_width: Option<f32>) -> Option<u32> {
+    max_width
+        .filter(|w| w.is_finite())
+        .map(|w| if w == 0.0 { 0.0_f32.to_bits() } else { w.to_bits() })
+}
+
+struct LruSlot<K, V> {
+    key: K,
+    val: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+struct LruCache<K, V> {
+    index: HashMap<K, usize>,
+    slots: Vec<LruSlot<K, V>>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    cap: usize,
+}
+
+impl<K, V> LruCache<K, V>
+where
+    K: Eq + Hash + Clone,
+{
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            index: HashMap::with_capacity(cap.min(256)),
+            slots: Vec::with_capacity(cap.min(256)),
+            head: None,
+            tail: None,
+            cap,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn clear(&mut self) {
+        self.index.clear();
+        self.slots.clear();
+        self.head = None;
+        self.tail = None;
+    }
+
+    fn get<Q>(&mut self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let &idx = self.index.get(key)?;
+        self.touch(idx);
+        Some(&self.slots[idx].val)
+    }
+
+    fn insert(&mut self, key: K, val: V) {
+        if self.cap == 0 {
+            return;
+        }
+        if let Some(&idx) = self.index.get(&key) {
+            self.slots[idx].val = val;
+            self.touch(idx);
+            return;
+        }
+        if self.slots.len() < self.cap {
+            let idx = self.slots.len();
+            self.index.insert(key.clone(), idx);
+            self.slots.push(LruSlot {
+                key,
+                val,
+                prev: None,
+                next: None,
+            });
+            self.push_head(idx);
+        } else if let Some(evict_idx) = self.tail {
+            self.unlink(evict_idx);
+            self.index.remove(&self.slots[evict_idx].key);
+            self.index.insert(key.clone(), evict_idx);
+            self.slots[evict_idx].key = key;
+            self.slots[evict_idx].val = val;
+            self.push_head(evict_idx);
+        }
+    }
+
+    fn touch(&mut self, idx: usize) {
+        if self.head != Some(idx) {
+            self.unlink(idx);
+            self.push_head(idx);
+        }
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let prev = self.slots[idx].prev;
+        let next = self.slots[idx].next;
+        match prev {
+            Some(p) => self.slots[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.slots[n].prev = prev,
+            None => self.tail = prev,
+        }
+        self.slots[idx].prev = None;
+        self.slots[idx].next = None;
+    }
+
+    fn push_head(&mut self, idx: usize) {
+        self.slots[idx].prev = None;
+        self.slots[idx].next = self.head;
+        if let Some(old_head) = self.head {
+            self.slots[old_head].prev = Some(idx);
+        }
+        self.head = Some(idx);
+        if self.tail.is_none() {
+            self.tail = Some(idx);
+        }
+    }
 }
 
 fn style_bits(style: &TypeStyle) -> [u32; 5] {
@@ -118,8 +298,11 @@ fn style_bits(style: &TypeStyle) -> [u32; 5] {
 pub struct TextEngine {
     fonts: FontSystem,
     swash: SwashCache,
-    raster: HashMap<CacheKey, Option<RasterGlyph>>,
-    shaped: HashMap<ShapeKey, Arc<ShapedText>>,
+    raster: LruCache<CacheKey, Option<RasterGlyph>>,
+    shaped: LruCache<ShapeKey, Arc<ShapedText>>,
+    scratch_buffer: Buffer,
+    scratch_trunc: String,
+    scratch_bounds: Vec<usize>,
     scale: f32,
 }
 
@@ -165,8 +348,11 @@ impl TextEngine {
         Self {
             fonts: FontSystem::new_with_locale_and_db(locale.to_owned(), db),
             swash: SwashCache::new(),
-            raster: HashMap::new(),
-            shaped: HashMap::new(),
+            raster: LruCache::with_capacity(RASTER_CACHE_LIMIT),
+            shaped: LruCache::with_capacity(SHAPE_CACHE_LIMIT),
+            scratch_buffer: Buffer::new_empty(Metrics::new(12.0, 12.0)),
+            scratch_trunc: String::with_capacity(64),
+            scratch_bounds: Vec::with_capacity(64),
             scale: 1.0,
         }
     }
@@ -221,23 +407,28 @@ impl TextEngine {
         max_width: Option<f32>,
         wrap: bool,
     ) -> Arc<ShapedText> {
-        let key = ShapeKey {
-            text: Arc::from(text),
+        let canonical_max = canonical_width(max_width);
+        let key_ref = ShapeKeyRef {
+            text,
             style: style_bits(style),
-            max_width: max_width.map(f32::to_bits),
+            max_width: canonical_max,
             wrap,
         };
-        if let Some(hit) = self.shaped.get(&key) {
+        if let Some(hit) = self.shaped.get(&key_ref as &dyn ShapeLookup) {
             return Arc::clone(hit);
         }
+        let text_arc: Arc<str> = Arc::from(text);
         let shaped = if wrap {
-            self.shape_raw(text, style, max_width)
+            self.shape_raw(Some(Arc::clone(&text_arc)), text, style, max_width)
         } else {
-            self.shape_truncated(text, style, max_width)
+            self.shape_truncated(Some(Arc::clone(&text_arc)), text, style, max_width)
         };
-        if self.shaped.len() >= SHAPE_CACHE_LIMIT {
-            self.shaped.clear();
-        }
+        let key = ShapeKey {
+            text: text_arc,
+            style: key_ref.style,
+            max_width: canonical_max,
+            wrap,
+        };
         let shaped = Arc::new(shaped);
         self.shaped.insert(key, Arc::clone(&shaped));
         shaped
@@ -245,25 +436,35 @@ impl TextEngine {
 
     fn shape_truncated(
         &mut self,
+        text_arc: Option<Arc<str>>,
         text: &str,
         style: &TypeStyle,
         max_width: Option<f32>,
     ) -> ShapedText {
-        let full = self.shape_raw(text, style, None);
+        let full = self.shape_raw(text_arc, text, style, None);
+        if text.is_empty() {
+            return full;
+        }
         let Some(limit) = max_width.filter(|w| w.is_finite()) else {
             return full;
         };
         if full.width <= limit + 0.01 {
             return full;
         }
-        let bounds: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
+        let mut bounds = std::mem::take(&mut self.scratch_bounds);
+        bounds.clear();
+        bounds.extend(text.grapheme_indices(true).map(|(i, _)| i));
+        let mut trunc = std::mem::take(&mut self.scratch_trunc);
+
         // Binary search the largest grapheme count k (< all) whose "prefix(k)…" fits.
         let (mut lo, mut hi) = (0usize, bounds.len().saturating_sub(1));
-        let mut best = self.shape_raw(ELLIPSIS, style, None);
+        let mut best = self.shape_raw(None, ELLIPSIS, style, None);
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
-            let candidate = format!("{}{ELLIPSIS}", text[..bounds[mid]].trim_end());
-            let shaped = self.shape_raw(&candidate, style, None);
+            trunc.clear();
+            trunc.push_str(text[..bounds[mid]].trim_end());
+            trunc.push_str(ELLIPSIS);
+            let shaped = self.shape_raw(None, &trunc, style, None);
             if shaped.width <= limit + 0.01 {
                 best = shaped;
                 lo = mid;
@@ -271,6 +472,8 @@ impl TextEngine {
                 hi = mid - 1;
             }
         }
+        self.scratch_bounds = bounds;
+        self.scratch_trunc = trunc;
         best.truncated = true;
         best
     }
@@ -295,26 +498,39 @@ impl TextEngine {
         attrs
     }
 
-    fn shape_raw(&mut self, text: &str, style: &TypeStyle, width: Option<f32>) -> ShapedText {
+    fn shape_raw(
+        &mut self,
+        text_arc: Option<Arc<str>>,
+        text: &str,
+        style: &TypeStyle,
+        width: Option<f32>,
+    ) -> ShapedText {
         let size = if style.size.is_finite() && style.size > 0.0 {
             style.size
         } else {
             12.0
         };
         let line_h = style.line_height.max(size);
-        let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, line_h));
-        buffer.set_size(&mut self.fonts, width, None);
-        buffer.set_text(
+        let width = width.filter(|w| w.is_finite());
+        self.scratch_buffer.lines.clear();
+        self.scratch_buffer.set_metrics_and_size(
+            &mut self.fonts,
+            Metrics::new(size, line_h),
+            width,
+            None,
+        );
+        self.scratch_buffer.set_text(
             &mut self.fonts,
             text,
             &Self::attrs(style),
             Shaping::Advanced,
             None,
         );
-        buffer.shape_until_scroll(&mut self.fonts, false);
+        self.scratch_buffer
+            .shape_until_scroll(&mut self.fonts, false);
         let mut glyphs = Vec::new();
         let (mut w, mut lines, mut bottom) = (0.0f32, 0usize, 0.0f32);
-        for run in buffer.layout_runs() {
+        for run in self.scratch_buffer.layout_runs() {
             lines += 1;
             w = w.max(run.line_w);
             bottom = bottom.max(run.line_top + run.line_height);
@@ -325,7 +541,7 @@ impl TextEngine {
         }
         let missing_glyphs = glyphs.iter().filter(|g| g.is_missing()).count();
         ShapedText {
-            text: Arc::from(text),
+            text: text_arc.unwrap_or_else(|| Arc::from(text)),
             glyphs,
             width: w,
             height: bottom.max(line_h),

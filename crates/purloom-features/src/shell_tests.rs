@@ -6,22 +6,25 @@ use purloom_core::{
     ClipId, Command as CoreCommand, Device, DeviceId, Exposed, ModuleKind, NewNote, ParamKey,
     PortDir, PortDomain, Project, Suite, SuiteInit, SuitePort, Tick, SUITE_KIND,
 };
-use purloom_gfx::{Point, Rect};
+use purloom_gfx::{hash_scene, Point, Rect};
 use purloom_ui_core::{
-    type_scale, BottomTab, InputEvent, Key, Modifiers, PeekTarget, PointerButton, TextEngine,
-    ThemeId, PPQ,
+    type_scale, AmbientMode, BottomTab, InputEvent, Key, Modifiers, PeekTarget, PointerButton,
+    TextEngine, ThemeId, ZLayer, PPQ,
 };
 use purloom_widgets::OscWave;
 
 use crate::arranger;
+use crate::comping;
 use crate::device_dock::{self, parallel_chain_row_rects, parallel_columns};
+use crate::footer;
 use crate::inspector;
+use crate::mixer;
 use crate::piano_roll;
-use crate::shell::{ActivePopover, V2Workbench, ADD_DEVICE_MENU_ITEMS};
+use crate::shell::{ActivePopover, V2Workbench, ADD_DEVICE_MENU_ITEMS, ID_MENU_ITEM_BASE, ID_TOAST_DISMISS};
 use crate::sidebar::{self, filtered_browser_items};
 use crate::snapshot::{
-    BrowserCategory, ControlPhase, DeviceKindVm, DeviceParamVm, DeviceVm, EditTool, MidiNoteVm,
-    StudioViewModel, TrackKindVm, V2Action, ViewMode,
+    BrowserCategory, ControlPhase, DeviceKindVm, DeviceParamVm, DeviceVm, EditTool, ExprLaneKind,
+    MidiNoteVm, StudioViewModel, TrackKindVm, V2Action, ViewMode,
 };
 use crate::topbar::{self, TOPBAR_H};
 
@@ -672,6 +675,8 @@ fn device_rack_and_browser_search_emit_actions() {
             mod_range: None,
             readout: "50%".into(),
         }],
+        presets: Vec::new(),
+        active_param_page: 0,
     });
 
     let mut wb = V2Workbench::bundled_for_tests(vm);
@@ -761,7 +766,8 @@ fn device_rack_and_browser_search_emit_actions() {
     assert!(o_cat.actions.contains(&V2Action::SetBrowserCategory(BrowserCategory::Samples)));
 
     // Item double-click -> TriggerBrowserItem
-    let &(item_id, item_r) = side_l.item_rects.first().unwrap();
+    let side_l3 = sidebar::layout_sidebar(side_r, &wb.vm);
+    let &(item_id, item_r) = side_l3.item_rects.first().unwrap();
     let o_trig = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &dbl_click_at(item_r.center()));
     assert!(o_trig.actions.contains(&V2Action::TriggerBrowserItem(item_id)));
     let _ = PPQ;
@@ -779,6 +785,7 @@ fn piano_roll_extreme_pitches_stay_visible_and_do_not_drop_notes() {
             velocity: 100,
             selected: false,
             mpe_curve: Vec::new(),
+            ..MidiNoteVm::default()
         },
         MidiNoteVm {
             id: 2,
@@ -788,6 +795,7 @@ fn piano_roll_extreme_pitches_stay_visible_and_do_not_drop_notes() {
             velocity: 110,
             selected: true,
             mpe_curve: Vec::new(),
+            ..MidiNoteVm::default()
         },
     ];
     let pr_l = piano_roll::layout_piano_roll(Rect::new(0.0, 0.0, 900.0, 600.0), &vm);
@@ -850,6 +858,8 @@ fn device_dock_eight_generic_devices_never_overflow_at_1280() {
             filter_mode: purloom_widgets::FilterMode::LowPass24,
             tilt_linear: true,
             params,
+            presets: Vec::new(),
+            active_param_page: 0,
         });
     }
 
@@ -1020,6 +1030,8 @@ fn parallel_rack_narrow_chains_5_6_8_never_panic_or_overflow_at_1280() {
                         readout: "50%".into(),
                     })
                     .collect(),
+                presets: Vec::new(),
+                active_param_page: 0,
             });
         }
 
@@ -1107,6 +1119,7 @@ fn stale_drag_not_replayed_after_click_delete_and_empty_grid_drag() {
             velocity: 100,
             selected: false,
             mpe_curve: Vec::new(),
+            ..MidiNoteVm::default()
         },
         MidiNoteVm {
             id: 102,
@@ -1116,6 +1129,7 @@ fn stale_drag_not_replayed_after_click_delete_and_empty_grid_drag() {
             velocity: 100,
             selected: false,
             mpe_curve: Vec::new(),
+            ..MidiNoteVm::default()
         },
     ];
 
@@ -1180,6 +1194,7 @@ fn piano_roll_small_viewport_900x360_adjacent_semitones_do_not_overlap() {
             velocity: 100,
             selected: false,
             mpe_curve: Vec::new(),
+            ..MidiNoteVm::default()
         },
         MidiNoteVm {
             id: 2,
@@ -1189,6 +1204,7 @@ fn piano_roll_small_viewport_900x360_adjacent_semitones_do_not_overlap() {
             velocity: 100,
             selected: false,
             mpe_curve: Vec::new(),
+            ..MidiNoteVm::default()
         },
         MidiNoteVm {
             id: 3,
@@ -1198,6 +1214,7 @@ fn piano_roll_small_viewport_900x360_adjacent_semitones_do_not_overlap() {
             velocity: 100,
             selected: false,
             mpe_curve: Vec::new(),
+            ..MidiNoteVm::default()
         },
     ];
     let pr_l = piano_roll::layout_piano_roll(Rect::new(0.0, 0.0, 900.0, 360.0), &vm);
@@ -1209,4 +1226,540 @@ fn piano_roll_small_viewport_900x360_adjacent_semitones_do_not_overlap() {
         r0.y >= r1.bottom() - 0.001,
         "adjacent semitones 0 and 1 overlapped at 900x360: r0={r0:?} vs r1={r1:?}"
     );
+}
+
+#[test]
+fn theme_aluminum_renders_cycles_all_five_and_engine_gear_opens_popover() {
+    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+
+    // Clicking ID_LAYOUT_PRESET cycles all 5 themes including ThemeId::Aluminum.
+    let preset_pt = wb
+        .hits
+        .get(topbar::ID_LAYOUT_PRESET)
+        .expect("preset hit")
+        .rect
+        .center();
+    let mut visited = vec![wb.workspace.theme];
+    for _ in 0..5 {
+        let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(preset_pt));
+        visited.push(wb.workspace.theme);
+        assert!(out.actions.contains(&V2Action::SetTheme(wb.workspace.theme)));
+    }
+    assert_eq!(
+        visited,
+        vec![
+            ThemeId::Day,
+            ThemeId::Night,
+            ThemeId::Meadow,
+            ThemeId::Tide,
+            ThemeId::Aluminum,
+            ThemeId::Day,
+        ]
+    );
+
+    // ThemeMenu dropdown directly selects ThemeId::Aluminum and runs smooth 240 ms Palette::lerp.
+    let menu_btn = wb
+        .hits
+        .get(topbar::ID_THEME_MENU_BTN)
+        .expect("theme menu hit")
+        .rect
+        .center();
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(menu_btn));
+    assert_eq!(wb.popover, ActivePopover::ThemeMenu);
+    let alum_pt = wb
+        .hits
+        .get(ID_MENU_ITEM_BASE.child(4))
+        .expect("Aluminum menu item")
+        .rect
+        .center();
+    let day_bg = ThemeId::Day.palette().desk;
+    let alum_bg = ThemeId::Aluminum.palette().desk;
+    let out_sel = wb.frame(1440, 900, 1.0, 0.04, &click_at(alum_pt));
+    assert_eq!(wb.workspace.theme, ThemeId::Aluminum);
+    assert!(out_sel.actions.contains(&V2Action::SetTheme(ThemeId::Aluminum)));
+    assert!(out_sel.wants_redraw);
+    let mid = wb.frame(1440, 900, 1.0, 0.04, &[]);
+    assert_ne!(mid.frame.base.background(), day_bg);
+    assert_ne!(mid.frame.base.background(), alum_bg);
+    for _ in 0..24 {
+        let _ = wb.frame(1440, 900, 1.0, 0.02, &[]);
+    }
+    let settled = wb.frame(1440, 900, 1.0, 0.02, &[]);
+    assert_eq!(settled.frame.base.background(), alum_bg);
+    assert!(!settled.wants_redraw);
+
+    // Reduced motion snaps theme palette on the very first frame.
+    wb.workspace.reduced_motion = true;
+    wb.set_theme(ThemeId::Night);
+    let instant = wb.frame(1440, 900, 1.0, 0.016, &[]);
+    assert_eq!(instant.frame.base.background(), ThemeId::Night.palette().desk);
+    assert!(!instant.wants_redraw);
+
+    // ID_ENGINE_GEAR opens Audio/Engine popover without changing theme.
+    let theme_before = wb.workspace.theme;
+    let gear_pt = wb
+        .hits
+        .get(footer::ID_ENGINE_GEAR)
+        .expect("engine gear hit")
+        .rect
+        .center();
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(gear_pt));
+    assert_eq!(wb.popover, ActivePopover::EngineMenu);
+    assert_eq!(wb.workspace.theme, theme_before);
+    let sr_pt = wb
+        .hits
+        .get(ID_MENU_ITEM_BASE.child(3))
+        .expect("96 kHz menu item")
+        .rect
+        .center();
+    let out_sr = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(sr_pt));
+    assert!(out_sr.actions.contains(&V2Action::SetAudioSampleRate(96_000)));
+    assert_eq!(wb.popover, ActivePopover::None);
+}
+
+#[test]
+fn mid_drag_shift_toggles_fine_adjustment_without_jump_and_preserves_units() {
+    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+
+    // Ladder 24 Cutoff knob (id 201, readout "2.40 kHz").
+    let knob_r = wb
+        .hits
+        .get(device_dock::ID_DEV_PARAM_BASE.child(201))
+        .expect("Cutoff knob hit")
+        .rect;
+    let c = knob_r.center();
+    let start_val = wb.vm.devices[1].params[0].value;
+
+    // 1. Start drag and move up 40 px in coarse mode.
+    let p1 = Point::new(c.x, c.y - 40.0);
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &[
+            InputEvent::PointerDown {
+                pos: c,
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+                time: 0.10,
+            },
+            InputEvent::PointerMove {
+                pos: p1,
+                time: 0.12,
+            },
+        ],
+    );
+    let after_coarse = wb.vm.devices[1].params[0].value;
+    let coarse_delta = after_coarse - start_val;
+    assert!(
+        (coarse_delta - 0.20).abs() < 0.01,
+        "expected ~0.20 coarse delta, got {coarse_delta}"
+    );
+    let readout_coarse = wb.vm.devices[1].params[0].readout.clone();
+    assert!(
+        readout_coarse.ends_with("kHz") || readout_coarse.ends_with("Hz"),
+        "Cutoff readout must preserve Hz/kHz unit during drag, got {readout_coarse:?}"
+    );
+
+    // 2. Press Shift MID-DRAG and move up another 40 px: must NOT jump backward and must move ~0.1x.
+    let p2 = Point::new(c.x, c.y - 80.0);
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &[
+            InputEvent::ModifiersChanged(Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            }),
+            InputEvent::PointerMove {
+                pos: p2,
+                time: 0.14,
+            },
+        ],
+    );
+    let after_fine = wb.vm.devices[1].params[0].value;
+    let fine_delta = after_fine - after_coarse;
+    assert!(
+        fine_delta > 0.0 && (fine_delta - 0.02).abs() < 0.005,
+        "mid-drag Shift must apply ~0.02 fine delta with zero jump, got {fine_delta}"
+    );
+    let readout_fine = wb.vm.devices[1].params[0].readout.clone();
+    assert!(
+        readout_fine.ends_with("kHz") || readout_fine.ends_with("Hz"),
+        "Cutoff readout must preserve Hz/kHz unit after Shift fine drag, got {readout_fine:?}"
+    );
+
+    // 3. Release Shift MID-DRAG and move down 20 px: resumes 1.0x slope with zero jump.
+    let p3 = Point::new(c.x, c.y - 60.0);
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &[
+            InputEvent::ModifiersChanged(Modifiers::default()),
+            InputEvent::PointerMove {
+                pos: p3,
+                time: 0.16,
+            },
+            InputEvent::PointerUp {
+                pos: p3,
+                button: PointerButton::Primary,
+                time: 0.18,
+            },
+        ],
+    );
+    let after_release = wb.vm.devices[1].params[0].value;
+    let rel_delta = after_release - after_fine;
+    assert!(
+        (rel_delta + 0.10).abs() < 0.01,
+        "releasing Shift mid-drag must apply -0.10 coarse delta with zero jump, got {rel_delta}"
+    );
+}
+
+#[test]
+fn escape_drag_cancel_reverts_value_without_control_phase_end() {
+    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+
+    // 1. Knob drag + Escape cancel restores exact value & readout and emits NO ControlPhase::End.
+    let orig_val = wb.vm.devices[1].params[0].value;
+    let orig_readout = wb.vm.devices[1].params[0].readout.clone();
+    let knob_c = wb
+        .hits
+        .get(device_dock::ID_DEV_PARAM_BASE.child(201))
+        .expect("knob hit")
+        .rect
+        .center();
+    let out_cancel = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &[
+            InputEvent::PointerDown {
+                pos: knob_c,
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+                time: 0.10,
+            },
+            InputEvent::PointerMove {
+                pos: Point::new(knob_c.x, knob_c.y - 50.0),
+                time: 0.12,
+            },
+            InputEvent::Key {
+                key: Key::Escape,
+                mods: Modifiers::default(),
+            },
+        ],
+    );
+    assert!((wb.vm.devices[1].params[0].value - orig_val).abs() < 1e-6);
+    assert_eq!(wb.vm.devices[1].params[0].readout, orig_readout);
+    assert!(
+        !out_cancel
+            .actions
+            .iter()
+            .any(|a| matches!(a, V2Action::SetDeviceParam { phase: ControlPhase::End, .. })),
+        "Esc cancel must NOT emit ControlPhase::End: {:?}",
+        out_cancel.actions
+    );
+    assert!(out_cancel.actions.iter().any(|a| matches!(
+        a,
+        V2Action::SetDeviceParam {
+            param_id: 201,
+            value,
+            phase: ControlPhase::Update,
+            ..
+        } if (*value - orig_val).abs() < 1e-6
+    )));
+
+    // 2. Arranger clip drag + Escape restores original clip.start_tick without ControlPhase::End.
+    let clip_id = wb.vm.clips[0].id;
+    let orig_tick = wb.vm.clips[0].start_tick;
+    let clip_c = wb
+        .hits
+        .get(arranger::ID_CLIP_BASE.child(clip_id))
+        .expect("clip hit")
+        .rect
+        .center();
+    let out_clip = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &[
+            InputEvent::PointerDown {
+                pos: clip_c,
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+                time: 0.20,
+            },
+            InputEvent::PointerMove {
+                pos: Point::new(clip_c.x + 80.0, clip_c.y),
+                time: 0.22,
+            },
+            InputEvent::Key {
+                key: Key::Escape,
+                mods: Modifiers::default(),
+            },
+        ],
+    );
+    assert!((wb.vm.clips[0].start_tick - orig_tick).abs() < 1e-6);
+    assert!(
+        !out_clip
+            .actions
+            .iter()
+            .any(|a| matches!(a, V2Action::MoveClip { phase: ControlPhase::End, .. })),
+        "Esc clip cancel must NOT emit ControlPhase::End"
+    );
+
+    // 3. Mixer fader drag + Escape restores gain_db without ControlPhase::End.
+    wb.workspace.bottom_tab = BottomTab::Mixer;
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    let tid = wb.vm.tracks[0].id;
+    let orig_db = wb.vm.tracks[0].gain_db;
+    let fader_c = wb
+        .hits
+        .get(mixer::ID_MIX_FADER_BASE.child(tid))
+        .expect("fader hit")
+        .rect
+        .center();
+    let out_fader = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &[
+            InputEvent::PointerDown {
+                pos: fader_c,
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+                time: 0.30,
+            },
+            InputEvent::PointerMove {
+                pos: Point::new(fader_c.x, fader_c.y - 36.0),
+                time: 0.32,
+            },
+            InputEvent::Key {
+                key: Key::Escape,
+                mods: Modifiers::default(),
+            },
+        ],
+    );
+    assert!((wb.vm.tracks[0].gain_db - orig_db).abs() < 1e-5);
+    assert!(
+        !out_fader
+            .actions
+            .iter()
+            .any(|a| matches!(a, V2Action::SetTrackGainDb { phase: ControlPhase::End, .. })),
+        "Esc fader cancel must NOT emit ControlPhase::End"
+    );
+}
+
+#[test]
+fn hover_hint_sets_on_hover_enter_and_clears_on_hover_leave_and_drag_end() {
+    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    assert!(wb.workspace.hover_hint.is_none());
+
+    let knob_c = wb
+        .hits
+        .get(device_dock::ID_DEV_PARAM_BASE.child(201))
+        .expect("Cutoff knob hit")
+        .rect
+        .center();
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &[InputEvent::PointerMove {
+            pos: knob_c,
+            time: 0.05,
+        }],
+    );
+    let hint = wb
+        .workspace
+        .hover_hint
+        .as_deref()
+        .expect("hover_hint must populate on HoverEnter");
+    assert!(hint.contains("Cutoff") && hint.contains("Shift"), "unexpected hint: {hint}");
+
+    // PointerLeave clears hover_hint cleanly.
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[InputEvent::PointerLeave]);
+    assert!(wb.workspace.hover_hint.is_none());
+
+    // Hover back onto knob, drag, and release: DragEnd clears hover_hint cleanly.
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &[InputEvent::PointerMove {
+            pos: knob_c,
+            time: 0.08,
+        }],
+    );
+    assert!(wb.workspace.hover_hint.is_some());
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &drag_events(knob_c, Point::new(knob_c.x, knob_c.y - 12.0)),
+    );
+    assert!(wb.workspace.hover_hint.is_none());
+}
+
+#[test]
+fn steady_frame_runs_single_layout_pass_and_routes_overlay_and_backdrop_time() {
+    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let out1 = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    assert_eq!(wb.last_frame_layout_passes, 1);
+    assert!(
+        !out1.frame.overlay.playheads.is_empty(),
+        "Arranger playhead must live on HighFreqOverlay"
+    );
+
+    // Even with a Peek open, playhead stays on HighFreqOverlay.
+    wb.open_showcase_peek();
+    let out_peek = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    assert_eq!(wb.last_frame_layout_passes, 1);
+    assert!(!out_peek.frame.overlay.playheads.is_empty());
+    wb.workspace.peeks.clear();
+
+    // Mix view routes channel stereo meters and master LUFS bar onto HighFreqOverlay.
+    wb.set_view_mode(ViewMode::Mix);
+    let out_mix = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    assert_eq!(wb.last_frame_layout_passes, 1);
+    assert!(
+        !out_mix.frame.overlay.meter_bars.is_empty(),
+        "Mixer meters and master LUFS must live on HighFreqOverlay"
+    );
+
+    // Tide theme advances FrameScene.backdrop_time_sec while keeping static base Scene hash identical.
+    wb.workspace.reduced_motion = true;
+    wb.set_theme(ThemeId::Tide);
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    wb.workspace.reduced_motion = false;
+    wb.workspace.ambient_mode = AmbientMode::Calm;
+    let f_a = wb.frame(1440, 900, 1.0, 0.25, &[]);
+    let f_b = wb.frame(1440, 900, 1.0, 0.25, &[]);
+    assert_eq!(wb.last_frame_layout_passes, 1);
+    assert!(f_a.frame.backdrop_time_sec.is_some());
+    assert!(f_b.frame.backdrop_time_sec.unwrap() > f_a.frame.backdrop_time_sec.unwrap());
+    assert_eq!(
+        hash_scene(&f_a.frame.base),
+        hash_scene(&f_b.frame.base),
+        "static base Scene must stay identical across Tide backdrop animation ticks"
+    );
+}
+
+#[test]
+fn mixer_fader_grab_offset_mpe_lanes_comp_swipe_and_toast_wiring() {
+    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+
+    // 1. Mixer fader grab offset: horizontal drag near bottom of fader must not jump gain_db.
+    wb.workspace.bottom_tab = BottomTab::Mixer;
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    let tid = wb.vm.tracks[0].id;
+    let start_db = wb.vm.tracks[0].gain_db;
+    let fr = wb
+        .hits
+        .get(mixer::ID_MIX_FADER_BASE.child(tid))
+        .expect("fader hit")
+        .rect;
+    let grab_pt = Point::new(fr.center().x, fr.bottom() - 8.0);
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &drag_events(grab_pt, Point::new(grab_pt.x + 8.0, grab_pt.y)),
+    );
+    assert!(
+        (wb.vm.tracks[0].gain_db - start_db).abs() < 0.05,
+        "fader jumped from {start_db} to {}",
+        wb.vm.tracks[0].gain_db
+    );
+
+    // 2. Non-velocity MPE lane updates mpe_curve & field without touching velocity.
+    wb.set_view_mode(ViewMode::Edit);
+    wb.vm.expr_lane = ExprLaneKind::Timbre;
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    // Note index 5 starts at beat 1.5 (unstacked X, empty mpe_curve initially).
+    let note_idx = 5;
+    let nid = wb.vm.midi_notes[note_idx].id;
+    let vel_before = wb.vm.midi_notes[note_idx].velocity;
+    let stem_r = wb
+        .hits
+        .get(piano_roll::ID_PR_EXPR_STEM_BASE.child(nid))
+        .expect("expr stem hit")
+        .rect;
+    let out_mpe = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &drag_events(
+            Point::new(stem_r.center().x, stem_r.center().y),
+            Point::new(stem_r.center().x, stem_r.y + 10.0),
+        ),
+    );
+    assert_eq!(wb.vm.midi_notes[note_idx].velocity, vel_before);
+    assert!(!wb.vm.midi_notes[note_idx].mpe_curve.is_empty());
+    assert!(out_mpe.actions.iter().any(|a| matches!(
+        a,
+        V2Action::SetNoteExpression {
+            note_id,
+            lane: ExprLaneKind::Timbre,
+            phase: ControlPhase::End,
+            ..
+        } if *note_id == nid
+    )));
+
+    // 3. Comp take swipe emits SwipeCompRange and updates active_ranges.
+    wb.set_view_mode(ViewMode::Comp);
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    let take_id = wb.vm.comp_takes[1].id;
+    assert!(wb.vm.comp_takes[1].active_ranges.is_empty());
+    let lane_r = wb
+        .hits
+        .get(comping::ID_COMP_TAKE_BASE.child(take_id))
+        .expect("comp take lane hit")
+        .rect;
+    let out_swipe = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &drag_events(
+            Point::new(lane_r.x + lane_r.width * 0.20, lane_r.center().y),
+            Point::new(lane_r.x + lane_r.width * 0.40, lane_r.center().y),
+        ),
+    );
+    assert!(!wb.vm.comp_takes[1].active_ranges.is_empty());
+    assert!(out_swipe
+        .actions
+        .iter()
+        .any(|a| matches!(a, V2Action::SwipeCompRange { lane_index: 1, .. })));
+
+    // 4. Toast notice renders on ZLayer::Toast and dismisses on click.
+    wb.show_notice("工程已保存", false);
+    let out_toast = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    assert!(out_toast.wants_redraw);
+    assert!(wb.overlays.has_layer(ZLayer::Toast));
+    let toast_pt = wb
+        .hits
+        .get(ID_TOAST_DISMISS)
+        .expect("toast dismiss hit")
+        .rect
+        .center();
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(toast_pt));
+    assert!(wb.active_toast().is_none());
 }

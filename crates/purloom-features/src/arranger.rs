@@ -8,7 +8,7 @@ mod lanes;
 use purloom_gfx::{Command, Rect};
 use purloom_ui_core::{
     radius, CanvasViewport, CursorIcon, HitRegion, HitStack, InputState, Sense, WidgetId,
-    Workspace, ZLayer,
+    Workspace, ZLayer, SMALL_TARGET_SLOP,
 };
 use purloom_widgets::{draw_layout_edit_outline, draw_sheet, PaintCtx};
 
@@ -26,6 +26,8 @@ const AUTO_ROW_H: f32 = 58.0;
 pub const ID_TOOL_PTR: WidgetId = WidgetId::named("arr.tool.ptr");
 pub const ID_TOOL_DRAW: WidgetId = WidgetId::named("arr.tool.draw");
 pub const ID_TOOL_SLICE: WidgetId = WidgetId::named("arr.tool.slice");
+pub const ID_SNAP_TOGGLE: WidgetId = WidgetId::named("arr.snap");
+pub const ID_GRID_CYCLE: WidgetId = WidgetId::named("arr.grid");
 pub const ID_SPLIT: WidgetId = WidgetId::named("arr.split");
 pub const ID_DUP: WidgetId = WidgetId::named("arr.dup");
 pub const ID_CONSOLIDATE: WidgetId = WidgetId::named("arr.consolidate");
@@ -39,9 +41,12 @@ pub const ID_DEL_TRACK: WidgetId = WidgetId::named("arr.del_track");
 pub const ID_DEL_CLIP: WidgetId = WidgetId::named("arr.del_clip");
 pub const ID_RULER: WidgetId = WidgetId::named("arr.ruler");
 pub const ID_TIMELINE: WidgetId = WidgetId::named("arr.timeline");
+pub const ID_ARR_HEADER_COL: WidgetId = WidgetId::named("arr.header_col");
+pub const ID_MINIMAP: WidgetId = WidgetId::named("arr.minimap");
 pub const ID_TRACK_BASE: WidgetId = WidgetId::named("arr.track");
 pub const ID_FOLD_BASE: WidgetId = WidgetId::named("arr.fold");
 pub const ID_AUTO_BASE: WidgetId = WidgetId::named("arr.auto");
+pub const ID_AUTO_LANE_BASE: WidgetId = WidgetId::named("arr.auto_lane");
 pub const ID_MUTE_BASE: WidgetId = WidgetId::named("arr.mute");
 pub const ID_SOLO_BASE: WidgetId = WidgetId::named("arr.solo");
 pub const ID_ARM_BASE: WidgetId = WidgetId::named("arr.arm");
@@ -66,6 +71,8 @@ pub struct ArrangerRowLayout {
 pub struct ArrangerLayout {
     pub toolbar: Rect,
     pub tool_rects: [Rect; 3],
+    pub snap_btn: Rect,
+    pub grid_btn: Rect,
     pub split_btn: Rect,
     pub dup_btn: Rect,
     pub consolidate_btn: Rect,
@@ -97,21 +104,27 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         Rect::new(x + 24.0, by, 22.0, bh),
         Rect::new(x + 48.0, by, 22.0, bh),
     ];
-    let compact = toolbar.width < 765.0;
-    let (zoom_in, zoom_out, follow_btn, ax) = if compact {
-        let zoom_in = Rect::new(toolbar.right() - 28.0, by, 22.0, bh);
-        let zoom_out = Rect::new(zoom_in.x - 66.0, by, 22.0, bh);
-        let follow_btn = Rect::new(zoom_out.x - 60.0, by, 54.0, bh);
-        (zoom_in, zoom_out, follow_btn, x + 222.0)
+    let compact = toolbar.width < 780.0;
+    let (snap_btn, grid_btn, zoom_in, zoom_out, follow_btn, ax) = if compact {
+        let sx = tool_rects[2].right() + 6.0;
+        let snap_btn = Rect::new(sx, by, 44.0, bh);
+        let grid_btn = Rect::new(snap_btn.right() + 4.0, by, 48.0, bh);
+        let zoom_in = Rect::new(toolbar.right() - 26.0, by, 20.0, bh);
+        let zoom_out = Rect::new(zoom_in.x - 56.0, by, 20.0, bh);
+        let follow_btn = Rect::new(zoom_out.x - 46.0, by, 42.0, bh);
+        (snap_btn, grid_btn, zoom_in, zoom_out, follow_btn, grid_btn.right() + 6.0)
     } else {
+        let sx = tool_rects[2].right() + 10.0;
+        let snap_btn = Rect::new(sx + 26.0, by, 48.0, bh);
+        let grid_btn = Rect::new(sx + 106.0, by, 62.0, bh);
         let zoom_in = Rect::new(toolbar.right() - 32.0, by, 22.0, bh);
         let zoom_out = Rect::new(zoom_in.x - 80.0, by, 22.0, bh);
         let follow_btn = Rect::new(zoom_out.x - 74.0, by, 66.0, bh);
-        (zoom_in, zoom_out, follow_btn, x + 258.0)
+        (snap_btn, grid_btn, zoom_in, zoom_out, follow_btn, grid_btn.right() + 10.0)
     };
     let avail_btns = (follow_btn.x - 6.0 - ax).max(0.0);
     let btn_gap = 3.0;
-    let btn_w = ((avail_btns - btn_gap * 5.0).max(0.0) / 6.0).min(50.0);
+    let btn_w = ((avail_btns - btn_gap * 5.0).max(0.0) / 6.0).min(52.0);
     let del_w = if compact { btn_w } else { btn_w.min(48.0) };
     let split_btn = Rect::new(ax, by, btn_w, bh);
     let dup_btn = Rect::new(split_btn.right() + btn_gap, by, btn_w, bh);
@@ -143,20 +156,32 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
 
     let bar = vm.bar_ticks();
     let mut viewport = CanvasViewport::new(timeline_rect);
+    let visible_span = f64::from(vm.visible_bars.max(4)) * bar;
     let min_clip_start = vm
         .clips
         .iter()
         .map(|c| c.start_tick)
         .fold(f64::INFINITY, f64::min);
-    let use_showcase_origin = !vm.clips.is_empty()
+    let mut base_origin = if vm.arranger_origin_tick > 0.0 {
+        vm.arranger_origin_tick
+    } else if vm.project_title == "Quiet Hours"
+        && !vm.clips.is_empty()
         && min_clip_start >= 8.0 * bar
-        && vm.playhead_tick >= 8.0 * bar;
-    viewport.origin_tick = if use_showcase_origin { 8.0 * bar } else { 0.0 };
+        && vm.playhead_tick >= 8.0 * bar
+    {
+        8.0 * bar
+    } else {
+        0.0
+    };
+    if vm.follow_playhead && vm.playhead_tick >= base_origin + visible_span {
+        base_origin = ((vm.playhead_tick - visible_span * 0.75).max(0.0) / bar).floor() * bar;
+    }
+    viewport.origin_tick = base_origin + vm.arranger_overscroll_tick;
     viewport.px_per_tick =
-        f64::from(timeline_rect.width.max(100.0)) / (f64::from(vm.visible_bars.max(4)) * bar);
+        f64::from(timeline_rect.width.max(100.0)) / visible_span.max(bar);
 
     let mut rows = Vec::new();
-    let mut y = body_top;
+    let mut y = body_top - vm.arranger_scroll_y.max(0.0);
     let mut folded = Vec::new();
     for tr in &vm.tracks {
         if matches!(tr.kind, TrackKindVm::Return | TrackKindVm::Master) {
@@ -178,22 +203,19 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         let (fold_btn, gain_slider, auto_btn, mute_btn, solo_btn, arm_btn) =
             if tr.kind == TrackKindVm::Group {
                 let fold = Rect::new(header.x + 6.0, header.center().y - 8.0, 16.0, 16.0);
-                let mx = header.right() - 48.0;
-                (
-                    Some(fold),
-                    None,
-                    None,
-                    Some(Rect::new(mx, header.center().y - 8.0, 16.0, 16.0)),
-                    Some(Rect::new(mx + 19.0, header.center().y - 8.0, 16.0, 16.0)),
-                    None,
-                )
+                let s = 15.0;
+                let g = 7.0;
+                let rx = header.right() - 8.0;
+                let solo = Rect::new(rx - s, header.center().y - 8.0, s, 16.0);
+                let mute = Rect::new(solo.x - g - s, header.center().y - 8.0, s, 16.0);
+                (Some(fold), None, None, Some(mute), Some(solo), None)
             } else {
-                let (my, s, g, rx) = (header.y + 7.0, 15.0, 3.0, header.right() - 8.0);
+                let (my, s, g, rx) = (header.y + 7.0, 14.0, 7.0, header.right() - 8.0);
                 let arm = Rect::new(rx - s, my, s, s);
                 let solo = Rect::new(arm.x - g - s, my, s, s);
                 let mute = Rect::new(solo.x - g - s, my, s, s);
                 let auto = Rect::new(mute.x - g - s, my, s, s);
-                let slider = Rect::new(header.x + 14.0, header.y + 30.0, header.width - 56.0, 14.0);
+                let slider = Rect::new(header.x + 14.0, header.y + 31.0, header.width - 56.0, 14.0);
                 (
                     None,
                     Some(slider),
@@ -256,6 +278,8 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
     ArrangerLayout {
         toolbar,
         tool_rects,
+        snap_btn,
+        grid_btn,
         split_btn,
         dup_btn,
         consolidate_btn,
@@ -283,6 +307,8 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
         (ID_TOOL_PTR, layout.tool_rects[0]),
         (ID_TOOL_DRAW, layout.tool_rects[1]),
         (ID_TOOL_SLICE, layout.tool_rects[2]),
+        (ID_SNAP_TOGGLE, layout.snap_btn),
+        (ID_GRID_CYCLE, layout.grid_btn),
         (ID_SPLIT, layout.split_btn),
         (ID_DUP, layout.dup_btn),
         (ID_CONSOLIDATE, layout.consolidate_btn),
@@ -306,35 +332,124 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
             .layer(ZLayer::Base)
             .cursor(CursorIcon::Pointer),
     );
+    hits.add(
+        HitRegion::new(
+            ID_MINIMAP,
+            layout.minimap_rect,
+            Sense::CLICK | Sense::DRAG,
+        )
+        .layer(ZLayer::Base)
+        .cursor(CursorIcon::Pointer),
+    );
 
     hits.push_clip(layout.body_rect);
     hits.add(
         HitRegion::new(
+            ID_ARR_HEADER_COL,
+            Rect::new(
+                layout.body_rect.x,
+                layout.body_rect.y,
+                TRACK_HEADER_W,
+                layout.body_rect.height,
+            ),
+            Sense::SCROLL,
+        )
+        .layer(ZLayer::Base),
+    );
+    hits.add(
+        HitRegion::new(
             ID_TIMELINE,
             layout.timeline_rect,
-            Sense::SCROLL | Sense::CLICK,
+            Sense::SCROLL | Sense::CLICK | Sense::DRAG,
         )
         .layer(ZLayer::Base),
     );
     for row in &layout.rows {
         if row.is_auto_lane {
+            hits.push_clip(layout.timeline_rect);
+            hits.add(
+                HitRegion::new(
+                    ID_AUTO_LANE_BASE.child(row.track_id),
+                    row.lane,
+                    Sense::CLICK | Sense::DRAG,
+                )
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Crosshair),
+            );
+            hits.pop_clip();
             continue;
         }
-        hits.add(
-            HitRegion::new(
-                ID_TRACK_BASE.child(row.track_id),
-                row.header,
-                Sense::CLICK | Sense::FOCUS,
-            )
-            .layer(ZLayer::Base)
-            .cursor(CursorIcon::Pointer),
-        );
+        // Carve small-button slop zones (6px) and gain_slider out of ID_TRACK_BASE exact bounds
+        // so HitStack's slop pass resolves near-misses around [Auto] M S Arm cleanly (`t1_f08`).
+        let track_id = ID_TRACK_BASE.child(row.track_id);
+        let btn_left = [row.auto_btn, row.mute_btn, row.solo_btn, row.arm_btn]
+            .into_iter()
+            .flatten()
+            .map(|r| r.x)
+            .min_by(|a, b| a.total_cmp(b));
+        if let Some(bx) = btn_left {
+            let safe_right = (bx - SMALL_TARGET_SLOP).max(row.header.x);
+            if let Some(fb) = row.fold_btn {
+                let left_x = (fb.right() + SMALL_TARGET_SLOP).min(safe_right);
+                let top_strip = Rect::new(
+                    left_x,
+                    row.header.y,
+                    (safe_right - left_x).max(0.0),
+                    row.header.height,
+                );
+                if !top_strip.is_empty() {
+                    hits.add(
+                        HitRegion::new(track_id, top_strip, Sense::CLICK | Sense::FOCUS)
+                            .layer(ZLayer::Base)
+                            .cursor(CursorIcon::Pointer),
+                    );
+                }
+            } else {
+                let title_strip = Rect::new(
+                    row.header.x,
+                    row.header.y,
+                    (safe_right - row.header.x).max(0.0),
+                    28.0_f32.min(row.header.height),
+                );
+                if !title_strip.is_empty() {
+                    hits.add(
+                        HitRegion::new(track_id, title_strip, Sense::CLICK | Sense::FOCUS)
+                            .layer(ZLayer::Base)
+                            .cursor(CursorIcon::Pointer),
+                    );
+                }
+                if let Some(sr) = row.gain_slider {
+                    let bot_y = (row.header.y + 28.0).min(row.header.bottom());
+                    let bot_h = (row.header.bottom() - bot_y).max(0.0);
+                    let right_strip = Rect::new(
+                        sr.right() + 2.0,
+                        bot_y,
+                        (row.header.right() - (sr.right() + 2.0)).max(0.0),
+                        bot_h,
+                    );
+                    if !right_strip.is_empty() {
+                        hits.add(
+                            HitRegion::new(track_id, right_strip, Sense::CLICK | Sense::FOCUS)
+                                .layer(ZLayer::Base)
+                                .cursor(CursorIcon::Pointer),
+                        );
+                    }
+                }
+            }
+        } else {
+            hits.add(
+                HitRegion::new(track_id, row.header, Sense::CLICK | Sense::FOCUS)
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Pointer),
+            );
+        }
+
         if let Some(r) = row.fold_btn {
             hits.add(
                 HitRegion::new(ID_FOLD_BASE.child(row.track_id), r, Sense::CLICK)
                     .layer(ZLayer::Base)
                     .cursor(CursorIcon::Pointer)
-                    .slop(4.0),
+                    .auto_slop(),
             );
         }
         if let Some(r) = row.gain_slider {
@@ -359,7 +474,7 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
                     HitRegion::new(base.child(row.track_id), r, Sense::CLICK)
                         .layer(ZLayer::Base)
                         .cursor(CursorIcon::Pointer)
-                        .slop(6.0),
+                        .auto_slop(),
                 );
             }
         }

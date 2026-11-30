@@ -6,7 +6,7 @@ mod cards;
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
     radius, type_scale, CursorIcon, HitRegion, HitStack, InputState, PeekState, PeekTarget, Sense,
-    TextAlign, WidgetId, ZLayer, PPQ,
+    TextAlign, WidgetId, ZLayer, PPQ, SMALL_TARGET_SLOP,
 };
 use purloom_widgets::{
     draw_float_glass, draw_pill_button, draw_well, FloatGlassOptions, Icon, PaintCtx, PillVariant,
@@ -41,7 +41,16 @@ pub struct PeekLayout {
 }
 
 pub fn layout_peek(peek: &PeekState, viewport: Rect, vm: &StudioViewModel) -> PeekLayout {
-    let (w, h) = match peek.target {
+    layout_peek_scaled(peek, viewport, vm, 1.0)
+}
+
+pub(crate) fn layout_peek_scaled(
+    peek: &PeekState,
+    viewport: Rect,
+    vm: &StudioViewModel,
+    scale_t: f32,
+) -> PeekLayout {
+    let (base_w, base_h) = match peek.target {
         PeekTarget::Clip(_) => (512.0, 290.0),
         PeekTarget::Device(_) => (528.0, 294.0),
         PeekTarget::Crossfade(_) => (284.0, 198.0),
@@ -53,7 +62,7 @@ pub fn layout_peek(peek: &PeekState, viewport: Rect, vm: &StudioViewModel) -> Pe
             viewport.y + viewport.height * 0.45,
         ),
         PeekTarget::Device(_) => (
-            viewport.x + (viewport.width - w) * 0.48,
+            viewport.x + (viewport.width - base_w) * 0.48,
             viewport.y + viewport.height * 0.27,
         ),
         PeekTarget::Crossfade(_) => (
@@ -61,19 +70,33 @@ pub fn layout_peek(peek: &PeekState, viewport: Rect, vm: &StudioViewModel) -> Pe
             viewport.y + viewport.height * 0.195,
         ),
         PeekTarget::Track(_) => (
-            viewport.x + (viewport.width - w) * 0.5,
+            viewport.x + (viewport.width - base_w) * 0.5,
             viewport.y + viewport.height * 0.35,
         ),
     };
     let rx = (base_x + peek.offset[0]).clamp(
         viewport.x + 12.0,
-        (viewport.right() - w - 12.0).max(viewport.x + 12.0),
+        (viewport.right() - base_w - 12.0).max(viewport.x + 12.0),
     );
     let ry = (base_y + peek.offset[1]).clamp(
         viewport.y + 56.0,
-        (viewport.bottom() - h - 40.0).max(viewport.y + 56.0),
+        (viewport.bottom() - base_h - 40.0).max(viewport.y + 56.0),
     );
-    let rect = Rect::new(rx, ry, w, h);
+    let t = scale_t.clamp(0.0, 1.25);
+    let scale = 0.92 + 0.08 * t;
+    let w = (base_w * scale).max(120.0);
+    let h = (base_h * scale).max(90.0);
+    let dst_cx = rx + base_w * 0.5;
+    let dst_cy = ry + base_h * 0.5;
+    let (cx, cy) = if t < 0.999 && (peek.anchor[2] > 0.0 || peek.anchor[3] > 0.0) {
+        let ac_x = peek.anchor[0] + peek.anchor[2] * 0.5;
+        let ac_y = peek.anchor[1] + peek.anchor[3] * 0.5;
+        let shift = (1.0 - t).clamp(0.0, 1.0) * 0.28;
+        (dst_cx + (ac_x - dst_cx) * shift, dst_cy + (ac_y - dst_cy) * shift)
+    } else {
+        (dst_cx, dst_cy)
+    };
+    let rect = Rect::new(cx - w * 0.5, cy - h * 0.5, w, h);
 
     let header = Rect::new(rect.x, rect.y, rect.width, 34.0);
     let close_btn = Rect::new(rect.right() - 28.0, rect.y + 7.0, 20.0, 20.0);
@@ -91,12 +114,27 @@ pub fn layout_peek(peek: &PeekState, viewport: Rect, vm: &StudioViewModel) -> Pe
                 .or_else(|| vm.selected_device())
                 .or_else(|| vm.devices.first())
             {
-                let count = dev.params.len().min(8);
+                let count = dev.params.len();
                 if count > 0 {
-                    let ky = rect.bottom() - 80.0;
-                    let kw = (rect.width - 28.0) / count as f32;
-                    for (i, p) in dev.params.iter().take(count).enumerate() {
-                        knobs.push((p.id, Rect::new(rect.x + 14.0 + i as f32 * kw, ky, kw, 68.0)));
+                    if count <= 8 {
+                        let ky = rect.bottom() - 80.0;
+                        let kw = (rect.width - 28.0) / count as f32;
+                        for (i, p) in dev.params.iter().enumerate() {
+                            knobs.push((p.id, Rect::new(rect.x + 14.0 + i as f32 * kw, ky, kw, 68.0)));
+                        }
+                    } else {
+                        let cols = count.div_ceil(2).clamp(4, 8);
+                        let rows = count.div_ceil(cols);
+                        let ky = rect.bottom() - (rows as f32 * 46.0 + 10.0);
+                        let kw = (rect.width - 28.0) / cols as f32;
+                        for (i, p) in dev.params.iter().enumerate() {
+                            let row = (i / cols) as f32;
+                            let col = (i % cols) as f32;
+                            knobs.push((
+                                p.id,
+                                Rect::new(rect.x + 14.0 + col * kw, ky + row * 46.0, kw, 44.0),
+                            ));
+                        }
                     }
                 }
             }
@@ -179,7 +217,7 @@ pub fn register_peek_hits(layout: &PeekLayout, hits: &mut HitStack) {
             )
             .layer(ZLayer::FloatPeek)
             .cursor(CursorIcon::ResizeNs)
-            .slop(4.0),
+            .slop(SMALL_TARGET_SLOP),
         );
     }
     if let Some(r) = layout.xfade_eq {

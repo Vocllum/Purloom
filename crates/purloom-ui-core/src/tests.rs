@@ -3,6 +3,7 @@
 use purloom_gfx::{Color, Command, Point, Rect};
 
 use super::*;
+use crate::tokens::{DAY, NIGHT};
 
 fn down(x: f32, y: f32, time: f64) -> InputEvent {
     InputEvent::PointerDown {
@@ -34,6 +35,12 @@ fn palettes_match_figma_and_roles_hold() {
         ThemeId::Night.palette().shade,
         Color::rgba(0x03, 0x06, 0x0C, 0x8C)
     );
+    assert_eq!(ThemeId::ALL.len(), 5);
+    assert_eq!(ThemeId::Aluminum.palette().ink, Color::rgb(0x17, 0x1B, 0x21));
+    assert!(!ThemeId::Aluminum.is_dark());
+    assert!(!ThemeId::Aluminum.has_backdrop_shader());
+    assert_eq!("aluminum".parse::<ThemeId>().unwrap(), ThemeId::Aluminum);
+    assert_eq!(ThemeId::Aluminum.to_string(), "Aluminum");
     for t in ThemeId::ALL {
         let p = t.palette();
         assert_eq!(p.role(ColorRole::Selection), p.select);
@@ -44,6 +51,12 @@ fn palettes_match_figma_and_roles_hold() {
         );
         assert_ne!(p.role(ColorRole::ActiveToggle), p.select);
     }
+    let lerped0 = Palette::lerp(&DAY, &NIGHT, 0.0);
+    let lerped1 = Palette::lerp(&DAY, &NIGHT, 1.0);
+    let lerped_mid = Palette::lerp(&DAY, &NIGHT, 0.5);
+    assert_eq!(lerped0, DAY);
+    assert_eq!(lerped1, NIGHT);
+    assert_eq!(lerped_mid.desk, DAY.desk.mix(NIGHT.desk, 0.5));
     let mut clay = ClayBudget::new();
     assert!(clay.claim(7));
     assert!(!clay.claim(7), "second Clay action in one area is refused");
@@ -91,12 +104,16 @@ fn elevations_emit_figma_stacks_in_paint_order() {
     assert!(Elevation::E4Float
         .backdrop(&ThemeCraft::for_theme(ThemeId::Day))
         .is_none());
-    let alu = ThemeCraft::anodized_aluminum(Color::rgb(0x2C, 0x6A, 0x82));
+    let alu = ThemeCraft::for_theme(ThemeId::Aluminum);
     assert_eq!(alu.material, Material::AnodizedAluminum);
+    assert!(alu.backdrop_variant.is_none());
     assert!(matches!(
         alu.surface_commands(r, 6.0, p.raised)[0],
-        Command::LinearGradient { .. }
+        Command::BrushedMetal { .. }
     ));
+    let reduced = night.with_reduce_transparency(true);
+    assert_eq!((reduced.float_blur, reduced.float_opacity), (0.0, 1.0));
+    assert!(Elevation::E4Float.backdrop(&reduced).is_none());
 }
 
 #[test]
@@ -115,6 +132,30 @@ fn ambient_clock_calms_while_playing_and_freezes_when_recording() {
     );
     let tide = ThemeCraft::for_theme(ThemeId::Tide);
     assert!(c.advance_for(&tide, 0.1, 120.0, TransportMood::Idle, false) > t);
+    let alu = ThemeCraft::for_theme(ThemeId::Aluminum);
+    assert_eq!(
+        c.advance_with_mode(&alu, AmbientMode::Calm, 0.1, 120.0, TransportMood::Idle, false),
+        None
+    );
+    assert_eq!(
+        c.advance_with_mode(&tide, AmbientMode::Off, 0.1, 120.0, TransportMood::Idle, false),
+        None
+    );
+    assert_eq!(
+        c.advance_with_mode(&tide, AmbientMode::Static, 0.1, 120.0, TransportMood::Idle, false),
+        Some(0.0)
+    );
+    let t_before = c.time();
+    let t_calm = c
+        .advance_with_mode(&tide, AmbientMode::Calm, 0.1, 120.0, TransportMood::Idle, false)
+        .unwrap();
+    assert!(t_calm > t_before);
+    assert_eq!(
+        c.advance_with_mode(&tide, AmbientMode::Calm, 0.1, 120.0, TransportMood::Idle, true),
+        Some(t_calm)
+    );
+    assert_eq!(c.backdrop_time_for(&tide, AmbientMode::Calm), Some(t_calm));
+    assert_eq!(c.backdrop_time_for(&tide, AmbientMode::Off), None);
     let grain = paper_grain_mask(64, 1);
     assert_eq!((grain.width(), grain.height()), (64, 64));
     assert!(grain.coverage().iter().any(|&v| v > 0));
@@ -148,6 +189,14 @@ fn same_frame_hit_testing_uses_current_geometry() {
         hits.hit(Point::new(323.0, 110.0), Sense::DRAG).unwrap().id,
         knob,
         "slop"
+    );
+    let auto_small = HitRegion::new(knob, Rect::new(0.0, 0.0, 15.0, 15.0), Sense::CLICK).auto_slop();
+    assert_eq!(auto_small.slop, SMALL_TARGET_SLOP);
+    let auto_large = HitRegion::new(knob, Rect::new(0.0, 0.0, 60.0, 24.0), Sense::CLICK).auto_slop();
+    assert_eq!(auto_large.slop, 0.0);
+    assert_eq!(
+        HitRegion::small_target(knob, Rect::new(0.0, 0.0, 12.0, 12.0), Sense::CLICK).slop,
+        SMALL_TARGET_SLOP
     );
 
     let ev = input.handle(down(305.0, 104.0, 0.0), &hits);
@@ -241,9 +290,88 @@ fn workspace_serde_round_trip_skips_hover_hint() {
     assert_eq!(back.hover_hint, None);
     let partial: Workspace = serde_json::from_str(r#"{"theme":"Night"}"#).unwrap();
     assert_eq!(
-        (partial.theme, partial.locale),
-        (ThemeId::Night, Locale::ZhCn)
+        (
+            partial.theme,
+            partial.locale,
+            partial.ambient_mode,
+            partial.reduced_motion,
+            partial.reduce_transparency
+        ),
+        (
+            ThemeId::Night,
+            Locale::ZhCn,
+            AmbientMode::Calm,
+            false,
+            false
+        )
     );
+    ws.update(WorkspaceMsg::SetAmbientMode(AmbientMode::Static));
+    ws.update(WorkspaceMsg::SetReducedMotion(true));
+    ws.update(WorkspaceMsg::SetReduceTransparency(true));
+    let json2 = serde_json::to_string(&ws).unwrap();
+    let back2: Workspace = serde_json::from_str(&json2).unwrap();
+    assert_eq!(back2.ambient_mode, AmbientMode::Static);
+    assert!(back2.reduced_motion && back2.reduce_transparency);
     assert_eq!(UiStr::Inspector.zh(), "检查器");
     assert_eq!(UiStr::Mixer.get(Locale::EnUs), "Mixer");
+    assert_eq!(UiStr::ThemeAluminum.get(Locale::EnUs), "Aluminum");
+    assert_eq!(UiStr::ReduceTransparency.zh(), "降低透明度");
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(c: Color) -> f32 {
+    0.2126 * srgb_to_linear(c.r) + 0.7152 * srgb_to_linear(c.g) + 0.0722 * srgb_to_linear(c.b)
+}
+
+fn wcag_contrast(fg: Color, bg: Color) -> f32 {
+    let l1 = relative_luminance(fg);
+    let l2 = relative_luminance(bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[test]
+fn wcag_aa_contrast_holds_across_all_themes() {
+    for theme in ThemeId::ALL {
+        let p = theme.palette();
+        let surfaces = [
+            ("sheet", p.sheet),
+            ("sheet_2", p.sheet_2),
+            ("sheet_3", p.sheet_3),
+            ("canvas", p.canvas),
+            ("well", p.well),
+            ("raised", p.raised),
+        ];
+        for (bg_name, bg) in surfaces {
+            for (fg_name, fg) in [("ink", p.ink), ("sub", p.sub), ("muted", p.muted)] {
+                let cr = wcag_contrast(fg, bg);
+                assert!(
+                    cr >= 4.5,
+                    "{theme:?}: {fg_name} on {bg_name} contrast {cr:.2}:1 < 4.5:1"
+                );
+            }
+        }
+        let primary_cr = wcag_contrast(p.on_primary, p.primary);
+        assert!(
+            primary_cr >= 4.5,
+            "{theme:?}: on_primary on primary contrast {primary_cr:.2}:1 < 4.5:1"
+        );
+        let play_cr = wcag_contrast(p.play_on, p.play);
+        assert!(
+            play_cr >= 4.5,
+            "{theme:?}: play_on on play contrast {play_cr:.2}:1 < 4.5:1"
+        );
+        let footer_cr = wcag_contrast(p.footer_icon, p.footer_bg);
+        assert!(
+            footer_cr >= 4.5,
+            "{theme:?}: footer_icon on footer_bg contrast {footer_cr:.2}:1 < 4.5:1"
+        );
+    }
 }

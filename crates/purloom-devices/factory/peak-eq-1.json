@@ -15,7 +15,12 @@
 {"key":"gain_db","name":"Gain","node":1,"target":"gain_db"}
 ],
 "panels":[{"id":4,"name":"Peak EQ","schema":1,"bindings":[{"control":"freq","exposed":"freq"},{"control":"q","exposed":"q"},{"control":"gain_db","exposed":"gain_db"}],"blob":{"layout":"row"}}],
-"presets":[{"id":5,"name":"Init","values":{"freq":0.5663233347786729,"q":0.32644113380468137,"gain_db":0.5}}],
+"presets":[
+{"id":5,"name":"Init","values":{"freq":0.5663233347786729,"q":0.32644113380468137,"gain_db":0.5}},
+{"id":6,"name":"Air Boost 8k","values":{"freq":0.867194,"q":0.25,"gain_db":0.604167}},
+{"id":7,"name":"Mud Cut 250 Hz","values":{"freq":0.365445,"q":0.55,"gain_db":0.395833}},
+{"id":8,"name":"Vocal Presence","values":{"freq":0.72,"q":0.42,"gain_db":0.583333}}
+],
 "origin":{"kind":"purloom.peak-eq","version":1}
 },
 "renames":[]

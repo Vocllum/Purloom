@@ -1,10 +1,10 @@
 //! Vertical dB channel faders, horizontal track sliders, stereo peak meters, and LUFS loudness bar.
 
 use purloom_gfx::{Color, Command, Point, Rect};
-use purloom_ui_core::{radius, type_scale, Elevation, Palette, TextAlign};
+use purloom_ui_core::{radius, type_scale, Palette, TextAlign};
 
 use crate::sheet::draw_well;
-use crate::{emit_focus_ring, PaintCtx, WidgetState};
+use crate::{emit_e1_box, emit_focus_ring, press_rect, PaintCtx, WidgetState};
 
 /// Scale ticks matching the Figma Night mixer (`+6 / 0 / -12 / -24 / -48`).
 const FADER_TICKS: &[(f32, &str)] = &[
@@ -97,6 +97,9 @@ pub fn draw_vertical_fader(
         return FaderGeometry::default();
     }
     let pal = ctx.palette;
+    let alpha_mul = if state.disabled { 0.45 } else { 1.0 };
+    let pressed = state.pressed && !state.disabled;
+    let hovered = state.hovered && !state.disabled;
     let readout_h = if spec.readout.is_some() { 16.0 } else { 0.0 };
     let body = Rect::new(
         rect.x,
@@ -123,26 +126,45 @@ pub fn draw_vertical_fader(
         for &(db, label) in FADER_TICKS {
             let y = y_for_norm(db_to_fader_norm(db));
             let is_unity = db.abs() < 0.01;
+            let tick_c = if is_unity { pal.sub } else { pal.line_strong };
             ctx.cmds.push(Command::Line {
                 from: Point::new(slot.x - 7.0, y),
                 to: Point::new(slot.x - 2.0, y),
                 width: if is_unity { 1.25 } else { 0.75 },
-                color: if is_unity { pal.sub } else { pal.line_strong },
+                color: tick_c.with_alpha(tick_c.a * alpha_mul),
             });
             let tr = Rect::new(body.x, y - 6.0, (slot.x - body.x - 9.0).max(0.0), 12.0);
+            let label_c = if is_unity { pal.sub } else { pal.muted };
             ctx.text.draw_label(
                 label,
                 &type_scale::CAPTION_10,
                 tr,
                 TextAlign::End,
-                if is_unity { pal.sub } else { pal.muted },
+                label_c.with_alpha(label_c.a * alpha_mul),
                 ctx.cmds,
             );
         }
     }
 
     // 2. Recessed I1 Well slot + subtle track-tinted active fill below cap
-    draw_well(slot, slot_w * 0.5, None, pal, ctx.cmds);
+    let slot_r = slot_w * 0.5;
+    if state.disabled {
+        ctx.cmds.push(Command::RoundedRect {
+            rect: slot,
+            radii: [slot_r; 4],
+            fill: pal.well.with_alpha(pal.well.a * alpha_mul),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        });
+        ctx.cmds.push(Command::Outline {
+            rect: slot,
+            radius: slot_r,
+            width: 1.0,
+            color: pal.line.with_alpha(0.65 * alpha_mul),
+        });
+    } else {
+        draw_well(slot, slot_r, None, pal, ctx.cmds);
+    }
     let norm = db_to_fader_norm(spec.db);
     let cap_cy = y_for_norm(norm);
     let fill_h = (slot.bottom() - cap_cy).max(0.0);
@@ -150,58 +172,64 @@ pub fn draw_vertical_fader(
         ctx.cmds.push(Command::Rect {
             rect: Rect::new(slot.x + 0.5, cap_cy, slot.width - 1.0, fill_h),
             radius: 1.5,
-            color: spec.accent.with_alpha(0.55),
+            color: spec.accent.with_alpha(spec.accent.a * 0.55 * alpha_mul),
         });
     }
 
     // 3. Tactile E1 Raised fader cap + precision center line
-    let cap = Rect::new(
-        slot.center().x - cap_w * 0.5,
-        cap_cy - cap_h * 0.5,
-        cap_w,
-        cap_h,
+    let cap = press_rect(
+        Rect::new(
+            slot.center().x - cap_w * 0.5,
+            cap_cy - cap_h * 0.5,
+            cap_w,
+            cap_h,
+        ),
+        pressed,
     );
-    let cap_fill = if state.pressed {
-        pal.raised
-    } else if state.hovered {
+    let cap_fill = if pressed {
+        pal.sheet_2
+    } else if hovered {
         pal.raised.mix(pal.sheet_2, 0.25)
     } else {
         pal.raised.mix(pal.sheet_3, 0.35)
     };
-    Elevation::E1Raised.emit(cap, 3.0, cap_fill, pal, ctx.cmds);
-    ctx.cmds.push(Command::Outline {
-        rect: cap,
-        radius: 3.0,
-        width: if state.pressed || state.focused {
-            1.25
-        } else {
-            0.85
-        },
-        color: if state.pressed || state.focused {
-            pal.select
-        } else {
-            pal.line_strong
-        },
-    });
+    let border_w = if pressed || state.focused { 1.25 } else { 0.85 };
+    let border_c = if pressed || state.focused {
+        pal.select
+    } else {
+        pal.line_strong
+    };
+    emit_e1_box(
+        ctx,
+        cap,
+        3.0,
+        cap_fill.with_alpha(cap_fill.a * alpha_mul),
+        border_c.with_alpha(border_c.a * alpha_mul),
+        border_w,
+        pressed,
+        !pressed && !state.disabled,
+    );
+    let center_c = if pressed {
+        pal.select.with_alpha(pal.select.a * alpha_mul)
+    } else {
+        pal.ink.with_alpha(0.75 * alpha_mul)
+    };
     ctx.cmds.push(Command::Line {
-        from: Point::new(cap.x + 3.0, cap_cy),
-        to: Point::new(cap.right() - 3.0, cap_cy),
+        from: Point::new(cap.x + 3.0, cap.center().y),
+        to: Point::new(cap.right() - 3.0, cap.center().y),
         width: 1.25,
-        color: if state.pressed {
-            pal.select
-        } else {
-            pal.ink.with_alpha(0.75)
-        },
+        color: center_c,
     });
 
     if let Some(readout) = spec.readout {
         let rr = Rect::new(rect.x, rect.bottom() - readout_h, rect.width, readout_h);
+        let readout_c = if pressed { pal.ink } else { pal.sub };
         ctx.text.draw_label(
             readout,
             &type_scale::READOUT_11,
             rr,
             TextAlign::Center,
-            if state.pressed { pal.ink } else { pal.sub },
+            readout_c.with_alpha(readout_c.a * alpha_mul),
             ctx.cmds,
         );
     }
@@ -223,6 +251,9 @@ pub fn draw_horizontal_slider(
         return Rect::ZERO;
     }
     let pal = ctx.palette;
+    let alpha_mul = if state.disabled { 0.45 } else { 1.0 };
+    let pressed = state.pressed && !state.disabled;
+    let hovered = state.hovered && !state.disabled;
     let v = value.clamp(0.0, 1.0);
     let track_h = 3.5;
     let cy = rect.center().y;
@@ -230,34 +261,39 @@ pub fn draw_horizontal_slider(
     ctx.cmds.push(Command::Rect {
         rect: track,
         radius: track_h * 0.5,
-        color: pal.control_track.with_alpha(0.65),
+        color: pal.control_track.with_alpha(0.65 * alpha_mul),
     });
     let fill_w = (track.width * v).max(0.0);
     if fill_w > 0.5 {
         ctx.cmds.push(Command::Rect {
             rect: Rect::new(track.x, track.y, fill_w, track.height),
             radius: track_h * 0.5,
-            color: accent.with_alpha(0.85),
+            color: accent.with_alpha(accent.a * 0.85 * alpha_mul),
         });
     }
-    let thumb_d = if state.hovered || state.pressed {
-        10.0
-    } else {
-        8.0
-    };
+    let thumb_d = if hovered || pressed { 10.0 } else { 8.0 };
     let thumb_x = track.x + v * (track.width - thumb_d).max(0.0);
-    let thumb = Rect::new(thumb_x, cy - thumb_d * 0.5, thumb_d, thumb_d);
-    Elevation::E1Raised.emit(thumb, thumb_d * 0.5, pal.raised, pal, ctx.cmds);
-    ctx.cmds.push(Command::Outline {
-        rect: thumb,
-        radius: thumb_d * 0.5,
-        width: 1.0,
-        color: if state.pressed || state.focused {
-            pal.select
-        } else {
-            pal.line_strong
-        },
-    });
+    let thumb = press_rect(
+        Rect::new(thumb_x, cy - thumb_d * 0.5, thumb_d, thumb_d),
+        pressed,
+    );
+    let thumb_fill = if pressed { pal.sheet_2 } else { pal.raised };
+    let thumb_border = if pressed || state.focused {
+        pal.select
+    } else {
+        pal.line_strong
+    };
+    emit_e1_box(
+        ctx,
+        thumb,
+        thumb.height * 0.5,
+        thumb_fill.with_alpha(thumb_fill.a * alpha_mul),
+        thumb_border.with_alpha(thumb_border.a * alpha_mul),
+        1.0,
+        pressed,
+        !pressed && !state.disabled,
+    );
+    emit_focus_ring(thumb, thumb.height * 0.5, state.focused, pal, ctx.cmds);
     thumb
 }
 
@@ -416,7 +452,7 @@ pub fn draw_lufs_meter(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &LufsMeterSpec<
         let lr = Rect::new(
             bar.right() + 6.0,
             (ty - 7.0).clamp(rect.y, (rect.bottom() - 14.0).max(rect.y)),
-            (rect.right() - (bar.right() + 6.0)).max(0.0),
+            (rect.right() - (bar.right() + 6.0) - 2.0).max(0.0),
             14.0,
         );
         ctx.text.draw_label(

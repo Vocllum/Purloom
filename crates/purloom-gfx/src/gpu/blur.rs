@@ -1,4 +1,15 @@
+use std::num::NonZeroU64;
+
+use super::encoder::MAX_BLUR_OPS_PER_FRAME;
 use super::ir::BlurUniform;
+
+pub(crate) const MAX_BLUR_PASSES_PER_FRAME: usize = MAX_BLUR_OPS_PER_FRAME * 4;
+
+pub struct OverlayTarget {
+    pub tex: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub present_bg: wgpu::BindGroup,
+}
 
 /// Offscreen color target + Dual Kawase half/quarter-res blur pyramid for D29 backdrop glass.
 pub struct RenderTargets {
@@ -6,18 +17,28 @@ pub struct RenderTargets {
     pub height: u32,
     pub scene_tex: wgpu::Texture,
     pub scene_view: wgpu::TextureView,
-    pub overlay_tex: wgpu::Texture,
-    pub overlay_view: wgpu::TextureView,
+    pub overlay_target: Option<OverlayTarget>,
     pub _blur_half_a_tex: wgpu::Texture,
     pub blur_half_a_view: wgpu::TextureView,
     pub _blur_half_b_tex: wgpu::Texture,
     pub blur_half_b_view: wgpu::TextureView,
     pub _blur_quarter_tex: wgpu::Texture,
     pub blur_quarter_view: wgpu::TextureView,
+    pub blur_scene_bg: wgpu::BindGroup,
+    pub blur_half_a_bg: wgpu::BindGroup,
+    pub blur_quarter_bg: wgpu::BindGroup,
+    pub blur_half_b_bg: wgpu::BindGroup,
+    pub present_scene_bg: wgpu::BindGroup,
 }
 
 impl RenderTargets {
-    pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        blur: &BlurPipelines,
+        sampler: &wgpu::Sampler,
+    ) -> Self {
         let w = width.max(1);
         let h = height.max(1);
         let hw = (w / 2).max(1);
@@ -48,12 +69,6 @@ impl RenderTargets {
 
         let (scene_tex, scene_view) =
             make("purloom_scene_color", w, h, wgpu::TextureUsages::COPY_SRC);
-        let (overlay_tex, overlay_view) = make(
-            "purloom_overlay_color",
-            w,
-            h,
-            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-        );
         let (blur_half_a_tex, blur_half_a_view) =
             make("purloom_blur_half_a", hw, hh, wgpu::TextureUsages::empty());
         let (blur_half_b_tex, blur_half_b_view) =
@@ -61,20 +76,101 @@ impl RenderTargets {
         let (blur_quarter_tex, blur_quarter_view) =
             make("purloom_blur_quarter", qw, qh, wgpu::TextureUsages::empty());
 
+        let blur_scene_bg = blur.create_bind_group(
+            device,
+            "purloom_blur_scene_bg",
+            &blur.uniform_ring,
+            &scene_view,
+            sampler,
+        );
+        let blur_half_a_bg = blur.create_bind_group(
+            device,
+            "purloom_blur_half_a_bg",
+            &blur.uniform_ring,
+            &blur_half_a_view,
+            sampler,
+        );
+        let blur_quarter_bg = blur.create_bind_group(
+            device,
+            "purloom_blur_quarter_bg",
+            &blur.uniform_ring,
+            &blur_quarter_view,
+            sampler,
+        );
+        let blur_half_b_bg = blur.create_bind_group(
+            device,
+            "purloom_blur_half_b_bg",
+            &blur.uniform_ring,
+            &blur_half_b_view,
+            sampler,
+        );
+        let present_scene_bg = blur.create_bind_group(
+            device,
+            "purloom_present_scene_bg",
+            &blur.present_uniform_buf,
+            &scene_view,
+            sampler,
+        );
+
         Self {
             width: w,
             height: h,
             scene_tex,
             scene_view,
-            overlay_tex,
-            overlay_view,
+            overlay_target: None,
             _blur_half_a_tex: blur_half_a_tex,
             blur_half_a_view,
             _blur_half_b_tex: blur_half_b_tex,
             blur_half_b_view,
             _blur_quarter_tex: blur_quarter_tex,
             blur_quarter_view,
+            blur_scene_bg,
+            blur_half_a_bg,
+            blur_quarter_bg,
+            blur_half_b_bg,
+            present_scene_bg,
         }
+    }
+
+    pub fn ensure_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        blur: &BlurPipelines,
+        sampler: &wgpu::Sampler,
+    ) -> &OverlayTarget {
+        if self.overlay_target.is_none() {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("purloom_overlay_color"),
+                size: wgpu::Extent3d {
+                    width: self.width,
+                    height: self.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let present_bg = blur.create_bind_group(
+                device,
+                "purloom_present_overlay_bg",
+                &blur.present_uniform_buf,
+                &view,
+                sampler,
+            );
+            self.overlay_target = Some(OverlayTarget {
+                tex,
+                view,
+                present_bg,
+            });
+        }
+        self.overlay_target.as_ref().expect("overlay_target initialized")
     }
 
     pub fn half_size(&self) -> (u32, u32) {
@@ -91,11 +187,17 @@ pub struct BlurPipelines {
     pub kawase_down: wgpu::RenderPipeline,
     pub kawase_up: wgpu::RenderPipeline,
     pub blit_region: wgpu::RenderPipeline,
-    pub uniform_buf: wgpu::Buffer,
+    pub uniform_ring: wgpu::Buffer,
+    pub uniform_stride: usize,
+    pub present_uniform_buf: wgpu::Buffer,
 }
 
 impl BlurPipelines {
     pub fn new(device: &wgpu::Device, shader: &wgpu::ShaderModule) -> Self {
+        let uniform_size = std::mem::size_of::<BlurUniform>();
+        let min_align = device.limits().min_uniform_buffer_offset_alignment.max(1) as usize;
+        let uniform_stride = align_up_usize(uniform_size, min_align);
+
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("purloom_blur_bgl"),
             entries: &[
@@ -104,8 +206,8 @@ impl BlurPipelines {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(uniform_size as u64),
                     },
                     count: None,
                 },
@@ -170,9 +272,15 @@ impl BlurPipelines {
             Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         );
 
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("purloom_blur_uniform"),
-            size: std::mem::size_of::<BlurUniform>() as u64,
+        let uniform_ring = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("purloom_blur_uniform_ring"),
+            size: (MAX_BLUR_PASSES_PER_FRAME * uniform_stride) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let present_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("purloom_present_uniform"),
+            size: uniform_size as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -182,8 +290,42 @@ impl BlurPipelines {
             kawase_down,
             kawase_up,
             blit_region,
-            uniform_buf,
+            uniform_ring,
+            uniform_stride,
+            present_uniform_buf,
         }
+    }
+
+    pub fn create_bind_group(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        uniform_buf: &wgpu::Buffer,
+        src_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: uniform_buf,
+                        offset: 0,
+                        size: NonZeroU64::new(std::mem::size_of::<BlurUniform>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
     }
 
     pub fn create_present_pipeline(
@@ -227,29 +369,52 @@ impl BlurPipelines {
     #[allow(clippy::too_many_arguments)]
     pub fn execute_backdrop_blur(
         &self,
-        device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         targets: &RenderTargets,
-        sampler: &wgpu::Sampler,
+        slot_cursor: &mut u32,
         region: [f32; 4],
         clip_rect: [f32; 4],
         clip_radius: f32,
         radius_px: f32,
+        scissor: [u32; 4],
     ) -> u32 {
+        let blit_scissor = clamp_scissor(scissor, targets.width, targets.height);
+        if blit_scissor[2] == 0 || blit_scissor[3] == 0 {
+            return 0;
+        }
+        let passes_needed = if radius_px >= 6.0 { 4 } else { 3 };
+        if (*slot_cursor as usize) + (passes_needed as usize) > MAX_BLUR_PASSES_PER_FRAME {
+            return 0;
+        }
+
         let (hw, hh) = targets.half_size();
         let (qw, qh) = targets.quarter_size();
         let offset = (radius_px * 0.22).clamp(0.75, 4.5);
+        let pad_up_full = if radius_px >= 6.0 {
+            (offset * 8.0 + 4.0).ceil()
+        } else {
+            (offset * 4.0 + 2.0).ceil()
+        };
+        let pad_down2_full = if radius_px >= 6.0 {
+            (offset * 2.2 + 2.0).ceil()
+        } else {
+            0.0
+        };
+        let half_a_sc = padded_scissor(blit_scissor, pad_up_full + pad_down2_full + 4.0, hw, hh, 2);
+        let quarter_sc = padded_scissor(blit_scissor, pad_up_full + 4.0, qw, qh, 4);
+        let half_b_sc = padded_scissor(blit_scissor, 4.0, hw, hh, 2);
 
         // Pass 1: scene_tex -> blur_half_a (downsample)
         self.run_fullscreen_pass(
-            device,
             queue,
             encoder,
             &self.kawase_down,
-            &targets.scene_view,
+            &targets.blur_scene_bg,
             &targets.blur_half_a_view,
-            sampler,
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            half_a_sc,
+            slot_cursor,
             BlurUniform {
                 texel_size: [1.0 / targets.width as f32, 1.0 / targets.height as f32],
                 offset,
@@ -263,16 +428,17 @@ impl BlurPipelines {
             },
         );
 
-        let blurred_source = if radius_px >= 6.0 {
+        if radius_px >= 6.0 {
             // Pass 2: blur_half_a -> blur_quarter (downsample)
             self.run_fullscreen_pass(
-                device,
                 queue,
                 encoder,
                 &self.kawase_down,
-                &targets.blur_half_a_view,
+                &targets.blur_half_a_bg,
                 &targets.blur_quarter_view,
-                sampler,
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                quarter_sc,
+                slot_cursor,
                 BlurUniform {
                     texel_size: [1.0 / hw as f32, 1.0 / hh as f32],
                     offset: offset * 1.1,
@@ -287,13 +453,14 @@ impl BlurPipelines {
             );
             // Pass 3: blur_quarter -> blur_half_b (upsample)
             self.run_fullscreen_pass(
-                device,
                 queue,
                 encoder,
                 &self.kawase_up,
-                &targets.blur_quarter_view,
+                &targets.blur_quarter_bg,
                 &targets.blur_half_b_view,
-                sampler,
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                half_b_sc,
+                slot_cursor,
                 BlurUniform {
                     texel_size: [1.0 / qw as f32, 1.0 / qh as f32],
                     offset,
@@ -306,17 +473,17 @@ impl BlurPipelines {
                     _pad1: 0.0,
                 },
             );
-            &targets.blur_half_b_view
         } else {
             // Pass 2: blur_half_a -> blur_half_b (upsample)
             self.run_fullscreen_pass(
-                device,
                 queue,
                 encoder,
                 &self.kawase_up,
-                &targets.blur_half_a_view,
+                &targets.blur_half_a_bg,
                 &targets.blur_half_b_view,
-                sampler,
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                half_b_sc,
+                slot_cursor,
                 BlurUniform {
                     texel_size: [1.0 / hw as f32, 1.0 / hh as f32],
                     offset,
@@ -329,23 +496,23 @@ impl BlurPipelines {
                     _pad1: 0.0,
                 },
             );
-            &targets.blur_half_b_view
-        };
+        }
 
-        // Final Pass: blit blurred backdrop strictly inside region + rounded clip back onto scene_tex
+        // Final Pass: blit blurred backdrop strictly inside region + rounded clip + scissor back onto scene_tex
         let eff_clip = if clip_rect[2] > 0.0 && clip_rect[3] > 0.0 {
             clip_rect
         } else {
             region
         };
         self.run_fullscreen_pass(
-            device,
             queue,
             encoder,
             &self.blit_region,
-            blurred_source,
+            &targets.blur_half_b_bg,
             &targets.scene_view,
-            sampler,
+            wgpu::LoadOp::Load,
+            blit_scissor,
+            slot_cursor,
             BlurUniform {
                 texel_size: [1.0 / hw as f32, 1.0 / hh as f32],
                 offset: 1.0,
@@ -359,52 +526,30 @@ impl BlurPipelines {
             },
         );
 
-        if radius_px >= 6.0 {
-            4
-        } else {
-            3
-        }
+        passes_needed
     }
 
     #[allow(clippy::too_many_arguments)]
     fn run_fullscreen_pass(
         &self,
-        device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         pipeline: &wgpu::RenderPipeline,
-        src_view: &wgpu::TextureView,
+        src_bg: &wgpu::BindGroup,
         dst_view: &wgpu::TextureView,
-        sampler: &wgpu::Sampler,
+        load_op: wgpu::LoadOp<wgpu::Color>,
+        scissor: [u32; 4],
+        slot_cursor: &mut u32,
         uniform: BlurUniform,
     ) {
-        // Each blur pass needs its own small uniform buffer because queue.write_buffer executes
-        // before command buffer submission (overwriting one shared buffer would alias all passes).
-        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("purloom_blur_pass_u"),
-            size: std::mem::size_of::<BlurUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&ubuf, 0, bytemuck::bytes_of(&uniform));
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("purloom_blur_pass_bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: ubuf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(src_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
-        });
+        let slot = *slot_cursor;
+        *slot_cursor += 1;
+        let dyn_offset = slot * self.uniform_stride as u32;
+        queue.write_buffer(
+            &self.uniform_ring,
+            u64::from(dyn_offset),
+            bytemuck::bytes_of(&uniform),
+        );
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("purloom_blur_rpass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -412,7 +557,7 @@ impl BlurPipelines {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load: load_op,
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -420,8 +565,56 @@ impl BlurPipelines {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
+        rpass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
         rpass.set_pipeline(pipeline);
-        rpass.set_bind_group(0, &bg, &[]);
+        rpass.set_bind_group(0, src_bg, &[dyn_offset]);
         rpass.draw(0..3, 0..1);
+    }
+}
+
+#[inline]
+const fn align_up_usize(value: usize, alignment: usize) -> usize {
+    let rem = value % alignment;
+    if rem == 0 {
+        value
+    } else {
+        value + (alignment - rem)
+    }
+}
+
+#[inline]
+fn clamp_scissor(sc: [u32; 4], max_w: u32, max_h: u32) -> [u32; 4] {
+    let x0 = sc[0].min(max_w);
+    let y0 = sc[1].min(max_h);
+    let x1 = sc[0].saturating_add(sc[2]).min(max_w);
+    let y1 = sc[1].saturating_add(sc[3]).min(max_h);
+    if x1 > x0 && y1 > y0 {
+        [x0, y0, x1 - x0, y1 - y0]
+    } else {
+        [0, 0, 0, 0]
+    }
+}
+
+#[inline]
+fn padded_scissor(
+    base_full: [u32; 4],
+    pad_full: f32,
+    target_w: u32,
+    target_h: u32,
+    div: u32,
+) -> [u32; 4] {
+    let d = div as f32;
+    let x0 = ((base_full[0] as f32 - pad_full).max(0.0) / d).floor() as u32;
+    let y0 = ((base_full[1] as f32 - pad_full).max(0.0) / d).floor() as u32;
+    let x1 = ((base_full[0].saturating_add(base_full[2]) as f32 + pad_full) / d).ceil() as u32;
+    let y1 = ((base_full[1].saturating_add(base_full[3]) as f32 + pad_full) / d).ceil() as u32;
+    let cx0 = x0.min(target_w);
+    let cy0 = y0.min(target_h);
+    let cx1 = x1.max(cx0).min(target_w);
+    let cy1 = y1.max(cy0).min(target_h);
+    if cx1 > cx0 && cy1 > cy0 {
+        [cx0, cy0, cx1 - cx0, cy1 - cy0]
+    } else {
+        [0, 0, target_w, target_h]
     }
 }

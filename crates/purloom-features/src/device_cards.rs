@@ -8,7 +8,9 @@ use purloom_widgets::{
     WidgetState,
 };
 
-use crate::device_dock::{parallel_columns, DeviceCardLayout, ID_DEV_PARAM_BASE};
+use crate::device_dock::{
+    parallel_columns, DeviceCardLayout, ID_DEV_PARAM_BASE, ID_DEV_PRESET_BASE,
+};
 use crate::snapshot::{DeviceKindVm, DeviceVm, StudioViewModel};
 
 pub fn parallel_chain_row_rects(cr: Rect, db_width: f32) -> (Rect, Rect) {
@@ -86,14 +88,16 @@ pub(crate) fn paint_device_card(
             ctx.cmds,
         );
     }
-    if r.width >= 90.0 {
+    if card.preset_rect.width > 0.0 {
+        let preset_id = ID_DEV_PRESET_BASE.child(dev.id);
+        let preset_hovered = input.hovered() == Some(preset_id);
         let preset_txt = format!("{} ⌄", dev.preset);
         ctx.text.draw_label(
             &preset_txt,
             &type_scale::SMALL_10_5,
-            Rect::new(r.x + r.width * 0.52, r.y + 5.0, r.width * 0.44, 22.0),
+            card.preset_rect,
             TextAlign::End,
-            pal.muted,
+            if preset_hovered { pal.ink } else { pal.muted },
             ctx.cmds,
         );
     }
@@ -107,14 +111,37 @@ pub(crate) fn paint_device_card(
         DeviceKindVm::Ladder24 => paint_ladder_body(ctx, card, dev, disp_r, accent),
         DeviceKindVm::ParallelRack => paint_parallel_body(ctx, r),
         DeviceKindVm::TiltEq => paint_tilt_body(ctx, card, dev, disp_r, accent),
+        DeviceKindVm::BasicSynth
+        | DeviceKindVm::FmSynth
+        | DeviceKindVm::WavetableSynth
+        | DeviceKindVm::AudioRateFm
+        | DeviceKindVm::ModMatrixVoice => {
+            paint_factory_synth_body(ctx, r, dev, accent);
+        }
+        DeviceKindVm::DrumMachine | DeviceKindVm::DrumKit => {
+            paint_factory_summary_body(ctx, r, dev, "Drums", "16 Pads · Kit", accent);
+        }
+        DeviceKindVm::PeakEq => {
+            paint_factory_eq_body(ctx, r, dev, accent);
+        }
+        DeviceKindVm::Compressor => {
+            paint_factory_summary_body(ctx, r, dev, "Dynamics", "Ratio · Thr · GR", accent);
+        }
+        DeviceKindVm::Gain => {
+            paint_factory_summary_body(ctx, r, dev, "Utility", "Level · Trim", accent);
+        }
+        DeviceKindVm::Chorus
+        | DeviceKindVm::Delay
+        | DeviceKindVm::FeedbackEcho
+        | DeviceKindVm::Reverb => {
+            paint_factory_summary_body(ctx, r, dev, "Time / Mod", "Sync · Mix", accent);
+        }
         DeviceKindVm::Generic { suite_id, category } => {
             paint_generic_body(ctx, r, dev, suite_id, category, accent);
         }
     }
 
-    let knob_style = if dev.kind == DeviceKindVm::ParallelRack
-        || (matches!(dev.kind, DeviceKindVm::Generic { .. }) && card.knob_rects.len() > 4)
-    {
+    let knob_style = if dev.kind == DeviceKindVm::ParallelRack || card.knob_rects.len() > 4 {
         KnobStyle::Mini
     } else {
         KnobStyle::Standard
@@ -408,6 +435,108 @@ fn paint_parallel_body(ctx: &mut PaintCtx<'_>, r: Rect) {
             ctx.cmds,
         );
     }
+}
+
+fn paint_factory_synth_body(
+    ctx: &mut PaintCtx<'_>,
+    r: Rect,
+    dev: &DeviceVm,
+    accent: Color,
+) {
+    if r.height < 110.0 {
+        return;
+    }
+    let pad = if r.width < 48.0 { 4.0 } else { 10.0 };
+    let well_w = (r.width - pad * 2.0).max(0.0);
+    if well_w < 8.0 {
+        return;
+    }
+    let well_r = Rect::new(r.x + pad, r.y + 30.0, well_w, 36.0);
+    let detune = dev.params.first().map_or(0.25, |p| p.value);
+    draw_osc_display(
+        ctx,
+        well_r,
+        &OscDisplaySpec {
+            wave: dev.osc_wave,
+            detune_norm: detune,
+            voices: 3,
+            accent,
+            header_readout: None,
+        },
+    );
+}
+
+fn paint_factory_eq_body(
+    ctx: &mut PaintCtx<'_>,
+    r: Rect,
+    dev: &DeviceVm,
+    accent: Color,
+) {
+    if r.height < 110.0 {
+        return;
+    }
+    let pad = if r.width < 48.0 { 4.0 } else { 10.0 };
+    let well_w = (r.width - pad * 2.0).max(0.0);
+    if well_w < 8.0 {
+        return;
+    }
+    let well_r = Rect::new(r.x + pad, r.y + 30.0, well_w, 36.0);
+    let cutoff = dev
+        .params
+        .iter()
+        .find(|p| p.key.contains("freq") || p.key.contains("cutoff"))
+        .or_else(|| dev.params.first())
+        .map_or(0.55, |p| p.value);
+    let reso = dev
+        .params
+        .iter()
+        .find(|p| p.key.contains("q") || p.key.contains("res"))
+        .or_else(|| dev.params.get(1))
+        .map_or(0.25, |p| p.value);
+    let mut spec = EqCurveSpec::new(dev.filter_mode, cutoff, reso, accent);
+    spec.show_freq_grid = false;
+    let _ = draw_eq_curve(ctx, well_r, &spec, false, false);
+}
+
+fn paint_factory_summary_body(
+    ctx: &mut PaintCtx<'_>,
+    r: Rect,
+    dev: &DeviceVm,
+    category: &str,
+    hint: &str,
+    accent: Color,
+) {
+    if r.height < 110.0 {
+        return;
+    }
+    let pal = ctx.palette;
+    let pad = if r.width < 48.0 { 4.0 } else { 10.0 };
+    let well_w = (r.width - pad * 2.0).max(0.0);
+    if well_w < 8.0 {
+        return;
+    }
+    let well_r = Rect::new(r.x + pad, r.y + 30.0, well_w, 36.0);
+    draw_well(well_r, radius::CONTROL, None, pal, ctx.cmds);
+    if well_r.width < 28.0 {
+        return;
+    }
+    let inner_w = well_r.width - 14.0;
+    ctx.text.draw_label(
+        category,
+        &type_scale::CAPTION_10,
+        Rect::new(well_r.x + 7.0, well_r.y + 2.0, inner_w * 0.55, 16.0),
+        TextAlign::Start,
+        if dev.enabled { pal.sub } else { pal.muted },
+        ctx.cmds,
+    );
+    ctx.text.draw_label(
+        if dev.subtitle.is_empty() { hint } else { dev.subtitle.as_str() },
+        &type_scale::MONO_10_5,
+        Rect::new(well_r.x + 7.0, well_r.y + 16.0, inner_w, 16.0),
+        TextAlign::Start,
+        accent,
+        ctx.cmds,
+    );
 }
 
 fn paint_tilt_body(

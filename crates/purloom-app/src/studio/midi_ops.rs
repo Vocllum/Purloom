@@ -4,8 +4,8 @@ use purloom_audio_io::{
     detect_transients_multiband, AssetStore, MultiBandTransientConfig, Pcm, DEFAULT_BUDGET_BYTES,
 };
 use purloom_core::{
-    eval_curve_progress, ClipId, Command, Error, NewNote, Note, NoteId, SegmentCurve, Tick,
-    TrackId, MAX_NOTE_KEY, MAX_NOTE_VELOCITY, MAX_TIME,
+    eval_curve_progress, ClipId, Command, Error, KeySignatureSpec, NewNote, Note, NoteId,
+    SegmentCurve, Tick, TrackId, MAX_NOTE_KEY, MAX_NOTE_VELOCITY, MAX_TIME,
 };
 
 use super::{refused, Studio};
@@ -97,7 +97,7 @@ fn target_notes(notes: &[Note], selected: Option<&BTreeSet<NoteId>>) -> Vec<Note
     }
 }
 
-fn swung_grid_target(start: i64, grid_ticks: i64, swing_ratio: f64) -> i64 {
+pub(super) fn swung_grid_target(start: i64, grid_ticks: i64, swing_ratio: f64) -> i64 {
     let pair_span = grid_ticks.saturating_mul(2);
     let pair = start.div_euclid(pair_span);
     let swing_offset = (swing_ratio * 0.5 * grid_ticks as f64).round() as i64;
@@ -792,5 +792,197 @@ impl Studio {
                 notes,
             },
         ]))
+    }
+
+    pub fn detect_clip_chords(&self, clip_id: ClipId) -> Vec<DetectedChord> {
+        if !self.is_open() {
+            return Vec::new();
+        }
+        let Some(clip) = self.project.note_clip(clip_id) else {
+            return Vec::new();
+        };
+        let notes = clip.notes();
+        if notes.is_empty() {
+            return Vec::new();
+        }
+
+        const ONSET_WINDOW: i64 = 30;
+        let mut sorted_starts: Vec<i64> = notes.iter().map(|n| n.start.0).collect();
+        sorted_starts.sort_unstable();
+        let mut slices: Vec<i64> = Vec::new();
+        for s in sorted_starts {
+            if let Some(&last) = slices.last() {
+                if s - last <= ONSET_WINDOW {
+                    continue;
+                }
+            }
+            slices.push(s);
+        }
+
+        let mut raw: Vec<DetectedChord> = Vec::new();
+        for (idx, &t_start) in slices.iter().enumerate() {
+            let t_next = slices.get(idx + 1).copied().unwrap_or(clip.length.0);
+            let mut active: Vec<&Note> = notes
+                .iter()
+                .filter(|n| {
+                    let n_end = n.start.0.saturating_add(n.length.0);
+                    n.start.0 <= t_start + ONSET_WINDOW && n_end > t_start
+                })
+                .collect();
+            if active.len() < 2 {
+                continue;
+            }
+            active.sort_by_key(|n| n.key);
+            let bass_pc = active[0].key % 12;
+            let mut pcs = [false; 12];
+            for n in &active {
+                pcs[usize::from(n.key % 12)] = true;
+            }
+            let pc_count = pcs.iter().filter(|&&b| b).count();
+            if pc_count < 2 {
+                continue;
+            }
+            if let Some(label) = identify_chord(&pcs, bass_pc) {
+                let end_tick = t_next.max(t_start + 1).min(clip.length.0);
+                if let Some(prev) = raw.last_mut() {
+                    if prev.label == label && prev.end_tick.0 >= t_start {
+                        prev.end_tick = Tick(end_tick.max(prev.end_tick.0));
+                        continue;
+                    }
+                }
+                raw.push(DetectedChord {
+                    start_tick: Tick(t_start),
+                    end_tick: Tick(end_tick),
+                    label,
+                });
+            }
+        }
+        raw
+    }
+
+    pub fn detect_clip_key_signature(&self, clip_id: ClipId) -> Option<KeySignatureSpec> {
+        if !self.is_open() {
+            return None;
+        }
+        let clip = self.project.note_clip(clip_id)?;
+        let notes = clip.notes();
+        if notes.is_empty() {
+            return None;
+        }
+        let mut weights = [0.0_f64; 12];
+        for note in notes {
+            let dur = (note.length.0.max(1)) as f64;
+            let vel = f64::from(note.velocity.max(1)) / 127.0;
+            weights[usize::from(note.key % 12)] += dur * vel;
+        }
+        let total: f64 = weights.iter().sum();
+        if total <= 0.0 {
+            return None;
+        }
+
+        const MAJOR_PROFILE: [f64; 12] = [
+            6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
+        ];
+        const MINOR_PROFILE: [f64; 12] = [
+            6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
+        ];
+
+        let mut best: Option<(f64, KeySignatureSpec)> = None;
+        for root in 0_u8..12 {
+            for (scale_code, profile) in [(0_u8, &MAJOR_PROFILE), (1_u8, &MINOR_PROFILE)] {
+                let score = pearson_correlation(&weights, profile, usize::from(root));
+                let candidate = KeySignatureSpec {
+                    root_pitch_class: root,
+                    scale_code,
+                };
+                if best.is_none_or(|(best_score, _)| score > best_score) {
+                    best = Some((score, candidate));
+                }
+            }
+        }
+        best.map(|(_, spec)| spec)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedChord {
+    pub start_tick: Tick,
+    pub end_tick: Tick,
+    pub label: String,
+}
+
+const NOTE_NAMES: [&str; 12] = [
+    "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+];
+
+fn identify_chord(pcs: &[bool; 12], bass_pc: u8) -> Option<String> {
+    const TEMPLATES: [(&str, &[u8]); 12] = [
+        ("", &[0, 4, 7]),
+        ("m", &[0, 3, 7]),
+        ("maj7", &[0, 4, 7, 11]),
+        ("7", &[0, 4, 7, 10]),
+        ("m7", &[0, 3, 7, 10]),
+        ("dim", &[0, 3, 6]),
+        ("aug", &[0, 4, 8]),
+        ("sus4", &[0, 5, 7]),
+        ("sus2", &[0, 2, 7]),
+        ("m7b5", &[0, 3, 6, 10]),
+        ("dim7", &[0, 3, 6, 9]),
+        ("5", &[0, 7]),
+    ];
+
+    let total_pcs = pcs.iter().filter(|&&b| b).count() as i32;
+    let mut best_score = i32::MIN;
+    let mut best_label: Option<String> = None;
+
+    for root in 0_u8..12 {
+        if !pcs[usize::from(root)] {
+            continue;
+        }
+        for &(suffix, intervals) in &TEMPLATES {
+            let mut matched = 0_i32;
+            let mut missing = 0_i32;
+            for &iv in intervals {
+                let pc = usize::from((root + iv) % 12);
+                if pcs[pc] {
+                    matched += 1;
+                } else {
+                    missing += 1;
+                }
+            }
+            if matched < 2 || (intervals.len() >= 3 && matched < intervals.len() as i32) {
+                continue;
+            }
+            let extra = total_pcs - matched;
+            let bass_bonus = i32::from(root == bass_pc) * 2;
+            let exact_bonus = i32::from(extra == 0 && missing == 0) * 4;
+            let score = matched * 4 - extra * 3 - missing * 3 + bass_bonus + exact_bonus;
+            if score > best_score {
+                best_score = score;
+                best_label = Some(format!("{}{}", NOTE_NAMES[usize::from(root)], suffix));
+            }
+        }
+    }
+    best_label
+}
+
+fn pearson_correlation(weights: &[f64; 12], profile: &[f64; 12], root: usize) -> f64 {
+    let mean_w = weights.iter().sum::<f64>() / 12.0;
+    let mean_p = profile.iter().sum::<f64>() / 12.0;
+    let mut num = 0.0_f64;
+    let mut den_w = 0.0_f64;
+    let mut den_p = 0.0_f64;
+    for i in 0..12 {
+        let dw = weights[(root + i) % 12] - mean_w;
+        let dp = profile[i] - mean_p;
+        num += dw * dp;
+        den_w += dw * dw;
+        den_p += dp * dp;
+    }
+    let denom = (den_w * den_p).sqrt();
+    if denom <= 1.0e-12 {
+        0.0
+    } else {
+        num / denom
     }
 }

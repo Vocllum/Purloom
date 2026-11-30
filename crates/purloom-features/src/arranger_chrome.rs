@@ -8,8 +8,8 @@ use purloom_widgets::{
 
 use crate::arranger::{
     ArrangerLayout, ID_ADD_TRACK, ID_BOUNCE, ID_CONSOLIDATE, ID_DEL_CLIP, ID_DEL_TRACK, ID_DUP,
-    ID_FOLLOW, ID_QUANTIZE, ID_SPLIT, ID_TOOL_DRAW, ID_TOOL_PTR, ID_TOOL_SLICE, ID_ZOOM_IN,
-    ID_ZOOM_OUT, RULER_H, TRACK_HEADER_W,
+    ID_FOLLOW, ID_GRID_CYCLE, ID_QUANTIZE, ID_SNAP_TOGGLE, ID_SPLIT, ID_TOOL_DRAW, ID_TOOL_PTR,
+    ID_TOOL_SLICE, ID_ZOOM_IN, ID_ZOOM_OUT, RULER_H, TRACK_HEADER_W,
 };
 use crate::snapshot::{EditTool, StudioViewModel};
 
@@ -51,39 +51,14 @@ pub(crate) fn paint_toolbar(
         );
     }
 
-    let compact = tb.width < 765.0;
+    let compact = tb.width < 780.0;
     let sx = layout.tool_rects[2].right() + if compact { 6.0 } else { 10.0 };
-    let by = tb.center().y - 11.0;
-    if compact {
-        ctx.text.draw_label(
-            "吸附",
-            &type_scale::CAPTION_10,
-            Rect::new(sx, tb.y, 24.0, tb.height),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
-        draw_select_chip(
-            ctx,
-            Rect::new(sx + 24.0, by, 40.0, 22.0),
-            &vm.snap_label,
-            WidgetState::NORMAL,
-        );
-        ctx.text.draw_label(
-            "网格",
-            &type_scale::CAPTION_10,
-            Rect::new(sx + 68.0, tb.y, 24.0, tb.height),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
-        draw_select_chip(
-            ctx,
-            Rect::new(sx + 92.0, by, 48.0, 22.0),
-            &vm.grid_label,
-            WidgetState::NORMAL,
-        );
+    let snap_lbl = if vm.arr_snap_enabled {
+        vm.snap_label.as_str()
     } else {
+        "关闭"
+    };
+    if !compact {
         ctx.text.draw_label(
             "吸附",
             &type_scale::CAPTION_10,
@@ -92,27 +67,27 @@ pub(crate) fn paint_toolbar(
             pal.muted,
             ctx.cmds,
         );
-        draw_select_chip(
-            ctx,
-            Rect::new(sx + 28.0, by, 48.0, 22.0),
-            &vm.snap_label,
-            WidgetState::NORMAL,
-        );
         ctx.text.draw_label(
             "网格",
             &type_scale::CAPTION_10,
-            Rect::new(sx + 80.0, tb.y, 26.0, tb.height),
+            Rect::new(layout.snap_btn.right() + 4.0, tb.y, 26.0, tb.height),
             TextAlign::Start,
             pal.muted,
             ctx.cmds,
         );
-        draw_select_chip(
-            ctx,
-            Rect::new(sx + 108.0, by, 64.0, 22.0),
-            &vm.grid_label,
-            WidgetState::NORMAL,
-        );
     }
+    draw_select_chip(
+        ctx,
+        layout.snap_btn,
+        snap_lbl,
+        WidgetState::from_input(ID_SNAP_TOGGLE, input).active(vm.arr_snap_enabled),
+    );
+    draw_select_chip(
+        ctx,
+        layout.grid_btn,
+        &vm.grid_label,
+        WidgetState::from_input(ID_GRID_CYCLE, input),
+    );
 
     for (id, r, lbl, ic) in [
         (ID_SPLIT, layout.split_btn, "分割", Icon::Split),
@@ -127,23 +102,25 @@ pub(crate) fn paint_toolbar(
         (ID_BOUNCE, layout.bounce_btn, "并轨", Icon::Bounce),
         (ID_DEL_CLIP, layout.del_clip, "删除", Icon::Close),
     ] {
-        let show_lbl = (r.width >= 34.0).then_some(lbl);
+        let icon = (r.width >= 52.0).then_some(ic);
+        let show_lbl = (r.width >= 32.0).then_some(lbl);
         draw_pill_button(
             ctx,
             r,
             show_lbl,
-            Some(ic),
+            icon,
             PillVariant::Ghost,
             WidgetState::from_input(id, input),
         );
     }
 
-    let follow_lbl = (layout.follow_btn.width >= 44.0).then_some("跟随");
+    let follow_lbl = (layout.follow_btn.width >= 38.0).then_some("跟随");
+    let follow_icon = (layout.follow_btn.width >= 58.0).then_some(Icon::Follow);
     draw_pill_button(
         ctx,
         layout.follow_btn,
         follow_lbl,
-        Some(Icon::Follow),
+        follow_icon,
         PillVariant::Neutral,
         WidgetState::from_input(ID_FOLLOW, input).active(vm.follow_playhead),
     );
@@ -293,7 +270,17 @@ pub(crate) fn paint_ruler_and_sections(
 
     let px = layout.viewport.tick_to_x(vm.playhead_tick);
     if px >= r.x && px <= r.right() {
-        let pill = Rect::new(px - 18.0, r.y + 23.0, 36.0, 16.0);
+        let pill_x = (px - 18.0).clamp(r.x + 2.0, (r.right() - 36.0).max(r.x + 2.0));
+        let mut pill = Rect::new(pill_x, r.y + 23.0, 36.0, 16.0);
+        // Avoid overlapping major bar labels (especially bar "1" at tick 0) on the lower ruler row.
+        let overlaps_bar_label = (start_bar..(start_bar + vm.visible_bars as i32 + 2)).any(|b| {
+            let bx = layout.viewport.tick_to_x(f64::from(b) * bar);
+            let lbl_r = Rect::new(bx + 2.0, r.y + 21.0, 26.0, 18.0);
+            pill.intersects(lbl_r)
+        });
+        if overlaps_bar_label {
+            pill.y = r.y + 2.0;
+        }
         ctx.cmds.push(Command::Rect {
             rect: pill,
             radius: radius::CHIP,

@@ -25,7 +25,12 @@
 {"control":"width","exposed":"width"},
 {"control":"mix","exposed":"mix"}
 ],"blob":{"layout":"row"}}],
-"presets":[{"id":5,"name":"Init","values":{"pre_delay_ms":0.05,"size":0.5,"decay_s":0.5455263547281414,"damp":0.35,"width":1.0,"mix":0.3}}],
+"presets":[
+{"id":5,"name":"Init","values":{"pre_delay_ms":0.05,"size":0.5,"decay_s":0.5455263547281414,"damp":0.35,"width":1.0,"mix":0.3}},
+{"id":6,"name":"Warm Room","values":{"pre_delay_ms":0.03,"size":0.35,"decay_s":0.38,"damp":0.55,"width":0.8,"mix":0.24}},
+{"id":7,"name":"Cathedral Hall","values":{"pre_delay_ms":0.16,"size":0.88,"decay_s":0.82,"damp":0.28,"width":1.0,"mix":0.42}},
+{"id":8,"name":"Bright Plate","values":{"pre_delay_ms":0.08,"size":0.58,"decay_s":0.46,"damp":0.18,"width":0.9,"mix":0.28}}
+],
 "origin":{"kind":"purloom.reverb","version":1}
 },
 "renames":[]

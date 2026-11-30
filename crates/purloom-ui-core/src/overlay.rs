@@ -218,6 +218,34 @@ impl OverlayStack {
             .then_some(ZLayer::Modal)
     }
 
+    /// Returns `true` if any active entry occupies `layer`.
+    pub fn has_layer(&self, layer: ZLayer) -> bool {
+        self.entries.iter().any(|e| e.layer == layer)
+    }
+
+    /// Returns `true` if a floating glass overlay (`FloatPeek` or above) is active below `layer`.
+    /// Used so popovers and modals opened over a translucent Peek render opaque.
+    pub fn has_glass_below(&self, layer: ZLayer) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.layer >= ZLayer::FloatPeek && e.layer < layer)
+    }
+
+    /// Geometric check: returns `true` if `rect` overlaps any active glass entry below `layer`
+    /// (or an earlier entry on the same `layer` other than `id`).
+    pub fn intersects_glass_below(&self, id: OverlayId, layer: ZLayer, rect: Rect) -> bool {
+        if rect.is_empty() {
+            return false;
+        }
+        let my_pos = self.entries.iter().position(|e| e.id == id);
+        self.entries.iter().enumerate().any(|(idx, e)| {
+            e.id != id
+                && e.layer >= ZLayer::FloatPeek
+                && (e.layer < layer || (e.layer == layer && my_pos.is_none_or(|p| idx < p)))
+                && !e.rect.intersect(rect).is_empty()
+        })
+    }
+
     /// Esc closes only the topmost Esc-dismissable overlay (one layer per press).
     pub fn escape(&mut self) -> Option<OverlayId> {
         let idx = self.entries.iter().rposition(|e| e.dismiss.on_escape)?;
@@ -304,5 +332,38 @@ mod tests {
         assert_eq!(p.side, Side::Above);
         assert!(p.rect.right() <= 1912.0 && p.rect.bottom() <= 1040.0 - 6.0 + 0.01);
         assert!(p.rect.x >= 8.0 && p.rect.y >= 8.0);
+    }
+
+    #[test]
+    fn glass_stacking_queries_detect_layers_and_overlap() {
+        let mut s = OverlayStack::new();
+        let peek_r = Rect::new(400.0, 200.0, 320.0, 220.0);
+        s.open(OverlayEntry::new(OverlayId(1), ZLayer::FloatPeek, peek_r));
+        assert!(s.has_layer(ZLayer::FloatPeek));
+        assert!(!s.has_layer(ZLayer::Popover));
+        assert!(s.has_glass_below(ZLayer::Popover));
+        assert!(!s.has_glass_below(ZLayer::FloatPeek));
+        assert!(!s.intersects_glass_below(
+            OverlayId(2),
+            ZLayer::Popover,
+            Rect::new(10.0, 10.0, 120.0, 100.0),
+        ));
+        assert!(s.intersects_glass_below(
+            OverlayId(2),
+            ZLayer::Popover,
+            Rect::new(500.0, 250.0, 120.0, 100.0),
+        ));
+        // Second Peek on same layer overlapping earlier Peek sees glass below; earlier Peek does not.
+        s.open(OverlayEntry::new(
+            OverlayId(3),
+            ZLayer::FloatPeek,
+            Rect::new(500.0, 250.0, 120.0, 100.0),
+        ));
+        assert!(!s.intersects_glass_below(OverlayId(1), ZLayer::FloatPeek, peek_r));
+        assert!(s.intersects_glass_below(
+            OverlayId(3),
+            ZLayer::FloatPeek,
+            Rect::new(500.0, 250.0, 120.0, 100.0),
+        ));
     }
 }

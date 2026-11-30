@@ -5,17 +5,17 @@ use std::sync::Arc;
 use purloom_gfx::{
     Color, Command, LineCapStyle, LineJoinStyle, PathData, Point, Rect, StrokeStyle,
 };
-use purloom_ui_core::{type_scale, CanvasViewport, InputState, TextAlign, PPQ};
+use purloom_ui_core::{radius, type_scale, CanvasViewport, Elevation, InputState, TextAlign, PPQ};
 use purloom_widgets::{
-    db_to_fader_norm, draw_clip, draw_horizontal_slider, draw_icon, draw_track_msr, ClipContent,
-    ClipSpec, Icon, MsrSlot, PaintCtx, TrackMsrState, WidgetState,
+    db_to_fader_norm, draw_clip, draw_horizontal_slider, draw_icon, ClipContent, ClipSpec, Icon,
+    PaintCtx, WidgetState,
 };
 
 use crate::arranger::{
     ArrangerLayout, ArrangerRowLayout, ID_ARM_BASE, ID_AUTO_BASE, ID_CLIP_BASE, ID_GAIN_BASE,
     ID_MUTE_BASE, ID_SOLO_BASE, TRACK_HEADER_W,
 };
-use crate::snapshot::{synth_waveform, ClipKindVm, StudioViewModel, TrackKindVm, TrackVm};
+use crate::snapshot::{ClipKindVm, StudioViewModel, TrackKindVm, TrackVm};
 
 pub(crate) fn paint_rows_and_clips(
     ctx: &mut PaintCtx<'_>,
@@ -49,7 +49,7 @@ pub(crate) fn paint_rows_and_clips(
         let Some(tr) = vm.tracks.iter().find(|t| t.id == row.track_id) else {
             continue;
         };
-        let tcol = tr.hue.color(ctx.theme);
+        let tcol = tr.custom_color.unwrap_or_else(|| tr.hue.color(ctx.theme));
         if row.is_auto_lane {
             paint_auto_lane(ctx, row, tr, tcol, &layout.viewport);
             continue;
@@ -98,11 +98,35 @@ pub(crate) fn paint_rows_and_clips(
             ctx.text.draw_label(
                 &cnt,
                 &type_scale::CAPTION_10,
-                Rect::new(row.header.x + 104.0, row.header.y, 38.0, row.header.height),
+                Rect::new(row.header.x + 88.0, row.header.y, 38.0, row.header.height),
                 TextAlign::Start,
                 pal.muted,
                 ctx.cmds,
             );
+            if let Some(mr) = row.mute_btn {
+                paint_msr_letter_btn(
+                    ctx,
+                    mr,
+                    "M",
+                    tr.mute,
+                    pal.ink,
+                    pal.raised,
+                    input.hovered() == Some(ID_MUTE_BASE.child(tr.id)),
+                    input.is_pressed(ID_MUTE_BASE.child(tr.id)),
+                );
+            }
+            if let Some(sr) = row.solo_btn {
+                paint_msr_letter_btn(
+                    ctx,
+                    sr,
+                    "S",
+                    tr.solo,
+                    pal.playhead,
+                    pal.on_primary,
+                    input.hovered() == Some(ID_SOLO_BASE.child(tr.id)),
+                    input.is_pressed(ID_SOLO_BASE.child(tr.id)),
+                );
+            }
             ctx.cmds.push(Command::Rect {
                 rect: row.lane,
                 radius: 0.0,
@@ -130,38 +154,95 @@ pub(crate) fn paint_rows_and_clips(
                 pal.muted,
                 ctx.cmds,
             );
+            let name_right = row
+                .auto_btn
+                .or(row.mute_btn)
+                .map_or(row.header.right() - 8.0, |b| b.x - 4.0);
             ctx.text.draw_label(
                 &tr.name,
                 &type_scale::LABEL_12,
-                Rect::new(row.header.x + 28.0, row.header.y + 4.0, 84.0, 20.0),
+                Rect::new(
+                    row.header.x + 28.0,
+                    row.header.y + 4.0,
+                    (name_right - (row.header.x + 28.0)).max(16.0),
+                    20.0,
+                ),
                 TextAlign::Start,
                 pal.ink,
                 ctx.cmds,
             );
-            let msr_r = Rect::new(row.header.right() - 80.0, row.header.y + 7.0, 72.0, 15.0);
-            let hovered = if input.hovered() == Some(ID_AUTO_BASE.child(tr.id)) {
-                Some(MsrSlot::Auto)
-            } else if input.hovered() == Some(ID_MUTE_BASE.child(tr.id)) {
-                Some(MsrSlot::Mute)
-            } else if input.hovered() == Some(ID_SOLO_BASE.child(tr.id)) {
-                Some(MsrSlot::Solo)
-            } else if input.hovered() == Some(ID_ARM_BASE.child(tr.id)) {
-                Some(MsrSlot::Arm)
-            } else {
-                None
-            };
-            let _ = draw_track_msr(
-                ctx,
-                msr_r,
-                TrackMsrState {
-                    mute: tr.mute,
-                    solo: tr.solo,
-                    arm: tr.arm,
-                    auto_open: Some(tr.auto_open),
-                    hovered,
-                    pressed: None,
-                },
-            );
+            if let Some(ar) = row.auto_btn {
+                let wid = ID_AUTO_BASE.child(tr.id);
+                let hov = input.hovered() == Some(wid);
+                let prs = input.is_pressed(wid);
+                let (bg, bd, fg) = if tr.auto_open {
+                    (pal.raised, pal.line_strong, pal.ink)
+                } else if hov || prs {
+                    (pal.sheet_3, pal.line_strong, pal.sub)
+                } else {
+                    (pal.sheet_2, pal.line, pal.muted)
+                };
+                Elevation::E1Raised.emit(ar, ar.height * 0.5, bg, pal, ctx.cmds);
+                ctx.cmds.push(Command::Outline {
+                    rect: ar,
+                    radius: ar.height * 0.5,
+                    width: 1.0,
+                    color: bd,
+                });
+                draw_icon(Icon::Automation, ar.inflate(-3.0), fg, ctx.cmds);
+            }
+            if let Some(mr) = row.mute_btn {
+                paint_msr_letter_btn(
+                    ctx,
+                    mr,
+                    "M",
+                    tr.mute,
+                    pal.ink,
+                    pal.raised,
+                    input.hovered() == Some(ID_MUTE_BASE.child(tr.id)),
+                    input.is_pressed(ID_MUTE_BASE.child(tr.id)),
+                );
+            }
+            if let Some(sr) = row.solo_btn {
+                paint_msr_letter_btn(
+                    ctx,
+                    sr,
+                    "S",
+                    tr.solo,
+                    pal.playhead,
+                    pal.on_primary,
+                    input.hovered() == Some(ID_SOLO_BASE.child(tr.id)),
+                    input.is_pressed(ID_SOLO_BASE.child(tr.id)),
+                );
+            }
+            if let Some(arm_r) = row.arm_btn {
+                let wid = ID_ARM_BASE.child(tr.id);
+                let hov = input.hovered() == Some(wid);
+                let prs = input.is_pressed(wid);
+                let bg = if tr.arm {
+                    pal.record.with_alpha(0.22)
+                } else if hov || prs {
+                    pal.sheet_3
+                } else {
+                    pal.sheet_2
+                };
+                Elevation::E1Raised.emit(arm_r, radius::CHIP, bg, pal, ctx.cmds);
+                ctx.cmds.push(Command::Outline {
+                    rect: arm_r,
+                    radius: radius::CHIP,
+                    width: 1.0,
+                    color: if tr.arm { pal.record } else { pal.line },
+                });
+                ctx.cmds.push(Command::Circle {
+                    center: arm_r.center(),
+                    radius: 2.8,
+                    color: if tr.arm {
+                        pal.record
+                    } else {
+                        pal.record.with_alpha(0.65)
+                    },
+                });
+            }
             if let Some(sr) = row.gain_slider {
                 let _ = draw_horizontal_slider(
                     ctx,
@@ -395,9 +476,13 @@ pub(crate) fn paint_master_and_minimap(
         (mr.width - TRACK_HEADER_W - 8.0).max(4.0),
         mr.height - 10.0,
     );
-    if vm.project_title == "Quiet Hours" {
-        let peaks = synth_waveform(999, 1024, 0.72);
-        purloom_widgets::draw_waveform_columns(wave_r, &peaks, pal.ink.with_alpha(0.76), ctx.cmds);
+    if !vm.master_peaks.is_empty() {
+        purloom_widgets::draw_waveform_columns(
+            wave_r,
+            &vm.master_peaks,
+            pal.ink.with_alpha(0.76),
+            ctx.cmds,
+        );
     } else {
         let lvl = master_tr
             .map_or(0.0, |t| (t.meter_l.max(t.meter_r)).clamp(0.0, 1.0));
@@ -499,4 +584,40 @@ pub(crate) fn paint_master_and_minimap(
         width: 1.25,
         color: pal.ink.with_alpha(0.65),
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_msr_letter_btn(
+    ctx: &mut PaintCtx<'_>,
+    rect: Rect,
+    letter: &str,
+    active: bool,
+    active_bg: Color,
+    active_fg: Color,
+    hovered: bool,
+    pressed: bool,
+) {
+    let pal = ctx.palette;
+    let (bg, bd, fg) = if active {
+        (active_bg, active_bg, active_fg)
+    } else if hovered || pressed {
+        (pal.sheet_3, pal.line_strong, pal.ink)
+    } else {
+        (pal.sheet_2, pal.line, pal.muted)
+    };
+    Elevation::E1Raised.emit(rect, radius::CHIP, bg, pal, ctx.cmds);
+    ctx.cmds.push(Command::Outline {
+        rect,
+        radius: radius::CHIP,
+        width: 1.0,
+        color: bd,
+    });
+    ctx.text.draw_label(
+        letter,
+        &type_scale::CAPTION_10,
+        rect,
+        TextAlign::Center,
+        fg,
+        ctx.cmds,
+    );
 }

@@ -31,6 +31,7 @@ pub const ID_METRONOME: WidgetId = WidgetId::named("topbar.metronome");
 pub const ID_AUTOMATION: WidgetId = WidgetId::named("topbar.automation");
 pub const ID_GROOVE: WidgetId = WidgetId::named("topbar.groove");
 pub const ID_LAYOUT_PRESET: WidgetId = WidgetId::named("topbar.layout_preset");
+pub const ID_THEME_MENU_BTN: WidgetId = WidgetId::named("topbar.theme_menu");
 pub const ID_WIN_MIN: WidgetId = WidgetId::named("topbar.win_min");
 pub const ID_WIN_MAX: WidgetId = WidgetId::named("topbar.win_max");
 pub const ID_WIN_CLOSE: WidgetId = WidgetId::named("topbar.win_close");
@@ -60,6 +61,7 @@ pub struct TopBarLayout {
     pub studio_chip: Rect,
     pub link_chip: Rect,
     pub preset_btn: Rect,
+    pub theme_menu_btn: Rect,
     pub win_min: Rect,
     pub win_max: Rect,
     pub win_close: Rect,
@@ -119,7 +121,8 @@ pub fn layout_topbar(rect: Rect) -> TopBarLayout {
     rx = win_max.x - 2.0;
     let win_min = Rect::new(rx - 26.0, y_btn, 26.0, btn_h);
     rx = win_min.x - 10.0;
-    let preset_btn = Rect::new(rx - 64.0, y_btn, 64.0, btn_h);
+    let preset_btn = Rect::new(rx - 98.0, y_btn, 98.0, btn_h);
+    let theme_menu_btn = Rect::new(preset_btn.right() - 22.0, y_btn, 22.0, btn_h);
     rx = preset_btn.x - 6.0;
     let link_chip = Rect::new(rx - 68.0, y_btn, 68.0, btn_h);
     rx = link_chip.x - 6.0;
@@ -148,6 +151,7 @@ pub fn layout_topbar(rect: Rect) -> TopBarLayout {
         studio_chip,
         link_chip,
         preset_btn,
+        theme_menu_btn,
         win_min,
         win_max,
         win_close,
@@ -190,8 +194,23 @@ pub fn register_topbar_hits(layout: &TopBarLayout, hits: &mut HitStack) {
     hits.add(btn(ID_LOOP, layout.loop_pill));
     hits.add(btn(ID_METRONOME, layout.metronome));
     hits.add(btn(ID_AUTOMATION, layout.automation));
-    hits.add(btn(ID_GROOVE, layout.groove));
-    hits.add(btn(ID_LAYOUT_PRESET, layout.preset_btn));
+    hits.add(
+        HitRegion::new(
+            ID_GROOVE,
+            layout.groove,
+            Sense::CLICK | Sense::DRAG | Sense::FOCUS,
+        )
+        .layer(ZLayer::Base)
+        .cursor(CursorIcon::ResizeNs),
+    );
+    let preset_cycle_rect = Rect::new(
+        layout.preset_btn.x,
+        layout.preset_btn.y,
+        (layout.preset_btn.width - layout.theme_menu_btn.width).max(1.0),
+        layout.preset_btn.height,
+    );
+    hits.add(btn(ID_LAYOUT_PRESET, preset_cycle_rect));
+    hits.add(btn(ID_THEME_MENU_BTN, layout.theme_menu_btn));
     hits.add(btn(ID_WIN_MIN, layout.win_min));
     hits.add(btn(ID_WIN_MAX, layout.win_max));
     hits.add(btn(ID_WIN_CLOSE, layout.win_close));
@@ -330,7 +349,12 @@ pub fn paint_topbar(
         WidgetState::from_input(ID_POS_FIELD, input),
     );
     let bpm_text = format!("{:.2} BPM", vm.bpm);
-    let meter_sub = format!("{}/{} {}", vm.meter_num, vm.meter_den, vm.key_signature);
+    let key_trimmed = vm.key_signature.trim();
+    let meter_sub = if key_trimmed.is_empty() {
+        format!("{}/{}", vm.meter_num, vm.meter_den)
+    } else {
+        format!("{}/{} {}", vm.meter_num, vm.meter_den, key_trimmed)
+    };
     draw_scrub_field(
         ctx,
         layout.bpm_field,
@@ -392,7 +416,8 @@ pub fn paint_topbar(
             );
             draw_status_chip(ctx, layout.link_chip, Icon::Link, "Link · 3", None);
         } else {
-            let (audio_lbl, audio_dot) = if vm.buffer_frames.is_some() {
+            let audio_ready = vm.buffer_frames.is_some() || vm.audio_summary.active;
+            let (audio_lbl, audio_dot) = if audio_ready {
                 ("音频就绪", Some(pal.run))
             } else {
                 ("音频离线", Some(pal.muted))
@@ -400,6 +425,8 @@ pub fn paint_topbar(
             draw_status_chip(ctx, layout.studio_chip, Icon::Remote, audio_lbl, audio_dot);
             let buf_lbl = if let Some(bf) = vm.buffer_frames {
                 format!("{bf} smp")
+            } else if vm.audio_summary.buffer_size > 0 && vm.audio_summary.active {
+                format!("{} smp", vm.audio_summary.buffer_size)
             } else {
                 format!("{:.1} ms", vm.latency_ms)
             };
@@ -412,14 +439,18 @@ pub fn paint_topbar(
         ThemeId::Night => "Night ⌄",
         ThemeId::Meadow => "Meadow ⌄",
         ThemeId::Tide => "Tide ⌄",
+        ThemeId::Aluminum => "Aluminum ⌄",
     };
+    let theme_state = WidgetState::from_input(ID_LAYOUT_PRESET, input);
+    let theme_hovered = theme_state.hovered || input.hovered() == Some(ID_THEME_MENU_BTN);
+    let theme_pressed = theme_state.pressed || input.is_pressed(ID_THEME_MENU_BTN);
     draw_pill_button(
         ctx,
         layout.preset_btn,
         Some(theme_lbl),
         None,
         PillVariant::Ghost,
-        WidgetState::from_input(ID_LAYOUT_PRESET, input),
+        theme_state.hovered(theme_hovered).pressed(theme_pressed),
     );
     let div_x = layout.win_min.x - 5.0;
     ctx.cmds.push(Command::Line {

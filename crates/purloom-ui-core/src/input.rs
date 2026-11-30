@@ -62,6 +62,8 @@ pub enum InputEvent {
         key: Key,
         mods: Modifiers,
     },
+    /// Modifier keys pressed or released (including mid-drag) without pointer motion.
+    ModifiersChanged(Modifiers),
 }
 
 /// Resolved, widget-addressed events.
@@ -222,6 +224,15 @@ impl InputState {
         self.capture.is_some_and(|c| c.id == id && c.dragging)
     }
 
+    pub fn modifiers(&self) -> Modifiers {
+        self.mods
+    }
+
+    /// Updates active keyboard modifiers continuously (e.g. Shift pressed/released mid-drag).
+    pub fn set_modifiers(&mut self, mods: Modifiers) {
+        self.mods = mods;
+    }
+
     pub fn set_focus(&mut self, id: Option<WidgetId>, out: &mut Vec<UiEvent>) {
         if self.focus != id {
             self.focus = id;
@@ -285,6 +296,8 @@ impl InputState {
                 }
             }
             InputEvent::Wheel { pos, delta, mods } => {
+                self.pointer = Some(pos);
+                self.mods = mods;
                 if let Some(r) = hits.hit(pos, Sense::SCROLL) {
                     out.push(UiEvent::Scroll {
                         id: r.id,
@@ -294,6 +307,9 @@ impl InputState {
                 }
             }
             InputEvent::Key { key, mods } => self.on_key(key, mods, hits, &mut out),
+            InputEvent::ModifiersChanged(mods) => {
+                self.mods = mods;
+            }
         }
         out
     }
@@ -415,10 +431,12 @@ impl InputState {
     }
 
     fn on_key(&mut self, key: Key, mods: Modifiers, hits: &HitStack, out: &mut Vec<UiEvent>) {
+        self.mods = mods;
         match key {
             Key::Escape => {
                 if let Some(c) = self.capture.take() {
                     out.push(UiEvent::Cancel(c.id));
+                    self.refresh_hover(hits, out);
                 } else {
                     out.push(UiEvent::Escape);
                 }
@@ -455,4 +473,128 @@ pub fn next_focus(
         (Some(i), true) => (i + n - 1) % n,
     };
     Some(order[next])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hit::HitRegion;
+
+    #[test]
+    fn modifiers_changed_updates_mid_drag_without_breaking_capture() {
+        let mut hits = HitStack::new();
+        let knob = WidgetId::named("test.knob");
+        hits.add(HitRegion::new(
+            knob,
+            Rect::new(10.0, 10.0, 40.0, 40.0),
+            Sense::CLICK | Sense::DRAG,
+        ));
+
+        let mut input = InputState::new();
+        let _ = input.handle(
+            InputEvent::PointerDown {
+                pos: Point::new(20.0, 30.0),
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+                time: 0.1,
+            },
+            &hits,
+        );
+        assert!(!input.modifiers().shift);
+        let ev1 = input.handle(
+            InputEvent::PointerMove {
+                pos: Point::new(20.0, 20.0),
+                time: 0.12,
+            },
+            &hits,
+        );
+        assert!(ev1.iter().any(|e| matches!(e, UiEvent::DragStart { .. })));
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let ev_mod = input.handle(InputEvent::ModifiersChanged(shift), &hits);
+        assert!(ev_mod.is_empty());
+        assert!(input.modifiers().shift);
+        assert!(input.is_dragging(knob));
+
+        let ev2 = input.handle(
+            InputEvent::PointerMove {
+                pos: Point::new(20.0, 10.0),
+                time: 0.14,
+            },
+            &hits,
+        );
+        assert!(ev2.iter().any(|e| matches!(e, UiEvent::DragMove { .. })));
+
+        input.set_modifiers(Modifiers::default());
+        assert!(!input.modifiers().shift);
+        assert!(input.is_dragging(knob));
+    }
+
+    #[test]
+    fn escape_cancels_active_drag_and_hover_enter_leave_stay_balanced() {
+        let mut hits = HitStack::new();
+        let a = WidgetId::named("test.a");
+        let b = WidgetId::named("test.b");
+        hits.add(HitRegion::new(
+            a,
+            Rect::new(0.0, 0.0, 40.0, 40.0),
+            Sense::CLICK | Sense::DRAG,
+        ));
+        hits.add(HitRegion::new(
+            b,
+            Rect::new(60.0, 0.0, 40.0, 40.0),
+            Sense::CLICK,
+        ));
+
+        let mut input = InputState::new();
+        let ev_in = input.handle(
+            InputEvent::PointerMove {
+                pos: Point::new(10.0, 10.0),
+                time: 0.01,
+            },
+            &hits,
+        );
+        assert_eq!(ev_in, vec![UiEvent::HoverEnter(a)]);
+
+        let _ = input.handle(
+            InputEvent::PointerDown {
+                pos: Point::new(10.0, 10.0),
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+                time: 0.02,
+            },
+            &hits,
+        );
+        let _ = input.handle(
+            InputEvent::PointerMove {
+                pos: Point::new(70.0, 10.0),
+                time: 0.04,
+            },
+            &hits,
+        );
+        assert!(input.is_dragging(a));
+
+        let ev_esc = input.handle(
+            InputEvent::Key {
+                key: Key::Escape,
+                mods: Modifiers::default(),
+            },
+            &hits,
+        );
+        assert_eq!(
+            ev_esc,
+            vec![
+                UiEvent::Cancel(a),
+                UiEvent::HoverLeave(a),
+                UiEvent::HoverEnter(b),
+            ]
+        );
+        assert!(input.captured().is_none());
+
+        let ev_leave = input.handle(InputEvent::PointerLeave, &hits);
+        assert_eq!(ev_leave, vec![UiEvent::HoverLeave(b)]);
+    }
 }

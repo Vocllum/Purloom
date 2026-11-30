@@ -31,7 +31,12 @@
 {"control":"width","exposed":"width"},
 {"control":"mix","exposed":"mix"}
 ],"blob":{"layout":"row"}}],
-"presets":[{"id":5,"name":"Init","values":{"sync":1.0,"division":0.5,"time_ms":0.7264217565792074,"tempo_bpm":0.35714285714285715,"feedback":0.6842105263157895,"damp_hz":0.8010299956639812,"ping_pong":0.0,"width":1.0,"mix":0.35}}],
+"presets":[
+{"id":5,"name":"Init","values":{"sync":1.0,"division":0.5,"time_ms":0.7264217565792074,"tempo_bpm":0.35714285714285715,"feedback":0.6842105263157895,"damp_hz":0.8010299956639812,"ping_pong":0.0,"width":1.0,"mix":0.35}},
+{"id":6,"name":"Dotted Eighth Ping-Pong","values":{"sync":1.0,"division":0.428571,"time_ms":0.7,"tempo_bpm":0.357143,"feedback":0.74,"damp_hz":0.68,"ping_pong":1.0,"width":1.0,"mix":0.38}},
+{"id":7,"name":"Quarter Dub","values":{"sync":1.0,"division":0.5,"time_ms":0.726,"tempo_bpm":0.357143,"feedback":0.82,"damp_hz":0.54,"ping_pong":0.0,"width":0.75,"mix":0.42}},
+{"id":8,"name":"Tight Slap","values":{"sync":0.0,"division":0.071429,"time_ms":0.55,"tempo_bpm":0.357143,"feedback":0.58,"damp_hz":0.76,"ping_pong":0.0,"width":0.6,"mix":0.28}}
+],
 "origin":{"kind":"purloom.delay","version":1}
 },
 "renames":[]

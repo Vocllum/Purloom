@@ -1,10 +1,10 @@
 //! Toggle switches, checkboxes, and compact track M / S / Arm strips (re-exported by `button`).
 
 use purloom_gfx::{Color, Command, Rect};
-use purloom_ui_core::{radius, type_scale, Elevation, TextAlign};
+use purloom_ui_core::{radius, type_scale, TextAlign};
 
 use crate::icons::{draw_icon, Icon};
-use crate::{emit_focus_ring, press_rect, PaintCtx, WidgetState};
+use crate::{emit_e1_box, emit_focus_ring, press_rect, PaintCtx, WidgetState};
 
 /// Draws the Figma toggle switch (`Control / toggle`). `anim_t` is `0.0` (off) to `1.0` (on).
 pub fn draw_toggle_switch(
@@ -20,20 +20,33 @@ pub fn draw_toggle_switch(
     let pal = ctx.palette;
     let t = anim_t.clamp(0.0, 1.0);
     let r = rect.height * 0.5;
+    let alpha_mul = if state.disabled { 0.45 } else { 1.0 };
     let on_color = tint.unwrap_or(pal.ink);
     let track_fill = pal.control_track.mix(on_color, t);
-    ctx.cmds.push(Command::Rect {
+    ctx.cmds.push(Command::RoundedRect {
         rect,
-        radius: r,
-        color: track_fill,
+        radii: [r; 4],
+        fill: track_fill.with_alpha(track_fill.a * alpha_mul),
+        border_width: 1.0,
+        border_color: pal.line_strong.with_alpha(0.45 * alpha_mul),
     });
 
     let pad = 2.0;
     let thumb_d = (rect.height - pad * 2.0).max(4.0);
     let travel = (rect.width - thumb_d - pad * 2.0).max(0.0);
     let thumb = Rect::new(rect.x + pad + travel * t, rect.y + pad, thumb_d, thumb_d);
-    let thumb = press_rect(thumb, state.pressed);
-    Elevation::E1Raised.emit(thumb, thumb.height * 0.5, pal.raised, pal, ctx.cmds);
+    let pressed = state.pressed && !state.disabled;
+    let thumb = press_rect(thumb, pressed);
+    emit_e1_box(
+        ctx,
+        thumb,
+        thumb.height * 0.5,
+        pal.raised.with_alpha(pal.raised.a * alpha_mul),
+        pal.line_strong.with_alpha(0.65 * alpha_mul),
+        0.75,
+        pressed,
+        !pressed && !state.disabled,
+    );
     emit_focus_ring(rect, r, state.focused, pal, ctx.cmds);
 }
 
@@ -49,27 +62,52 @@ pub fn draw_checkbox(
         return;
     }
     let pal = ctx.palette;
+    let pressed = state.pressed && !state.disabled;
+    let alpha_mul = if state.disabled { 0.45 } else { 1.0 };
     let box_s = rect.height.min(15.0);
-    let box_r = Rect::new(rect.x, rect.center().y - box_s * 0.5, box_s, box_s);
+    let box_r = press_rect(
+        Rect::new(rect.x, rect.center().y - box_s * 0.5, box_s, box_s),
+        pressed,
+    );
     if checked {
-        ctx.cmds.push(Command::Rect {
-            rect: box_r,
-            radius: radius::CHIP,
-            color: pal.select,
-        });
-        draw_icon(Icon::Check, box_r.inflate(-2.0), pal.on_primary, ctx.cmds);
+        let fill = if pressed {
+            pal.select.mix(pal.ink, 0.12)
+        } else {
+            pal.select
+        };
+        emit_e1_box(
+            ctx,
+            box_r,
+            radius::CHIP,
+            fill.with_alpha(fill.a * alpha_mul),
+            Color::TRANSPARENT,
+            0.0,
+            pressed,
+            false,
+        );
+        draw_icon(
+            Icon::Check,
+            box_r.inflate(-2.0),
+            pal.on_primary.with_alpha(pal.on_primary.a * alpha_mul),
+            ctx.cmds,
+        );
     } else {
-        ctx.cmds.push(Command::RoundedRect {
-            rect: box_r,
-            radii: [radius::CHIP; 4],
-            fill: pal.raised,
-            border_width: 1.0,
-            border_color: if state.hovered {
-                pal.line_strong
-            } else {
-                pal.line
-            },
-        });
+        let border = if (state.hovered && !state.disabled) || pressed {
+            pal.line_strong
+        } else {
+            pal.line
+        };
+        let fill = if pressed { pal.sheet_3 } else { pal.raised };
+        emit_e1_box(
+            ctx,
+            box_r,
+            radius::CHIP,
+            fill.with_alpha(fill.a * alpha_mul),
+            border.with_alpha(border.a * alpha_mul),
+            1.0,
+            pressed,
+            false,
+        );
     }
     if let Some(text) = label {
         let tr = Rect::new(
@@ -78,14 +116,16 @@ pub fn draw_checkbox(
             (rect.right() - (box_r.right() + 6.0)).max(0.0),
             rect.height,
         );
-        ctx.text.draw_label(
-            text,
-            &type_scale::BODY_12,
-            tr,
-            TextAlign::Start,
-            pal.ink,
-            ctx.cmds,
-        );
+        if tr.width >= 10.0 && tr.right() <= rect.right() + 0.01 {
+            ctx.text.draw_label(
+                text,
+                &type_scale::BODY_12,
+                tr,
+                TextAlign::Start,
+                pal.ink.with_alpha(pal.ink.a * alpha_mul),
+                ctx.cmds,
+            );
+        }
     }
     emit_focus_ring(box_r, radius::CHIP, state.focused, pal, ctx.cmds);
 }
@@ -140,22 +180,27 @@ pub fn draw_track_msr(ctx: &mut PaintCtx<'_>, rect: Rect, state: TrackMsrState) 
     if let Some(open) = state.auto_open {
         let r = Rect::new(x, y, size, size);
         out.auto = Some(r);
-        let dr = press_rect(r, state.pressed == Some(MsrSlot::Auto));
+        let pressed = state.pressed == Some(MsrSlot::Auto);
+        let dr = press_rect(r, pressed);
         let (bg, fg) = if open {
             (pal.raised, pal.ink)
-        } else if state.hovered == Some(MsrSlot::Auto) {
+        } else if state.hovered == Some(MsrSlot::Auto) || pressed {
             (pal.sheet_3, pal.sub)
         } else {
             (pal.sheet_2, pal.muted)
         };
-        ctx.cmds.push(Command::RoundedRect {
-            rect: dr,
-            radii: [size * 0.5; 4],
-            fill: bg,
-            border_width: 1.0,
-            border_color: if open { pal.line_strong } else { pal.line },
-        });
-        draw_icon(Icon::Automation, dr.inflate(-3.0), fg, ctx.cmds);
+        emit_e1_box(
+            ctx,
+            dr,
+            size * 0.5,
+            bg,
+            if open { pal.line_strong } else { pal.line },
+            1.0,
+            pressed,
+            open && !pressed,
+        );
+        let inset = -(size * 0.22).clamp(2.2, 3.5);
+        draw_icon(Icon::Automation, dr.inflate(inset), fg, ctx.cmds);
         x += size + gap;
     }
 
@@ -189,21 +234,25 @@ pub fn draw_track_msr(ctx: &mut PaintCtx<'_>, rect: Rect, state: TrackMsrState) 
 
     let ar = Rect::new(x, y, size, size);
     out.arm = ar;
-    let dr = press_rect(ar, state.pressed == Some(MsrSlot::Arm));
+    let arm_pressed = state.pressed == Some(MsrSlot::Arm);
+    let dr = press_rect(ar, arm_pressed);
     let bg = if state.arm {
         pal.record.with_alpha(0.22)
-    } else if state.hovered == Some(MsrSlot::Arm) {
+    } else if state.hovered == Some(MsrSlot::Arm) || arm_pressed {
         pal.sheet_3
     } else {
         pal.sheet_2
     };
-    ctx.cmds.push(Command::RoundedRect {
-        rect: dr,
-        radii: [radius::CHIP; 4],
-        fill: bg,
-        border_width: 1.0,
-        border_color: if state.arm { pal.record } else { pal.line },
-    });
+    emit_e1_box(
+        ctx,
+        dr,
+        radius::CHIP,
+        bg,
+        if state.arm { pal.record } else { pal.line },
+        1.0,
+        arm_pressed,
+        state.arm && !arm_pressed,
+    );
     ctx.cmds.push(Command::Circle {
         center: dr.center(),
         radius: (size * 0.19).clamp(2.2, 3.8),
@@ -232,18 +281,21 @@ fn draw_msr_letter(
     let dr = press_rect(rect, pressed);
     let (bg, bd, fg) = if active {
         (active_bg, active_bg, active_fg)
-    } else if hovered {
+    } else if hovered || pressed {
         (pal.sheet_3, pal.line_strong, pal.ink)
     } else {
         (pal.sheet_2, pal.line, pal.muted)
     };
-    ctx.cmds.push(Command::RoundedRect {
-        rect: dr,
-        radii: [radius::CHIP; 4],
-        fill: bg,
-        border_width: 1.0,
-        border_color: bd,
-    });
+    emit_e1_box(
+        ctx,
+        dr,
+        radius::CHIP,
+        bg,
+        bd,
+        1.0,
+        pressed,
+        active && !pressed,
+    );
     ctx.text.draw_label(
         letter,
         &type_scale::CAPTION_10,

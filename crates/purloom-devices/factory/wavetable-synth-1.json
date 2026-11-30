@@ -32,7 +32,12 @@
 {"key":"release","name":"Release","node":3,"target":"release"}
 ],
 "panels":[{"id":20,"name":"Wavetable","schema":1,"bindings":[{"control":"bank","exposed":"bank"},{"control":"morph","exposed":"morph"},{"control":"detune","exposed":"detune"},{"control":"spread","exposed":"spread"},{"control":"attack","exposed":"attack"},{"control":"release","exposed":"release"}],"blob":{"layout":"row"}}],
-"presets":[{"id":21,"name":"Init","values":{"bank":0.0,"morph":0.35,"detune":0.14,"spread":0.65,"attack":0.17474250495433807,"release":0.5752574801445007}}],
+"presets":[
+{"id":21,"name":"Init","values":{"bank":0.0,"morph":0.35,"detune":0.14,"spread":0.65,"attack":0.17474250495433807,"release":0.5752574801445007}},
+{"id":22,"name":"Wide Supersaw","values":{"bank":0.0,"morph":0.68,"detune":0.42,"spread":0.92,"attack":0.08,"release":0.52}},
+{"id":23,"name":"Formant Choir","values":{"bank":0.6666666666666666,"morph":0.55,"detune":0.22,"spread":0.78,"attack":0.48,"release":0.74}},
+{"id":24,"name":"Digital Edge","values":{"bank":1.0,"morph":0.82,"detune":0.18,"spread":0.45,"attack":0.02,"release":0.32}}
+],
 "origin":{"kind":"purloom.wavetable-synth","version":1}
 },
 "renames":[]

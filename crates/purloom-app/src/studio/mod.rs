@@ -5,6 +5,7 @@ mod catalog;
 mod clips;
 pub mod comping;
 mod cue;
+mod devices;
 mod document;
 mod events;
 mod exec;
@@ -16,6 +17,7 @@ pub mod interchange;
 pub mod library;
 mod lifecycle;
 pub mod loom_stage;
+mod metering;
 pub mod midi_ops;
 mod peaks;
 mod playback;
@@ -34,7 +36,7 @@ use std::sync::Arc;
 
 use purloom_core::{
     open_project, Addr, AssetId, AssetStatus, ClipId, Command, DeviceId, History, NodePosition,
-    Project, TrackId,
+    Project, Target, TrackId,
 };
 use purloom_engine::{
     HostedPluginMonitor, PluginDescriptor, PluginOpaqueState, WorkerGeneration,
@@ -57,16 +59,20 @@ pub use auto_record::{
     DEFAULT_TOUCH_RETURN_TICKS,
 };
 pub use automation::AutomationTarget;
-pub use catalog::{BrowserEntry, BrowserId};
+pub use catalog::{BrowserEntry, BrowserId, CatalogCategory, CatalogEntry, CatalogEntryId};
 pub use clips::{
-    ClipCopyMode, ClipPool, ClipPoolId, ClipPoolKind, ClipPoolSummary, ContainerChild,
-    ContainerClip, ContainerId, ShareMode, TakeLane,
+    ClipCopyMode, ClipPool, ClipPoolId, ClipPoolKind, ClipPoolSummary, ClipPropertyPatch,
+    ContainerChild, ContainerClip, ContainerId, ShareMode, TakeLane,
 };
 pub use comping::{
     CompAuditionState, CompSegment, CompSwipeReport, CompingError, FlattenCompReport,
     FlattenedCompClip, TakePassInfo, TakePassReport,
 };
 pub use cue::{CueBusState, CueMix, CueRouting, PreviewCueIsolation};
+pub use devices::{
+    DeviceCategory, DevicePresetRef, DeviceRichSpec, ModRouteSummary, ParamPageSpec, PresetSource,
+    RichParamSpec,
+};
 pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
 pub use exec::{FolderUse, Jobs, Need};
 pub use freeze::{
@@ -97,7 +103,10 @@ pub use loom_stage::{
     PoolStageDiff, PoolStageSession, ProposalCommitReport, ProposalDiffSummary, ProposalId,
     ProposalStageSession,
 };
-pub use midi_ops::{transient_markers_to_notes, ArpPattern, ScaleKind, TransientSliceSpec};
+pub use metering::{MasterMeterSnapshot, TrackMeterSnapshot};
+pub use midi_ops::{
+    transient_markers_to_notes, ArpPattern, DetectedChord, ScaleKind, TransientSliceSpec,
+};
 pub use playback::{
     ArbitrationOwner, ArbitrationPending, LauncherArbitrationReport, PlaybackFactory, Polled,
     TrackArbitrationSnapshot,
@@ -105,6 +114,10 @@ pub use playback::{
 pub use preview::{
     PreviewLoad, PreviewPoll, PreviewProgress, PreviewRead, PreviewState, PreviewVolume,
     PreviewVolumeAction,
+};
+pub use production::{AudioEngineSummary, NoteExprEnvelopeKind, NoteExprField};
+pub use purloom_core::{
+    CompSettings, KeySignatureSpec, ProjectStudioFlags, TrackUiMeta,
 };
 pub use purloom_devices::ModuleDescription;
 pub use recording::{
@@ -115,7 +128,10 @@ pub use recovery::{
     recovery_dir_for, resolve_project_dir, RecoveredProject, RecoveryError, RecoveryProbe,
     RecoverySnapshotInfo, RecoveryState, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE,
 };
-pub use routing::{SendSpec, SendTap, TrackGroupSummary, TrackKind};
+pub use routing::{
+    SendSpec, SendTap, TrackGroupSummary, TrackInputSource, TrackIoRoute, TrackKind,
+    TrackOutputChoice, TrackOutputDest,
+};
 pub use suggestions::{
     AskTarget, SuggestionAudition, SuggestionError, SuggestionId, SuggestionProposal,
 };
@@ -214,6 +230,12 @@ pub struct Studio {
     frozen_tracks: BTreeMap<TrackId, FrozenTrackRecord>,
     comp_audition: CompAuditionState,
     take_lane_loop_recording: bool,
+    retained_peaks: BTreeMap<AssetId, (String, String, Arc<purloom_audio_io::WaveformPyramid>)>,
+    opened_wave_keys: BTreeMap<AssetId, (String, String)>,
+    master_peak_cache: Option<peaks::MasterPeakCache>,
+    meter_bank: metering::MeterBank,
+    library: MediaLibraryIndex,
+    active_device_presets: BTreeMap<DeviceId, String>,
 }
 
 fn refused() -> Applied {
@@ -266,7 +288,14 @@ impl Studio {
             frozen_tracks: BTreeMap::new(),
             comp_audition: CompAuditionState::default(),
             take_lane_loop_recording: false,
+            retained_peaks: BTreeMap::new(),
+            opened_wave_keys: BTreeMap::new(),
+            master_peak_cache: None,
+            meter_bank: metering::MeterBank::default(),
+            library: MediaLibraryIndex::new(),
+            active_device_presets: BTreeMap::new(),
         };
+        studio.seed_library_roots();
         studio.bind_audio();
         studio
     }
@@ -461,9 +490,16 @@ impl Studio {
 
     /// Applies a normalized edit phase using the address captured at Begin.
     pub fn edit_device_param(&mut self, addr: Addr, phase: ControlPhase, value: f64) -> Applied {
-        self.edit(|editor, project, history| {
+        let target_top = devices::top_level_device_for(&self.project, addr.device);
+        let applied = self.edit(|editor, project, history| {
             editor.edit_device_param(project, history, addr, phase, value)
-        })
+        });
+        if applied.changed {
+            if let Some(top_id) = target_top {
+                self.active_device_presets.remove(&top_id);
+            }
+        }
+        applied
     }
 
     pub fn finish_held_control(&mut self) -> Applied {
@@ -517,11 +553,33 @@ impl Studio {
     }
 
     pub fn undo(&mut self) -> Applied {
-        self.edit(Editor::undo)
+        let applied = self.edit(Editor::undo);
+        if applied.changed {
+            self.reconcile_presets_for_history_change(&applied);
+        }
+        applied
     }
 
     pub fn redo(&mut self) -> Applied {
-        self.edit(Editor::redo)
+        let applied = self.edit(Editor::redo);
+        if applied.changed {
+            self.reconcile_presets_for_history_change(&applied);
+        }
+        applied
+    }
+
+    fn reconcile_presets_for_history_change(&mut self, applied: &Applied) {
+        if applied.changes.global {
+            self.active_device_presets.clear();
+            return;
+        }
+        if !applied.changes.tracks.is_empty() {
+            self.active_device_presets.retain(|dev_id, _| {
+                self.project
+                    .owner_track(*dev_id)
+                    .is_some_and(|t| !applied.changes.tracks.contains(&t))
+            });
+        }
     }
 
     pub fn cancel_rename(&mut self) {
@@ -572,8 +630,22 @@ impl Studio {
             if self.armed_midi.is_some_and(|id| !self.has_track(id)) {
                 self.set_midi_arm(None);
             }
+            self.active_device_presets
+                .retain(|dev_id, _| self.project.device(*dev_id).is_some());
+            for (target, _) in &applied.changes.params {
+                if let Target::Param(addr) = target {
+                    if let Some(top_id) = devices::top_level_device_for(&self.project, addr.device) {
+                        self.active_device_presets.remove(&top_id);
+                    }
+                }
+            }
             self.publish_preview_gain();
+            self.master_peak_cache = None;
+            self.meter_bank.invalidate_mirror();
             self.audio.project_changed(&self.project, &applied.changes);
+            if applied.changes.global || !applied.changes.tracks.is_empty() {
+                self.sync_waveforms_incremental();
+            }
         }
         self.sync_loop();
         applied

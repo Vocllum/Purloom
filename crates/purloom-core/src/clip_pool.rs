@@ -65,6 +65,7 @@ pub struct TakeLane {
     pub track: TrackId,
     pub name: String,
     pub active_ranges: Vec<(Tick, Tick, ClipId)>,
+    pub source_clip: Option<ClipId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -389,6 +390,17 @@ impl Project {
                     active_ranges: old,
                 }
             }
+            Edit::SetTakeLaneSourceClip { id, source_clip } => {
+                let lane = self
+                    .take_lanes
+                    .get_mut(id)
+                    .ok_or(Error::MissingTakeLane(*id))?;
+                let old = std::mem::replace(&mut lane.source_clip, *source_clip);
+                Edit::SetTakeLaneSourceClip {
+                    id: *id,
+                    source_clip: old,
+                }
+            }
             _ => unreachable!("only clip pool / container / take lane edits handled here"),
         })
     }
@@ -476,6 +488,67 @@ impl Project {
         Ok(pool_id)
     }
 
+    pub(crate) fn clip_referenced_by_take_lane(&self, id: ClipId) -> bool {
+        self.take_lanes.values().any(|lane| {
+            lane.source_clip == Some(id)
+                || lane.active_ranges.iter().any(|&(_, _, cid)| cid == id)
+        })
+    }
+
+    fn clear_take_lane_clip_refs_into(&mut self, id: ClipId, steps: &mut Vec<Step>) -> Result<()> {
+        struct TakeLaneClear {
+            lane_id: LaneId,
+            track: TrackId,
+            clear_source: bool,
+            filtered_ranges: Option<Vec<(Tick, Tick, ClipId)>>,
+        }
+        let updates: Vec<TakeLaneClear> = self
+            .take_lanes
+            .values()
+            .filter_map(|lane| {
+                let clear_source = lane.source_clip == Some(id);
+                let has_region = lane.active_ranges.iter().any(|&(_, _, cid)| cid == id);
+                if !clear_source && !has_region {
+                    return None;
+                }
+                let filtered_ranges = has_region.then(|| {
+                    lane.active_ranges
+                        .iter()
+                        .copied()
+                        .filter(|&(_, _, cid)| cid != id)
+                        .collect()
+                });
+                Some(TakeLaneClear {
+                    lane_id: lane.id,
+                    track: lane.track,
+                    clear_source,
+                    filtered_ranges,
+                })
+            })
+            .collect();
+        for update in updates {
+            if update.clear_source {
+                steps.push(self.apply_step_checked(
+                    Edit::SetTakeLaneSourceClip {
+                        id: update.lane_id,
+                        source_clip: None,
+                    },
+                    Some(update.track),
+                )?);
+            }
+            if let Some(active_ranges) = update.filtered_ranges {
+                steps.push(self.apply_step_checked(
+                    Edit::SetCompRegion {
+                        id: update.lane_id,
+                        active_ranges,
+                    },
+                    Some(update.track),
+                )?);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply_remove_clip_with_pool(&mut self, id: ClipId) -> Result<Vec<Step>> {
         self.run_atomic_steps(|this, steps| {
             if this.container_of_clip(id).is_some() {
@@ -484,6 +557,7 @@ impl Project {
             if !this.clips.contains_key(&id) {
                 return Err(Error::MissingClip(id));
             }
+            this.clear_take_lane_clip_refs_into(id, steps)?;
             this.unlink_clip_into(id, steps)?;
             let clip = this.remove_clip(id)?;
             steps.push(owned_step(
@@ -1142,6 +1216,9 @@ impl Project {
             }
             Command::MoveNoteClipTo { id, track, start } => {
                 let nc = self.note_clip(id).ok_or(Error::MissingNoteClip(id))?;
+                if track != nc.track && self.clip_referenced_by_take_lane(id) {
+                    return Err(Error::InvariantViolation(InvariantViolation::TakeLaneRange));
+                }
                 if self.container_of_clip(id).is_some() {
                     check_clip_span(start, nc.length)?;
                     self.check_clip_container_bounds(
@@ -1158,6 +1235,58 @@ impl Project {
                 })?);
                 Ok(())
             }
+            Command::DuplicateNoteClip { id, track, start } => {
+                let orig_note_ids: Vec<NoteId> = self
+                    .note_clip(id)
+                    .ok_or(Error::MissingNoteClip(id))?
+                    .notes()
+                    .iter()
+                    .map(|n| n.id)
+                    .collect();
+                let dup_step = self.apply_note_command(Command::DuplicateNoteClip {
+                    id,
+                    track,
+                    start,
+                })?;
+                let (new_clip_id, new_note_ids): (ClipId, Vec<NoteId>) = match &dup_step.forward {
+                    Edit::RestoreNoteClip { clip } => (
+                        clip.id,
+                        clip.notes().iter().map(|n| n.id).collect(),
+                    ),
+                    _ => unreachable!("DuplicateNoteClip produces RestoreNoteClip"),
+                };
+                steps.push(dup_step);
+                if let Some(&props) = self.clip_mix_props(id) {
+                    steps.push(self.apply_step_checked(
+                        Edit::SetClipMixProps {
+                            clip: new_clip_id,
+                            props: Some(props),
+                        },
+                        Some(track),
+                    )?);
+                }
+                if let Some(color) = self.clip_color(id) {
+                    steps.push(self.apply_step_checked(
+                        Edit::SetClipColor {
+                            clip: new_clip_id,
+                            color: Some(color),
+                        },
+                        Some(track),
+                    )?);
+                }
+                for (orig_nid, new_nid) in orig_note_ids.into_iter().zip(new_note_ids) {
+                    if let Some(expr) = self.note_expression(orig_nid).cloned() {
+                        steps.push(self.apply_step_checked(
+                            Edit::SetNoteExpression {
+                                note: new_nid,
+                                expression: Some(expr),
+                            },
+                            Some(track),
+                        )?);
+                    }
+                }
+                Ok(())
+            }
             Command::RemoveNoteClip { id } => {
                 if self.container_of_clip(id).is_some() {
                     return Err(Error::ClipInContainer(id));
@@ -1165,6 +1294,7 @@ impl Project {
                 if !self.note_clips.contains_key(&id) {
                     return Err(Error::MissingNoteClip(id));
                 }
+                self.clear_take_lane_clip_refs_into(id, steps)?;
                 self.unlink_clip_into(id, steps)?;
                 steps.push(self.apply_note_command(Command::RemoveNoteClip { id })?);
                 Ok(())
@@ -1234,14 +1364,17 @@ impl Project {
                 let mut left_updates = Vec::new();
                 let mut moved_ids = Vec::new();
                 let mut right_notes = Vec::new();
+                let mut split_expr_pairs = Vec::new();
                 for note in original.notes() {
                     let note_end = note.start.0 + note.length.0;
                     if note.start.0 < rel && note_end > rel {
                         let mut left_note = *note;
                         left_note.length = Tick(rel - note.start.0);
                         left_updates.push(left_note);
+                        let new_right_id = NoteId(self.allocate_id()?);
+                        split_expr_pairs.push((note.id, new_right_id));
                         right_notes.push(Note {
-                            id: NoteId(self.allocate_id()?),
+                            id: new_right_id,
                             start: Tick(0),
                             length: Tick(note_end - rel),
                             key: note.key,
@@ -1319,6 +1452,36 @@ impl Project {
                     inverse: res_inv,
                     track: None,
                 });
+
+                if let Some(&props) = self.clip_mix_props(id) {
+                    steps.push(self.apply_step_checked(
+                        Edit::SetClipMixProps {
+                            clip: right_id,
+                            props: Some(props),
+                        },
+                        Some(original.track),
+                    )?);
+                }
+                if let Some(color) = self.clip_color(id) {
+                    steps.push(self.apply_step_checked(
+                        Edit::SetClipColor {
+                            clip: right_id,
+                            color: Some(color),
+                        },
+                        Some(original.track),
+                    )?);
+                }
+                for (orig_nid, new_nid) in split_expr_pairs {
+                    if let Some(expr) = self.note_expression(orig_nid).cloned() {
+                        steps.push(self.apply_step_checked(
+                            Edit::SetNoteExpression {
+                                note: new_nid,
+                                expression: Some(expr),
+                            },
+                            Some(original.track),
+                        )?);
+                    }
+                }
 
                 if let Some(cid) = container_id {
                     let mut updated = self.containers[&cid].clone();
@@ -1813,6 +1976,9 @@ impl Project {
                     } else {
                         return Err(Error::MissingClip(cid));
                     }
+                    if track != root.track && self.clip_referenced_by_take_lane(cid) {
+                        return Err(Error::InvariantViolation(InvariantViolation::TakeLaneRange));
+                    }
                 }
 
                 for c in desc_containers {
@@ -1961,8 +2127,35 @@ impl Project {
                     track,
                     name,
                     active_ranges: Vec::new(),
+                    source_clip: None,
                 };
                 steps.push(self.apply_step_checked(Edit::RestoreTakeLane { lane }, Some(track))?);
+                Ok(())
+            }
+            Command::SetTakeLaneSourceClip { id, source_clip } => {
+                let lane = self
+                    .take_lanes
+                    .get(&id)
+                    .ok_or(Error::MissingTakeLane(id))?;
+                if let Some(cid) = source_clip {
+                    let (ctrack, _, _) = self
+                        .arranged_clip_span(cid)
+                        .ok_or(Error::MissingClip(cid))?;
+                    if ctrack != lane.track {
+                        return Err(Error::InvariantViolation(InvariantViolation::TakeLaneRange));
+                    }
+                }
+                let old = lane.source_clip;
+                steps.push(
+                    step(
+                        Edit::SetTakeLaneSourceClip { id, source_clip },
+                        Edit::SetTakeLaneSourceClip {
+                            id,
+                            source_clip: old,
+                        },
+                    )
+                    .apply_and_return(self)?,
+                );
                 Ok(())
             }
             Command::SetCompRegion {
@@ -2249,6 +2442,14 @@ pub(crate) fn validate_take_lanes(project: &Project) -> Result<()> {
             return Err(Error::MissingTrack(lane.track));
         }
         validate_track_name(&lane.name)?;
+        if let Some(cid) = lane.source_clip {
+            let (ctrack, _, _) = project
+                .arranged_clip_span(cid)
+                .ok_or(Error::MissingClip(cid))?;
+            if ctrack != lane.track {
+                return Err(Error::InvariantViolation(InvariantViolation::TakeLaneRange));
+            }
+        }
         validate_comp_ranges(project, lane.track, &lane.active_ranges)?;
     }
     Ok(())

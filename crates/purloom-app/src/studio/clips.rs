@@ -1,12 +1,28 @@
-use purloom_core::{ClipId, Command, LaneId, LauncherSlot, Tick, TrackId};
+use purloom_core::{
+    AssetId, ClipId, Command, LaneId, LauncherSlot, Note, Tick, TrackId, CLIP_GAIN_MAX_DB,
+    CLIP_GAIN_MIN_DB, CLIP_PITCH_MAX_SEMITONES, CLIP_PITCH_MIN_SEMITONES, MAX_NOTE_KEY, MAX_TIME,
+};
 
 pub use purloom_core::{
     ClipCopyMode, ClipPool, ClipPoolId, ClipPoolKind, ContainerChild, ContainerClip, ContainerId,
     ShareMode, TakeLane,
 };
 
-use super::Studio;
+use super::midi_ops::swung_grid_target;
+use super::{refused, Studio};
 use crate::editor::Applied;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClipPropertyPatch {
+    pub start: Option<Tick>,
+    pub length: Option<Tick>,
+    pub source_offset: Option<i64>,
+    pub loop_enabled: Option<bool>,
+    pub loop_length_ticks: Option<Option<i64>>,
+    pub gain_db: Option<f32>,
+    pub pitch_semitones: Option<f32>,
+    pub color: Option<Option<[u8; 4]>>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipPoolSummary {
@@ -159,5 +175,267 @@ impl Studio {
 
     pub fn remove_take_lane(&mut self, id: LaneId) -> Applied {
         self.commit(Command::RemoveTakeLane { id })
+    }
+
+    pub fn create_note_clip(
+        &mut self,
+        track: TrackId,
+        start: Tick,
+        length: Tick,
+    ) -> Result<ClipId, Applied> {
+        if !self.is_open() {
+            return Err(refused());
+        }
+        let predicted = ClipId(self.project.next_id());
+        let applied = self.commit(Command::AddNoteClip {
+            track,
+            start,
+            length,
+        });
+        if applied.changed {
+            Ok(predicted)
+        } else {
+            Err(applied)
+        }
+    }
+
+    pub fn create_audio_clip(
+        &mut self,
+        track: TrackId,
+        asset: AssetId,
+        start: Tick,
+        source_offset: i64,
+        source_frames: i64,
+    ) -> Result<ClipId, Applied> {
+        if !self.is_open() {
+            return Err(refused());
+        }
+        let predicted = ClipId(self.project.next_id());
+        let applied = self.commit(Command::AddClip {
+            track,
+            asset,
+            start,
+            source_offset,
+            source_frames,
+        });
+        if applied.changed {
+            Ok(predicted)
+        } else {
+            Err(applied)
+        }
+    }
+
+    pub fn set_clip_properties(
+        &mut self,
+        clips: &[ClipId],
+        patch: ClipPropertyPatch,
+    ) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        if clips.is_empty() {
+            return Applied::default();
+        }
+        let mut commands = Vec::new();
+        for &clip_id in clips {
+            if let Some(&clip) = self.project.audio_clip(clip_id) {
+                let target_start = patch.start.unwrap_or(clip.start);
+                if let Some(new_offset) = patch.source_offset {
+                    let asset_frames = self
+                        .project
+                        .assets()
+                        .get(&clip.asset)
+                        .map_or(i64::MAX, |a| a.frames);
+                    let clamped_offset = new_offset.max(0).min(asset_frames.saturating_sub(1));
+                    let max_frames = asset_frames.saturating_sub(clamped_offset).max(1);
+                    let frames = clip.source_frames.clamp(1, max_frames);
+                    commands.push(Command::TrimClip {
+                        id: clip_id,
+                        start: target_start,
+                        source_offset: clamped_offset,
+                        source_frames: frames,
+                    });
+                } else if target_start != clip.start {
+                    commands.push(Command::MoveClip {
+                        id: clip_id,
+                        track: clip.track,
+                        start: target_start,
+                    });
+                }
+
+                if let Some(new_len) = patch.length {
+                    let clamped = Tick(new_len.0.clamp(1, MAX_TIME));
+                    commands.push(Command::SetClipStretch {
+                        id: clip_id,
+                        length: Some(clamped),
+                    });
+                }
+
+                let mut mix = self.clip_mix_props(clip_id);
+                let orig_mix = mix;
+                if let Some(loop_en) = patch.loop_enabled {
+                    mix.loop_enabled = loop_en;
+                }
+                if let Some(loop_len) = patch.loop_length_ticks {
+                    mix.loop_length_ticks = loop_len.map(|t| Tick(t.clamp(1, MAX_TIME)));
+                }
+                if let Some(gain_db) = patch.gain_db {
+                    if gain_db.is_finite() {
+                        mix.gain_db = gain_db.clamp(CLIP_GAIN_MIN_DB, CLIP_GAIN_MAX_DB);
+                    }
+                }
+                if let Some(pitch) = patch.pitch_semitones {
+                    if pitch.is_finite() {
+                        mix.pitch_semitones =
+                            pitch.clamp(CLIP_PITCH_MIN_SEMITONES, CLIP_PITCH_MAX_SEMITONES);
+                    }
+                }
+                if mix != orig_mix {
+                    commands.push(Command::SetClipMixProps {
+                        clip: clip_id,
+                        props: (!mix.is_default()).then_some(mix),
+                    });
+                }
+                if let Some(color_opt) = patch.color {
+                    commands.push(Command::SetClipColor {
+                        clip: clip_id,
+                        color: color_opt,
+                    });
+                }
+            } else if let Some(note_clip) = self.project.note_clip(clip_id) {
+                if let Some(start) = patch.start {
+                    if start != note_clip.start {
+                        commands.push(Command::MoveNoteClip {
+                            id: clip_id,
+                            start,
+                        });
+                    }
+                }
+                if let Some(len) = patch.length {
+                    let clamped = Tick(len.0.clamp(1, MAX_TIME));
+                    if clamped != note_clip.length {
+                        commands.push(Command::ResizeNoteClip {
+                            id: clip_id,
+                            length: clamped,
+                        });
+                    }
+                }
+                let mut mix = self.clip_mix_props(clip_id);
+                let orig_mix = mix;
+                if let Some(loop_en) = patch.loop_enabled {
+                    mix.loop_enabled = loop_en;
+                }
+                if let Some(loop_len) = patch.loop_length_ticks {
+                    mix.loop_length_ticks = loop_len.map(|t| Tick(t.clamp(1, MAX_TIME)));
+                }
+                if let Some(gain_db) = patch.gain_db {
+                    if gain_db.is_finite() {
+                        mix.gain_db = gain_db.clamp(CLIP_GAIN_MIN_DB, CLIP_GAIN_MAX_DB);
+                    }
+                }
+                if mix != orig_mix {
+                    commands.push(Command::SetClipMixProps {
+                        clip: clip_id,
+                        props: (!mix.is_default()).then_some(mix),
+                    });
+                }
+                if let Some(pitch_delta) = patch.pitch_semitones {
+                    let delta = pitch_delta.round() as i16;
+                    if delta != 0 && !note_clip.notes().is_empty() {
+                        let edited: Vec<Note> = note_clip
+                            .notes()
+                            .iter()
+                            .map(|note| Note {
+                                key: (i16::from(note.key) + delta).clamp(0, i16::from(MAX_NOTE_KEY))
+                                    as u8,
+                                ..*note
+                            })
+                            .collect();
+                        commands.push(Command::EditNotes {
+                            clip: clip_id,
+                            notes: edited,
+                        });
+                    }
+                }
+                if let Some(color_opt) = patch.color {
+                    commands.push(Command::SetClipColor {
+                        clip: clip_id,
+                        color: color_opt,
+                    });
+                }
+            } else {
+                return Applied::failed(&purloom_core::Error::MissingClip(clip_id));
+            }
+        }
+        if commands.is_empty() {
+            return Applied::default();
+        }
+        if commands.len() == 1 {
+            self.commit(commands.remove(0))
+        } else {
+            self.commit(Command::Batch(commands))
+        }
+    }
+
+    pub fn quantize_selection(
+        &mut self,
+        clips: &[ClipId],
+        grid_ticks: i64,
+        swing_pct: Option<u32>,
+    ) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        if grid_ticks <= 0 {
+            return Applied::failed(&"quantize grid must be positive");
+        }
+        if clips.is_empty() {
+            return Applied::default();
+        }
+        let swing_ratio = f64::from(swing_pct.unwrap_or_else(|| self.groove_pct()).min(100)) / 100.0;
+        let mut commands = Vec::new();
+        for &clip_id in clips {
+            if let Some(note_clip) = self.project.note_clip(clip_id) {
+                let clip_max_start = note_clip.length.0.saturating_sub(1).max(0);
+                let mut edited = Vec::new();
+                for &note in note_clip.notes() {
+                    let target = swung_grid_target(note.start.0, grid_ticks, swing_ratio);
+                    let max_start = clip_max_start.min(MAX_TIME.saturating_sub(note.length.0));
+                    let next_start = Tick(target.clamp(0, max_start));
+                    if next_start != note.start {
+                        edited.push(Note {
+                            start: next_start,
+                            ..note
+                        });
+                    }
+                }
+                if !edited.is_empty() {
+                    commands.push(Command::EditNotes {
+                        clip: clip_id,
+                        notes: edited,
+                    });
+                }
+            } else if let Some(&audio_clip) = self.project.audio_clip(clip_id) {
+                let target = swung_grid_target(audio_clip.start.0, grid_ticks, swing_ratio);
+                let next_start = Tick(target.clamp(0, MAX_TIME));
+                if next_start != audio_clip.start {
+                    commands.push(Command::MoveClip {
+                        id: clip_id,
+                        track: audio_clip.track,
+                        start: next_start,
+                    });
+                }
+            } else {
+                return Applied::failed(&purloom_core::Error::MissingClip(clip_id));
+            }
+        }
+        if commands.is_empty() {
+            return Applied::default();
+        }
+        if commands.len() == 1 {
+            self.commit(commands.remove(0))
+        } else {
+            self.commit(Command::Batch(commands))
+        }
     }
 }
