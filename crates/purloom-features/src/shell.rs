@@ -122,6 +122,7 @@ impl V2Workbench {
             .update(WorkspaceMsg::OpenPeek(PeekState::new(id, target, [0.0; 4])));
     }
 
+    /// Composes one frame from logical dimensions `(width, height)` at DPI `scale`.
     pub fn frame(
         &mut self,
         width: u32,
@@ -130,8 +131,35 @@ impl V2Workbench {
         dt: f32,
         events: &[InputEvent],
     ) -> V2FrameOutput {
-        let w = width.max(320) as f32;
-        let h = height.max(240) as f32;
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let phys_w = (width.max(1) as f32 * s).round().max(1.0) as u32;
+        let phys_h = (height.max(1) as f32 * s).round().max(1.0) as u32;
+        self.frame_physical(phys_w, phys_h, s, dt, events)
+    }
+
+    /// Composes one frame sized to exact physical surface pixels `(phys_width, phys_height)` at
+    /// DPI `scale` so live swapchains (`wgpu::Surface`) never mismatch Win32 HWND extents on HiDPI.
+    pub fn frame_physical(
+        &mut self,
+        phys_width: u32,
+        phys_height: u32,
+        scale: f32,
+        dt: f32,
+        events: &[InputEvent],
+    ) -> V2FrameOutput {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let phys_w = phys_width.max(1);
+        let phys_h = phys_height.max(1);
+        let w = (phys_w as f32 / scale).max(320.0);
+        let h = (phys_h as f32 / scale).max(240.0);
         let win = Rect::new(0.0, 0.0, w, h);
         self.text.set_scale(scale);
 
@@ -303,7 +331,7 @@ impl V2Workbench {
             }
         }
 
-        let mut scene = Scene::with_scale(width.max(1), height.max(1), scale, pal.desk);
+        let mut scene = Scene::with_scale(phys_w, phys_h, scale, pal.desk);
         for cmd in cmds {
             scene.push(cmd);
         }

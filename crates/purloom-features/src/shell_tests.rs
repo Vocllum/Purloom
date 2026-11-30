@@ -82,3 +82,17 @@ fn clicking_theme_button_cycles_theme_and_bumps_epoch() {
     assert_eq!(wb.workspace.theme, ThemeId::Night);
     assert!(out.theme_epoch > first.theme_epoch);
 }
+
+#[test]
+fn hidpi_scene_matches_exact_physical_surface_pixels() {
+    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let scaled = wb.frame(1440, 900, 1.5, 1.0 / 60.0, &[]);
+    assert_eq!(scaled.frame.width(), 2160);
+    assert_eq!(scaled.frame.height(), 1350);
+    assert!((scaled.frame.scale() - 1.5).abs() < 1e-4);
+
+    let odd = wb.frame_physical(2161, 1351, 1.5, 1.0 / 60.0, &[]);
+    assert_eq!(odd.frame.width(), 2161);
+    assert_eq!(odd.frame.height(), 1351);
+    assert!((odd.frame.scale() - 1.5).abs() < 1e-4);
+}

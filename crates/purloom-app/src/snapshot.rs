@@ -374,6 +374,7 @@ struct V2SnapshotOpts {
     peek: bool,
     width: u32,
     height: u32,
+    scale: f32,
     use_cpu: bool,
 }
 
@@ -398,7 +399,7 @@ fn write_v2_snapshot(
     if opts.peek {
         wb.open_showcase_peek();
     }
-    let out = wb.frame(opts.width, opts.height, 1.0, 1.0 / 60.0, &[]);
+    let out = wb.frame(opts.width, opts.height, opts.scale, 1.0 / 60.0, &[]);
 
     let image = if opts.use_cpu {
         let flat = out.frame.flatten(out.playhead_color);
@@ -467,6 +468,7 @@ pub fn snapshot_command(
     let mut peek = false;
     let mut width = V2_SNAPSHOT_WIDTH;
     let mut height = V2_SNAPSHOT_HEIGHT;
+    let mut scale = 1.0_f32;
     let mut use_cpu = false;
 
     let mut i = 0;
@@ -534,6 +536,19 @@ pub fn snapshot_command(
                 };
                 height = h;
             }
+            Some("--scale") => {
+                i += 1;
+                let Some(s) = args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                else {
+                    let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
+                    return 2;
+                };
+                scale = s;
+            }
             Some(flag) if flag.starts_with('-') => {
                 let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
                 return 2;
@@ -563,6 +578,7 @@ pub fn snapshot_command(
                 peek,
                 width,
                 height,
+                scale,
                 use_cpu,
             },
             stdout,

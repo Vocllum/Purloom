@@ -206,8 +206,6 @@ impl V2App {
             return;
         };
         let scale = window.scale_factor().max(0.5) as f32;
-        let logical_w = ((pw.get() as f32 / scale).round() as u32).max(320);
-        let logical_h = ((ph.get() as f32 / scale).round() as u32).max(240);
         let now = Instant::now();
         let dt = now
             .duration_since(self.last_frame)
@@ -230,7 +228,7 @@ impl V2App {
         let compose_start = Instant::now();
         let out = self
             .workbench
-            .frame(logical_w, logical_h, scale, dt, &events);
+            .frame_physical(pw.get(), ph.get(), scale, dt, &events);
         let compose_us = compose_start.elapsed().as_micros() as u64;
 
         if !out.actions.is_empty() {
@@ -241,6 +239,7 @@ impl V2App {
             self.cursor = out.cursor;
         }
 
+        let mut gpu_failed = false;
         match self.target.as_mut() {
             Some(V2Target::Gpu { surface, renderer }) => {
                 match renderer.render_to_surface(
@@ -258,34 +257,52 @@ impl V2App {
                         );
                     }
                     Err(e) => {
-                        self.error = Some(e.to_string());
-                        return;
+                        eprintln!("purloom v2 gpu present failed ({e}); falling back to CPU");
+                        gpu_failed = true;
                     }
                 }
             }
-            Some(V2Target::Software {
-                surface, buf_size, ..
-            }) => {
-                let flat = out.frame.flatten(out.playhead_color);
-                match rasterize(&flat) {
-                    Ok(img) => {
-                        if *buf_size != (pw.get(), ph.get()) {
-                            let _ = surface.resize(pw, ph);
-                            *buf_size = (pw.get(), ph.get());
-                        }
-                        if let Ok(mut buffer) = surface.buffer_mut() {
-                            let bg = xrgb(flat.background());
-                            blit_image_full(&img, &mut buffer, (pw.get(), ph.get()), bg);
-                            let _ = buffer.present();
-                        }
+            Some(V2Target::Software { .. }) | None => {}
+        }
+        if gpu_failed {
+            if let Ok(context) = softbuffer::Context::new(window.clone()) {
+                if let Ok(surface) = softbuffer::Surface::new(&context, window.clone()) {
+                    self.target = Some(V2Target::Software {
+                        _context: context,
+                        surface,
+                        buf_size: (0, 0),
+                    });
+                } else {
+                    self.error = Some("failed to create software fallback surface".to_owned());
+                    return;
+                }
+            } else {
+                self.error = Some("failed to create software fallback context".to_owned());
+                return;
+            }
+        }
+        if let Some(V2Target::Software {
+            surface, buf_size, ..
+        }) = self.target.as_mut()
+        {
+            let flat = out.frame.flatten(out.playhead_color);
+            match rasterize(&flat) {
+                Ok(img) => {
+                    if *buf_size != (pw.get(), ph.get()) {
+                        let _ = surface.resize(pw, ph);
+                        *buf_size = (pw.get(), ph.get());
                     }
-                    Err(e) => {
-                        self.error = Some(e.to_string());
-                        return;
+                    if let Ok(mut buffer) = surface.buffer_mut() {
+                        let bg = xrgb(flat.background());
+                        blit_image_full(&img, &mut buffer, (pw.get(), ph.get()), bg);
+                        let _ = buffer.present();
                     }
                 }
+                Err(e) => {
+                    self.error = Some(e.to_string());
+                    return;
+                }
             }
-            None => {}
         }
 
         self.drawn = self.drawn.saturating_add(1);
@@ -333,7 +350,7 @@ impl ApplicationHandler<V2UserEvent> for V2App {
                 {
                     WgpuPresentMode::Immediate
                 } else {
-                    WgpuPresentMode::Mailbox
+                    WgpuPresentMode::Fifo
                 };
                 if let Ok(surface) = ctx.create_surface(window.clone(), sz.width, sz.height, mode) {
                     target = Some(V2Target::Gpu {
@@ -378,6 +395,14 @@ impl ApplicationHandler<V2UserEvent> for V2App {
                     }
                 }
                 self.dirty = true;
+            }
+            WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Focused(true)
+            | WindowEvent::Occluded(false) => {
+                self.dirty = true;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
             }
             WindowEvent::ModifiersChanged(m) => {
                 let s = m.state();
