@@ -16,6 +16,7 @@ pub mod material;
 pub mod motion;
 pub mod overlay;
 pub mod text;
+pub mod theme_pack;
 pub mod tokens;
 pub mod workspace;
 
@@ -28,8 +29,9 @@ pub use input::{
 };
 pub use layout::{sty, CanvasViewport, LayoutError, LayoutTree, NodeKey, PPQ};
 pub use material::{
-    paper_grain_mask, AmbientClock, BrushedMetal, ControlCraft, ControlCraftParams, Elevation,
-    Material, ShadowKind, ShadowLayer, ThemeCraft, TransportMood,
+    paper_grain_mask, AmbientClock, BrushedMetal, ClipBodyMaterial, ClipHeaderMaterial,
+    ClipMaterialSpec, ControlCraft, ControlCraftParams, Elevation, Material, ShadowKind,
+    ShadowLayer, SheetMaterialSpec, ThemeCraft, TransportMood,
 };
 pub use motion::{
     nearest_snap, project, rubber_band, rubber_band_clamp, springs, AnimKey, SpringClock,
@@ -38,9 +40,15 @@ pub use overlay::{
     place_popover, Dismiss, OverlayEntry, OverlayId, OverlayStack, Placement, Side, ZLayer,
 };
 pub use text::{ShapedGlyph, ShapedText, TextAlign, TextEngine, ELLIPSIS};
+pub use theme_pack::{
+    resolve_safe_pack_image_path, BackdropFit, BackdropShaderKind, BackdropShaderParams,
+    BackdropSpec, LoadedBackdropImage, LoadedThemePack, PaletteOverrides, ThemeManifest, ThemePack,
+    ThemePackError, MAX_BACKDROP_IMAGE_BYTES, MAX_BACKDROP_IMAGE_DIM, MAX_BACKDROP_IMAGE_PIXELS,
+    THEME_PACK_SCHEMA_VERSION,
+};
 pub use tokens::{
-    adapt_custom_clip_color, clip_tint, radius, space, type_scale, ClayBudget, ClipHue, ClipTint,
-    ColorRole, FontRole, Palette, ThemeId, TypeStyle,
+    adapt_custom_clip_color, clip_tint, radius, space, type_scale, wcag_contrast_ratio,
+    ClayBudget, ClipHue, ClipTint, ColorRole, FontRole, Palette, ThemeId, TypeStyle,
 };
 pub use workspace::{
     AmbientMode, BottomTab, LeftTab, PanelSnapshot, PeekState, PeekTarget, RightTab, ViewPreset,

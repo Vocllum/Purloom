@@ -914,28 +914,17 @@ impl V2Controller {
                     self.record_notice("Provide a JSON theme path to import");
                     return;
                 };
-                match fs::read_to_string(p) {
-                    Ok(text) => match purloom_ui_core::Palette::from_json_str(&text) {
-                        Ok(palette) => {
-                            let name = p
-                                .file_stem()
-                                .and_then(|s| s.to_str())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("custom")
-                                .to_owned();
-                            self.workbench
-                                .set_custom_palette(Some((name.clone(), palette)));
-                            self.record_notice(format!("Imported custom theme: {name}"));
-                        }
-                        Err(err) => {
-                            self.record_error(format!(
-                                "invalid theme JSON at {}: {err}",
-                                p.display()
-                            ));
-                        }
-                    },
+                match purloom_ui_core::ThemeManifest::load_from_path(p) {
+                    Ok(loaded) => {
+                        let name = loaded.pack.name.clone();
+                        self.workbench.set_theme_pack(Some(loaded));
+                        self.record_notice(format!("Imported custom theme: {name}"));
+                    }
                     Err(err) => {
-                        self.record_error(format!("cannot read theme {}: {err}", p.display()));
+                        self.record_error(format!(
+                            "invalid theme JSON at {}: {err}",
+                            p.display()
+                        ));
                     }
                 }
             }

@@ -9,6 +9,7 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// Default stroke miter limit matching `tiny_skia::Stroke::default().miter_limit`.
 pub(crate) const DEFAULT_MITER_LIMIT: f32 = 4.0;
 static NEXT_MASK_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_BITMAP_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RibbonPoint {
@@ -96,9 +97,11 @@ impl PartialEq for Mask {
 
 impl Eq for Mask {}
 
-/// Premultiplied RGBA8 bitmap for `Command::Image`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Premultiplied RGBA8 bitmap for `Command::Image` and `Command::ImageStyled`.
+#[derive(Clone, Debug)]
 pub struct Bitmap {
+    id: u64,
+    rgba_hash: u64,
     width: u32,
     height: u32,
     rgba_premul: Vec<u8>,
@@ -107,11 +110,27 @@ pub struct Bitmap {
 impl Bitmap {
     pub fn new(width: u32, height: u32, rgba_premul: Vec<u8>) -> Option<Self> {
         let expected = usize::try_from(u64::from(width) * u64::from(height) * 4).ok()?;
-        (width > 0 && height > 0 && rgba_premul.len() == expected).then_some(Self {
+        if width == 0 || height == 0 || rgba_premul.len() != expected {
+            return None;
+        }
+        let mut h = FnvHasher::new();
+        h.write_bytes(&rgba_premul);
+        let rgba_hash = h.finish();
+        Some(Self {
+            id: NEXT_BITMAP_ID.fetch_add(1, Ordering::Relaxed),
+            rgba_hash,
             width,
             height,
             rgba_premul,
         })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn rgba_hash(&self) -> u64 {
+        self.rgba_hash
     }
 
     pub fn width(&self) -> u32 {
@@ -125,6 +144,29 @@ impl Bitmap {
     pub fn rgba_premul(&self) -> &[u8] {
         &self.rgba_premul
     }
+}
+
+impl PartialEq for Bitmap {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.rgba_hash == other.rgba_hash
+            && self.rgba_premul == other.rgba_premul
+    }
+}
+
+impl Eq for Bitmap {}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ImageFit {
+    #[default]
+    Stretch,
+    Cover,
+    Contain,
+    Tile {
+        tile_w: f32,
+        tile_h: f32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -359,6 +401,14 @@ pub enum Command {
         image: Arc<Bitmap>,
         filter: ImageFilter,
     },
+    /// Premultiplied RGBA bitmap with `ImageFit`, per-corner radii clipping, and RGBA tint.
+    ImageStyled {
+        rect: Rect,
+        image: Arc<Bitmap>,
+        fit: ImageFit,
+        radii: [f32; 4],
+        tint: Color,
+    },
     /// Restricts later commands to the intersection of all clips, with rounded corners.
     PushRoundedClip {
         rect: Rect,
@@ -418,6 +468,24 @@ pub enum Command {
         gloss: f32,
         warmth: f32,
     },
+    /// Sunlit silica sand clip header (`[r, r, 0, 0]`) with dual-scale grain and shoreline seam.
+    ClipSandHeader {
+        rect: Rect,
+        radii: [f32; 4],
+        base_sand: Color,
+        track_color: Color,
+        grain_strength: f32,
+        shoreline_foam: f32,
+    },
+    /// Single-pass translucent sea-glass clip body with diagonal sheen, caustic shimmer, and rim.
+    ClipSeaGlassBody {
+        rect: Rect,
+        radii: [f32; 4],
+        track_color: Color,
+        glass_tint: Color,
+        body_opacity: f32,
+        rim_alpha: f32,
+    },
 }
 
 impl Command {
@@ -437,11 +505,14 @@ impl Command {
             | Self::LinearGradient { rect, .. }
             | Self::Tile { rect, .. }
             | Self::Image { rect, .. }
+            | Self::ImageStyled { rect, .. }
             | Self::InnerShadow { rect, .. }
             | Self::RoundedRect { rect, .. }
             | Self::BackdropShader { rect, .. }
             | Self::BrushedMetal { rect, .. }
-            | Self::CeramicCap { rect, .. } => (!rect.is_empty()).then_some(*rect),
+            | Self::CeramicCap { rect, .. }
+            | Self::ClipSandHeader { rect, .. }
+            | Self::ClipSeaGlassBody { rect, .. } => (!rect.is_empty()).then_some(*rect),
             Self::Line {
                 from, to, width, ..
             } => {
@@ -1749,9 +1820,10 @@ fn hash_command(h: &mut FnvHasher, command: &Command, ignore_backdrop_time: bool
         } => {
             h.write_u8(16);
             hash_rect(h, *rect);
+            h.write_u64(image.id());
             h.write_u32(image.width());
             h.write_u32(image.height());
-            h.write_bytes(image.rgba_premul());
+            h.write_u64(image.rgba_hash());
             h.write_u8(*filter as u8);
         }
         Command::PushRoundedClip { rect, radius } => {
@@ -1869,6 +1941,70 @@ fn hash_command(h: &mut FnvHasher, command: &Command, ignore_backdrop_time: bool
             hash_color(h, *rim_shade);
             h.write_f32(*gloss);
             h.write_f32(*warmth);
+        }
+        Command::ImageStyled {
+            rect,
+            image,
+            fit,
+            radii,
+            tint,
+        } => {
+            h.write_u8(25);
+            hash_rect(h, *rect);
+            h.write_u64(image.id());
+            h.write_u32(image.width());
+            h.write_u32(image.height());
+            h.write_u64(image.rgba_hash());
+            match fit {
+                ImageFit::Stretch => h.write_u8(0),
+                ImageFit::Cover => h.write_u8(1),
+                ImageFit::Contain => h.write_u8(2),
+                ImageFit::Tile { tile_w, tile_h } => {
+                    h.write_u8(3);
+                    h.write_f32(*tile_w);
+                    h.write_f32(*tile_h);
+                }
+            }
+            for &r in radii {
+                h.write_f32(r);
+            }
+            hash_color(h, *tint);
+        }
+        Command::ClipSandHeader {
+            rect,
+            radii,
+            base_sand,
+            track_color,
+            grain_strength,
+            shoreline_foam,
+        } => {
+            h.write_u8(26);
+            hash_rect(h, *rect);
+            for &r in radii {
+                h.write_f32(r);
+            }
+            hash_color(h, *base_sand);
+            hash_color(h, *track_color);
+            h.write_f32(*grain_strength);
+            h.write_f32(*shoreline_foam);
+        }
+        Command::ClipSeaGlassBody {
+            rect,
+            radii,
+            track_color,
+            glass_tint,
+            body_opacity,
+            rim_alpha,
+        } => {
+            h.write_u8(27);
+            hash_rect(h, *rect);
+            for &r in radii {
+                h.write_f32(r);
+            }
+            hash_color(h, *track_color);
+            hash_color(h, *glass_tint);
+            h.write_f32(*body_opacity);
+            h.write_f32(*rim_alpha);
         }
     }
 }

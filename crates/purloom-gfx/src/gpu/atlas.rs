@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 use etagere::{size2, AllocId, AtlasAllocator};
 
-use crate::scene::FnvHasher;
 use crate::{Bitmap, Mask};
 
 const ATLAS_DIM: u32 = 2048;
 const PADDING: u32 = 1;
+const MAX_ATLAS_BITMAP_DIM: u32 = 1024;
+const MAX_DEDICATED_BACKDROPS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct MaskKey {
@@ -18,10 +19,19 @@ struct MaskKey {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct BitmapKey {
-    ptr: usize,
+    id: u64,
     width: u32,
     height: u32,
     hash: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BackdropKey {
+    id: u64,
+    width: u32,
+    height: u32,
+    hash: u64,
+    repeat: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -31,28 +41,14 @@ struct AtlasEntry {
     last_frame: u64,
 }
 
-fn hash_bytes_fast(bytes: &[u8]) -> u64 {
-    let mut h = FnvHasher::new();
-    h.write_u64(bytes.len() as u64);
-    if bytes.len() <= 256 {
-        h.write_bytes(bytes);
-    } else {
-        // Sample head, middle, tail + strided bytes for large bitmaps to keep hashing sub-microsecond.
-        h.write_bytes(&bytes[..64]);
-        let mid = bytes.len() / 2;
-        h.write_bytes(&bytes[mid.saturating_sub(32)..(mid + 32).min(bytes.len())]);
-        h.write_bytes(&bytes[bytes.len() - 64..]);
-        let step = (bytes.len() / 32).max(1);
-        let mut idx = 0;
-        while idx < bytes.len() {
-            h.write_u8(bytes[idx]);
-            idx += step;
-        }
-    }
-    h.finish()
+struct DedicatedBackdropEntry {
+    key: BackdropKey,
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    last_frame: u64,
 }
 
-/// Manages GPU R8 glyph/coverage mask atlas and RGBA8 bitmap atlas with automatic LRU eviction.
+/// Manages GPU R8 glyph/coverage mask atlas, RGBA8 bitmap atlas, and full-res backdrop textures.
 pub struct GpuAtlas {
     r8_tex: wgpu::Texture,
     r8_view: wgpu::TextureView,
@@ -64,6 +60,12 @@ pub struct GpuAtlas {
     rgba_alloc: AtlasAllocator,
     rgba_entries: HashMap<BitmapKey, AtlasEntry>,
 
+    bind_group_layout: wgpu::BindGroupLayout,
+    linear_sampler: wgpu::Sampler,
+    repeat_linear_sampler: wgpu::Sampler,
+    nearest_sampler: wgpu::Sampler,
+    dedicated_backdrops: Vec<DedicatedBackdropEntry>,
+
     bind_group: wgpu::BindGroup,
     frame_index: u64,
     uploads_this_frame: u32,
@@ -72,9 +74,10 @@ pub struct GpuAtlas {
 impl GpuAtlas {
     pub fn new(
         device: &wgpu::Device,
-        bind_group_layout: &wgpu::BindGroupLayout,
-        linear_sampler: &wgpu::Sampler,
-        nearest_sampler: &wgpu::Sampler,
+        bind_group_layout: wgpu::BindGroupLayout,
+        linear_sampler: wgpu::Sampler,
+        repeat_linear_sampler: wgpu::Sampler,
+        nearest_sampler: wgpu::Sampler,
     ) -> Self {
         let r8_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("purloom_r8_glyph_atlas"),
@@ -110,7 +113,7 @@ impl GpuAtlas {
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("purloom_atlas_bind_group"),
-            layout: bind_group_layout,
+            layout: &bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -122,11 +125,11 @@ impl GpuAtlas {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(linear_sampler),
+                    resource: wgpu::BindingResource::Sampler(&linear_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::Sampler(nearest_sampler),
+                    resource: wgpu::BindingResource::Sampler(&nearest_sampler),
                 },
             ],
         });
@@ -140,6 +143,11 @@ impl GpuAtlas {
             rgba_view,
             rgba_alloc: AtlasAllocator::new(size2(ATLAS_DIM as i32, ATLAS_DIM as i32)),
             rgba_entries: HashMap::new(),
+            bind_group_layout,
+            linear_sampler,
+            repeat_linear_sampler,
+            nearest_sampler,
+            dedicated_backdrops: Vec::new(),
             bind_group,
             frame_index: 0,
             uploads_this_frame: 0,
@@ -157,6 +165,131 @@ impl GpuAtlas {
 
     pub fn bind_group(&self) -> &wgpu::BindGroup {
         &self.bind_group
+    }
+
+    pub fn backdrop_bind_group(&self, slot: usize) -> Option<&wgpu::BindGroup> {
+        self.dedicated_backdrops.get(slot).map(|e| &e.bind_group)
+    }
+
+    pub fn should_use_dedicated_backdrop(bitmap: &Bitmap, is_tiled: bool) -> bool {
+        is_tiled
+            || bitmap.width() > MAX_ATLAS_BITMAP_DIM
+            || bitmap.height() > MAX_ATLAS_BITMAP_DIM
+    }
+
+    pub fn resolve_backdrop_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bitmap: &Arc<Bitmap>,
+        repeat: bool,
+    ) -> Option<usize> {
+        let w = bitmap.width();
+        let h = bitmap.height();
+        let max_dim = device.limits().max_texture_dimension_2d.min(8192);
+        if w == 0 || h == 0 || w > max_dim || h > max_dim {
+            return None;
+        }
+        let key = BackdropKey {
+            id: bitmap.id(),
+            width: w,
+            height: h,
+            hash: bitmap.rgba_hash(),
+            repeat,
+        };
+        if let Some((idx, entry)) = self
+            .dedicated_backdrops
+            .iter_mut()
+            .enumerate()
+            .find(|(_, e)| e.key == key)
+        {
+            entry.last_frame = self.frame_index;
+            return Some(idx);
+        }
+
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("purloom_backdrop_rgba"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bitmap.rgba_premul(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.uploads_this_frame = self.uploads_this_frame.saturating_add(1);
+
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = if repeat {
+            &self.repeat_linear_sampler
+        } else {
+            &self.linear_sampler
+        };
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("purloom_backdrop_bind_group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.r8_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                },
+            ],
+        });
+
+        let new_entry = DedicatedBackdropEntry {
+            key,
+            _texture: tex,
+            bind_group,
+            last_frame: self.frame_index,
+        };
+        if self.dedicated_backdrops.len() >= MAX_DEDICATED_BACKDROPS {
+            if let Some((oldest_idx, _)) = self
+                .dedicated_backdrops
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_frame)
+            {
+                self.dedicated_backdrops[oldest_idx] = new_entry;
+                return Some(oldest_idx);
+            }
+        }
+        self.dedicated_backdrops.push(new_entry);
+        Some(self.dedicated_backdrops.len() - 1)
     }
 
     #[allow(dead_code)]
@@ -255,10 +388,10 @@ impl GpuAtlas {
             return None;
         }
         let key = BitmapKey {
-            ptr: Arc::as_ptr(bitmap) as usize,
+            id: bitmap.id(),
             width: w,
             height: h,
-            hash: hash_bytes_fast(bitmap.rgba_premul()),
+            hash: bitmap.rgba_hash(),
         };
         if let Some(entry) = self.rgba_entries.get_mut(&key) {
             entry.last_frame = self.frame_index;

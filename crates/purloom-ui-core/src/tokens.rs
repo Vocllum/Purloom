@@ -18,9 +18,37 @@ const fn hexa(rgba: u32) -> Color {
     )
 }
 
-mod hex_color {
+pub(crate) mod hex_color {
     use purloom_gfx::Color;
     use serde::{de, Deserialize, Deserializer, Serializer};
+
+    pub fn parse_hex(raw: &str) -> Result<Color, String> {
+        let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+        match s.len() {
+            6 => {
+                let rgb = u32::from_str_radix(s, 16)
+                    .map_err(|_| format!("invalid hex colour: {raw}"))?;
+                Ok(Color::rgb(
+                    ((rgb >> 16) & 0xFF) as u8,
+                    ((rgb >> 8) & 0xFF) as u8,
+                    (rgb & 0xFF) as u8,
+                ))
+            }
+            8 => {
+                let rgba = u32::from_str_radix(s, 16)
+                    .map_err(|_| format!("invalid hex colour: {raw}"))?;
+                Ok(Color::rgba(
+                    ((rgba >> 24) & 0xFF) as u8,
+                    ((rgba >> 16) & 0xFF) as u8,
+                    ((rgba >> 8) & 0xFF) as u8,
+                    (rgba & 0xFF) as u8,
+                ))
+            }
+            _ => Err(format!(
+                "hex colour must be #RRGGBB or #RRGGBBAA, got: {raw}"
+            )),
+        }
+    }
 
     pub fn serialize<S: Serializer>(color: &Color, serializer: S) -> Result<S::Ok, S::Error> {
         let r = (color.r.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -36,31 +64,30 @@ mod hex_color {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Color, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
-        match s.len() {
-            6 => {
-                let rgb = u32::from_str_radix(s, 16)
-                    .map_err(|_| de::Error::custom(format!("invalid hex colour: {raw}")))?;
-                Ok(Color::rgb(
-                    ((rgb >> 16) & 0xFF) as u8,
-                    ((rgb >> 8) & 0xFF) as u8,
-                    (rgb & 0xFF) as u8,
-                ))
-            }
-            8 => {
-                let rgba = u32::from_str_radix(s, 16)
-                    .map_err(|_| de::Error::custom(format!("invalid hex colour: {raw}")))?;
-                Ok(Color::rgba(
-                    ((rgba >> 24) & 0xFF) as u8,
-                    ((rgba >> 16) & 0xFF) as u8,
-                    ((rgba >> 8) & 0xFF) as u8,
-                    (rgba & 0xFF) as u8,
-                ))
-            }
-            _ => Err(de::Error::custom(format!(
-                "hex colour must be #RRGGBB or #RRGGBBAA, got: {raw}"
-            ))),
+        parse_hex(&raw).map_err(de::Error::custom)
+    }
+}
+
+pub(crate) mod hex_color_opt {
+    use purloom_gfx::Color;
+    use serde::{de, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        color: &Option<Color>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match color {
+            Some(c) => super::hex_color::serialize(c, serializer),
+            None => serializer.serialize_none(),
         }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Color>, D::Error> {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        raw.map(|s| super::hex_color::parse_hex(&s).map_err(de::Error::custom))
+            .transpose()
     }
 }
 
@@ -249,20 +276,38 @@ pub const MEADOW: Palette = Palette {
     footer_icon_on_bg: hex(0xFCFDFA), control_track: hex(0xB2BA9B),
 };
 
-/// Tide: calm mineral slate and sea-mist.
+/// Tide: deep pelagic ocean desk (#092734) framing crisp frosted sea-mist panels.
 #[rustfmt::skip]
 pub const TIDE: Palette = Palette {
-    desk: hex(0xDCE8EC), sheet: hex(0xF2F7F8), sheet_2: hex(0xE8F0F2), sheet_3: hex(0xDFE9EC),
-    canvas: hex(0xF7FAFB), well: hex(0xDDE8EB), raised: hex(0xFCFEFE),
-    line: hex(0xC3D4D9), line_strong: hex(0xA7BDC4),
-    ink: hex(0x15242A), sub: hex(0x374C54), muted: hex(0x455A62), on_primary: hex(0xFCFEFE),
-    primary: hex(0x964736), primary_soft: hex(0xF0DBD3), select: hex(0x226A7E),
+    desk: hex(0x092734), sheet: hex(0xEDF5F6), sheet_2: hex(0xE3EFF2), sheet_3: hex(0xD7E7EB),
+    canvas: hex(0xF4F9FA), well: hex(0xD8E7EC), raised: hex(0xFAFEFE),
+    line: hex(0xBDD1D7), line_strong: hex(0x9CB7C0),
+    ink: hex(0x12232A), sub: hex(0x324A53), muted: hex(0x445E67), on_primary: hex(0xFCFEFE),
+    primary: hex(0x964736), primary_soft: hex(0xF0DBD3), select: hex(0x1D6E84),
     play: hex(0x1B5862), play_on: hex(0xF5FAFA),
     run: hex(0x2B7763), playhead: hex(0x8F6A1A), record: hex(0xBF4833),
-    shade: hexa(0x18343E24), shade_2: hexa(0x18343E14), shade_3: hexa(0x18343E0B), light: hexa(0xFFFFFFF2),
-    footer_bg: hex(0xE8F0F2), footer_icon: hex(0x455A62), footer_icon_on: hex(0x15242A),
-    footer_icon_on_bg: hex(0xFCFEFE), control_track: hex(0xA7BDC4),
+    shade: hexa(0x08232E28), shade_2: hexa(0x08232E16), shade_3: hexa(0x08232E0C), light: hexa(0xFFFFFFF2),
+    footer_bg: hex(0xE5EFF2), footer_icon: hex(0x445E67), footer_icon_on: hex(0x12232A),
+    footer_icon_on_bg: hex(0xFAFEFE), control_track: hex(0x9CB7C0),
 };
+
+pub fn wcag_contrast_ratio(a: Color, b: Color) -> f32 {
+    fn srgb_to_linear(c: f32) -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    fn rel_luma(c: Color) -> f32 {
+        0.2126 * srgb_to_linear(c.r) + 0.7152 * srgb_to_linear(c.g) + 0.0722 * srgb_to_linear(c.b)
+    }
+    let la = rel_luma(a);
+    let lb = rel_luma(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
 
 /// Colour roles: "colour follows the thing, not the screen".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -287,9 +332,18 @@ pub enum ColorRole {
 }
 
 impl Palette {
-    /// Parses a custom JSON theme palette from CSS-hex strings.
+    /// Parses a custom JSON theme palette (either legacy flat 30-token map or versioned `ThemePack`).
     pub fn from_json_str(json: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
+        match serde_json::from_str::<Self>(json) {
+            Ok(pal) => Ok(pal),
+            Err(flat_err) => {
+                if let Ok(manifest) = crate::theme_pack::ThemeManifest::from_json_str(json) {
+                    Ok(manifest.resolved_palette())
+                } else {
+                    Err(flat_err)
+                }
+            }
+        }
     }
 
     /// Serializes this palette as a pretty CSS-hex JSON theme file.
@@ -301,6 +355,12 @@ impl Palette {
     pub fn is_dark(&self) -> bool {
         let luma = 0.2126 * self.sheet.r + 0.7152 * self.sheet.g + 0.0722 * self.sheet.b;
         luma < 0.35
+    }
+
+    /// Whether the Top Bar requires a `sheet` backing over `desk` to keep ink/sub contrast legible.
+    pub fn topbar_needs_contrast_backing(&self) -> bool {
+        wcag_contrast_ratio(self.ink, self.desk) < 7.0
+            || wcag_contrast_ratio(self.sub, self.desk) < 4.5
     }
 
     /// Linearly interpolates every semantic token from `a` (`t = 0.0`) to `b` (`t = 1.0`)

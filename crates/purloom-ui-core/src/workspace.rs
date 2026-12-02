@@ -4,7 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::Locale;
-use crate::material::ControlCraft;
+use crate::material::{ControlCraft, ThemeCraft};
+use crate::theme_pack::{LoadedBackdropImage, LoadedThemePack, ThemePack};
 use crate::tokens::{Palette, ThemeId};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -144,6 +145,12 @@ pub struct Workspace {
     /// Display name for the active custom theme override, if any.
     #[serde(default)]
     pub custom_theme_name: Option<String>,
+    /// Optional declarative FL-style theme pack (backdrop, clip material, sheet material, craft).
+    #[serde(default)]
+    pub custom_theme_pack: Option<ThemePack>,
+    /// Decoded custom backdrop bitmap for `custom_theme_pack`, if `BackdropSpec::Image`.
+    #[serde(skip)]
+    pub custom_backdrop_image: Option<LoadedBackdropImage>,
     /// Optional explicit control craft override decoupled from the active theme/material.
     #[serde(default)]
     pub craft_override: Option<ControlCraft>,
@@ -178,6 +185,8 @@ impl Default for Workspace {
             theme: ThemeId::Day,
             custom_palette: None,
             custom_theme_name: None,
+            custom_theme_pack: None,
+            custom_backdrop_image: None,
             craft_override: None,
             view_preset: ViewPreset::Arrange,
             left_open: true,
@@ -205,9 +214,11 @@ impl Default for Workspace {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum WorkspaceMsg {
     SetTheme(ThemeId),
     SetCustomPalette(Option<(String, Palette)>),
+    SetThemePack(Option<Box<LoadedThemePack>>),
     SetControlCraft(Option<ControlCraft>),
     CycleTheme,
     SetPreset(ViewPreset),
@@ -282,6 +293,29 @@ impl Workspace {
             .unwrap_or_else(|| self.theme.name())
     }
 
+    /// Resolves the active [`ThemeCraft`] from any loaded `ThemePack`, legacy custom palette,
+    /// built-in theme, `craft_override`, and `reduce_transparency`.
+    pub fn active_craft(&self) -> ThemeCraft {
+        let target_pal = self.active_palette();
+        let base_craft = if let Some(pack) = &self.custom_theme_pack {
+            pack.to_theme_craft(&target_pal)
+        } else if self.custom_palette.is_some()
+            && self
+                .active_theme_name()
+                .to_ascii_lowercase()
+                .contains("alumin")
+        {
+            ThemeCraft::anodized_aluminum(target_pal.select.with_alpha(0.28))
+        } else {
+            ThemeCraft::for_theme(self.theme)
+        };
+        match self.craft_override {
+            Some(override_craft) => base_craft.with_control_craft(override_craft),
+            None => base_craft,
+        }
+        .with_reduce_transparency(self.reduce_transparency)
+    }
+
     /// Applies `msg`; returns whether anything changed (skip relayout when `false`).
     pub fn update(&mut self, msg: WorkspaceMsg) -> bool {
         let before = self.clone();
@@ -300,21 +334,51 @@ impl Workspace {
                 self.theme = t;
                 self.custom_palette = None;
                 self.custom_theme_name = None;
+                self.custom_theme_pack = None;
+                self.custom_backdrop_image = None;
             }
             M::SetCustomPalette(custom) => match custom {
                 Some((name, pal)) => {
+                    if pal.is_dark() != self.theme.is_dark() {
+                        self.theme = if pal.is_dark() {
+                            ThemeId::Night
+                        } else {
+                            ThemeId::Day
+                        };
+                    }
                     self.custom_palette = Some(pal);
                     self.custom_theme_name = Some(name);
+                    self.custom_theme_pack = None;
+                    self.custom_backdrop_image = None;
                 }
                 None => {
                     self.custom_palette = None;
                     self.custom_theme_name = None;
+                    self.custom_theme_pack = None;
+                    self.custom_backdrop_image = None;
+                }
+            },
+            M::SetThemePack(loaded) => match loaded {
+                Some(loaded) => {
+                    self.theme = loaded.effective_theme_id();
+                    self.custom_palette = Some(loaded.palette);
+                    self.custom_theme_name = Some(loaded.pack.name.clone());
+                    self.custom_theme_pack = Some(loaded.pack);
+                    self.custom_backdrop_image = loaded.backdrop_image;
+                }
+                None => {
+                    self.custom_palette = None;
+                    self.custom_theme_name = None;
+                    self.custom_theme_pack = None;
+                    self.custom_backdrop_image = None;
                 }
             },
             M::SetControlCraft(craft) => self.craft_override = craft,
             M::CycleTheme => {
                 self.custom_palette = None;
                 self.custom_theme_name = None;
+                self.custom_theme_pack = None;
+                self.custom_backdrop_image = None;
                 let i = ThemeId::ALL
                     .iter()
                     .position(|&t| t == self.theme)
@@ -469,5 +533,121 @@ mod tests {
         ws.update(WorkspaceMsg::Escape);
         ws.update(WorkspaceMsg::Escape);
         assert!(!ws.layout_edit_mode && ws.peeks.is_empty());
+    }
+
+    #[test]
+    fn set_theme_pack_and_custom_palette_sync_dark_light_polarity() {
+        use crate::theme_pack::{BackdropShaderKind, BackdropSpec, PaletteOverrides};
+
+        let mut ws = Workspace::default();
+        assert_eq!(ws.theme, ThemeId::Day);
+        assert!(!ws.theme.is_dark());
+
+        // 1. Loading a Night-based ThemePack from Day switches workspace.theme to Night.
+        let night_pack = ThemePack {
+            schema_version: 1,
+            id: "dark_night".to_owned(),
+            name: "Dark Night".to_owned(),
+            base_preset: Some(ThemeId::Night),
+            palette: PaletteOverrides::default(),
+            control_craft: Some(ControlCraft::Glaze),
+            craft_params: None,
+            backdrop: Some(BackdropSpec::Shader {
+                shader: BackdropShaderKind::NightMoonlit,
+                params: Default::default(),
+            }),
+            clip_material: None,
+            sheet_material: None,
+        };
+        let night_pal = night_pack.resolved_palette();
+        let night_craft = night_pack.to_theme_craft(&night_pal);
+        ws.update(WorkspaceMsg::SetThemePack(Some(Box::new(LoadedThemePack {
+            pack: night_pack,
+            palette: night_pal,
+            craft: night_craft,
+            backdrop_image: None,
+        }))));
+        assert_eq!(ws.theme, ThemeId::Night);
+        assert!(ws.theme.is_dark());
+        assert_eq!(ws.active_theme_name(), "Dark Night");
+
+        // 2. Loading a light ThemePack (e.g. frost_glass.json) from Night restores light polarity.
+        let frost_json = include_str!("../../purloom-app/tests/fixtures/themes/frost_glass.json");
+        let frost_pack = ThemePack::from_json_str(frost_json).expect("parse frost_glass.json");
+        let frost_pal = frost_pack.resolved_palette();
+        let frost_craft = frost_pack.to_theme_craft(&frost_pal);
+        ws.update(WorkspaceMsg::SetThemePack(Some(Box::new(LoadedThemePack {
+            pack: frost_pack,
+            palette: frost_pal,
+            craft: frost_craft,
+            backdrop_image: None,
+        }))));
+        assert_eq!(ws.theme, ThemeId::Day);
+        assert!(!ws.theme.is_dark());
+        assert_eq!(ws.active_theme_name(), "Frost Glass");
+
+        // 3. Mismatched base_preset ("Day") with dark sheet override resolves to Night polarity.
+        let override_dark_pack = ThemePack {
+            schema_version: 1,
+            id: "override_dark".to_owned(),
+            name: "Override Dark".to_owned(),
+            base_preset: Some(ThemeId::Day),
+            palette: PaletteOverrides {
+                sheet: Some(crate::tokens::NIGHT.sheet),
+                ink: Some(crate::tokens::NIGHT.ink),
+                ..PaletteOverrides::default()
+            },
+            control_craft: Some(ControlCraft::Glaze),
+            craft_params: None,
+            backdrop: Some(BackdropSpec::Solid),
+            clip_material: None,
+            sheet_material: None,
+        };
+        let od_pal = override_dark_pack.resolved_palette();
+        let od_craft = override_dark_pack.to_theme_craft(&od_pal);
+        ws.update(WorkspaceMsg::SetThemePack(Some(Box::new(LoadedThemePack {
+            pack: override_dark_pack,
+            palette: od_pal,
+            craft: od_craft,
+            backdrop_image: None,
+        }))));
+        assert_eq!(ws.theme, ThemeId::Night);
+        assert!(ws.theme.is_dark());
+
+        // 4. Tide-based light ThemePack preserves ThemeId::Tide.
+        let tide_pack = ThemePack {
+            schema_version: 1,
+            id: "custom_tide".to_owned(),
+            name: "Custom Tide".to_owned(),
+            base_preset: Some(ThemeId::Tide),
+            palette: PaletteOverrides::default(),
+            control_craft: None,
+            craft_params: None,
+            backdrop: None,
+            clip_material: None,
+            sheet_material: None,
+        };
+        let tide_pal = tide_pack.resolved_palette();
+        let tide_craft = tide_pack.to_theme_craft(&tide_pal);
+        ws.update(WorkspaceMsg::SetThemePack(Some(Box::new(LoadedThemePack {
+            pack: tide_pack,
+            palette: tide_pal,
+            craft: tide_craft,
+            backdrop_image: None,
+        }))));
+        assert_eq!(ws.theme, ThemeId::Tide);
+        assert!(!ws.theme.is_dark());
+
+        // 5. Legacy SetCustomPalette syncs polarity too.
+        ws.update(WorkspaceMsg::SetCustomPalette(Some((
+            "Night Custom".to_owned(),
+            crate::tokens::NIGHT,
+        ))));
+        assert_eq!(ws.theme, ThemeId::Night);
+        ws.update(WorkspaceMsg::SetCustomPalette(Some((
+            "Day Custom".to_owned(),
+            crate::tokens::DAY,
+        ))));
+        assert_eq!(ws.theme, ThemeId::Day);
     }
 }

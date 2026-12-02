@@ -326,6 +326,14 @@ impl GpuRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let repeat_linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("purloom_repeat_linear_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("purloom_nearest_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -335,7 +343,13 @@ impl GpuRenderer {
             ..Default::default()
         });
 
-        let atlas = GpuAtlas::new(device, &atlas_bgl, &linear_sampler, &nearest_sampler);
+        let atlas = GpuAtlas::new(
+            device,
+            atlas_bgl.clone(),
+            linear_sampler.clone(),
+            repeat_linear_sampler,
+            nearest_sampler,
+        );
 
         let sdf_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("purloom_sdf_pl"),
@@ -575,6 +589,7 @@ impl GpuRenderer {
                 (width, height),
                 scale,
                 self.backdrop_blur_enabled,
+                self.ctx.device(),
                 self.ctx.queue(),
                 &mut self.atlas,
                 &mut self.tess,
@@ -680,6 +695,7 @@ impl GpuRenderer {
                 (width, height),
                 scale,
                 self.backdrop_blur_enabled,
+                self.ctx.device(),
                 self.ctx.queue(),
                 &mut self.atlas,
                 &mut self.tess,
@@ -994,6 +1010,7 @@ impl GpuRenderer {
                     (width, height),
                     scale,
                     self.backdrop_blur_enabled,
+                    self.ctx.device(),
                     self.ctx.queue(),
                     &mut self.atlas,
                     &mut self.tess,
@@ -1023,6 +1040,7 @@ impl GpuRenderer {
                 (width, height),
                 scale,
                 self.backdrop_blur_enabled,
+                self.ctx.device(),
                 self.ctx.queue(),
                 &mut self.atlas,
                 &mut self.tess,
@@ -1170,14 +1188,21 @@ impl GpuRenderer {
                                     }
                                     idx += 1;
                                 }
-                                GpuOp::AtlasQuads { range, scissor } => {
+                                GpuOp::AtlasQuads {
+                                    range,
+                                    scissor,
+                                    backdrop_slot,
+                                } => {
                                     if let Some((buf, _)) = &self.atlas_buf {
+                                        let bg = backdrop_slot
+                                            .and_then(|s| self.atlas.backdrop_bind_group(s))
+                                            .unwrap_or_else(|| self.atlas.bind_group());
                                         rpass.set_scissor_rect(
                                             scissor[0], scissor[1], scissor[2], scissor[3],
                                         );
                                         rpass.set_pipeline(&self.atlas_pipeline);
                                         rpass.set_bind_group(0, &self.viewport_bg, &[]);
-                                        rpass.set_bind_group(1, self.atlas.bind_group(), &[]);
+                                        rpass.set_bind_group(1, bg, &[]);
                                         rpass.set_vertex_buffer(0, buf.slice(..));
                                         rpass.draw(0..6, range.clone());
                                         draw_calls += 1;
@@ -1401,12 +1426,19 @@ impl GpuRenderer {
                         draws += 1;
                     }
                 }
-                GpuOp::AtlasQuads { range, scissor } => {
+                GpuOp::AtlasQuads {
+                    range,
+                    scissor,
+                    backdrop_slot,
+                } => {
                     if let Some((buf, _)) = &self.overlay_atlas_buf {
+                        let bg = backdrop_slot
+                            .and_then(|s| self.atlas.backdrop_bind_group(s))
+                            .unwrap_or_else(|| self.atlas.bind_group());
                         rpass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
                         rpass.set_pipeline(atlas_pipe);
                         rpass.set_bind_group(0, &self.viewport_bg, &[]);
-                        rpass.set_bind_group(1, self.atlas.bind_group(), &[]);
+                        rpass.set_bind_group(1, bg, &[]);
                         rpass.set_vertex_buffer(0, buf.slice(..));
                         rpass.draw(0..6, range.clone());
                         draws += 1;

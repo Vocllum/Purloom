@@ -401,7 +401,76 @@ fn fs_sdf_quad(in: SdfQuadOut) -> @location(0) vec4<f32> {
         return premul(vec4<f32>(rgb, in.color_a.a * outer_cov * clip_a));
     }
 
-    // KIND 4: Procedural GPU Atmosphere Backdrop (0=Day paper, 1=Night moonlit, 2=Meadow, 3=Tide ocean)
+    // KIND 8: Tide Sunlit Silica Sand Clip Header (dual-scale grain + top dune sheen + shoreline seam)
+    if (kind == 8u) {
+        let d_outer = sd_rounded_box(local_p, half_size, in.radii);
+        let outer_cov = clamp(0.5 - d_outer, 0.0, 1.0);
+        if (outer_cov <= 0.001) {
+            discard;
+        }
+        let uv = clamp((in.frag_pos - in.shape_rect.xy) / max(in.shape_rect.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+        let scale = max(in.aux.x, 0.5);
+        let lp = floor((in.frag_pos - in.shape_rect.xy) / scale);
+        let g1 = (hash21(lp) - 0.5) * 2.0;
+        let g2 = (hash21(floor(lp * 0.5) + vec2<f32>(37.0, 17.0)) - 0.5) * 2.0;
+        let grain = (g1 * 0.65 + g2 * 0.35) * 0.042 * in.params.y;
+        let dune_sheen = (1.0 - uv.y) * 0.045;
+        var rgb = mix(in.color_a.rgb, in.color_b.rgb, 0.28);
+        rgb = clamp(rgb + vec3<f32>(dune_sheen + grain), vec3<f32>(0.0), vec3<f32>(1.0));
+
+        let rim_px = max(1.0, scale);
+        if (in.shape_rect.w >= rim_px) {
+            let hole_top = clamp(0.5 - sd_rounded_box(local_p - vec2<f32>(0.0, rim_px), half_size, in.radii), 0.0, 1.0);
+            let top_mask = clamp(1.0 - hole_top, 0.0, 1.0);
+            rgb = mix(rgb, vec3<f32>(1.0, 0.985, 0.945), 0.38 * top_mask);
+        }
+
+        let foam_s = in.params.z;
+        if (foam_s > 0.001) {
+            let dist_bot = (in.shape_rect.y + in.shape_rect.w - in.frag_pos.y) / scale;
+            let foam_band = clamp(1.0 - abs(dist_bot - 1.0) / 0.85, 0.0, 1.0);
+            let seam_shade = clamp(1.0 - dist_bot / 0.65, 0.0, 1.0);
+            rgb = mix(rgb, vec3<f32>(0.965, 0.988, 0.992), 0.52 * foam_s * foam_band);
+            rgb = mix(rgb, vec3<f32>(0.047, 0.227, 0.271), 0.20 * foam_s * seam_shade);
+        }
+        return premul(vec4<f32>(rgb, in.color_a.a * outer_cov * clip_a));
+    }
+
+    // KIND 9: Tide Translucent Sea-Glass Clip Body (aqua refraction + diagonal sheen + caustic shimmer + rim)
+    if (kind == 9u) {
+        let d_outer = sd_rounded_box(local_p, half_size, in.radii);
+        let outer_cov = clamp(0.5 - d_outer, 0.0, 1.0);
+        if (outer_cov <= 0.001) {
+            discard;
+        }
+        let uv = clamp((in.frag_pos - in.shape_rect.xy) / max(in.shape_rect.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+        let scale = max(in.aux.x, 0.5);
+        let diag = clamp(uv.x * 0.55 + uv.y * 0.45, 0.0, 1.0);
+        let sheen = exp(-pow((diag - 0.34) * 3.8, 2.0)) * 0.20 + (1.0 - uv.y) * 0.08;
+        let cp = (in.frag_pos - in.shape_rect.xy) / scale * 0.045;
+        let cw = abs(sin(cp.x * 1.4 + cos(cp.y * 1.3)) + cos(cp.y * 1.6 - sin(cp.x * 1.1)));
+        let caustic = pow(1.0 - clamp(cw * 0.55, 0.0, 1.0), 4.0) * 0.14;
+        var glass_rgb = mix(in.color_a.rgb, in.color_b.rgb, 0.42);
+        glass_rgb = clamp(glass_rgb + vec3<f32>(0.82, 0.96, 0.98) * (sheen + caustic), vec3<f32>(0.0), vec3<f32>(1.0));
+
+        let rim_w = max(1.0, scale);
+        let inner_half = max(half_size - vec2<f32>(rim_w), vec2<f32>(0.0));
+        let inner_radii = max(in.radii - vec4<f32>(rim_w), vec4<f32>(0.0));
+        let d_inner = sd_rounded_box(local_p, inner_half, inner_radii);
+        let inner_cov = clamp(0.5 - d_inner, 0.0, 1.0);
+        let rim_cov = clamp(outer_cov - inner_cov, 0.0, 1.0);
+        let rim_s = in.params.z;
+        let tl_bias = clamp(1.0 - (uv.x + uv.y) * 0.55, 0.0, 1.0);
+        let rim_col = mix(vec3<f32>(0.55, 0.90, 0.92), vec3<f32>(1.0, 1.0, 1.0), tl_bias);
+        let rim_alpha = mix(0.28, 0.52, tl_bias) * rim_s * rim_cov;
+
+        let body_a = clamp(in.params.y, 0.04, 0.75) * in.color_a.a;
+        let out_a = clamp(max(body_a, rim_alpha), 0.0, 1.0) * outer_cov * clip_a;
+        let out_rgb = mix(glass_rgb, rim_col, clamp(rim_alpha / max(out_a, 0.001), 0.0, 1.0));
+        return premul(vec4<f32>(out_rgb, out_a));
+    }
+
+    // KIND 4: Procedural GPU Atmosphere Backdrop (0=Day, 1=Night, 2=Meadow, 3=Tide Ocean, 4=GradientWave)
     let d_bg = sd_rounded_box(local_p, half_size, in.radii);
     let bg_cov = clamp(0.5 - d_bg, 0.0, 1.0);
     if (bg_cov <= 0.001) {
@@ -413,47 +482,79 @@ fn fs_sdf_quad(in: SdfQuadOut) -> @location(0) vec4<f32> {
     var rgb = mix(in.color_a.rgb, in.color_b.rgb, uv.y);
 
     if (variant == 0u) {
-        // Day neutral Swiss paper: calm skylight + ultra-subtle paper grain (<= 0.02)
+        // Day neutral Swiss paper: calm skylight + ultra-subtle paper grain
         let light = exp(-dot(uv - vec2<f32>(0.18, 0.08), uv - vec2<f32>(0.18, 0.08)) * 2.2);
         let grain = (hash21(floor(in.frag_pos)) - 0.5) * 0.008;
         rgb = clamp(rgb + vec3<f32>(0.014 * light) + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (variant == 1u) {
-        // Night cool moonlit obsidian: restrained lunar gradient + whisper mist (<= 0.02)
+        // Night cool moonlit obsidian: restrained lunar gradient + whisper mist
         let moon = exp(-dot(uv - vec2<f32>(0.72, 0.12), uv - vec2<f32>(0.72, 0.12)) * 3.4);
         let mist = sin(uv.x * 5.0 + time * 0.25) * 0.5 + 0.5;
-        rgb = clamp(rgb + vec3<f32>(0.012, 0.016, 0.020) * moon + vec3<f32>(0.006, 0.009, 0.014) * mist * (1.0 - uv.y), vec3<f32>(0.0), vec3<f32>(1.0));
+        rgb = clamp(rgb + vec3<f32>(0.014, 0.019, 0.026) * moon + vec3<f32>(0.006, 0.010, 0.016) * mist * (1.0 - uv.y), vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (variant == 2u) {
-        // Meadow restrained studio linen: subtle daylight wash (<= 0.02)
+        // Meadow restrained studio linen: subtle daylight wash + fine organic weave
         let sun = exp(-dot(uv - vec2<f32>(0.25, 0.15), uv - vec2<f32>(0.25, 0.15)) * 2.6);
         let sway = sin(uv.x * 4.5 + uv.y * 2.2 + time * 0.35) * 0.5 + 0.5;
-        rgb = clamp(rgb + vec3<f32>(0.016, 0.018, 0.010) * sun + vec3<f32>(0.008, 0.010, 0.006) * sway, vec3<f32>(0.0), vec3<f32>(1.0));
-    } else {
-        // Tide calm mineral mist: subtle animated sea drift clamped to <= 0.02 modulation
-        let deep_ocean = vec3<f32>(0.047, 0.094, 0.129);
-        let mid_teal = vec3<f32>(0.114, 0.400, 0.439);
-        let sea_crest = vec3<f32>(0.90, 0.955, 0.965);
+        let weave_x = sin(in.frag_pos.x * 0.78) * 0.5 + 0.5;
+        let weave_y = sin(in.frag_pos.y * 0.78) * 0.5 + 0.5;
+        let weave = (weave_x * weave_y - 0.25) * 0.010;
+        rgb = clamp(rgb + vec3<f32>(0.016, 0.018, 0.010) * sun + vec3<f32>(0.008, 0.010, 0.006) * sway + vec3<f32>(weave), vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (variant == 3u) {
+        // Tide Blender-grade ocean water: depth column + dual-layer refractive caustics + 3 wave bands
+        let lagoon = vec3<f32>(0.114, 0.490, 0.529);     // #1D7D87 sunlit shallow lagoon
+        let pelagic = vec3<f32>(0.051, 0.290, 0.349);    // #0D4A59 mid pelagic teal
+        let abyss = vec3<f32>(0.024, 0.118, 0.161);      // #061E29 deep abyss
+        let scatter_col = vec3<f32>(0.157, 0.651, 0.659);// #28A6A8 subsurface turquoise
+        let crest_col = vec3<f32>(0.867, 0.969, 0.973);  // #DDF7F8 soft seafoam crest
+
+        let aspect = in.shape_rect.z / max(in.shape_rect.w, 1.0);
+        let p = vec2<f32>(uv.x * aspect, uv.y) * 5.8;
         let phase = time * 0.392699; // 2*PI / 16.0s
-        let base_grad = mix(in.color_a.rgb, mix(in.color_b.rgb, mid_teal, 0.02), smoothstep(0.0, 1.0, uv.y));
-        let v_d = uv - vec2<f32>(0.5, 0.4);
-        let depth = clamp(0.02 * smoothstep(0.15, 1.0, uv.y) + 0.01 * dot(v_d, v_d), 0.0, 0.02);
-        rgb = mix(base_grad, deep_ocean, depth);
 
-        let s1 = sin(uv.x * 3.2 - uv.y * 1.4 + phase + sin(uv.y * 2.1 - phase * 0.5) * 0.45);
-        let s2 = sin(uv.x * 5.6 + uv.y * 2.3 - phase + 1.1);
-        let h = clamp((s1 * 0.62 + s2 * 0.38) * 0.5 + 0.5, 0.0, 1.0);
-        let trough = pow(1.0 - h, 1.8);
-        rgb = mix(rgb, mix(mid_teal, deep_ocean, 0.55), trough * 0.02);
+        let sun_dist = uv - vec2<f32>(0.18, 0.08);
+        let sun_cone = exp(-dot(sun_dist * vec2<f32>(1.0, 1.35), sun_dist * vec2<f32>(1.0, 1.35)) * 2.8);
+        let edge_vignette = clamp(dot(uv - vec2<f32>(0.5, 0.45), uv - vec2<f32>(0.5, 0.45)) * 1.4, 0.0, 1.0);
+        var ocean = mix(pelagic, abyss, smoothstep(0.18, 0.96, uv.y * 0.82 + edge_vignette * 0.35));
+        ocean = mix(ocean, lagoon, sun_cone * 0.85);
 
-        let c1 = sin(uv.x * 7.5 + uv.y * 3.8 + phase);
-        let c2 = cos(uv.x * 5.2 - uv.y * 6.4 - phase * 0.7 + s1 * 0.6);
-        let caustic = pow(clamp((c1 * c2) * 0.5 + 0.5, 0.0, 1.0), 3.0);
-        let crest = smoothstep(0.66, 0.94, h);
-        let light_mask = 0.35 + 0.65 * (1.0 - uv.y);
-        rgb = mix(rgb, sea_crest, (crest * 0.015 + caustic * 0.005) * light_mask);
+        // 3 overlapping directional wave bands with trough shadow & subsurface scatter
+        let w1 = sin(p.x * 0.85 - p.y * 0.42 + phase + sin(p.y * 0.7 - phase * 0.4) * 0.55);
+        let w2 = sin(p.x * 1.45 + p.y * 0.68 - phase * 0.85 + 1.2);
+        let w3 = sin(p.x * 2.20 - p.y * 1.15 + phase * 1.15 + 2.4);
+        let swell = clamp((w1 * 0.52 + w2 * 0.32 + w3 * 0.16) * 0.5 + 0.5, 0.0, 1.0);
+        let trough = pow(1.0 - swell, 2.1);
+        let scatter = pow(swell, 1.8) * (0.45 + 0.55 * (1.0 - uv.y));
+        let foam_crest = smoothstep(0.78, 0.98, swell) * (0.35 + 0.65 * sun_cone);
 
-        let s_d = uv - vec2<f32>(0.28, 0.12);
-        let sun = exp(-dot(s_d, s_d) * 2.8);
-        rgb = mix(rgb, sea_crest, sun * 0.02);
+        ocean = mix(ocean, abyss * 0.78, trough * 0.38);
+        ocean = mix(ocean, scatter_col, scatter * 0.34);
+
+        // Dual-layer sharp refractive caustic filaments (non-blob inverted interference webs)
+        let p1 = p * 1.15 + vec2<f32>(phase * 0.35, -phase * 0.22);
+        let c1_raw = sin(p1.x * 1.32 + sin(p1.y * 1.68 + phase * 0.7))
+            + cos(p1.y * 1.44 - sin(p1.x * 1.18 - phase * 0.55));
+        let f1 = pow(1.0 - clamp(abs(c1_raw) * 0.55, 0.0, 1.0), 6.0);
+
+        let p2 = vec2<f32>(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8) * 1.52
+            + vec2<f32>(-phase * 0.28, phase * 0.20);
+        let c2_raw = sin(p2.x * 1.48 + cos(p2.y * 1.56 - phase * 0.62))
+            + cos(p2.y * 1.32 + sin(p2.x * 1.38 + phase * 0.48));
+        let f2 = pow(1.0 - clamp(abs(c2_raw) * 0.58, 0.0, 1.0), 7.0);
+
+        let depth_atten = exp(-uv.y * 1.25) * (0.38 + 0.62 * sun_cone);
+        let caustic_raw = (f1 * 0.52 + f2 * 0.44 + (f1 * f2) * 0.65) * depth_atten;
+        let caustic_web = caustic_raw / (1.0 + caustic_raw * 0.9);
+        let spec_add = crest_col * (caustic_web * 0.34 + foam_crest * 0.16);
+        rgb = clamp(ocean + spec_add * (vec3<f32>(0.94) - ocean * 0.45), vec3<f32>(0.0), vec3<f32>(0.95));
+    } else {
+        // GradientWave (variant 4): FL-style smooth directional gradient + layered atmospheric waves
+        let phase = time * 0.35;
+        let diag = clamp(uv.x * 0.42 + uv.y * 0.58, 0.0, 1.0);
+        let wave_a = sin(uv.x * 4.5 + uv.y * 1.8 + phase) * 0.5 + 0.5;
+        let wave_b = sin(uv.x * 7.2 - uv.y * 3.1 - phase * 0.7) * 0.5 + 0.5;
+        let band = smoothstep(0.35, 0.92, wave_a * 0.65 + wave_b * 0.35);
+        rgb = mix(in.color_a.rgb, in.color_b.rgb, diag);
+        rgb = mix(rgb, mix(in.color_b.rgb, vec3<f32>(1.0), 0.16), band * 0.22);
     }
     return premul(vec4<f32>(rgb, in.color_a.a * bg_cov * clip_a));
 }
@@ -487,6 +588,7 @@ struct AtlasQuadOut {
     @location(3) clip_rect: vec4<f32>,
     @location(4) params: vec4<f32>,
     @location(5) color: vec4<f32>,
+    @location(6) bounds_xy: vec2<f32>,
 }
 
 @vertex
@@ -513,6 +615,7 @@ fn vs_atlas_quad(@builtin(vertex_index) vid: u32, inst: AtlasQuadIn) -> AtlasQua
     out.clip_rect = inst.clip_rect;
     out.params = inst.params;
     out.color = inst.color;
+    out.bounds_xy = inst.bounds.xy;
     return out;
 }
 
@@ -548,13 +651,21 @@ fn fs_atlas_quad(in: AtlasQuadOut) -> @location(0) vec4<f32> {
         }
         return premul(vec4<f32>(in.color.rgb, a));
     }
+    let p_tint = vec4<f32>(in.color.rgb * in.color.a, in.color.a);
+    if (mode == 4u) {
+        let tile_size = max(vec2<f32>(in.params.z, in.params.w), vec2<f32>(1.0));
+        let tiled = fract((in.frag_pos - in.bounds_xy) / tile_size);
+        let uv = in.uv_rect.xy + tiled * in.uv_rect.zw;
+        let texel = textureSample(t_atlas_rgba, s_linear, uv);
+        return texel * p_tint * clip_a;
+    }
     let uv = in.uv_rect.xy + in.local_uv * in.uv_rect.zw;
     let texel = select(
         textureSample(t_atlas_rgba, s_linear, uv),
         textureSample(t_atlas_rgba, s_nearest, uv),
         mode == 3u,
     );
-    return texel * clip_a;
+    return texel * p_tint * clip_a;
 }
 
 // ============================================================================

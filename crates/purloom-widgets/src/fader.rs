@@ -214,7 +214,7 @@ pub fn draw_vertical_fader(
                 warmth: g.warmth,
             });
             if pressed {
-                emit_e1_pressed_inners(cap, 3.5, pal, ctx.theme.is_dark(), alpha_mul, ctx.cmds);
+                emit_e1_pressed_inners(cap, 3.5, pal, ctx.is_dark(), alpha_mul, ctx.cmds);
             }
             let groove_c = if pressed {
                 pal.select.with_alpha(pal.select.a * alpha_mul)
@@ -227,7 +227,7 @@ pub fn draw_vertical_fader(
                 width: 1.0,
                 color: groove_c,
             });
-            let groove_hi_a = if ctx.theme.is_dark() { 0.24 } else { 0.72 };
+            let groove_hi_a = if ctx.is_dark() { 0.24 } else { 0.72 };
             ctx.cmds.push(Command::Line {
                 from: Point::new(cap.x + 2.5, cap.center().y + 0.65),
                 to: Point::new(cap.right() - 2.5, cap.center().y + 0.65),
@@ -354,7 +354,7 @@ pub fn draw_horizontal_slider(
                 thumb,
                 thumb_r,
                 pal,
-                ctx.theme.is_dark(),
+                ctx.is_dark(),
                 alpha_mul,
                 ctx.cmds,
             );

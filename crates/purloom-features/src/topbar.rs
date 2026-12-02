@@ -9,8 +9,8 @@ use purloom_ui_core::{
     WidgetId, Workspace, ZLayer,
 };
 use purloom_widgets::{
-    draw_pill_button, draw_transport_button, draw_well, Icon, PaintCtx, PillVariant, TransportKind,
-    WidgetState,
+    draw_pill_button, draw_sheet, draw_transport_button, draw_well, Icon, PaintCtx, PillVariant,
+    TransportKind, WidgetState,
 };
 
 use crate::snapshot::StudioViewModel;
@@ -480,7 +480,7 @@ pub fn paint_topbar(
 
 pub fn paint_topbar_with_auto_mode(
     ctx: &mut PaintCtx<'_>,
-    _rect: Rect,
+    rect: Rect,
     layout: &TopBarLayout,
     vm: &StudioViewModel,
     ws: &Workspace,
@@ -488,6 +488,15 @@ pub fn paint_topbar_with_auto_mode(
     auto_mode: TopBarAutoMode,
 ) {
     let pal = ctx.palette;
+    if (ctx.craft.topbar_needs_backing || pal.topbar_needs_contrast_backing()) && !rect.is_empty() {
+        let bar_r = Rect::new(
+            rect.x + 4.0,
+            rect.y + 4.0,
+            (rect.width - 8.0).max(0.0),
+            (rect.height - 4.0).max(0.0),
+        );
+        draw_sheet(bar_r, radius::FLOAT, Some(pal.sheet), pal, ctx.craft, ctx.cmds);
+    }
 
     // Left: Menu + Brand + Project title + Save status + Undo/Redo/Save/Export
     draw_pill_button(
@@ -1038,5 +1047,55 @@ mod tests {
                 assert!(!cmds.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn topbar_emits_sheet_backing_when_ink_to_desk_contrast_is_low() {
+        let vm = crate::snapshot::test_fixture_vm();
+        let bar = Rect::new(0.0, 0.0, 1440.0, TOPBAR_H);
+        let layout = layout_topbar(bar);
+        let mut te = TextEngine::bundled_only();
+        let ws = Workspace::default();
+        let input = InputState::new();
+
+        // Even if craft.topbar_needs_backing is false, Tide palette's dark desk (#092734) vs dark ink (#12232A)
+        // must still emit the pal.sheet backing in defense-in-depth.
+        let mut craft = ThemeCraft::for_theme(ThemeId::Day);
+        craft.topbar_needs_backing = false;
+        let tide_pal = ThemeId::Tide.palette();
+        let mut cmds = Vec::new();
+        let mut ctx = PaintCtx::with_palette(ThemeId::Tide, tide_pal, &craft, &mut te, &mut cmds);
+        paint_topbar_with_auto_mode(&mut ctx, bar, &layout, &vm, &ws, &input, TopBarAutoMode::Read);
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::RoundedRect { rect, fill, .. }
+                    if (rect.width - (bar.width - 8.0)).abs() < 0.01 && *fill == tide_pal.sheet
+            )),
+            "low ink-on-desk contrast must trigger topbar sheet backing"
+        );
+
+        // Built-in Day has high ink-on-desk contrast and must NOT emit extra backing.
+        let day_pal = ThemeId::Day.palette();
+        let mut day_cmds = Vec::new();
+        let mut day_ctx =
+            PaintCtx::with_palette(ThemeId::Day, day_pal, &craft, &mut te, &mut day_cmds);
+        paint_topbar_with_auto_mode(
+            &mut day_ctx,
+            bar,
+            &layout,
+            &vm,
+            &ws,
+            &input,
+            TopBarAutoMode::Read,
+        );
+        assert!(
+            !day_cmds.iter().any(|c| matches!(
+                c,
+                Command::RoundedRect { rect, fill, .. }
+                    if (rect.width - (bar.width - 8.0)).abs() < 0.01 && *fill == day_pal.sheet
+            )),
+            "high-contrast Day desk must not emit extra topbar backing"
+        );
     }
 }

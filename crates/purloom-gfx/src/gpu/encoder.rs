@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use crate::{
-    Backdrop, Color, Command, HighFreqOverlay, ImageFilter, OverlayScene, Point, Rect,
+    Backdrop, Color, Command, HighFreqOverlay, ImageFilter, ImageFit, OverlayScene, Point, Rect,
     RetainedLayer, Scene,
 };
 
@@ -9,8 +9,9 @@ use super::atlas::GpuAtlas;
 use super::ir::{
     color_to_array, rect_to_dev, AtlasQuadInstance, PathVertex, SdfQuadInstance,
     ATLAS_MODE_R8_GLYPH, ATLAS_MODE_R8_TILE, ATLAS_MODE_RGBA_LINEAR, ATLAS_MODE_RGBA_NEAREST,
-    SDF_KIND_BACKDROP, SDF_KIND_BRUSHED_METAL, SDF_KIND_CERAMIC_CAP, SDF_KIND_CIRCLE_ARC,
-    SDF_KIND_FILL, SDF_KIND_INNER_SHADOW, SDF_KIND_LINE, SDF_KIND_OUTER_SHADOW,
+    ATLAS_MODE_RGBA_TILE, SDF_KIND_BACKDROP, SDF_KIND_BRUSHED_METAL, SDF_KIND_CERAMIC_CAP,
+    SDF_KIND_CIRCLE_ARC, SDF_KIND_CLIP_SAND, SDF_KIND_CLIP_SEAGLASS, SDF_KIND_FILL,
+    SDF_KIND_INNER_SHADOW, SDF_KIND_LINE, SDF_KIND_OUTER_SHADOW,
 };
 use super::tess::{PathTessellator, TessClip};
 
@@ -26,6 +27,7 @@ pub enum GpuOp {
     AtlasQuads {
         range: Range<u32>,
         scissor: [u32; 4],
+        backdrop_slot: Option<usize>,
     },
     Paths {
         range: Range<u32>,
@@ -89,7 +91,12 @@ impl EncodedPass {
         });
     }
 
-    fn push_atlas(&mut self, inst: AtlasQuadInstance, scissor: [u32; 4]) {
+    fn push_atlas(
+        &mut self,
+        inst: AtlasQuadInstance,
+        scissor: [u32; 4],
+        backdrop_slot: Option<usize>,
+    ) {
         if scissor[2] == 0 || scissor[3] == 0 {
             return;
         }
@@ -98,9 +105,10 @@ impl EncodedPass {
         if let Some(GpuOp::AtlasQuads {
             range,
             scissor: prev_sc,
+            backdrop_slot: prev_slot,
         }) = self.ops.last_mut()
         {
-            if *prev_sc == scissor && range.end == idx {
+            if *prev_sc == scissor && *prev_slot == backdrop_slot && range.end == idx {
                 range.end = idx + 1;
                 return;
             }
@@ -108,6 +116,7 @@ impl EncodedPass {
         self.ops.push(GpuOp::AtlasQuads {
             range: idx..(idx + 1),
             scissor,
+            backdrop_slot,
         });
     }
 
@@ -141,6 +150,7 @@ pub struct SceneEncoder<'a> {
     opacity_stack: Vec<f32>,
     opacity_floor: usize,
     current_opacity: f32,
+    device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
     atlas: &'a mut GpuAtlas,
     tess: &'a mut PathTessellator,
@@ -148,10 +158,12 @@ pub struct SceneEncoder<'a> {
 }
 
 impl<'a> SceneEncoder<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         viewport: (u32, u32),
         scale: f32,
         backdrop_blur_enabled: bool,
+        device: &'a wgpu::Device,
         queue: &'a wgpu::Queue,
         atlas: &'a mut GpuAtlas,
         tess: &'a mut PathTessellator,
@@ -170,6 +182,7 @@ impl<'a> SceneEncoder<'a> {
             opacity_stack: Vec::new(),
             opacity_floor: 0,
             current_opacity: 1.0,
+            device,
             queue,
             atlas,
             tess,
@@ -482,6 +495,36 @@ impl<'a> SceneEncoder<'a> {
                 *gloss,
                 *warmth,
             ),
+            Command::ClipSandHeader {
+                rect,
+                radii,
+                base_sand,
+                track_color,
+                grain_strength,
+                shoreline_foam,
+            } => self.encode_clip_sand_header(
+                *rect,
+                *radii,
+                *base_sand,
+                *track_color,
+                *grain_strength,
+                *shoreline_foam,
+            ),
+            Command::ClipSeaGlassBody {
+                rect,
+                radii,
+                track_color,
+                glass_tint,
+                body_opacity,
+                rim_alpha,
+            } => self.encode_clip_seaglass_body(
+                *rect,
+                *radii,
+                *track_color,
+                *glass_tint,
+                *body_opacity,
+                *rim_alpha,
+            ),
             Command::Mask { x, y, mask, color } => {
                 let c = self.apply_opacity(*color);
                 if c.a <= 0.001 {
@@ -503,6 +546,7 @@ impl<'a> SceneEncoder<'a> {
                             color: color_to_array(c),
                         },
                         scissor,
+                        None,
                     );
                 }
             }
@@ -527,6 +571,7 @@ impl<'a> SceneEncoder<'a> {
                             color: color_to_array(c),
                         },
                         scissor,
+                        None,
                     );
                 }
             }
@@ -538,12 +583,30 @@ impl<'a> SceneEncoder<'a> {
                 if rect.is_empty() {
                     return;
                 }
-                if let Some(uv_rect) = self.atlas.resolve_bitmap(self.queue, image) {
+                let mode = match filter {
+                    ImageFilter::Bilinear => ATLAS_MODE_RGBA_LINEAR,
+                    ImageFilter::Nearest => ATLAS_MODE_RGBA_NEAREST,
+                };
+                if GpuAtlas::should_use_dedicated_backdrop(image, false) {
+                    if let Some(slot) = self
+                        .atlas
+                        .resolve_backdrop_texture(self.device, self.queue, image, false)
+                    {
+                        let (clip_rect, clip_radius) = self.current_rounded_clip();
+                        self.out.push_atlas(
+                            AtlasQuadInstance {
+                                bounds: rect_to_dev(*rect, self.scale),
+                                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                                clip_rect,
+                                params: [clip_radius, mode, 0.0, 0.0],
+                                color: [1.0, 1.0, 1.0, self.current_opacity],
+                            },
+                            scissor,
+                            Some(slot),
+                        );
+                    }
+                } else if let Some(uv_rect) = self.atlas.resolve_bitmap(self.queue, image) {
                     let (clip_rect, clip_radius) = self.current_rounded_clip();
-                    let mode = match filter {
-                        ImageFilter::Bilinear => ATLAS_MODE_RGBA_LINEAR,
-                        ImageFilter::Nearest => ATLAS_MODE_RGBA_NEAREST,
-                    };
                     self.out.push_atlas(
                         AtlasQuadInstance {
                             bounds: rect_to_dev(*rect, self.scale),
@@ -553,8 +616,18 @@ impl<'a> SceneEncoder<'a> {
                             color: [1.0, 1.0, 1.0, self.current_opacity],
                         },
                         scissor,
+                        None,
                     );
                 }
+            }
+            Command::ImageStyled {
+                rect,
+                image,
+                fit,
+                radii,
+                tint,
+            } => {
+                self.encode_image_styled(*rect, image, *fit, *radii, *tint, scissor);
             }
             Command::Line {
                 from,
@@ -1155,6 +1228,216 @@ impl<'a> SceneEncoder<'a> {
                 color_a: color_to_array(b_col),
                 color_b: color_to_array(hi_col),
                 aux: [rl_packed[0], rl_packed[1], rs_packed[0], rs_packed[1]],
+            },
+            self.current_scissor(),
+        );
+    }
+
+    fn encode_image_styled(
+        &mut self,
+        rect: Rect,
+        image: &std::sync::Arc<crate::Bitmap>,
+        fit: ImageFit,
+        radii: [f32; 4],
+        tint: Color,
+        scissor: [u32; 4],
+    ) {
+        let effective_tint = self.apply_opacity(tint);
+        if rect.is_empty() || effective_tint.a <= 0.001 {
+            return;
+        }
+        let dev = rect_to_dev(rect, self.scale);
+        if dev[2] <= 0.0 || dev[3] <= 0.0 {
+            return;
+        }
+        let img_w = image.width().max(1) as f32;
+        let img_h = image.height().max(1) as f32;
+        let is_tile = matches!(fit, ImageFit::Tile { .. });
+
+        let (draw_bounds, sub_uv, mode, tile_w, tile_h) = match fit {
+            ImageFit::Stretch => (dev, [0.0, 0.0, 1.0, 1.0], ATLAS_MODE_RGBA_LINEAR, 0.0, 0.0),
+            ImageFit::Contain => {
+                let s = (dev[2] / img_w).min(dev[3] / img_h);
+                let dw = (img_w * s).max(1.0);
+                let dh = (img_h * s).max(1.0);
+                let dx = dev[0] + (dev[2] - dw) * 0.5;
+                let dy = dev[1] + (dev[3] - dh) * 0.5;
+                (
+                    [dx, dy, dw, dh],
+                    [0.0, 0.0, 1.0, 1.0],
+                    ATLAS_MODE_RGBA_LINEAR,
+                    0.0,
+                    0.0,
+                )
+            }
+            ImageFit::Cover => {
+                let img_aspect = img_w / img_h;
+                let rect_aspect = dev[2] / dev[3];
+                let sub = if img_aspect > rect_aspect {
+                    let uw = (rect_aspect / img_aspect).clamp(0.001, 1.0);
+                    [(1.0 - uw) * 0.5, 0.0, uw, 1.0]
+                } else {
+                    let vh = (img_aspect / rect_aspect).clamp(0.001, 1.0);
+                    [0.0, (1.0 - vh) * 0.5, 1.0, vh]
+                };
+                (dev, sub, ATLAS_MODE_RGBA_LINEAR, 0.0, 0.0)
+            }
+            ImageFit::Tile { tile_w, tile_h } => {
+                let tw = (if tile_w.is_finite() && tile_w > 0.0 {
+                    tile_w
+                } else {
+                    img_w
+                }) * self.scale;
+                let th = (if tile_h.is_finite() && tile_h > 0.0 {
+                    tile_h
+                } else {
+                    img_h
+                }) * self.scale;
+                (
+                    dev,
+                    [0.0, 0.0, 1.0, 1.0],
+                    ATLAS_MODE_RGBA_TILE,
+                    tw.max(1.0),
+                    th.max(1.0),
+                )
+            }
+        };
+
+        let (base_clip_rect, base_clip_radius) = self.current_rounded_clip();
+        let max_r = radii
+            .iter()
+            .copied()
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .fold(0.0_f32, f32::max)
+            * self.scale;
+        let (clip_rect, clip_radius) = if base_clip_radius <= 0.0 && max_r > 0.0 {
+            (dev, max_r)
+        } else {
+            (base_clip_rect, base_clip_radius)
+        };
+
+        let use_dedicated = GpuAtlas::should_use_dedicated_backdrop(image, is_tile);
+        let (uv_rect, backdrop_slot) = if use_dedicated {
+            let Some(slot) =
+                self.atlas
+                    .resolve_backdrop_texture(self.device, self.queue, image, is_tile)
+            else {
+                return;
+            };
+            (sub_uv, Some(slot))
+        } else {
+            let Some(atlas_uv) = self.atlas.resolve_bitmap(self.queue, image) else {
+                return;
+            };
+            let mapped = [
+                atlas_uv[0] + sub_uv[0] * atlas_uv[2],
+                atlas_uv[1] + sub_uv[1] * atlas_uv[3],
+                sub_uv[2] * atlas_uv[2],
+                sub_uv[3] * atlas_uv[3],
+            ];
+            (mapped, None)
+        };
+
+        self.out.push_atlas(
+            AtlasQuadInstance {
+                bounds: draw_bounds,
+                uv_rect,
+                clip_rect,
+                params: [clip_radius, mode, tile_w, tile_h],
+                color: color_to_array(effective_tint),
+            },
+            scissor,
+            backdrop_slot,
+        );
+    }
+
+    fn encode_clip_sand_header(
+        &mut self,
+        rect: Rect,
+        radii: [f32; 4],
+        base_sand: Color,
+        track_color: Color,
+        grain_strength: f32,
+        shoreline_foam: f32,
+    ) {
+        let sand_col = self.apply_opacity(base_sand);
+        if rect.is_empty() || !sand_col.a.is_finite() || sand_col.a <= 0.001 {
+            return;
+        }
+        let dev = rect_to_dev(rect, self.scale);
+        let r4 = [
+            radii[0].max(0.0) * self.scale,
+            radii[1].max(0.0) * self.scale,
+            radii[2].max(0.0) * self.scale,
+            radii[3].max(0.0) * self.scale,
+        ];
+        let (clip_rect, clip_radius) = self.current_rounded_clip();
+        let gs = if grain_strength.is_finite() {
+            grain_strength.clamp(0.0, 2.0)
+        } else {
+            0.85
+        };
+        let foam = if shoreline_foam.is_finite() {
+            shoreline_foam.clamp(0.0, 2.0)
+        } else {
+            0.85
+        };
+        self.out.push_sdf(
+            SdfQuadInstance {
+                bounds: expand_aa(dev, 1.0),
+                shape_rect: dev,
+                radii: r4,
+                clip_rect,
+                params: [clip_radius, gs, foam, SDF_KIND_CLIP_SAND],
+                color_a: color_to_array(sand_col),
+                color_b: color_to_array(track_color),
+                aux: [self.scale, 0.0, 0.0, 0.0],
+            },
+            self.current_scissor(),
+        );
+    }
+
+    fn encode_clip_seaglass_body(
+        &mut self,
+        rect: Rect,
+        radii: [f32; 4],
+        track_color: Color,
+        glass_tint: Color,
+        body_opacity: f32,
+        rim_alpha: f32,
+    ) {
+        let t_col = self.apply_opacity(track_color);
+        if rect.is_empty() || !t_col.a.is_finite() || t_col.a <= 0.001 {
+            return;
+        }
+        let dev = rect_to_dev(rect, self.scale);
+        let r4 = [
+            radii[0].max(0.0) * self.scale,
+            radii[1].max(0.0) * self.scale,
+            radii[2].max(0.0) * self.scale,
+            radii[3].max(0.0) * self.scale,
+        ];
+        let (clip_rect, clip_radius) = self.current_rounded_clip();
+        let op = if body_opacity.is_finite() {
+            body_opacity.clamp(0.04, 0.75)
+        } else {
+            0.26
+        };
+        let rim = if rim_alpha.is_finite() {
+            rim_alpha.clamp(0.0, 1.5)
+        } else {
+            0.85
+        };
+        self.out.push_sdf(
+            SdfQuadInstance {
+                bounds: expand_aa(dev, 1.0),
+                shape_rect: dev,
+                radii: r4,
+                clip_rect,
+                params: [clip_radius, op, rim, SDF_KIND_CLIP_SEAGLASS],
+                color_a: color_to_array(t_col),
+                color_b: color_to_array(glass_tint),
+                aux: [self.scale, 0.0, 0.0, 0.0],
             },
             self.current_scissor(),
         );

@@ -74,7 +74,7 @@ pub fn draw_toggle_switch(
                 thumb,
                 thumb_r,
                 pal,
-                ctx.theme.is_dark(),
+                ctx.is_dark(),
                 alpha_mul,
                 ctx.cmds,
             );

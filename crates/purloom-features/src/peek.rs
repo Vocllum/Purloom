@@ -286,7 +286,7 @@ pub fn paint_peek(
     vm: &StudioViewModel,
     input: &InputState,
 ) {
-    let dark = ctx.theme.is_dark();
+    let dark = ctx.is_dark();
     let opts = FloatGlassOptions {
         radius: radius::FLOAT,
         border_color: dark.then_some(ctx.palette.line_strong),
@@ -318,7 +318,7 @@ fn paint_clip_peek(
     input: &InputState,
 ) {
     let pal = ctx.palette;
-    let secondary_ink = if ctx.theme.is_dark() {
+    let secondary_ink = if ctx.is_dark() {
         pal.sub
     } else {
         pal.muted

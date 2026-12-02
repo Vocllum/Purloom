@@ -49,7 +49,7 @@ pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
         None,
         &V2SnapshotOpts {
             theme: purloom_ui_core::ThemeId::Day,
-            custom_palette: None,
+            custom_theme: None,
             view: purloom_features::ViewMode::Arrange,
             peek: false,
             graph: false,
@@ -67,7 +67,7 @@ pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
 
 struct V2SnapshotOpts {
     theme: purloom_ui_core::ThemeId,
-    custom_palette: Option<(String, purloom_ui_core::Palette)>,
+    custom_theme: Option<purloom_ui_core::LoadedThemePack>,
     view: purloom_features::ViewMode,
     peek: bool,
     graph: bool,
@@ -555,8 +555,8 @@ fn write_v2_snapshot(
     // mid-lerp blend from the default Day theme.
     wb.workspace.reduced_motion = true;
     wb.set_theme(opts.theme);
-    if let Some((name, palette)) = &opts.custom_palette {
-        wb.set_custom_palette(Some((name.clone(), *palette)));
+    if let Some(pack) = &opts.custom_theme {
+        wb.set_theme_pack(Some(pack.clone()));
     }
     wb.set_view_mode(opts.view);
     if opts.view == purloom_features::ViewMode::Comp && wb.vm.comp_takes.is_empty() {
@@ -670,8 +670,10 @@ fn write_v2_snapshot(
             purloom_features::ViewMode::Edit => "edit",
             purloom_features::ViewMode::Comp => "comp",
         };
-        let theme_s: String = if let Some((name, _)) = &opts.custom_palette {
-            name.chars()
+        let theme_s: String = if let Some(pack) = &opts.custom_theme {
+            pack.pack
+                .id
+                .chars()
                 .map(|c| {
                     if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
                         c.to_ascii_lowercase()
@@ -712,7 +714,7 @@ pub fn snapshot_command(
     let mut use_gpu = false;
     let mut is_v2 = false;
     let mut theme = purloom_ui_core::ThemeId::Day;
-    let mut custom_palette: Option<(String, purloom_ui_core::Palette)> = None;
+    let mut custom_theme: Option<purloom_ui_core::LoadedThemePack> = None;
     let mut view = purloom_features::ViewMode::Arrange;
     let mut peek = false;
     let mut graph = false;
@@ -784,36 +786,26 @@ pub fn snapshot_command(
                 match raw.to_str().map(str::to_ascii_lowercase).as_deref() {
                     Some("day") => {
                         theme = purloom_ui_core::ThemeId::Day;
-                        custom_palette = None;
+                        custom_theme = None;
                     }
                     Some("night") => {
                         theme = purloom_ui_core::ThemeId::Night;
-                        custom_palette = None;
+                        custom_theme = None;
                     }
                     Some("meadow") => {
                         theme = purloom_ui_core::ThemeId::Meadow;
-                        custom_palette = None;
+                        custom_theme = None;
                     }
                     Some("tide") => {
                         theme = purloom_ui_core::ThemeId::Tide;
-                        custom_palette = None;
+                        custom_theme = None;
                     }
                     _ => {
                         let theme_path = Path::new(raw);
-                        match std::fs::read_to_string(theme_path)
-                            .map_err(|e| e.to_string())
-                            .and_then(|json| {
-                                purloom_ui_core::Palette::from_json_str(&json)
-                                    .map_err(|e| e.to_string())
-                            }) {
-                            Ok(pal) => {
-                                let name = theme_path
-                                    .file_stem()
-                                    .and_then(|s| s.to_str())
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("custom")
-                                    .to_owned();
-                                custom_palette = Some((name, pal));
+                        match purloom_ui_core::ThemeManifest::load_from_path(theme_path) {
+                            Ok(loaded) => {
+                                theme = loaded.effective_theme_id();
+                                custom_theme = Some(loaded);
                             }
                             Err(err) => {
                                 let _ = writeln!(
@@ -909,7 +901,7 @@ pub fn snapshot_command(
         project,
         &V2SnapshotOpts {
             theme,
-            custom_palette,
+            custom_theme,
             view,
             peek,
             graph,
@@ -1063,7 +1055,7 @@ mod tests {
             Some(&proj_dir),
             &V2SnapshotOpts {
                 theme: purloom_ui_core::ThemeId::Night,
-                custom_palette: None,
+                custom_theme: None,
                 view: purloom_features::ViewMode::Arrange,
                 peek: false,
                 graph: false,
@@ -1082,5 +1074,83 @@ mod tests {
         assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
         let disk_after = std::fs::read(proj_dir.join("project.purloom")).expect("re-read project");
         assert_eq!(disk_before, disk_after);
+    }
+
+    #[test]
+    fn snapshot_cli_dark_themepack_matches_builtin_night() {
+        let scratch = TestScratch::new("cli-dark-pack");
+        let proj_dir = scratch.0.join("sample");
+        crate::sample::write_sample_project(&proj_dir).expect("write sample project");
+
+        let pack_path = scratch.0.join("dark_night.json");
+        std::fs::write(
+            &pack_path,
+            r#"{
+  "schema_version": 1,
+  "id": "dark_night",
+  "name": "Night",
+  "base_preset": "Night",
+  "craft_params": { "warmth": -0.20 },
+  "backdrop": {
+    "kind": "shader",
+    "shader": "night_moonlit"
+  }
+}"#,
+        )
+        .expect("write dark pack");
+
+        let png_night = scratch.0.join("night.png");
+        let png_pack = scratch.0.join("pack.png");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        let rc_night = snapshot_command(
+            &[
+                png_night.to_str().unwrap(),
+                "--project",
+                proj_dir.to_str().unwrap(),
+                "--v2",
+                "--cpu",
+                "--theme",
+                "night",
+                "--view",
+                "arrange",
+                "--width",
+                "800",
+                "--height",
+                "500",
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(rc_night, 0, "night snapshot stderr: {}", String::from_utf8_lossy(&err));
+
+        let rc_pack = snapshot_command(
+            &[
+                png_pack.to_str().unwrap(),
+                "--project",
+                proj_dir.to_str().unwrap(),
+                "--v2",
+                "--cpu",
+                "--theme",
+                pack_path.to_str().unwrap(),
+                "--view",
+                "arrange",
+                "--width",
+                "800",
+                "--height",
+                "500",
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(rc_pack, 0, "pack snapshot stderr: {}", String::from_utf8_lossy(&err));
+
+        let bytes_night = std::fs::read(&png_night).expect("read night.png");
+        let bytes_pack = std::fs::read(&png_pack).expect("read pack.png");
+        assert_eq!(
+            bytes_night, bytes_pack,
+            "CLI --theme dark_night.json must produce identical pixels to --theme night"
+        );
     }
 }

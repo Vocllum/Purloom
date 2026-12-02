@@ -10,11 +10,14 @@ pub const SDF_KIND_BACKDROP: f32 = 4.0;
 pub const SDF_KIND_LINE: f32 = 5.0;
 pub const SDF_KIND_BRUSHED_METAL: f32 = 6.0;
 pub const SDF_KIND_CERAMIC_CAP: f32 = 7.0;
+pub const SDF_KIND_CLIP_SAND: f32 = 8.0;
+pub const SDF_KIND_CLIP_SEAGLASS: f32 = 9.0;
 
 pub const ATLAS_MODE_R8_GLYPH: f32 = 0.0;
 pub const ATLAS_MODE_R8_TILE: f32 = 1.0;
 pub const ATLAS_MODE_RGBA_LINEAR: f32 = 2.0;
 pub const ATLAS_MODE_RGBA_NEAREST: f32 = 3.0;
+pub const ATLAS_MODE_RGBA_TILE: f32 = 4.0;
 
 /// Per-frame GPU timing and draw statistics recorded by `GpuRenderer`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

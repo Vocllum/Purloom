@@ -16,8 +16,8 @@ use purloom_ui_core::{
     paper_grain_mask, place_popover, radius, space, springs, type_scale, AmbientClock,
     AmbientMode, AnimKey, ClayBudget, ClipHue, CursorIcon, Dismiss, HitRegion, HitStack,
     InputEvent, InputState, Key, LayoutTree, OverlayEntry, OverlayId, OverlayStack, Palette,
-    PeekState, PeekTarget, Sense, Side, SpringClock, TextAlign, TextEngine, ThemeCraft, ThemeId,
-    TransportMood, UiEvent, WidgetId, Workspace, WorkspaceMsg, ZLayer,
+    PeekState, PeekTarget, Sense, Side, SpringClock, TextAlign, TextEngine, ThemeId, TransportMood,
+    UiEvent, WidgetId, Workspace, WorkspaceMsg, ZLayer,
 };
 use purloom_widgets::{
     clip_picker_palette, draw_color_picker_popover, draw_float_glass, draw_icon, draw_pill_button,
@@ -536,6 +536,17 @@ impl V2Workbench {
 
     pub fn set_custom_palette(&mut self, custom: Option<(String, Palette)>) {
         self.workspace.update(WorkspaceMsg::SetCustomPalette(custom));
+        self.last_theme = self.workspace.theme;
+        self.theme_epoch = self.theme_epoch.wrapping_add(1);
+        self.theme_from = None;
+        self.last_palette = self.workspace.active_palette();
+        self.springs.set(ANIM_THEME_LERP, 1.0);
+    }
+
+    pub fn set_theme_pack(&mut self, pack: Option<purloom_ui_core::LoadedThemePack>) {
+        self.workspace
+            .update(WorkspaceMsg::SetThemePack(pack.map(Box::new)));
+        self.last_theme = self.workspace.theme;
         self.theme_epoch = self.theme_epoch.wrapping_add(1);
         self.theme_from = None;
         self.last_palette = self.workspace.active_palette();
@@ -553,7 +564,7 @@ impl V2Workbench {
         self.theme_epoch = self.theme_epoch.wrapping_add(1);
         if self.workspace.reduced_motion {
             self.theme_from = None;
-            self.last_palette = *theme.palette();
+            self.last_palette = self.workspace.active_palette();
             self.springs.set(ANIM_THEME_LERP, 1.0);
         } else {
             self.theme_from = Some(self.last_palette);
@@ -1127,22 +1138,7 @@ impl V2Workbench {
         };
         self.last_palette = effective_pal;
 
-        let base_craft = if self.workspace.custom_palette.is_some()
-            && self
-                .workspace
-                .active_theme_name()
-                .to_ascii_lowercase()
-                .contains("alumin")
-        {
-            ThemeCraft::anodized_aluminum(target_pal.select.with_alpha(0.28))
-        } else {
-            ThemeCraft::for_theme(theme)
-        };
-        let craft = match self.workspace.craft_override {
-            Some(override_craft) => base_craft.with_control_craft(override_craft),
-            None => base_craft,
-        }
-        .with_reduce_transparency(self.workspace.reduce_transparency);
+        let craft = self.workspace.active_craft();
         let backdrop_time_sec = self.ambient.advance_with_mode(
             &craft,
             self.workspace.ambient_mode,
@@ -1155,14 +1151,20 @@ impl V2Workbench {
         self.clay_budget.reset();
 
         let mut cmds = Vec::with_capacity(2048);
+        let backdrop_img = self
+            .workspace
+            .custom_backdrop_image
+            .as_ref()
+            .map(|img| (&img.bitmap, img.fit, img.tint, img.grain));
         // Pin desk backdrop shader time to 0.0 inside static Scene commands so GPU static caches
         // stay hot while `FrameScene.backdrop_time_sec` drives live ocean wave animation.
-        cmds.extend(craft.desk_commands_with_mode(
+        cmds.extend(craft.desk_commands_with_image(
             win,
             &effective_pal,
             0.0,
             self.workspace.ambient_mode,
             Some(&self.grain),
+            backdrop_img,
         ));
 
         let mut overlay = HighFreqOverlay::default();
@@ -2306,6 +2308,7 @@ struct ShellDialogLayout {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum ActiveDialogLayout {
     Settings(crate::dialogs_settings::SettingsModalLayout),
     CrashRecovery(crate::dialogs_settings::CrashRecoveryModalLayout),

@@ -24,7 +24,7 @@ pub(crate) fn draw_badge_pill(ctx: &mut PaintCtx<'_>, rect: Rect, label: &str, t
         return;
     }
     let pal = ctx.palette;
-    let fill_a = if ctx.theme.is_dark() { 0.22 } else { 0.14 };
+    let fill_a = if ctx.is_dark() { 0.22 } else { 0.14 };
     ctx.cmds.push(Command::RoundedRect {
         rect,
         radii: [radius::CHIP; 4],
@@ -32,7 +32,7 @@ pub(crate) fn draw_badge_pill(ctx: &mut PaintCtx<'_>, rect: Rect, label: &str, t
         border_width: 0.0,
         border_color: Color::TRANSPARENT,
     });
-    let fg = tint.mix(pal.ink, if ctx.theme.is_dark() { 0.42 } else { 0.28 });
+    let fg = tint.mix(pal.ink, if ctx.is_dark() { 0.42 } else { 0.28 });
     ctx.text.draw_label(
         label,
         &type_scale::CAPTION_10,
@@ -52,7 +52,7 @@ pub(crate) fn draw_mixed_striping(ctx: &mut PaintCtx<'_>, rect: Rect, r: f32) {
     let pal = ctx.palette;
     let hatch_col = pal
         .select
-        .with_alpha(if ctx.theme.is_dark() { 0.16 } else { 0.11 });
+        .with_alpha(if ctx.is_dark() { 0.16 } else { 0.11 });
     let dash_col = pal.select.with_alpha(0.58);
     let inner = rect.inflate(-1.0);
     ctx.cmds.push(Command::PushRoundedClip {
@@ -315,7 +315,7 @@ pub(crate) fn paint_histogram_section(
     let bin_gap = 2.0;
     let bin_w = ((plot_r.width - bin_gap * (HISTOGRAM_BINS as f32 - 1.0)) / HISTOGRAM_BINS as f32)
         .max(2.0);
-    let bar_alpha = if ctx.theme.is_dark() { 0.78 } else { 0.68 };
+    let bar_alpha = if ctx.is_dark() { 0.78 } else { 0.68 };
     let bar_col = track_color.with_alpha(bar_alpha);
     let cap_col = track_color.with_alpha(0.96);
     let floor_col = pal.line_strong.with_alpha(0.45);

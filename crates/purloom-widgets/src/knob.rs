@@ -417,7 +417,7 @@ pub fn draw_knob(
                 warmth: g.warmth,
             });
             if pressed {
-                emit_e1_pressed_inners(cap_rect, r, pal, ctx.theme.is_dark(), alpha_mul, ctx.cmds);
+                emit_e1_pressed_inners(cap_rect, r, pal, ctx.is_dark(), alpha_mul, ctx.cmds);
             }
         }
         ControlCraft::Letterpress => {

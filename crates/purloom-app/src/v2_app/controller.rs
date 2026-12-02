@@ -79,6 +79,14 @@ impl V2Controller {
             unsaved_choice: Choice::Discard,
         };
         controller.reconcile_vm_with_studio();
+        if !bundled_text {
+            let rt = std::mem::replace(
+                &mut controller.settings_runtime,
+                super::actions_settings::V2SettingsRuntime::in_memory(),
+            );
+            controller.apply_settings_profile_to_runtime(&rt);
+            controller.settings_runtime = rt;
+        }
         controller
     }
 

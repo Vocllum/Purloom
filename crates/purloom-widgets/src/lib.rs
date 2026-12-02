@@ -26,7 +26,9 @@ pub use button::{
     draw_transport_button, pill_ideal_width, MsrRects, MsrSlot, PillVariant, SegmentItem,
     TrackMsrState, TransportKind,
 };
-pub use clip::{draw_clip, draw_waveform_columns, ClipContent, ClipSpec, MiniMidiNote};
+pub use clip::{
+    best_header_text_color, draw_clip, draw_waveform_columns, ClipContent, ClipSpec, MiniMidiNote,
+};
 pub use curve::{
     draw_eq_curve, draw_osc_display, EqCurveSpec, FilterMode, OscDisplaySpec, OscWave,
 };
@@ -153,6 +155,10 @@ impl<'a> PaintCtx<'a> {
     pub fn with_reduce_transparency(mut self, reduce: bool) -> Self {
         self.reduce_transparency = reduce;
         self
+    }
+
+    pub fn is_dark(&self) -> bool {
+        self.palette.is_dark()
     }
 }
 
@@ -384,7 +390,7 @@ pub(crate) fn emit_e1_box(
                     border_width: bw,
                     border_color: soft_border,
                 });
-                emit_e1_pressed_inners(rect, radius, pal, ctx.theme.is_dark(), eff_alpha, ctx.cmds);
+                emit_e1_pressed_inners(rect, radius, pal, ctx.is_dark(), eff_alpha, ctx.cmds);
                 return;
             }
             if raised {
@@ -433,7 +439,7 @@ pub(crate) fn emit_e1_box(
                 border_color: crisp_border,
             });
             if pressed {
-                emit_e1_pressed_inners(rect, radius, pal, ctx.theme.is_dark(), eff_alpha, ctx.cmds);
+                emit_e1_pressed_inners(rect, radius, pal, ctx.is_dark(), eff_alpha, ctx.cmds);
             } else if raised {
                 ctx.cmds.push(Command::InnerShadow {
                     rect,
@@ -461,7 +467,7 @@ pub(crate) fn emit_e1_box(
                     border_width: frost_bw,
                     border_color: frost_border,
                 });
-                emit_e1_pressed_inners(rect, radius, pal, ctx.theme.is_dark(), eff_alpha, ctx.cmds);
+                emit_e1_pressed_inners(rect, radius, pal, ctx.is_dark(), eff_alpha, ctx.cmds);
                 return;
             }
             if raised {
@@ -533,7 +539,7 @@ pub(crate) fn emit_e1_box(
                         border_color: border,
                     });
                 }
-                emit_e1_pressed_inners(rect, radius, pal, ctx.theme.is_dark(), eff_alpha, ctx.cmds);
+                emit_e1_pressed_inners(rect, radius, pal, ctx.is_dark(), eff_alpha, ctx.cmds);
                 return;
             }
             if raised {

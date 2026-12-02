@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "id": "letterpress_cotton",
+  "name": "Letterpress Cotton",
+  "base_preset": "Day",
+  "control_craft": "letterpress",
+  "craft_params": {
+    "highlight_strength": 0.45,
+    "shadow_strength": 0.65,
+    "gloss_exponent": 8.0,
+    "warmth": 0.35,
+    "groove_depth": 1.25
+  },
+  "backdrop": {
+    "kind": "shader",
+    "shader": "day_paper",
+    "params": {
+      "primary": "#EDE5D6",
+      "secondary": "#E3D9C7",
+      "grain": 0.055
+    }
+  },
+  "clip_material": {
+    "header_style": "paper_wash",
+    "body_style": "ink_wash",
+    "header_opacity": 0.92,
+    "body_opacity": 0.15,
+    "sand_grain": 0.0,
+    "shoreline_foam": 0.0,
+    "glass_rim_alpha": 0.0
+  },
+  "sheet_material": {
+    "sheet_opacity": 1.0,
+    "sheet_blur_px": 0.0,
+    "corner_radius_scale": 0.85
+  },
+  "palette": {
+    "desk": "#ECE4D5",
+    "sheet": "#FAF6EE",
+    "sheet_2": "#F2ECE0",
+    "sheet_3": "#E8E0D1",
+    "canvas": "#FDFBF6",
+    "well": "#E8DFCF",
+    "raised": "#FFFCF7",
+    "line": "#D3C8B5",
+    "line_strong": "#B3A690",
+    "ink": "#1D1A15",
+    "sub": "#443E34",
+    "muted": "#5C5448",
+    "on_primary": "#FFFDF9",
+    "primary": "#9E4029",
+    "primary_soft": "#F2DCD3",
+    "select": "#225B78",
+    "play": "#2A241E",
+    "play_on": "#FDFBF6",
+    "run": "#38683A",
+    "playhead": "#8E6319",
+    "record": "#B43726",
+    "shade": "#241D1222",
+    "shade_2": "#241D1214",
+    "shade_3": "#241D120A",
+    "light": "#FFFCF5F0",
+    "footer_bg": "#F2ECE0",
+    "footer_icon": "#5C5448",
+    "footer_icon_on": "#1D1A15",
+    "footer_icon_on_bg": "#FFFCF7",
+    "control_track": "#B3A690"
+  }
+}

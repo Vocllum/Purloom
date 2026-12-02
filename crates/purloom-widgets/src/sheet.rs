@@ -92,24 +92,27 @@ pub fn draw_sheet(
     if rect.is_empty() {
         return;
     }
-    let fill = fill.unwrap_or(palette.sheet);
+    let sheet_alpha = craft.sheet_material.sheet_opacity.clamp(0.78, 1.0);
+    let r = (radius * craft.sheet_material.corner_radius_scale.clamp(0.0, 2.0)).max(0.0);
+    let raw_fill = fill.unwrap_or(palette.sheet);
+    let fill = raw_fill.with_alpha((raw_fill.a * sheet_alpha).clamp(0.0, 1.0));
     if craft.brushed.is_some() {
         let layers = Elevation::E2Sheet.layers(palette);
         for l in layers.iter().filter(|l| l.kind == ShadowKind::Drop) {
             cmds.push(Command::Shadow {
                 rect,
-                radius,
+                radius: r,
                 blur: l.blur,
                 spread: l.spread,
                 offset: l.offset,
                 color: l.color,
             });
         }
-        cmds.extend(craft.surface_commands(rect, radius, fill));
+        cmds.extend(craft.surface_commands(rect, r, fill));
         for l in layers.iter().filter(|l| l.kind == ShadowKind::Inner) {
             cmds.push(Command::InnerShadow {
                 rect,
-                radius,
+                radius: r,
                 blur: l.blur,
                 spread: l.spread,
                 offset: l.offset,
@@ -117,7 +120,7 @@ pub fn draw_sheet(
             });
         }
     } else {
-        Elevation::E2Sheet.emit(rect, radius, fill, palette, cmds);
+        Elevation::E2Sheet.emit(rect, r, fill, palette, cmds);
     }
 }
 

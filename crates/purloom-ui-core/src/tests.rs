@@ -447,3 +447,234 @@ fn control_craft_defaults_to_glaze_and_isolates_overrides() {
     assert!(ws.update(WorkspaceMsg::SetControlCraft(None)));
     assert_eq!(ws.craft_override, None);
 }
+
+#[test]
+fn theme_pack_validates_schema_floats_clamping_and_path_traversal() {
+    use crate::{
+        resolve_safe_pack_image_path, BackdropSpec, ClipBodyMaterial, ClipHeaderMaterial,
+        ThemeManifest, ThemePack, ThemePackError,
+    };
+
+    // 1. Legacy flat 30-token JSON remains 100% compatible via both Palette and ThemeManifest
+    let legacy_json = include_str!("../../purloom-app/tests/fixtures/themes/anodized_aluminum.json");
+    let pal = Palette::from_json_str(legacy_json).expect("Palette::from_json_str parses fixture");
+    let manifest = ThemeManifest::from_json_str(legacy_json).expect("ThemeManifest parses fixture");
+    assert_eq!(manifest.resolved_palette(), pal);
+
+    // 2. Reject schema_version != 1
+    let bad_ver = r#"{ "schema_version": 2, "id": "bad", "name": "Bad" }"#;
+    assert!(matches!(
+        ThemePack::from_json_str(bad_ver),
+        Err(ThemePackError::UnsupportedSchemaVersion(2))
+    ));
+    assert!(matches!(
+        ThemeManifest::from_json_str(bad_ver),
+        Err(ThemePackError::UnsupportedSchemaVersion(2))
+    ));
+
+    // 3. Reject empty id / path-separator id
+    let bad_id = r#"{ "schema_version": 1, "id": "../escape", "name": "Bad" }"#;
+    assert!(matches!(
+        ThemePack::from_json_str(bad_id),
+        Err(ThemePackError::InvalidField(_))
+    ));
+
+    // 4. Reject non-finite floats at boundary (not silently clamped)
+    let mut pack = ThemePack::from_json_str(
+        r#"{
+            "schema_version": 1,
+            "id": "ocean_custom",
+            "name": "Ocean Custom",
+            "base_preset": "Tide",
+            "control_craft": "glaze",
+            "craft_params": { "gloss_exponent": 128.0, "warmth": -5.0 },
+            "clip_material": { "header_style": "sand_grain", "body_style": "sea_glass", "body_opacity": 0.99 },
+            "sheet_material": { "sheet_opacity": 0.25, "corner_radius_scale": 5.0 }
+        }"#,
+    )
+    .expect("clamped valid ThemePack parses");
+    let pal = pack.resolved_palette();
+    let craft_params = pack.resolved_craft_params(&pal);
+    let clip_mat = pack.resolved_clip_material(&pal);
+    let sheet_mat = pack.resolved_sheet_material(&pal);
+    assert_eq!(craft_params.gloss_exponent, 64.0);
+    assert_eq!(craft_params.warmth, -1.0);
+    assert_eq!(clip_mat.header_style, ClipHeaderMaterial::SandGrain);
+    assert_eq!(clip_mat.body_style, ClipBodyMaterial::SeaGlass);
+    assert_eq!(clip_mat.body_opacity, 0.55);
+    assert_eq!(sheet_mat.sheet_opacity, 0.78);
+    assert_eq!(sheet_mat.corner_radius_scale, 2.0);
+
+    pack.craft_params.as_mut().unwrap().gloss_exponent = f32::NAN;
+    assert!(matches!(
+        pack.validate_and_sanitize(),
+        Err(ThemePackError::NonFiniteFloat(_))
+    ));
+
+    // 5. Reject .. traversal and absolute image paths
+    let traversal = r#"{
+        "schema_version": 1,
+        "id": "traversal",
+        "name": "Traversal",
+        "backdrop": { "kind": "image", "path": "../secret.png", "fit": "cover" }
+    }"#;
+    assert!(matches!(
+        ThemePack::from_json_str(traversal),
+        Err(ThemePackError::UnsafeImagePath(_))
+    ));
+    let abs_path = r#"{
+        "schema_version": 1,
+        "id": "abs",
+        "name": "Abs",
+        "backdrop": { "kind": "image", "path": "/etc/passwd", "fit": "cover" }
+    }"#;
+    assert!(matches!(
+        ThemePack::from_json_str(abs_path),
+        Err(ThemePackError::UnsafeImagePath(_))
+    ));
+
+    // 6. Verify symlink escape rejection on disk
+    let tmp_root = std::env::temp_dir().join(format!(
+        "purloom-themepack-test-{}",
+        std::process::id()
+    ));
+    let pack_dir = tmp_root.join("pack");
+    let outside_dir = tmp_root.join("outside");
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_file = outside_dir.join("leak.png");
+    std::fs::write(&outside_file, b"\x89PNG\r\n\x1a\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_file, pack_dir.join("escape.png")).unwrap();
+        assert!(matches!(
+            resolve_safe_pack_image_path(&pack_dir, "escape.png"),
+            Err(ThemePackError::UnsafeImagePath(_))
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let _ = BackdropSpec::Solid;
+}
+
+#[test]
+fn theme_pack_inherits_omitted_layers_from_base_preset_and_enforces_topbar_contrast_backing() {
+    use crate::{
+        BackdropShaderKind, BackdropSpec, ClipBodyMaterial, ClipHeaderMaterial, ThemeManifest,
+        ThemePack,
+    };
+
+    // 1. Minimal Tide ThemePack preserves TideOcean, SandGrain/SeaGlass, sheet_opacity 0.94, and topbar backing.
+    let tide_min_json = r#"{"schema_version": 1, "id": "tide_min", "name": "Tide Minimal", "base_preset": "Tide"}"#;
+    let tide_min = ThemePack::from_json_str(tide_min_json).expect("parse tide_min");
+    let tide_pal = tide_min.resolved_palette();
+    let tide_craft = tide_min.to_theme_craft(&tide_pal);
+    let tide_builtin = ThemeCraft::for_theme(ThemeId::Tide);
+    assert_eq!(tide_min.effective_theme_id(&tide_pal), ThemeId::Tide);
+    assert_eq!(tide_craft, tide_builtin);
+    assert_eq!(tide_craft.backdrop_variant, Some(BackdropShaderKind::TideOcean.variant_id()));
+    assert_eq!(tide_craft.clip_material.header_style, ClipHeaderMaterial::SandGrain);
+    assert_eq!(tide_craft.clip_material.body_style, ClipBodyMaterial::SeaGlass);
+    assert!(tide_craft.sheet_material.sheet_opacity < 0.99);
+    assert!(tide_craft.topbar_needs_backing);
+    assert!(matches!(
+        tide_min.resolved_backdrop(&tide_pal),
+        BackdropSpec::Shader { shader: BackdropShaderKind::TideOcean, .. }
+    ));
+
+    // Serialization round-trip preserves omitted fields as None without flattening to Solid/TintedFlat.
+    let round_trip_json = serde_json::to_string(&tide_min).expect("serialize tide_min");
+    let round_trip = ThemePack::from_json_str(&round_trip_json).expect("re-parse tide_min");
+    assert_eq!(round_trip, tide_min);
+    assert_eq!(round_trip.to_theme_craft(&tide_pal), tide_builtin);
+
+    // 2. Palette-override-only Tide ThemePack still inherits Tide materials and ocean backdrop.
+    let tide_pal_override = ThemePack::from_json_str(
+        r##"{"schema_version":1,"id":"tide_pal","name":"Tide Accent","base_preset":"Tide","palette":{"select":"#0C7D96","primary":"#B84D35"}}"##,
+    )
+    .expect("parse tide_pal");
+    let tp_pal = tide_pal_override.resolved_palette();
+    let tp_craft = tide_pal_override.to_theme_craft(&tp_pal);
+    assert_eq!(tp_craft.backdrop_variant, Some(BackdropShaderKind::TideOcean.variant_id()));
+    assert_eq!(tp_craft.clip_material, tide_builtin.clip_material);
+    assert_eq!(tp_craft.sheet_material, tide_builtin.sheet_material);
+    assert!(tp_craft.topbar_needs_backing);
+
+    // 3. Night, Meadow, and Day minimal packs inherit their exact ThemeCraft defaults.
+    for (preset, id) in [
+        ("Night", ThemeId::Night),
+        ("Meadow", ThemeId::Meadow),
+        ("Day", ThemeId::Day),
+    ] {
+        let json = format!(
+            r#"{{"schema_version":1,"id":"min_{id:?}","name":"Min {preset}","base_preset":"{preset}"}}"#
+        );
+        let pack = ThemePack::from_json_str(&json).expect("parse minimal preset pack");
+        let pal = pack.resolved_palette();
+        let craft = pack.to_theme_craft(&pal);
+        assert_eq!(
+            craft,
+            ThemeCraft::for_theme(id),
+            "{preset} minimal pack must match ThemeCraft::for_theme({id:?})"
+        );
+        assert!(
+            !craft.topbar_needs_backing,
+            "{preset} built-in desk clears contrast gate without forced topbar backing"
+        );
+    }
+
+    // 4. Solid backdrop + sheet_opacity 1.0 with dark desk (#092734) and light sheet/ink (#12232A) triggers topbar_needs_backing.
+    let mismatched_solid = ThemePack::from_json_str(
+        r##"{
+            "schema_version": 1,
+            "id": "solid_dark_desk_light_ink",
+            "name": "Solid Mismatched Desk",
+            "base_preset": "Day",
+            "backdrop": { "kind": "solid" },
+            "sheet_material": { "sheet_opacity": 1.0 },
+            "palette": {
+                "desk": "#092734",
+                "sheet": "#EDF5F6",
+                "ink": "#12232A",
+                "sub": "#324A53"
+            }
+        }"##,
+    )
+    .expect("parse mismatched solid pack");
+    let ms_pal = mismatched_solid.resolved_palette();
+    let ms_craft = mismatched_solid.to_theme_craft(&ms_pal);
+    assert_eq!(ms_craft.backdrop_variant, None);
+    assert_eq!(ms_craft.sheet_material.sheet_opacity, 1.0);
+    assert!(
+        ms_craft.topbar_needs_backing,
+        "low ink-on-desk contrast must enable topbar_needs_backing even with solid backdrop & opaque sheets"
+    );
+
+    // 5. Existing fixture packs: Letterpress/Anodized keep topbar_needs_backing=false; Frost keeps true.
+    for (json, expected_backing) in [
+        (
+            include_str!("../../purloom-app/tests/fixtures/themes/letterpress_cotton.json"),
+            false,
+        ),
+        (
+            include_str!("../../purloom-app/tests/fixtures/themes/anodized_aluminum.json"),
+            false,
+        ),
+        (
+            include_str!("../../purloom-app/tests/fixtures/themes/frost_glass.json"),
+            true,
+        ),
+    ] {
+        let ThemeManifest::Pack(p) = ThemeManifest::from_json_str(json).expect("parse fixture")
+        else {
+            panic!("expected Pack manifest");
+        };
+        let pal = p.resolved_palette();
+        assert_eq!(
+            p.to_theme_craft(&pal).topbar_needs_backing,
+            expected_backing,
+            "unexpected topbar_needs_backing for fixture {}",
+            p.id
+        );
+    }
+}

@@ -963,6 +963,25 @@ fn assert_all_alphas_le(cmds: &[Command], max_alpha: f32, context: &str) {
                 check(primary.a, "BackdropShader.primary");
                 check(secondary.a, "BackdropShader.secondary");
             }
+            Command::ClipSandHeader {
+                base_sand,
+                track_color,
+                ..
+            } => {
+                check(base_sand.a, "ClipSandHeader.base_sand");
+                check(track_color.a, "ClipSandHeader.track_color");
+            }
+            Command::ClipSeaGlassBody {
+                track_color,
+                glass_tint,
+                body_opacity,
+                ..
+            } => {
+                check(track_color.a, "ClipSeaGlassBody.track_color");
+                check(glass_tint.a, "ClipSeaGlassBody.glass_tint");
+                check(*body_opacity, "ClipSeaGlassBody.body_opacity");
+            }
+            Command::ImageStyled { tint, .. } => check(tint.a, "ImageStyled.tint"),
             Command::PushLayer { opacity, .. } => check(*opacity, "PushLayer.opacity"),
             Command::PushClip(_)
             | Command::PopClip
@@ -1794,4 +1813,73 @@ fn glaze_dark_and_saturated_buttons_preserve_rendered_contrast_on_gpu_and_cpu() 
             }
         }
     }
+}
+
+#[test]
+fn tide_sand_header_contrast_passes_aa_across_all_16_hues_and_renders_seaglass() {
+    use purloom_ui_core::{ClipBodyMaterial, ClipHeaderMaterial, ClipMaterialSpec};
+
+    let theme = ThemeId::Tide;
+    let pal = theme.palette();
+    let craft = ThemeCraft::for_theme(theme);
+    assert_eq!(craft.clip_material.header_style, ClipHeaderMaterial::SandGrain);
+    assert_eq!(craft.clip_material.body_style, ClipBodyMaterial::SeaGlass);
+
+    let sand_base = craft
+        .clip_material
+        .sand_tint
+        .unwrap_or(Color::rgb(0xE6, 0xD4, 0xAE));
+    for hue in ClipHue::ALL {
+        let track_col = hue.color(theme);
+        let blended = sand_base.mix(track_col, 0.28);
+        let fg = crate::best_header_text_color(
+            blended,
+            pal.canvas,
+            craft.clip_material.header_opacity,
+        );
+        let a = craft.clip_material.header_opacity;
+        let composited = pal.canvas.mix(blended, a);
+        let fg_px = [
+            (fg.r * 255.0).round() as u8,
+            (fg.g * 255.0).round() as u8,
+            (fg.b * 255.0).round() as u8,
+            255,
+        ];
+        let bg_px = [
+            (composited.r * 255.0).round() as u8,
+            (composited.g * 255.0).round() as u8,
+            (composited.b * 255.0).round() as u8,
+            255,
+        ];
+        let cr = wcag_contrast_rgba(bg_px, fg_px);
+        assert!(
+            cr >= 4.5,
+            "Tide sand header contrast for {hue:?} failed AA: {cr:.2}:1 < 4.5:1"
+        );
+    }
+
+    let mut text = make_text();
+    let mut cmds = Vec::new();
+    let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+    let peaks = [(-0.2, 0.3), (-0.8, 0.9), (-0.4, 0.5), (-0.1, 0.2)];
+    let spec = ClipSpec::new("Tide Wave", ClipHue::Teal.color(theme), ClipContent::AudioWaveform(&peaks));
+    draw_clip(&mut ctx, Rect::new(0.0, 0.0, 180.0, 56.0), &spec);
+    assert!(cmds.iter().any(|c| matches!(c, Command::ClipSandHeader { .. })));
+    assert!(cmds.iter().any(|c| matches!(c, Command::ClipSeaGlassBody { .. })));
+
+    // Verify Letterpress & Frost clip materials emit their distinct styles
+    let mut lp_craft = ThemeCraft::for_theme(ThemeId::Day);
+    lp_craft.clip_material = ClipMaterialSpec::LETTERPRESS;
+    let mut lp_cmds = Vec::new();
+    let mut lp_ctx = PaintCtx::new(ThemeId::Day, &lp_craft, &mut text, &mut lp_cmds);
+    draw_clip(&mut lp_ctx, Rect::new(0.0, 0.0, 180.0, 56.0), &spec);
+    assert!(!lp_cmds.iter().any(|c| matches!(c, Command::ClipSandHeader { .. })));
+    assert!(lp_cmds.iter().any(|c| matches!(c, Command::Line { .. })));
+
+    let mut fr_craft = ThemeCraft::for_theme(ThemeId::Day);
+    fr_craft.clip_material = ClipMaterialSpec::FROST;
+    let mut fr_cmds = Vec::new();
+    let mut fr_ctx = PaintCtx::new(ThemeId::Day, &fr_craft, &mut text, &mut fr_cmds);
+    draw_clip(&mut fr_ctx, Rect::new(0.0, 0.0, 180.0, 56.0), &spec);
+    assert!(fr_cmds.iter().any(|c| matches!(c, Command::ClipSeaGlassBody { .. })));
 }

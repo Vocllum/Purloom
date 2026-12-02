@@ -911,6 +911,54 @@ fn verify_scene_finite_and_non_empty(scene: &Scene, context: &str, failures: &mu
                     && gloss.is_finite()
                     && warmth.is_finite()
             }
+            Command::ImageStyled {
+                rect,
+                fit,
+                radii,
+                tint,
+                ..
+            } => {
+                let fit_ok = match fit {
+                    purloom_gfx::ImageFit::Tile { tile_w, tile_h } => {
+                        tile_w.is_finite() && tile_h.is_finite()
+                    }
+                    _ => true,
+                };
+                check_rect_finite(*rect)
+                    && fit_ok
+                    && radii.iter().all(|r| r.is_finite())
+                    && check_color_finite(*tint)
+            }
+            Command::ClipSandHeader {
+                rect,
+                radii,
+                base_sand,
+                track_color,
+                grain_strength,
+                shoreline_foam,
+            } => {
+                check_rect_finite(*rect)
+                    && radii.iter().all(|r| r.is_finite())
+                    && check_color_finite(*base_sand)
+                    && check_color_finite(*track_color)
+                    && grain_strength.is_finite()
+                    && shoreline_foam.is_finite()
+            }
+            Command::ClipSeaGlassBody {
+                rect,
+                radii,
+                track_color,
+                glass_tint,
+                body_opacity,
+                rim_alpha,
+            } => {
+                check_rect_finite(*rect)
+                    && radii.iter().all(|r| r.is_finite())
+                    && check_color_finite(*track_color)
+                    && check_color_finite(*glass_tint)
+                    && body_opacity.is_finite()
+                    && rim_alpha.is_finite()
+            }
         };
         if !ok {
             failures.push(format!("[{context}] non-finite command #{idx}: {cmd:?}"));
@@ -1353,35 +1401,33 @@ fn wcag_contrast_ratio(a: Color, b: Color) -> f64 {
 }
 
 fn verify_palette_contrast(name: &str, pal: &Palette, failures: &mut Vec<String>) {
-    let ink_desk = wcag_contrast_ratio(pal.ink, pal.desk);
+    let surfaces = [
+        ("sheet", pal.sheet),
+        ("sheet_2", pal.sheet_2),
+        ("canvas", pal.canvas),
+        ("raised", pal.raised),
+        ("footer_bg", pal.footer_bg),
+    ];
+    for (surf_name, surf_col) in surfaces {
+        let ink_cr = wcag_contrast_ratio(pal.ink, surf_col);
+        let sub_cr = wcag_contrast_ratio(pal.sub, surf_col);
+        if ink_cr < 7.0 {
+            failures.push(format!(
+                "{name}: ink vs {surf_name} contrast {ink_cr:.2}:1 < 7.0 (AAA)"
+            ));
+        }
+        if sub_cr < 4.5 {
+            failures.push(format!(
+                "{name}: sub vs {surf_name} contrast {sub_cr:.2}:1 < 4.5 (AA)"
+            ));
+        }
+    }
     let ink_sheet = wcag_contrast_ratio(pal.ink, pal.sheet);
-    let sub_desk = wcag_contrast_ratio(pal.sub, pal.desk);
     let sub_sheet = wcag_contrast_ratio(pal.sub, pal.sheet);
-
+    let ink_footer = wcag_contrast_ratio(pal.ink, pal.footer_bg);
     eprintln!(
-        "[wcag_contrast] {name:<18} ink/desk={ink_desk:.2}:1 ink/sheet={ink_sheet:.2}:1 sub/desk={sub_desk:.2}:1 sub/sheet={sub_sheet:.2}:1"
+        "[wcag_contrast] {name:<18} ink/sheet={ink_sheet:.2}:1 sub/sheet={sub_sheet:.2}:1 ink/footer={ink_footer:.2}:1"
     );
-
-    if ink_desk < 7.0 {
-        failures.push(format!(
-            "{name}: ink vs desk contrast {ink_desk:.2}:1 < 7.0 (AAA)"
-        ));
-    }
-    if ink_sheet < 7.0 {
-        failures.push(format!(
-            "{name}: ink vs sheet contrast {ink_sheet:.2}:1 < 7.0 (AAA)"
-        ));
-    }
-    if sub_desk < 4.5 {
-        failures.push(format!(
-            "{name}: sub vs desk contrast {sub_desk:.2}:1 < 4.5 (AA)"
-        ));
-    }
-    if sub_sheet < 4.5 {
-        failures.push(format!(
-            "{name}: sub vs sheet contrast {sub_sheet:.2}:1 < 4.5 (AA)"
-        ));
-    }
 }
 
 #[test]
@@ -1392,23 +1438,367 @@ fn craft_gate_wcag_contrast_all_4_builtin_themes() {
         verify_palette_contrast(theme.name(), theme.palette(), &mut failures);
     }
 
-    let aluminum_path = workspace_root()
+    let themes_dir = workspace_root()
         .join("crates")
         .join("purloom-app")
         .join("tests")
         .join("fixtures")
-        .join("themes")
-        .join("anodized_aluminum.json");
-    let aluminum_json = fs::read_to_string(&aluminum_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", aluminum_path.display()));
-    let aluminum_palette = Palette::from_json_str(&aluminum_json)
-        .unwrap_or_else(|e| panic!("failed to parse {}: {e}", aluminum_path.display()));
-    verify_palette_contrast("AnodizedAluminum", &aluminum_palette, &mut failures);
+        .join("themes");
+    for (label, filename) in [
+        ("AnodizedAluminum", "anodized_aluminum.json"),
+        ("LetterpressCotton", "letterpress_cotton.json"),
+        ("FrostGlass", "frost_glass.json"),
+    ] {
+        let path = themes_dir.join(filename);
+        let loaded = purloom_ui_core::ThemeManifest::load_from_path(&path)
+            .unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
+        verify_palette_contrast(label, &loaded.palette, &mut failures);
+    }
+
+    // Verify Tide sand-header text contrast >= 4.5:1 across all 16 ClipHue values.
+    let tide_pal = ThemeId::Tide.palette();
+    let tide_craft = purloom_ui_core::ThemeCraft::for_theme(ThemeId::Tide);
+    let sand_base = tide_craft
+        .clip_material
+        .sand_tint
+        .unwrap_or(Color::rgb(0xE6, 0xD4, 0xAE));
+    let header_a = tide_craft.clip_material.header_opacity;
+    for hue in purloom_ui_core::ClipHue::ALL {
+        let blended = sand_base.mix(hue.color(ThemeId::Tide), 0.28);
+        let fg = purloom_widgets::best_header_text_color(blended, tide_pal.canvas, header_a);
+        let composited = tide_pal.canvas.mix(blended, header_a);
+        let cr = wcag_contrast_ratio(fg, composited);
+        if cr < 4.5 {
+            failures.push(format!(
+                "Tide sand-header contrast for {hue:?}: {cr:.2}:1 < 4.5 (AA)"
+            ));
+        }
+    }
 
     assert!(
         failures.is_empty(),
         "WCAG 2.1 contrast gate failed:\n  {}",
         failures.join("\n  ")
+    );
+}
+
+#[test]
+fn craft_gate_wave3_themepack_security_large_backdrop_and_tide_ocean_rendering() {
+    use purloom_gfx::{rasterize, Bitmap, FrameScene, GpuContext, GpuRenderer, ImageFit, Scene, WgpuPowerPreference};
+    use purloom_ui_core::{
+        AmbientClock, AmbientMode, ThemeManifest, ThemePack, ThemePackError, TransportMood,
+    };
+
+    // 1. ThemePack security & bounds enforcement
+    assert!(matches!(
+        ThemePack::from_json_str(r#"{"schema_version":99,"id":"x","name":"X"}"#),
+        Err(ThemePackError::UnsupportedSchemaVersion(99))
+    ));
+    assert!(matches!(
+        ThemeManifest::from_json_str(
+            r#"{"schema_version":1,"id":"x","name":"X","craft_params":{"gloss_exponent":NaN}}"#
+        ),
+        Err(ThemePackError::Parse(_)) | Err(ThemePackError::NonFiniteFloat(_))
+    ));
+    assert!(matches!(
+        ThemePack::from_json_str(
+            r#"{"schema_version":1,"id":"x","name":"X","backdrop":{"kind":"image","path":"../escape.png"}}"#
+        ),
+        Err(ThemePackError::UnsafeImagePath(_))
+    ));
+
+    // Reject oversized file (>32 MiB) & oversized decoded pixel dimensions (>4096px)
+    let tmp = std::env::temp_dir().join(format!("purloom-gate-w3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let big_png = tmp.join("too_wide.png");
+    let mut ihdr = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    ihdr.extend(4097_u32.to_be_bytes());
+    ihdr.extend(4097_u32.to_be_bytes());
+    ihdr.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    std::fs::write(&big_png, &ihdr).unwrap();
+    let big_json = tmp.join("too_wide.json");
+    std::fs::write(
+        &big_json,
+        r#"{"schema_version":1,"id":"big","name":"Big","backdrop":{"kind":"image","path":"too_wide.png"}}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        ThemeManifest::load_from_path(&big_json),
+        Err(ThemePackError::Decode(_))
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 2. AmbientClock holds backdrop_time_sec constant under Static / Recording / reduced_motion
+    let tide_craft = purloom_ui_core::ThemeCraft::for_theme(ThemeId::Tide);
+    let mut clock = AmbientClock::default();
+    assert_eq!(
+        clock.advance_with_mode(&tide_craft, AmbientMode::Static, 0.016, 120.0, TransportMood::Idle, false),
+        Some(0.0)
+    );
+    let t0 = clock.advance_with_mode(&tide_craft, AmbientMode::Calm, 0.016, 120.0, TransportMood::Recording, false);
+    let t1 = clock.advance_with_mode(&tide_craft, AmbientMode::Calm, 0.016, 120.0, TransportMood::Recording, false);
+    assert_eq!(t0, t1, "Recording must freeze backdrop_time_sec");
+    let r0 = clock.advance_with_mode(&tide_craft, AmbientMode::Calm, 0.016, 120.0, TransportMood::Idle, true);
+    let r1 = clock.advance_with_mode(&tide_craft, AmbientMode::Calm, 0.016, 120.0, TransportMood::Idle, true);
+    assert_eq!(r0, r1, "reduced_motion must freeze backdrop_time_sec");
+
+    // 3. Tide ocean + sand header + sea-glass body + >2048px custom image backdrop on GPU & CPU
+    let tmp_ref = TempDir::new("w3_tide_ref");
+    let studio = Studio::create_reference(tmp_ref.child("ref_proj"), null_services())
+        .expect("create reference");
+    let mut ctrl = V2Controller::new(studio, None, false, Box::new(QueuedV2Dialogs::default()));
+    ctrl.studio_mut().wait_waveforms();
+    let _ = ctrl.poll_and_sync(0.0);
+    ctrl.workbench_mut().workspace.reduced_motion = true;
+    ctrl.workbench_mut().set_theme(ThemeId::Tide);
+    let out_tide = ctrl.workbench_mut().frame(1280, 720, 1.0, 1.0 / 60.0, &[]);
+    let flat_tide = out_tide.frame.flatten(out_tide.playhead_color);
+    assert!(
+        flat_tide
+            .commands()
+            .iter()
+            .any(|c| matches!(c, Command::ClipSandHeader { .. })),
+        "Tide Arranger must emit Command::ClipSandHeader"
+    );
+    assert!(
+        flat_tide
+            .commands()
+            .iter()
+            .any(|c| matches!(c, Command::ClipSeaGlassBody { .. })),
+        "Tide Arranger must emit Command::ClipSeaGlassBody"
+    );
+    let cpu_tide = rasterize(&flat_tide).expect("cpu tide frame");
+    assert_ne!(
+        cpu_tide.pixel(2, 2),
+        cpu_tide.pixel(1276, 716),
+        "Tide CPU ocean backdrop must show depth/caustic variation in desk margin"
+    );
+
+    if let Ok(ctx) = GpuContext::new(WgpuPowerPreference::HighPerformance)
+        .or_else(|_| GpuContext::new(WgpuPowerPreference::LowPower))
+    {
+        let mut gpu = GpuRenderer::new(std::sync::Arc::new(ctx));
+        let (gpu_tide, _) = gpu
+            .render_headless(&out_tide.frame, out_tide.theme_epoch, out_tide.playhead_color)
+            .expect("gpu tide frame");
+        assert_ne!(
+            gpu_tide.pixel(2, 2),
+            gpu_tide.pixel(1276, 716),
+            "Tide GPU ocean backdrop must show depth/caustic variation"
+        );
+
+        let bmp = std::sync::Arc::new(
+            Bitmap::new(2400, 1350, [0x38_u8, 0x38, 0x38, 0xFF].repeat(2400 * 1350))
+                .expect("2400x1350 bmp"),
+        );
+        let mut img_scene = Scene::with_scale(320, 180, 1.0, Color::rgb(0x10, 0x10, 0x10));
+        img_scene.push(Command::ImageStyled {
+            rect: purloom_gfx::Rect::new(0.0, 0.0, 320.0, 180.0),
+            image: bmp,
+            fit: ImageFit::Cover,
+            radii: [0.0; 4],
+            tint: Color::rgb(0xFF, 0xFF, 0xFF),
+        });
+        let (gpu_big, _) = gpu
+            .render_headless(&FrameScene::new(img_scene), 99, Color::rgb(0xFF, 0xFF, 0xFF))
+            .expect("gpu >2048px backdrop");
+        assert_eq!(gpu_big.pixel(100, 90), Some([0x38, 0x38, 0x38, 0xFF]));
+    }
+}
+
+#[test]
+fn craft_gate_dark_themepack_matches_builtin_night_polarity() {
+    let tmp = TempDir::new("w3_dark_pack_polarity");
+    let studio = Studio::create_reference(tmp.child("ref_proj"), null_services())
+        .expect("create reference");
+    let mut ctrl = V2Controller::new(studio, None, false, Box::new(QueuedV2Dialogs::default()));
+    ctrl.studio_mut().wait_waveforms();
+    let _ = ctrl.poll_and_sync(0.0);
+
+    // 1. Render built-in Night frame (CPU raster).
+    ctrl.workbench_mut().workspace.reduced_motion = true;
+    ctrl.workbench_mut().set_theme(ThemeId::Night);
+    let out_night = ctrl.workbench_mut().frame(1280, 720, 1.0, 1.0 / 60.0, &[]);
+    let flat_night = out_night.frame.flatten(out_night.playhead_color);
+    let img_night = purloom_gfx::rasterize(&flat_night).expect("rasterize builtin Night");
+
+    // 2. Reset back to Day, then import a Night-based ThemePack via V2Action::ImportCustomTheme.
+    ctrl.workbench_mut().set_theme(ThemeId::Day);
+    assert_eq!(ctrl.workbench().workspace.theme, ThemeId::Day);
+
+    let pack_path = tmp.child("dark_night_pack.json");
+    std::fs::write(
+        &pack_path,
+        r#"{
+  "schema_version": 1,
+  "id": "dark_night",
+  "name": "Night",
+  "base_preset": "Night",
+  "backdrop": {
+    "kind": "shader",
+    "shader": "night_moonlit"
+  }
+}"#,
+    )
+    .expect("write dark_night_pack.json");
+
+    ctrl.dispatch_actions(&[V2Action::ImportCustomTheme {
+        path: Some(pack_path),
+    }]);
+    assert!(
+        ctrl.notices()
+            .iter()
+            .any(|n| n.contains("Imported custom theme: Night")),
+        "expected ImportCustomTheme notice"
+    );
+    ctrl.workbench_mut().clear_notice();
+    assert_eq!(ctrl.workbench().workspace.theme, ThemeId::Night);
+    assert!(ctrl.workbench().workspace.theme.is_dark());
+
+    let out_pack = ctrl.workbench_mut().frame(1280, 720, 1.0, 1.0 / 60.0, &[]);
+    let flat_pack = out_pack.frame.flatten(out_pack.playhead_color);
+    let img_pack = purloom_gfx::rasterize(&flat_pack).expect("rasterize Night ThemePack");
+
+    // Minimal Night ThemePack (default craft_params) matches built-in Night within warmth clamp (<= 2 RGB).
+    let mut max_diff = 0_u8;
+    for y in 0..720 {
+        for x in 0..1280 {
+            let a = img_night.pixel(x, y).unwrap();
+            let b = img_pack.pixel(x, y).unwrap();
+            for c in 0..4 {
+                max_diff = max_diff.max(a[c].abs_diff(b[c]));
+            }
+        }
+    }
+    assert!(
+        max_diff <= 2,
+        "Night-based ThemePack must match built-in Night polarity (got max_diff={max_diff}, would be ~221 on Day fallback)"
+    );
+
+    // With Night's exact craft_params.warmth (-0.20), it matches built-in Night pixel-for-pixel.
+    let exact_pack_path = tmp.child("dark_night_exact.json");
+    std::fs::write(
+        &exact_pack_path,
+        r#"{
+  "schema_version": 1,
+  "id": "dark_night_exact",
+  "name": "Night",
+  "base_preset": "Night",
+  "craft_params": { "warmth": -0.20 },
+  "backdrop": {
+    "kind": "shader",
+    "shader": "night_moonlit"
+  }
+}"#,
+    )
+    .expect("write dark_night_exact.json");
+    ctrl.dispatch_actions(&[V2Action::ImportCustomTheme {
+        path: Some(exact_pack_path),
+    }]);
+    ctrl.workbench_mut().clear_notice();
+    let out_exact = ctrl.workbench_mut().frame(1280, 720, 1.0, 1.0 / 60.0, &[]);
+    let flat_exact = out_exact.frame.flatten(out_exact.playhead_color);
+    let img_exact = purloom_gfx::rasterize(&flat_exact).expect("rasterize exact Night ThemePack");
+    assert_eq!(
+        img_night.encode_png().expect("encode night png"),
+        img_exact.encode_png().expect("encode exact png"),
+        "Night-based ThemePack with Night warmth must match built-in Night pixel-for-pixel"
+    );
+
+    // 3. Loading frost_glass.json afterwards restores light polarity.
+    let frost_path = workspace_root()
+        .join("crates")
+        .join("purloom-app")
+        .join("tests")
+        .join("fixtures")
+        .join("themes")
+        .join("frost_glass.json");
+    ctrl.dispatch_actions(&[V2Action::ImportCustomTheme {
+        path: Some(frost_path),
+    }]);
+    assert_eq!(ctrl.workbench().workspace.theme, ThemeId::Day);
+    assert!(!ctrl.workbench().workspace.theme.is_dark());
+}
+
+#[test]
+fn craft_gate_minimal_tide_themepack_preserves_ocean_clips_and_topbar_contrast() {
+    let tmp = TempDir::new("w3_tide_min_pack");
+    let studio = Studio::create_reference(tmp.child("ref_proj"), null_services())
+        .expect("create reference");
+    let mut ctrl = V2Controller::new(studio, None, false, Box::new(QueuedV2Dialogs::default()));
+    ctrl.studio_mut().wait_waveforms();
+    let _ = ctrl.poll_and_sync(0.0);
+
+    ctrl.workbench_mut().workspace.reduced_motion = true;
+    ctrl.workbench_mut().set_theme(ThemeId::Tide);
+    let out_tide = ctrl.workbench_mut().frame(1280, 720, 1.0, 1.0 / 60.0, &[]);
+    let flat_tide = out_tide.frame.flatten(out_tide.playhead_color);
+    let img_tide = purloom_gfx::rasterize(&flat_tide).expect("rasterize builtin Tide");
+
+    ctrl.workbench_mut().set_theme(ThemeId::Day);
+    let pack_path = tmp.child("tide_min.json");
+    std::fs::write(
+        &pack_path,
+        r#"{
+  "schema_version": 1,
+  "id": "tide_min",
+  "name": "Tide",
+  "base_preset": "Tide"
+}"#,
+    )
+    .expect("write tide_min.json");
+
+    ctrl.dispatch_actions(&[V2Action::ImportCustomTheme {
+        path: Some(pack_path),
+    }]);
+    ctrl.workbench_mut().clear_notice();
+    assert_eq!(ctrl.workbench().workspace.theme, ThemeId::Tide);
+    assert!(!ctrl.workbench().workspace.theme.is_dark());
+
+    let out_pack = ctrl.workbench_mut().frame(1280, 720, 1.0, 1.0 / 60.0, &[]);
+    let flat_pack = out_pack.frame.flatten(out_pack.playhead_color);
+    assert!(
+        flat_pack
+            .commands()
+            .iter()
+            .any(|c| matches!(c, Command::ClipSandHeader { .. })),
+        "minimal Tide ThemePack must inherit SandGrain clip header"
+    );
+    assert!(
+        flat_pack
+            .commands()
+            .iter()
+            .any(|c| matches!(c, Command::ClipSeaGlassBody { .. })),
+        "minimal Tide ThemePack must inherit SeaGlass clip body"
+    );
+
+    let img_pack = purloom_gfx::rasterize(&flat_pack).expect("rasterize minimal Tide ThemePack");
+    assert_ne!(
+        img_pack.pixel(2, 2),
+        img_pack.pixel(1276, 716),
+        "minimal Tide ThemePack must preserve TideOcean desk depth/caustic variation"
+    );
+    assert_eq!(
+        img_tide.encode_png().expect("encode builtin Tide png"),
+        img_pack.encode_png().expect("encode minimal Tide png"),
+        "minimal Tide ThemePack must match built-in Tide pixel-for-pixel"
+    );
+
+    // Measure actual rendered topbar contrast on the frosted pal.sheet backing (Purloom label region).
+    let bg_px = img_pack.pixel(50, 14).expect("topbar backing pixel");
+    let bg = Color::rgb(bg_px[0], bg_px[1], bg_px[2]);
+    let mut best_cr = 0.0_f64;
+    for y in 14..38 {
+        for x in 54..130 {
+            let p = img_pack.pixel(x, y).expect("topbar text pixel");
+            let fg = Color::rgb(p[0], p[1], p[2]);
+            best_cr = best_cr.max(wcag_contrast_ratio(fg, bg));
+        }
+    }
+    assert!(
+        best_cr >= 7.0,
+        "minimal Tide ThemePack topbar text contrast {best_cr:.2}:1 < 7.0:1 (AAA)"
     );
 }
 

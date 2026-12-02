@@ -30,6 +30,6 @@ pub use motion::{
 pub use raster::{rasterize, Image, RasterError};
 pub use scene::{
     hash_commands, hash_scene, Backdrop, Bitmap, Command, FrameScene, HighFreqOverlay, ImageFilter,
-    LayerId, LayerKey, LineCapStyle, LineJoinStyle, Mask, OverlayScene, PathData, PathVerb,
-    RetainedLayer, RibbonPoint, Scene, StrokeStyle, ZBand,
+    ImageFit, LayerId, LayerKey, LineCapStyle, LineJoinStyle, Mask, OverlayScene, PathData,
+    PathVerb, RetainedLayer, RibbonPoint, Scene, StrokeStyle, ZBand,
 };

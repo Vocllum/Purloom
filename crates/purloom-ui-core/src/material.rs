@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use purloom_gfx::{Backdrop, Color, Command, Mask, Point, Rect};
+use purloom_gfx::{Backdrop, Bitmap, Color, Command, ImageFit, Mask, Point, Rect};
 use serde::{Deserialize, Serialize};
 
 use crate::tokens::{Palette, ThemeId};
@@ -214,14 +214,178 @@ impl Default for ControlCraftParams {
     }
 }
 
+/// Material recipe for a clip's top header strip (`[r, r, 0, 0]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipHeaderMaterial {
+    #[default]
+    TintedFlat,
+    SandGrain,
+    PaperWash,
+    CeramicGlaze,
+    BrushedMetal,
+}
+
+/// Material recipe for a clip's waveform / MIDI note body area.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipBodyMaterial {
+    #[default]
+    TintedFlat,
+    SeaGlass,
+    FrostedGlass,
+    InkWash,
+}
+
+/// Declarative split clip material recipe for header and body regions.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipMaterialSpec {
+    pub header_style: ClipHeaderMaterial,
+    pub body_style: ClipBodyMaterial,
+    pub header_opacity: f32,
+    pub body_opacity: f32,
+    #[serde(default, with = "crate::tokens::hex_color_opt")]
+    pub sand_tint: Option<Color>,
+    pub sand_grain: f32,
+    pub shoreline_foam: f32,
+    pub glass_rim_alpha: f32,
+}
+
+impl ClipMaterialSpec {
+    pub const DEFAULT: Self = Self {
+        header_style: ClipHeaderMaterial::TintedFlat,
+        body_style: ClipBodyMaterial::TintedFlat,
+        header_opacity: crate::tokens::CLIP_HEADER_ALPHA,
+        body_opacity: crate::tokens::CLIP_BODY_ALPHA,
+        sand_tint: None,
+        sand_grain: 0.0,
+        shoreline_foam: 0.0,
+        glass_rim_alpha: 0.0,
+    };
+
+    pub const TIDE: Self = Self {
+        header_style: ClipHeaderMaterial::SandGrain,
+        body_style: ClipBodyMaterial::SeaGlass,
+        header_opacity: 0.96,
+        body_opacity: 0.26,
+        sand_tint: Some(Color::rgb(0xE6, 0xD4, 0xAE)),
+        sand_grain: 0.85,
+        shoreline_foam: 0.85,
+        glass_rim_alpha: 0.85,
+    };
+
+    pub const LETTERPRESS: Self = Self {
+        header_style: ClipHeaderMaterial::PaperWash,
+        body_style: ClipBodyMaterial::InkWash,
+        header_opacity: 0.90,
+        body_opacity: 0.14,
+        sand_tint: None,
+        sand_grain: 0.0,
+        shoreline_foam: 0.0,
+        glass_rim_alpha: 0.0,
+    };
+
+    pub const FROST: Self = Self {
+        header_style: ClipHeaderMaterial::TintedFlat,
+        body_style: ClipBodyMaterial::FrostedGlass,
+        header_opacity: 0.88,
+        body_opacity: 0.28,
+        sand_tint: None,
+        sand_grain: 0.0,
+        shoreline_foam: 0.0,
+        glass_rim_alpha: 0.78,
+    };
+
+    pub const ANODIZED: Self = Self {
+        header_style: ClipHeaderMaterial::BrushedMetal,
+        body_style: ClipBodyMaterial::TintedFlat,
+        header_opacity: 0.92,
+        body_opacity: 0.18,
+        sand_tint: None,
+        sand_grain: 0.0,
+        shoreline_foam: 0.0,
+        glass_rim_alpha: 0.0,
+    };
+
+    pub fn sanitized(self) -> Self {
+        let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+        };
+        Self {
+            header_style: self.header_style,
+            body_style: self.body_style,
+            header_opacity: clamp_f(self.header_opacity, 0.35, 1.0, Self::DEFAULT.header_opacity),
+            body_opacity: clamp_f(self.body_opacity, 0.08, 0.55, Self::DEFAULT.body_opacity),
+            sand_tint: self.sand_tint,
+            sand_grain: clamp_f(self.sand_grain, 0.0, 1.0, 0.0),
+            shoreline_foam: clamp_f(self.shoreline_foam, 0.0, 1.0, 0.0),
+            glass_rim_alpha: clamp_f(self.glass_rim_alpha, 0.0, 1.0, 0.0),
+        }
+    }
+}
+
+impl Default for ClipMaterialSpec {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Declarative sheet surface translucency and corner radius scale (D33/D37).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SheetMaterialSpec {
+    pub sheet_opacity: f32,
+    pub sheet_blur_px: f32,
+    pub corner_radius_scale: f32,
+}
+
+impl SheetMaterialSpec {
+    pub const DEFAULT: Self = Self {
+        sheet_opacity: 1.0,
+        sheet_blur_px: 0.0,
+        corner_radius_scale: 1.0,
+    };
+
+    pub const TIDE: Self = Self {
+        sheet_opacity: 0.94,
+        sheet_blur_px: 0.0,
+        corner_radius_scale: 1.0,
+    };
+
+    pub fn sanitized(self) -> Self {
+        let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+        };
+        Self {
+            sheet_opacity: clamp_f(self.sheet_opacity, 0.78, 1.0, 1.0),
+            sheet_blur_px: clamp_f(self.sheet_blur_px, 0.0, 24.0, 0.0),
+            corner_radius_scale: clamp_f(self.corner_radius_scale, 0.0, 2.0, 1.0),
+        }
+    }
+}
+
+impl Default for SheetMaterialSpec {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Per-theme material traits consumed by surfaces, floats and the desk backdrop.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThemeCraft {
     pub material: Material,
     pub control_craft: ControlCraft,
     pub craft_params: ControlCraftParams,
+    pub clip_material: ClipMaterialSpec,
+    pub sheet_material: SheetMaterialSpec,
     /// `BackdropShader` variant for the desk, if the material has a living backdrop.
     pub backdrop_variant: Option<u32>,
+    /// Optional explicit shader color stops overriding `p.desk` / `p.sheet_3`.
+    pub backdrop_primary: Option<Color>,
+    pub backdrop_secondary: Option<Color>,
+    /// Whether the Top Bar needs a frosted `E2Sheet` backing to preserve text contrast over the desk.
+    pub topbar_needs_backing: bool,
     /// Paper / fibre grain alpha painted over the desk (0 = none).
     pub grain: f32,
     /// E4 float backdrop blur radius in logical px (0 = opaque floats).
@@ -240,7 +404,12 @@ impl ThemeCraft {
                 material: Material::CottonPaper,
                 control_craft: ControlCraft::Glaze,
                 craft_params: ControlCraftParams::DEFAULT,
+                clip_material: ClipMaterialSpec::DEFAULT,
+                sheet_material: SheetMaterialSpec::DEFAULT,
                 backdrop_variant: Some(0),
+                backdrop_primary: None,
+                backdrop_secondary: None,
+                topbar_needs_backing: false,
                 grain: 0.035,
                 float_blur: 0.0,
                 float_opacity: 1.0,
@@ -254,7 +423,12 @@ impl ThemeCraft {
                     warmth: -0.20,
                     ..ControlCraftParams::DEFAULT
                 },
+                clip_material: ClipMaterialSpec::DEFAULT,
+                sheet_material: SheetMaterialSpec::DEFAULT,
                 backdrop_variant: Some(1),
+                backdrop_primary: None,
+                backdrop_secondary: None,
+                topbar_needs_backing: false,
                 grain: 0.0,
                 float_blur: 24.0,
                 float_opacity: 0.86,
@@ -265,7 +439,12 @@ impl ThemeCraft {
                 material: Material::MeadowFiber,
                 control_craft: ControlCraft::Glaze,
                 craft_params: ControlCraftParams::DEFAULT,
+                clip_material: ClipMaterialSpec::DEFAULT,
+                sheet_material: SheetMaterialSpec::DEFAULT,
                 backdrop_variant: Some(2),
+                backdrop_primary: None,
+                backdrop_secondary: None,
+                topbar_needs_backing: false,
                 grain: 0.045,
                 float_blur: 12.0,
                 float_opacity: 0.94,
@@ -276,7 +455,12 @@ impl ThemeCraft {
                 material: Material::TideGlass,
                 control_craft: ControlCraft::Glaze,
                 craft_params: ControlCraftParams::DEFAULT,
+                clip_material: ClipMaterialSpec::TIDE,
+                sheet_material: SheetMaterialSpec::TIDE,
                 backdrop_variant: Some(3),
+                backdrop_primary: None,
+                backdrop_secondary: None,
+                topbar_needs_backing: true,
                 grain: 0.0,
                 float_blur: 22.0,
                 float_opacity: 0.95,
@@ -296,12 +480,14 @@ impl ThemeCraft {
         self
     }
 
-    /// Forces opaque floating surfaces (`float_blur = 0.0`, `float_opacity = 1.0`) when
-    /// `reduce` is `true` (accessibility Reduce Transparency).
+    /// Forces opaque floating surfaces (`float_blur = 0.0`, `float_opacity = 1.0`) and opaque
+    /// sheets when `reduce` is `true` (accessibility Reduce Transparency).
     pub const fn with_reduce_transparency(mut self, reduce: bool) -> Self {
         if reduce {
             self.float_blur = 0.0;
             self.float_opacity = 1.0;
+            self.sheet_material.sheet_opacity = 1.0;
+            self.sheet_material.sheet_blur_px = 0.0;
         }
         self
     }
@@ -317,7 +503,12 @@ impl ThemeCraft {
             material: Material::AnodizedAluminum,
             control_craft: ControlCraft::Anodized,
             craft_params: ControlCraftParams::DEFAULT,
+            clip_material: ClipMaterialSpec::ANODIZED,
+            sheet_material: SheetMaterialSpec::DEFAULT,
             backdrop_variant: None,
+            backdrop_primary: None,
+            backdrop_secondary: None,
+            topbar_needs_backing: false,
             grain: 0.02,
             float_blur: 0.0,
             float_opacity: 1.0,
@@ -351,6 +542,19 @@ impl ThemeCraft {
         mode: AmbientMode,
         grain: Option<&Arc<Mask>>,
     ) -> Vec<Command> {
+        self.desk_commands_with_image(rect, p, time, mode, grain, None)
+    }
+
+    /// Desk underlay honoring [`AmbientMode`] and an optional FL-style custom image backdrop.
+    pub fn desk_commands_with_image(
+        &self,
+        rect: Rect,
+        p: &Palette,
+        time: f32,
+        mode: AmbientMode,
+        grain: Option<&Arc<Mask>>,
+        backdrop_image: Option<(&Arc<Bitmap>, ImageFit, Color, f32)>,
+    ) -> Vec<Command> {
         if mode == AmbientMode::Off {
             return vec![Command::Rect {
                 rect,
@@ -364,35 +568,52 @@ impl ThemeCraft {
             AmbientMode::Calm => time,
         };
         let mut out = Vec::new();
-        match (self.backdrop_variant, self.brushed) {
-            (Some(variant), _) => out.push(Command::BackdropShader {
-                rect,
-                radius: 0.0,
-                variant,
-                time_sec: shader_time,
-                primary: p.desk,
-                secondary: p.sheet_3,
-            }),
-            (None, Some(metal)) => out.push(Command::BrushedMetal {
-                rect,
-                radius: [0.0; 4],
-                base: p.desk,
-                tint: metal.dye,
-                chamfer_light: Color::TRANSPARENT,
-                chamfer_shade: Color::TRANSPARENT,
-                grain_strength: metal.streak * 0.5,
-            }),
-            (None, None) => out.push(Command::Rect {
+        let mut extra_grain = self.grain;
+        if let Some((bmp, fit, tint, img_grain)) = backdrop_image {
+            out.push(Command::Rect {
                 rect,
                 radius: 0.0,
                 color: p.desk,
-            }),
+            });
+            out.push(Command::ImageStyled {
+                rect,
+                image: Arc::clone(bmp),
+                fit,
+                radii: [0.0; 4],
+                tint,
+            });
+            extra_grain = extra_grain.max(img_grain);
+        } else {
+            match (self.backdrop_variant, self.brushed) {
+                (Some(variant), _) => out.push(Command::BackdropShader {
+                    rect,
+                    radius: 0.0,
+                    variant,
+                    time_sec: shader_time,
+                    primary: self.backdrop_primary.unwrap_or(p.desk),
+                    secondary: self.backdrop_secondary.unwrap_or(p.sheet_3),
+                }),
+                (None, Some(metal)) => out.push(Command::BrushedMetal {
+                    rect,
+                    radius: [0.0; 4],
+                    base: p.desk,
+                    tint: metal.dye,
+                    chamfer_light: Color::TRANSPARENT,
+                    chamfer_shade: Color::TRANSPARENT,
+                    grain_strength: metal.streak * 0.5,
+                }),
+                (None, None) => out.push(Command::Rect {
+                    rect,
+                    radius: 0.0,
+                    color: p.desk,
+                }),
+            }
         }
-        if let (Some(mask), true) = (grain, self.grain > 0.0) {
+        if let (Some(mask), true) = (grain, extra_grain > 0.0) {
             out.push(Command::Tile {
                 rect,
                 mask: Arc::clone(mask),
-                color: p.ink.with_alpha(self.grain),
+                color: p.ink.with_alpha(extra_grain),
             });
         }
         out

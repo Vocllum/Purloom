@@ -16,6 +16,7 @@ wgpu = [
 
 [dependencies]
 tiny-skia = "0.11"
+image-webp = "0.2.5"
 wgpu = { version = "26.0.1", optional = true }
 bytemuck = { version = "1.25", features = ["derive"], optional = true }
 pollster = { version = "1.0", optional = true }

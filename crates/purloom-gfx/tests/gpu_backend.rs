@@ -608,12 +608,12 @@ fn tide_backdrop_shader_non_clipping_and_wave_modulation() {
             "Tide ocean clipped at t={t}: max_rgb={max_rgb} >= 248"
         );
         assert!(
-            max_lum - min_lum >= 3,
-            "Tide ocean appears flat at t={t}: min={min_lum}, max={max_lum}"
+            max_lum - min_lum >= 25,
+            "Tide ocean appears too flat (expected rich depth + caustics) at t={t}: min={min_lum}, max={max_lum}"
         );
         assert!(
-            max_lum - min_lum <= 12,
-            "Tide ocean modulation too loud (must stay calm <= 2%): min={min_lum}, max={max_lum}"
+            min_lum <= 55,
+            "Tide ocean abyss should be deep water at t={t}: min={min_lum}"
         );
         imgs.push(img);
     }
@@ -1782,4 +1782,137 @@ fn ceramic_cap_rounded_sub_2px_height_matches_cpu_and_gpu_at_corners() {
             }
         }
     }
+}
+
+#[test]
+fn large_backdrop_over_2048px_and_image_styled_fit_tint_tile_render_on_gpu_and_cpu() {
+    use purloom_gfx::{Bitmap, ImageFit};
+    use std::sync::Arc;
+
+    let Some(ctx) = try_context() else {
+        eprintln!("skipping gpu large backdrop test: no wgpu adapter available");
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx);
+
+    // 2560x1440 exceeds the 2048x2048 GpuAtlas limit and must route through dedicated backdrop texture.
+    let w = 2560u32;
+    let h = 1440u32;
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let r = ((x * 255) / w) as u8;
+            let g = ((y * 255) / h) as u8;
+            let b = 180u8;
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    let big_bmp = Arc::new(Bitmap::new(w, h, rgba).expect("2560x1440 bitmap"));
+    assert_ne!(big_bmp.id(), 0);
+    assert_ne!(big_bmp.rgba_hash(), 0);
+
+    let mut scene = Scene::with_scale(320, 180, 1.0, Color::rgb(0x10, 0x10, 0x10));
+    scene.push(Command::ImageStyled {
+        rect: Rect::new(0.0, 0.0, 320.0, 180.0),
+        image: Arc::clone(&big_bmp),
+        fit: ImageFit::Cover,
+        radii: [0.0; 4],
+        tint: Color::rgba(0xFF, 0xCC, 0xFF, 0xCC),
+    });
+
+    let cpu = rasterize(&scene).expect("cpu 2560x1440 cover");
+    let (gpu, _) = renderer
+        .render_headless(&FrameScene::new(scene), 1, Color::rgb(0xC5, 0x9A, 0x3E))
+        .expect("gpu 2560x1440 cover");
+
+    let c_tl = cpu.pixel(20, 20).expect("cpu tl");
+    let g_tl = gpu.pixel(20, 20).expect("gpu tl");
+    let c_br = cpu.pixel(300, 160).expect("cpu br");
+    let g_br = gpu.pixel(300, 160).expect("gpu br");
+    assert_ne!(g_tl, [0x10, 0x10, 0x10, 0xFF], "2560x1440 backdrop must not be dropped");
+    assert_ne!(g_tl, g_br, "2560x1440 gradient backdrop must vary across viewport");
+    for ch in 0..3 {
+        assert!(
+            (i32::from(c_tl[ch]) - i32::from(g_tl[ch])).abs() <= 16,
+            "tl ch={ch}: cpu={c_tl:?} gpu={g_tl:?}"
+        );
+        assert!(
+            (i32::from(c_br[ch]) - i32::from(g_br[ch])).abs() <= 16,
+            "br ch={ch}: cpu={c_br:?} gpu={g_br:?}"
+        );
+    }
+
+    // Tile + Contain + rounded clip parity
+    let mut tile_px = Vec::with_capacity(16 * 16 * 4);
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            let v = if (x + y) % 2 == 0 { 220 } else { 40 };
+            tile_px.extend_from_slice(&[v, 160, 200, 255]);
+        }
+    }
+    let tile_bmp = Arc::new(Bitmap::new(16, 16, tile_px).expect("tile bmp"));
+    let mut tile_scene = Scene::with_scale(160, 120, 1.0, Color::rgb(0x08, 0x18, 0x22));
+    tile_scene.push(Command::ImageStyled {
+        rect: Rect::new(10.0, 10.0, 140.0, 100.0),
+        image: tile_bmp,
+        fit: ImageFit::Tile {
+            tile_w: 16.0,
+            tile_h: 16.0,
+        },
+        radii: [12.0; 4],
+        tint: Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(0.75),
+    });
+    let tile_cpu = rasterize(&tile_scene).expect("cpu tile");
+    let (tile_gpu, _) = renderer
+        .render_headless(&FrameScene::new(tile_scene), 2, Color::rgb(0xC5, 0x9A, 0x3E))
+        .expect("gpu tile");
+    assert_eq!(tile_gpu.pixel(10, 10), Some([0x08, 0x18, 0x22, 0xFF]), "rounded corner clipped");
+    let tc = tile_cpu.pixel(50, 50).expect("cpu tile mid");
+    let tg = tile_gpu.pixel(50, 50).expect("gpu tile mid");
+    for ch in 0..3 {
+        assert!((i32::from(tc[ch]) - i32::from(tg[ch])).abs() <= 18);
+    }
+}
+
+#[test]
+fn tide_clip_sand_header_and_seaglass_body_render_on_gpu_and_cpu() {
+    let Some(ctx) = try_context() else {
+        eprintln!("skipping gpu tide clip test: no wgpu adapter available");
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx);
+    let mut scene = Scene::with_scale(240, 120, 1.0, Color::rgb(0xF4, 0xF9, 0xFA));
+    scene.push(Command::ClipSeaGlassBody {
+        rect: Rect::new(20.0, 20.0, 200.0, 80.0),
+        radii: [4.0; 4],
+        track_color: Color::rgb(0x1B, 0x8E, 0x8C),
+        glass_tint: Color::rgb(0x7A, 0xD2, 0xD6),
+        body_opacity: 0.26,
+        rim_alpha: 0.85,
+    });
+    scene.push(Command::ClipSandHeader {
+        rect: Rect::new(20.0, 20.0, 200.0, 18.0),
+        radii: [4.0, 4.0, 0.0, 0.0],
+        base_sand: Color::rgb(0xE6, 0xD4, 0xAE),
+        track_color: Color::rgb(0x1B, 0x8E, 0x8C),
+        grain_strength: 0.85,
+        shoreline_foam: 0.85,
+    });
+
+    let cpu = rasterize(&scene).expect("cpu tide clip");
+    let (gpu, _) = renderer
+        .render_headless(&FrameScene::new(scene), 1, Color::rgb(0xC5, 0x9A, 0x3E))
+        .expect("gpu tide clip");
+
+    let head_gpu = gpu.pixel(60, 28).expect("gpu sand header");
+    let head_cpu = cpu.pixel(60, 28).expect("cpu sand header");
+    let body_gpu = gpu.pixel(60, 65).expect("gpu seaglass body");
+    let body_cpu = cpu.pixel(60, 65).expect("cpu seaglass body");
+
+    // Sand header is warm sunlit silica-teal, not flat white or flat black
+    assert!(head_gpu[0] > 120 && head_gpu[1] > 140);
+    assert!(head_cpu[0] > 120 && head_cpu[1] > 140);
+    // Sea-glass body is translucent aqua over #F4F9FA
+    assert!(body_gpu[2] > body_gpu[0], "seaglass should lean aqua: {body_gpu:?}");
+    assert!(body_cpu[2] > body_cpu[0], "cpu seaglass should lean aqua: {body_cpu:?}");
 }

@@ -7,12 +7,13 @@ use tiny_skia::{
 };
 
 use crate::{
-    Backdrop, Bitmap, Color, Command, DeviceDamage, IRect, ImageFilter, LineCapStyle,
+    Backdrop, Bitmap, Color, Command, DeviceDamage, IRect, ImageFilter, ImageFit, LineCapStyle,
     LineJoinStyle, Mask, PathData, PathVerb, Point, Rect, RibbonPoint, Scene, StrokeStyle,
 };
 
 const QUARTER_CIRCLE_HANDLE: f32 = 0.552_284_8;
 const MAX_DECODED_PIXELS: u64 = 1 << 24;
+const MAX_DECODED_DIM: u32 = 4096;
 const MAX_BLUR_RADIUS_PX: f32 = 96.0;
 
 fn claimed_pixels(png: &[u8]) -> Option<u64> {
@@ -163,14 +164,82 @@ impl Image {
 
     /// 8-bit PNG of at most 2^24 pixels; opaque pixels round-trip exactly, translucent ones within premultiplication rounding.
     pub fn decode_png(bytes: &[u8]) -> Result<Self, RasterError> {
-        if claimed_pixels(bytes).is_some_and(|pixels| pixels > MAX_DECODED_PIXELS) {
-            return Err(RasterError::Decode(
-                "the header claims more than 16777216 pixels".to_owned(),
-            ));
+        if let Some(pixels) = claimed_pixels(bytes) {
+            if pixels > MAX_DECODED_PIXELS {
+                return Err(RasterError::Decode(
+                    "the header claims more than 16777216 pixels".to_owned(),
+                ));
+            }
         }
-        Pixmap::decode_png(bytes)
-            .map(|pixmap| Self { pixmap })
-            .map_err(|error| RasterError::Decode(error.to_string()))
+        let pixmap = Pixmap::decode_png(bytes)
+            .map_err(|error| RasterError::Decode(error.to_string()))?;
+        if pixmap.width() > MAX_DECODED_DIM || pixmap.height() > MAX_DECODED_DIM {
+            return Err(RasterError::Decode(format!(
+                "PNG dimensions {}x{} exceed {}x{} limit",
+                pixmap.width(),
+                pixmap.height(),
+                MAX_DECODED_DIM,
+                MAX_DECODED_DIM
+            )));
+        }
+        Ok(Self { pixmap })
+    }
+
+    /// Decodes a PNG or WebP image (<= 4096x4096, <= 16,777,216 pixels) into premultiplied RGBA8.
+    pub fn decode_png_or_webp(bytes: &[u8]) -> Result<Self, RasterError> {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Self::decode_png(bytes);
+        }
+        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes))
+                .map_err(|e| RasterError::Decode(format!("WebP decode failed: {e}")))?;
+            let (w, h) = decoder.dimensions();
+            if w == 0 || h == 0 || w > MAX_DECODED_DIM || h > MAX_DECODED_DIM {
+                return Err(RasterError::Decode(format!(
+                    "WebP dimensions {w}x{h} exceed 1..={MAX_DECODED_DIM} limit"
+                )));
+            }
+            let total_px = u64::from(w) * u64::from(h);
+            if total_px > MAX_DECODED_PIXELS {
+                return Err(RasterError::Decode(
+                    "WebP claims more than 16777216 pixels".to_owned(),
+                ));
+            }
+            let has_alpha = decoder.has_alpha();
+            let channels = if has_alpha { 4usize } else { 3usize };
+            let buf_len = usize::try_from(total_px * channels as u64)
+                .map_err(|_| RasterError::Decode("WebP buffer overflow".to_owned()))?;
+            let mut raw = vec![0u8; buf_len];
+            decoder
+                .read_image(&mut raw)
+                .map_err(|e| RasterError::Decode(format!("WebP decode failed: {e}")))?;
+            let mut premul = Vec::with_capacity(raw.len() / channels * 4);
+            if has_alpha {
+                for px in raw.chunks_exact(4) {
+                    let a = u16::from(px[3]);
+                    let r = ((u16::from(px[0]) * a + 127) / 255) as u8;
+                    let g = ((u16::from(px[1]) * a + 127) / 255) as u8;
+                    let b = ((u16::from(px[2]) * a + 127) / 255) as u8;
+                    premul.extend_from_slice(&[r, g, b, px[3]]);
+                }
+            } else {
+                for px in raw.chunks_exact(3) {
+                    premul.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+            let size = tiny_skia::IntSize::from_wh(w, h).ok_or(RasterError::Size)?;
+            let pixmap = Pixmap::from_vec(premul, size).ok_or(RasterError::Size)?;
+            return Ok(Self { pixmap });
+        }
+        Err(RasterError::Decode(
+            "unsupported image format (expected PNG or WebP)".to_owned(),
+        ))
+    }
+
+    pub fn into_bitmap(self) -> Option<Bitmap> {
+        let w = self.pixmap.width();
+        let h = self.pixmap.height();
+        Bitmap::new(w, h, self.pixmap.take())
     }
 }
 
@@ -619,6 +688,13 @@ impl Painter {
                 image,
                 filter,
             } => self.draw_image(*rect, image, *filter),
+            Command::ImageStyled {
+                rect,
+                image,
+                fit,
+                radii,
+                tint,
+            } => self.draw_image_styled(*rect, image, *fit, *radii, *tint),
             Command::InnerShadow {
                 rect,
                 radius,
@@ -644,10 +720,11 @@ impl Painter {
             Command::BackdropShader {
                 rect,
                 radius,
+                variant,
+                time_sec,
                 primary,
                 secondary,
-                ..
-            } => self.gradient(*rect, *radius, *primary, *secondary),
+            } => self.backdrop_shader(*rect, *radius, *variant, *time_sec, *primary, *secondary),
             Command::BrushedMetal {
                 rect,
                 radius,
@@ -683,6 +760,36 @@ impl Painter {
                 *rim_shade,
                 *gloss,
                 *warmth,
+            ),
+            Command::ClipSandHeader {
+                rect,
+                radii,
+                base_sand,
+                track_color,
+                grain_strength,
+                shoreline_foam,
+            } => self.clip_sand_header(
+                *rect,
+                *radii,
+                *base_sand,
+                *track_color,
+                *grain_strength,
+                *shoreline_foam,
+            ),
+            Command::ClipSeaGlassBody {
+                rect,
+                radii,
+                track_color,
+                glass_tint,
+                body_opacity,
+                rim_alpha,
+            } => self.clip_seaglass_body(
+                *rect,
+                *radii,
+                *track_color,
+                *glass_tint,
+                *body_opacity,
+                *rim_alpha,
             ),
             Command::PushClip(_)
             | Command::PushRoundedClip { .. }
@@ -1434,6 +1541,343 @@ impl Painter {
             ..Paint::default()
         };
         self.fill(Some(path), &paint);
+    }
+
+    fn draw_image_styled(
+        &mut self,
+        rect: Rect,
+        bitmap: &Bitmap,
+        fit: ImageFit,
+        radii: [f32; 4],
+        tint: Color,
+    ) {
+        if rect.is_empty() || tint.a <= 0.001 {
+            return;
+        }
+        let Some(outer_path) = rounded_rect_per_corner(rect, radii) else {
+            return;
+        };
+        let img_w = bitmap.width() as f32;
+        let img_h = bitmap.height() as f32;
+        if img_w <= 0.0 || img_h <= 0.0 {
+            return;
+        }
+
+        let tinted_storage: Option<Vec<u8>> = if (tint.r - 1.0).abs() > 1e-4
+            || (tint.g - 1.0).abs() > 1e-4
+            || (tint.b - 1.0).abs() > 1e-4
+            || (tint.a - 1.0).abs() > 1e-4
+        {
+            let tr = tint.r.clamp(0.0, 1.0);
+            let tg = tint.g.clamp(0.0, 1.0);
+            let tb = tint.b.clamp(0.0, 1.0);
+            let ta = tint.a.clamp(0.0, 1.0);
+            let mut out = Vec::with_capacity(bitmap.rgba_premul().len());
+            for px in bitmap.rgba_premul().chunks_exact(4) {
+                let a = (f32::from(px[3]) * ta).round().clamp(0.0, 255.0) as u8;
+                let r = (f32::from(px[0]) * tr * ta).round().clamp(0.0, f32::from(a)) as u8;
+                let g = (f32::from(px[1]) * tg * ta).round().clamp(0.0, f32::from(a)) as u8;
+                let b = (f32::from(px[2]) * tb * ta).round().clamp(0.0, f32::from(a)) as u8;
+                out.extend_from_slice(&[r, g, b, a]);
+            }
+            Some(out)
+        } else {
+            None
+        };
+        let bytes = tinted_storage.as_deref().unwrap_or(bitmap.rgba_premul());
+        let Some(src) = PixmapRef::from_bytes(bytes, bitmap.width(), bitmap.height()) else {
+            return;
+        };
+
+        let (spread, transform, clip_path) = match fit {
+            ImageFit::Stretch => (
+                SpreadMode::Pad,
+                Transform::from_row(rect.width / img_w, 0.0, 0.0, rect.height / img_h, rect.x, rect.y),
+                outer_path,
+            ),
+            ImageFit::Contain => {
+                let s = (rect.width / img_w).min(rect.height / img_h);
+                let dw = img_w * s;
+                let dh = img_h * s;
+                let dx = rect.x + (rect.width - dw) * 0.5;
+                let dy = rect.y + (rect.height - dh) * 0.5;
+                let dst = Rect::new(dx, dy, dw, dh);
+                let Some(dst_path) = rounded_rect_per_corner(dst, radii) else {
+                    return;
+                };
+                let max_r = radii
+                    .iter()
+                    .copied()
+                    .filter(|r| r.is_finite() && *r > 0.0)
+                    .fold(0.0_f32, f32::max);
+                if max_r > 0.0 {
+                    self.draw(&Command::PushRoundedClip {
+                        rect,
+                        radius: max_r,
+                    });
+                }
+                let pattern = Pattern::new(
+                    src,
+                    SpreadMode::Pad,
+                    FilterQuality::Bilinear,
+                    1.0,
+                    Transform::from_row(s, 0.0, 0.0, s, dx, dy),
+                );
+                let paint = Paint {
+                    shader: pattern,
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                self.fill(Some(dst_path), &paint);
+                if max_r > 0.0 {
+                    self.draw(&Command::PopClip);
+                }
+                return;
+            }
+            ImageFit::Cover => {
+                let s = (rect.width / img_w).max(rect.height / img_h);
+                let dw = img_w * s;
+                let dh = img_h * s;
+                let dx = rect.x + (rect.width - dw) * 0.5;
+                let dy = rect.y + (rect.height - dh) * 0.5;
+                (
+                    SpreadMode::Pad,
+                    Transform::from_row(s, 0.0, 0.0, s, dx, dy),
+                    outer_path,
+                )
+            }
+            ImageFit::Tile { tile_w, tile_h } => {
+                let tw = if tile_w.is_finite() && tile_w > 0.0 {
+                    tile_w
+                } else {
+                    img_w
+                };
+                let th = if tile_h.is_finite() && tile_h > 0.0 {
+                    tile_h
+                } else {
+                    img_h
+                };
+                (
+                    SpreadMode::Repeat,
+                    Transform::from_row(tw / img_w, 0.0, 0.0, th / img_h, rect.x, rect.y),
+                    outer_path,
+                )
+            }
+        };
+
+        let pattern = Pattern::new(src, spread, FilterQuality::Bilinear, 1.0, transform);
+        let paint = Paint {
+            shader: pattern,
+            anti_alias: true,
+            ..Paint::default()
+        };
+        self.fill(Some(clip_path), &paint);
+    }
+
+    fn backdrop_shader(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        variant: u32,
+        time_sec: f32,
+        primary: Color,
+        secondary: Color,
+    ) {
+        if variant != 3 {
+            self.gradient(rect, radius, primary, secondary);
+            return;
+        }
+        if rect.is_empty() {
+            return;
+        }
+        let dev = rect.to_device(self.scale);
+        let local = local_device_rect(dev, self.origin, (self.pixmap.width(), self.pixmap.height()));
+        if local.is_empty() {
+            return;
+        }
+        let rw = dev.width.max(1) as f32;
+        let rh = dev.height.max(1) as f32;
+        let aspect = rw / rh;
+        let phase = if time_sec.is_finite() {
+            time_sec * std::f32::consts::FRAC_PI_8
+        } else {
+            0.0
+        };
+        let pw = self.pixmap.width() as usize;
+        let pixels = self.pixmap.pixels_mut();
+        let x0 = local.x as usize;
+        let y0 = local.y as usize;
+        let x1 = x0 + local.width as usize;
+        let y1 = y0 + local.height as usize;
+        let ox = i64::from(self.origin.0) - i64::from(dev.x);
+        let oy = i64::from(self.origin.1) - i64::from(dev.y);
+
+        for py in y0..y1 {
+            let v = ((py as i64 + oy) as f32 / rh).clamp(0.0, 1.0);
+            let row = py * pw;
+            for px in x0..x1 {
+                let u = ((px as i64 + ox) as f32 / rw).clamp(0.0, 1.0);
+                let sun_dx = u - 0.18;
+                let sun_dy = (v - 0.08) * 1.35;
+                let sun_cone = (-(sun_dx * sun_dx + sun_dy * sun_dy) * 2.8).exp();
+                let vx = u - 0.5;
+                let vy = v - 0.45;
+                let edge_v = ((vx * vx + vy * vy) * 1.4).clamp(0.0, 1.0);
+                let depth_t = ((v * 0.82 + edge_v * 0.35 - 0.18) / (0.96 - 0.18)).clamp(0.0, 1.0);
+                let depth_smooth = depth_t * depth_t * (3.0 - 2.0 * depth_t);
+
+                // pelagic #0D4A59 -> abyss #061E29 -> lagoon #1D7D87
+                let mut r = 0.051 + (0.024 - 0.051) * depth_smooth;
+                let mut g = 0.290 + (0.118 - 0.290) * depth_smooth;
+                let mut b = 0.349 + (0.161 - 0.349) * depth_smooth;
+                let l_mix = sun_cone * 0.85;
+                r += (0.114 - r) * l_mix;
+                g += (0.490 - g) * l_mix;
+                b += (0.529 - b) * l_mix;
+
+                let wx = u * aspect * 5.8;
+                let wy = v * 5.8;
+                let w1 = (wx * 0.85 - wy * 0.42 + phase + (wy * 0.7 - phase * 0.4).sin() * 0.55).sin();
+                let w2 = (wx * 1.45 + wy * 0.68 - phase * 0.85 + 1.2).sin();
+                let swell = ((w1 * 0.62 + w2 * 0.38) * 0.5 + 0.5).clamp(0.0, 1.0);
+                let scatter = swell.powf(1.8) * (0.45 + 0.55 * (1.0 - v)) * 0.32;
+                r += (0.157 - r) * scatter;
+                g += (0.651 - g) * scatter;
+                b += (0.659 - b) * scatter;
+
+                let p1x = wx * 1.15 + phase * 0.35;
+                let p1y = wy * 1.15 - phase * 0.22;
+                let c1 = (p1x * 1.32 + (p1y * 1.68 + phase * 0.7).sin()).sin()
+                    + (p1y * 1.44 - (p1x * 1.18 - phase * 0.55).sin()).cos();
+                let f1 = (1.0 - (c1.abs() * 0.55).clamp(0.0, 1.0)).powi(6);
+                let caustic_raw = f1 * (-v * 1.25).exp() * (0.38 + 0.62 * sun_cone);
+                let caustic = (caustic_raw / (1.0 + caustic_raw * 0.9)) * 0.34;
+                r = (r + 0.867 * caustic * (0.94 - r * 0.45)).clamp(0.0, 0.95);
+                g = (g + 0.969 * caustic * (0.94 - g * 0.45)).clamp(0.0, 0.95);
+                b = (b + 0.973 * caustic * (0.94 - b * 0.45)).clamp(0.0, 0.95);
+
+                if let Some(c) = PremultipliedColorU8::from_rgba(
+                    (r * 255.0).round() as u8,
+                    (g * 255.0).round() as u8,
+                    (b * 255.0).round() as u8,
+                    255,
+                ) {
+                    pixels[row + px] = c;
+                }
+            }
+        }
+    }
+
+    fn clip_sand_header(
+        &mut self,
+        rect: Rect,
+        radii: [f32; 4],
+        base_sand: Color,
+        track_color: Color,
+        grain_strength: f32,
+        shoreline_foam: f32,
+    ) {
+        if !positive(rect.width) || !positive(rect.height) || base_sand.a <= 0.001 {
+            return;
+        }
+        let blended = base_sand.mix(track_color, 0.28).with_alpha(base_sand.a);
+        let top_col = blended.mix(Color::rgb(0xFF, 0xFB, 0xEE), 0.14);
+        let bot_col = blended.mix(Color::rgb(0xB8, 0x9F, 0x72), 0.08);
+        let path = rounded_rect_per_corner(rect, radii);
+        let grad_paint = if let Some(shader) = LinearGradient::new(
+            tiny_skia::Point::from_xy(rect.x, rect.y),
+            tiny_skia::Point::from_xy(rect.x, rect.bottom()),
+            vec![
+                GradientStop::new(0.0, skia_color(top_col)),
+                GradientStop::new(1.0, skia_color(bot_col)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            Paint {
+                shader,
+                anti_alias: true,
+                ..Paint::default()
+            }
+        } else {
+            paint(blended)
+        };
+        self.fill(path, &grad_paint);
+
+        if grain_strength > 0.01 && rect.width >= 4.0 && rect.height >= 4.0 {
+            let step = 3.0;
+            let mut y = rect.y + 1.0;
+            while y < rect.bottom() - 2.0 {
+                let mut x = rect.x + 1.0;
+                while x < rect.right() - 1.0 {
+                    let h = (((x as u32).wrapping_mul(374_761_393))
+                        ^ ((y as u32).wrapping_mul(668_265_263)))
+                        & 0xFF;
+                    if h > 215 {
+                        let dot_col = Color::rgb(0xFF, 0xFA, 0xEC)
+                            .with_alpha(0.14 * grain_strength.clamp(0.0, 1.0) * base_sand.a);
+                        self.fill(rounded_rect(Rect::new(x, y, 1.0, 1.0), 0.0), &paint(dot_col));
+                    } else if h < 35 {
+                        let dot_col = Color::rgb(0x52, 0x42, 0x26)
+                            .with_alpha(0.08 * grain_strength.clamp(0.0, 1.0) * base_sand.a);
+                        self.fill(rounded_rect(Rect::new(x, y, 1.0, 1.0), 0.0), &paint(dot_col));
+                    }
+                    x += step;
+                }
+                y += step;
+            }
+        }
+
+        if shoreline_foam > 0.001 && rect.height >= 2.0 {
+            let foam = Color::rgb(0xF6, 0xFC, 0xFD)
+                .with_alpha((0.52 * shoreline_foam * base_sand.a).clamp(0.0, 1.0));
+            let foam_r = Rect::new(rect.x, rect.bottom() - 1.5, rect.width, 1.0);
+            self.fill(rounded_rect(foam_r, 0.0), &paint(foam));
+        }
+    }
+
+    fn clip_seaglass_body(
+        &mut self,
+        rect: Rect,
+        radii: [f32; 4],
+        track_color: Color,
+        glass_tint: Color,
+        body_opacity: f32,
+        rim_alpha: f32,
+    ) {
+        if !positive(rect.width) || !positive(rect.height) || track_color.a <= 0.001 {
+            return;
+        }
+        let op = body_opacity.clamp(0.04, 0.75) * track_color.a;
+        let glass_rgb = track_color.mix(glass_tint, 0.42);
+        let top_col = glass_rgb.mix(Color::rgb(0xE8, 0xFA, 0xFC), 0.24).with_alpha(op);
+        let bot_col = glass_rgb.with_alpha((op * 0.88).clamp(0.04, 0.75));
+        let path = rounded_rect_per_corner(rect, radii);
+        let grad_paint = if let Some(shader) = LinearGradient::new(
+            tiny_skia::Point::from_xy(rect.x, rect.y),
+            tiny_skia::Point::from_xy(rect.right(), rect.bottom()),
+            vec![
+                GradientStop::new(0.0, skia_color(top_col)),
+                GradientStop::new(1.0, skia_color(bot_col)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            Paint {
+                shader,
+                anti_alias: true,
+                ..Paint::default()
+            }
+        } else {
+            paint(glass_rgb.with_alpha(op))
+        };
+        self.fill(path, &grad_paint);
+
+        if rim_alpha > 0.001 {
+            let rim = Color::rgb(0xFF, 0xFF, 0xFF)
+                .with_alpha((0.46 * rim_alpha * track_color.a).clamp(0.0, 1.0));
+            self.outline_per_corner(rect, radii, 1.0, rim);
+        }
     }
 
     fn shadow(

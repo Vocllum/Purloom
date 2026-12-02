@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "id": "frost_glass",
+  "name": "Frost Glass",
+  "base_preset": "Day",
+  "control_craft": "frost",
+  "craft_params": {
+    "highlight_strength": 1.15,
+    "shadow_strength": 0.85,
+    "gloss_exponent": 28.0,
+    "warmth": -0.35,
+    "groove_depth": 0.90
+  },
+  "backdrop": {
+    "kind": "shader",
+    "shader": "gradient_wave",
+    "params": {
+      "primary": "#16293B",
+      "secondary": "#2E5475",
+      "wave_amplitude": 1.0,
+      "grain": 0.015
+    }
+  },
+  "clip_material": {
+    "header_style": "tinted_flat",
+    "body_style": "frosted_glass",
+    "header_opacity": 0.88,
+    "body_opacity": 0.28,
+    "sand_grain": 0.0,
+    "shoreline_foam": 0.0,
+    "glass_rim_alpha": 0.82
+  },
+  "sheet_material": {
+    "sheet_opacity": 0.92,
+    "sheet_blur_px": 0.0,
+    "corner_radius_scale": 1.1
+  },
+  "palette": {
+    "desk": "#1B3146",
+    "sheet": "#EDF4FA",
+    "sheet_2": "#E2ECF5",
+    "sheet_3": "#D6E3F0",
+    "canvas": "#F5F9FD",
+    "well": "#DAE6F2",
+    "raised": "#FFFFFF",
+    "line": "#C0D0E0",
+    "line_strong": "#9BB2C7",
+    "ink": "#13202E",
+    "sub": "#314457",
+    "muted": "#455B70",
+    "on_primary": "#FFFFFF",
+    "primary": "#994638",
+    "primary_soft": "#F2DDD9",
+    "select": "#1E6696",
+    "play": "#1A334A",
+    "play_on": "#F5F9FD",
+    "run": "#2D755C",
+    "playhead": "#8E691D",
+    "record": "#BD4234",
+    "shade": "#0B1E3026",
+    "shade_2": "#0B1E3016",
+    "shade_3": "#0B1E300B",
+    "light": "#FFFFFFF2",
+    "footer_bg": "#E3EDF6",
+    "footer_icon": "#455B70",
+    "footer_icon_on": "#13202E",
+    "footer_icon_on_bg": "#FFFFFF",
+    "control_track": "#9BB2C7"
+  }
+}

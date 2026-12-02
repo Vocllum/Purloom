@@ -58,17 +58,16 @@ impl V2Workbench {
                 return;
             }
         }
-        if (key == Key::F1 && !mods.ctrl && !mods.alt && !mods.meta)
-            || ((mods.ctrl || mods.meta) && matches!(key, Key::Char('k' | 'K' | '\u{0b}')))
+        if ((key == Key::F1 && !mods.ctrl && !mods.alt && !mods.meta)
+            || ((mods.ctrl || mods.meta) && matches!(key, Key::Char('k' | 'K' | '\u{0b}'))))
+            && self.active_dialog.is_none()
         {
-            if self.active_dialog.is_none() {
-                if self.command_bar_open {
-                    self.close_command_bar();
-                } else {
-                    self.open_command_bar();
-                }
-                return;
+            if self.command_bar_open {
+                self.close_command_bar();
+            } else {
+                self.open_command_bar();
             }
+            return;
         }
         if mods.ctrl || mods.meta {
             match key {

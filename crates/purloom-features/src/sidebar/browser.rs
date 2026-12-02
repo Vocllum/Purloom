@@ -226,7 +226,7 @@ pub(super) fn paint_browser(
     }
 
     // Drag-ready item rows with category/CLAP badges, high-contrast selection ink, and CueBus audition
-    let sel_tint = if ctx.theme.is_dark() { 0.24 } else { 0.16 };
+    let sel_tint = if ctx.is_dark() { 0.24 } else { 0.16 };
     for (idx, item) in items.iter().enumerate() {
         let Some(&(_, row)) = layout.item_rects.get(idx) else {
             break;

@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use purloom_gfx::{Color, Command, LineCapStyle, PathData, Point, Rect, StrokeStyle};
-use purloom_ui_core::{clip_tint, radius, type_scale, TextAlign};
+use purloom_ui_core::{
+    clip_tint, radius, type_scale, ClipBodyMaterial, ClipHeaderMaterial, TextAlign,
+};
 
 use crate::PaintCtx;
 
@@ -61,17 +63,29 @@ impl<'a> ClipSpec<'a> {
     }
 }
 
-/// Relative luminance used to guarantee crisp legibility for text on an 85% coloured clip header.
-fn header_text_color(base: Color, is_dark_theme: bool) -> Color {
-    let luma = 0.2126 * base.r + 0.7152 * base.g + 0.0722 * base.b;
-    if luma > 0.46 || is_dark_theme && luma > 0.36 {
-        Color::rgb(0x16, 0x1A, 0x20)
+fn wcag_contrast(a: Color, b: Color) -> f32 {
+    let la = crate::relative_luminance(a);
+    let lb = crate::relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Guarantees WCAG-legible dark or ivory ink against the actual rendered clip header surface.
+pub fn best_header_text_color(effective_bg: Color, backdrop_surface: Color, alpha: f32) -> Color {
+    let a = alpha.clamp(0.0, 1.0);
+    let composited = backdrop_surface.mix(effective_bg, a);
+    let dark_ink = Color::rgb(0x14, 0x18, 0x1E);
+    let light_ink = Color::rgb(0xFB, 0xFA, 0xF7);
+    if wcag_contrast(dark_ink, composited) >= wcag_contrast(light_ink, composited) {
+        dark_ink
     } else {
-        Color::rgb(0xFB, 0xFA, 0xF7)
+        light_ink
     }
 }
 
-/// Draws a D31 tinted clip (audio waveform or MIDI notes) into `ctx.cmds`.
+/// Draws a D31 tinted clip (audio waveform or MIDI notes) into `ctx.cmds`, applying any
+/// active declarative [`ClipMaterialSpec`] (`SandGrain` + `SeaGlass` on Tide, `PaperWash`,
+/// `FrostedGlass`, `BrushedMetal`).
 pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
     if rect.is_empty() || rect.width < 2.0 || rect.height < 6.0 {
         return;
@@ -82,40 +96,140 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
         .min(rect.width * 0.25);
     let mute_mul = if spec.muted { 0.42 } else { 1.0 };
     let tint = clip_tint(spec.color);
+    let clip_mat = ctx.craft.clip_material;
 
     ctx.cmds.push(Command::PushRoundedClip { rect, radius: r });
 
-    // 1. 18% body fill
-    ctx.cmds.push(Command::Rect {
-        rect,
-        radius: r,
-        color: tint.body.with_alpha(tint.body.a * mute_mul),
-    });
+    // 1. Clip body surface
+    match clip_mat.body_style {
+        ClipBodyMaterial::TintedFlat => {
+            ctx.cmds.push(Command::Rect {
+                rect,
+                radius: r,
+                color: spec.color.with_alpha(clip_mat.body_opacity * mute_mul),
+            });
+        }
+        ClipBodyMaterial::SeaGlass => {
+            ctx.cmds.push(Command::ClipSeaGlassBody {
+                rect,
+                radii: [r; 4],
+                track_color: spec.color.with_alpha(mute_mul),
+                glass_tint: Color::rgb(0x7A, 0xD2, 0xD6),
+                body_opacity: clip_mat.body_opacity,
+                rim_alpha: clip_mat.glass_rim_alpha,
+            });
+        }
+        ClipBodyMaterial::FrostedGlass => {
+            ctx.cmds.push(Command::ClipSeaGlassBody {
+                rect,
+                radii: [r; 4],
+                track_color: spec.color.with_alpha(mute_mul),
+                glass_tint: Color::rgb(0xDC, 0xEC, 0xFA),
+                body_opacity: clip_mat.body_opacity,
+                rim_alpha: clip_mat.glass_rim_alpha,
+            });
+        }
+        ClipBodyMaterial::InkWash => {
+            let wash = spec.color.mix(pal.sheet, 0.24);
+            ctx.cmds.push(Command::Rect {
+                rect,
+                radius: r,
+                color: wash.with_alpha(clip_mat.body_opacity * mute_mul),
+            });
+        }
+    }
 
-    // 2. 85% top-rounded header `[r, r, 0, 0]`
+    // 2. Top-rounded header `[r, r, 0, 0]`
     let header_h = if rect.height >= 34.0 {
         17.0
     } else {
         (rect.height * 0.42).clamp(11.0, 16.0)
     };
     let header_rect = Rect::new(rect.x, rect.y, rect.width, header_h);
-    ctx.cmds.push(Command::RoundedRect {
-        rect: header_rect,
-        radii: [r, r, 0.0, 0.0],
-        fill: tint.header.with_alpha(tint.header.a * mute_mul),
-        border_width: 0.0,
-        border_color: Color::TRANSPARENT,
-    });
-    ctx.cmds.push(Command::InnerShadow {
-        rect: header_rect,
-        radius: r,
-        blur: 0.0,
-        spread: 0.0,
-        offset: Point::new(0.0, 1.0),
-        color: Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(
-            (if ctx.theme.is_dark() { 0.14 } else { 0.28 }) * mute_mul,
-        ),
-    });
+    let header_alpha = clip_mat.header_opacity * mute_mul;
+    let effective_header_bg = match clip_mat.header_style {
+        ClipHeaderMaterial::TintedFlat => {
+            ctx.cmds.push(Command::RoundedRect {
+                rect: header_rect,
+                radii: [r, r, 0.0, 0.0],
+                fill: spec.color.with_alpha(header_alpha),
+                border_width: 0.0,
+                border_color: Color::TRANSPARENT,
+            });
+            ctx.cmds.push(Command::InnerShadow {
+                rect: header_rect,
+                radius: r,
+                blur: 0.0,
+                spread: 0.0,
+                offset: Point::new(0.0, 1.0),
+                color: Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(
+                    (if ctx.is_dark() { 0.14 } else { 0.28 }) * mute_mul,
+                ),
+            });
+            spec.color
+        }
+        ClipHeaderMaterial::SandGrain => {
+            let base_sand = clip_mat
+                .sand_tint
+                .unwrap_or_else(|| Color::rgb(0xE6, 0xD4, 0xAE));
+            ctx.cmds.push(Command::ClipSandHeader {
+                rect: header_rect,
+                radii: [r, r, 0.0, 0.0],
+                base_sand: base_sand.with_alpha(header_alpha),
+                track_color: spec.color,
+                grain_strength: clip_mat.sand_grain,
+                shoreline_foam: clip_mat.shoreline_foam,
+            });
+            base_sand.mix(spec.color, 0.28)
+        }
+        ClipHeaderMaterial::PaperWash => {
+            let wash = pal.sheet_2.mix(spec.color, 0.38);
+            ctx.cmds.push(Command::RoundedRect {
+                rect: header_rect,
+                radii: [r, r, 0.0, 0.0],
+                fill: wash.with_alpha(header_alpha),
+                border_width: 0.0,
+                border_color: Color::TRANSPARENT,
+            });
+            ctx.cmds.push(Command::Line {
+                from: Point::new(header_rect.x, header_rect.bottom() - 0.5),
+                to: Point::new(header_rect.right(), header_rect.bottom() - 0.5),
+                width: 1.0,
+                color: pal.line_strong.with_alpha(0.65 * mute_mul),
+            });
+            wash
+        }
+        ClipHeaderMaterial::CeramicGlaze => {
+            let glaze_col = spec.color.with_alpha(header_alpha);
+            ctx.cmds.push(Command::CeramicCap {
+                rect: header_rect,
+                radii: [r, r, 0.0, 0.0],
+                base: glaze_col,
+                highlight: spec
+                    .color
+                    .mix(Color::rgb(0xFF, 0xFD, 0xF8), 0.35)
+                    .with_alpha(0.55 * mute_mul),
+                rim_light: Color::rgb(0xFF, 0xFD, 0xF8).with_alpha(0.45 * mute_mul),
+                rim_shade: pal.shade.with_alpha(pal.shade.a * mute_mul),
+                gloss: 14.0,
+                warmth: 0.15,
+            });
+            spec.color
+        }
+        ClipHeaderMaterial::BrushedMetal => {
+            let metal_base = pal.raised.mix(spec.color, 0.35);
+            ctx.cmds.push(Command::BrushedMetal {
+                rect: header_rect,
+                radius: [r, r, 0.0, 0.0],
+                base: metal_base.with_alpha(header_alpha),
+                tint: spec.color.with_alpha(0.42),
+                chamfer_light: pal.light.with_alpha(0.55 * mute_mul),
+                chamfer_shade: pal.shade.with_alpha(0.35 * mute_mul),
+                grain_strength: 0.55,
+            });
+            metal_base
+        }
+    };
 
     if rect.width > 16.0 && !spec.title.is_empty() {
         let text_rect = Rect::new(
@@ -124,7 +238,7 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
             (header_rect.width - 12.0).max(0.0),
             header_rect.height,
         );
-        let title_fg = header_text_color(spec.color, ctx.theme.is_dark())
+        let title_fg = best_header_text_color(effective_header_bg, pal.canvas, header_alpha)
             .with_alpha(if spec.muted { 0.65 } else { 0.96 });
         ctx.text.draw_label(
             spec.title,
@@ -136,7 +250,7 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
         );
     }
 
-    // 3. Body content (70% waveform ribbon OR 85% mini MIDI notes)
+    // 3. Body content (high-contrast waveform ribbon OR mini MIDI notes)
     let body = Rect::new(
         rect.x + 1.0,
         header_rect.bottom() + 1.0,
@@ -144,22 +258,26 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
         (rect.bottom() - header_rect.bottom() - 2.0).max(0.0),
     );
     if !body.is_empty() {
+        let is_glass = matches!(
+            clip_mat.body_style,
+            ClipBodyMaterial::SeaGlass | ClipBodyMaterial::FrostedGlass
+        );
+        let wave_col = if is_glass {
+            spec.color.mix(pal.ink, 0.24).with_alpha(0.84 * mute_mul)
+        } else {
+            tint.waveform.with_alpha(tint.waveform.a * mute_mul)
+        };
+        let notes_col = if is_glass {
+            spec.color.mix(pal.ink, 0.16).with_alpha(0.92 * mute_mul)
+        } else {
+            tint.notes.with_alpha(tint.notes.a * mute_mul)
+        };
         match spec.content {
             ClipContent::AudioWaveform(peaks) => {
-                draw_waveform_columns(
-                    body,
-                    peaks,
-                    tint.waveform.with_alpha(tint.waveform.a * mute_mul),
-                    ctx.cmds,
-                );
+                draw_waveform_columns(body, peaks, wave_col, ctx.cmds);
             }
             ClipContent::MidiNotes(notes) => {
-                draw_mini_midi(
-                    body,
-                    notes,
-                    tint.notes.with_alpha(tint.notes.a * mute_mul),
-                    ctx.cmds,
-                );
+                draw_mini_midi(body, notes, notes_col, ctx.cmds);
             }
             ClipContent::Empty => {}
         }
