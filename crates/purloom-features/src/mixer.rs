@@ -142,41 +142,31 @@ pub fn layout_mixer(body: Rect, vm: &StudioViewModel) -> MixerLayout {
         master_tracks.push(m);
     }
 
-    let loudness_w = 102.0_f32.min((body.width * 0.28).max(60.0));
-    let gap = 5.0;
-    let master_gap = 8.0;
-    let loudness_gap = 6.0;
-    let min_sw = 80.0;
+    let gap = 1.0;
+    let master_gap = 6.0;
+    let min_sw = 82.0;
     let max_sw = 118.0;
 
     let scroll_count = scroll_tracks.len();
     let master_count = master_tracks.len();
-    let total_slots = (scroll_count + master_count).max(1);
 
-    let (sw, master_w, strips_clip_w) = if master_count > 0 {
-        let reserved_gaps = loudness_gap
-            + master_gap
-            + gap * master_count.saturating_sub(1) as f32
-            + gap * scroll_count.saturating_sub(1) as f32;
-        let budget = (body.width - loudness_w - reserved_gaps).max(min_sw);
-        let sw = (budget / total_slots as f32).clamp(min_sw, max_sw);
-        let max_master_total = (body.width - loudness_w - loudness_gap - master_gap - 60.0)
-            .max(min_sw);
-        let single_max_m = ((max_master_total - gap * master_count.saturating_sub(1) as f32)
-            / master_count as f32)
-            .clamp(56.0, 108.0);
-        let master_w = sw.min(single_max_m).max(min_sw.min(single_max_m));
-        let master_total_w =
-            master_w * master_count as f32 + gap * master_count.saturating_sub(1) as f32;
-        let clip_w = (body.width - loudness_w - loudness_gap - master_total_w - master_gap)
-            .max(48.0);
-        (sw, master_w, clip_w)
+    let master_w = if master_count > 0 {
+        132.0_f32.min((body.width * 0.30).max(96.0))
     } else {
-        let clip_w = (body.width - loudness_w - loudness_gap).max(60.0);
-        let avail_w = (clip_w - gap * scroll_count.saturating_sub(1) as f32).max(min_sw);
-        let sw = (avail_w / scroll_count.max(1) as f32).clamp(min_sw, max_sw);
-        (sw, 0.0, clip_w)
+        0.0
     };
+    let master_total_w = if master_count > 0 {
+        master_w * master_count as f32 + gap * master_count.saturating_sub(1) as f32
+    } else {
+        0.0
+    };
+    let strips_clip_w = if master_count > 0 {
+        (body.width - master_total_w - master_gap).max(48.0)
+    } else {
+        body.width.max(48.0)
+    };
+    let avail_scroll_w = (strips_clip_w - gap * scroll_count.saturating_sub(1) as f32).max(min_sw);
+    let sw = (avail_scroll_w / scroll_count.max(1) as f32).clamp(min_sw, max_sw);
 
     let strips_clip = Rect::new(body.x, body.y, strips_clip_w, body.height);
     let total_scroll_w =
@@ -193,18 +183,23 @@ pub fn layout_mixer(body: Rect, vm: &StudioViewModel) -> MixerLayout {
     }
 
     let mut master_x = strips_clip.right() + master_gap;
+    let mut loudness_rect = Rect::ZERO;
     for tr in &master_tracks {
         let r = Rect::new(master_x, body.y, master_w, body.height);
-        strips.push(build_strip_layout(tr, r, vm));
+        let st = build_strip_layout(tr, r, vm);
+        if loudness_rect.is_empty() {
+            // Fold Integrated LUFS, Short-Term LUFS, and True Peak directly into the upper
+            // section of the wider 132px pinned Master strip (no separate broadcast side-card).
+            let lufs_top = r.y + 40.0;
+            let lufs_h = (st.fader_rect.y - lufs_top - 4.0).clamp(58.0, 96.0);
+            loudness_rect = Rect::new(r.x + 4.0, lufs_top, (r.width - 8.0).max(60.0), lufs_h);
+        }
+        strips.push(st);
         master_x += master_w + gap;
     }
-
-    let loudness_x = if master_count > 0 {
-        (body.right() - loudness_w).max(master_x - gap + loudness_gap)
-    } else {
-        (body.right() - loudness_w).max(strips_clip.right() + loudness_gap)
-    };
-    let loudness_rect = Rect::new(loudness_x, body.y, loudness_w, body.height);
+    if loudness_rect.is_empty() {
+        loudness_rect = Rect::new(body.right() - 124.0, body.y + 40.0, 120.0, 76.0);
+    }
 
     MixerLayout {
         strips,
@@ -345,11 +340,6 @@ pub fn register_mixer_hits(layout: &MixerLayout, hits: &mut HitStack) {
         HitRegion::new(ID_MIX_SCROLL_AREA, layout.strips_clip, Sense::SCROLL)
             .layer(ZLayer::Base),
     );
-    hits.add(
-        HitRegion::new(ID_MIX_MASTER_METER, layout.loudness_rect, Sense::CLICK)
-            .layer(ZLayer::Base)
-            .cursor(CursorIcon::Pointer),
-    );
     let split = layout.scrollable_count.min(layout.strips.len());
     hits.push_clip(layout.strips_clip);
     for st in &layout.strips[..split] {
@@ -359,6 +349,11 @@ pub fn register_mixer_hits(layout: &MixerLayout, hits: &mut HitStack) {
     for st in &layout.strips[split..] {
         register_strip_hits(st, hits);
     }
+    hits.add(
+        HitRegion::new(ID_MIX_MASTER_METER, layout.loudness_rect, Sense::CLICK)
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::Pointer),
+    );
 }
 
 fn register_strip_hits(st: &ChannelStripLayout, hits: &mut HitStack) {
@@ -506,15 +501,13 @@ pub(crate) fn paint_mixer_with_overlay(
     ctx.cmds.push(Command::PopClip);
 
     if split < layout.strips.len() {
-        let sep_x = layout.strips_clip.right() + 4.0;
-        if sep_x < layout.loudness_rect.x - 2.0 {
-            ctx.cmds.push(Command::Line {
-                from: Point::new(sep_x, layout.strips_clip.y + 4.0),
-                to: Point::new(sep_x, layout.strips_clip.bottom() - 4.0),
-                width: 1.0,
-                color: pal.line_strong,
-            });
-        }
+        let sep_x = layout.strips_clip.right() + 3.0;
+        ctx.cmds.push(Command::Line {
+            from: Point::new(sep_x, layout.strips_clip.y),
+            to: Point::new(sep_x, layout.strips_clip.bottom()),
+            width: 1.0,
+            color: pal.line_strong,
+        });
         let synth_master = synth_master_track_vm(vm);
         for st in &layout.strips[split..] {
             let tr = match vm.tracks.iter().find(|t| t.id == st.track_id) {
@@ -534,56 +527,57 @@ pub(crate) fn paint_mixer_with_overlay(
         }
     }
 
-    // Dedicated Loudness (`响度`) BS.1770 LUFS + True Peak strip on far right
+    // Integrated BS.1770 LUFS + True Peak readout folded directly inside the pinned 132px Master strip
     let lr = layout.loudness_rect;
-    ctx.cmds.push(Command::RoundedRect {
-        rect: lr,
-        radii: [radius::CARD; 4],
-        fill: pal.sheet_2,
-        border_width: 1.0,
-        border_color: pal.line,
-    });
-    ctx.text.draw_label(
-        "响度",
-        &type_scale::LABEL_12,
-        Rect::new(lr.x + 8.0, lr.y + 8.0, lr.width - 16.0, 16.0),
-        TextAlign::Start,
-        pal.ink,
-        ctx.cmds,
-    );
-    ctx.text.draw_label(
-        "综合",
-        &type_scale::CAPTION_10,
-        Rect::new(lr.x + 8.0, lr.y + 26.0, lr.width - 16.0, 14.0),
-        TextAlign::Start,
-        pal.muted,
-        ctx.cmds,
-    );
-    let lufs_txt = if vm.master_lufs <= -59.5 {
-        "-inf LUFS".to_owned()
-    } else {
-        format!("{:.1} LUFS", vm.master_lufs)
-    };
-    ctx.text.draw_label(
-        &lufs_txt,
-        &type_scale::READOUT_11,
-        Rect::new(lr.x + 8.0, lr.y + 42.0, lr.width - 16.0, 16.0),
-        TextAlign::Start,
-        pal.ink,
-        ctx.cmds,
-    );
+    if !lr.is_empty() {
+        draw_well(lr, radius::CHIP, Some(pal.well), pal, ctx.cmds);
+        let pad_x = 6.0;
+        let inner_w = (lr.width - pad_x * 2.0).max(20.0);
+        let lufs_txt = if vm.master_lufs <= -59.5 {
+            "-inf LUFS".to_owned()
+        } else {
+            format!("{:.1} LUFS", vm.master_lufs)
+        };
+        let short_val = if vm.short_lufs <= -59.5 {
+            if vm.momentary_lufs <= -59.5 {
+                "-inf".to_owned()
+            } else {
+                format!("{:.1}", vm.momentary_lufs)
+            }
+        } else {
+            format!("{:.1}", vm.short_lufs)
+        };
+        let tp_txt = if vm.true_peak_db <= -59.5 {
+            "-inf dBTP".to_owned()
+        } else {
+            format!("{:.1} dBTP", vm.true_peak_db)
+        };
 
-    let bot_y = (lr.bottom() - 60.0).max(lr.y + 60.0);
-    let bar_top = lr.y + 64.0;
-    let max_bar_bottom = bot_y - 10.0;
-    let avail_bar_h = max_bar_bottom - bar_top;
-    if avail_bar_h >= 16.0 {
-        let bar_h = avail_bar_h;
-        let lufs_rect = Rect::new(lr.x + 8.0, bar_top, lr.width - 16.0, bar_h);
-        let bar_w = 5.0_f32.min(lufs_rect.width * 0.25).max(3.5);
-        let bar = Rect::new(lufs_rect.x + 2.0, lufs_rect.y, bar_w, lufs_rect.height);
-        draw_well(bar, radius::CHIP * 0.5, None, pal, ctx.cmds);
+        // Row 1: Integrated LUFS
+        ctx.text.draw_label(
+            "综合",
+            &type_scale::CAPTION_10,
+            Rect::new(lr.x + pad_x, lr.y + 4.0, 30.0, 14.0),
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+        ctx.text.draw_label(
+            &lufs_txt,
+            &type_scale::MONO_10_5,
+            Rect::new(lr.x + pad_x + 30.0, lr.y + 4.0, (inner_w - 30.0).max(20.0), 14.0),
+            TextAlign::End,
+            pal.ink,
+            ctx.cmds,
+        );
 
+        // Row 2: Horizontal target bar (-42..0 LUFS with -14 target notch)
+        let bar = Rect::new(lr.x + pad_x, lr.y + 21.0, inner_w, 5.0);
+        ctx.cmds.push(Command::Rect {
+            rect: bar,
+            radius: 1.5,
+            color: pal.line.with_alpha(0.45),
+        });
         let lufs_to_norm = |lufs: f32| ((lufs + 42.0) / 42.0).clamp(0.0, 1.0);
         let lvl = lufs_to_norm(vm.master_lufs);
         let target_n = lufs_to_norm(vm.lufs_target);
@@ -593,8 +587,7 @@ pub(crate) fn paint_mixer_with_overlay(
             } else {
                 pal.run
             };
-            let fill_h = (bar.height * lvl).min(bar.height);
-            let fill_r = Rect::new(bar.x, bar.bottom() - fill_h, bar.width, fill_h);
+            let fill_r = Rect::new(bar.x, bar.y, (bar.width * lvl).min(bar.width), bar.height);
             if let Some(ov) = overlay {
                 ov.push_meter_bar(fill_r, fill_color);
             } else {
@@ -605,79 +598,54 @@ pub(crate) fn paint_mixer_with_overlay(
                 });
             }
         }
-        let ty = bar.bottom() - target_n * bar.height;
+        let tx = bar.x + target_n * bar.width;
         ctx.cmds.push(Command::Line {
-            from: Point::new(bar.x - 2.0, ty),
-            to: Point::new(bar.right() + 4.0, ty),
+            from: Point::new(tx, bar.y - 1.5),
+            to: Point::new(tx, bar.bottom() + 1.5),
             width: 1.5,
             color: pal.ink,
         });
-        let target_lbl = format!("目标 {:.0}", vm.lufs_target);
-        let target_rect = Rect::new(
-            bar.right() + 6.0,
-            (ty - 7.0).clamp(lufs_rect.y, (lufs_rect.bottom() - 14.0).max(lufs_rect.y)),
-            (lufs_rect.right() - (bar.right() + 6.0) - 2.0).max(0.0),
-            14.0,
+
+        // Row 3: Short-Term LUFS + Target
+        ctx.text.draw_label(
+            &format!("短期 {short_val}"),
+            &type_scale::CAPTION_10,
+            Rect::new(lr.x + pad_x, lr.y + 29.0, inner_w * 0.54, 13.0),
+            TextAlign::Start,
+            pal.sub,
+            ctx.cmds,
         );
         ctx.text.draw_label(
-            &target_lbl,
+            &format!("目标 {:.0}", vm.lufs_target),
             &type_scale::CAPTION_10,
-            target_rect,
+            Rect::new(lr.x + pad_x + inner_w * 0.54, lr.y + 29.0, inner_w * 0.46, 13.0),
+            TextAlign::End,
+            pal.muted,
+            ctx.cmds,
+        );
+
+        // Row 4: True Peak dBTP
+        ctx.text.draw_label(
+            "真峰值",
+            &type_scale::CAPTION_10,
+            Rect::new(lr.x + pad_x, lr.y + 44.0, 38.0, 13.0),
             TextAlign::Start,
             pal.muted,
             ctx.cmds,
         );
+        ctx.text.draw_label(
+            &tp_txt,
+            &type_scale::MONO_10_5,
+            Rect::new(lr.x + pad_x + 38.0, lr.y + 44.0, (inner_w - 38.0).max(20.0), 13.0),
+            TextAlign::End,
+            if vm.master_clip_l || vm.master_clip_r {
+                pal.record
+            } else {
+                pal.sub
+            },
+            ctx.cmds,
+        );
     }
-    let short_val = if vm.short_lufs <= -59.5 {
-        if vm.momentary_lufs <= -59.5 {
-            "-inf".to_owned()
-        } else {
-            format!("M {:.1}", vm.momentary_lufs)
-        }
-    } else {
-        format!("{:.1}", vm.short_lufs)
-    };
-    ctx.text.draw_label(
-        "短期",
-        &type_scale::CAPTION_10,
-        Rect::new(lr.x + 8.0, bot_y, lr.width - 16.0, 12.0),
-        TextAlign::Start,
-        pal.muted,
-        ctx.cmds,
-    );
-    ctx.text.draw_label(
-        &short_val,
-        &type_scale::MONO_10_5,
-        Rect::new(lr.x + 8.0, bot_y + 13.0, lr.width - 16.0, 13.0),
-        TextAlign::Start,
-        pal.sub,
-        ctx.cmds,
-    );
-    ctx.text.draw_label(
-        "真峰值",
-        &type_scale::CAPTION_10,
-        Rect::new(lr.x + 8.0, bot_y + 29.0, lr.width - 16.0, 12.0),
-        TextAlign::Start,
-        pal.muted,
-        ctx.cmds,
-    );
-    let tp_txt = if vm.true_peak_db <= -59.5 {
-        "-inf dBTP".to_owned()
-    } else {
-        format!("{:.1} dBTP", vm.true_peak_db)
-    };
-    ctx.text.draw_label(
-        &tp_txt,
-        &type_scale::MONO_10_5,
-        Rect::new(lr.x + 8.0, bot_y + 42.0, lr.width - 16.0, 13.0),
-        TextAlign::Start,
-        if vm.master_clip_l || vm.master_clip_r {
-            pal.record
-        } else {
-            pal.sub
-        },
-        ctx.cmds,
-    );
 }
 
 fn paint_channel_strip(
@@ -694,19 +662,17 @@ fn paint_channel_strip(
     let tcol = tr.custom_color.unwrap_or_else(|| tr.hue.color(ctx.theme));
     ctx.cmds.push(Command::RoundedRect {
         rect: r,
-        radii: [radius::CARD; 4],
+        radii: [radius::SHEET; 4],
         fill: if selected { pal.sheet_3 } else { pal.sheet_2 },
         border_width: if selected { 1.5 } else { 1.0 },
         border_color: if selected { pal.select } else { pal.line },
     });
 
     // Top 2.5px track color bar
-    ctx.cmds.push(Command::RoundedRect {
-        rect: Rect::new(r.x + 1.0, r.y + 1.0, r.width - 2.0, 2.5),
-        radii: [radius::CARD, radius::CARD, 0.0, 0.0],
-        fill: tcol,
-        border_width: 0.0,
-        border_color: Color::TRANSPARENT,
+    ctx.cmds.push(Command::Rect {
+        rect: Rect::new(r.x + 1.0, r.y + 1.0, (r.width - 2.0).max(0.0), 2.5),
+        radius: 0.0,
+        color: tcol,
     });
 
     // Track name & routing
@@ -782,49 +748,51 @@ fn paint_channel_strip(
         }
     }
 
-    // Divider above FX / Room / Pan mini knobs
-    let knob_y = st
-        .fx_rect
-        .map_or(st.pan_rect.y, |fr| fr.y.min(st.pan_rect.y));
-    ctx.cmds.push(Command::Line {
-        from: Point::new(r.x + 6.0, knob_y - 4.0),
-        to: Point::new(r.right() - 6.0, knob_y - 4.0),
-        width: 1.0,
-        color: pal.line,
-    });
+    // Divider above FX / Room / Pan mini knobs (skipped on Master, where BS.1770 LUFS sits)
+    if tr.kind != TrackKindVm::Master {
+        let knob_y = st
+            .fx_rect
+            .map_or(st.pan_rect.y, |fr| fr.y.min(st.pan_rect.y));
+        ctx.cmds.push(Command::Line {
+            from: Point::new(r.x + 6.0, knob_y - 4.0),
+            to: Point::new(r.right() - 6.0, knob_y - 4.0),
+            width: 1.0,
+            color: pal.line,
+        });
 
-    if let Some(fr) = st.fx_rect {
-        let spec = KnobSpec::new(tr.fx_send, tcol)
+        if let Some(fr) = st.fx_rect {
+            let spec = KnobSpec::new(tr.fx_send, tcol)
+                .style(KnobStyle::Mini)
+                .readout("FX");
+            let _ = draw_knob(
+                ctx,
+                fr,
+                &spec,
+                WidgetState::from_input(ID_MIX_FX_BASE.child(tr.id), input),
+            );
+        }
+        if let Some(rr) = st.room_rect {
+            let spec = KnobSpec::new(tr.room_send, tcol)
+                .style(KnobStyle::Mini)
+                .readout("Room");
+            let _ = draw_knob(
+                ctx,
+                rr,
+                &spec,
+                WidgetState::from_input(ID_MIX_ROOM_BASE.child(tr.id), input),
+            );
+        }
+        let pan_spec = KnobSpec::new((tr.pan + 1.0) * 0.5, tcol)
+            .bipolar(true)
             .style(KnobStyle::Mini)
-            .readout("FX");
+            .readout("Pan");
         let _ = draw_knob(
             ctx,
-            fr,
-            &spec,
-            WidgetState::from_input(ID_MIX_FX_BASE.child(tr.id), input),
+            st.pan_rect,
+            &pan_spec,
+            WidgetState::from_input(ID_MIX_PAN_BASE.child(tr.id), input),
         );
     }
-    if let Some(rr) = st.room_rect {
-        let spec = KnobSpec::new(tr.room_send, tcol)
-            .style(KnobStyle::Mini)
-            .readout("Room");
-        let _ = draw_knob(
-            ctx,
-            rr,
-            &spec,
-            WidgetState::from_input(ID_MIX_ROOM_BASE.child(tr.id), input),
-        );
-    }
-    let pan_spec = KnobSpec::new((tr.pan + 1.0) * 0.5, tcol)
-        .bipolar(true)
-        .style(KnobStyle::Mini)
-        .readout("Pan");
-    let _ = draw_knob(
-        ctx,
-        st.pan_rect,
-        &pan_spec,
-        WidgetState::from_input(ID_MIX_PAN_BASE.child(tr.id), input),
-    );
 
     // Vertical dB fader with scale ticks + Dual stereo peak meter (HighFreqOverlay fast path)
     let fader_state = WidgetState::from_input(ID_MIX_FADER_BASE.child(tr.id), input);
@@ -1080,14 +1048,15 @@ mod tests {
             layout.strips_clip
         );
         assert!(
-            master.rect.right() <= layout.loudness_rect.x - 4.0,
-            "Master ({:?}) must not collide with loudness_rect ({:?})",
-            master.rect,
-            layout.loudness_rect
+            layout.loudness_rect.x >= master.rect.x
+                && layout.loudness_rect.right() <= master.rect.right(),
+            "Integrated loudness readout ({:?}) must sit inside pinned Master strip ({:?})",
+            layout.loudness_rect,
+            master.rect
         );
         assert!(
-            master.rect.width >= 78.0,
-            "Master strip width {} too narrow",
+            master.rect.width >= 120.0,
+            "Pinned Master strip width {} should accommodate integrated loudness readout",
             master.rect.width
         );
     }
@@ -1174,7 +1143,7 @@ mod tests {
             let body = Rect::new(0.0, 0.0, 824.0, h);
             let layout = layout_mixer(body, &vm);
             let lr = layout.loudness_rect;
-            let short_y = (lr.bottom() - 60.0).max(lr.y + 60.0);
+            let short_y = lr.y + 29.0;
 
             let mut cmds = Vec::new();
             let mut ov = HighFreqOverlay::new();
@@ -1182,9 +1151,9 @@ mod tests {
             paint_mixer_with_overlay(&mut ctx, body, &layout, &vm, &input, Some(&mut ov));
 
             for &(bar_r, _) in &ov.meter_bars {
-                if bar_r.x >= lr.x && bar_r.right() <= lr.right() {
+                if bar_r.x >= lr.x && bar_r.right() <= lr.right() && bar_r.y < short_y {
                     assert!(
-                        bar_r.bottom() <= short_y - 8.0 + 0.01,
+                        bar_r.bottom() <= short_y,
                         "h={h}: LUFS bar bottom {} overlaps '短期' at y={short_y}",
                         bar_r.bottom()
                     );

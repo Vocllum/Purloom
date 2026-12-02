@@ -375,47 +375,47 @@ fn fs_sdf_quad(in: SdfQuadOut) -> @location(0) vec4<f32> {
     var rgb = mix(in.color_a.rgb, in.color_b.rgb, uv.y);
 
     if (variant == 0u) {
-        // Day architectural warm cotton paper: soft top-left skylight + subtle tactile paper grain
+        // Day neutral Swiss paper: calm skylight + ultra-subtle paper grain (<= 0.02)
         let light = exp(-dot(uv - vec2<f32>(0.18, 0.08), uv - vec2<f32>(0.18, 0.08)) * 2.2);
-        let grain = (hash21(floor(in.frag_pos)) - 0.5) * 0.012;
-        rgb = clamp(rgb + vec3<f32>(0.022 * light) + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0));
+        let grain = (hash21(floor(in.frag_pos)) - 0.5) * 0.008;
+        rgb = clamp(rgb + vec3<f32>(0.014 * light) + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (variant == 1u) {
-        // Night moonlit cool slate: subtle upper radial lunar glow + horizon shimmer
+        // Night cool moonlit obsidian: restrained lunar gradient + whisper mist (<= 0.02)
         let moon = exp(-dot(uv - vec2<f32>(0.72, 0.12), uv - vec2<f32>(0.72, 0.12)) * 3.4);
         let mist = sin(uv.x * 5.0 + time * 0.25) * 0.5 + 0.5;
-        rgb = clamp(rgb + vec3<f32>(0.05, 0.08, 0.13) * moon + vec3<f32>(0.01, 0.016, 0.024) * mist * (1.0 - uv.y), vec3<f32>(0.0), vec3<f32>(1.0));
+        rgb = clamp(rgb + vec3<f32>(0.012, 0.016, 0.020) * moon + vec3<f32>(0.006, 0.009, 0.014) * mist * (1.0 - uv.y), vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (variant == 2u) {
-        // Meadow organic botanical: warm dappled sun wash
+        // Meadow restrained studio linen: subtle daylight wash (<= 0.02)
         let sun = exp(-dot(uv - vec2<f32>(0.25, 0.15), uv - vec2<f32>(0.25, 0.15)) * 2.6);
         let sway = sin(uv.x * 4.5 + uv.y * 2.2 + time * 0.35) * 0.5 + 0.5;
-        rgb = clamp(rgb + vec3<f32>(0.032, 0.036, 0.016) * sun + vec3<f32>(0.012, 0.016, 0.008) * sway, vec3<f32>(0.0), vec3<f32>(1.0));
+        rgb = clamp(rgb + vec3<f32>(0.016, 0.018, 0.010) * sun + vec3<f32>(0.008, 0.010, 0.006) * sway, vec3<f32>(0.0), vec3<f32>(1.0));
     } else {
-        // Tide ocean: #0C1821 / #1D6670 trough mixing + mix-bounded caustics/crests (calm focus, zero white clipping)
-        let deep_ocean = vec3<f32>(0.047, 0.094, 0.129); // #0C1821
-        let mid_teal = vec3<f32>(0.114, 0.400, 0.439);   // #1D6670
+        // Tide calm mineral mist: subtle animated sea drift clamped to <= 0.02 modulation
+        let deep_ocean = vec3<f32>(0.047, 0.094, 0.129);
+        let mid_teal = vec3<f32>(0.114, 0.400, 0.439);
         let sea_crest = vec3<f32>(0.90, 0.955, 0.965);
         let phase = time * 0.392699; // 2*PI / 16.0s
-        let base_grad = mix(in.color_a.rgb, mix(in.color_b.rgb, mid_teal, 0.14), smoothstep(0.0, 1.0, uv.y));
+        let base_grad = mix(in.color_a.rgb, mix(in.color_b.rgb, mid_teal, 0.02), smoothstep(0.0, 1.0, uv.y));
         let v_d = uv - vec2<f32>(0.5, 0.4);
-        let depth = clamp(0.06 * smoothstep(0.15, 1.0, uv.y) + 0.04 * dot(v_d, v_d), 0.0, 0.22);
+        let depth = clamp(0.02 * smoothstep(0.15, 1.0, uv.y) + 0.01 * dot(v_d, v_d), 0.0, 0.02);
         rgb = mix(base_grad, deep_ocean, depth);
 
         let s1 = sin(uv.x * 3.2 - uv.y * 1.4 + phase + sin(uv.y * 2.1 - phase * 0.5) * 0.45);
         let s2 = sin(uv.x * 5.6 + uv.y * 2.3 - phase + 1.1);
         let h = clamp((s1 * 0.62 + s2 * 0.38) * 0.5 + 0.5, 0.0, 1.0);
         let trough = pow(1.0 - h, 1.8);
-        rgb = mix(rgb, mix(mid_teal, deep_ocean, 0.35), trough * 0.14);
+        rgb = mix(rgb, mix(mid_teal, deep_ocean, 0.55), trough * 0.02);
 
         let c1 = sin(uv.x * 7.5 + uv.y * 3.8 + phase);
         let c2 = cos(uv.x * 5.2 - uv.y * 6.4 - phase * 0.7 + s1 * 0.6);
         let caustic = pow(clamp((c1 * c2) * 0.5 + 0.5, 0.0, 1.0), 3.0);
         let crest = smoothstep(0.66, 0.94, h);
         let light_mask = 0.35 + 0.65 * (1.0 - uv.y);
-        rgb = mix(rgb, sea_crest, (crest * 0.18 + caustic * 0.10) * light_mask);
+        rgb = mix(rgb, sea_crest, (crest * 0.015 + caustic * 0.005) * light_mask);
 
         let s_d = uv - vec2<f32>(0.28, 0.12);
         let sun = exp(-dot(s_d, s_d) * 2.8);
-        rgb = mix(rgb, sea_crest, sun * 0.08);
+        rgb = mix(rgb, sea_crest, sun * 0.02);
     }
     return premul(vec4<f32>(rgb, in.color_a.a * bg_cov * clip_a));
 }
@@ -487,7 +487,12 @@ fn fs_atlas_quad(in: AtlasQuadOut) -> @location(0) vec4<f32> {
     let mode = u32(in.params.y + 0.5);
     if (mode == 0u) {
         let uv = in.uv_rect.xy + in.local_uv * in.uv_rect.zw;
-        let cov = textureSample(t_atlas_r8, s_nearest, uv).r;
+        let raw_cov = textureSample(t_atlas_r8, s_nearest, uv).r;
+        // Luminance-adaptive stem darkening: dark ink gets firmer edges on light paper,
+        // bright ink avoids halo bloom on dark studio surfaces.
+        let luma = dot(in.color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let gamma = mix(0.78, 0.92, clamp(luma, 0.0, 1.0));
+        let cov = pow(clamp(raw_cov, 0.0, 1.0), gamma);
         let a = in.color.a * cov * clip_a;
         if (a <= 0.001) {
             discard;

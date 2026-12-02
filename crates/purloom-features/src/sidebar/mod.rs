@@ -1,8 +1,7 @@
-//! Right 260–292px Sidebar Sheet: top search input (`搜索设备、预设、采样`), `助手 | 浏览器 | 项目`
-//! tabs (Assistant closed by default per D28), grouped & scrollable Browser with drag-ready rows
-//! and audition indicators, interactive Loom Assistant tab, and real Project overview/export tab.
+//! Right 260–292px Sidebar Sheet: top search input (`搜索设备、预设、采样`), `浏览器 | 项目`
+//! tabs (per D28/D21), grouped & scrollable Browser with drag-ready rows
+//! and audition indicators, and real Project overview/export tab.
 
-mod assistant;
 mod browser;
 mod project;
 
@@ -230,12 +229,12 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
         )
     });
 
-    let tab_r = Rect::new(rect.x + pad, search_rect.bottom() + 10.0, inner_w, 24.0);
-    let tw = (tab_r.width - 4.0) / 3.0;
+    let tab_r = Rect::new(rect.x + pad, search_rect.bottom() + 8.0, inner_w, 24.0);
+    let tw = (tab_r.width - 4.0) * 0.5;
     let tab_rects = [
+        Rect::ZERO,
         Rect::new(tab_r.x + 2.0, tab_r.y + 2.0, tw, 20.0),
         Rect::new(tab_r.x + 2.0 + tw, tab_r.y + 2.0, tw, 20.0),
-        Rect::new(tab_r.x + 2.0 + tw * 2.0, tab_r.y + 2.0, tw, 20.0),
     ];
 
     // Browser category bar (exact 5-slot mapping: Devices, Presets, Samples, Clips, Files)
@@ -459,7 +458,6 @@ pub fn register_sidebar_hits(layout: &SidebarHits, ws: &Workspace, hits: &mut Hi
         );
     }
     for (id, r) in [
-        (ID_TAB_ASSISTANT, layout.tab_rects[0]),
         (ID_TAB_BROWSER, layout.tab_rects[1]),
         (ID_TAB_PROJECT, layout.tab_rects[2]),
     ] {
@@ -471,7 +469,7 @@ pub fn register_sidebar_hits(layout: &SidebarHits, ws: &Workspace, hits: &mut Hi
     }
 
     match ws.right_tab {
-        RightTab::Browser => {
+        RightTab::Browser | RightTab::Assistant => {
             for (i, &r) in layout.cat_rects.iter().enumerate() {
                 hits.add(
                     HitRegion::new(
@@ -526,55 +524,6 @@ pub fn register_sidebar_hits(layout: &SidebarHits, ws: &Workspace, hits: &mut Hi
                 );
             }
             hits.pop_clip();
-        }
-        RightTab::Assistant => {
-            hits.add(
-                HitRegion::new(
-                    ID_ASSISTANT_INPUT,
-                    layout.assistant_input,
-                    Sense::CLICK | Sense::HOVER | Sense::FOCUS,
-                )
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::Text),
-            );
-            hits.add(
-                HitRegion::new(
-                    ID_ASSISTANT_SEND,
-                    layout.assistant_send,
-                    Sense::CLICK | Sense::HOVER | Sense::FOCUS,
-                )
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::Pointer),
-            );
-            for (i, &r) in layout.assistant_actions.iter().enumerate() {
-                hits.add(
-                    HitRegion::new(
-                        ID_ASSISTANT_ACTION_BASE.child(i as u64),
-                        r,
-                        Sense::CLICK | Sense::HOVER | Sense::FOCUS,
-                    )
-                    .layer(ZLayer::Base)
-                    .cursor(CursorIcon::Pointer),
-                );
-            }
-            hits.add(
-                HitRegion::new(
-                    ID_ASSISTANT_APPLY,
-                    layout.assistant_apply,
-                    Sense::CLICK | Sense::HOVER | Sense::FOCUS,
-                )
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::Pointer),
-            );
-            hits.add(
-                HitRegion::new(
-                    ID_ASSISTANT_DISMISS,
-                    layout.assistant_dismiss,
-                    Sense::CLICK | Sense::HOVER | Sense::FOCUS,
-                )
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::Pointer),
-            );
         }
         RightTab::Project => {
             hits.add(
@@ -672,32 +621,27 @@ pub fn paint_sidebar(
         WidgetState::from_input(ID_SEARCH, input),
     );
 
-    // Tabs: 助手 | 浏览器 | 项目 (Browser active by default, Assistant closed per D28)
+    // D28 / D21: Docked right sidebar shows only 浏览器 | 项目 (AI stays overlay-only via Ctrl+K / F1)
     let tab_bar = Rect::new(
         layout.search_rect.x,
-        layout.search_rect.bottom() + 10.0,
+        layout.search_rect.bottom() + 8.0,
         layout.search_rect.width,
         24.0,
     );
     let active_idx = match ws.right_tab {
-        RightTab::Assistant => 0,
-        RightTab::Browser => 1,
-        RightTab::Project => 2,
+        RightTab::Browser | RightTab::Assistant => 0,
+        RightTab::Project => 1,
     };
-    let hovered = [ID_TAB_ASSISTANT, ID_TAB_BROWSER, ID_TAB_PROJECT]
+    let hovered = [ID_TAB_BROWSER, ID_TAB_PROJECT]
         .iter()
         .position(|&id| input.hovered() == Some(id));
-    let pressed = [ID_TAB_ASSISTANT, ID_TAB_BROWSER, ID_TAB_PROJECT]
+    let pressed = [ID_TAB_BROWSER, ID_TAB_PROJECT]
         .iter()
         .position(|&id| input.is_pressed(id));
     let _ = draw_segmented_control(
         ctx,
         tab_bar,
-        &[
-            SegmentItem::text("助手"),
-            SegmentItem::text("浏览器"),
-            SegmentItem::text("项目"),
-        ],
+        &[SegmentItem::text("浏览器"), SegmentItem::text("项目")],
         active_idx,
         hovered,
         pressed,
@@ -705,15 +649,7 @@ pub fn paint_sidebar(
     );
 
     match ws.right_tab {
-        RightTab::Browser => browser::paint_browser(ctx, rect, layout, vm, input),
-        RightTab::Assistant => assistant::paint_assistant_tab(
-            ctx,
-            rect,
-            tab_bar.bottom() + 10.0,
-            layout,
-            vm,
-            input,
-        ),
+        RightTab::Browser | RightTab::Assistant => browser::paint_browser(ctx, rect, layout, vm, input),
         RightTab::Project => project::paint_project_tab(
             ctx,
             rect,

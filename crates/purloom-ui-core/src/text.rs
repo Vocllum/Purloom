@@ -478,6 +478,28 @@ impl TextEngine {
         best
     }
 
+    fn contains_cjk(text: &str) -> bool {
+        text.chars().any(|ch| {
+            matches!(
+                ch as u32,
+                0x3000..=0x303F | 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xFF00..=0xFFEF
+            )
+        })
+    }
+
+    fn effective_style(text: &str, style: &TypeStyle) -> TypeStyle {
+        // Instrument Serif only covers Latin; never synthesize slanted CJK glyphs.
+        if style.role == FontRole::DisplaySerif && Self::contains_cjk(text) {
+            TypeStyle {
+                role: FontRole::Ui,
+                italic: false,
+                ..*style
+            }
+        } else {
+            *style
+        }
+    }
+
     fn attrs<'a>(style: &TypeStyle) -> Attrs<'a> {
         let mut attrs = Attrs::new()
             .family(Family::Name(style.role.family()))
@@ -505,12 +527,13 @@ impl TextEngine {
         style: &TypeStyle,
         width: Option<f32>,
     ) -> ShapedText {
-        let size = if style.size.is_finite() && style.size > 0.0 {
-            style.size
+        let resolved = Self::effective_style(text, style);
+        let size = if resolved.size.is_finite() && resolved.size > 0.0 {
+            resolved.size
         } else {
             12.0
         };
-        let line_h = style.line_height.max(size);
+        let line_h = resolved.line_height.max(size);
         let width = width.filter(|w| w.is_finite());
         self.scratch_buffer.lines.clear();
         self.scratch_buffer.set_metrics_and_size(
@@ -522,7 +545,7 @@ impl TextEngine {
         self.scratch_buffer.set_text(
             &mut self.fonts,
             text,
-            &Self::attrs(style),
+            &Self::attrs(&resolved),
             Shaping::Advanced,
             None,
         );
@@ -560,11 +583,11 @@ impl TextEngine {
         color: Color,
         out: &mut Vec<Command>,
     ) {
-        let scale = self.scale;
+        let scale = self.scale.max(f32::EPSILON);
+        let ox = (origin.x * scale).round();
         for g in &shaped.glyphs {
-            let phys = g
-                .glyph
-                .physical((origin.x * scale, (origin.y + g.line_y) * scale), scale);
+            let oy = ((origin.y + g.line_y) * scale).round();
+            let phys = g.glyph.physical((ox, oy), scale);
             let Some(raster) = self.raster_glyph(phys.cache_key) else {
                 continue;
             };
@@ -577,7 +600,7 @@ impl TextEngine {
         }
     }
 
-    /// Convenience: shape one line truncated to `rect.width`, align, centre vertically, draw.
+    /// Convenience: shape one line truncated to `rect.width`, align, optically centre vertically, draw.
     pub fn draw_label(
         &mut self,
         text: &str,
@@ -587,12 +610,18 @@ impl TextEngine {
         color: Color,
         out: &mut Vec<Command>,
     ) -> Arc<ShapedText> {
-        let scale = self.scale;
+        let scale = self.scale.max(f32::EPSILON);
         let shaped = self.shape_line(text, style, Some(rect.width.max(0.0)));
         let x = rect.x + shaped.align_offset(align, rect.width);
-        let y = rect.y + ((rect.height - shaped.height) * 0.5).max(0.0);
-        // Snap the line box to the device grid so baselines stay crisp.
-        let y = (y * scale).round() / scale.max(f32::EPSILON);
+        let cap_height = style.size * 0.72;
+        let descent = style.size * 0.22;
+        let optical_h = cap_height - descent * 0.25;
+        let baseline_offset = shaped.glyphs.first().map_or(style.size * 0.80, |g| g.line_y);
+        let optical_top = rect.y + (rect.height - optical_h) * 0.5;
+        let y = (optical_top + cap_height - baseline_offset).max(rect.y);
+        // Snap both horizontal and vertical origins to physical device pixels.
+        let x = (x * scale).round() / scale;
+        let y = (y * scale).round() / scale;
         self.draw(&shaped, Point::new(x, y), color, out);
         shaped
     }

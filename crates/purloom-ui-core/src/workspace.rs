@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::Locale;
-use crate::tokens::ThemeId;
+use crate::tokens::{Palette, ThemeId};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ViewPreset {
@@ -138,6 +138,12 @@ pub enum AmbientMode {
 #[serde(default)]
 pub struct Workspace {
     pub theme: ThemeId,
+    /// Optional external JSON theme palette override (e.g. `anodized_aluminum.json`).
+    #[serde(default)]
+    pub custom_palette: Option<Palette>,
+    /// Display name for the active custom theme override, if any.
+    #[serde(default)]
+    pub custom_theme_name: Option<String>,
     pub view_preset: ViewPreset,
     pub left_open: bool,
     pub left_width: f32,
@@ -167,6 +173,8 @@ impl Default for Workspace {
     fn default() -> Self {
         let mut ws = Self {
             theme: ThemeId::Day,
+            custom_palette: None,
+            custom_theme_name: None,
             view_preset: ViewPreset::Arrange,
             left_open: true,
             left_width: LEFT_WIDTH.1,
@@ -195,6 +203,7 @@ impl Default for Workspace {
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorkspaceMsg {
     SetTheme(ThemeId),
+    SetCustomPalette(Option<(String, Palette)>),
     CycleTheme,
     SetPreset(ViewPreset),
     ToggleLeft,
@@ -256,6 +265,18 @@ impl Workspace {
         self.focus_restore.is_some()
     }
 
+    /// Returns the active semantic palette (external JSON theme override if loaded, else built-in).
+    pub fn active_palette(&self) -> Palette {
+        self.custom_palette.unwrap_or(*self.theme.palette())
+    }
+
+    /// Active theme display name (custom theme name if loaded, else built-in theme name).
+    pub fn active_theme_name(&self) -> &str {
+        self.custom_theme_name
+            .as_deref()
+            .unwrap_or_else(|| self.theme.name())
+    }
+
     /// Applies `msg`; returns whether anything changed (skip relayout when `false`).
     pub fn update(&mut self, msg: WorkspaceMsg) -> bool {
         let before = self.clone();
@@ -270,8 +291,24 @@ impl Workspace {
     fn reduce(&mut self, msg: WorkspaceMsg) {
         use WorkspaceMsg as M;
         match msg {
-            M::SetTheme(t) => self.theme = t,
+            M::SetTheme(t) => {
+                self.theme = t;
+                self.custom_palette = None;
+                self.custom_theme_name = None;
+            }
+            M::SetCustomPalette(custom) => match custom {
+                Some((name, pal)) => {
+                    self.custom_palette = Some(pal);
+                    self.custom_theme_name = Some(name);
+                }
+                None => {
+                    self.custom_palette = None;
+                    self.custom_theme_name = None;
+                }
+            },
             M::CycleTheme => {
+                self.custom_palette = None;
+                self.custom_theme_name = None;
                 let i = ThemeId::ALL
                     .iter()
                     .position(|&t| t == self.theme)

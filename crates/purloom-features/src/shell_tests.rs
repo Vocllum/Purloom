@@ -9,7 +9,7 @@ use purloom_core::{
 use purloom_gfx::{hash_scene, Point, Rect};
 use purloom_ui_core::{
     type_scale, AmbientMode, BottomTab, InputEvent, Key, Modifiers, PeekTarget, PointerButton,
-    TextEngine, ThemeId, ZLayer, PPQ,
+    TextEngine, ThemeId, WorkspaceMsg, ZLayer, PPQ,
 };
 use purloom_widgets::OscWave;
 
@@ -482,14 +482,12 @@ fn track_clip_mixer_and_window_controls_emit_all_actions() {
     let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
-    let left_w = wb.workspace.left_width;
-    let right_w = wb.workspace.right_width;
-    let center_r = Rect::new(
-        8.0 + left_w + 8.0,
-        TOPBAR_H + 8.0,
-        1440.0 - 16.0 - 16.0 - left_w - right_w,
-        900.0 - TOPBAR_H - 32.0 - 16.0 - wb.workspace.bottom_height - 8.0,
+    let regions = crate::shell::compute_shell_regions_for_vm(
+        Rect::new(0.0, 0.0, 1440.0, 900.0),
+        &wb.workspace,
+        &wb.vm,
     );
+    let center_r = regions.center;
     let arr_l = arranger::layout_arranger(center_r, &wb.vm);
 
     // AddTrack popover -> MIDI track
@@ -554,12 +552,13 @@ fn track_clip_mixer_and_window_controls_emit_all_actions() {
     // Mixer Pan, FX Send, Fader drags + Pan dbl-click reset
     wb.workspace.bottom_tab = BottomTab::Mixer;
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
-    let dock_r = Rect::new(
-        8.0 + left_w + 8.0,
-        900.0 - 32.0 - wb.workspace.bottom_height,
-        center_r.width,
-        wb.workspace.bottom_height,
-    );
+    let dock_r = crate::shell::compute_shell_regions_for_vm(
+        Rect::new(0.0, 0.0, 1440.0, 900.0),
+        &wb.workspace,
+        &wb.vm,
+    )
+    .bottom
+    .expect("bottom dock");
     let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
     let mx = dock_l.mixer.expect("mixer layout");
     let st = mx.strips.iter().find(|s| s.fx_rect.is_some()).expect("strip with sends");
@@ -598,14 +597,13 @@ fn piano_roll_notes_and_velocity_emit_actions() {
     wb.set_view_mode(ViewMode::Edit);
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
-    let left_w = wb.workspace.left_width;
-    let right_w = wb.workspace.right_width;
-    let center_r = Rect::new(
-        8.0 + left_w + 8.0,
-        TOPBAR_H + 8.0,
-        1440.0 - 16.0 - 16.0 - left_w - right_w,
-        900.0 - TOPBAR_H - 32.0 - 16.0,
-    );
+    let center_r =
+        crate::shell::compute_shell_regions_for_vm(
+            Rect::new(0.0, 0.0, 1440.0, 900.0),
+            &wb.workspace,
+            &wb.vm,
+        )
+        .center;
     let pr_l = piano_roll::layout_piano_roll(center_r, &wb.vm);
 
     // Select Draw tool and click grid -> AddNote
@@ -738,7 +736,13 @@ fn device_rack_and_browser_search_emit_actions() {
     assert!(out_wheel.actions.iter().any(|a| matches!(a, V2Action::SetDeviceParam { param_id, phase: ControlPhase::End, .. } if *param_id == pid)));
 
     // Browser search focus, typing Space/1/Backspace, live filtering, clear, category, trigger item
-    let side_r = Rect::new(1440.0 - 8.0 - right_w, TOPBAR_H + 8.0, right_w, 900.0 - TOPBAR_H - 32.0 - 16.0);
+    let side_r = crate::shell::compute_shell_regions_for_vm(
+        Rect::new(0.0, 0.0, 1440.0, 900.0),
+        &wb.workspace,
+        &wb.vm,
+    )
+    .right
+    .expect("right sidebar");
     let side_l = sidebar::layout_sidebar(side_r, &wb.vm);
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(side_l.search_rect.center()));
     for k in [Key::Char('r'), Key::Char('e'), Key::Char('v'), Key::Space, Key::Char('1')] {
@@ -1137,14 +1141,13 @@ fn stale_drag_not_replayed_after_click_delete_and_empty_grid_drag() {
     wb.set_view_mode(ViewMode::Edit);
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
-    let left_w = wb.workspace.left_width;
-    let right_w = wb.workspace.right_width;
-    let center_r = Rect::new(
-        8.0 + left_w + 8.0,
-        TOPBAR_H + 8.0,
-        1440.0 - 16.0 - 16.0 - left_w - right_w,
-        900.0 - TOPBAR_H - 32.0 - 16.0,
-    );
+    let center_r =
+        crate::shell::compute_shell_regions_for_vm(
+            Rect::new(0.0, 0.0, 1440.0, 900.0),
+            &wb.workspace,
+            &wb.vm,
+        )
+        .center;
     let pr_l = piano_roll::layout_piano_roll(center_r, &wb.vm);
     let r101 = pr_l
         .note_rects
@@ -1229,11 +1232,11 @@ fn piano_roll_small_viewport_900x360_adjacent_semitones_do_not_overlap() {
 }
 
 #[test]
-fn theme_aluminum_renders_cycles_all_five_and_engine_gear_opens_popover() {
+fn theme_cycles_all_four_loads_external_aluminum_json_and_engine_gear_opens_popover() {
     let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
-    // Clicking ID_LAYOUT_PRESET cycles all 5 themes including ThemeId::Aluminum.
+    // Clicking ID_LAYOUT_PRESET cycles all 4 built-in themes cleanly.
     let preset_pt = wb
         .hits
         .get(topbar::ID_LAYOUT_PRESET)
@@ -1241,7 +1244,7 @@ fn theme_aluminum_renders_cycles_all_five_and_engine_gear_opens_popover() {
         .rect
         .center();
     let mut visited = vec![wb.workspace.theme];
-    for _ in 0..5 {
+    for _ in 0..4 {
         let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(preset_pt));
         visited.push(wb.workspace.theme);
         assert!(out.actions.contains(&V2Action::SetTheme(wb.workspace.theme)));
@@ -1253,12 +1256,11 @@ fn theme_aluminum_renders_cycles_all_five_and_engine_gear_opens_popover() {
             ThemeId::Night,
             ThemeId::Meadow,
             ThemeId::Tide,
-            ThemeId::Aluminum,
             ThemeId::Day,
         ]
     );
 
-    // ThemeMenu dropdown directly selects ThemeId::Aluminum and runs smooth 240 ms Palette::lerp.
+    // ThemeMenu dropdown directly selects ThemeId::Tide and runs smooth 240 ms Palette::lerp.
     let menu_btn = wb
         .hits
         .get(topbar::ID_THEME_MENU_BTN)
@@ -1267,27 +1269,43 @@ fn theme_aluminum_renders_cycles_all_five_and_engine_gear_opens_popover() {
         .center();
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(menu_btn));
     assert_eq!(wb.popover, ActivePopover::ThemeMenu);
-    let alum_pt = wb
+    let tide_pt = wb
         .hits
-        .get(ID_MENU_ITEM_BASE.child(4))
-        .expect("Aluminum menu item")
+        .get(ID_MENU_ITEM_BASE.child(3))
+        .expect("Tide menu item")
         .rect
         .center();
     let day_bg = ThemeId::Day.palette().desk;
-    let alum_bg = ThemeId::Aluminum.palette().desk;
-    let out_sel = wb.frame(1440, 900, 1.0, 0.04, &click_at(alum_pt));
-    assert_eq!(wb.workspace.theme, ThemeId::Aluminum);
-    assert!(out_sel.actions.contains(&V2Action::SetTheme(ThemeId::Aluminum)));
+    let tide_bg = ThemeId::Tide.palette().desk;
+    let out_sel = wb.frame(1440, 900, 1.0, 0.04, &click_at(tide_pt));
+    assert_eq!(wb.workspace.theme, ThemeId::Tide);
+    assert!(out_sel.actions.contains(&V2Action::SetTheme(ThemeId::Tide)));
     assert!(out_sel.wants_redraw);
     let mid = wb.frame(1440, 900, 1.0, 0.04, &[]);
     assert_ne!(mid.frame.base.background(), day_bg);
-    assert_ne!(mid.frame.base.background(), alum_bg);
+    assert_ne!(mid.frame.base.background(), tide_bg);
     for _ in 0..24 {
         let _ = wb.frame(1440, 900, 1.0, 0.02, &[]);
     }
     let settled = wb.frame(1440, 900, 1.0, 0.02, &[]);
-    assert_eq!(settled.frame.base.background(), alum_bg);
-    assert!(!settled.wants_redraw);
+    assert_eq!(settled.frame.base.background(), tide_bg);
+
+    // External JSON theme override (anodized_aluminum.json) renders cleanly via WorkspaceMsg::SetCustomPalette.
+    let alu_pal = purloom_ui_core::Palette::from_json_str(include_str!(
+        "../../purloom-app/tests/fixtures/themes/anodized_aluminum.json"
+    ))
+    .expect("load anodized_aluminum.json");
+    wb.workspace
+        .update(WorkspaceMsg::SetCustomPalette(Some(("Aluminum".into(), alu_pal))));
+    let out_alu = wb.frame(1440, 900, 1.0, 0.02, &[]);
+    assert_eq!(out_alu.frame.base.background(), alu_pal.desk);
+    assert_eq!(wb.workspace.active_theme_name(), "Aluminum");
+    wb.workspace.update(WorkspaceMsg::SetTheme(ThemeId::Day));
+    for _ in 0..24 {
+        let _ = wb.frame(1440, 900, 1.0, 0.02, &[]);
+    }
+    let settled_day = wb.frame(1440, 900, 1.0, 0.02, &[]);
+    assert!(!settled_day.wants_redraw);
 
     // Reduced motion snaps theme palette on the very first frame.
     wb.workspace.reduced_motion = true;

@@ -13,14 +13,13 @@ use purloom_app::{QueuedV2Dialogs, V2FrameStep, V2HeadlessApp};
 use purloom_audio_io::{encode_wav, Dither, OutputFormat};
 use purloom_features::{
     arranger, comping, device_dock, footer, inspector, peek, piano_roll, sidebar, topbar,
-    V2Action, V2Workbench, ViewMode,
+    StudioViewModel, V2Action, V2Workbench, ViewMode,
 };
 use purloom_gfx::{Color, Command as GfxCommand, FrameScene, Point, Rect};
-use purloom_ui_core::layout::sty::{self, StyleExt};
 use purloom_ui_core::{
     place_popover, type_scale, CursorIcon, HitRegion, HitStack, InputEvent, InputState, Key,
-    LayoutTree, Modifiers, PointerButton, Sense, Side, TextAlign, TextEngine, ThemeCraft,
-    WidgetId, Workspace, ZLayer,
+    Modifiers, Palette, PointerButton, Sense, Side, TextAlign, TextEngine, ThemeCraft, WidgetId,
+    Workspace, ZLayer,
 };
 use purloom_widgets::PaintCtx;
 
@@ -73,80 +72,36 @@ impl Drop for TempDir {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct ShellRegions {
-    pub topbar: Rect,
-    pub left: Option<Rect>,
-    pub center: Rect,
-    pub bottom: Option<Rect>,
-    pub right: Option<Rect>,
-    pub footer: Rect,
-    pub split_left: Option<Rect>,
-    pub split_right: Option<Rect>,
-    pub split_bottom: Option<Rect>,
-}
+pub use purloom_features::ShellRegions;
 
 pub fn compute_shell_regions(win: Rect, ws: &Workspace) -> ShellRegions {
-    let mut tree = LayoutTree::new();
-    let topbar_n = tree.leaf(sty::basis(topbar::TOPBAR_H)).expect("topbar leaf");
-    let footer_n = tree.leaf(sty::basis(footer::FOOTER_H)).expect("footer leaf");
-    let left_n = ws.left_open.then(|| {
-        tree.leaf(sty::basis(ws.left_width.min(win.width * 0.28)))
-            .expect("left leaf")
-    });
-    let right_n = ws.right_open.then(|| {
-        tree.leaf(sty::basis(ws.right_width.min(win.width * 0.28)))
-            .expect("right leaf")
-    });
-    let center_top_n = tree.leaf(sty::grow()).expect("center leaf");
-    let bottom_n = ws.bottom_open.then(|| {
-        tree.leaf(sty::basis(ws.bottom_height.min(win.height * 0.56)))
-            .expect("bottom leaf")
-    });
+    purloom_features::compute_shell_regions_default(win, ws)
+}
 
-    let mut mid_children = vec![center_top_n];
-    if let Some(bn) = bottom_n {
-        mid_children.push(bn);
-    }
-    let mut mid_style = sty::column().gap(8.0);
-    mid_style.flex_grow = 1.0;
-    mid_style.flex_basis = purloom_ui_core::layout::taffy::prelude::Dimension::length(0.0);
-    let mid_col_n = tree.node(mid_style, &mid_children).expect("mid_col");
+pub fn compute_shell_regions_for_vm(
+    win: Rect,
+    ws: &Workspace,
+    vm: &StudioViewModel,
+) -> ShellRegions {
+    purloom_features::compute_shell_regions_for_vm(win, ws, vm)
+}
 
-    let mut body_children = Vec::new();
-    if let Some(ln) = left_n {
-        body_children.push(ln);
-    }
-    body_children.push(mid_col_n);
-    if let Some(rn) = right_n {
-        body_children.push(rn);
-    }
-    let mut body_style = sty::row().gap(8.0).pad(8.0);
-    body_style.flex_grow = 1.0;
-    body_style.flex_basis = purloom_ui_core::layout::taffy::prelude::Dimension::length(0.0);
-    let body_n = tree.node(body_style, &body_children).expect("body");
+pub fn aluminum_theme_fixture_path() -> PathBuf {
+    repo_root()
+        .join("crates")
+        .join("purloom-app")
+        .join("tests")
+        .join("fixtures")
+        .join("themes")
+        .join("anodized_aluminum.json")
+}
 
-    let root = tree
-        .node(sty::column(), &[topbar_n, body_n, footer_n])
-        .expect("root");
-    let _ = tree.compute(root, win);
-
-    let left = left_n.map(|n| tree.rect(n));
-    let center = tree.rect(center_top_n);
-    let bottom = bottom_n.map(|n| tree.rect(n));
-    let right = right_n.map(|n| tree.rect(n));
-
-    ShellRegions {
-        topbar: tree.rect(topbar_n),
-        left,
-        center,
-        bottom,
-        right,
-        footer: tree.rect(footer_n),
-        split_left: left.map(|l| Rect::new(l.right(), l.y, 8.0, l.height)),
-        split_right: right.map(|r| Rect::new(r.x - 8.0, r.y, 8.0, r.height)),
-        split_bottom: bottom.map(|b| Rect::new(b.x, b.y - 8.0, b.width, 8.0)),
-    }
+pub fn load_aluminum_palette() -> Palette {
+    let path = aluminum_theme_fixture_path();
+    let json = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    Palette::from_json_str(&json)
+        .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()))
 }
 
 pub fn logical_win_size(width: u32, height: u32, scale: f32) -> (f32, f32) {
@@ -167,7 +122,7 @@ pub fn probe_hit_stack(wb: &V2Workbench, width: u32, height: u32) -> HitStack {
 pub fn probe_hit_stack_scaled(wb: &V2Workbench, width: u32, height: u32, scale: f32) -> HitStack {
     let (lw, lh) = logical_win_size(width, height, scale);
     let win = Rect::new(0.0, 0.0, lw, lh);
-    let r = compute_shell_regions(win, &wb.workspace);
+    let r = compute_shell_regions_for_vm(win, &wb.workspace, &wb.vm);
     let top_l = topbar::layout_topbar(r.topbar);
     let foot_l = footer::layout_footer(r.footer, wb.vm.view_mode == ViewMode::Comp);
     let insp_l = r.left.map(|lr| inspector::layout_inspector(lr, &wb.vm));
@@ -212,23 +167,35 @@ pub fn probe_hit_stack_scaled(wb: &V2Workbench, width: u32, height: u32, scale: 
     footer::register_footer_hits(&foot_l, &mut hits);
     if let Some(sr) = r.split_left {
         hits.add(
-            HitRegion::new(WidgetId::named("shell.split.left"), sr, Sense::DRAG | Sense::HOVER)
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::ResizeEw),
+            HitRegion::new(
+                WidgetId::named("shell.split.left"),
+                sr,
+                Sense::CLICK | Sense::DRAG | Sense::HOVER,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::ResizeEw),
         );
     }
     if let Some(sr) = r.split_right {
         hits.add(
-            HitRegion::new(WidgetId::named("shell.split.right"), sr, Sense::DRAG | Sense::HOVER)
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::ResizeEw),
+            HitRegion::new(
+                WidgetId::named("shell.split.right"),
+                sr,
+                Sense::CLICK | Sense::DRAG | Sense::HOVER,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::ResizeEw),
         );
     }
     if let Some(sr) = r.split_bottom {
         hits.add(
-            HitRegion::new(WidgetId::named("shell.split.bottom"), sr, Sense::DRAG | Sense::HOVER)
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::ResizeNs),
+            HitRegion::new(
+                WidgetId::named("shell.split.bottom"),
+                sr,
+                Sense::CLICK | Sense::DRAG | Sense::HOVER,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::ResizeNs),
         );
     }
     for pl in &peek_ls {
@@ -442,7 +409,11 @@ impl SilentE2eApp {
     }
 
     pub fn shell_regions(&self) -> ShellRegions {
-        compute_shell_regions(self.win_rect(), &self.app.workbench().workspace)
+        compute_shell_regions_for_vm(
+            self.win_rect(),
+            &self.app.workbench().workspace,
+            &self.app.workbench().vm,
+        )
     }
 
     pub fn hit_stack(&self) -> HitStack {
@@ -905,13 +876,13 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
 
     let mut te = TextEngine::bundled_only();
     te.set_scale(app.scale);
-    let w_clean = te.measure("4/4", &type_scale::CAPTION_10).0;
-    let w_space = te.measure("4/4 ", &type_scale::CAPTION_10).0;
+    let w_clean = te.measure("4/4", &type_scale::MONO_10_5).0;
+    let w_space = te.measure("4/4 ", &type_scale::MONO_10_5).0;
     assert!(w_space > w_clean, "expected '4/4 ' ({w_space}) > '4/4' ({w_clean})");
 
-    // Set bpm_field width strictly between "4/4" and "4/4 " inner width (+14px padding in draw_scrub_field)
+    // Set bpm_field width strictly between "4/4" and "4/4 " inner width (+12px padding in unified LCD)
     // so any trailing space triggers shape_truncated ("4/...") while exact "4/4" renders untruncated.
-    top_l.bpm_field.width = 14.0 + (w_clean + w_space) * 0.5;
+    top_l.bpm_field.width = 12.0 + (w_clean + w_space) * 0.5;
     let theme = app.workbench().workspace.theme;
     let craft = ThemeCraft::for_theme(theme);
     let input = InputState::default();
@@ -928,13 +899,11 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
         );
     }
 
-    let inner = top_l.bpm_field.inflate_xy(-7.0, -2.0);
-    let top_h = (inner.height * 0.58).max(12.0);
     let bot = Rect::new(
-        inner.x,
-        inner.y + top_h,
-        inner.width,
-        (inner.height - top_h).max(10.0),
+        top_l.bpm_field.x + 6.0,
+        top_l.bpm_field.y + 16.0,
+        (top_l.bpm_field.width - 12.0).max(0.0),
+        12.0,
     );
     let extract_sub_masks = |list: &[GfxCommand], s: f32| -> Vec<(i32, i32, u32, u32)> {
         list.iter()
@@ -957,7 +926,7 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
     let mut ref_start_cmds = Vec::new();
     te.draw_label(
         "4/4",
-        &type_scale::CAPTION_10,
+        &type_scale::MONO_10_5,
         bot,
         TextAlign::Start,
         Color::rgb(255, 255, 255),
@@ -968,7 +937,7 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
     let mut ref_center_cmds = Vec::new();
     te.draw_label(
         "4/4",
-        &type_scale::CAPTION_10,
+        &type_scale::MONO_10_5,
         bot,
         TextAlign::Center,
         Color::rgb(255, 255, 255),

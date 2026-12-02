@@ -19,13 +19,13 @@ use purloom_gfx::{
     Color, FrameScene, GpuContext, GpuRenderer, Mask, Point, Rect, Scene, WgpuPowerPreference,
 };
 use purloom_ui_core::{
-    type_scale, Key, Modifiers, PeekState, PeekTarget, Side, TextEngine, ThemeId, ViewPreset,
+    type_scale, Key, Modifiers, PeekState, PeekTarget, TextEngine, ThemeId, ViewPreset, WidgetId,
     Workspace, WorkspaceMsg,
 };
 
 use crate::harness::{
     assert_bpm_sublabel_no_trailing_space, backdrop_variant_and_time, cjk_text_engine,
-    count_blur_layers, popover_item_center, purloom_exe, repo_root, run_purloom_cli,
+    count_blur_layers, load_aluminum_palette, purloom_exe, repo_root, run_purloom_cli,
     write_test_wav, SilentE2eApp, TempDir,
 };
 
@@ -309,12 +309,25 @@ fn t2_f04_tide_1x1_viewport_resizes_safely() {
 #[test]
 fn t2_f04_aluminum_4k_and_960x600_no_overflow() {
     let mut app = SilentE2eApp::new();
-    let alu: ThemeId = serde_json::from_str("\"Aluminum\"").expect("Aluminum variant");
-    app.workbench_mut().set_theme(alu);
+    let pal = load_aluminum_palette();
+    assert!(app
+        .workbench_mut()
+        .workspace
+        .update(WorkspaceMsg::SetCustomPalette(Some((
+            "Aluminum".into(),
+            pal,
+        )))));
     for (w, h, s) in [(960_u32, 600_u32, 1.0_f32), (2560, 1440, 1.5)] {
         app.set_viewport(w, h, s);
         let step = app.tick();
         assert!(!step.frame.frame.base.commands().is_empty());
+        assert!(step
+            .frame
+            .frame
+            .base
+            .commands()
+            .iter()
+            .any(|c| matches!(c, purloom_gfx::Command::BrushedMetal { .. })));
     }
 }
 
@@ -1243,10 +1256,8 @@ fn t2_f15_click_empty_inspector_sends_add_device_no_crash() {
     let mut app = SilentE2eApp::new();
     let kick_id = app.vm().tracks.iter().find(|t| t.name == "Kick Audio").unwrap().id;
     app.dispatch(&[V2Action::SelectTrack(kick_id)]);
-    let add_dev_r = app.require_hit(inspector::ID_ADD_DEVICE);
-    app.click_point(add_dev_r.center());
-    let item0 = popover_item_center(add_dev_r, 216.0, 10, Side::Right, 4, app.win_rect());
-    app.click_point(item0);
+    app.click_widget(inspector::ID_ADD_DEVICE);
+    app.click_widget(WidgetId::named("shell.popover.item").child(4));
     assert_eq!(app.vm().devices.len(), 1);
 }
 

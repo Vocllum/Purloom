@@ -29,10 +29,11 @@ use purloom_ui_core::{
 };
 
 use crate::harness::{
-    assert_bpm_sublabel_no_trailing_space, backdrop_variant_and_time, body_commands_signature,
-    cjk_text_engine, compute_color_picker_rects, count_blur_layers, ensure_silent_audio_env,
-    parse_frame_csv, popover_item_center, purloom_exe, read_png_dimensions, repo_root,
-    run_purloom_cli, write_test_wav, SilentE2eApp, TempDir,
+    aluminum_theme_fixture_path, assert_bpm_sublabel_no_trailing_space, backdrop_variant_and_time,
+    body_commands_signature, cjk_text_engine, compute_color_picker_rects,
+    compute_shell_regions_for_vm, count_blur_layers, ensure_silent_audio_env,
+    load_aluminum_palette, parse_frame_csv, popover_item_center, purloom_exe, read_png_dimensions,
+    repo_root, run_purloom_cli, write_test_wav, SilentE2eApp, TempDir,
 };
 
 // ============================================================================
@@ -456,6 +457,7 @@ fn t1_f04_aluminum_theme_snapshot_cli() {
     let proj = tmp.child("proj");
     let png = tmp.child("alu_arrange.png");
     let exe = purloom_exe();
+    let alu_theme = aluminum_theme_fixture_path();
     assert_eq!(
         run_purloom_cli(&exe, &["sample-project", proj.to_str().unwrap()], &[])
             .status
@@ -472,7 +474,7 @@ fn t1_f04_aluminum_theme_snapshot_cli() {
             "--gpu",
             "--v2",
             "--theme",
-            "aluminum",
+            alu_theme.to_str().unwrap(),
             "--view",
             "arrange",
         ],
@@ -490,9 +492,14 @@ fn t1_f04_aluminum_theme_snapshot_cli() {
 #[test]
 fn t1_f04_aluminum_emits_brushed_metal_commands() {
     let mut app = SilentE2eApp::new();
-    let alu: ThemeId = serde_json::from_str("\"Aluminum\"")
-        .expect("ThemeId::Aluminum must deserialize from JSON");
-    app.workbench_mut().set_theme(alu);
+    let pal = load_aluminum_palette();
+    assert!(app
+        .workbench_mut()
+        .workspace
+        .update(WorkspaceMsg::SetCustomPalette(Some((
+            "Aluminum".into(),
+            pal,
+        )))));
     let step = app.tick();
     let has_brushed = step
         .frame
@@ -500,10 +507,10 @@ fn t1_f04_aluminum_emits_brushed_metal_commands() {
         .base
         .commands()
         .iter()
-        .any(|c| format!("{c:?}").starts_with("BrushedMetal"));
+        .any(|c| matches!(c, GfxCommand::BrushedMetal { .. }));
     assert!(
         has_brushed,
-        "Aluminum theme must emit Command::BrushedMetal surface commands"
+        "External Aluminum JSON theme must emit Command::BrushedMetal surface commands"
     );
 }
 
@@ -700,14 +707,30 @@ fn t1_f06_all_four_current_themes_render_non_empty() {
 
 #[test]
 fn t1_f06_five_themes_include_aluminum() {
-    assert_eq!(ThemeId::ALL.len(), 5, "expected 5 themes including Aluminum");
-    let serialized: Vec<String> = ThemeId::ALL
-        .iter()
-        .map(|t| serde_json::to_string(t).unwrap())
-        .collect();
+    assert_eq!(
+        ThemeId::ALL,
+        [ThemeId::Day, ThemeId::Night, ThemeId::Meadow, ThemeId::Tide],
+        "expected 4 built-in themes (Day, Night, Meadow, Tide)"
+    );
+    let mut app = SilentE2eApp::new();
+    let pal = load_aluminum_palette();
+    assert!(app
+        .workbench_mut()
+        .workspace
+        .update(WorkspaceMsg::SetCustomPalette(Some((
+            "Aluminum".into(),
+            pal,
+        )))));
+    assert_eq!(app.workbench().workspace.active_theme_name(), "Aluminum");
+    let step = app.tick();
     assert!(
-        serialized.iter().any(|s| s.eq_ignore_ascii_case("\"Aluminum\"")),
-        "ThemeId::ALL must contain Aluminum: {serialized:?}"
+        step.frame
+            .frame
+            .base
+            .commands()
+            .iter()
+            .any(|c| matches!(c, GfxCommand::BrushedMetal { .. })),
+        "external anodized_aluminum.json custom palette must emit Command::BrushedMetal"
     );
 }
 
@@ -1533,9 +1556,10 @@ fn t1_f13_parallel_rack_bounds_1280_1440_1920() {
         app.dispatch(&[V2Action::SelectTrack(keys_id)]);
         let step = app.tick_physical(w, h, 1.5, 1.0 / 60.0);
         assert!(!step.frame.frame.base.commands().is_empty());
-        let regions = crate::harness::compute_shell_regions(
+        let regions = compute_shell_regions_for_vm(
             Rect::new(0.0, 0.0, w as f32 / 1.5, h as f32 / 1.5),
             &app.workbench().workspace,
+            app.vm(),
         );
         let dock_l = device_dock::layout_dock(regions.bottom.unwrap(), app.vm(), &app.workbench().workspace);
         assert_eq!(dock_l.cards.len(), 4);
@@ -2216,6 +2240,7 @@ fn t1_f18_4k_hidpi_4views_x_5themes_with_aluminum_matrix() {
     let tmp = TempDir::new("t1_f18_5themes");
     let proj = tmp.child("proj");
     let exe = purloom_exe();
+    let alu_theme = aluminum_theme_fixture_path();
     assert_eq!(
         run_purloom_cli(&exe, &["sample-project", proj.to_str().unwrap()], &[])
             .status
@@ -2234,7 +2259,7 @@ fn t1_f18_4k_hidpi_4views_x_5themes_with_aluminum_matrix() {
                 "--gpu",
                 "--v2",
                 "--theme",
-                "aluminum",
+                alu_theme.to_str().unwrap(),
                 "--view",
                 view,
                 "--width",
@@ -2249,7 +2274,8 @@ fn t1_f18_4k_hidpi_4views_x_5themes_with_aluminum_matrix() {
         assert_eq!(
             out.status.code(),
             Some(0),
-            "4K aluminum snapshot failed for {view}"
+            "4K aluminum snapshot failed for {view}: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(read_png_dimensions(&png), Some((3840, 2160)));
     }

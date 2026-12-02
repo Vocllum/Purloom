@@ -40,7 +40,7 @@ pub use overlay::{
 pub use text::{ShapedGlyph, ShapedText, TextAlign, TextEngine, ELLIPSIS};
 pub use tokens::{
     adapt_custom_clip_color, clip_tint, radius, space, type_scale, ClayBudget, ClipHue, ClipTint,
-    ColorRole, FontRole, Palette, ThemeId, TypeStyle, ALUMINUM,
+    ColorRole, FontRole, Palette, ThemeId, TypeStyle,
 };
 pub use workspace::{
     AmbientMode, BottomTab, LeftTab, PanelSnapshot, PeekState, PeekTarget, RightTab, ViewPreset,

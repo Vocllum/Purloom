@@ -239,27 +239,9 @@ pub(crate) fn layout_inspector_for(
         quantize_chip = Rect::new(rect.x + pad, q_y, half, 22.0);
         groove_field = Rect::new(rect.x + pad + half + 6.0, q_y, half, 22.0);
         y += 18.0 + 36.0 * 2.0 + 46.0;
-        if hist_ctx == HistContext::Clips {
-            let hb = layout_histogram_block(rect.x + pad, y, inner_w, targets_for_context(hist_ctx));
-            hist_targets = hb.targets;
-            hist_canvas = hb.canvas;
-            hist_offset = hb.offset;
-            hist_spread = hb.spread;
-            hist_humanize = hb.humanize;
-            y = hb.next_y;
-        }
     } else {
         // Track tab header metrics row
         y += 18.0 + 36.0 + 12.0;
-        if hist_ctx == HistContext::Tracks {
-            let hb = layout_histogram_block(rect.x + pad, y, inner_w, targets_for_context(hist_ctx));
-            hist_targets = hb.targets;
-            hist_canvas = hb.canvas;
-            hist_offset = hb.offset;
-            hist_spread = hb.spread;
-            hist_humanize = hb.humanize;
-            y = hb.next_y;
-        }
     }
 
     // Track I/O
@@ -280,16 +262,6 @@ pub(crate) fn layout_inspector_for(
         (in_r, Rect::ZERO, Rect::ZERO, out_r, y + 18.0 + 48.0)
     };
     y = next_y;
-
-    if ws.left_tab == LeftTab::Inspector && hist_ctx == HistContext::Tracks {
-        let hb = layout_histogram_block(rect.x + pad, y, inner_w, targets_for_context(hist_ctx));
-        hist_targets = hb.targets;
-        hist_canvas = hb.canvas;
-        hist_offset = hb.offset;
-        hist_spread = hb.spread;
-        hist_humanize = hb.humanize;
-        y = hb.next_y;
-    }
 
     let mut device_rows = Vec::new();
     y += 18.0; // Devices header
@@ -618,10 +590,10 @@ pub fn paint_inspector(
     } else {
         56.0
     };
-    let serif = type_scale::DISPLAY_SERIF_13.with_size(15.5);
+    let title_style = type_scale::LABEL_13.with_weight(600).with_size(13.5);
     ctx.text.draw_label(
         &clip_title,
-        &serif,
+        &title_style,
         Rect::new(
             card_r.x + 16.0,
             card_r.y + 6.0,
@@ -647,10 +619,10 @@ pub fn paint_inspector(
     );
     if let Some(badge) = multi_badge.as_deref() {
         let br = Rect::new(layout.swatch_rect.x - 54.0, card_r.y + 8.0, 48.0, 16.0);
-        draw_badge_pill(ctx, br, badge, pal.select);
+        draw_badge_pill(ctx, br, badge, pal.sub);
     } else if is_hybrid {
         let br = Rect::new(layout.swatch_rect.x - 52.0, card_r.y + 8.0, 46.0, 16.0);
-        draw_badge_pill(ctx, br, "HYBRID", pal.select);
+        draw_badge_pill(ctx, br, "HYBRID", pal.sub);
     }
     draw_color_swatch(
         layout.swatch_rect,
@@ -928,26 +900,6 @@ pub fn paint_inspector(
             WidgetState::from_input(ID_INSP_GROOVE, input),
         );
         y += 46.0;
-
-        if hist_ctx == HistContext::Clips {
-            let hist_title = format!("分布 · {clip_count} clips");
-            paint_histogram_section(
-                ctx,
-                rect.x + pad,
-                y,
-                inner_w,
-                &hist_title,
-                active_hist_target,
-                active_hist,
-                summary.hist_offset_delta,
-                summary.hist_spread_pct,
-                summary.hist_humanize_pct,
-                track_color,
-                layout,
-                input,
-            );
-            y += sections::HISTOGRAM_SECTION_HEIGHT;
-        }
     } else {
         // LeftTab::Track — Track overview controls
         let multi_track = summary.tracks.count > 1;
@@ -1005,26 +957,6 @@ pub fn paint_inspector(
             ],
         );
         y += 48.0;
-
-        if hist_ctx == HistContext::Tracks {
-            let hist_title = format!("分布 · {} tracks", summary.tracks.count);
-            paint_histogram_section(
-                ctx,
-                rect.x + pad,
-                y,
-                inner_w,
-                &hist_title,
-                active_hist_target,
-                active_hist,
-                summary.hist_offset_delta,
-                summary.hist_spread_pct,
-                summary.hist_humanize_pct,
-                track_color,
-                layout,
-                input,
-            );
-            y += sections::HISTOGRAM_SECTION_HEIGHT;
-        }
     }
 
     // Track I/O
@@ -1467,7 +1399,8 @@ mod tests {
         assert!(vm.multi_select.clips.transpose.is_mixed);
         assert!(vm.multi_select.clips.loop_enabled_mixed);
         let clip_layout = layout_inspector_for(rect, &vm, &ws);
-        assert_eq!(clip_layout.hist_targets.len(), 4);
+        assert!(clip_layout.hist_targets.is_empty());
+        assert!(clip_layout.hist_canvas.is_empty());
 
         vm.selected_clip_ids.clear();
         vm.selected_track_ids = vec![1, 2];

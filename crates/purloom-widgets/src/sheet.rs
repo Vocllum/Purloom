@@ -77,11 +77,11 @@ pub fn draw_desk_backdrop(
     draw_desk_backdrop_with_palette(rect, theme.palette(), craft, time_sec, grain, cmds);
 }
 
-/// Paints an `E2 Sheet` container (Inspector, Arranger, Bottom Dock, Right Sidebar)
-/// with outer drop shadows, surface fill (or anodized brushing), 1px border, and top inner sheen.
+/// Paints a docked monoplate pane (`0px` radius, zero outer shadows, zero 4-sided rounded outlines).
+/// Adjacent panes are separated by crisp `1px` interior [`draw_seam`] hairline dividers.
 pub fn draw_sheet(
     rect: Rect,
-    radius: f32,
+    _radius: f32,
     fill: Option<Color>,
     palette: &Palette,
     craft: &ThemeCraft,
@@ -91,92 +91,34 @@ pub fn draw_sheet(
         return;
     }
     let fill = fill.unwrap_or(palette.sheet);
-    let layers = Elevation::E2Sheet.layers(palette);
-    for l in layers.iter().filter(|l| l.kind == ShadowKind::Drop) {
-        cmds.push(Command::Shadow {
+    if craft.brushed.is_some() {
+        cmds.extend(craft.surface_commands(rect, 0.0, fill));
+    } else {
+        cmds.push(Command::Rect {
             rect,
-            radius,
-            blur: l.blur,
-            spread: l.spread,
-            offset: l.offset,
-            color: l.color,
+            radius: 0.0,
+            color: fill,
         });
     }
-    if craft.brushed.is_some() {
-        cmds.extend(craft.surface_commands(rect, radius, fill));
-        cmds.push(Command::Outline {
-            rect,
-            radius,
+}
+
+/// Paints a crisp `1px` hairline seam between two docked monoplate panes.
+/// On dark themes, horizontal seams add a subtle 1px `palette.light` specular below the divider.
+pub fn draw_seam(from: Point, to: Point, palette: &Palette, cmds: &mut Vec<Command>) {
+    cmds.push(Command::Line {
+        from,
+        to,
+        width: 1.0,
+        color: palette.line,
+    });
+    let is_horizontal = (from.y - to.y).abs() < 0.5;
+    if is_horizontal && palette.is_dark() && palette.light.a > 0.001 {
+        cmds.push(Command::Line {
+            from: Point::new(from.x, from.y + 1.0),
+            to: Point::new(to.x, to.y + 1.0),
             width: 1.0,
-            color: palette.line.with_alpha(0.55),
+            color: palette.light,
         });
-        for l in layers.iter().filter(|l| l.kind == ShadowKind::Inner) {
-            cmds.push(Command::InnerShadow {
-                rect,
-                radius,
-                blur: l.blur,
-                spread: l.spread,
-                offset: l.offset,
-                color: l.color,
-            });
-        }
-    } else if craft.material == Material::TideGlass {
-        // Sea-glass island framing: ocean-tinted contact shadow for breathing room,
-        // crisp sea-slate outer border, and a 1px inner specular rim.
-        cmds.push(Command::Shadow {
-            rect,
-            radius,
-            blur: 14.0,
-            spread: -2.0,
-            offset: Point::new(0.0, 4.0),
-            color: palette
-                .shade_2
-                .with_alpha((palette.shade_2.a * 1.25).min(0.20)),
-        });
-        cmds.push(Command::RoundedRect {
-            rect,
-            radii: [radius; 4],
-            fill,
-            border_width: 1.0,
-            border_color: palette.line_strong.mix(palette.select, 0.12),
-        });
-        let inner_rim = rect.inflate(-1.0);
-        if !inner_rim.is_empty() {
-            cmds.push(Command::Outline {
-                rect: inner_rim,
-                radius: (radius - 1.0).max(0.0),
-                width: 1.0,
-                color: palette.light.with_alpha(0.75),
-            });
-        }
-        for l in layers.iter().filter(|l| l.kind == ShadowKind::Inner) {
-            cmds.push(Command::InnerShadow {
-                rect,
-                radius,
-                blur: l.blur,
-                spread: l.spread,
-                offset: l.offset,
-                color: l.color,
-            });
-        }
-    } else {
-        cmds.push(Command::RoundedRect {
-            rect,
-            radii: [radius; 4],
-            fill,
-            border_width: 1.0,
-            border_color: palette.line,
-        });
-        for l in layers.iter().filter(|l| l.kind == ShadowKind::Inner) {
-            cmds.push(Command::InnerShadow {
-                rect,
-                radius,
-                blur: l.blur,
-                spread: l.spread,
-                offset: l.offset,
-                color: l.color,
-            });
-        }
     }
 }
 
@@ -356,27 +298,26 @@ pub fn draw_float_glass(
 
 /// Paints a panel splitter handle.
 ///
-/// Per the Design Addendum and Figma `Components & Motion`, splitters stay completely hidden
-/// during normal work and reveal only on hover, active drag, or `layout_edit_mode`.
+/// Splitters remain completely invisible during normal editing (including passive hover, where the
+/// cursor alone switches to `ResizeEw`/`ResizeNs` over the `8px` seam slop). Visible grip pills
+/// paint ONLY while actively dragging or when `layout_edit_mode` / `Alt` is held.
 pub fn draw_splitter(
     rect: Rect,
     orientation: Orientation,
-    hovered: bool,
+    _hovered: bool,
     active: bool,
     layout_edit_mode: bool,
     palette: &Palette,
     cmds: &mut Vec<Command>,
 ) {
-    if rect.is_empty() || (!hovered && !active && !layout_edit_mode) {
+    if rect.is_empty() || (!active && !layout_edit_mode) {
         return;
     }
     let center = rect.center();
     let (grip_color, line_alpha) = if active {
         (palette.select, 0.45)
-    } else if hovered {
-        (palette.muted, 0.28)
     } else {
-        (palette.line_strong, 0.18)
+        (palette.line_strong, 0.24)
     };
 
     match orientation {
@@ -491,17 +432,19 @@ mod tests {
         )));
 
         let mut sheet_cmds = Vec::new();
-        draw_sheet(rect, 10.0, None, tide.palette(), &tide_craft, &mut sheet_cmds);
-        assert!(sheet_cmds
-            .iter()
-            .filter(|c| matches!(c, Command::Shadow { .. }))
-            .count()
-            >= 3);
-        assert!(sheet_cmds.iter().any(|c| matches!(
-            c,
-            Command::Outline { rect: r, width, .. }
-                if (*width - 1.0).abs() < 1e-4 && r.x > rect.x && r.right() < rect.right()
-        )));
+        draw_sheet(rect, 0.0, None, tide.palette(), &tide_craft, &mut sheet_cmds);
+        assert_eq!(
+            sheet_cmds
+                .iter()
+                .filter(|c| matches!(c, Command::Shadow { .. }))
+                .count(),
+            0,
+            "docked monoplate sheets must not emit outer drop shadows"
+        );
+        assert!(matches!(
+            sheet_cmds.first(),
+            Some(Command::Rect { radius, .. }) if *radius == 0.0
+        ));
 
         let night = ThemeId::Night;
         let night_craft = ThemeCraft::for_theme(night);

@@ -608,8 +608,12 @@ fn tide_backdrop_shader_non_clipping_and_wave_modulation() {
             "Tide ocean clipped at t={t}: max_rgb={max_rgb} >= 248"
         );
         assert!(
-            max_lum - min_lum >= 8,
+            max_lum - min_lum >= 3,
             "Tide ocean appears flat at t={t}: min={min_lum}, max={max_lum}"
+        );
+        assert!(
+            max_lum - min_lum <= 12,
+            "Tide ocean modulation too loud (must stay calm <= 2%): min={min_lum}, max={max_lum}"
         );
         imgs.push(img);
     }

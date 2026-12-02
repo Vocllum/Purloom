@@ -26,7 +26,10 @@ pub use launcher::{
     LauncherSceneHeaderLayout, LauncherSceneVm, LauncherSlotState, LauncherSlotVm,
     LauncherTrackStateVm,
 };
-pub use shell::{V2FrameOutput, V2Workbench};
+pub use shell::{
+    compute_shell_regions_default, compute_shell_regions_for_vm, is_bottom_dock_collapsed,
+    ShellRegions, V2FrameOutput, V2Workbench, COLLAPSED_BOTTOM_DOCK_H,
+};
 pub use snapshot::{
     device_kind_from_id, group_browser_items_by_section, project_comp_takes_for_track,
     project_devices_for_track, project_notes_for_clip, project_sends_for_track,

@@ -272,17 +272,17 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
                 let fold = Rect::new(header.x + 6.0, header.center().y - 8.0, 16.0, 16.0);
                 let s = 15.0;
                 let g = 7.0;
-                let rx = header.right() - 8.0;
+                let rx = header.right() - 10.0;
                 let solo = Rect::new(rx - s, header.center().y - 8.0, s, 16.0);
                 let mute = Rect::new(solo.x - g - s, header.center().y - 8.0, s, 16.0);
                 (Some(fold), None, None, Some(mute), Some(solo), None)
             } else {
-                let (my, s, g, rx) = (header.y + 7.0, 14.0, 7.0, header.right() - 8.0);
+                let (my, s, g, rx) = (header.y + 7.0, 14.0, 7.0, header.right() - 10.0);
                 let arm = Rect::new(rx - s, my, s, s);
                 let solo = Rect::new(arm.x - g - s, my, s, s);
                 let mute = Rect::new(solo.x - g - s, my, s, s);
                 let auto = Rect::new(mute.x - g - s, my, s, s);
-                let slider = Rect::new(header.x + 14.0, header.y + 31.0, header.width - 56.0, 14.0);
+                let slider = Rect::new(header.x + 14.0, header.y + 31.0, header.width - 58.0, 14.0);
                 (
                     None,
                     Some(slider),

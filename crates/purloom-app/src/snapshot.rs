@@ -10,7 +10,7 @@ pub const SNAPSHOT_WIDTH: u32 = 1_440;
 pub const SNAPSHOT_HEIGHT: u32 = 900;
 pub const V2_SNAPSHOT_WIDTH: u32 = 1_920;
 pub const V2_SNAPSHOT_HEIGHT: u32 = 1_080;
-pub const SNAPSHOT_USAGE: &str = "usage: purloom ui-snapshot <output-dir|out.png> [--project <folder>] [--gpu] [--cpu] [--theme day|night|meadow|tide] [--view arrange|mix|edit|comp] [--width W] [--height H] [--scale S]";
+pub const SNAPSHOT_USAGE: &str = "usage: purloom ui-snapshot <output-dir|out.png> [--project <folder>] [--gpu] [--cpu] [--theme day|night|meadow|tide|<path.json>] [--view arrange|mix|edit|comp] [--width W] [--height H] [--scale S]";
 
 /// Renders a headless V2 UI PNG snapshot for any real `purloom_core::Project` (used by `purloom-mcp`).
 pub fn render_v2_snapshot_png(
@@ -49,6 +49,7 @@ pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
         None,
         &V2SnapshotOpts {
             theme: purloom_ui_core::ThemeId::Day,
+            custom_palette: None,
             view: purloom_features::ViewMode::Arrange,
             peek: false,
             width: SNAPSHOT_WIDTH,
@@ -63,6 +64,7 @@ pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
 
 struct V2SnapshotOpts {
     theme: purloom_ui_core::ThemeId,
+    custom_palette: Option<(String, purloom_ui_core::Palette)>,
     view: purloom_features::ViewMode,
     peek: bool,
     width: u32,
@@ -547,6 +549,13 @@ fn write_v2_snapshot(
     // mid-lerp blend from the default Day theme.
     wb.workspace.reduced_motion = true;
     wb.set_theme(opts.theme);
+    if let Some((name, palette)) = &opts.custom_palette {
+        wb.workspace
+            .update(purloom_ui_core::WorkspaceMsg::SetCustomPalette(Some((
+                name.clone(),
+                *palette,
+            ))));
+    }
     wb.set_view_mode(opts.view);
     if opts.view == purloom_features::ViewMode::Comp && wb.vm.comp_takes.is_empty() {
         if let Some(comp_tid) = studio
@@ -604,12 +613,24 @@ fn write_v2_snapshot(
             purloom_features::ViewMode::Edit => "edit",
             purloom_features::ViewMode::Comp => "comp",
         };
-        let theme_s = match opts.theme {
-            purloom_ui_core::ThemeId::Day => "day",
-            purloom_ui_core::ThemeId::Night => "night",
-            purloom_ui_core::ThemeId::Meadow => "meadow",
-            purloom_ui_core::ThemeId::Tide => "tide",
-            purloom_ui_core::ThemeId::Aluminum => "aluminum",
+        let theme_s: String = if let Some((name, _)) = &opts.custom_palette {
+            name.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        } else {
+            match opts.theme {
+                purloom_ui_core::ThemeId::Day => "day",
+                purloom_ui_core::ThemeId::Night => "night",
+                purloom_ui_core::ThemeId::Meadow => "meadow",
+                purloom_ui_core::ThemeId::Tide => "tide",
+            }
+            .to_owned()
         };
         target.join(format!("v2_{view_s}_{theme_s}.png"))
     };
@@ -634,6 +655,7 @@ pub fn snapshot_command(
     let mut use_gpu = false;
     let mut is_v2 = false;
     let mut theme = purloom_ui_core::ThemeId::Day;
+    let mut custom_palette: Option<(String, purloom_ui_core::Palette)> = None;
     let mut view = purloom_features::ViewMode::Arrange;
     let mut peek = false;
     let mut width = V2_SNAPSHOT_WIDTH;
@@ -658,22 +680,53 @@ pub fn snapshot_command(
             }
             Some("--theme") => {
                 i += 1;
-                match args
-                    .get(i)
-                    .and_then(|s| s.to_str())
-                    .map(str::to_ascii_lowercase)
-                    .as_deref()
-                {
-                    Some("day") => theme = purloom_ui_core::ThemeId::Day,
-                    Some("night") => theme = purloom_ui_core::ThemeId::Night,
-                    Some("meadow") => theme = purloom_ui_core::ThemeId::Meadow,
-                    Some("tide") => theme = purloom_ui_core::ThemeId::Tide,
-                    Some("aluminum" | "aluminium") => {
-                        theme = purloom_ui_core::ThemeId::Aluminum;
+                let Some(raw) = args.get(i) else {
+                    let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
+                    return 2;
+                };
+                match raw.to_str().map(str::to_ascii_lowercase).as_deref() {
+                    Some("day") => {
+                        theme = purloom_ui_core::ThemeId::Day;
+                        custom_palette = None;
+                    }
+                    Some("night") => {
+                        theme = purloom_ui_core::ThemeId::Night;
+                        custom_palette = None;
+                    }
+                    Some("meadow") => {
+                        theme = purloom_ui_core::ThemeId::Meadow;
+                        custom_palette = None;
+                    }
+                    Some("tide") => {
+                        theme = purloom_ui_core::ThemeId::Tide;
+                        custom_palette = None;
                     }
                     _ => {
-                        let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
-                        return 2;
+                        let theme_path = Path::new(raw);
+                        match std::fs::read_to_string(theme_path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|json| {
+                                purloom_ui_core::Palette::from_json_str(&json)
+                                    .map_err(|e| e.to_string())
+                            }) {
+                            Ok(pal) => {
+                                let name = theme_path
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("custom")
+                                    .to_owned();
+                                custom_palette = Some((name, pal));
+                            }
+                            Err(err) => {
+                                let _ = writeln!(
+                                    stderr,
+                                    "failed to load custom theme {}: {err}\n{SNAPSHOT_USAGE}",
+                                    theme_path.display()
+                                );
+                                return 2;
+                            }
+                        }
                     }
                 }
             }
@@ -759,6 +812,7 @@ pub fn snapshot_command(
         project,
         &V2SnapshotOpts {
             theme,
+            custom_palette,
             view,
             peek,
             width,
@@ -909,6 +963,7 @@ mod tests {
             Some(&proj_dir),
             &V2SnapshotOpts {
                 theme: purloom_ui_core::ThemeId::Night,
+                custom_palette: None,
                 view: purloom_features::ViewMode::Arrange,
                 peek: false,
                 width: 800,

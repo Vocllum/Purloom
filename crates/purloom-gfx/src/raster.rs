@@ -1481,6 +1481,14 @@ impl Painter {
         if color.alpha() <= 0.0 {
             return;
         }
+        // Luminance-adaptive stem darkening matching `shaders.wgsl` (`mode == 0u`).
+        let luma = (0.2126 * color.red() + 0.7152 * color.green() + 0.0722 * color.blue())
+            .clamp(0.0, 1.0);
+        let gamma = 0.78 + (0.92 - 0.78) * luma;
+        let mut cov_lut = [0.0_f32; 256];
+        for (i, slot) in cov_lut.iter_mut().enumerate().skip(1) {
+            *slot = (i as f32 / 255.0).powf(gamma);
+        }
         let pw_usize = self.pixmap.width() as usize;
         let mw_usize = mask_w as usize;
         let clip_data = self
@@ -1503,10 +1511,11 @@ impl Painter {
                 if clip_cov == 0 {
                     continue;
                 }
+                let darkened = cov_lut[usize::from(cov)];
                 let eff_cov = if clip_cov == 255 {
-                    f32::from(cov) / 255.0
+                    darkened
                 } else {
-                    (f32::from(cov) * f32::from(clip_cov)) / (255.0 * 255.0)
+                    darkened * (f32::from(clip_cov) / 255.0)
                 };
                 let alpha = color.alpha() * eff_cov;
                 let sa = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;

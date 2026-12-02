@@ -71,9 +71,9 @@ pub fn draw_checkbox(
     );
     if checked {
         let fill = if pressed {
-            pal.select.mix(pal.ink, 0.12)
+            pal.ink.mix(pal.sub, 0.18)
         } else {
-            pal.select
+            pal.ink
         };
         emit_e1_box(
             ctx,
@@ -88,7 +88,7 @@ pub fn draw_checkbox(
         draw_icon(
             Icon::Check,
             box_r.inflate(-2.0),
-            pal.on_primary.with_alpha(pal.on_primary.a * alpha_mul),
+            pal.play_on.with_alpha(pal.play_on.a * alpha_mul),
             ctx.cmds,
         );
     } else {

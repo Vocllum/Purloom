@@ -98,7 +98,21 @@ fn splitter_stays_hidden_until_hover_active_or_layout_edit() {
         pal,
         &mut cmds,
     );
-    assert!(!cmds.is_empty());
+    assert!(
+        cmds.is_empty(),
+        "passive hover alone must not show visual splitter grip pills"
+    );
+
+    draw_splitter(
+        rect,
+        Orientation::Vertical,
+        false,
+        true,
+        false,
+        pal,
+        &mut cmds,
+    );
+    assert!(!cmds.is_empty(), "active drag reveals splitter handle");
 
     cmds.clear();
     draw_splitter(
@@ -529,22 +543,25 @@ fn opaque_over_glass_and_reduce_transparency_force_unit_alpha() {
 
 #[test]
 fn aluminum_surfaces_emit_brushed_metal_and_preserve_chamfer_order() {
-    let alu = ThemeId::Aluminum;
-    let craft = ThemeCraft::for_theme(alu);
+    let base_theme = ThemeId::Day;
+    let pal = Palette::from_json_str(include_str!(
+        "../../purloom-app/tests/fixtures/themes/anodized_aluminum.json"
+    ))
+    .expect("load anodized_aluminum.json fixture");
+    let craft = ThemeCraft::anodized_aluminum(pal.select.with_alpha(0.28));
     let rect = Rect::new(16.0, 16.0, 280.0, 180.0);
 
     let mut sheet_cmds = Vec::new();
-    draw_sheet(rect, 10.0, None, alu.palette(), &craft, &mut sheet_cmds);
+    draw_sheet(rect, 0.0, None, &pal, &craft, &mut sheet_cmds);
     assert!(sheet_cmds
         .iter()
         .any(|c| matches!(c, Command::BrushedMetal { .. })));
-    assert_chamfer_after_outline(&sheet_cmds, "Aluminum draw_sheet");
 
     let mut glass_cmds = Vec::new();
     draw_float_glass(
         rect,
         FloatGlassOptions::default(),
-        alu.palette(),
+        &pal,
         &craft,
         &mut glass_cmds,
     );
@@ -556,7 +573,7 @@ fn aluminum_surfaces_emit_brushed_metal_and_preserve_chamfer_order() {
     // Pressed neutral Aluminum controls keep BrushedMetal texture without bright top chamfer
     let mut text = make_text();
     let mut pressed_cmds = Vec::new();
-    let mut ctx = PaintCtx::new(alu, &craft, &mut text, &mut pressed_cmds);
+    let mut ctx = PaintCtx::with_palette(base_theme, &pal, &craft, &mut text, &mut pressed_cmds);
     draw_pill_button(
         &mut ctx,
         Rect::new(0.0, 0.0, 80.0, 24.0),

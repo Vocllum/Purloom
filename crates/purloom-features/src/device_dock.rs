@@ -489,6 +489,7 @@ pub struct DockLayout {
     pub tab_bar: Rect,
     pub tab_rects: [Rect; 3],
     pub mod_header_btn: Rect,
+    pub collapsed_add_btn: Rect,
     pub body: Rect,
     pub cards: Vec<DeviceCardLayout>,
     pub mixer: Option<MixerLayout>,
@@ -669,6 +670,25 @@ pub fn layout_dock_with_state(
     ws: &Workspace,
     mod_state: &ModulatorDockState,
 ) -> DockLayout {
+    if rect.height <= 36.0 {
+        let btn_w = 88.0_f32.min((rect.width * 0.25).max(60.0));
+        let collapsed_add_btn = if ws.bottom_tab == BottomTab::Devices && rect.width >= 120.0 {
+            Rect::new(
+                rect.right() - btn_w - 10.0,
+                rect.center().y - 10.0,
+                btn_w,
+                20.0,
+            )
+        } else {
+            Rect::ZERO
+        };
+        return DockLayout {
+            header: rect,
+            collapsed_add_btn,
+            ..DockLayout::default()
+        };
+    }
+
     let header = Rect::new(rect.x, rect.y, rect.width, 34.0);
     let tab_bar = Rect::new(header.x + 10.0, header.y + 5.0, 156.0, 24.0);
     let tw = (tab_bar.width - 4.0) / 3.0;
@@ -697,6 +717,7 @@ pub fn layout_dock_with_state(
             tab_bar,
             tab_rects,
             mod_header_btn: Rect::ZERO,
+            collapsed_add_btn: Rect::ZERO,
             body,
             cards: Vec::new(),
             mixer: Some(layout_mixer(body, vm)),
@@ -711,6 +732,7 @@ pub fn layout_dock_with_state(
             tab_bar,
             tab_rects,
             mod_header_btn: Rect::ZERO,
+            collapsed_add_btn: Rect::ZERO,
             body,
             cards: Vec::new(),
             mixer: None,
@@ -1000,6 +1022,7 @@ pub fn layout_dock_with_state(
         tab_bar,
         tab_rects,
         mod_header_btn,
+        collapsed_add_btn: Rect::ZERO,
         body,
         cards: cards_out,
         mixer: None,
@@ -1009,11 +1032,26 @@ pub fn layout_dock_with_state(
 }
 
 pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
+    if !layout.collapsed_add_btn.is_empty() {
+        hits.add(
+            HitRegion::new(
+                crate::inspector::ID_ADD_DEVICE,
+                layout.collapsed_add_btn,
+                Sense::CLICK,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::Pointer),
+        );
+        return;
+    }
     for (id, r) in [
         (ID_TAB_DEVICES, layout.tab_rects[0]),
         (ID_TAB_CLIP, layout.tab_rects[1]),
         (ID_TAB_MIXER, layout.tab_rects[2]),
     ] {
+        if r.is_empty() {
+            continue;
+        }
         hits.add(
             HitRegion::new(id, r, Sense::CLICK | Sense::FOCUS)
                 .layer(ZLayer::Base)
@@ -1316,12 +1354,45 @@ pub fn paint_dock_with_state(
     let pal = ctx.palette;
     draw_sheet(rect, radius::SHEET, None, pal, ctx.craft, ctx.cmds);
     if ws.layout_edit_mode {
-        draw_layout_edit_outline(rect.inflate(-3.0), radius::SHEET - 2.0, pal, ctx.cmds);
+        draw_layout_edit_outline(rect.inflate(-3.0), radius::SHEET, pal, ctx.cmds);
     }
-    ctx.cmds.push(Command::PushRoundedClip {
-        rect,
-        radius: radius::SHEET,
-    });
+    ctx.cmds.push(Command::PushClip(rect));
+
+    // D12 Dynamic Empty Bottom Dock: compact 30px quiet prompt strip when no devices/clip selected
+    if rect.height <= 36.0 {
+        let prompt = match ws.bottom_tab {
+            BottomTab::Devices => "+ 添加乐器 / 音频效果器（从右侧浏览器拖入，或点击右侧添加按钮）",
+            BottomTab::Clip => "双击编排片段以在下方展开编辑",
+            BottomTab::Mixer => "混音台",
+        };
+        let btn_w = 88.0_f32.min((rect.width * 0.25).max(60.0));
+        let prompt_r = Rect::new(
+            rect.x + 12.0,
+            rect.y,
+            (rect.width - btn_w - 28.0).max(20.0),
+            rect.height,
+        );
+        ctx.text.draw_label(
+            prompt,
+            &type_scale::SMALL_10_5,
+            prompt_r,
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+        if ws.bottom_tab == BottomTab::Devices && !layout.collapsed_add_btn.is_empty() {
+            draw_pill_button(
+                ctx,
+                layout.collapsed_add_btn,
+                Some("+ 添加设备"),
+                None,
+                PillVariant::Neutral,
+                WidgetState::from_input(crate::inspector::ID_ADD_DEVICE, input),
+            );
+        }
+        ctx.cmds.push(Command::PopClip);
+        return;
+    }
 
     let active_tab = match ws.bottom_tab {
         BottomTab::Devices => 0,

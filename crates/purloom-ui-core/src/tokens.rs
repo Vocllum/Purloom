@@ -1,6 +1,6 @@
-//! Figma design tokens: five theme palettes (Day, Night, Meadow, Tide, Anodized Aluminum),
-//! type scale, radii, spacing, clip colours (D31) and the colour-role rules from
-//! `Components & Motion`.
+//! Industrial DAW design tokens: four calibrated built-in palettes (Day, Night, Meadow, Tide),
+//! external JSON theme serialization, optical type scale, zero-gutter monoplate metrics,
+//! 16-colour clip hues (D31), and strict colour-role rules.
 
 use purloom_gfx::Color;
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,54 @@ const fn hexa(rgba: u32) -> Color {
     )
 }
 
-/// The five shipped themes. Default is Day, matching the Figma primary frame.
+mod hex_color {
+    use purloom_gfx::Color;
+    use serde::{de, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(color: &Color, serializer: S) -> Result<S::Ok, S::Error> {
+        let r = (color.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let g = (color.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let b = (color.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let a = (color.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if a == 255 {
+            serializer.serialize_str(&format!("#{r:02X}{g:02X}{b:02X}"))
+        } else {
+            serializer.serialize_str(&format!("#{r:02X}{g:02X}{b:02X}{a:02X}"))
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Color, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+        match s.len() {
+            6 => {
+                let rgb = u32::from_str_radix(s, 16)
+                    .map_err(|_| de::Error::custom(format!("invalid hex colour: {raw}")))?;
+                Ok(Color::rgb(
+                    ((rgb >> 16) & 0xFF) as u8,
+                    ((rgb >> 8) & 0xFF) as u8,
+                    (rgb & 0xFF) as u8,
+                ))
+            }
+            8 => {
+                let rgba = u32::from_str_radix(s, 16)
+                    .map_err(|_| de::Error::custom(format!("invalid hex colour: {raw}")))?;
+                Ok(Color::rgba(
+                    ((rgba >> 24) & 0xFF) as u8,
+                    ((rgba >> 16) & 0xFF) as u8,
+                    ((rgba >> 8) & 0xFF) as u8,
+                    (rgba & 0xFF) as u8,
+                ))
+            }
+            _ => Err(de::Error::custom(format!(
+                "hex colour must be #RRGGBB or #RRGGBBAA, got: {raw}"
+            ))),
+        }
+    }
+}
+
+/// The four calibrated built-in themes. External themes (such as Anodized Aluminum) load as JSON
+/// [`Palette`] overrides via `--theme <path.json>` or Preferences.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ThemeId {
     #[default]
@@ -26,17 +73,10 @@ pub enum ThemeId {
     Night,
     Meadow,
     Tide,
-    Aluminum,
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 5] = [
-        Self::Day,
-        Self::Night,
-        Self::Meadow,
-        Self::Tide,
-        Self::Aluminum,
-    ];
+    pub const ALL: [ThemeId; 4] = [Self::Day, Self::Night, Self::Meadow, Self::Tide];
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -44,7 +84,6 @@ impl ThemeId {
             Self::Night => "Night",
             Self::Meadow => "Meadow",
             Self::Tide => "Tide",
-            Self::Aluminum => "Aluminum",
         }
     }
 
@@ -58,18 +97,17 @@ impl ThemeId {
             Self::Night => &NIGHT,
             Self::Meadow => &MEADOW,
             Self::Tide => &TIDE,
-            Self::Aluminum => &ALUMINUM,
         }
     }
 
     pub const fn has_backdrop_shader(self) -> bool {
-        !matches!(self, Self::Aluminum)
+        true
     }
 
     /// `BackdropShader` variant id understood by `purloom-gfx`.
     pub const fn backdrop_variant(self) -> u32 {
         match self {
-            Self::Day | Self::Aluminum => 0,
+            Self::Day => 0,
             Self::Night => 1,
             Self::Meadow => 2,
             Self::Tide => 3,
@@ -92,119 +130,138 @@ impl std::str::FromStr for ThemeId {
             "night" => Ok(Self::Night),
             "meadow" => Ok(Self::Meadow),
             "tide" => Ok(Self::Tide),
-            "aluminum" | "aluminium" => Ok(Self::Aluminum),
             other => Err(format!("unknown theme: {other}")),
         }
     }
 }
 
-/// Every semantic colour token from the Figma variable table.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Complete semantic colour token table, serializable to/from CSS-hex JSON theme files.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Palette {
+    #[serde(with = "hex_color")]
     pub desk: Color,
+    #[serde(with = "hex_color")]
     pub sheet: Color,
+    #[serde(with = "hex_color")]
     pub sheet_2: Color,
+    #[serde(with = "hex_color")]
     pub sheet_3: Color,
+    #[serde(with = "hex_color")]
     pub canvas: Color,
+    #[serde(with = "hex_color")]
     pub well: Color,
+    #[serde(with = "hex_color")]
     pub raised: Color,
+    #[serde(with = "hex_color")]
     pub line: Color,
+    #[serde(with = "hex_color")]
     pub line_strong: Color,
+    #[serde(with = "hex_color")]
     pub ink: Color,
+    #[serde(with = "hex_color")]
     pub sub: Color,
+    #[serde(with = "hex_color")]
     pub muted: Color,
+    #[serde(with = "hex_color")]
     pub on_primary: Color,
     /// Clay: one primary action per area.
+    #[serde(with = "hex_color")]
     pub primary: Color,
+    #[serde(with = "hex_color")]
     pub primary_soft: Color,
-    /// Lake: selection only.
+    /// Lake: selection and keyboard focus rings only.
+    #[serde(with = "hex_color")]
     pub select: Color,
+    #[serde(with = "hex_color")]
     pub play: Color,
+    #[serde(with = "hex_color")]
     pub play_on: Color,
     /// Moss: run / online / low meter.
+    #[serde(with = "hex_color")]
     pub run: Color,
     /// Brass: loop / playhead / hot meter.
+    #[serde(with = "hex_color")]
     pub playhead: Color,
+    #[serde(with = "hex_color")]
     pub record: Color,
+    #[serde(with = "hex_color")]
     pub shade: Color,
+    #[serde(with = "hex_color")]
     pub shade_2: Color,
+    #[serde(with = "hex_color")]
     pub shade_3: Color,
+    #[serde(with = "hex_color")]
     pub light: Color,
+    #[serde(with = "hex_color")]
     pub footer_bg: Color,
+    #[serde(with = "hex_color")]
     pub footer_icon: Color,
+    #[serde(with = "hex_color")]
     pub footer_icon_on: Color,
+    #[serde(with = "hex_color")]
     pub footer_icon_on_bg: Color,
+    #[serde(with = "hex_color")]
     pub control_track: Color,
 }
 
+/// Day: crisp neutral Swiss architectural paper (#F5F5F3, zero warm-cream cast).
 #[rustfmt::skip]
 pub const DAY: Palette = Palette {
-    desk: hex(0xE8E5DE), sheet: hex(0xF9F7F2), sheet_2: hex(0xF3F1EB), sheet_3: hex(0xEEEBE4),
-    canvas: hex(0xFCFBF8), well: hex(0xEFECE5), raised: hex(0xFFFFFF),
-    line: hex(0xDEDAD2), line_strong: hex(0xC6C1B7),
-    ink: hex(0x1D2026), sub: hex(0x3D424B), muted: hex(0x5C616B), on_primary: hex(0xFDFCF9),
-    primary: hex(0xA44D37), primary_soft: hex(0xF3DDD4), select: hex(0x2C6A82),
-    play: hex(0x2B2925), play_on: hex(0xFBFAF6),
-    run: hex(0x557A3A), playhead: hex(0xA07A2A), record: hex(0xC2442E),
-    shade: hexa(0x46341824), shade_2: hexa(0x46341814), shade_3: hexa(0x4634180B), light: hexa(0xFFFFFFF2),
-    footer_bg: hex(0xF3F1EB), footer_icon: hex(0x5C616B), footer_icon_on: hex(0x1D2026),
-    footer_icon_on_bg: hex(0xFFFFFF), control_track: hex(0xC6C1B7),
+    desk: hex(0xEAEAE6), sheet: hex(0xF5F5F3), sheet_2: hex(0xEEEEEC), sheet_3: hex(0xE5E5E1),
+    canvas: hex(0xFAFAFA), well: hex(0xE7E7E3), raised: hex(0xFFFFFF),
+    line: hex(0xD6D6D1), line_strong: hex(0xB8B8B0),
+    ink: hex(0x181A1F), sub: hex(0x3E434D), muted: hex(0x525863), on_primary: hex(0xFDFCF9),
+    primary: hex(0xA44D37), primary_soft: hex(0xF3DDD4), select: hex(0x24627A),
+    play: hex(0x24262B), play_on: hex(0xFAFAFA),
+    run: hex(0x3B6E3A), playhead: hex(0x8E681E), record: hex(0xB83B28),
+    shade: hexa(0x181A1F22), shade_2: hexa(0x181A1F14), shade_3: hexa(0x181A1F0A), light: hexa(0xFFFFFFF2),
+    footer_bg: hex(0xEEEEEC), footer_icon: hex(0x525863), footer_icon_on: hex(0x181A1F),
+    footer_icon_on_bg: hex(0xFFFFFF), control_track: hex(0xB8B8B0),
 };
 
+/// Night: cool moonlit studio obsidian (#141821).
 #[rustfmt::skip]
 pub const NIGHT: Palette = Palette {
-    desk: hex(0x11151E), sheet: hex(0x1C212C), sheet_2: hex(0x202633), sheet_3: hex(0x232A37),
-    canvas: hex(0x171C26), well: hex(0x141923), raised: hex(0x29303D),
-    line: hex(0x2A313E), line_strong: hex(0x3B4452),
-    ink: hex(0xE7EBF2), sub: hex(0xB9C0CC), muted: hex(0x9299A7), on_primary: hex(0x11151E),
-    primary: hex(0xE2947A), primary_soft: hex(0x3D2824), select: hex(0x8FBAD8),
-    play: hex(0xD8DEEC), play_on: hex(0x141824),
-    run: hex(0x9CC08A), playhead: hex(0xDCC88F), record: hex(0xE37B62),
-    shade: hexa(0x03060C8C), shade_2: hexa(0x03060C52), shade_3: hexa(0x03060C2E), light: hexa(0xDFE8FF12),
-    footer_bg: hex(0x202633), footer_icon: hex(0x9299A7), footer_icon_on: hex(0xE7EBF2),
-    footer_icon_on_bg: hex(0x29303D), control_track: hex(0x3B4452),
+    desk: hex(0x0F1219), sheet: hex(0x141821), sheet_2: hex(0x181D27), sheet_3: hex(0x1D232F),
+    canvas: hex(0x11151D), well: hex(0x0D1017), raised: hex(0x232A38),
+    line: hex(0x252C3A), line_strong: hex(0x374154),
+    ink: hex(0xE6EBF3), sub: hex(0xB8C1CF), muted: hex(0x969FAF), on_primary: hex(0x11151D),
+    primary: hex(0xE2947A), primary_soft: hex(0x3D2824), select: hex(0x7CB3D9),
+    play: hex(0xD8DEEC), play_on: hex(0x11151D),
+    run: hex(0x8FC482), playhead: hex(0xDFC37A), record: hex(0xE57A63),
+    shade: hexa(0x03060C8C), shade_2: hexa(0x03060C52), shade_3: hexa(0x03060C2E), light: hexa(0xDFE8FF14),
+    footer_bg: hex(0x181D27), footer_icon: hex(0x969FAF), footer_icon_on: hex(0xE6EBF3),
+    footer_icon_on_bg: hex(0x232A38), control_track: hex(0x374154),
 };
 
+/// Meadow: restrained botanical studio linen with terracotta primary (#9A4A35).
 #[rustfmt::skip]
 pub const MEADOW: Palette = Palette {
-    desk: hex(0xD8DCBC), sheet: hex(0xF6F5E5), sheet_2: hex(0xEFF0DA), sheet_3: hex(0xE7E9D1),
-    canvas: hex(0xFAF9EC), well: hex(0xE5E8CF), raised: hex(0xFDFDF6),
-    line: hex(0xD2D8BA), line_strong: hex(0xBFC8A8),
-    ink: hex(0x262C1D), sub: hex(0x4C573E), muted: hex(0x58604D), on_primary: hex(0xFBFDF5),
-    primary: hex(0x4F672C), primary_soft: hex(0xDCE6C4), select: hex(0x3D7C84),
-    play: hex(0x4F672C), play_on: hex(0xFBFCF3),
-    run: hex(0x5E8A36), playhead: hex(0xB38B2E), record: hex(0xC25B3A),
-    shade: hexa(0x3E4A2229), shade_2: hexa(0x3E4A2217), shade_3: hexa(0x3E4A220D), light: hexa(0xFFFFFFF2),
-    footer_bg: hex(0xEFF0DA), footer_icon: hex(0x58604D), footer_icon_on: hex(0x262C1D),
-    footer_icon_on_bg: hex(0xFDFDF6), control_track: hex(0xBFC8A8),
+    desk: hex(0xE0E4CE), sheet: hex(0xF4F5EA), sheet_2: hex(0xECEEDF), sheet_3: hex(0xE4E7D5),
+    canvas: hex(0xF8F9F1), well: hex(0xE2E5D3), raised: hex(0xFCFDFA),
+    line: hex(0xCBD1B8), line_strong: hex(0xB2BA9B),
+    ink: hex(0x21281A), sub: hex(0x424E36), muted: hex(0x4E5942), on_primary: hex(0xFCFDFA),
+    primary: hex(0x9A4A35), primary_soft: hex(0xEFE0D7), select: hex(0x276C74),
+    play: hex(0x3D5224), play_on: hex(0xFCFDFA),
+    run: hex(0x447430), playhead: hex(0x8B6718), record: hex(0xB8472E),
+    shade: hexa(0x2A341824), shade_2: hexa(0x2A341814), shade_3: hexa(0x2A34180B), light: hexa(0xFFFFFFF2),
+    footer_bg: hex(0xECEEDF), footer_icon: hex(0x4E5942), footer_icon_on: hex(0x21281A),
+    footer_icon_on_bg: hex(0xFCFDFA), control_track: hex(0xB2BA9B),
 };
 
+/// Tide: calm mineral slate and sea-mist.
 #[rustfmt::skip]
 pub const TIDE: Palette = Palette {
-    desk: hex(0xD6E7EB), sheet: hex(0xF4F8F7), sheet_2: hex(0xEAF1F1), sheet_3: hex(0xE1ECEC),
-    canvas: hex(0xF7FBFB), well: hex(0xDFE9EA), raised: hex(0xFCFEFE),
-    line: hex(0xC6D6DA), line_strong: hex(0xB3C5CC),
-    ink: hex(0x18282E), sub: hex(0x40555D), muted: hex(0x4E5F66), on_primary: hex(0xFFF9F5),
-    primary: hex(0x904839), primary_soft: hex(0xF1D4C2), select: hex(0x2F8299),
-    play: hex(0x1D6670), play_on: hex(0xF3FAFA),
-    run: hex(0x3F8F7A), playhead: hex(0xC59A3E), record: hex(0xD0654C),
-    shade: hexa(0x1F435029), shade_2: hexa(0x1F435017), shade_3: hexa(0x1F43500D), light: hexa(0xFFFFFFF2),
-    footer_bg: hex(0xEAF1F1), footer_icon: hex(0x4E5F66), footer_icon_on: hex(0x18282E),
-    footer_icon_on_bg: hex(0xFCFEFE), control_track: hex(0xB3C5CC),
-};
-
-#[rustfmt::skip]
-pub const ALUMINUM: Palette = Palette {
-    desk: hex(0xCDD3DA), sheet: hex(0xE8ECF0), sheet_2: hex(0xDFE4EA), sheet_3: hex(0xD6DCE3),
-    canvas: hex(0xEEF1F4), well: hex(0xCFD5DD), raised: hex(0xF4F6F9),
-    line: hex(0xBCC3CC), line_strong: hex(0x9FA8B4),
-    ink: hex(0x171B21), sub: hex(0x39414C), muted: hex(0x4B5562), on_primary: hex(0xFAFBFD),
-    primary: hex(0xA84B31), primary_soft: hex(0xECD9D2), select: hex(0x2B6B8E),
-    play: hex(0x22272F), play_on: hex(0xF4F6F9),
-    run: hex(0x3F7E4E), playhead: hex(0xA57A25), record: hex(0xC43E2B),
-    shade: hexa(0x10182428), shade_2: hexa(0x10182416), shade_3: hexa(0x1018240C), light: hexa(0xFFFFFFEB),
-    footer_bg: hex(0xDFE4EA), footer_icon: hex(0x4B5562), footer_icon_on: hex(0x171B21),
-    footer_icon_on_bg: hex(0xF4F6F9), control_track: hex(0x9FA8B4),
+    desk: hex(0xDCE8EC), sheet: hex(0xF2F7F8), sheet_2: hex(0xE8F0F2), sheet_3: hex(0xDFE9EC),
+    canvas: hex(0xF7FAFB), well: hex(0xDDE8EB), raised: hex(0xFCFEFE),
+    line: hex(0xC3D4D9), line_strong: hex(0xA7BDC4),
+    ink: hex(0x15242A), sub: hex(0x374C54), muted: hex(0x455A62), on_primary: hex(0xFCFEFE),
+    primary: hex(0x964736), primary_soft: hex(0xF0DBD3), select: hex(0x226A7E),
+    play: hex(0x1B5862), play_on: hex(0xF5FAFA),
+    run: hex(0x2B7763), playhead: hex(0x8F6A1A), record: hex(0xBF4833),
+    shade: hexa(0x18343E24), shade_2: hexa(0x18343E14), shade_3: hexa(0x18343E0B), light: hexa(0xFFFFFFF2),
+    footer_bg: hex(0xE8F0F2), footer_icon: hex(0x455A62), footer_icon_on: hex(0x15242A),
+    footer_icon_on_bg: hex(0xFCFEFE), control_track: hex(0xA7BDC4),
 };
 
 /// Colour roles: "colour follows the thing, not the screen".
@@ -213,7 +270,7 @@ pub enum ColorRole {
     /// Everything a track owns: clips, automation, device displays, Inspector swatch, Peek,
     /// sends, volume fill. Resolved from the track's own colour, never the theme.
     Track,
-    /// Lake: selection only (selected row, device outline, focused field).
+    /// Lake: selection and focus rings only (selected row, device outline, focused field).
     Selection,
     /// Clay: one primary action per area. Enforce with [`ClayBudget`].
     PrimaryAction,
@@ -230,6 +287,22 @@ pub enum ColorRole {
 }
 
 impl Palette {
+    /// Parses a custom JSON theme palette from CSS-hex strings.
+    pub fn from_json_str(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    /// Serializes this palette as a pretty CSS-hex JSON theme file.
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Whether this palette represents a dark surface theme (based on `sheet` luminance).
+    pub fn is_dark(&self) -> bool {
+        let luma = 0.2126 * self.sheet.r + 0.7152 * self.sheet.g + 0.0722 * self.sheet.b;
+        luma < 0.35
+    }
+
     /// Linearly interpolates every semantic token from `a` (`t = 0.0`) to `b` (`t = 1.0`)
     /// for 240 ms theme cross-fades.
     pub fn lerp(a: &Palette, b: &Palette, t: f32) -> Palette {
@@ -319,7 +392,7 @@ impl ClayBudget {
     }
 }
 
-/// User-owned clip hues (D31): identical hue in every theme, tone adapts for dark themes.
+/// User-owned 16-colour clip hue palette (D31): 8 primary studio hues + 8 soft studio hues.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ClipHue {
     #[default]
@@ -331,10 +404,18 @@ pub enum ClipHue {
     Rose,
     Violet,
     Slate,
+    Sky,
+    Mint,
+    Aqua,
+    Sand,
+    Peach,
+    Blush,
+    Lavender,
+    Mist,
 }
 
 impl ClipHue {
-    pub const ALL: [ClipHue; 8] = [
+    pub const ALL: [ClipHue; 16] = [
         Self::Blue,
         Self::Green,
         Self::Teal,
@@ -343,18 +424,78 @@ impl ClipHue {
         Self::Rose,
         Self::Violet,
         Self::Slate,
+        Self::Sky,
+        Self::Mint,
+        Self::Aqua,
+        Self::Sand,
+        Self::Peach,
+        Self::Blush,
+        Self::Lavender,
+        Self::Mist,
     ];
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Blue => "钴蓝",
+            Self::Green => "苔绿",
+            Self::Teal => "青碧",
+            Self::Ochre => "赭黄",
+            Self::Orange => "赤陶",
+            Self::Rose => "茜红",
+            Self::Violet => "绛紫",
+            Self::Slate => "岩灰",
+            Self::Sky => "天青",
+            Self::Mint => "薄荷",
+            Self::Aqua => "浅汐",
+            Self::Sand => "暖沙",
+            Self::Peach => "杏橘",
+            Self::Blush => "绯粉",
+            Self::Lavender => "丁香",
+            Self::Mist => "云灰",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Blue => "Cobalt",
+            Self::Green => "Moss",
+            Self::Teal => "Teal",
+            Self::Ochre => "Ochre",
+            Self::Orange => "Terracotta",
+            Self::Rose => "Crimson",
+            Self::Violet => "Plum",
+            Self::Slate => "Slate",
+            Self::Sky => "Sky",
+            Self::Mint => "Mint",
+            Self::Aqua => "Aqua",
+            Self::Sand => "Sand",
+            Self::Peach => "Apricot",
+            Self::Blush => "Blush",
+            Self::Lavender => "Lavender",
+            Self::Mist => "Mist",
+        }
+    }
 
     pub const fn color(self, theme: ThemeId) -> Color {
         let (light, dark) = match self {
-            Self::Blue => (0x448BCB, 0x7DBDFA),
-            Self::Green => (0x4A9A5E, 0x82CB92),
-            Self::Teal => (0x039A97, 0x50CEC9),
-            Self::Ochre => (0xC1983A, 0xD8B260),
-            Self::Orange => (0xBD7138, 0xEEA471),
-            Self::Rose => (0xC45B7A, 0xE389A4),
-            Self::Violet => (0x8668C9, 0xC2A7F4),
-            Self::Slate => (0x6A7885, 0x97A8B8),
+            // 8 Primary studio hues
+            Self::Blue => (0x3F82C4, 0x76B7F2),
+            Self::Green => (0x448E58, 0x7BC68C),
+            Self::Teal => (0x1B8E8C, 0x4EC9C4),
+            Self::Ochre => (0xB88C30, 0xD8B05B),
+            Self::Orange => (0xBD6B36, 0xEC9F6C),
+            Self::Rose => (0xBF5373, 0xE286A1),
+            Self::Violet => (0x7F61C2, 0xBC9FF0),
+            Self::Slate => (0x62707D, 0x92A4B5),
+            // 8 Soft studio hues
+            Self::Sky => (0x5D9EC9, 0x92C8EC),
+            Self::Mint => (0x63A67C, 0x96D4AC),
+            Self::Aqua => (0x4CA3A8, 0x7ED1D6),
+            Self::Sand => (0xC0A463, 0xDEC487),
+            Self::Peach => (0xCC8A62, 0xEEB18D),
+            Self::Blush => (0xC97A92, 0xEAA4B9),
+            Self::Lavender => (0x9882CC, 0xCBB9F2),
+            Self::Mist => (0x7F8D99, 0xABB8C4),
         };
         if theme.is_dark() {
             hex(dark)
@@ -364,15 +505,9 @@ impl ClipHue {
     }
 }
 
-/// Adapts a custom (picker) clip colour for dark themes: same hue, lifted tone.
-pub fn adapt_custom_clip_color(color: Color, theme: ThemeId) -> Color {
-    if theme.is_dark() {
-        color
-            .mix(Color::rgb(0xFF, 0xFF, 0xFF), 0.32)
-            .with_alpha(color.a)
-    } else {
-        color
-    }
+/// Preserves user-chosen custom clip RGB hue and chroma unmodified across all themes.
+pub fn adapt_custom_clip_color(color: Color, _theme: ThemeId) -> Color {
+    color
 }
 
 /// D31 clip opacities: body 18 %, border 55 %, header 85 %, waveform 70 %, MIDI notes 85 %.
@@ -421,7 +556,7 @@ impl FontRole {
     }
 }
 
-/// One step of the Figma type scale.
+/// One step of the DAW type scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TypeStyle {
     pub role: FontRole,
@@ -458,7 +593,7 @@ impl TypeStyle {
     }
 }
 
-/// Figma type scale. Line heights follow Apple's inverse rule: tighter as size grows.
+/// Calibrated DAW type scale. Line heights follow Apple's inverse rule: tighter as size grows.
 pub mod type_scale {
     use super::{FontRole, TypeStyle};
 
@@ -470,6 +605,10 @@ pub mod type_scale {
     pub const DISPLAY_SERIF_13: TypeStyle = TypeStyle {
         italic: true,
         ..TypeStyle::new(FontRole::DisplaySerif, 13.5, 400, 16.0)
+    };
+    pub const TRANSPORT_LCD_17: TypeStyle = TypeStyle {
+        tabular: true,
+        ..TypeStyle::new(FontRole::Mono, 17.0, 500, 20.0)
     };
     pub const LABEL_13: TypeStyle = TypeStyle::new(FontRole::Ui, 13.0, 500, 16.0);
     pub const LABEL_12: TypeStyle = TypeStyle::new(FontRole::Ui, 12.0, 500, 15.0);
@@ -489,26 +628,29 @@ pub mod type_scale {
     };
 }
 
-/// Corner radii by hierarchy (bigger surfaces read rounder; never one radius for all).
+/// Corner radii by industrial hierarchy: docked panes are 0 px monoplate rectangles; only
+/// floating z >= 2 overlays take a soft 10 px float radius.
 pub mod radius {
-    pub const CHIP: f32 = 4.0;
-    pub const CONTROL: f32 = 6.0;
-    pub const CARD: f32 = 8.0;
-    pub const SHEET: f32 = 10.0;
-    pub const FLOAT: f32 = 12.0;
+    pub const SHEET: f32 = 0.0;
+    pub const CHIP: f32 = 3.0;
+    pub const CONTROL: f32 = 4.0;
+    pub const CARD: f32 = 6.0;
+    pub const FLOAT: f32 = 10.0;
 }
 
-/// 4-pt spacing grid and fixed chrome metrics measured from the 1920×1080 Figma frames.
+/// 4-pt spacing grid and industrial zero-gutter monoplate chrome metrics.
 pub mod space {
     pub const S1: f32 = 4.0;
     pub const S2: f32 = 8.0;
     pub const S3: f32 = 12.0;
     pub const S4: f32 = 16.0;
     pub const S6: f32 = 24.0;
-    pub const TITLEBAR_H: f32 = 54.0;
-    pub const FOOTER_H: f32 = 36.0;
-    pub const TOOLBAR_H: f32 = 40.0;
+    pub const TITLEBAR_H: f32 = 28.0;
+    pub const TRANSPORT_H: f32 = 42.0;
+    pub const TOPBAR_H: f32 = TITLEBAR_H + TRANSPORT_H;
+    pub const FOOTER_H: f32 = 24.0;
+    pub const TOOLBAR_H: f32 = 34.0;
     pub const TRACK_ROW_H: f32 = 54.0;
-    pub const DESK_GUTTER: f32 = 8.0;
+    pub const DESK_GUTTER: f32 = 0.0;
     pub const CONTROL_H: f32 = 24.0;
 }

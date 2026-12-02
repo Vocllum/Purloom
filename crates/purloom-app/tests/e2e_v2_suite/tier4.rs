@@ -18,8 +18,9 @@ use purloom_gfx::Point;
 use purloom_ui_core::{type_scale, Modifiers, ThemeId};
 
 use crate::harness::{
-    backdrop_variant_and_time, cjk_text_engine, count_blur_layers, dist_exe_path, parse_frame_csv,
-    purloom_exe, read_png_dimensions, run_purloom_cli, write_test_wav, SilentE2eApp, TempDir,
+    aluminum_theme_fixture_path, backdrop_variant_and_time, cjk_text_engine, count_blur_layers,
+    dist_exe_path, parse_frame_csv, purloom_exe, read_png_dimensions, run_purloom_cli,
+    write_test_wav, SilentE2eApp, TempDir,
 };
 
 #[test]
@@ -277,9 +278,18 @@ fn t4_s05_4k_150pct_hidpi_all_4_views_x_5_themes_audit() {
             .code(),
         Some(0)
     );
+    let alu_theme = aluminum_theme_fixture_path();
+    let alu_arg = alu_theme.to_str().unwrap();
+    let themes = [
+        ("day", "day"),
+        ("night", "night"),
+        ("meadow", "meadow"),
+        ("tide", "tide"),
+        ("aluminum", alu_arg),
+    ];
     for view in ["arrange", "mix", "edit", "comp"] {
-        for theme in ["day", "night", "meadow", "tide", "aluminum"] {
-            let png = tmp.child(&format!("4k_{view}_{theme}.png"));
+        for (label, theme_arg) in themes {
+            let png = tmp.child(&format!("4k_{view}_{label}.png"));
             let out = run_purloom_cli(
                 &exe,
                 &[
@@ -290,7 +300,7 @@ fn t4_s05_4k_150pct_hidpi_all_4_views_x_5_themes_audit() {
                     "--gpu",
                     "--v2",
                     "--theme",
-                    theme,
+                    theme_arg,
                     "--view",
                     view,
                     "--width",
@@ -302,7 +312,12 @@ fn t4_s05_4k_150pct_hidpi_all_4_views_x_5_themes_audit() {
                 ],
                 &[],
             );
-            assert_eq!(out.status.code(), Some(0), "failed {view}/{theme}");
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "failed {view}/{label}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             assert_eq!(read_png_dimensions(&png), Some((3840, 2160)));
         }
     }

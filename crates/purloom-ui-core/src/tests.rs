@@ -24,23 +24,24 @@ fn up(x: f32, y: f32, time: f64) -> InputEvent {
 
 #[test]
 fn palettes_match_figma_and_roles_hold() {
+    assert_eq!(ThemeId::Day.palette().sheet, Color::rgb(0xF5, 0xF5, 0xF3));
     assert_eq!(ThemeId::Day.palette().primary, Color::rgb(0xA4, 0x4D, 0x37));
+    assert_eq!(ThemeId::Night.palette().sheet, Color::rgb(0x14, 0x18, 0x21));
     assert_eq!(
         ThemeId::Night.palette().select,
-        Color::rgb(0x8F, 0xBA, 0xD8)
+        Color::rgb(0x7C, 0xB3, 0xD9)
     );
-    assert_eq!(ThemeId::Meadow.palette().desk, Color::rgb(0xD8, 0xDC, 0xBC));
-    assert_eq!(ThemeId::Tide.palette().play, Color::rgb(0x1D, 0x66, 0x70));
+    assert_eq!(
+        ThemeId::Meadow.palette().primary,
+        Color::rgb(0x9A, 0x4A, 0x35)
+    );
+    assert_eq!(ThemeId::Tide.palette().play, Color::rgb(0x1B, 0x58, 0x62));
     assert_eq!(
         ThemeId::Night.palette().shade,
         Color::rgba(0x03, 0x06, 0x0C, 0x8C)
     );
-    assert_eq!(ThemeId::ALL.len(), 5);
-    assert_eq!(ThemeId::Aluminum.palette().ink, Color::rgb(0x17, 0x1B, 0x21));
-    assert!(!ThemeId::Aluminum.is_dark());
-    assert!(!ThemeId::Aluminum.has_backdrop_shader());
-    assert_eq!("aluminum".parse::<ThemeId>().unwrap(), ThemeId::Aluminum);
-    assert_eq!(ThemeId::Aluminum.to_string(), "Aluminum");
+    assert_eq!(ThemeId::ALL.len(), 4);
+    assert!("aluminum".parse::<ThemeId>().is_err());
     for t in ThemeId::ALL {
         let p = t.palette();
         assert_eq!(p.role(ColorRole::Selection), p.select);
@@ -50,6 +51,9 @@ fn palettes_match_figma_and_roles_hold() {
             "toggles are ink, never blue"
         );
         assert_ne!(p.role(ColorRole::ActiveToggle), p.select);
+        let json = p.to_json_pretty().expect("serialize palette");
+        let back = Palette::from_json_str(&json).expect("deserialize palette");
+        assert_eq!(back, *p);
     }
     let lerped0 = Palette::lerp(&DAY, &NIGHT, 0.0);
     let lerped1 = Palette::lerp(&DAY, &NIGHT, 1.0);
@@ -64,6 +68,11 @@ fn palettes_match_figma_and_roles_hold() {
 
 #[test]
 fn clip_tint_uses_d31_opacities_and_adapts_for_night() {
+    assert_eq!(ClipHue::ALL.len(), 16);
+    for hue in ClipHue::ALL {
+        assert!(!hue.label_zh().is_empty());
+        assert!(!hue.label_en().is_empty());
+    }
     let tint = clip_tint(ClipHue::Ochre.color(ThemeId::Day));
     assert_eq!(
         [
@@ -77,11 +86,11 @@ fn clip_tint_uses_d31_opacities_and_adapts_for_night() {
     );
     assert_eq!(
         ClipHue::Blue.color(ThemeId::Night),
-        Color::rgb(0x7D, 0xBD, 0xFA)
+        Color::rgb(0x76, 0xB7, 0xF2)
     );
     let custom = Color::rgb(0x9E, 0x7A, 0xC6);
     assert_eq!(adapt_custom_clip_color(custom, ThemeId::Tide), custom);
-    assert!(adapt_custom_clip_color(custom, ThemeId::Night).r > custom.r);
+    assert_eq!(adapt_custom_clip_color(custom, ThemeId::Night), custom);
 }
 
 #[test]
@@ -104,7 +113,7 @@ fn elevations_emit_figma_stacks_in_paint_order() {
     assert!(Elevation::E4Float
         .backdrop(&ThemeCraft::for_theme(ThemeId::Day))
         .is_none());
-    let alu = ThemeCraft::for_theme(ThemeId::Aluminum);
+    let alu = ThemeCraft::anodized_aluminum(p.select.with_alpha(0.28));
     assert_eq!(alu.material, Material::AnodizedAluminum);
     assert!(alu.backdrop_variant.is_none());
     assert!(matches!(
@@ -132,7 +141,7 @@ fn ambient_clock_calms_while_playing_and_freezes_when_recording() {
     );
     let tide = ThemeCraft::for_theme(ThemeId::Tide);
     assert!(c.advance_for(&tide, 0.1, 120.0, TransportMood::Idle, false) > t);
-    let alu = ThemeCraft::for_theme(ThemeId::Aluminum);
+    let alu = ThemeCraft::anodized_aluminum(ThemeId::Day.palette().select.with_alpha(0.28));
     assert_eq!(
         c.advance_with_mode(&alu, AmbientMode::Calm, 0.1, 120.0, TransportMood::Idle, false),
         None
@@ -350,11 +359,31 @@ fn wcag_aa_contrast_holds_across_all_themes() {
             ("raised", p.raised),
         ];
         for (bg_name, bg) in surfaces {
-            for (fg_name, fg) in [("ink", p.ink), ("sub", p.sub), ("muted", p.muted)] {
+            let ink_cr = wcag_contrast(p.ink, bg);
+            assert!(
+                ink_cr >= 7.0,
+                "{theme:?}: ink on {bg_name} contrast {ink_cr:.2}:1 < 7.0:1"
+            );
+            for (fg_name, fg) in [("sub", p.sub), ("muted", p.muted)] {
                 let cr = wcag_contrast(fg, bg);
                 assert!(
                     cr >= 4.5,
                     "{theme:?}: {fg_name} on {bg_name} contrast {cr:.2}:1 < 4.5:1"
+                );
+            }
+        }
+        for (bg_name, bg) in [("sheet", p.sheet), ("canvas", p.canvas)] {
+            for (fg_name, fg) in [
+                ("primary", p.primary),
+                ("select", p.select),
+                ("run", p.run),
+                ("playhead", p.playhead),
+                ("record", p.record),
+            ] {
+                let cr = wcag_contrast(fg, bg);
+                assert!(
+                    cr >= 3.2,
+                    "{theme:?}: {fg_name} on {bg_name} contrast {cr:.2}:1 < 3.2:1"
                 );
             }
         }

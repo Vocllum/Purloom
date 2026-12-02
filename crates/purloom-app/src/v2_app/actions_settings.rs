@@ -460,19 +460,11 @@ fn sync_profile_from_preferences(profile: &mut V2SettingsProfile, prefs: &Prefer
     profile.clap_search_paths = prefs.plugins().clap_search_paths.clone();
     profile.include_default_clap_paths = prefs.plugins().include_default_clap_paths;
     let t = prefs.theme();
-    profile.theme = if t
-        .custom_theme_id
-        .as_deref()
-        .is_some_and(|id| id.eq_ignore_ascii_case("aluminum"))
-    {
-        ThemeId::Aluminum
-    } else {
-        match t.preset {
-            ThemePresetPreference::Day => ThemeId::Day,
-            ThemePresetPreference::Night => ThemeId::Night,
-            ThemePresetPreference::Meadow => ThemeId::Meadow,
-            ThemePresetPreference::Tide => ThemeId::Tide,
-        }
+    profile.theme = match t.preset {
+        ThemePresetPreference::Day => ThemeId::Day,
+        ThemePresetPreference::Night => ThemeId::Night,
+        ThemePresetPreference::Meadow => ThemeId::Meadow,
+        ThemePresetPreference::Tide => ThemeId::Tide,
     };
     profile.ambient_mode = match t.ambient_backdrop {
         AmbientBackdropModePreference::Off => AmbientMode::Off,
@@ -511,11 +503,6 @@ fn apply_profile_to_preferences(profile: &V2SettingsProfile, prefs: &mut Prefere
             theme.preset = ThemePresetPreference::Tide;
             theme.control_style = ControlStylePreference::Tide;
             theme.custom_theme_id = None;
-        }
-        ThemeId::Aluminum => {
-            theme.preset = ThemePresetPreference::Day;
-            theme.control_style = ControlStylePreference::Paper;
-            theme.custom_theme_id = Some("aluminum".to_owned());
         }
     }
     theme.ambient_backdrop = match profile.ambient_mode {
@@ -1626,9 +1613,9 @@ mod tests {
         assert_eq!(app.vm().audio_summary.driver, "ASIO");
 
         app.controller_mut()
-            .set_theme_preference(&mut runtime, ThemeId::Aluminum)
+            .set_theme_preference(&mut runtime, ThemeId::Tide)
             .unwrap();
-        assert_eq!(app.workbench().workspace.theme, ThemeId::Aluminum);
+        assert_eq!(app.workbench().workspace.theme, ThemeId::Tide);
 
         let bound = app
             .controller_mut()
@@ -1650,7 +1637,7 @@ mod tests {
         let reloaded = V2SettingsRuntime::in_directory(&dir.0);
         assert_eq!(reloaded.profile.sample_rate, 96_000);
         assert_eq!(reloaded.profile.buffer_size, 128);
-        assert_eq!(reloaded.profile.theme, ThemeId::Aluminum);
+        assert_eq!(reloaded.profile.theme, ThemeId::Tide);
         assert_eq!(reloaded.profile.ambient_mode, AmbientMode::Calm);
         assert!(reloaded
             .registry

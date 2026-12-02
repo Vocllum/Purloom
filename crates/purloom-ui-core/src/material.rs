@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use purloom_gfx::{Backdrop, Color, Command, Mask, Point, Rect};
 
-use crate::tokens::{Palette, ThemeId, ALUMINUM};
+use crate::tokens::{Palette, ThemeId};
 use crate::workspace::AmbientMode;
 
 /// Figma elevation effect styles.
@@ -199,10 +199,6 @@ impl ThemeCraft {
                 ambient_period: 16.0,
                 brushed: None,
             },
-            ThemeId::Aluminum => Self::anodized_aluminum(Color {
-                a: 0.28,
-                ..ALUMINUM.select
-            }),
         }
     }
 

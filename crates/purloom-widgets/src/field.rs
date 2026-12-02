@@ -271,18 +271,11 @@ pub fn draw_color_swatch(
 }
 
 /// Returns the 16 user-owned clip picker colours (8 primary `ClipHue`s + 8 softer companion tones),
-/// automatically adapted for light vs dark themes (D31, matching `00_components_motion.png`).
+/// automatically adapted for light vs dark themes (D31).
 pub fn clip_picker_palette(theme: ThemeId) -> [Color; 16] {
     let mut out = [Color::TRANSPARENT; 16];
-    let target = if theme.is_dark() {
-        Color::rgb(0x18, 0x1E, 0x28)
-    } else {
-        Color::rgb(0xFB, 0xFA, 0xF6)
-    };
     for (i, hue) in ClipHue::ALL.iter().enumerate() {
-        let base = hue.color(theme);
-        out[i] = base;
-        out[i + 8] = base.mix(target, 0.42);
+        out[i] = hue.color(theme);
     }
     out
 }
@@ -342,9 +335,21 @@ pub fn draw_color_picker_popover(
         18.0,
     );
     let (title_r, default_btn) = split_inline_pair(header_r, 0.0, 4.0, 52.0, 44.0);
+    let active_hue = hovered_swatch
+        .and_then(|idx| ClipHue::ALL.get(idx).copied())
+        .or_else(|| {
+            colors
+                .iter()
+                .position(|&c| color_close(c, current))
+                .and_then(|idx| ClipHue::ALL.get(idx).copied())
+        });
+    let title_text = match active_hue {
+        Some(h) => format!("片段颜色 · {}", h.label_zh()),
+        None => "片段颜色".to_string(),
+    };
     if title_r.width >= 10.0 {
         ctx.text.draw_label(
-            "Clip colour",
+            &title_text,
             &type_scale::LABEL_12,
             title_r,
             TextAlign::Start,
@@ -354,7 +359,7 @@ pub fn draw_color_picker_popover(
     }
     if default_btn.width >= 10.0 {
         ctx.text.draw_label(
-            "Default",
+            "默认",
             &type_scale::SMALL_10_5,
             default_btn,
             TextAlign::End,

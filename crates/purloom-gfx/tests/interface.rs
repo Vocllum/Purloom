@@ -203,7 +203,8 @@ fn masks_tint_coverage_and_clip_at_the_image_edge() {
     );
     assert_eq!(image.pixel(2, 3), Some(WHITE_PIXEL));
     assert_eq!(image.pixel(3, 3), Some(BLACK_PIXEL));
-    assert!((126..=130).contains(&red(&image, 2, 4)));
+    // Luminance-adaptive stem darkening lifts white (luma=1.0, gamma=0.92) 0.502^0.92 ~= 0.531 (~135).
+    assert!((133..=137).contains(&red(&image, 2, 4)));
     assert_eq!(image.pixel(3, 4), Some(WHITE_PIXEL));
     assert_eq!(image.pixel(0, 0), Some(WHITE_PIXEL));
     assert!((126..=130).contains(&red(&image, 5, 5)));

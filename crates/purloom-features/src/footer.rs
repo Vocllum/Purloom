@@ -5,9 +5,10 @@
 //! - Overlay helper: `ToastQueue` + `layout_toast_stack` / `register_toast_stack_hits` / `paint_toast_stack` (`ZLayer::Toast`)
 
 use purloom_gfx::{Color, Command, Point, Rect};
+use purloom_ui_core::sty::StyleExt;
 use purloom_ui_core::{
-    radius, type_scale, CursorIcon, HitRegion, HitStack, InputState, Palette, Sense, TextAlign,
-    TextEngine, WidgetId, Workspace, ZLayer, SMALL_TARGET_SLOP,
+    radius, space, sty, type_scale, CursorIcon, HitRegion, HitStack, InputState, LayoutTree,
+    Palette, Sense, TextAlign, TextEngine, WidgetId, Workspace, ZLayer, SMALL_TARGET_SLOP,
 };
 use purloom_widgets::{
     draw_float_glass, draw_icon, draw_pill_button, draw_segmented_control, FloatGlassOptions, Icon,
@@ -16,7 +17,7 @@ use purloom_widgets::{
 
 use crate::snapshot::{StudioViewModel, ViewMode};
 
-pub const FOOTER_H: f32 = 32.0;
+pub const FOOTER_H: f32 = space::FOOTER_H;
 
 pub const ID_VIEW_ARRANGE: WidgetId = WidgetId::named("footer.view.arrange");
 pub const ID_VIEW_MIX: WidgetId = WidgetId::named("footer.view.mix");
@@ -690,72 +691,80 @@ pub fn paint_toast_stack(
     }
 }
 
-pub fn layout_footer(rect: Rect, is_comp: bool) -> FooterLayout {
-    let h = 22.0;
+pub fn layout_footer(rect: Rect, _is_comp: bool) -> FooterLayout {
+    let h = (rect.height - 4.0).clamp(18.0, 20.0);
     let y = rect.center().y - h * 0.5;
-    let view_seg = Rect::new(rect.x + 10.0, y, 168.0, h);
+    let engine_w = if rect.width >= 960.0 {
+        236.0
+    } else if rect.width >= 680.0 {
+        184.0
+    } else {
+        100.0
+    };
+    let left_w = 172.0 + 10.0 + 5.0 * 22.0 + 18.0;
+
+    let mut tree = LayoutTree::new();
+    let left_n = tree.leaf(sty::basis(left_w)).expect("footer_left");
+    let mid_n = tree.leaf(sty::grow()).expect("footer_mid");
+    let right_n = tree.leaf(sty::basis(engine_w + 16.0)).expect("footer_right");
+    let root = tree
+        .node(sty::row().pad_xy(8.0, 0.0).gap(8.0), &[left_n, mid_n, right_n])
+        .expect("footer_root");
+    let _ = tree.compute(root, rect);
+
+    let left_r = tree.rect(left_n);
+    let hint_rect = tree.rect(mid_n);
+    let right_r = tree.rect(right_n);
+
+    let view_seg = Rect::new(left_r.x, y, 172.0, h);
     let sw = (view_seg.width - 4.0) / 3.0;
     let view_rects = [
-        Rect::new(view_seg.x + 2.0, view_seg.y + 2.0, sw, h - 4.0),
-        Rect::new(view_seg.x + 2.0 + sw, view_seg.y + 2.0, sw, h - 4.0),
-        Rect::new(view_seg.x + 2.0 + sw * 2.0, view_seg.y + 2.0, sw, h - 4.0),
+        Rect::new(view_seg.x + 2.0, view_seg.y + 1.5, sw, h - 3.0),
+        Rect::new(view_seg.x + 2.0 + sw, view_seg.y + 1.5, sw, h - 3.0),
+        Rect::new(view_seg.x + 2.0 + sw * 2.0, view_seg.y + 1.5, sw, h - 3.0),
     ];
 
-    let mut x = view_seg.right() + 14.0;
-    let btn_w = 24.0;
+    let mut x = view_seg.right() + 10.0;
+    let btn_w = 22.0;
     let toggle_left = Rect::new(x, y, btn_w, h);
-    x += btn_w + 3.0;
+    x += btn_w + 2.0;
     let toggle_bottom = Rect::new(x, y, btn_w, h);
-    x += btn_w + 3.0;
+    x += btn_w + 2.0;
     let toggle_right = Rect::new(x, y, btn_w, h);
-    x += btn_w + 8.0;
+    x += btn_w + 6.0;
     let toggle_comp = Rect::new(x, y, btn_w, h);
-    x += btn_w + 3.0;
+    x += btn_w + 2.0;
     let toggle_layout_edit = Rect::new(x, y, btn_w, h);
 
-    let pass_reserved = if is_comp { 76.0 } else { 0.0 };
-    let hint_x = toggle_layout_edit.right() + 16.0;
-    let avail_right = (rect.right() - 10.0 - hint_x - pass_reserved - 16.0).max(88.0);
-
-    let (engine_w, cpu_badge, pdc_badge, rate_badge) = if rect.width >= 960.0 && avail_right >= 248.0 {
-        let ew = 248.0;
-        let ex = rect.right() - ew - 10.0;
-        let cpu_w = 64.0;
-        let pdc_w = 92.0;
-        let rate_w = 82.0;
+    let engine_rect = Rect::new(
+        right_r.right() - engine_w,
+        rect.y,
+        engine_w,
+        rect.height,
+    );
+    let (cpu_badge, pdc_badge, rate_badge) = if rect.width >= 960.0 {
+        let cpu_w = 60.0;
+        let pdc_w = 88.0;
+        let rate_w = 80.0;
+        let ex = engine_rect.x;
         (
-            ew,
             Rect::new(ex, y, cpu_w, h),
-            Rect::new(ex + cpu_w + 5.0, y, pdc_w, h),
-            Rect::new(ex + cpu_w + 5.0 + pdc_w + 5.0, y, rate_w, h),
+            Rect::new(ex + cpu_w + 4.0, y, pdc_w, h),
+            Rect::new(ex + cpu_w + 4.0 + pdc_w + 4.0, y, rate_w, h),
         )
-    } else if rect.width >= 680.0 && avail_right >= 190.0 {
-        let ew = 190.0;
-        let ex = rect.right() - ew - 10.0;
-        let cpu_w = 50.0;
-        let pdc_w = 64.0;
-        let rate_w = 68.0;
+    } else if rect.width >= 680.0 {
+        let cpu_w = 48.0;
+        let pdc_w = 62.0;
+        let rate_w = 66.0;
+        let ex = engine_rect.x;
         (
-            ew,
             Rect::new(ex, y, cpu_w, h),
             Rect::new(ex + cpu_w + 4.0, y, pdc_w, h),
             Rect::new(ex + cpu_w + 4.0 + pdc_w + 4.0, y, rate_w, h),
         )
     } else {
-        let ew = 104.0_f32.min(avail_right).max(64.0);
-        let ex = rect.right() - ew - 10.0;
-        (ew, Rect::ZERO, Rect::ZERO, Rect::new(ex, y, ew, h))
+        (Rect::ZERO, Rect::ZERO, Rect::new(engine_rect.x, y, engine_w, h))
     };
-
-    let engine_rect = Rect::new(
-        rect.right() - engine_w - 10.0,
-        rect.y,
-        engine_w,
-        rect.height,
-    );
-    let pass_badge = is_comp.then(|| Rect::new(engine_rect.x - 76.0, y, 68.0, h));
-    let hint_right = pass_badge.map_or(engine_rect.x - 12.0, |b| b.x - 12.0);
-    let hint_rect = Rect::new(hint_x, rect.y, (hint_right - hint_x).max(0.0), rect.height);
 
     FooterLayout {
         view_seg,
@@ -766,7 +775,7 @@ pub fn layout_footer(rect: Rect, is_comp: bool) -> FooterLayout {
         toggle_comp,
         toggle_layout_edit,
         hint_rect,
-        pass_badge,
+        pass_badge: None,
         engine_rect,
         cpu_badge,
         pdc_badge,
@@ -1431,11 +1440,11 @@ pub fn paint_footer(
         color: pal.line,
     });
 
-    // Segmented view switcher: Arrange | Mix | Edit
+    // Segmented view switcher (D21 standard DAW terms): 编排 | 混音台 | 编辑
     let items = [
-        SegmentItem::text("Arrange"),
-        SegmentItem::text("Mix"),
-        SegmentItem::text("Edit"),
+        SegmentItem::text("编排"),
+        SegmentItem::text("混音台"),
+        SegmentItem::text("编辑"),
     ];
     let active_idx = match vm.view_mode {
         ViewMode::Arrange => 0,
@@ -1515,31 +1524,6 @@ pub fn paint_footer(
         _ => default_dia_hint_for_vm(vm),
     };
     paint_dia_hint_bar(ctx, layout.hint_rect, &segs);
-
-    // Comp pass badge
-    if let Some(badge) = layout.pass_badge {
-        ctx.cmds.push(Command::RoundedRect {
-            rect: badge,
-            radii: [radius::CHIP; 4],
-            fill: pal.sheet_2,
-            border_width: 1.0,
-            border_color: pal.line,
-        });
-        let used = vm
-            .comp_takes
-            .iter()
-            .filter(|t| !t.active_ranges.is_empty())
-            .count();
-        let pass_lbl = format!("录音 {} / {}", used, vm.comp_takes.len());
-        ctx.text.draw_label(
-            &pass_lbl,
-            &type_scale::MONO_10_5,
-            badge,
-            TextAlign::Center,
-            pal.sub,
-            ctx.cmds,
-        );
-    }
 
     // Right: real-time Audio Engine status badges (CPU %, PDC ms/smp, SampleRate / Buffer)
     paint_engine_badges(ctx, rect, layout, vm, input);

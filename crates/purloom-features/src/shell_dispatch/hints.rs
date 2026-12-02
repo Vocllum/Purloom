@@ -353,7 +353,7 @@ pub(crate) fn resolve_context_hint(
     if id == topbar::ID_LAYOUT_PRESET {
         return Some(
             DiaContextHint::new("Appearance", "切换主题")
-                .value("Day / Night / Meadow / Tide / Aluminum")
+                .value("Day / Night / Meadow / Tide")
                 .modifiers("Click Cycle · T Key"),
         );
     }

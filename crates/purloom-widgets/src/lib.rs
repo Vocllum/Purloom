@@ -45,7 +45,8 @@ pub use knob::{
 };
 pub use sheet::{
     draw_desk_backdrop, draw_desk_backdrop_with_palette, draw_float_glass,
-    draw_layout_edit_outline, draw_sheet, draw_splitter, draw_well, FloatGlassOptions, Orientation,
+    draw_layout_edit_outline, draw_seam, draw_sheet, draw_splitter, draw_well, FloatGlassOptions,
+    Orientation,
 };
 
 /// Interactive presentation state for a single widget, resolved from `InputState`.

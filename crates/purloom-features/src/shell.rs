@@ -11,7 +11,7 @@ use std::sync::Arc;
 use purloom_gfx::{
     Color, Command, FrameScene, HighFreqOverlay, Mask, MotionPolicy, Point, Rect, Scene, SpringSpec,
 };
-use purloom_ui_core::layout::sty::{self, StyleExt};
+use purloom_ui_core::layout::sty;
 use purloom_ui_core::{
     paper_grain_mask, place_popover, radius, springs, type_scale, AmbientClock, AmbientMode,
     AnimKey, ClayBudget, ClipHue, CursorIcon, Dismiss, HitRegion, HitStack, InputEvent,
@@ -21,8 +21,8 @@ use purloom_ui_core::{
 };
 use purloom_widgets::{
     clip_picker_palette, draw_color_picker_popover, draw_float_glass, draw_icon, draw_pill_button,
-    draw_sheet, draw_splitter, draw_well, FloatGlassOptions, Icon, Orientation, PaintCtx,
-    PillVariant, WidgetState,
+    draw_seam, draw_sheet, draw_splitter, draw_well, FloatGlassOptions, Icon, Orientation,
+    PaintCtx, PillVariant, WidgetState,
 };
 
 use crate::arranger;
@@ -220,11 +220,10 @@ pub(crate) const ADD_DEVICE_MENU_ITEMS: &[(&str, &str)] = &[
 ];
 
 pub(crate) const THEME_MENU_ITEMS: &[(ThemeId, &str, &str)] = &[
-    (ThemeId::Day, "Day", "棉纸亮色"),
+    (ThemeId::Day, "Day", "中性纸白"),
     (ThemeId::Night, "Night", "月夜深灰"),
-    (ThemeId::Meadow, "Meadow", "草甸柔光"),
-    (ThemeId::Tide, "Tide", "潮汐海玻"),
-    (ThemeId::Aluminum, "Aluminum", "阳极氧化铝"),
+    (ThemeId::Meadow, "Meadow", "草甸亚麻"),
+    (ThemeId::Tide, "Tide", "潮汐岩灰"),
 ];
 
 /// Output of one `V2Workbench::frame` tick.
@@ -509,7 +508,7 @@ impl V2Workbench {
         self.open_peek_with_anchor(target, Rect::ZERO);
     }
 
-    fn panel_geom_signature(&self) -> (bool, u32, bool, u32, bool, u32, bool, u32, bool) {
+    fn panel_geom_signature(&self) -> (bool, u32, bool, u32, bool, u32, bool, u32, bool, bool) {
         (
             self.workspace.left_open,
             self.workspace.left_width.to_bits(),
@@ -520,6 +519,7 @@ impl V2Workbench {
             self.launcher_open && self.vm.view_mode == ViewMode::Arrange,
             self.launcher_width.to_bits(),
             self.clap_crash_banner.is_some(),
+            is_bottom_dock_collapsed(&self.workspace, &self.vm),
         )
     }
 
@@ -606,6 +606,7 @@ impl V2Workbench {
         let geom_before = self.panel_geom_signature();
         let show_launcher = self.launcher_open && self.vm.view_mode == ViewMode::Arrange;
         let has_clap_banner = self.clap_crash_banner.is_some();
+        let bottom_collapsed = is_bottom_dock_collapsed(&self.workspace, &self.vm);
         let mut regions = compute_shell_regions_for(
             &mut self.layout_tree,
             win,
@@ -613,6 +614,7 @@ impl V2Workbench {
             show_launcher,
             self.launcher_width,
             has_clap_banner,
+            bottom_collapsed,
         );
         self.last_frame_layout_passes += 1;
 
@@ -802,6 +804,7 @@ impl V2Workbench {
         if panel_geom_changed {
             let show_launcher = self.launcher_open && self.vm.view_mode == ViewMode::Arrange;
             let has_clap_banner = self.clap_crash_banner.is_some();
+            let bottom_collapsed = is_bottom_dock_collapsed(&self.workspace, &self.vm);
             regions = compute_shell_regions_for(
                 &mut self.layout_tree,
                 win,
@@ -809,6 +812,7 @@ impl V2Workbench {
                 show_launcher,
                 self.launcher_width,
                 has_clap_banner,
+                bottom_collapsed,
             );
             self.last_frame_layout_passes += 1;
         }
@@ -910,7 +914,7 @@ impl V2Workbench {
             TransportMood::Idle
         };
         let theme = self.workspace.theme;
-        let target_pal = *theme.palette();
+        let target_pal = self.workspace.active_palette();
         let effective_pal = if let Some(from_pal) = self.theme_from {
             let t = self.springs.get(ANIM_THEME_LERP).unwrap_or(1.0);
             if self.workspace.reduced_motion || t >= 0.999 || !self.springs.is_animating() {
@@ -924,8 +928,18 @@ impl V2Workbench {
         };
         self.last_palette = effective_pal;
 
-        let craft = ThemeCraft::for_theme(theme)
-            .with_reduce_transparency(self.workspace.reduce_transparency);
+        let craft = if self.workspace.custom_palette.is_some()
+            && self
+                .workspace
+                .active_theme_name()
+                .to_ascii_lowercase()
+                .contains("alumin")
+        {
+            ThemeCraft::anodized_aluminum(target_pal.select.with_alpha(0.28))
+        } else {
+            ThemeCraft::for_theme(theme)
+        }
+        .with_reduce_transparency(self.workspace.reduce_transparency);
         let backdrop_time_sec = self.ambient.advance_with_mode(
             &craft,
             self.workspace.ambient_mode,
@@ -1751,23 +1765,37 @@ fn paint_toast_pill(
 pub(crate) fn color_picker_swatch_color(theme: ThemeId, idx: usize) -> (Color, ClipHue) {
     let palette = clip_picker_palette(theme);
     let col = palette.get(idx).copied().unwrap_or(ClipHue::Ochre.color(theme));
-    let hue = ClipHue::ALL.get(idx % 8).copied().unwrap_or(ClipHue::Ochre);
+    let hue = ClipHue::ALL
+        .get(idx % ClipHue::ALL.len())
+        .copied()
+        .unwrap_or(ClipHue::Ochre);
     (col, hue)
 }
 
+/// D12 collapsed height for an empty bottom dock in Arrange mode.
+pub const COLLAPSED_BOTTOM_DOCK_H: f32 = 30.0;
+
+/// Returns whether the bottom dock collapses to a single-line quiet prompt strip (D12).
+pub fn is_bottom_dock_collapsed(ws: &Workspace, vm: &StudioViewModel) -> bool {
+    ws.bottom_open
+        && vm.view_mode == ViewMode::Arrange
+        && ((ws.bottom_tab == purloom_ui_core::BottomTab::Devices && vm.devices.is_empty())
+            || (ws.bottom_tab == purloom_ui_core::BottomTab::Clip && vm.selected_clip_id == 0))
+}
+
 #[derive(Clone, Copy, Debug)]
-struct ShellRegions {
-    topbar: Rect,
-    left: Option<Rect>,
-    launcher: Option<Rect>,
-    clap_banner: Option<Rect>,
-    center: Rect,
-    bottom: Option<Rect>,
-    right: Option<Rect>,
-    footer: Rect,
-    split_left: Option<Rect>,
-    split_right: Option<Rect>,
-    split_bottom: Option<Rect>,
+pub struct ShellRegions {
+    pub topbar: Rect,
+    pub left: Option<Rect>,
+    pub launcher: Option<Rect>,
+    pub clap_banner: Option<Rect>,
+    pub center: Rect,
+    pub bottom: Option<Rect>,
+    pub right: Option<Rect>,
+    pub footer: Rect,
+    pub split_left: Option<Rect>,
+    pub split_right: Option<Rect>,
+    pub split_bottom: Option<Rect>,
 }
 
 fn peek_safe_bounds(regions: &ShellRegions, target: PeekTarget, ws: &Workspace) -> Rect {
@@ -1782,9 +1810,33 @@ fn peek_safe_bounds(regions: &ShellRegions, target: PeekTarget, ws: &Workspace) 
     regions.center
 }
 
+/// Computes canonical monoplate shell regions for tests and callers without a `StudioViewModel`.
+pub fn compute_shell_regions_default(win: Rect, ws: &Workspace) -> ShellRegions {
+    let mut tree = LayoutTree::new();
+    compute_shell_regions_for(&mut tree, win, ws, false, 196.0, false, false)
+}
+
+/// Computes canonical monoplate shell regions including D12 dynamic empty bottom dock state.
+pub fn compute_shell_regions_for_vm(
+    win: Rect,
+    ws: &Workspace,
+    vm: &StudioViewModel,
+) -> ShellRegions {
+    let mut tree = LayoutTree::new();
+    compute_shell_regions_for(
+        &mut tree,
+        win,
+        ws,
+        false,
+        196.0,
+        false,
+        is_bottom_dock_collapsed(ws, vm),
+    )
+}
+
 #[cfg(test)]
 fn compute_shell_regions(tree: &mut LayoutTree, win: Rect, ws: &Workspace) -> ShellRegions {
-    compute_shell_regions_for(tree, win, ws, false, 196.0, false)
+    compute_shell_regions_for(tree, win, ws, false, 196.0, false, false)
 }
 
 fn compute_shell_regions_for(
@@ -1794,6 +1846,7 @@ fn compute_shell_regions_for(
     launcher_open: bool,
     launcher_width: f32,
     clap_banner_open: bool,
+    bottom_collapsed: bool,
 ) -> ShellRegions {
     tree.clear();
     let topbar_n = tree.leaf(sty::basis(TOPBAR_H)).expect("taffy leaf");
@@ -1808,12 +1861,14 @@ fn compute_shell_regions_for(
     });
     let clap_banner_n = clap_banner_open.then(|| tree.leaf(sty::basis(32.0)).expect("clap_banner"));
     let launcher_n = launcher_open.then(|| {
-        tree.leaf(sty::basis(launcher_width.clamp(140.0, (win.width * 0.28).max(140.0))))
-            .expect("launcher")
+        tree.leaf(sty::basis(
+            launcher_width.clamp(140.0, (win.width * 0.28).max(140.0)),
+        ))
+        .expect("launcher")
     });
     let center_top_n = tree.leaf(sty::grow()).expect("center");
     let center_row_n = if let Some(ln) = launcher_n {
-        let mut row_style = sty::row().gap(8.0);
+        let mut row_style = sty::row();
         row_style.flex_grow = 1.0;
         row_style.flex_basis = purloom_ui_core::layout::taffy::prelude::Dimension::length(0.0);
         tree.node(row_style, &[ln, center_top_n])
@@ -1821,10 +1876,14 @@ fn compute_shell_regions_for(
     } else {
         center_top_n
     };
-    let bottom_n = ws.bottom_open.then(|| {
-        tree.leaf(sty::basis(ws.bottom_height.min(win.height * 0.56)))
-            .expect("bottom")
-    });
+    let bottom_h = if bottom_collapsed {
+        COLLAPSED_BOTTOM_DOCK_H
+    } else {
+        ws.bottom_height.min(win.height * 0.56)
+    };
+    let bottom_n = ws
+        .bottom_open
+        .then(|| tree.leaf(sty::basis(bottom_h)).expect("bottom"));
 
     let mut mid_children = [center_row_n; 3];
     let mut mid_len = 0;
@@ -1838,7 +1897,7 @@ fn compute_shell_regions_for(
         mid_children[mid_len] = bn;
         mid_len += 1;
     }
-    let mut mid_style = sty::column().gap(8.0);
+    let mut mid_style = sty::column();
     mid_style.flex_grow = 1.0;
     mid_style.flex_basis = purloom_ui_core::layout::taffy::prelude::Dimension::length(0.0);
     let mid_col_n = tree
@@ -1857,7 +1916,7 @@ fn compute_shell_regions_for(
         body_children[body_len] = rn;
         body_len += 1;
     }
-    let mut body_style = sty::row().gap(8.0).pad(8.0);
+    let mut body_style = sty::row();
     body_style.flex_grow = 1.0;
     body_style.flex_basis = purloom_ui_core::layout::taffy::prelude::Dimension::length(0.0);
     let body_n = tree
@@ -1885,9 +1944,9 @@ fn compute_shell_regions_for(
         bottom,
         right,
         footer: tree.rect(footer_n),
-        split_left: left.map(|l| Rect::new(l.right(), l.y, 8.0, l.height)),
-        split_right: right.map(|r| Rect::new(r.x - 8.0, r.y, 8.0, r.height)),
-        split_bottom: bottom.map(|b| Rect::new(b.x, b.y - 8.0, b.width, 8.0)),
+        split_left: left.map(|l| Rect::new(l.right() - 4.0, l.y, 8.0, l.height)),
+        split_right: right.map(|r| Rect::new(r.x - 4.0, r.y, 8.0, r.height)),
+        split_bottom: bottom.map(|b| Rect::new(b.x, b.y - 4.0, b.width, 8.0)),
     }
 }
 
@@ -2915,21 +2974,21 @@ impl V2Workbench {
 fn register_splitter_hits(r: &ShellRegions, hits: &mut HitStack) {
     if let Some(sr) = r.split_left {
         hits.add(
-            HitRegion::new(ID_SPLIT_LEFT, sr, Sense::DRAG | Sense::HOVER)
+            HitRegion::new(ID_SPLIT_LEFT, sr, Sense::CLICK | Sense::DRAG | Sense::HOVER)
                 .layer(ZLayer::Base)
                 .cursor(CursorIcon::ResizeEw),
         );
     }
     if let Some(sr) = r.split_right {
         hits.add(
-            HitRegion::new(ID_SPLIT_RIGHT, sr, Sense::DRAG | Sense::HOVER)
+            HitRegion::new(ID_SPLIT_RIGHT, sr, Sense::CLICK | Sense::DRAG | Sense::HOVER)
                 .layer(ZLayer::Base)
                 .cursor(CursorIcon::ResizeEw),
         );
     }
     if let Some(sr) = r.split_bottom {
         hits.add(
-            HitRegion::new(ID_SPLIT_BOTTOM, sr, Sense::DRAG | Sense::HOVER)
+            HitRegion::new(ID_SPLIT_BOTTOM, sr, Sense::CLICK | Sense::DRAG | Sense::HOVER)
                 .layer(ZLayer::Base)
                 .cursor(CursorIcon::ResizeNs),
         );
@@ -2943,13 +3002,48 @@ fn paint_splitters(
     pal: &Palette,
     cmds: &mut Vec<Command>,
 ) {
+    // Crisp 1px hairline interior seams between zero-gutter monoplate panes
+    if let Some(l) = r.left {
+        draw_seam(
+            Point::new(l.right() - 0.5, l.y),
+            Point::new(l.right() - 0.5, l.bottom()),
+            pal,
+            cmds,
+        );
+    }
+    if let Some(ln) = r.launcher {
+        draw_seam(
+            Point::new(ln.right() - 0.5, ln.y),
+            Point::new(ln.right() - 0.5, ln.bottom()),
+            pal,
+            cmds,
+        );
+    }
+    if let Some(rt) = r.right {
+        draw_seam(
+            Point::new(rt.x + 0.5, rt.y),
+            Point::new(rt.x + 0.5, rt.bottom()),
+            pal,
+            cmds,
+        );
+    }
+    if let Some(b) = r.bottom {
+        draw_seam(
+            Point::new(b.x, b.y + 0.5),
+            Point::new(b.right(), b.y + 0.5),
+            pal,
+            cmds,
+        );
+    }
+
+    let show_grips = ws.layout_edit_mode || input.mods.alt;
     if let Some(sr) = r.split_left {
         draw_splitter(
             sr,
             Orientation::Vertical,
             input.hovered() == Some(ID_SPLIT_LEFT),
             input.is_dragging(ID_SPLIT_LEFT),
-            ws.layout_edit_mode,
+            show_grips,
             pal,
             cmds,
         );
@@ -2960,7 +3054,7 @@ fn paint_splitters(
             Orientation::Vertical,
             input.hovered() == Some(ID_SPLIT_RIGHT),
             input.is_dragging(ID_SPLIT_RIGHT),
-            ws.layout_edit_mode,
+            show_grips,
             pal,
             cmds,
         );
@@ -2971,7 +3065,7 @@ fn paint_splitters(
             Orientation::Horizontal,
             input.hovered() == Some(ID_SPLIT_BOTTOM),
             input.is_dragging(ID_SPLIT_BOTTOM),
-            ws.layout_edit_mode,
+            show_grips,
             pal,
             cmds,
         );
@@ -3258,11 +3352,12 @@ mod w2_4_tests {
             true,
             wb.launcher_width,
             true,
+            false,
         );
         let lr = regions.launcher.expect("launcher region");
         let br = regions.clap_banner.expect("clap banner region");
-        assert!(br.bottom() < regions.center.y);
-        assert!(lr.right() < regions.center.x);
+        assert!(br.bottom() <= regions.center.y + 0.01);
+        assert!(lr.right() <= regions.center.x + 0.01);
 
         let arr_l = arranger::layout_arranger(regions.center, &wb.vm);
         let ll = layout_launcher_dock_slot(lr, &arr_l);
