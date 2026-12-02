@@ -833,6 +833,7 @@ impl V2Controller {
             | V2Action::ClearMasterClip
             | V2Action::ToggleTrackDeviceBypass { .. }
             | V2Action::AddDevice { .. }
+            | V2Action::InsertDeviceAt { .. }
             | V2Action::SelectDevice(_)
             | V2Action::ToggleDeviceBypass(_)
             | V2Action::OpenDevicePeek(_)
@@ -852,6 +853,7 @@ impl V2Controller {
             | V2Action::StartBrowserAudition(_)
             | V2Action::StopBrowserAudition
             | V2Action::ToggleDeviceGraphView(_)
+            | V2Action::SetDeviceGraphView(_)
             | V2Action::ConnectGraphPorts { .. }
             | V2Action::DisconnectGraphPorts { .. }
             | V2Action::AddGraphNode { .. }

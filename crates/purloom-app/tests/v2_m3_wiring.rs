@@ -957,3 +957,255 @@ fn dirty_close_window_with_choice_save_waits_for_async_save_and_persists() {
     let reopened = V2HeadlessApp::open_folder(&proj_dir, null_services()).unwrap();
     assert!((reopened.vm().bpm - 166.0).abs() < 0.05);
 }
+
+#[test]
+fn device_graph_toggle_and_show_all_params_persist_across_controller_steps() {
+    use purloom_features::{device_dock, modular_graph};
+    use purloom_ui_core::{InputEvent, Modifiers, PointerButton, WidgetId};
+
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+    app.dispatch_actions(&[V2Action::AddTrack {
+        kind: TrackKindVm::Midi,
+        name: Some("WT".to_owned()),
+    }]);
+    let tid = app.vm().selected_track_id;
+    app.dispatch_actions(&[V2Action::AddDevice {
+        track_id: tid,
+        kind: "purloom.wavetable-synth".to_owned(),
+    }]);
+    let dev_id = app.vm().devices.last().expect("wavetable synth").id;
+    let first_param = app.vm().devices.last().unwrap().params[0].clone();
+    let total_params = app.vm().devices.last().unwrap().params.len();
+    assert!(total_params > 6);
+
+    let click_widget = |app: &mut V2HeadlessApp, id: WidgetId| {
+        let _ = app.tick(1920, 1080, 1.0, 1.0 / 60.0, &[], 0.01);
+        let pos = app
+            .workbench()
+            .hit_stack()
+            .get(id)
+            .unwrap_or_else(|| panic!("missing hit region for {id:?}"))
+            .rect
+            .center();
+        let evs = [
+            InputEvent::PointerMove { pos, time: 0.02 },
+            InputEvent::PointerDown {
+                pos,
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+                time: 0.03,
+            },
+            InputEvent::PointerUp {
+                pos,
+                button: PointerButton::Primary,
+                time: 0.05,
+            },
+        ];
+        app.tick(1920, 1080, 1.0, 1.0 / 60.0, &evs, 0.06)
+    };
+
+    // 1. Clicking "模块图" opens the graph view; clicking "← 返回面板" closes it (no double-flip).
+    click_widget(&mut app, device_dock::ID_DEV_GRAPH_TOGGLE_BASE.child(dev_id));
+    assert_eq!(
+        app.vm().open_device_graph_id,
+        Some(dev_id),
+        "clicking graph toggle button must open modular graph view"
+    );
+    click_widget(&mut app, modular_graph::ID_GRAPH_BACK_TO_SURFACE);
+    assert_eq!(
+        app.vm().open_device_graph_id,
+        None,
+        "clicking back-to-surface button must close modular graph view"
+    );
+
+    // 2. Clicking "全部" keeps show_all_params=true across SetDeviceParam + poll_and_sync/tick.
+    click_widget(&mut app, device_dock::ID_DEV_ALL_PARAMS_BASE.child(dev_id));
+    assert!(
+        app.vm().devices.last().unwrap().show_all_params,
+        "clicking all-params toggle must enable show_all_params"
+    );
+    app.dispatch_actions(&[V2Action::SetDeviceParam {
+        device_id: dev_id,
+        param_id: first_param.id,
+        param_key: first_param.key.clone(),
+        value: 0.42,
+        phase: ControlPhase::End,
+    }]);
+    app.poll_and_sync(0.1);
+    let _ = app.tick(1920, 1080, 1.0, 1.0 / 60.0, &[], 0.12);
+    assert!(
+        app.vm().devices.last().unwrap().show_all_params,
+        "show_all_params must persist across SetDeviceParam and poll_and_sync"
+    );
+    let regions = purloom_features::compute_shell_regions_for_vm(
+        purloom_gfx::Rect::new(0.0, 0.0, 1920.0, 1080.0),
+        &app.workbench().workspace,
+        app.vm(),
+    );
+    let dock_l =
+        device_dock::layout_dock(regions.bottom.unwrap(), app.vm(), &app.workbench().workspace);
+    assert_eq!(
+        dock_l.cards.last().unwrap().knob_rects.len(),
+        total_params,
+        "all-params knob count must remain expanded after param edit"
+    );
+}
+
+#[test]
+fn all_seven_suite_instruments_modular_graph_fit_canvas_with_zero_overlaps_across_resolutions() {
+    use purloom_features::{compute_shell_regions_for_vm, device_dock, modular_graph};
+    use purloom_gfx::Rect;
+
+    const SUITE_KINDS: &[&str] = &[
+        "purloom.basic-synth",
+        "purloom.wavetable-synth",
+        "purloom.fm-synth",
+        "purloom.audio-rate-fm",
+        "purloom.mod-matrix-voice",
+        "purloom.drum-kit",
+        "purloom.drum-machine",
+        "purloom.feedback-echo",
+    ];
+    const RESOLUTIONS: &[(f32, f32)] = &[
+        (960.0, 600.0),
+        (1024.0, 700.0),
+        (1152.0, 720.0),
+        (1280.0, 800.0),
+        (1440.0, 900.0),
+        (1600.0, 900.0),
+        (1920.0, 1080.0),
+    ];
+
+    for &kind in SUITE_KINDS {
+        let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+        app.dispatch_actions(&[V2Action::AddTrack {
+            kind: TrackKindVm::Midi,
+            name: Some(format!("Suite-{kind}")),
+        }]);
+        let tid = app.vm().selected_track_id;
+        app.dispatch_actions(&[V2Action::AddDevice {
+            track_id: tid,
+            kind: kind.to_owned(),
+        }]);
+        let dev_id = app
+            .vm()
+            .devices
+            .last()
+            .unwrap_or_else(|| panic!("expected {kind} to be added"))
+            .id;
+        app.dispatch_actions(&[V2Action::ToggleDeviceGraphView(dev_id)]);
+        assert_eq!(
+            app.vm().open_device_graph_id,
+            Some(dev_id),
+            "{kind} must expose a modular graph"
+        );
+
+        for &(w, h) in RESOLUTIONS {
+            let regions = compute_shell_regions_for_vm(
+                Rect::new(0.0, 0.0, w, h),
+                &app.workbench().workspace,
+                app.vm(),
+            );
+            let bottom = regions
+                .bottom
+                .unwrap_or_else(|| panic!("missing bottom dock at {w}x{h} for {kind}"));
+            let dock_l =
+                device_dock::layout_dock(bottom, app.vm(), &app.workbench().workspace);
+            let gl = dock_l
+                .modular_graph
+                .as_ref()
+                .unwrap_or_else(|| panic!("missing modular_graph layout at {w}x{h} for {kind}"));
+            assert!(
+                !gl.nodes.is_empty(),
+                "{kind} at {w}x{h} should contain at least 1 graph node"
+            );
+
+            for (i, a) in gl.nodes.iter().enumerate() {
+                assert!(
+                    a.rect.x >= gl.canvas.x
+                        && a.rect.right() <= gl.canvas.right()
+                        && a.rect.y >= gl.canvas.y
+                        && a.rect.bottom() <= gl.canvas.bottom(),
+                    "{kind}@{w}x{h}: node {} {:?} exceeds canvas {:?}",
+                    a.label,
+                    a.rect,
+                    gl.canvas
+                );
+                for b in &gl.nodes[i + 1..] {
+                    assert!(
+                        !a.rect.intersects(b.rect),
+                        "{kind}@{w}x{h}: node overlap {} {:?} vs {} {:?}",
+                        a.label,
+                        a.rect,
+                        b.label,
+                        b.rect
+                    );
+                }
+            }
+            for (i, pa) in gl.ports.iter().enumerate() {
+                let la = modular_graph::port_label_rect(gl, pa);
+                for pb in &gl.ports[i + 1..] {
+                    assert!(
+                        !pa.hit_rect.intersects(pb.hit_rect),
+                        "{kind}@{w}x{h}: port hit_rect overlap ({:?},{}) {:?} vs ({:?},{}) {:?}",
+                        pa.node_id,
+                        pa.port_key,
+                        pa.hit_rect,
+                        pb.node_id,
+                        pb.port_key,
+                        pb.hit_rect
+                    );
+                    let lb = modular_graph::port_label_rect(gl, pb);
+                    assert!(
+                        !la.intersects(lb),
+                        "{kind}@{w}x{h}: port_label_rect overlap ({:?},{}) {:?} vs ({:?},{}) {:?}",
+                        pa.node_id,
+                        pa.port_key,
+                        la,
+                        pb.node_id,
+                        pb.port_key,
+                        lb
+                    );
+                }
+            }
+            for (i, wa) in gl.wires.iter().enumerate() {
+                if wa.mid_rect.is_empty() {
+                    continue;
+                }
+                for n in &gl.nodes {
+                    assert!(
+                        !n.rect.intersects(wa.mid_rect),
+                        "{kind}@{w}x{h}: wire {} mid_rect {:?} occluded by node {} {:?}",
+                        wa.wire_id,
+                        wa.mid_rect,
+                        n.label,
+                        n.rect
+                    );
+                }
+                for p in &gl.ports {
+                    assert!(
+                        !p.hit_rect.intersects(wa.mid_rect),
+                        "{kind}@{w}x{h}: wire {} mid_rect {:?} overlaps port ({:?},{}) {:?}",
+                        wa.wire_id,
+                        wa.mid_rect,
+                        p.node_id,
+                        p.port_key,
+                        p.hit_rect
+                    );
+                }
+                for wb in &gl.wires[i + 1..] {
+                    if !wb.mid_rect.is_empty() {
+                        assert!(
+                            !wa.mid_rect.intersects(wb.mid_rect),
+                            "{kind}@{w}x{h}: wire mid_rect overlap {} {:?} vs {} {:?}",
+                            wa.wire_id,
+                            wa.mid_rect,
+                            wb.wire_id,
+                            wb.mid_rect
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

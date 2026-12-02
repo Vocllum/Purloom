@@ -2,6 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use purloom_core::{Addr, Device, DeviceId, ParamKey, TrackId};
 use purloom_engine::DSP_PROBE_SPECTRUM_BANDS;
+use purloom_features::snapshot::{
+    infer_viewport_kind, project_surface_def, DeviceSurfaceVm, SurfaceControlVm,
+    SurfaceWidgetKindVm,
+};
 use purloom_features::{
     device_kind_from_id, DeviceKindVm, DeviceParamVm, DevicePresetVm, DeviceVm, StudioViewModel,
 };
@@ -144,6 +148,11 @@ pub(crate) fn enrich_devices_with_telemetry(
         .devices
         .iter()
         .map(|d| (d.id, d.active_param_page))
+        .collect();
+    let prev_show_all: BTreeMap<u64, bool> = vm
+        .devices
+        .iter()
+        .map(|d| (d.id, d.show_all_params))
         .collect();
     let rich_specs = studio.track_devices_rich(track_id);
     let mod_bank = studio.mod_telemetry_bank();
@@ -397,6 +406,25 @@ pub(crate) fn enrich_devices_with_telemetry(
             .copied()
             .unwrap_or(0)
             .min(page_count - 1);
+        let show_all_params = prev_show_all.get(&dev_id).copied().unwrap_or(false);
+
+        let surface = if let Some(surface_def) = studio.device_surface(spec.id) {
+            Some(project_surface_def(surface_def, &params, &kind))
+        } else {
+            let raw_suite_panel_keys: Vec<String> = raw_track
+                .and_then(|t| t.devices.iter().find(|d| d.id == spec.id))
+                .and_then(|d| d.inner.as_deref())
+                .and_then(|s| s.panels.first())
+                .map(|p| p.bindings.iter().map(|b| b.exposed.as_str().to_owned()).collect())
+                .unwrap_or_default();
+            Some(synthesize_curated_surface(
+                &spec.pages,
+                &raw_suite_panel_keys,
+                &spec.params,
+                &params,
+                &kind,
+            ))
+        };
         sync.device_param_pages.insert(dev_id, spec.pages);
 
         devices.push(DeviceVm {
@@ -412,12 +440,91 @@ pub(crate) fn enrich_devices_with_telemetry(
             params,
             presets,
             active_param_page,
+            surface,
+            show_all_params,
         });
     }
 
     vm.devices = devices;
     if !vm.devices.iter().any(|d| d.id == vm.selected_device_id) {
         vm.selected_device_id = vm.devices.first().map_or(0, |d| d.id);
+    }
+}
+
+fn synthesize_curated_surface(
+    pages: &[crate::studio::ParamPageSpec],
+    raw_panel_keys: &[String],
+    rich_params: &[RichParamSpec],
+    vm_params: &[DeviceParamVm],
+    kind: &DeviceKindVm,
+) -> DeviceSurfaceVm {
+    const MAX_CURATED_CONTROLS: usize = 6;
+    let mut curated_params: Vec<&DeviceParamVm> = Vec::with_capacity(MAX_CURATED_CONTROLS);
+    let mut seen_ids: BTreeSet<u64> = BTreeSet::new();
+
+    let preferred_keys: &[String] = pages
+        .first()
+        .filter(|p| !p.param_keys.is_empty() && p.name != "All")
+        .map(|p| p.param_keys.as_slice())
+        .filter(|keys| !keys.is_empty())
+        .unwrap_or(raw_panel_keys);
+
+    for key in preferred_keys {
+        if curated_params.len() >= MAX_CURATED_CONTROLS {
+            break;
+        }
+        if let Some(p) = vm_params.iter().find(|p| &p.key == key) {
+            if seen_ids.insert(p.id) {
+                curated_params.push(p);
+            }
+        }
+    }
+
+    if curated_params.is_empty() {
+        for p in vm_params.iter().take(MAX_CURATED_CONTROLS) {
+            if seen_ids.insert(p.id) {
+                curated_params.push(p);
+            }
+        }
+    }
+
+    let count = curated_params.len();
+    let cols: u16 = if count <= 4 {
+        count.max(1) as u16
+    } else {
+        3
+    };
+    let rows: u16 = count.div_ceil(usize::from(cols)).max(1) as u16;
+
+    let controls = curated_params
+        .into_iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let rp = rich_params.iter().find(|r| r.key == p.key);
+            let widget_kind = match rp.and_then(|r| r.stepped_levels) {
+                Some(2) => SurfaceWidgetKindVm::Toggle,
+                Some(n) if n > 2 => SurfaceWidgetKindVm::SteppedSelector,
+                _ if p.bipolar => SurfaceWidgetKindVm::BipolarKnob,
+                _ => SurfaceWidgetKindVm::Knob,
+            };
+            SurfaceControlVm {
+                kind: widget_kind,
+                col: (idx % usize::from(cols)) as u16,
+                row: (idx / usize::from(cols)) as u16,
+                col_span: 1,
+                row_span: 1,
+                target_param_key: Some(p.key.clone()),
+                target_param_id: Some(p.id),
+                label: p.label.clone(),
+            }
+        })
+        .collect();
+
+    DeviceSurfaceVm {
+        columns: cols,
+        rows,
+        controls,
+        viewport: infer_viewport_kind(kind),
     }
 }
 
@@ -759,5 +866,80 @@ mod tests {
         sync_device_live_telemetry(&studio, &mut vm, &sync, Some(&probe));
         assert!(vm.devices[0].subtitle.contains("PDC 240 smp (5.0 ms)"));
         let _ = (ModuleKind::new("purloom.peq"), ParamKey::new("freq"));
+    }
+
+    #[test]
+    fn curated_surface_projects_explicit_surface_and_synthesizes_panel_defaults() {
+        use purloom_core::{SurfaceControlDef, SurfaceDef, SurfaceWidgetKind};
+        use purloom_features::snapshot::DeviceViewportKind;
+
+        let mut studio = Studio::from_project(
+            Project::new(),
+            BTreeMap::new(),
+            PathBuf::from("devices-surface-ut"),
+            Services::headless(),
+        );
+        let tid = TrackId(
+            studio
+                .commit(Command::AddTrack {
+                    name: "Keys".to_owned(),
+                })
+                .changes
+                .created[0],
+        );
+        assert!(studio
+            .insert_factory_device("purloom.wavetable-synth", tid, None)
+            .changed);
+
+        let mut vm = StudioViewModel::empty(None);
+        vm.selected_track_id = tid.0;
+        let mut sync = V2SyncState::default();
+        vm.reproject_selection(studio.project());
+        enrich_devices_with_telemetry(&studio, &mut vm, &mut sync, None);
+
+        assert_eq!(vm.devices.len(), 1);
+        let wt = &vm.devices[0];
+        assert!(wt.params.len() > 6, "full leaf params must remain intact");
+        let surface = wt.surface.as_ref().expect("synthesized curated surface");
+        assert_eq!(surface.viewport, DeviceViewportKind::OscillatorAdsr);
+        assert_eq!(surface.controls.len(), 6);
+        assert_eq!(surface.controls[0].target_param_id, Some(wt.params[0].id));
+
+        let custom = SurfaceDef::new(
+            2,
+            1,
+            vec![
+                SurfaceControlDef {
+                    kind: SurfaceWidgetKind::Knob,
+                    col: 0,
+                    row: 0,
+                    col_span: 1,
+                    row_span: 1,
+                    target_param: Some(ParamKey::new("morph").unwrap()),
+                    label: "Tone".to_owned(),
+                },
+                SurfaceControlDef {
+                    kind: SurfaceWidgetKind::Knob,
+                    col: 1,
+                    row: 0,
+                    col_span: 1,
+                    row_span: 1,
+                    target_param: Some(ParamKey::new("attack").unwrap()),
+                    label: "Attack".to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+        assert!(studio.set_device_surface(DeviceId(wt.id), Some(custom)).changed);
+        enrich_devices_with_telemetry(&studio, &mut vm, &mut sync, None);
+
+        let explicit = vm.devices[0]
+            .surface
+            .as_ref()
+            .expect("explicit SurfaceDef projected");
+        assert_eq!(explicit.columns, 2);
+        assert_eq!(explicit.controls.len(), 2);
+        assert_eq!(explicit.controls[0].label, "Tone");
+        assert_eq!(explicit.controls[0].target_param_key.as_deref(), Some("morph"));
     }
 }

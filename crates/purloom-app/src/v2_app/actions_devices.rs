@@ -322,11 +322,20 @@ impl V2Controller {
                 }
             }
 
-            // G. Devices, Presets & Parameters (7 variants)
+            // G. Devices, Presets & Parameters (8 variants)
             V2Action::AddDevice { track_id, kind } => {
                 self.finish_active_gesture();
                 let target_hint = (*track_id != 0).then_some(*track_id);
                 let _ = self.insert_device(kind, target_hint, None);
+            }
+            V2Action::InsertDeviceAt {
+                track_id,
+                kind,
+                position,
+            } => {
+                self.finish_active_gesture();
+                let target_hint = (*track_id != 0).then_some(*track_id);
+                let _ = self.insert_device(kind, target_hint, Some(*position));
             }
             V2Action::SelectDevice(id) => {
                 if self.studio.project().device(DeviceId(*id)).is_some() {
@@ -566,6 +575,14 @@ impl V2Controller {
                 } else {
                     self.workbench.vm.open_device_graph_id = Some(*dev_id);
                     self.workbench.vm.selected_device_id = *dev_id;
+                }
+            }
+            V2Action::SetDeviceGraphView(target) => {
+                self.finish_active_gesture();
+                let resolved = target.filter(|&id| id != 0);
+                self.workbench.vm.open_device_graph_id = resolved;
+                if let Some(dev_id) = resolved {
+                    self.workbench.vm.selected_device_id = dev_id;
                 }
             }
             V2Action::ConnectGraphPorts {

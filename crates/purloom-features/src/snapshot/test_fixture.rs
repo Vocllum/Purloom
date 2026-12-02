@@ -260,6 +260,8 @@ mod media {
                     DevicePresetVm { name: "Warm Pad".into(), is_user: false, category: "Factory".into() },
                 ],
                 active_param_page: 0,
+                surface: None,
+                show_all_params: false,
             },
             DeviceVm {
                 id: 2,
@@ -282,6 +284,8 @@ mod media {
                     DevicePresetVm { name: "Resonant Sweep".into(), is_user: false, category: "Factory".into() },
                 ],
                 active_param_page: 0,
+                surface: None,
+                show_all_params: false,
             },
             DeviceVm {
                 id: 3,
@@ -303,6 +307,8 @@ mod media {
                     DevicePresetVm { name: "Space".into(), is_user: false, category: "Factory".into() },
                 ],
                 active_param_page: 0,
+                surface: None,
+                show_all_params: false,
             },
             DeviceVm {
                 id: 4,
@@ -324,6 +330,8 @@ mod media {
                     DevicePresetVm { name: "Warm Tilt".into(), is_user: false, category: "Factory".into() },
                 ],
                 active_param_page: 0,
+                surface: None,
+                show_all_params: false,
             },
         ]
     }

@@ -1331,11 +1331,34 @@ fn t1_f11_device_kind_rich_and_no_8_param_cap() {
     let regions = app.shell_regions();
     let dock_l = device_dock::layout_dock(regions.bottom.unwrap(), app.vm(), &app.workbench().workspace);
     let card = dock_l.cards.last().unwrap();
+    let surface_len = dev.surface.as_ref().map_or(dev.params.len(), |s| s.controls.len());
+    assert_eq!(
+        card.knob_rects.len(),
+        surface_len,
+        "Default curated card must render SurfaceDef controls"
+    );
     if dev.params.len() > 8 {
+        let dev_id = dev.id;
+        app.click_widget(device_dock::ID_DEV_ALL_PARAMS_BASE.child(dev_id));
+        let all_dock =
+            device_dock::layout_dock(regions.bottom.unwrap(), app.vm(), &app.workbench().workspace);
+        let all_card = all_dock.cards.last().unwrap();
         assert_eq!(
-            card.knob_rects.len(),
-            dev.params.len(),
-            "Device Dock must not truncate device params at 8"
+            all_card.knob_rects.len(),
+            app.vm().devices.last().unwrap().params.len(),
+            "All-params toggle must expose every device param without 8-param cap"
+        );
+        let first_p = app.vm().devices.last().unwrap().params[0].clone();
+        app.dispatch(&[V2Action::SetDeviceParam {
+            device_id: dev_id,
+            param_id: first_p.id,
+            param_key: first_p.key,
+            value: 0.45,
+            phase: ControlPhase::End,
+        }]);
+        assert!(
+            app.vm().devices.last().unwrap().show_all_params,
+            "show_all_params must persist after SetDeviceParam"
         );
     }
 }

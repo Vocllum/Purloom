@@ -13,17 +13,18 @@ use purloom_ui_core::{
 };
 use purloom_widgets::curve::{freq_hz_to_norm, norm_to_freq_hz};
 use purloom_widgets::{
-    draw_eq_curve, draw_knob, draw_osc_display, draw_pill_button, draw_well, EqCurveSpec,
-    FilterMode, Icon, KnobSpec, KnobStyle, OscDisplaySpec, OscWave, PaintCtx, PillVariant,
-    WidgetState, KNOB_START_ANGLE, KNOB_SWEEP_ANGLE,
+    draw_eq_curve, draw_knob, draw_osc_display, draw_pill_button, draw_well, draw_well_crafted,
+    EqCurveSpec, FilterMode, Icon, KnobSpec, KnobStyle, OscDisplaySpec, OscWave, PaintCtx,
+    PillVariant, WidgetState, KNOB_START_ANGLE, KNOB_SWEEP_ANGLE,
 };
 
 use crate::device_dock::{
-    parallel_columns, DeviceCardLayout, ID_DEV_PARAM_BASE, ID_DEV_PRESET_BASE, ID_EQ_CURVE_BASE,
-    ID_EQ_NODE_BASE, ID_FILTER_BASE, ID_WAVE_BASE,
+    card_header_right_bound, parallel_columns, DeviceCardLayout, ID_DEV_PARAM_BASE,
+    ID_DEV_PRESET_BASE, ID_EQ_CURVE_BASE, ID_EQ_NODE_BASE, ID_FILTER_BASE, ID_WAVE_BASE,
 };
 use crate::snapshot::{
-    ControlPhase, DeviceKindVm, DeviceParamVm, DeviceVm, StudioViewModel, V2Action,
+    infer_viewport_kind, ControlPhase, DeviceKindVm, DeviceParamVm, DeviceViewportKind, DeviceVm,
+    StudioViewModel, V2Action,
 };
 
 pub const EQ_FREQ_MIN_HZ: f32 = 20.0;
@@ -322,8 +323,8 @@ impl EqBandTarget {
     }
 }
 
-/// Returns the shared EQ curve display rectangle for `card_r` and `kind`.
-pub fn eq_display_rect(card_r: Rect, kind: &DeviceKindVm) -> Option<Rect> {
+/// Returns the tailored `I1 Well` viewport rectangle for `card_r` and `kind`.
+pub fn device_viewport_rect(card_r: Rect, kind: &DeviceKindVm) -> Option<Rect> {
     match kind {
         DeviceKindVm::Ladder24 | DeviceKindVm::TiltEq => {
             if card_r.width < 24.0 || card_r.height < 48.0 {
@@ -338,8 +339,9 @@ pub fn eq_display_rect(card_r: Rect, kind: &DeviceKindVm) -> Option<Rect> {
             }
             Some(Rect::new(card_r.x + 8.0, card_r.y + 30.0, w, disp_h))
         }
-        DeviceKindVm::PeakEq => {
-            if card_r.height < 110.0 {
+        DeviceKindVm::PolySynth | DeviceKindVm::ParallelRack => None,
+        _ => {
+            if card_r.height < 110.0 || card_r.width < 32.0 {
                 return None;
             }
             let pad = if card_r.width < 48.0 { 4.0 } else { 8.0 };
@@ -347,20 +349,28 @@ pub fn eq_display_rect(card_r: Rect, kind: &DeviceKindVm) -> Option<Rect> {
             if well_w < 8.0 {
                 return None;
             }
-            Some(Rect::new(card_r.x + pad, card_r.y + 30.0, well_w, 36.0))
+            let well_h = if card_r.height >= 210.0 {
+                (card_r.height * 0.30).clamp(64.0, 82.0)
+            } else if card_r.height >= 165.0 {
+                (card_r.height * 0.28).clamp(48.0, 64.0)
+            } else {
+                36.0
+            };
+            Some(Rect::new(card_r.x + pad, card_r.y + 30.0, well_w, well_h))
+        }
+    }
+}
+
+/// Returns the shared EQ curve display rectangle for `card_r` and `kind`.
+pub fn eq_display_rect(card_r: Rect, kind: &DeviceKindVm) -> Option<Rect> {
+    match kind {
+        DeviceKindVm::Ladder24 | DeviceKindVm::TiltEq | DeviceKindVm::PeakEq => {
+            device_viewport_rect(card_r, kind)
         }
         DeviceKindVm::Generic { suite_id, .. }
             if (suite_id.contains("peak-eq") || suite_id.contains("lowpass")) =>
         {
-            if card_r.height < 110.0 {
-                return None;
-            }
-            let pad = if card_r.width < 48.0 { 4.0 } else { 8.0 };
-            let well_w = (card_r.width - pad * 2.0).max(0.0);
-            if well_w < 8.0 {
-                return None;
-            }
-            Some(Rect::new(card_r.x + pad, card_r.y + 30.0, well_w, 36.0))
+            device_viewport_rect(card_r, kind)
         }
         _ => None,
     }
@@ -1220,18 +1230,13 @@ pub(crate) fn parallel_echo_subtext(dev: &DeviceVm) -> String {
 
 /// Shared well, transfer-curve plot, and vertical GR meter rectangles for `DeviceKindVm::Compressor`.
 pub fn compressor_well_rects(card_r: Rect) -> Option<(Rect, Rect, Rect)> {
-    if card_r.height < 110.0 {
+    let well_r = device_viewport_rect(card_r, &DeviceKindVm::Compressor)?;
+    if well_r.width < 16.0 {
         return None;
     }
-    let pad = if card_r.width < 48.0 { 4.0 } else { 8.0 };
-    let well_w = (card_r.width - pad * 2.0).max(0.0);
-    if well_w < 16.0 {
-        return None;
-    }
-    let well_r = Rect::new(card_r.x + pad, card_r.y + 30.0, well_w, 36.0);
-    let gr_w = (well_w * 0.14).clamp(6.0, 11.0);
+    let gr_w = (well_r.width * 0.14).clamp(6.0, 11.0);
     let gap = 5.0;
-    let plot_w = (well_w - 8.0 - gr_w - gap).max(8.0);
+    let plot_w = (well_r.width - 8.0 - gr_w - gap).max(8.0);
     let plot_r = Rect::new(well_r.x + 4.0, well_r.y + 3.0, plot_w, well_r.height - 6.0);
     let gr_r = Rect::new(plot_r.right() + gap, well_r.y + 3.0, gr_w, well_r.height - 6.0);
     Some((well_r, plot_r, gr_r))
@@ -1262,6 +1267,22 @@ fn parse_comp_gr_db(subtitle: &str) -> Option<f32> {
     let rest = clean.strip_prefix("GR ")?;
     let num = rest.strip_suffix(" dB")?.trim();
     num.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn card_knob_style(card: &DeviceCardLayout, dev: &DeviceVm) -> KnobStyle {
+    let any_cramped = card
+        .knob_rects
+        .iter()
+        .any(|(_, kr)| kr.width < 34.0 || kr.height < 48.0);
+    if dev.kind == DeviceKindVm::ParallelRack
+        || card.knob_rects.len() > 6
+        || dev.show_all_params
+        || any_cramped
+    {
+        KnobStyle::Mini
+    } else {
+        KnobStyle::Standard
+    }
 }
 
 fn knob_ring_geometry(
@@ -1432,11 +1453,7 @@ pub fn emit_device_card_live_overlay(
     }
 
     // 3. Live modulator ring arcs on mapped knobs
-    let knob_style = if dev.kind == DeviceKindVm::ParallelRack || card.knob_rects.len() > 4 {
-        KnobStyle::Mini
-    } else {
-        KnobStyle::Standard
-    };
+    let knob_style = card_knob_style(card, dev);
     for &(pid, kr) in &card.knob_rects {
         let Some(p) = dev.params.iter().find(|p| p.id == pid) else {
             continue;
@@ -1522,10 +1539,9 @@ pub(crate) fn paint_device_card_with_overlay(
     });
     let (clean_subtitle, pdc_tag) = split_pdc_subtitle(&dev.subtitle);
     let title_x = card.bypass_dot.right() + 4.0;
-    let header_right = if card.preset_rect.width > 0.0 {
-        card.preset_rect.x - 4.0
-    } else if card.mod_toggle_rect.width > 0.0 {
-        card.mod_toggle_rect.x - 4.0
+    let right_bound = card_header_right_bound(card);
+    let header_right = if right_bound < r.right() {
+        right_bound - 4.0
     } else {
         r.right() - 6.0
     };
@@ -1620,10 +1636,10 @@ pub(crate) fn paint_device_card_with_overlay(
         | DeviceKindVm::WavetableSynth
         | DeviceKindVm::AudioRateFm
         | DeviceKindVm::ModMatrixVoice => {
-            paint_factory_synth_body(ctx, r, dev, accent);
+            paint_osc_adsr_viewport(ctx, r, dev, accent);
         }
         DeviceKindVm::DrumMachine | DeviceKindVm::DrumKit => {
-            paint_factory_summary_body(ctx, r, dev, clean_subtitle, "Drums", "16 Pads · Kit", accent);
+            paint_drum_pads_viewport(ctx, r, dev, accent);
         }
         DeviceKindVm::PeakEq => {
             paint_factory_eq_body(ctx, r, dev, accent, input);
@@ -1632,24 +1648,20 @@ pub(crate) fn paint_device_card_with_overlay(
             paint_compressor_body(ctx, r, dev, accent, overlay.as_deref_mut());
         }
         DeviceKindVm::Gain => {
-            paint_factory_summary_body(ctx, r, dev, clean_subtitle, "Utility", "Level · Trim", accent);
+            paint_gain_meter_viewport(ctx, r, dev, accent);
         }
         DeviceKindVm::Chorus
         | DeviceKindVm::Delay
         | DeviceKindVm::FeedbackEcho
         | DeviceKindVm::Reverb => {
-            paint_factory_summary_body(ctx, r, dev, clean_subtitle, "Time / Mod", "Sync · Mix", accent);
+            paint_time_scope_viewport(ctx, r, dev, clean_subtitle, accent);
         }
         DeviceKindVm::Generic { suite_id, category } => {
             paint_generic_body(ctx, r, dev, suite_id, category, accent, input);
         }
     }
 
-    let knob_style = if dev.kind == DeviceKindVm::ParallelRack || card.knob_rects.len() > 4 {
-        KnobStyle::Mini
-    } else {
-        KnobStyle::Standard
-    };
+    let knob_style = card_knob_style(card, dev);
     for &(pid, kr) in &card.knob_rects {
         if let Some(p) = dev.params.iter().find(|p| p.id == pid) {
             let wid = ID_DEV_PARAM_BASE.child(pid);
@@ -1679,7 +1691,7 @@ fn paint_compressor_body(
         return;
     };
     let pal = ctx.palette;
-    draw_well(well_r, radius::CONTROL, None, pal, ctx.cmds);
+    draw_well_crafted(well_r, radius::CONTROL, None, pal, ctx.craft, ctx.cmds);
     if well_r.width < 28.0 {
         return;
     }
@@ -1796,6 +1808,19 @@ fn paint_compressor_body(
     ctx.cmds.push(Command::PopClip);
 }
 
+fn find_param_norm(dev: &DeviceVm, needles: &[&str], default_val: f32) -> f32 {
+    for needle in needles {
+        if let Some(p) = dev.params.iter().find(|p| {
+            let k = p.key.to_ascii_lowercase();
+            let tail = k.rsplit('.').next().unwrap_or(k.as_str());
+            tail == *needle || k.contains(needle)
+        }) {
+            return p.value.clamp(0.0, 1.0);
+        }
+    }
+    default_val
+}
+
 fn paint_generic_body(
     ctx: &mut PaintCtx<'_>,
     r: Rect,
@@ -1805,59 +1830,56 @@ fn paint_generic_body(
     accent: Color,
     input: &InputState,
 ) {
-    if r.height < 110.0 {
+    let Some(well_r) = device_viewport_rect(r, &dev.kind) else {
         return;
-    }
+    };
     let pal = ctx.palette;
-    let pad = if r.width < 48.0 { 4.0 } else { 8.0 };
-    let well_w = (r.width - pad * 2.0).max(0.0);
-    if well_w < 8.0 {
-        return;
-    }
-    let well_r = Rect::new(r.x + pad, r.y + 30.0, well_w, 36.0);
-    if (suite_id.contains("peak-eq") || suite_id.contains("lowpass")) && !dev.params.is_empty() {
-        let cutoff = dev
-            .params
-            .iter()
-            .find(|p| p.key.contains("freq") || p.key.contains("cutoff"))
-            .or_else(|| dev.params.first())
-            .map_or(0.55, |p| p.value);
-        let reso = dev
-            .params
-            .iter()
-            .find(|p| p.key.contains("q") || p.key.contains("res"))
-            .or_else(|| dev.params.get(1))
-            .map_or(0.25, |p| p.value);
-        let mut spec = EqCurveSpec::new(dev.filter_mode, cutoff, reso, accent);
-        spec.show_freq_grid = false;
-        let _node = paint_interactive_eq_curve(ctx, dev, well_r, &spec, accent, input);
-        return;
-    }
-    if suite_id.contains("basic-synth") || suite_id.contains("wavetable-synth") {
-        let detune = dev.params.first().map_or(0.25, |p| p.value);
-        draw_osc_display(
-            ctx,
-            well_r,
-            &OscDisplaySpec {
-                wave: dev.osc_wave,
-                detune_norm: detune,
-                voices: 3,
-                accent,
-                header_readout: None,
-            },
-        );
-        return;
+    let clean_subtitle = split_pdc_subtitle(&dev.subtitle).0;
+    let vp_kind = dev
+        .surface
+        .as_ref()
+        .map_or_else(|| infer_viewport_kind(&dev.kind), |s| s.viewport);
+    match vp_kind {
+        DeviceViewportKind::FilterEq if !dev.params.is_empty() => {
+            paint_factory_eq_body(ctx, r, dev, accent, input);
+            return;
+        }
+        DeviceViewportKind::OscillatorAdsr => {
+            paint_osc_adsr_viewport(ctx, r, dev, accent);
+            return;
+        }
+        DeviceViewportKind::CompressorDynamics => {
+            paint_compressor_body(ctx, r, dev, accent, None);
+            return;
+        }
+        DeviceViewportKind::TimeScope => {
+            paint_time_scope_viewport(ctx, r, dev, clean_subtitle, accent);
+            return;
+        }
+        DeviceViewportKind::DrumPads => {
+            paint_drum_pads_viewport(ctx, r, dev, accent);
+            return;
+        }
+        DeviceViewportKind::GainMeter => {
+            paint_gain_meter_viewport(ctx, r, dev, accent);
+            return;
+        }
+        _ => {}
     }
 
-    draw_well(well_r, radius::CONTROL, None, pal, ctx.cmds);
+    draw_well_crafted(well_r, radius::CONTROL, None, pal, ctx.craft, ctx.cmds);
     if well_r.width < 28.0 {
         return;
     }
+    ctx.cmds.push(Command::PushRoundedClip {
+        rect: well_r,
+        radius: radius::CONTROL,
+    });
     let inner_w = well_r.width - 14.0;
     ctx.text.draw_label(
         category,
         &type_scale::CAPTION_10,
-        Rect::new(well_r.x + 7.0, well_r.y + 2.0, inner_w * 0.55, 16.0),
+        Rect::new(well_r.x + 7.0, well_r.y + 4.0, inner_w * 0.55, 16.0),
         TextAlign::Start,
         if dev.enabled { pal.sub } else { pal.muted },
         ctx.cmds,
@@ -1872,7 +1894,7 @@ fn paint_generic_body(
         &type_scale::MONO_10_5,
         Rect::new(
             well_r.x + 7.0 + inner_w * 0.5,
-            well_r.y + 2.0,
+            well_r.y + 4.0,
             inner_w * 0.5,
             16.0,
         ),
@@ -1883,11 +1905,12 @@ fn paint_generic_body(
     ctx.text.draw_label(
         suite_id,
         &type_scale::MONO_10_5,
-        Rect::new(well_r.x + 7.0, well_r.y + 18.0, inner_w, 15.0),
+        Rect::new(well_r.x + 7.0, well_r.y + 22.0, inner_w, 15.0),
         TextAlign::Start,
         pal.muted,
         ctx.cmds,
     );
+    ctx.cmds.push(Command::PopClip);
 }
 
 fn paint_poly_synth_body(
@@ -2110,33 +2133,242 @@ fn paint_parallel_body(ctx: &mut PaintCtx<'_>, r: Rect, dev: &DeviceVm) {
     }
 }
 
-fn paint_factory_synth_body(
+fn paint_osc_adsr_viewport(
     ctx: &mut PaintCtx<'_>,
     r: Rect,
     dev: &DeviceVm,
     accent: Color,
 ) {
-    if r.height < 110.0 {
+    let Some(well_r) = device_viewport_rect(r, &dev.kind) else {
+        return;
+    };
+    if well_r.width < 110.0 || well_r.height < 44.0 {
+        let detune = find_param_norm(dev, &["detune", "spread", "mod_index"], 0.25);
+        draw_osc_display(
+            ctx,
+            well_r,
+            &OscDisplaySpec {
+                wave: dev.osc_wave,
+                detune_norm: detune,
+                voices: 3,
+                accent,
+                header_readout: None,
+            },
+        );
         return;
     }
-    let pad = if r.width < 48.0 { 4.0 } else { 8.0 };
-    let well_w = (r.width - pad * 2.0).max(0.0);
-    if well_w < 8.0 {
-        return;
-    }
-    let well_r = Rect::new(r.x + pad, r.y + 30.0, well_w, 36.0);
-    let detune = dev.params.first().map_or(0.25, |p| p.value);
-    draw_osc_display(
-        ctx,
-        well_r,
-        &OscDisplaySpec {
-            wave: dev.osc_wave,
-            detune_norm: detune,
-            voices: 3,
-            accent,
-            header_readout: None,
-        },
+
+    let pal = ctx.palette;
+    draw_well_crafted(well_r, radius::CONTROL, None, pal, ctx.craft, ctx.cmds);
+    ctx.cmds.push(Command::PushRoundedClip {
+        rect: well_r,
+        radius: radius::CONTROL,
+    });
+
+    let split_x = well_r.x + well_r.width * 0.54;
+    ctx.cmds.push(Command::Line {
+        from: Point::new(split_x, well_r.y + 5.0),
+        to: Point::new(split_x, well_r.bottom() - 5.0),
+        width: 0.75,
+        color: pal.line.with_alpha(0.5),
+    });
+
+    let osc_r = Rect::new(
+        well_r.x + 6.0,
+        well_r.y + 4.0,
+        (split_x - well_r.x - 10.0).max(12.0),
+        (well_r.height - 8.0).max(12.0),
     );
+    let env_r = Rect::new(
+        split_x + 5.0,
+        well_r.y + 4.0,
+        (well_r.right() - split_x - 10.0).max(12.0),
+        (well_r.height - 8.0).max(12.0),
+    );
+
+    let mid_y = osc_r.center().y;
+    ctx.cmds.push(Command::Line {
+        from: Point::new(osc_r.x, mid_y),
+        to: Point::new(osc_r.right(), mid_y),
+        width: 0.65,
+        color: pal.line.with_alpha(0.4),
+    });
+
+    let morph = find_param_norm(dev, &["morph", "cutoff", "mod_depth"], 0.4);
+    let detune = find_param_norm(dev, &["detune", "spread", "resonance", "q"], 0.2);
+    let mod_index = find_param_norm(dev, &["mod_index"], 0.45);
+    let feedback = find_param_norm(dev, &["feedback"], 0.15);
+    let ratio2 = find_param_norm(dev, &["ratio2"], 0.25);
+
+    const SAMPLES: usize = 56;
+    let eval_sample = |phase: f32, layer_shift: f32| -> f32 {
+        let th = phase * TAU;
+        match dev.kind {
+            DeviceKindVm::WavetableSynth => {
+                let fundamental = (th + layer_shift).sin();
+                let odd = ((th + layer_shift) * 3.0).sin() * (0.15 + morph * 0.45);
+                let high = ((th + layer_shift) * (4.0 + (morph * 4.0).round())).sin()
+                    * (0.10 + morph * 0.25);
+                ((fundamental + odd + high) / 1.45).clamp(-1.0, 1.0)
+            }
+            DeviceKindVm::FmSynth | DeviceKindVm::AudioRateFm => {
+                let ratio = 1.0 + (ratio2 * 4.0).round();
+                let idx = 0.4 + mod_index * 3.4;
+                let mod_sig = (th * ratio + feedback * 0.85 * (th * ratio).sin()).sin();
+                (th + layer_shift + idx * mod_sig).sin().clamp(-1.0, 1.0)
+            }
+            _ => {
+                let base = match dev.osc_wave {
+                    OscWave::Sine => (th + layer_shift).sin(),
+                    OscWave::Triangle => 1.0 - 4.0 * (((phase + layer_shift / TAU).fract() - 0.5).abs()),
+                    OscWave::Square => {
+                        let s = (th + layer_shift).sin();
+                        (s * (2.5 + morph * 6.0)).tanh()
+                    }
+                    OscWave::Saw => {
+                        let mut sum = 0.0_f32;
+                        let harm_count = 2 + (morph * 5.0).round() as usize;
+                        for k in 1..=harm_count {
+                            let kf = k as f32;
+                            sum += ((th + layer_shift) * kf).sin() / kf;
+                        }
+                        (sum * 0.65).clamp(-1.0, 1.0)
+                    }
+                };
+                let res_ring = (th * 5.0).sin() * detune * 0.18;
+                (base + res_ring).clamp(-1.0, 1.0)
+            }
+        }
+    };
+
+    let amp = osc_r.height * 0.36;
+    let draw_wave_trace = |cmds: &mut Vec<Command>, shift: f32, width: f32, col: Color, fill_col: Option<Color>| {
+        let mut stroke = PathData::new();
+        let mut fill = PathData::new();
+        for i in 0..=SAMPLES {
+            let t = i as f32 / SAMPLES as f32;
+            let x = osc_r.x + t * osc_r.width;
+            let y = mid_y - eval_sample(t * 2.0, shift) * amp;
+            let pt = Point::new(x, y);
+            if i == 0 {
+                stroke.move_to(pt);
+                fill.move_to(Point::new(x, mid_y));
+                fill.line_to(pt);
+            } else {
+                stroke.line_to(pt);
+                fill.line_to(pt);
+            }
+        }
+        if let Some(fc) = fill_col {
+            fill.line_to(Point::new(osc_r.right(), mid_y));
+            fill.close();
+            cmds.push(Command::Path {
+                path: Arc::new(fill),
+                fill: Some(fc),
+                stroke: None,
+            });
+        }
+        let mut st = StrokeStyle::new(width, col);
+        st.cap = LineCapStyle::Round;
+        st.join = LineJoinStyle::Round;
+        cmds.push(Command::Path {
+            path: Arc::new(stroke),
+            fill: None,
+            stroke: Some(st),
+        });
+    };
+
+    let ghost_shift = 0.28 + detune * 0.75;
+    draw_wave_trace(ctx.cmds, -ghost_shift, 1.0, accent.with_alpha(0.28), None);
+    draw_wave_trace(ctx.cmds, ghost_shift, 1.0, accent.with_alpha(0.28), None);
+    draw_wave_trace(ctx.cmds, 0.0, 1.65, accent, Some(accent.with_alpha(0.16)));
+
+    let osc_tag = match dev.kind {
+        DeviceKindVm::WavetableSynth => "WT",
+        DeviceKindVm::FmSynth | DeviceKindVm::AudioRateFm => "FM",
+        DeviceKindVm::ModMatrixVoice => "MOD",
+        _ => "OSC",
+    };
+    ctx.text.draw_label(
+        osc_tag,
+        &type_scale::CAPTION_10,
+        Rect::new(osc_r.x, osc_r.y - 1.0, 32.0, 12.0),
+        TextAlign::Start,
+        pal.muted,
+        ctx.cmds,
+    );
+
+    // ADSR Envelope plot on the right half
+    let a = find_param_norm(dev, &["attack"], 0.16);
+    let d = find_param_norm(dev, &["decay"], 0.45);
+    let s = find_param_norm(dev, &["sustain"], 0.68);
+    let rel = find_param_norm(dev, &["release"], 0.42);
+
+    let plot_top = env_r.y + 11.0;
+    let plot_bot = env_r.bottom() - 2.0;
+    let plot_h = (plot_bot - plot_top).max(8.0);
+    let w = env_r.width;
+    let p0 = Point::new(env_r.x, plot_bot);
+    let p_a = Point::new(env_r.x + (0.04 + a * 0.28) * w, plot_top);
+    let sus_y = plot_bot - s * plot_h;
+    let p_d = Point::new(p_a.x + (0.08 + d * 0.26) * w, sus_y);
+    let p_s = Point::new(env_r.x + (0.68 - rel * 0.10) * w, sus_y);
+    let p_r = Point::new((p_s.x + (0.10 + rel * 0.28) * w).min(env_r.right()), plot_bot);
+
+    let mut env_fill = PathData::new();
+    env_fill.move_to(p0);
+    env_fill.line_to(p_a);
+    env_fill.line_to(p_d);
+    env_fill.line_to(p_s);
+    env_fill.line_to(p_r);
+    env_fill.close();
+    ctx.cmds.push(Command::Path {
+        path: Arc::new(env_fill),
+        fill: Some(accent.with_alpha(0.15)),
+        stroke: None,
+    });
+
+    let mut env_stroke = PathData::new();
+    env_stroke.move_to(p0);
+    env_stroke.line_to(p_a);
+    env_stroke.line_to(p_d);
+    env_stroke.line_to(p_s);
+    env_stroke.line_to(p_r);
+    let mut est = StrokeStyle::new(1.5, accent);
+    est.cap = LineCapStyle::Round;
+    est.join = LineJoinStyle::Round;
+    ctx.cmds.push(Command::Path {
+        path: Arc::new(env_stroke),
+        fill: None,
+        stroke: Some(est),
+    });
+
+    for pt in [p_a, p_d, p_s] {
+        ctx.cmds.push(Command::Circle {
+            center: pt,
+            radius: 2.3,
+            color: pal.raised,
+        });
+        ctx.cmds.push(Command::Arc {
+            center: pt,
+            radius: 2.3,
+            start: 0.0,
+            sweep: TAU,
+            width: 1.25,
+            color: accent,
+        });
+    }
+
+    ctx.text.draw_label(
+        "ADSR",
+        &type_scale::CAPTION_10,
+        Rect::new(env_r.x, env_r.y - 1.0, env_r.width, 12.0),
+        TextAlign::End,
+        pal.muted,
+        ctx.cmds,
+    );
+
+    ctx.cmds.push(Command::PopClip);
 }
 
 fn paint_factory_eq_body(
@@ -2162,54 +2394,319 @@ fn paint_factory_eq_body(
         .or_else(|| dev.params.get(1))
         .map_or(0.25, |p| p.value);
     let mut spec = EqCurveSpec::new(dev.filter_mode, cutoff, reso, accent);
-    spec.show_freq_grid = false;
+    spec.show_freq_grid = well_r.height >= 52.0 && well_r.width >= 96.0;
     let _node = paint_interactive_eq_curve(ctx, dev, well_r, &spec, accent, input);
 }
 
-fn paint_factory_summary_body(
+fn paint_time_scope_viewport(
     ctx: &mut PaintCtx<'_>,
     r: Rect,
     dev: &DeviceVm,
     clean_subtitle: &str,
-    category: &str,
-    hint: &str,
     accent: Color,
 ) {
-    if r.height < 110.0 {
+    let Some(well_r) = device_viewport_rect(r, &dev.kind) else {
         return;
-    }
+    };
     let pal = ctx.palette;
-    let pad = if r.width < 48.0 { 4.0 } else { 8.0 };
-    let well_w = (r.width - pad * 2.0).max(0.0);
-    if well_w < 8.0 {
-        return;
-    }
-    let well_r = Rect::new(r.x + pad, r.y + 30.0, well_w, 36.0);
-    draw_well(well_r, radius::CONTROL, None, pal, ctx.cmds);
+    draw_well_crafted(well_r, radius::CONTROL, None, pal, ctx.craft, ctx.cmds);
     if well_r.width < 28.0 {
         return;
     }
-    let inner_w = well_r.width - 14.0;
+    ctx.cmds.push(Command::PushRoundedClip {
+        rect: well_r,
+        radius: radius::CONTROL,
+    });
+
+    let plot = Rect::new(
+        well_r.x + 6.0,
+        well_r.y + 14.0,
+        (well_r.width - 12.0).max(8.0),
+        (well_r.height - 19.0).max(8.0),
+    );
+
+    match dev.kind {
+        DeviceKindVm::Chorus => {
+            let rate = find_param_norm(dev, &["rate_hz", "rate"], 0.45);
+            let depth = find_param_norm(dev, &["depth"], 0.5);
+            let width = find_param_norm(dev, &["width"], 0.8);
+            let mix = find_param_norm(dev, &["mix", "dry_wet"], 0.5);
+            let cy = plot.center().y;
+            ctx.cmds.push(Command::Line {
+                from: Point::new(plot.x, cy),
+                to: Point::new(plot.right(), cy),
+                width: 0.65,
+                color: pal.line.with_alpha(0.45),
+            });
+            let cycles = 1.5 + rate * 3.0;
+            let amp = plot.height * (0.16 + depth * 0.28);
+            let phase_sep = 0.4 + width * 1.8;
+            for (shift, col, w) in [
+                (0.0_f32, accent, 1.6),
+                (phase_sep, pal.select.with_alpha(0.78), 1.35),
+            ] {
+                let mut path = PathData::new();
+                for i in 0..=48 {
+                    let t = i as f32 / 48.0;
+                    let x = plot.x + t * plot.width;
+                    let y = cy - (t * cycles * TAU + shift).sin() * amp;
+                    let pt = Point::new(x, y);
+                    if i == 0 {
+                        path.move_to(pt);
+                    } else {
+                        path.line_to(pt);
+                    }
+                }
+                let mut st = StrokeStyle::new(w, col);
+                st.cap = LineCapStyle::Round;
+                ctx.cmds.push(Command::Path {
+                    path: Arc::new(path),
+                    fill: None,
+                    stroke: Some(st),
+                });
+            }
+            ctx.text.draw_label(
+                &format!("Chorus · Mix {:.0}%", mix * 100.0),
+                &type_scale::CAPTION_10,
+                Rect::new(well_r.x + 6.0, well_r.y + 2.0, well_r.width - 12.0, 12.0),
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+        }
+        DeviceKindVm::Reverb => {
+            let decay = find_param_norm(dev, &["decay", "time"], 0.55);
+            let damp = find_param_norm(dev, &["damp", "damping", "tone"], 0.4);
+            let mix = find_param_norm(dev, &["mix", "dry_wet"], 0.4);
+            let bot = plot.bottom();
+            ctx.cmds.push(Command::Line {
+                from: Point::new(plot.x, bot),
+                to: Point::new(plot.right(), bot),
+                width: 0.75,
+                color: pal.line.with_alpha(0.5),
+            });
+            let mut env_fill = PathData::new();
+            let mut env_stroke = PathData::new();
+            env_fill.move_to(Point::new(plot.x, bot));
+            let k_decay = 1.4 + (1.0 - decay) * 3.8;
+            for i in 0..=44 {
+                let t = i as f32 / 44.0;
+                let x = plot.x + t * plot.width;
+                let env = (-t * k_decay).exp();
+                let shimmer = 1.0 - damp * 0.3 * t + 0.08 * (t * 26.0).sin().abs() * env;
+                let h = (env * shimmer * plot.height * 0.88).clamp(1.0, plot.height);
+                let pt = Point::new(x, bot - h);
+                if i == 0 {
+                    env_stroke.move_to(pt);
+                } else {
+                    env_stroke.line_to(pt);
+                }
+                env_fill.line_to(pt);
+            }
+            env_fill.line_to(Point::new(plot.right(), bot));
+            env_fill.close();
+            ctx.cmds.push(Command::Path {
+                path: Arc::new(env_fill),
+                fill: Some(accent.with_alpha(0.18)),
+                stroke: None,
+            });
+            let mut st = StrokeStyle::new(1.5, accent);
+            st.cap = LineCapStyle::Round;
+            ctx.cmds.push(Command::Path {
+                path: Arc::new(env_stroke),
+                fill: None,
+                stroke: Some(st),
+            });
+            for er in 0..5 {
+                let tx = plot.x + (0.04 + er as f32 * 0.055) * plot.width;
+                let th = plot.height * (0.85 - er as f32 * 0.12);
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(tx, bot),
+                    to: Point::new(tx, bot - th),
+                    width: 1.5,
+                    color: accent.with_alpha(0.7),
+                });
+            }
+            ctx.text.draw_label(
+                &format!("Reverb · Mix {:.0}%", mix * 100.0),
+                &type_scale::CAPTION_10,
+                Rect::new(well_r.x + 6.0, well_r.y + 2.0, well_r.width - 12.0, 12.0),
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+        }
+        _ => {
+            let delay_n = find_param_norm(dev, &["delay", "time"], 0.35);
+            let fdbk_n = find_param_norm(dev, &["feedback", "gain", "fdbk"], 0.55);
+            let mix_n = find_param_norm(dev, &["mix", "dry_wet", "wet"], 0.5);
+            let bot = plot.bottom();
+            ctx.cmds.push(Command::Line {
+                from: Point::new(plot.x, bot),
+                to: Point::new(plot.right(), bot),
+                width: 0.75,
+                color: pal.line.with_alpha(0.5),
+            });
+            // Dry reference impulse
+            ctx.cmds.push(Command::Rect {
+                rect: Rect::new(plot.x + 2.0, bot - plot.height * 0.85, 3.0, plot.height * 0.85),
+                radius: 1.5,
+                color: pal.muted.with_alpha(0.55),
+            });
+            let step_x = (0.07 + delay_n * 0.12) * plot.width;
+            let bar_w = (plot.width * 0.032).clamp(3.0, 6.0);
+            for tap in 1..=7 {
+                let tx = plot.x + 4.0 + tap as f32 * step_x;
+                if tx + bar_w > plot.right() {
+                    break;
+                }
+                let amp = (fdbk_n.clamp(0.15, 0.94)).powi(tap) * (0.4 + mix_n * 0.6);
+                let bh = (amp * plot.height * 0.88).clamp(2.0, plot.height);
+                ctx.cmds.push(Command::Rect {
+                    rect: Rect::new(tx, bot - bh, bar_w, bh),
+                    radius: 1.5,
+                    color: accent.with_alpha((0.92 - tap as f32 * 0.08).max(0.28)),
+                });
+            }
+            let hdr = if clean_subtitle.is_empty() {
+                format!("Echo · Fdbk {:.0}% · Mix {:.0}%", fdbk_n * 100.0, mix_n * 100.0)
+            } else {
+                clean_subtitle.to_owned()
+            };
+            ctx.text.draw_label(
+                &hdr,
+                &type_scale::CAPTION_10,
+                Rect::new(well_r.x + 6.0, well_r.y + 2.0, well_r.width - 12.0, 12.0),
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+        }
+    }
+
+    ctx.cmds.push(Command::PopClip);
+}
+
+fn paint_drum_pads_viewport(
+    ctx: &mut PaintCtx<'_>,
+    r: Rect,
+    dev: &DeviceVm,
+    accent: Color,
+) {
+    let Some(well_r) = device_viewport_rect(r, &dev.kind) else {
+        return;
+    };
+    let pal = ctx.palette;
+    draw_well_crafted(well_r, radius::CONTROL, None, pal, ctx.craft, ctx.cmds);
+    if well_r.width < 36.0 || well_r.height < 28.0 {
+        return;
+    }
+    ctx.cmds.push(Command::PushRoundedClip {
+        rect: well_r,
+        radius: radius::CONTROL,
+    });
+    let cols = 4_usize;
+    let rows = if well_r.height >= 56.0 { 2_usize } else { 1_usize };
+    let pad = 6.0;
+    let gap = 4.0;
+    let pw = ((well_r.width - pad * 2.0 - gap * (cols - 1) as f32) / cols as f32).max(4.0);
+    let ph = ((well_r.height - pad * 2.0 - gap * (rows.saturating_sub(1)) as f32) / rows as f32)
+        .max(4.0);
+    for row in 0..rows {
+        for col in 0..cols {
+            let idx = row * cols + col;
+            let pr = Rect::new(
+                well_r.x + pad + col as f32 * (pw + gap),
+                well_r.y + pad + row as f32 * (ph + gap),
+                pw,
+                ph,
+            );
+            let lit = idx == 0 || idx == 2 || idx == 5;
+            ctx.cmds.push(Command::RoundedRect {
+                rect: pr,
+                radii: [radius::CHIP; 4],
+                fill: if lit && dev.enabled {
+                    accent.with_alpha(0.22)
+                } else {
+                    pal.raised
+                },
+                border_width: 0.75,
+                border_color: if lit && dev.enabled {
+                    accent.with_alpha(0.7)
+                } else {
+                    pal.line
+                },
+            });
+        }
+    }
+    ctx.cmds.push(Command::PopClip);
+}
+
+fn paint_gain_meter_viewport(
+    ctx: &mut PaintCtx<'_>,
+    r: Rect,
+    dev: &DeviceVm,
+    accent: Color,
+) {
+    let Some(well_r) = device_viewport_rect(r, &dev.kind) else {
+        return;
+    };
+    let pal = ctx.palette;
+    draw_well_crafted(well_r, radius::CONTROL, None, pal, ctx.craft, ctx.cmds);
+    if well_r.width < 32.0 {
+        return;
+    }
+    ctx.cmds.push(Command::PushRoundedClip {
+        rect: well_r,
+        radius: radius::CONTROL,
+    });
+    let gain_n = find_param_norm(dev, &["gain", "level", "trim"], 0.5);
+    let readout = dev
+        .params
+        .first()
+        .map_or_else(|| "0.0 dB".to_owned(), |p| p.readout.clone());
     ctx.text.draw_label(
-        category,
+        &format!("Gain · {readout}"),
         &type_scale::CAPTION_10,
-        Rect::new(well_r.x + 7.0, well_r.y + 2.0, inner_w * 0.55, 16.0),
+        Rect::new(well_r.x + 8.0, well_r.y + 4.0, well_r.width - 16.0, 14.0),
         TextAlign::Start,
-        if dev.enabled { pal.sub } else { pal.muted },
+        pal.sub,
         ctx.cmds,
     );
-    ctx.text.draw_label(
-        if clean_subtitle.is_empty() {
-            hint
-        } else {
-            clean_subtitle
-        },
-        &type_scale::MONO_10_5,
-        Rect::new(well_r.x + 7.0, well_r.y + 16.0, inner_w, 16.0),
-        TextAlign::Start,
-        accent,
-        ctx.cmds,
+    let track = Rect::new(
+        well_r.x + 8.0,
+        well_r.center().y + 2.0,
+        (well_r.width - 16.0).max(8.0),
+        8.0,
     );
+    ctx.cmds.push(Command::RoundedRect {
+        rect: track,
+        radii: [4.0; 4],
+        fill: pal.sheet_2,
+        border_width: 0.75,
+        border_color: pal.line,
+    });
+    let mid_x = track.center().x;
+    let val_x = track.x + gain_n * track.width;
+    let (fx, fw) = if val_x >= mid_x {
+        (mid_x, (val_x - mid_x).max(2.0))
+    } else {
+        (val_x, (mid_x - val_x).max(2.0))
+    };
+    ctx.cmds.push(Command::RoundedRect {
+        rect: Rect::new(fx, track.y + 1.0, fw, track.height - 2.0),
+        radii: [3.0; 4],
+        fill: accent,
+        border_width: 0.0,
+        border_color: Color::TRANSPARENT,
+    });
+    ctx.cmds.push(Command::Line {
+        from: Point::new(mid_x, track.y - 2.0),
+        to: Point::new(mid_x, track.bottom() + 2.0),
+        width: 1.0,
+        color: pal.ink.with_alpha(0.6),
+    });
+    ctx.cmds.push(Command::PopClip);
 }
 
 fn paint_tilt_body(
@@ -2340,6 +2837,8 @@ mod tests {
             ],
             presets: Vec::new(),
             active_param_page: 0,
+            surface: None,
+            show_all_params: false,
         };
         let eq_dev = DeviceVm {
             id: 56,
@@ -2366,6 +2865,8 @@ mod tests {
             }],
             presets: Vec::new(),
             active_param_page: 0,
+            surface: None,
+            show_all_params: false,
         };
 
         let mut vm = StudioViewModel::empty(Some("Comp + EQ"));

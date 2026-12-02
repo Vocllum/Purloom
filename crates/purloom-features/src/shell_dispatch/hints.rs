@@ -747,6 +747,20 @@ pub(crate) fn resolve_context_hint(
                     .modifiers("Click Toggle Bypass"),
             );
         }
+        if id == device_dock::ID_DEV_ALL_PARAMS_BASE.child(dev.id) {
+            return Some(
+                DiaContextHint::new(format!("{sel_tr_name} / {}", dev.name), "参数视图切换")
+                    .value(if dev.show_all_params { "全部参数" } else { "精选面板" })
+                    .modifiers("Click Toggle All Params"),
+            );
+        }
+        if id == device_dock::ID_DEV_GRAPH_TOGGLE_BASE.child(dev.id) {
+            return Some(
+                DiaContextHint::new(format!("{sel_tr_name} / {}", dev.name), "模块连线图 (D04/D17)")
+                    .value("Surface ↔ Module Graph")
+                    .modifiers("Click Open Modular Graph"),
+            );
+        }
         if id == device_dock::ID_EQ_CURVE_BASE.child(dev.id)
             || (0..16_u64).any(|b| id == device_dock::ID_EQ_NODE_BASE.child(dev.id * 16 + b))
         {
@@ -805,6 +819,15 @@ pub(crate) fn resolve_context_hint(
                 }
                 return Some(hint);
             }
+        }
+    }
+    for slot_pos in 0..=vm.devices.len() {
+        if id == device_dock::ID_DEV_CHAIN_INSERT_BASE.child(slot_pos as u64) {
+            return Some(
+                DiaContextHint::new(sel_tr_name.to_owned(), "在此位置插入设备")
+                    .value(format!("槽位 #{}", slot_pos + 1))
+                    .modifiers("Click Insert Device"),
+            );
         }
     }
 

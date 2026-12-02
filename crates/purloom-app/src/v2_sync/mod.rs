@@ -212,11 +212,12 @@ pub fn sync_from_studio(
         reconcile_selection(studio, vm, &mut next, gen_changed);
         next.reproject_selection(studio.project());
 
-        // Preserve per-device active parameter page across edits on the same project.
+        // Preserve per-device active parameter page and expanded toggle across edits on the same project.
         if !gen_changed {
             for dev in &mut next.devices {
                 if let Some(prev_dev) = vm.devices.iter().find(|d| d.id == dev.id) {
                     dev.active_param_page = prev_dev.active_param_page;
+                    dev.show_all_params = prev_dev.show_all_params;
                 }
             }
         }
@@ -334,10 +335,10 @@ pub(crate) fn reproject_and_enrich(
     } else {
         BTreeSet::new()
     };
-    let prev_pages: BTreeMap<u64, usize> = if same_track {
+    let prev_device_ui: BTreeMap<u64, (usize, bool)> = if same_track {
         vm.devices
             .iter()
-            .map(|d| (d.id, d.active_param_page))
+            .map(|d| (d.id, (d.active_param_page, d.show_all_params)))
             .collect()
     } else {
         BTreeMap::new()
@@ -345,8 +346,9 @@ pub(crate) fn reproject_and_enrich(
 
     vm.reproject_selection(studio.project());
     for dev in &mut vm.devices {
-        if let Some(&page) = prev_pages.get(&dev.id) {
+        if let Some(&(page, show_all)) = prev_device_ui.get(&dev.id) {
             dev.active_param_page = page;
+            dev.show_all_params = show_all;
         }
     }
     if !selected_note_ids.is_empty() {

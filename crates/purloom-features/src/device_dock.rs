@@ -40,6 +40,8 @@ pub const ID_DEV_PARAM_BASE: WidgetId = WidgetId::named("dock.dev.param");
 pub const ID_DEV_PRESET_BASE: WidgetId = WidgetId::named("dock.dev.preset");
 pub const ID_DEV_MOD_TOGGLE_BASE: WidgetId = WidgetId::named("dock.dev.mod_toggle");
 pub const ID_DEV_GRAPH_TOGGLE_BASE: WidgetId = WidgetId::named("dock.dev.graph_toggle");
+pub const ID_DEV_ALL_PARAMS_BASE: WidgetId = WidgetId::named("dock.dev.all_params");
+pub const ID_DEV_CHAIN_INSERT_BASE: WidgetId = WidgetId::named("dock.dev.chain_insert");
 pub const ID_MOD_DOCK_TOGGLE: WidgetId = WidgetId::named("dock.mod.header_toggle");
 pub const ID_MOD_ADD_BTN_BASE: WidgetId = WidgetId::named("dock.mod.add");
 pub const ID_MOD_CHIP_BASE: WidgetId = WidgetId::named("dock.mod.chip");
@@ -431,9 +433,11 @@ pub struct DeviceCardLayout {
     pub rect: Rect,
     pub bypass_dot: Rect,
     pub preset_rect: Rect,
+    pub all_params_rect: Rect,
     pub mod_toggle_rect: Rect,
     pub graph_toggle_rect: Rect,
     pub mod_strip: Option<ModStripLayout>,
+    pub viewport_rect: Option<Rect>,
     pub knob_rects: Vec<(u64, Rect)>,
     pub mode_rects: Vec<(u8, Rect)>,
     pub eq_curve_rect: Option<Rect>,
@@ -500,10 +504,66 @@ pub struct DockLayout {
     pub collapsed_add_btn: Rect,
     pub body: Rect,
     pub cards: Vec<DeviceCardLayout>,
+    pub chain_insert_slots: Vec<(usize, Rect)>,
     pub modular_graph: Option<crate::modular_graph::ModularGraphLayout>,
     pub mixer: Option<MixerLayout>,
     pub mixer_toggles: [Rect; 3],
     pub clip_editor: Option<ClipDockLayout>,
+}
+
+pub(crate) fn displayed_param_ids(dev: &DeviceVm) -> Vec<u64> {
+    if !dev.show_all_params {
+        if let Some(surface) = &dev.surface {
+            let ids: Vec<u64> = surface
+                .controls
+                .iter()
+                .filter_map(|ctrl| {
+                    ctrl.target_param_id.or_else(|| {
+                        ctrl.target_param_key.as_ref().and_then(|key| {
+                            dev.params
+                                .iter()
+                                .find(|p| &p.key == key)
+                                .or_else(|| {
+                                    dev.params
+                                        .iter()
+                                        .find(|p| p.key.rsplit('.').next() == Some(key.as_str()))
+                                })
+                                .map(|p| p.id)
+                        })
+                    })
+                })
+                .collect();
+            if !ids.is_empty() {
+                return ids;
+            }
+        }
+    }
+    dev.params.iter().map(|p| p.id).collect()
+}
+
+pub(crate) fn has_hidden_surface_params(dev: &DeviceVm) -> bool {
+    let Some(surface) = &dev.surface else {
+        return false;
+    };
+    let curated_count = surface
+        .controls
+        .iter()
+        .filter(|c| c.target_param_id.is_some() || c.target_param_key.is_some())
+        .count();
+    curated_count > 0 && dev.params.len() > curated_count
+}
+
+pub(crate) fn card_header_right_bound(card: &DeviceCardLayout) -> f32 {
+    [
+        card.preset_rect,
+        card.all_params_rect,
+        card.graph_toggle_rect,
+        card.mod_toggle_rect,
+    ]
+    .iter()
+    .filter(|r| r.width > 0.0)
+    .map(|r| r.x)
+    .fold(card.rect.right(), f32::min)
 }
 
 fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> {
@@ -677,12 +737,12 @@ fn layout_mod_strip(
             break;
         }
         let has_targets = !slot.targets.is_empty();
-        let ideal_w: f32 = if has_targets { 96.0 } else { 72.0 };
+        let ideal_w: f32 = if has_targets { 86.0 } else { 64.0 };
         let cw = ideal_w.min(rem);
         let chip_rect = Rect::new(cx, strip_rect.y + 3.0, cw, 20.0);
         let remove_btn = Rect::new(chip_rect.right() - 15.0, chip_rect.y + 3.0, 13.0, 14.0);
         let map_btn = Rect::new(remove_btn.x - 17.0, chip_rect.y + 2.0, 15.0, 16.0);
-        let depth_rect = if has_targets && cw >= 78.0 {
+        let depth_rect = if has_targets && cw >= 74.0 {
             Rect::new(map_btn.x - 28.0, chip_rect.y + 2.0, 26.0, 16.0)
         } else {
             Rect::ZERO
@@ -764,6 +824,7 @@ pub fn layout_dock_with_state(
             collapsed_add_btn: Rect::ZERO,
             body,
             cards: Vec::new(),
+            chain_insert_slots: Vec::new(),
             modular_graph: None,
             mixer: Some(layout_mixer(body, vm)),
             mixer_toggles,
@@ -780,6 +841,7 @@ pub fn layout_dock_with_state(
             collapsed_add_btn: Rect::ZERO,
             body,
             cards: Vec::new(),
+            chain_insert_slots: Vec::new(),
             modular_graph: None,
             mixer: None,
             mixer_toggles: [Rect::ZERO; 3],
@@ -797,6 +859,7 @@ pub fn layout_dock_with_state(
                 collapsed_add_btn: Rect::ZERO,
                 body,
                 cards: Vec::new(),
+                chain_insert_slots: Vec::new(),
                 modular_graph: Some(crate::modular_graph::layout_modular_graph(body, graph)),
                 mixer: None,
                 mixer_toggles: [Rect::ZERO; 3],
@@ -811,26 +874,39 @@ pub fn layout_dock_with_state(
         Rect::ZERO
     };
 
-    let gap = 8.0;
-    let avail = (body.width - gap * (vm.devices.len().saturating_sub(1)) as f32).max(0.0);
+    let show_chain_slots = body.width >= 120.0 && body.height >= 40.0;
+    let between_step = if show_chain_slots { 18.0 } else { 8.0 };
+    let trailing_reserve = if show_chain_slots && !vm.devices.is_empty() {
+        24.0
+    } else {
+        0.0
+    };
+    let between_count = vm.devices.len().saturating_sub(1);
+    let avail = (body.width - between_step * between_count as f32 - trailing_reserve).max(0.0);
     let raw_weights: Vec<f32> = vm
         .devices
         .iter()
         .map(|d| {
+            let vis_count = displayed_param_ids(d).len();
             let extra = match d.kind {
                 DeviceKindVm::Ladder24 => 0.8,
                 DeviceKindVm::ParallelRack => 2.0,
-                _ if d.params.len() <= 3 && vm.device_graph(d.id).is_some() => 0.7,
+                _ if vis_count <= 3 && vm.device_graph(d.id).is_some() => 0.7,
                 _ => 0.0,
             };
-            (d.params.len().clamp(2, 6) as f32)
-                + if d.params.len() > 4 { 1.5 } else { 0.0 }
-                + extra
+            (vis_count.clamp(2, 6) as f32) + if vis_count > 4 { 1.2 } else { 0.0 } + extra
         })
         .collect();
     let total_w: f32 = raw_weights.iter().sum::<f32>().max(1.0);
     let mut x = body.x;
     let mut cards_out = Vec::with_capacity(vm.devices.len());
+    let mut chain_insert_slots = Vec::new();
+    if vm.devices.is_empty() && show_chain_slots {
+        chain_insert_slots.push((
+            0usize,
+            Rect::new(body.x + 8.0, body.center().y - 13.0, 26.0, 26.0),
+        ));
+    }
     for (idx, dev) in vm.devices.iter().enumerate() {
         let share = avail * (raw_weights[idx] / total_w);
         let w = if vm.devices.len() <= 2 {
@@ -865,36 +941,60 @@ pub fn layout_dock_with_state(
             Rect::ZERO
         };
         let has_suite_graph = vm.device_graph(dev.id).is_some();
-        let graph_toggle_rect = if has_suite_graph && card_r.width >= 155.0 && card_r.height >= 30.0 {
+        let graph_toggle_rect = if has_suite_graph && card_r.width >= 110.0 && card_r.height >= 30.0 {
             let right_edge = if mod_toggle_rect.width > 0.0 {
                 mod_toggle_rect.x - 4.0
             } else {
                 card_r.right() - 6.0
             };
-            Rect::new((right_edge - 48.0).max(card_r.x + 30.0), card_r.y + 7.0, 48.0, 18.0)
+            let gw = if card_r.width >= 198.0 { 56.0 } else { 26.0 };
+            if right_edge - gw >= card_r.x + 36.0 {
+                Rect::new(right_edge - gw, card_r.y + 7.0, gw, 18.0)
+            } else {
+                Rect::ZERO
+            }
+        } else {
+            Rect::ZERO
+        };
+        let all_params_rect = if has_hidden_surface_params(dev)
+            && card_r.width >= 135.0
+            && card_r.height >= 30.0
+        {
+            let right_edge = [mod_toggle_rect, graph_toggle_rect]
+                .iter()
+                .filter(|r| r.width > 0.0)
+                .map(|r| r.x - 4.0)
+                .fold(card_r.right() - 6.0, f32::min);
+            let aw = 40.0;
+            if right_edge - aw >= card_r.x + 56.0 {
+                Rect::new(right_edge - aw, card_r.y + 7.0, aw, 18.0)
+            } else {
+                Rect::ZERO
+            }
         } else {
             Rect::ZERO
         };
         let preset_rect = if card_r.width >= 90.0 {
-            let min_px = if graph_toggle_rect.width > 0.0 {
-                (card_r.x + card_r.width * 0.44).max(card_r.x + 96.0)
+            let right_lim = [mod_toggle_rect, graph_toggle_rect, all_params_rect]
+                .iter()
+                .filter(|r| r.width > 0.0)
+                .map(|r| r.x - 4.0)
+                .fold(card_r.right() - 6.0, f32::min);
+            let has_extra_btns = graph_toggle_rect.width > 0.0 || all_params_rect.width > 0.0;
+            let min_px = if all_params_rect.width > 0.0 {
+                (card_r.x + card_r.width * 0.44).max(card_r.x + 114.0)
+            } else if has_extra_btns {
+                (card_r.x + card_r.width * 0.42).max(card_r.x + 86.0)
             } else {
                 card_r.center().x + SMALL_TARGET_SLOP + 2.0
             };
-            let px = if graph_toggle_rect.width > 0.0 {
-                (graph_toggle_rect.x - 44.0).max(min_px)
+            let px = if has_extra_btns {
+                (right_lim - 56.0).max(min_px)
             } else {
                 (card_r.x + card_r.width * 0.58).max(min_px)
             };
-            let right_lim = if graph_toggle_rect.width > 0.0 {
-                graph_toggle_rect.x - 4.0
-            } else if mod_toggle_rect.width > 0.0 {
-                mod_toggle_rect.x - 4.0
-            } else {
-                card_r.right() - 6.0
-            };
             let pw = (right_lim - px).max(0.0);
-            if pw >= 16.0 {
+            if pw >= 22.0 {
                 Rect::new(px, card_r.y + 5.0, pw, 22.0)
             } else {
                 Rect::ZERO
@@ -902,9 +1002,12 @@ pub fn layout_dock_with_state(
         } else {
             Rect::ZERO
         };
+
+        let viewport_rect = cards::device_viewport_rect(card_r, &dev.kind);
         let mut knob_rects = Vec::new();
         let mut mode_rects = Vec::new();
         let is_poly_synth = dev.kind == DeviceKindVm::PolySynth;
+        let display_ids = displayed_param_ids(dev);
 
         match &dev.kind {
             DeviceKindVm::PolySynth | DeviceKindVm::Ladder24 => {
@@ -933,11 +1036,11 @@ pub fn layout_dock_with_state(
                 let knob_h = (card_r.bottom() - knob_y - 4.0).clamp(0.0, 76.0);
                 let pad_x = if card_r.width < 48.0 { 2.0 } else { 4.0 };
                 let inner_w = (card_r.width - pad_x * 2.0).max(0.0);
-                let kw = inner_w / dev.params.len().max(1) as f32;
+                let kw = inner_w / display_ids.len().max(1) as f32;
                 if inner_w >= 8.0 && knob_h >= 12.0 && kw >= 2.0 {
-                    for (pi, p) in dev.params.iter().enumerate() {
+                    for (pi, &pid) in display_ids.iter().enumerate() {
                         knob_rects.push((
-                            p.id,
+                            pid,
                             Rect::new(card_r.x + pad_x + pi as f32 * kw, knob_y, kw, knob_h),
                         ));
                     }
@@ -945,18 +1048,65 @@ pub fn layout_dock_with_state(
             }
             DeviceKindVm::ParallelRack => {
                 let (macro_x, macro_w, _, _) = parallel_columns(card_r);
-                let cell_w = macro_w * 0.5;
-                let row_gap = 10.0;
-                let avail_h = (card_r.height - 52.0 - row_gap).max(0.0);
-                let cell_h = (avail_h * 0.5).min(66.0);
-                if cell_h >= 12.0 && cell_w >= 8.0 {
-                    for (pi, p) in dev.params.iter().take(4).enumerate() {
-                        let row = (pi / 2) as f32;
-                        let ky = card_r.y + 44.0 + row * (cell_h + row_gap);
-                        if ky + cell_h <= card_r.bottom() + 0.01 {
+                if !dev.show_all_params {
+                    let cell_w = macro_w * 0.5;
+                    let row_gap = 10.0;
+                    let avail_h = (card_r.height - 52.0 - row_gap).max(0.0);
+                    let cell_h = (avail_h * 0.5).min(66.0);
+                    if cell_h >= 12.0 && cell_w >= 8.0 {
+                        for (pi, &pid) in display_ids.iter().take(4).enumerate() {
+                            let row = (pi / 2) as f32;
+                            let ky = card_r.y + 44.0 + row * (cell_h + row_gap);
+                            if ky + cell_h <= card_r.bottom() + 0.01 {
+                                knob_rects.push((
+                                    pid,
+                                    Rect::new(
+                                        macro_x + (pi % 2) as f32 * cell_w,
+                                        ky,
+                                        cell_w,
+                                        cell_h,
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                } else if !display_ids.is_empty() && macro_w >= 8.0 {
+                    let count = display_ids.len();
+                    let top_y = card_r.y + 44.0;
+                    let inner_h = (card_r.bottom() - top_y - 4.0).max(0.0);
+                    let max_cols = if count > 12 {
+                        ((macro_w / 18.0).floor() as usize).clamp(2, 6)
+                    } else {
+                        ((macro_w / 24.0).floor() as usize).clamp(2, 4)
+                    };
+                    let cols = if count <= 4 {
+                        2.min(count)
+                    } else {
+                        max_cols.min(count)
+                    };
+                    let rows = count.div_ceil(cols).max(1);
+                    let row_gap = if rows > 4 {
+                        0.0
+                    } else if inner_h < 40.0 || rows > 2 {
+                        2.0
+                    } else {
+                        8.0
+                    };
+                    let avail_h = (inner_h - row_gap * rows.saturating_sub(1) as f32).max(0.0);
+                    let cell_h = (avail_h / rows as f32).min(66.0);
+                    let cell_w = macro_w / cols as f32;
+                    if cell_h >= 1.0 && cell_w >= 2.0 {
+                        for (pi, &pid) in display_ids.iter().enumerate() {
+                            let row = (pi / cols) as f32;
+                            let col = (pi % cols) as f32;
                             knob_rects.push((
-                                p.id,
-                                Rect::new(macro_x + (pi % 2) as f32 * cell_w, ky, cell_w, cell_h),
+                                pid,
+                                Rect::new(
+                                    macro_x + col * cell_w,
+                                    top_y + row * (cell_h + row_gap),
+                                    cell_w,
+                                    cell_h,
+                                ),
                             ));
                         }
                     }
@@ -978,11 +1128,11 @@ pub fn layout_dock_with_state(
                 let knob_h = (card_r.bottom() - knob_y - 4.0).clamp(0.0, 76.0);
                 let pad_x = if card_r.width < 48.0 { 2.0 } else { 4.0 };
                 let inner_w = (card_r.width - pad_x * 2.0).max(0.0);
-                let kw = inner_w / dev.params.len().max(1) as f32;
+                let kw = inner_w / display_ids.len().max(1) as f32;
                 if inner_w >= 8.0 && knob_h >= 12.0 && kw >= 2.0 {
-                    for (pi, p) in dev.params.iter().enumerate() {
+                    for (pi, &pid) in display_ids.iter().enumerate() {
                         knob_rects.push((
-                            p.id,
+                            pid,
                             Rect::new(card_r.x + pad_x + pi as f32 * kw, knob_y, kw, knob_h),
                         ));
                     }
@@ -1003,29 +1153,27 @@ pub fn layout_dock_with_state(
             | DeviceKindVm::Reverb
             | DeviceKindVm::Gain
             | DeviceKindVm::Generic { .. } => {
-                let count = dev.params.len();
+                let count = display_ids.len();
                 if count > 0 {
                     let pad_x = if card_r.width < 64.0 { 4.0 } else { 8.0 };
                     let inner_w = (card_r.width - pad_x * 2.0).max(0.0);
-                    let single_row = count == 1
-                        || (count <= 4 && card_r.width >= count as f32 * 48.0 + 16.0);
-                    let knob_top_off = if card_r.height < 110.0 {
-                        30.0
-                    } else if single_row {
-                        72.0
+                    let knob_top = if let Some(vr) = viewport_rect {
+                        vr.bottom() + 6.0
                     } else {
-                        70.0
+                        card_r.y + 30.0
                     };
-                    let knob_top = card_r.y + knob_top_off;
                     let inner_h = (card_r.bottom() - knob_top - 4.0).max(0.0);
+                    let single_row = count == 1
+                        || (count <= 4 && inner_w >= count as f32 * 40.0)
+                        || (count <= 6 && inner_w >= count as f32 * 58.0 && inner_h < 108.0);
                     if inner_w >= 8.0 && inner_h >= 14.0 {
                         if single_row {
                             let kw = inner_w / count as f32;
-                            let knob_h = inner_h.min(82.0);
+                            let knob_h = inner_h.min(88.0);
                             if kw >= 2.0 {
-                                for (pi, p) in dev.params.iter().enumerate() {
+                                for (pi, &pid) in display_ids.iter().enumerate() {
                                     knob_rects.push((
-                                        p.id,
+                                        pid,
                                         Rect::new(
                                             card_r.x + pad_x + pi as f32 * kw,
                                             knob_top,
@@ -1041,7 +1189,9 @@ pub fn layout_dock_with_state(
                             } else {
                                 ((inner_w / 32.0).floor() as usize).clamp(2, 6)
                             };
-                            let cols = if count <= 8 {
+                            let cols = if count <= 6 {
+                                count.div_ceil(2).max(2)
+                            } else if count <= 8 {
                                 count.div_ceil(2).max(1)
                             } else {
                                 max_cols.min(count)
@@ -1055,14 +1205,14 @@ pub fn layout_dock_with_state(
                                 6.0
                             };
                             let avail_h = (inner_h - row_gap * rows.saturating_sub(1) as f32).max(0.0);
-                            let row_h = (avail_h / rows as f32).min(70.0);
+                            let row_h = (avail_h / rows as f32).min(72.0);
                             let kw = inner_w / cols as f32;
                             if row_h >= 1.0 && kw >= 2.0 {
-                                for (pi, p) in dev.params.iter().enumerate() {
+                                for (pi, &pid) in display_ids.iter().enumerate() {
                                     let row = (pi / cols) as f32;
                                     let col = (pi % cols) as f32;
                                     knob_rects.push((
-                                        p.id,
+                                        pid,
                                         Rect::new(
                                             card_r.x + pad_x + col * kw,
                                             knob_top + row * (row_h + row_gap),
@@ -1092,16 +1242,38 @@ pub fn layout_dock_with_state(
             rect: card_r,
             bypass_dot,
             preset_rect,
+            all_params_rect,
             mod_toggle_rect,
             graph_toggle_rect,
             mod_strip,
+            viewport_rect,
             knob_rects,
             mode_rects,
             eq_curve_rect,
             eq_node_rects,
             is_poly_synth,
         });
-        x += w + gap;
+        if show_chain_slots {
+            if idx + 1 < vm.devices.len() {
+                let slot_x = card_r.right() + 2.0;
+                if slot_x + 14.0 <= body.right() + 0.01 {
+                    chain_insert_slots.push((
+                        idx + 1,
+                        Rect::new(slot_x, body.center().y - 13.0, 14.0, 26.0),
+                    ));
+                }
+            } else {
+                let slot_x = card_r.right() + 3.0;
+                let slot_w = (body.right() - slot_x).min(19.0);
+                if slot_w >= 14.0 {
+                    chain_insert_slots.push((
+                        vm.devices.len(),
+                        Rect::new(slot_x, body.center().y - 13.0, slot_w, 26.0),
+                    ));
+                }
+            }
+        }
+        x += w + between_step;
     }
 
     DockLayout {
@@ -1112,6 +1284,7 @@ pub fn layout_dock_with_state(
         collapsed_add_btn: Rect::ZERO,
         body,
         cards: cards_out,
+        chain_insert_slots,
         modular_graph: None,
         mixer: None,
         mixer_toggles: [Rect::ZERO; 3],
@@ -1321,10 +1494,9 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
             );
         }
         let header_x = (card.bypass_dot.right() + SMALL_TARGET_SLOP).min(card.rect.right());
-        let header_right = if card.preset_rect.width > 0.0 {
-            card.preset_rect.x - SMALL_TARGET_SLOP
-        } else if card.mod_toggle_rect.width > 0.0 {
-            card.mod_toggle_rect.x - SMALL_TARGET_SLOP
+        let right_bound = card_header_right_bound(card);
+        let header_right = if right_bound < card.rect.right() {
+            right_bound - SMALL_TARGET_SLOP
         } else {
             card.rect.right()
         };
@@ -1336,6 +1508,18 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                     Sense::CLICK,
                 )
                 .layer(ZLayer::Base),
+            );
+        }
+        if card.all_params_rect.width > 0.0 {
+            hits.add(
+                HitRegion::new(
+                    ID_DEV_ALL_PARAMS_BASE.child(card.device_id),
+                    card.all_params_rect,
+                    Sense::CLICK,
+                )
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer)
+                .auto_slop(),
             );
         }
         if card.mod_toggle_rect.width > 0.0 {
@@ -1429,6 +1613,20 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                 HitRegion::new(id, mr, Sense::CLICK)
                     .layer(ZLayer::Base)
                     .cursor(CursorIcon::Pointer),
+            );
+        }
+    }
+    for &(slot_pos, slot_r) in &layout.chain_insert_slots {
+        if !slot_r.is_empty() {
+            hits.add(
+                HitRegion::new(
+                    ID_DEV_CHAIN_INSERT_BASE.child(slot_pos as u64),
+                    slot_r,
+                    Sense::CLICK,
+                )
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer)
+                .auto_slop(),
             );
         }
     }
@@ -1724,7 +1922,7 @@ pub fn paint_dock_full(
             overlay.as_deref_mut(),
         );
     } else {
-        for (idx, card) in layout.cards.iter().enumerate() {
+        for card in &layout.cards {
             if let Some(dev) = vm.devices.iter().find(|d| d.id == card.device_id) {
                 if let Some(strip) = &card.mod_strip {
                     paint_mod_strip(ctx, strip, mod_state, track_color, input);
@@ -1752,11 +1950,28 @@ pub fn paint_dock_full(
                         ov,
                     );
                 }
+                if !card.all_params_rect.is_empty() {
+                    let lbl = if dev.show_all_params { "精选" } else { "全部" };
+                    draw_pill_button(
+                        ctx,
+                        card.all_params_rect,
+                        Some(lbl),
+                        None,
+                        if dev.show_all_params {
+                            PillVariant::Tinted(track_color)
+                        } else {
+                            PillVariant::Neutral
+                        },
+                        WidgetState::from_input(ID_DEV_ALL_PARAMS_BASE.child(dev.id), input)
+                            .active(dev.show_all_params),
+                    );
+                }
                 if !card.graph_toggle_rect.is_empty() {
+                    let wide = card.graph_toggle_rect.width >= 48.0;
                     draw_pill_button(
                         ctx,
                         card.graph_toggle_rect,
-                        Some("模块图"),
+                        if wide { Some("模块图") } else { Some("图") },
                         None,
                         PillVariant::Neutral,
                         WidgetState::from_input(ID_DEV_GRAPH_TOGGLE_BASE.child(dev.id), input),
@@ -1768,14 +1983,43 @@ pub fn paint_dock_full(
                 if mod_state.mapping_slot.is_some() {
                     paint_card_mod_map_targets(ctx, card, dev, mod_state, input);
                 }
-                if idx + 1 < layout.cards.len() {
-                    draw_icon(
-                        Icon::Plus,
-                        Rect::new(card.rect.right(), card.rect.y + 10.0, 10.0, 10.0),
-                        pal.muted,
-                        ctx.cmds,
-                    );
+            }
+        }
+        for &(slot_pos, slot_r) in &layout.chain_insert_slots {
+            if !slot_r.is_empty() {
+                let wid = ID_DEV_CHAIN_INSERT_BASE.child(slot_pos as u64);
+                let state = WidgetState::from_input(wid, input);
+                let cy = slot_r.center().y;
+                if slot_pos > 0 && slot_pos < layout.cards.len() {
+                    ctx.cmds.push(Command::Line {
+                        from: Point::new(slot_r.x - 2.0, cy),
+                        to: Point::new(slot_r.right() + 2.0, cy),
+                        width: 1.0,
+                        color: pal.line.with_alpha(0.55),
+                    });
+                } else if slot_pos == layout.cards.len() && !layout.cards.is_empty() {
+                    ctx.cmds.push(Command::Line {
+                        from: Point::new(slot_r.x - 3.0, cy),
+                        to: Point::new(slot_r.x, cy),
+                        width: 1.0,
+                        color: pal.line.with_alpha(0.55),
+                    });
                 }
+                draw_well(
+                    slot_r,
+                    radius::CHIP,
+                    Some(if state.hovered { pal.raised } else { pal.sheet_2 }),
+                    pal,
+                    ctx.cmds,
+                );
+                draw_pill_button(
+                    ctx,
+                    slot_r,
+                    None,
+                    Some(Icon::Plus),
+                    PillVariant::Neutral,
+                    state,
+                );
             }
         }
     }
@@ -2723,6 +2967,8 @@ mod tests {
             ],
             presets: Vec::new(),
             active_param_page: 0,
+            surface: None,
+            show_all_params: false,
         };
         let mut vm = StudioViewModel::empty(Some("EQ Test"));
         vm.devices.push(dev.clone());
@@ -2954,6 +3200,239 @@ mod tests {
                 );
                 assert!(!cmds.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn curated_surface_limits_knobs_carves_graph_toggle_and_registers_chain_plus_slots() {
+        use crate::snapshot::{
+            DeviceGraphVm, DeviceSurfaceVm, DeviceViewportKind, SurfaceControlVm,
+            SurfaceWidgetKindVm,
+        };
+
+        let mut params = Vec::new();
+        for i in 0..18_u64 {
+            params.push(DeviceParamVm {
+                id: 90_000 + i,
+                key: if i == 0 {
+                    "morph".into()
+                } else {
+                    format!("leaf_{i}")
+                },
+                label: if i == 0 {
+                    "Morph".into()
+                } else {
+                    format!("P{i}")
+                },
+                unit: "%".into(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                value: 0.4,
+                bipolar: false,
+                mod_range: None,
+                readout: "40%".into(),
+            });
+        }
+        let controls: Vec<SurfaceControlVm> = params
+            .iter()
+            .take(6)
+            .enumerate()
+            .map(|(idx, p)| SurfaceControlVm {
+                kind: SurfaceWidgetKindVm::Knob,
+                col: (idx % 3) as u16,
+                row: (idx / 3) as u16,
+                col_span: 1,
+                row_span: 1,
+                target_param_key: Some(p.key.clone()),
+                target_param_id: Some(p.id),
+                label: p.label.clone(),
+            })
+            .collect();
+        let wt_dev = DeviceVm {
+            id: 90,
+            name: "Wavetable Synth".into(),
+            preset: "Init".into(),
+            subtitle: "Synth".into(),
+            kind: DeviceKindVm::WavetableSynth,
+            enabled: true,
+            osc_wave: OscWave::Saw,
+            filter_mode: FilterMode::LowPass24,
+            tilt_linear: true,
+            params,
+            presets: Vec::new(),
+            active_param_page: 0,
+            surface: Some(DeviceSurfaceVm {
+                columns: 3,
+                rows: 2,
+                controls,
+                viewport: DeviceViewportKind::OscillatorAdsr,
+            }),
+            show_all_params: false,
+        };
+        let eq_dev = DeviceVm {
+            id: 91,
+            name: "Peak EQ".into(),
+            preset: "Flat".into(),
+            subtitle: "1.0 kHz".into(),
+            kind: DeviceKindVm::PeakEq,
+            enabled: true,
+            osc_wave: OscWave::Sine,
+            filter_mode: FilterMode::LowPass24,
+            tilt_linear: true,
+            params: vec![DeviceParamVm {
+                id: 91_000,
+                key: "freq".into(),
+                label: "Freq".into(),
+                unit: "Hz".into(),
+                min: 20.0,
+                max: 20_000.0,
+                default: 0.5,
+                value: 0.5,
+                bipolar: false,
+                mod_range: None,
+                readout: "1.0 kHz".into(),
+            }],
+            presets: Vec::new(),
+            active_param_page: 0,
+            surface: None,
+            show_all_params: false,
+        };
+
+        let mut vm = StudioViewModel::empty(Some("Curated"));
+        vm.devices = vec![wt_dev, eq_dev];
+        vm.device_graphs.push(DeviceGraphVm {
+            owner_device_id: 90,
+            name: "Wavetable Synth".into(),
+            ..DeviceGraphVm::default()
+        });
+        vm.device_graphs.push(DeviceGraphVm {
+            owner_device_id: 91,
+            name: "Peak EQ".into(),
+            ..DeviceGraphVm::default()
+        });
+
+        let ws = Workspace::default();
+        let dock_r = Rect::new(0.0, 0.0, 480.0, 300.0);
+        let dock_l = layout_dock(dock_r, &vm, &ws);
+        assert_eq!(dock_l.cards.len(), 2);
+        assert_eq!(dock_l.cards[0].knob_rects.len(), 6);
+        assert_eq!(dock_l.cards[0].knob_rects[0].0, 90_000);
+        assert!(!dock_l.cards[0].all_params_rect.is_empty());
+        assert!(!dock_l.cards[0].graph_toggle_rect.is_empty());
+        assert!(dock_l.cards[1].all_params_rect.is_empty());
+
+        let vp_r = dock_l.cards[0]
+            .viewport_rect
+            .expect("Wavetable viewport rect");
+        assert!(
+            (64.0..=84.0).contains(&vp_r.height),
+            "expected 64..84px viewport height, got {}",
+            vp_r.height
+        );
+
+        assert_eq!(dock_l.chain_insert_slots.len(), 2);
+        assert_eq!(dock_l.chain_insert_slots[0].0, 1);
+        assert_eq!(dock_l.chain_insert_slots[1].0, 2);
+
+        let mut hits = HitStack::new();
+        register_dock_hits(&dock_l, &mut hits);
+        assert!(hits.get(ID_DEV_CHAIN_INSERT_BASE.child(1)).is_some());
+        assert!(hits.get(ID_DEV_CHAIN_INSERT_BASE.child(2)).is_some());
+        assert!(hits.get(ID_DEV_ALL_PARAMS_BASE.child(90)).is_some());
+
+        let eq_card = &dock_l.cards[1];
+        assert!(eq_card.preset_rect.is_empty());
+        assert!(!eq_card.graph_toggle_rect.is_empty());
+        let eq_hdr_hit = hits
+            .get(ID_DEV_CARD_BASE.child(91))
+            .expect("header hit for EQ card");
+        assert!(
+            !eq_hdr_hit.rect.intersects(eq_card.graph_toggle_rect),
+            "header hit {:?} must not overlap graph_toggle_rect {:?}",
+            eq_hdr_hit.rect,
+            eq_card.graph_toggle_rect
+        );
+
+        vm.devices[0].show_all_params = true;
+        let all_dock = layout_dock(dock_r, &vm, &ws);
+        assert_eq!(all_dock.cards[0].knob_rects.len(), 18);
+    }
+
+    #[test]
+    fn parallel_rack_show_all_params_exposes_all_knobs_inside_macro_column() {
+        use crate::snapshot::{
+            DeviceSurfaceVm, DeviceViewportKind, SurfaceControlVm, SurfaceWidgetKindVm,
+        };
+        let params: Vec<DeviceParamVm> = (0..8)
+            .map(|p| DeviceParamVm {
+                id: 30_000 + p,
+                key: format!("p{p}"),
+                label: format!("P{p}"),
+                unit: "%".into(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                value: 0.5,
+                bipolar: false,
+                mod_range: None,
+                readout: "50%".into(),
+            })
+            .collect();
+        let mut dev = DeviceVm {
+            id: 30,
+            name: "Parallel Rack".into(),
+            preset: "Init".into(),
+            subtitle: "2 Chains".into(),
+            kind: DeviceKindVm::ParallelRack,
+            enabled: true,
+            osc_wave: OscWave::Sine,
+            filter_mode: FilterMode::LowPass24,
+            tilt_linear: true,
+            params,
+            presets: Vec::new(),
+            active_param_page: 0,
+            surface: Some(DeviceSurfaceVm {
+                columns: 2,
+                rows: 2,
+                controls: (0..4)
+                    .map(|idx| SurfaceControlVm {
+                        kind: SurfaceWidgetKindVm::Knob,
+                        col: (idx % 2) as u16,
+                        row: (idx / 2) as u16,
+                        col_span: 1,
+                        row_span: 1,
+                        target_param_key: Some(format!("p{idx}")),
+                        target_param_id: Some(30_000 + idx),
+                        label: format!("P{idx}"),
+                    })
+                    .collect(),
+                viewport: DeviceViewportKind::Summary,
+            }),
+            show_all_params: false,
+        };
+
+        let ws = Workspace::default();
+        let dock_r = Rect::new(0.0, 0.0, 420.0, 260.0);
+        let mut vm = StudioViewModel::empty(Some("ParallelTest"));
+        vm.devices = vec![dev.clone()];
+        let curated_dock = layout_dock(dock_r, &vm, &ws);
+        assert_eq!(curated_dock.cards[0].knob_rects.len(), 4);
+
+        dev.show_all_params = true;
+        vm.devices = vec![dev];
+        let all_dock = layout_dock(dock_r, &vm, &ws);
+        let card = &all_dock.cards[0];
+        assert_eq!(card.knob_rects.len(), 8);
+        let (macro_x, macro_w, chains_x, _) = parallel_columns(card.rect);
+        for &(_, kr) in &card.knob_rects {
+            assert!(
+                kr.x >= macro_x - 0.01
+                    && kr.right() <= macro_x + macro_w + 0.01
+                    && kr.right() <= chains_x + 0.01
+                    && kr.bottom() <= card.rect.bottom() + 0.01,
+                "ParallelRack expanded knob overflowed macro column: {kr:?}"
+            );
         }
     }
 }

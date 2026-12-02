@@ -263,7 +263,12 @@ fn t4_s04_sound_design_14_factory_devices_and_mod_halos() {
     let dock_l =
         device_dock::layout_dock(regions.bottom.unwrap(), app.vm(), &app.workbench().workspace);
     for (dev, card) in app.vm().devices.iter().zip(dock_l.cards.iter()) {
-        assert_eq!(card.knob_rects.len(), dev.params.len());
+        let expected_curated = dev
+            .surface
+            .as_ref()
+            .map_or(dev.params.len(), |s| s.controls.len());
+        assert_eq!(card.knob_rects.len(), expected_curated);
+        assert!(card.knob_rects.len() <= 6 || dev.surface.is_none());
     }
 }
 

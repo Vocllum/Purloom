@@ -675,6 +675,8 @@ fn device_rack_and_browser_search_emit_actions() {
         }],
         presets: Vec::new(),
         active_param_page: 0,
+        surface: None,
+        show_all_params: false,
     });
 
     let mut wb = V2Workbench::bundled_for_tests(vm);
@@ -864,6 +866,8 @@ fn device_dock_eight_generic_devices_never_overflow_at_1280() {
             params,
             presets: Vec::new(),
             active_param_page: 0,
+            surface: None,
+            show_all_params: false,
         });
     }
 
@@ -1036,6 +1040,8 @@ fn parallel_rack_narrow_chains_5_6_8_never_panic_or_overflow_at_1280() {
                     .collect(),
                 presets: Vec::new(),
                 active_param_page: 0,
+                surface: None,
+                show_all_params: false,
             });
         }
 

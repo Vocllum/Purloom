@@ -161,6 +161,7 @@ pub(crate) enum ActivePopover {
     ExportMenu,
     AddTrackMenu,
     AddDeviceMenu,
+    AddDeviceAtSlot(usize),
     ThemeMenu,
     EngineMenu,
     DevicePresetMenu(u64),
@@ -1641,8 +1642,21 @@ fn layout_active_popover(
                 Side::Below,
             )
         }
-        ActivePopover::AddDeviceMenu => {
-            let anchor = insp_l.as_ref().map(|i| i.add_device)?;
+        ActivePopover::AddDeviceMenu | ActivePopover::AddDeviceAtSlot(_) => {
+            let (anchor, side) = match popover {
+                ActivePopover::AddDeviceAtSlot(slot_pos) => {
+                    let slot_anchor = dock_l
+                        .as_ref()
+                        .and_then(|dl| {
+                            dl.chain_insert_slots
+                                .iter()
+                                .find(|&&(pos, _)| pos == slot_pos)
+                                .map(|&(_, r)| r)
+                        })?;
+                    (slot_anchor, Side::Above)
+                }
+                _ => (insp_l.as_ref().map(|i| i.add_device)?, Side::Right),
+            };
             let raw_items: Vec<(String, String, bool)> = ADD_DEVICE_MENU_ITEMS
                 .iter()
                 .map(|&(l, s)| (l.to_owned(), s.to_owned(), false))
@@ -1655,7 +1669,7 @@ fn layout_active_popover(
             let col_gap = 8.0;
             let width = pad * 2.0 + col_w * 2.0 + col_gap;
             let h = pad * 2.0 + max_rows as f32 * row_h;
-            let placed = place_popover(anchor, (width, h), win, Side::Right, 6.0, 8.0);
+            let placed = place_popover(anchor, (width, h), win, side, 6.0, 8.0);
             let mut items = Vec::with_capacity(raw_items.len());
             for (idx, (lbl, sub, active)) in raw_items.into_iter().enumerate() {
                 let (col, row) = if idx < split {
@@ -3044,7 +3058,7 @@ impl V2Workbench {
                     let owner_id = gl.owner_device_id;
                     if id == crate::modular_graph::ID_GRAPH_BACK_TO_SURFACE {
                         self.vm.open_device_graph_id = None;
-                        actions.push(V2Action::ToggleDeviceGraphView(owner_id));
+                        actions.push(V2Action::SetDeviceGraphView(None));
                         return true;
                     }
                     for &(idx, _) in &gl.add_btns {
@@ -3081,13 +3095,34 @@ impl V2Workbench {
                 }
                 for card in &dock.cards {
                     if id == device_dock::ID_DEV_GRAPH_TOGGLE_BASE.child(card.device_id) {
-                        self.vm.open_device_graph_id =
-                            if self.vm.open_device_graph_id == Some(card.device_id) {
-                                None
-                            } else {
-                                Some(card.device_id)
-                            };
-                        actions.push(V2Action::ToggleDeviceGraphView(card.device_id));
+                        let target = if self.vm.open_device_graph_id == Some(card.device_id) {
+                            None
+                        } else {
+                            Some(card.device_id)
+                        };
+                        self.vm.open_device_graph_id = target;
+                        actions.push(V2Action::SetDeviceGraphView(target));
+                        return true;
+                    }
+                    if id == device_dock::ID_DEV_ALL_PARAMS_BASE.child(card.device_id) {
+                        if let Some(dev) = self
+                            .vm
+                            .devices
+                            .iter_mut()
+                            .find(|d| d.id == card.device_id)
+                        {
+                            dev.show_all_params = !dev.show_all_params;
+                        }
+                        return true;
+                    }
+                }
+                for &(slot_pos, _) in &dock.chain_insert_slots {
+                    if id == device_dock::ID_DEV_CHAIN_INSERT_BASE.child(slot_pos as u64) {
+                        self.popover = if self.popover == ActivePopover::AddDeviceAtSlot(slot_pos) {
+                            ActivePopover::None
+                        } else {
+                            ActivePopover::AddDeviceAtSlot(slot_pos)
+                        };
                         return true;
                     }
                 }

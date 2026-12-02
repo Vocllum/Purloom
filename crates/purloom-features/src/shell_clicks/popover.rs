@@ -2306,6 +2306,19 @@ impl V2Workbench {
                     }
                 }
             }
+            ActivePopover::AddDeviceAtSlot(slot_pos) => {
+                for (idx, &(_, kind)) in ADD_DEVICE_MENU_ITEMS.iter().enumerate() {
+                    if id == ID_MENU_ITEM_BASE.child(idx as u64) {
+                        self.popover = ActivePopover::None;
+                        actions.push(V2Action::InsertDeviceAt {
+                            track_id: self.vm.selected_track_id,
+                            kind: kind.to_owned(),
+                            position: slot_pos,
+                        });
+                        return true;
+                    }
+                }
+            }
             ActivePopover::ThemeMenu => {
                 for (idx, &(theme, _, _)) in THEME_MENU_ITEMS.iter().enumerate() {
                     if id == ID_MENU_ITEM_BASE.child(idx as u64) {

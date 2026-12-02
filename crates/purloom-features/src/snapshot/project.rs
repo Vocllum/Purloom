@@ -1,15 +1,113 @@
 use purloom_core::{
-    ClipId, Device, KeySignatureSpec, PortDir, PortDomain, Project, TrackId, TrackInputSource,
-    TrackOutputDest, WarpStretchMode,
+    ClipId, Device, KeySignatureSpec, PortDir, PortDomain, Project, SurfaceDef, SurfaceWidgetKind,
+    TrackId, TrackInputSource, TrackOutputDest, WarpStretchMode,
 };
 use purloom_ui_core::PPQ;
 use purloom_widgets::{FilterMode, OscWave};
 
 use super::types::{
     device_kind_from_id, BrowserItemVm, ClipWarpVm, CompTakeVm, DeviceGraphVm, DeviceParamVm,
-    DevicePresetVm, DeviceVm, GraphNodeVm, GraphPortDomainVm, GraphPortVm, GraphWireVm, MidiNoteVm,
-    SendVm, StudioViewModel, TrackKindVm,
+    DevicePresetVm, DeviceSurfaceVm, DeviceViewportKind, DeviceVm, GraphNodeVm,
+    GraphPortDomainVm, GraphPortVm, GraphWireVm, MidiNoteVm, SendVm, StudioViewModel,
+    SurfaceControlVm, SurfaceWidgetKindVm, TrackKindVm,
 };
+
+pub fn infer_viewport_kind(kind: &super::types::DeviceKindVm) -> DeviceViewportKind {
+    use super::types::DeviceKindVm;
+    match kind {
+        DeviceKindVm::PolySynth
+        | DeviceKindVm::BasicSynth
+        | DeviceKindVm::WavetableSynth
+        | DeviceKindVm::FmSynth
+        | DeviceKindVm::AudioRateFm
+        | DeviceKindVm::ModMatrixVoice => DeviceViewportKind::OscillatorAdsr,
+        DeviceKindVm::Ladder24 | DeviceKindVm::TiltEq | DeviceKindVm::PeakEq => {
+            DeviceViewportKind::FilterEq
+        }
+        DeviceKindVm::Compressor => DeviceViewportKind::CompressorDynamics,
+        DeviceKindVm::Chorus
+        | DeviceKindVm::Delay
+        | DeviceKindVm::FeedbackEcho
+        | DeviceKindVm::Reverb => DeviceViewportKind::TimeScope,
+        DeviceKindVm::DrumKit | DeviceKindVm::DrumMachine => DeviceViewportKind::DrumPads,
+        DeviceKindVm::Gain => DeviceViewportKind::GainMeter,
+        DeviceKindVm::ParallelRack => DeviceViewportKind::Summary,
+        DeviceKindVm::Generic { suite_id, .. } => {
+            let sid = suite_id.to_ascii_lowercase();
+            if sid.contains("peak-eq") || sid.contains("lowpass") || sid.contains("eq") || sid.contains("filter") {
+                DeviceViewportKind::FilterEq
+            } else if sid.contains("synth") || sid.contains("fm") || sid.contains("osc") || sid.contains("sampler") {
+                DeviceViewportKind::OscillatorAdsr
+            } else if sid.contains("compressor") {
+                DeviceViewportKind::CompressorDynamics
+            } else if sid.contains("delay") || sid.contains("echo") || sid.contains("reverb") || sid.contains("chorus") {
+                DeviceViewportKind::TimeScope
+            } else if sid.contains("drum") {
+                DeviceViewportKind::DrumPads
+            } else if sid.contains("gain") {
+                DeviceViewportKind::GainMeter
+            } else {
+                DeviceViewportKind::Summary
+            }
+        }
+    }
+}
+
+pub fn map_surface_widget_kind(kind: SurfaceWidgetKind) -> SurfaceWidgetKindVm {
+    match kind {
+        SurfaceWidgetKind::Knob => SurfaceWidgetKindVm::Knob,
+        SurfaceWidgetKind::BipolarKnob => SurfaceWidgetKindVm::BipolarKnob,
+        SurfaceWidgetKind::VerticalFader => SurfaceWidgetKindVm::VerticalFader,
+        SurfaceWidgetKind::Toggle => SurfaceWidgetKindVm::Toggle,
+        SurfaceWidgetKind::SteppedSelector => SurfaceWidgetKindVm::SteppedSelector,
+        SurfaceWidgetKind::XyPad => SurfaceWidgetKindVm::XyPad,
+        SurfaceWidgetKind::Meter => SurfaceWidgetKindVm::Meter,
+        SurfaceWidgetKind::Label => SurfaceWidgetKindVm::Label,
+        SurfaceWidgetKind::Divider => SurfaceWidgetKindVm::Divider,
+    }
+}
+
+pub fn project_surface_def(
+    def: &SurfaceDef,
+    params: &[DeviceParamVm],
+    kind: &super::types::DeviceKindVm,
+) -> DeviceSurfaceVm {
+    let controls = def
+        .controls
+        .iter()
+        .map(|ctrl| {
+            let target_param = ctrl.target_param.as_ref().and_then(|pk| {
+                let key_str = pk.as_str();
+                params
+                    .iter()
+                    .find(|p| p.key == key_str)
+                    .or_else(|| {
+                        params
+                            .iter()
+                            .find(|p| p.key.rsplit('.').next() == Some(key_str))
+                    })
+            });
+            SurfaceControlVm {
+                kind: map_surface_widget_kind(ctrl.kind),
+                col: ctrl.col,
+                row: ctrl.row,
+                col_span: ctrl.col_span,
+                row_span: ctrl.row_span,
+                target_param_key: target_param
+                    .map(|p| p.key.clone())
+                    .or_else(|| ctrl.target_param.as_ref().map(|k| k.as_str().to_owned())),
+                target_param_id: target_param.map(|p| p.id),
+                label: ctrl.label.clone(),
+            }
+        })
+        .collect();
+    DeviceSurfaceVm {
+        columns: def.columns,
+        rows: def.rows,
+        controls,
+        viewport: infer_viewport_kind(kind),
+    }
+}
 
 pub(super) fn gain_to_db(gain: f32) -> f32 {
     if gain <= 1e-4 {
@@ -137,6 +235,9 @@ pub fn project_devices_for_track(project: &Project, track_id: u64) -> Vec<Device
                     });
                 }
                 let kind = device_kind_from_id(&suite_id, &category);
+                let surface = project
+                    .device_surface(d.id)
+                    .map(|s| project_surface_def(s, &params, &kind));
                 DeviceVm {
                     id: d.id.0,
                     name,
@@ -154,10 +255,12 @@ pub fn project_devices_for_track(project: &Project, track_id: u64) -> Vec<Device
                         category,
                     }],
                     active_param_page: 0,
+                    surface,
+                    show_all_params: false,
                 }
             } else {
                 let kind_str = d.kind.as_str().to_owned();
-                let params = d
+                let params: Vec<DeviceParamVm> = d
                     .params
                     .iter()
                     .enumerate()
@@ -179,6 +282,9 @@ pub fn project_devices_for_track(project: &Project, track_id: u64) -> Vec<Device
                     })
                     .collect();
                 let kind = device_kind_from_id(&kind_str, &category);
+                let surface = project
+                    .device_surface(d.id)
+                    .map(|s| project_surface_def(s, &params, &kind));
                 DeviceVm {
                     id: d.id.0,
                     name: short_kind_name(&kind_str),
@@ -196,6 +302,8 @@ pub fn project_devices_for_track(project: &Project, track_id: u64) -> Vec<Device
                         category,
                     }],
                     active_param_page: 0,
+                    surface,
+                    show_all_params: false,
                 }
             }
         })

@@ -345,6 +345,52 @@ pub struct DeviceParamVm {
     pub readout: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SurfaceWidgetKindVm {
+    #[default]
+    Knob,
+    BipolarKnob,
+    VerticalFader,
+    Toggle,
+    SteppedSelector,
+    XyPad,
+    Meter,
+    Label,
+    Divider,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DeviceViewportKind {
+    #[default]
+    Summary,
+    OscillatorAdsr,
+    FilterEq,
+    CompressorDynamics,
+    TimeScope,
+    DrumPads,
+    GainMeter,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceControlVm {
+    pub kind: SurfaceWidgetKindVm,
+    pub col: u16,
+    pub row: u16,
+    pub col_span: u16,
+    pub row_span: u16,
+    pub target_param_key: Option<String>,
+    pub target_param_id: Option<u64>,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceSurfaceVm {
+    pub columns: u16,
+    pub rows: u16,
+    pub controls: Vec<SurfaceControlVm>,
+    pub viewport: DeviceViewportKind,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeviceVm {
     pub id: u64,
@@ -359,6 +405,8 @@ pub struct DeviceVm {
     pub params: Vec<DeviceParamVm>,
     pub presets: Vec<DevicePresetVm>,
     pub active_param_page: usize,
+    pub surface: Option<DeviceSurfaceVm>,
+    pub show_all_params: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1017,6 +1065,7 @@ pub enum V2Action {
 
     // Devices, Presets & Parameters (R2, M4)
     AddDevice { track_id: u64, kind: String },
+    InsertDeviceAt { track_id: u64, kind: String, position: usize },
     SelectDevice(u64),
     ToggleDeviceBypass(u64),
     OpenDevicePeek(u64),
@@ -1125,6 +1174,7 @@ pub enum V2Action {
     UpsertWarpMarker { clip_id: u64, beat: f64, source_frame: i64 },
     RemoveWarpMarker { clip_id: u64, index: usize },
     ToggleDeviceGraphView(u64),
+    SetDeviceGraphView(Option<u64>),
     ConnectGraphPorts {
         owner_id: u64,
         from_node: Option<u64>,
