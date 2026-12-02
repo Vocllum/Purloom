@@ -979,7 +979,7 @@ mod tests {
 
     #[test]
     fn group_header_instruments_and_4_tracks_never_overlap_and_keep_gap() {
-        let vm = StudioViewModel::showcase();
+        let vm = crate::snapshot::test_fixture_vm();
         let layout = layout_arranger(Rect::new(0.0, 0.0, 960.0, 600.0), &vm);
         let mut te = TextEngine::bundled_only();
         let inst = vm.tracks.iter().find(|t| t.name == "Instruments").unwrap();
@@ -1039,7 +1039,7 @@ mod tests {
 
     #[test]
     fn clip_loop_dividers_and_snap_guides_render_without_panic() {
-        let mut vm = StudioViewModel::showcase();
+        let mut vm = crate::snapshot::test_fixture_vm();
         if let Some(c) = vm.clips.first_mut() {
             c.fade_in_ticks = 960.0;
             c.fade_out_ticks = 960.0;

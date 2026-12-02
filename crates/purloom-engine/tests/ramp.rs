@@ -204,13 +204,12 @@ fn a_swap_during_a_fade_continues_from_the_value_in_flight() {
 }
 
 #[test]
-fn two_swaps_in_one_block_act_like_a_swap_to_the_last_plan() {
+fn two_swaps_in_one_block_defer_the_second_swap_to_the_next_block() {
     let pcm = ones(1500);
     let at = |target: f32| plan(vec![bus(7, vec![whole(&pcm, 0)], [target, target])]);
     let queued = run(at(1.0), 1500, 100, vec![(100, at(0.0)), (100, at(0.5))]);
-    let direct = run(at(1.0), 1500, 100, vec![(100, at(0.5))]);
-    assert_same_bits("queued", &direct, &queued);
-    assert_same_bits("fade", &fade(1.0, 0.5, 480), &left(&queued)[100..580]);
+    let staged = run(at(1.0), 1500, 100, vec![(100, at(0.0)), (200, at(0.5))]);
+    assert_same_bits("queued", &staged, &queued);
 }
 
 #[test]

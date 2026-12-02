@@ -2,11 +2,11 @@ use std::collections::HashSet;
 
 use purloom_core::{ClipId, Command, History, Project, Track, TrackId, TrackMix};
 use purloom_gfx::Point;
-use purloom_ui::views::ContextTarget;
-use purloom_ui::Modifiers;
+use crate::legacy_domain::views::ContextTarget;
+use crate::legacy_domain::Modifiers;
 
 use super::{Applied, Editor};
-use crate::workbench::display_text;
+use crate::legacy_domain::display_text;
 
 const NAME_LIMIT: usize = 128;
 

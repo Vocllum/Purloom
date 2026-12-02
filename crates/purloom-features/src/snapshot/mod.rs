@@ -1,8 +1,7 @@
-//! Immutable `StudioViewModel` projected from `purloom_core::Project` (with `showcase()`
-//! strictly isolated for explicit showcase mode) and `V2Action` mutations back to `Studio`.
+//! Immutable `StudioViewModel` projected from `purloom_core::Project` and `V2Action` mutations back to `Studio`.
 
-#[path = "../snapshot_showcase.rs"]
-mod showcase;
+#[cfg(test)]
+mod test_fixture;
 
 mod project;
 mod types;
@@ -12,7 +11,8 @@ pub use project::{
     group_browser_items_by_section, project_comp_takes_for_track, project_devices_for_track,
     project_notes_for_clip, project_sends_for_track,
 };
-pub use showcase::synth_waveform;
+#[cfg(test)]
+pub(crate) use test_fixture::test_fixture_vm;
 pub use types::*;
 
 #[cfg(test)]
@@ -27,9 +27,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_and_empty_from_project_never_leak_showcase() {
+    fn default_and_empty_from_project_are_clean() {
         let def = StudioViewModel::default();
-        assert_ne!(def.project_title, "Quiet Hours");
+        assert_eq!(def.project_title, "未命名工程");
         assert!(def.tracks.is_empty());
         assert!(def.clips.is_empty());
         assert!(def.devices.is_empty());
@@ -48,10 +48,6 @@ mod tests {
         assert!(vm.devices.is_empty());
         assert!(!vm.loop_enabled);
 
-        let sc = StudioViewModel::showcase();
-        assert_eq!(sc.project_title, "Quiet Hours");
-        assert!(!sc.tracks.is_empty());
-        assert!(!sc.devices.is_empty());
     }
 
     #[test]

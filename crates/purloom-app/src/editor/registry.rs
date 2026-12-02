@@ -4,13 +4,15 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::OnceLock;
 
-use purloom_ui::views::NotesTool;
-use purloom_ui::{Event, Key, Modifiers};
+use crate::legacy_domain::views::NotesTool;
+use crate::legacy_domain::{Event, Key, Modifiers};
 use serde::{Deserialize, Serialize};
 
 use super::AppAction;
 use crate::studio::AutoWriteMode;
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) const LETTERS: [Key; 26] = {
     use Key::*;
     [
@@ -18,6 +20,8 @@ pub(crate) const LETTERS: [Key; 26] = {
     ]
 };
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) const DIGITS: [Key; 10] = {
     use Key::*;
     [
@@ -200,7 +204,7 @@ impl ArrangementTool {
 }
 
 /// Normalized keyboard keys supported by `ActionRegistry`, including R2 navigation keys
-/// (`BracketLeft`, `BracketRight`, `Backquote`, `Insert`, `F1..F12`) decoupled from `purloom_ui::Key`
+/// (`BracketLeft`, `BracketRight`, `Backquote`, `Insert`, `F1..F12`) decoupled from `crate::legacy_domain::Key`
 /// evolution during parallel waves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ActionKey {
@@ -1691,7 +1695,7 @@ impl ActionRegistry {
         }
     }
 
-    /// Resolve a `purloom_ui::Event` respecting repeat and text-focus rules.
+    /// Resolve a `crate::legacy_domain::Event` respecting repeat and text-focus rules.
     pub fn resolve_event(
         &self,
         event: &Event,

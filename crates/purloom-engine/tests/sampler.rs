@@ -2,7 +2,6 @@ mod compile_common;
 mod instrument_common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::fs;
 use std::sync::Arc;
 
@@ -28,22 +27,80 @@ const SNARE: [f32; 6] = [-0.25, 0.125, 0.125, 0.25, -0.25, -0.125];
 
 struct CountingAllocator;
 
-thread_local! {
-    static HEAP_EVENTS: Cell<usize> = const { Cell::new(0) };
+#[cfg(windows)]
+extern "system" {
+    fn GetCurrentThreadId() -> u32;
 }
 
-// SAFETY: allocation and deallocation use System with the caller's original arguments.
+#[inline]
+fn current_tid() -> u32 {
+    #[cfg(windows)]
+    {
+        // SAFETY: Win32 GetCurrentThreadId reads the TEB directly with zero allocations or TLS init.
+        unsafe { GetCurrentThreadId() }
+    }
+    #[cfg(not(windows))]
+    {
+        1
+    }
+}
+
+const MAX_TRACKED_THREADS: usize = 512;
+static THREAD_TIDS: [std::sync::atomic::AtomicU32; MAX_TRACKED_THREADS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; MAX_TRACKED_THREADS];
+static THREAD_COUNTS: [std::sync::atomic::AtomicUsize; MAX_TRACKED_THREADS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; MAX_TRACKED_THREADS];
+
+#[inline]
+fn thread_slot() -> Option<&'static std::sync::atomic::AtomicUsize> {
+    let tid = current_tid();
+    let start = (tid as usize).wrapping_mul(2_654_435_761) & (MAX_TRACKED_THREADS - 1);
+    for step in 0..MAX_TRACKED_THREADS {
+        let idx = (start + step) & (MAX_TRACKED_THREADS - 1);
+        let owner = THREAD_TIDS[idx].load(std::sync::atomic::Ordering::Relaxed);
+        if owner == tid {
+            return Some(&THREAD_COUNTS[idx]);
+        }
+        if owner == 0
+            && THREAD_TIDS[idx]
+                .compare_exchange(
+                    0,
+                    tid,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            return Some(&THREAD_COUNTS[idx]);
+        }
+    }
+    None
+}
+
+#[inline]
+fn record_heap_event() {
+    if let Some(slot) = thread_slot() {
+        slot.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn heap_events() -> usize {
+    thread_slot().map_or(0, |slot| slot.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+// SAFETY: allocation and deallocation forward unchanged to System after counting the call.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        HEAP_EVENTS.with(|count| count.set(count.get() + 1));
-        // SAFETY: System uses the same allocation contract as this allocator.
+        record_heap_event();
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract, which `System` shares.
         unsafe { System.alloc(layout) }
     }
 
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        HEAP_EVENTS.with(|count| count.set(count.get() + 1));
-        // SAFETY: every allocation came from System with the original layout.
-        unsafe { System.dealloc(pointer, layout) }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        record_heap_event();
+        // SAFETY: every pointer this allocator hands out comes from `System` with this layout.
+        unsafe { System.dealloc(ptr, layout) }
     }
 }
 
@@ -217,11 +274,11 @@ fn host_callbacks_match_float_export_with_rate_converted_samples() {
             host_pair(EngineConfig::new(rate), config, built.plan, clock).unwrap();
         control.play().unwrap();
         let mut realtime = vec![0.0_f32; offline.len()];
-        let before = HEAP_EVENTS.with(Cell::get);
+        let before = heap_events();
         for callback in realtime.chunks_mut(37 * 2) {
             pump.render(callback);
         }
-        assert_eq!(HEAP_EVENTS.with(Cell::get), before);
+        assert_eq!(heap_events(), before);
         assert!(offline.iter().any(|sample| *sample != 0.0));
         assert_eq!(bits(&realtime), bits(&offline), "rate {rate}");
     }
@@ -388,9 +445,9 @@ fn adopting_a_replaced_sample_leaves_old_pcm_on_the_control_side() {
     drop(store);
     engine.swap_plan(replacement.plan).unwrap();
     let mut out = [0.0; 2 * 225];
-    let before = HEAP_EVENTS.with(Cell::get);
+    let before = heap_events();
     callback.process(&mut out);
-    assert_eq!(HEAP_EVENTS.with(Cell::get), before);
+    assert_eq!(heap_events(), before);
     assert_eq!(at(&out, 1, 3), SNARE);
     assert_eq!(Arc::strong_count(&old_pcm), 1 + 8);
     assert_eq!(engine.collect_retired(), 1);

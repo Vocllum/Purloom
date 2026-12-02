@@ -743,11 +743,18 @@ impl<'a> Flattener<'a> {
                 leaf_outputs.entry(*id).or_default().push(&raw.from);
             }
         }
+        let from_leaf = match from {
+            Point::Leaf(id, _) => Some(*id),
+            _ => None,
+        };
         reaches(to, from, |at, next| {
             if let Some(targets) = out_wires.get(at) {
                 next.extend(targets.iter().copied());
             }
             if let Point::Leaf(id, _) = at {
+                if from_leaf == Some(*id) {
+                    next.push(from);
+                }
                 if let Some(outs) = leaf_outputs.get(id) {
                     for &out_pt in outs {
                         if let Some(targets) = out_wires.get(out_pt) {

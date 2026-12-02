@@ -235,19 +235,8 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
     let bar = vm.bar_ticks();
     let mut viewport = CanvasViewport::new(timeline_rect);
     let visible_span = f64::from(vm.visible_bars.max(4)) * bar;
-    let min_clip_start = vm
-        .clips
-        .iter()
-        .map(|c| c.start_tick)
-        .fold(f64::INFINITY, f64::min);
     let mut base_origin = if vm.arranger_origin_tick > 0.0 {
         vm.arranger_origin_tick
-    } else if vm.project_title == "Quiet Hours"
-        && !vm.clips.is_empty()
-        && min_clip_start >= 8.0 * bar
-        && vm.playhead_tick >= 8.0 * bar
-    {
-        8.0 * bar
     } else {
         0.0
     };
@@ -625,7 +614,7 @@ mod tests {
 
     #[test]
     fn toolbar_action_buttons_fit_cjk_labels_without_truncation_at_1440_and_1280() {
-        let vm = StudioViewModel::showcase();
+        let vm = crate::snapshot::test_fixture_vm();
         let mut te = TextEngine::new();
         let labels = ["分割", "复制", "合并", "量化", "并轨", "删除"];
 
@@ -709,7 +698,7 @@ mod tests {
 
     #[test]
     fn tick_zero_playhead_pill_avoids_bar_one_label_collision() {
-        let mut vm = StudioViewModel::showcase();
+        let mut vm = crate::snapshot::test_fixture_vm();
         vm.arranger_origin_tick = 0.0;
         vm.playhead_tick = 0.0;
         vm.sections.insert(

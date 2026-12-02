@@ -4,7 +4,7 @@ use purloom_core::{
 };
 use purloom_engine::{CapturedMidiEvent, MidiParse};
 use purloom_features::V2Action;
-use purloom_ui::views::ArrangementAction;
+use crate::legacy_domain::views::ArrangementAction;
 
 use crate::studio::{
     AutoWriteMode, InputChannels, InputRoute, RecordingActivity, RecordingInputChoices,

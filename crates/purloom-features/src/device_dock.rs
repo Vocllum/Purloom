@@ -725,37 +725,29 @@ pub fn layout_dock_with_state(
         Rect::ZERO
     };
 
-    let gap = 10.0;
+    let gap = 8.0;
     let avail = (body.width - gap * (vm.devices.len().saturating_sub(1)) as f32).max(0.0);
-    let is_showcase_4 = vm.devices.len() == 4
-        && vm
-            .devices
-            .iter()
-            .any(|d| d.kind == DeviceKindVm::ParallelRack);
-    let raw_weights: Vec<f32> = if is_showcase_4 {
-        vec![0.225, 0.265, 0.31, 0.20]
-    } else {
-        vm.devices
-            .iter()
-            .map(|d| {
-                let extra = match d.kind {
-                    DeviceKindVm::Ladder24 => 0.8,
-                    DeviceKindVm::ParallelRack => 2.0,
-                    _ => 0.0,
-                };
-                (d.params.len().clamp(2, 6) as f32)
-                    + if d.params.len() > 4 { 1.5 } else { 0.0 }
-                    + extra
-            })
-            .collect()
-    };
+    let raw_weights: Vec<f32> = vm
+        .devices
+        .iter()
+        .map(|d| {
+            let extra = match d.kind {
+                DeviceKindVm::Ladder24 => 0.8,
+                DeviceKindVm::ParallelRack => 2.0,
+                _ => 0.0,
+            };
+            (d.params.len().clamp(2, 6) as f32)
+                + if d.params.len() > 4 { 1.5 } else { 0.0 }
+                + extra
+        })
+        .collect();
     let total_w: f32 = raw_weights.iter().sum::<f32>().max(1.0);
     let mut x = body.x;
     let mut cards_out = Vec::with_capacity(vm.devices.len());
     for (idx, dev) in vm.devices.iter().enumerate() {
         let share = avail * (raw_weights[idx] / total_w);
-        let w = if !is_showcase_4 && vm.devices.len() <= 2 {
-            share.min(320.0)
+        let w = if vm.devices.len() <= 2 {
+            share.min(340.0)
         } else {
             share
         };
@@ -936,18 +928,28 @@ pub fn layout_dock_with_state(
                                 }
                             }
                         } else {
-                            let max_cols = ((inner_w / 32.0).floor() as usize).clamp(2, 6);
+                            let max_cols = if count > 16 {
+                                ((inner_w / 18.0).floor() as usize).clamp(4, 10)
+                            } else {
+                                ((inner_w / 32.0).floor() as usize).clamp(2, 6)
+                            };
                             let cols = if count <= 8 {
                                 count.div_ceil(2).max(1)
                             } else {
                                 max_cols.min(count)
                             };
                             let rows = count.div_ceil(cols).max(1);
-                            let row_gap = if inner_h < 40.0 || rows > 2 { 2.0 } else { 6.0 };
+                            let row_gap = if rows > 4 {
+                                0.0
+                            } else if inner_h < 40.0 || rows > 2 {
+                                2.0
+                            } else {
+                                6.0
+                            };
                             let avail_h = (inner_h - row_gap * rows.saturating_sub(1) as f32).max(0.0);
                             let row_h = (avail_h / rows as f32).min(70.0);
                             let kw = inner_w / cols as f32;
-                            if row_h >= 6.0 && kw >= 2.0 {
+                            if row_h >= 1.0 && kw >= 2.0 {
                                 for (pi, p) in dev.params.iter().enumerate() {
                                     let row = (pi / cols) as f32;
                                     let col = (pi % cols) as f32;
@@ -2265,8 +2267,8 @@ mod tests {
     use purloom_widgets::{FilterMode, OscWave};
 
     #[test]
-    fn showcase_ladder_modes_and_knob_readouts_never_truncate_at_1440_and_1280_hidpi() {
-        let vm = StudioViewModel::showcase();
+    fn fixture_ladder_modes_and_knob_readouts_never_truncate_at_1440_and_1280_hidpi() {
+        let vm = crate::snapshot::test_fixture_vm();
         let ws = Workspace::default();
         let mut text = TextEngine::bundled_only();
         text.set_scale(1.5);
@@ -2502,7 +2504,7 @@ mod tests {
 
     #[test]
     fn modulator_slot_strip_expand_add_map_and_remove_stay_within_card_bounds() {
-        let vm = StudioViewModel::showcase();
+        let vm = crate::snapshot::test_fixture_vm();
         let ws = Workspace::default();
         let dock_r = Rect::new(280.0, 560.0, 844.0, 300.0);
         let mut mod_state = ModulatorDockState::default();
@@ -2563,7 +2565,7 @@ mod tests {
 
     #[test]
     fn bottom_tab_clip_editor_renders_audio_and_midi_across_all_five_themes() {
-        let mut vm = StudioViewModel::showcase();
+        let mut vm = crate::snapshot::test_fixture_vm();
         let ws = Workspace {
             bottom_tab: BottomTab::Clip,
             ..Workspace::default()

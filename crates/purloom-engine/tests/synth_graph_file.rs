@@ -161,7 +161,7 @@ fn the_template_documents_its_nodes_wires_ports_exposed_keys_panel_and_preset() 
     );
     assert_eq!(panel.blob.to_string(), r#"{"layout":"row"}"#);
     let preset = &suite.presets[0];
-    assert_eq!(suite.presets.len(), 1);
+    assert_eq!(suite.presets.len(), 4);
     assert_eq!((preset.id.0, preset.name.as_str()), (23, "Init"));
     let values: Vec<_> = preset
         .values

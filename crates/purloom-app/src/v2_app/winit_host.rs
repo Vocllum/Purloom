@@ -18,7 +18,7 @@ use winit::keyboard::{Key as WinitKey, NamedKey};
 use winit::window::{CursorIcon as WinitCursor, Window, WindowId};
 
 use crate::lifecycle::{NativeV2Dialogs, V2FileDialogs};
-use crate::shell_events::{blit_image_full, xrgb};
+use crate::legacy_domain::{blit_image_full, xrgb};
 use crate::studio::{Services, Studio};
 use crate::window::WindowArgs;
 
@@ -698,8 +698,8 @@ pub(crate) fn run_v2_window(args: &WindowArgs) -> Result<u32, String> {
             None,
         ),
         None => {
-            let dir = create_session_dir("starter")?;
-            let studio = match Studio::create_starter(dir.clone(), services) {
+            let dir = create_session_dir("reference")?;
+            let studio = match Studio::create_reference(dir.clone(), services) {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&dir);

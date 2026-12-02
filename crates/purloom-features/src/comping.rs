@@ -86,15 +86,6 @@ pub struct CompLayout {
     pub take_cursor: CursorIcon,
 }
 
-/// True only for the `Quiet Hours` showcase fixture where `active_ranges` holds relative bar
-/// offsets `(0.0..8.0)` and no take lane references a real `Studio` clip (`source_clip_id == None`).
-/// Real `Studio` projects project `active_ranges` in absolute beats (`tick / PPQ`).
-pub(crate) fn is_showcase_bar_ranges(vm: &StudioViewModel) -> bool {
-    vm.project_title == "Quiet Hours"
-        && !vm.comp_takes.is_empty()
-        && vm.comp_takes.iter().all(|t| t.source_clip_id.is_none())
-}
-
 pub(crate) fn comp_reference_clip(vm: &StudioViewModel) -> Option<&ClipVm> {
     vm.comp_takes
         .iter()
@@ -111,20 +102,6 @@ pub(crate) fn comp_reference_clip(vm: &StudioViewModel) -> Option<&ClipVm> {
 /// Computes `(origin_tick, span_ticks)` for the comp timeline in project ticks.
 pub(crate) fn comp_time_span(vm: &StudioViewModel) -> (f64, f64) {
     let bar_ticks = vm.bar_ticks().max(1.0);
-    if is_showcase_bar_ranges(vm) {
-        let ref_clip = comp_reference_clip(vm);
-        let origin = ref_clip.map_or(0.0, |c| c.start_tick.max(0.0));
-        let clip_len = ref_clip.map_or(8.0 * bar_ticks, |c| c.length_ticks.max(bar_ticks));
-        let max_bar = vm
-            .comp_takes
-            .iter()
-            .flat_map(|t| t.active_ranges.iter().map(|&(_, e)| e))
-            .filter(|v| v.is_finite())
-            .fold(0.0_f32, f32::max);
-        let span = clip_len.max(f64::from(max_bar) * bar_ticks).max(bar_ticks);
-        return (origin, span);
-    }
-
     let mut min_tick = f64::INFINITY;
     let mut max_tick = f64::NEG_INFINITY;
     for take in &vm.comp_takes {
@@ -158,10 +135,9 @@ pub(crate) fn comp_time_span(vm: &StudioViewModel) -> (f64, f64) {
     (0.0, 8.0 * bar_ticks)
 }
 
-/// Converts a `CompTakeVm::active_ranges` entry to normalized `[0.0, 1.0]` lane coordinates,
-/// resolving the 4x beats-vs-bars unit difference between real `Studio` projects and showcase.
+/// Converts a `CompTakeVm::active_ranges` entry (beats) to normalized `[0.0, 1.0]` lane coordinates.
 pub(crate) fn comp_range_to_norm(
-    vm: &StudioViewModel,
+    _vm: &StudioViewModel,
     origin_tick: f64,
     span_ticks: f64,
     range: (f32, f32),
@@ -172,20 +148,15 @@ pub(crate) fn comp_range_to_norm(
         return (0.0, 0.0);
     }
     let (lo, hi) = if s <= e { (s, e) } else { (e, s) };
-    let (s_tick, e_tick) = if is_showcase_bar_ranges(vm) {
-        let bar_ticks = vm.bar_ticks().max(1.0);
-        (origin_tick + lo * bar_ticks, origin_tick + hi * bar_ticks)
-    } else {
-        (lo * PPQ, hi * PPQ)
-    };
+    let (s_tick, e_tick) = (lo * PPQ, hi * PPQ);
     let sn = ((s_tick - origin_tick) / span).clamp(0.0, 1.0) as f32;
     let en = ((e_tick - origin_tick) / span).clamp(0.0, 1.0) as f32;
     (sn, en)
 }
 
-/// Maps a `CompTakeVm::active_ranges` entry to absolute project ticks `(start_tick, end_tick)`.
+/// Maps a `CompTakeVm::active_ranges` entry (beats) to absolute project ticks `(start_tick, end_tick)`.
 pub fn comp_range_to_ticks(
-    vm: &StudioViewModel,
+    _vm: &StudioViewModel,
     layout: &CompLayout,
     range: (f32, f32),
 ) -> (f64, f64) {
@@ -194,22 +165,13 @@ pub fn comp_range_to_ticks(
         return (layout.origin_tick, layout.origin_tick);
     }
     let (lo, hi) = if s <= e { (s, e) } else { (e, s) };
-    if is_showcase_bar_ranges(vm) {
-        let bar_ticks = vm.bar_ticks().max(1.0);
-        (
-            layout.origin_tick + lo * bar_ticks,
-            layout.origin_tick + hi * bar_ticks,
-        )
-    } else {
-        (lo * PPQ, hi * PPQ)
-    }
+    (lo * PPQ, hi * PPQ)
 }
 
-/// Converts absolute project ticks `(start_tick, end_tick)` back into `CompTakeVm::active_ranges`
-/// units for optimistic UI updates.
+/// Converts absolute project ticks `(start_tick, end_tick)` back into `CompTakeVm::active_ranges` beats.
 pub fn comp_ticks_to_range(
-    vm: &StudioViewModel,
-    layout: &CompLayout,
+    _vm: &StudioViewModel,
+    _layout: &CompLayout,
     start_tick: f64,
     end_tick: f64,
 ) -> (f32, f32) {
@@ -218,15 +180,7 @@ pub fn comp_ticks_to_range(
     } else {
         (end_tick, start_tick)
     };
-    if is_showcase_bar_ranges(vm) {
-        let bar_ticks = vm.bar_ticks().max(1.0);
-        (
-            ((lo - layout.origin_tick) / bar_ticks) as f32,
-            ((hi - layout.origin_tick) / bar_ticks) as f32,
-        )
-    } else {
-        ((lo / PPQ) as f32, (hi / PPQ) as f32)
-    }
+    ((lo / PPQ) as f32, (hi / PPQ) as f32)
 }
 
 /// Maps pointer X inside `master_lane` / `take_lanes` to a clamped absolute project tick.
@@ -804,7 +758,7 @@ fn paint_comp_ruler(ctx: &mut PaintCtx<'_>, layout: &CompLayout, vm: &StudioView
             });
         }
 
-        if beat_px >= 12.0 && b_idx < last_bar_idx {
+        if beat_px >= 10.0 && b_idx < last_bar_idx {
             for beat_idx in 1..beats_per_bar {
                 let beat_tick = bar_tick + f64::from(beat_idx) * beat_ticks;
                 let b_norm = ((beat_tick - layout.origin_tick) / span_ticks) as f32;
@@ -1130,7 +1084,7 @@ fn paint_take_lanes(
             draw_waveform_ribbon(wave_r, &take.peaks, track_col.with_alpha(alpha), ctx.cmds);
         }
 
-        // Highlighted active swipe regions (unit-aligned across both real Studio and showcase!)
+        // Highlighted active swipe regions (unit-aligned from real Studio comp regions)
         for &range in &take.active_ranges {
             let (s_norm, e_norm) =
                 comp_range_to_norm(vm, layout.origin_tick, layout.span_ticks, range);
@@ -1248,11 +1202,14 @@ mod tests {
 
     use super::{color_approx_eq, layout_comping};
     use crate::shell::V2Workbench;
-    use crate::snapshot::{StudioViewModel, ViewMode};
+    use crate::snapshot::ViewMode;
 
     #[test]
     fn tide_comp_zoom_polishes_fade_in_and_fade_out_without_dark_ink_arc() {
-        let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+        let mut vm = crate::snapshot::test_fixture_vm();
+        vm.comp_fade_in_ms = 24.0;
+        vm.comp_fade_out_ms = 40.0;
+        let mut wb = V2Workbench::bundled_for_tests(vm);
         wb.set_theme(ThemeId::Tide);
         wb.set_view_mode(ViewMode::Comp);
         let out = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &[]);
@@ -1319,7 +1276,7 @@ mod tests {
     fn comp_ruler_aligns_beat_subticks_with_time_signature() {
         for (meter_num, meter_den, expected_beat_lines) in [(3_u8, 4_u8, 2_usize), (7_u8, 8_u8, 6_usize)]
         {
-            let mut vm = StudioViewModel::showcase();
+            let mut vm = crate::snapshot::test_fixture_vm();
             vm.meter_num = meter_num;
             vm.meter_den = meter_den;
             vm.visible_bars = 4;

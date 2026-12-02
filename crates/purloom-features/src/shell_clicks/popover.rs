@@ -2437,12 +2437,11 @@ impl V2Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::StudioViewModel;
     use purloom_ui_core::{Dismiss, OverlayEntry, TextEngine, ThemeCraft, ThemeId};
 
     #[test]
     fn context_menu_param_build_layout_outside_dismiss_and_actions() {
-        let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
         let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
         // Secondary press on Ladder 24 Cutoff knob (id 201) must NOT start drag and must build param menu.
@@ -2578,7 +2577,7 @@ mod tests {
 
     #[test]
     fn context_menu_clip_and_track_items_execute_expected_actions() {
-        let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
         let clip = wb.vm.clips[0].clone();
         let target = ContextTarget::Clip {
             clip_id: clip.id,
@@ -2645,7 +2644,7 @@ mod tests {
 
     #[test]
     fn inline_numeric_entry_commits_on_enter_and_cancels_on_escape() {
-        let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
         let cutoff_id = device_dock::ID_DEV_PARAM_BASE.child(201);
         let orig_val = wb.vm.devices[1].params[0].value;
         let mut session = wb.begin_inline_numeric_edit(cutoff_id, Rect::new(10.0, 10.0, 64.0, 22.0));

@@ -1,10 +1,10 @@
 use purloom_app::{Applied, ViewContext};
 use purloom_core::ClipId;
-use purloom_ui::timeline::{GridMode, Viewport};
-use purloom_ui::views::ArrangementAction as Act;
-use purloom_ui::views::DragPhase::{Begin, End, Update};
-use purloom_ui::views::{ClipEdge, ControlPhase, LoopGrab};
-use purloom_ui::Modifiers;
+use purloom_app::legacy_domain::timeline::{GridMode, Viewport};
+use purloom_app::legacy_domain::views::ArrangementAction as Act;
+use purloom_app::legacy_domain::views::DragPhase::{Begin, End, Update};
+use purloom_app::legacy_domain::views::{ClipEdge, ControlPhase, LoopGrab};
+use purloom_app::legacy_domain::Modifiers;
 
 use super::Session;
 

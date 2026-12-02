@@ -648,9 +648,20 @@ impl Studio {
         }
     }
 
+    pub(super) fn latch_master_clip(&mut self, left: bool, right: bool) {
+        if left {
+            self.meter_bank.master_l.clip = true;
+        }
+        if right {
+            self.meter_bank.master_r.clip = true;
+        }
+    }
+
     pub fn clear_master_clip(&mut self) {
         self.meter_bank.master_l.clip = false;
         self.meter_bank.master_r.clip = false;
+        self.meter_bank.master_l.current = 0.0;
+        self.meter_bank.master_r.current = 0.0;
         self.meter_bank.loudness.tp_left.reset();
         self.meter_bank.loudness.tp_right.reset();
     }

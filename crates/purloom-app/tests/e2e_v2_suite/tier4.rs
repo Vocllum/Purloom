@@ -365,7 +365,7 @@ fn t4_s08_accessible_reduced_motion_reduced_transparency_profile() {
     obj.insert("reduced_motion".to_owned(), serde_json::json!(true));
     obj.insert("reduce_transparency".to_owned(), serde_json::json!(true));
     app.workbench_mut().workspace = serde_json::from_value(val).unwrap();
-    app.workbench_mut().open_showcase_peek();
+    app.workbench_mut().open_context_peek();
     let s0 = app.tick();
     let s1 = app.tick_dt(0.5);
     assert_eq!(count_blur_layers(&s0.frame.frame), 0);

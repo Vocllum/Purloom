@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 
 use purloom_audio_io::{build_pyramid, Peak, PyramidError, WaveformPyramid};
 use purloom_core::AssetId;
-use purloom_ui::waveform::PeakSource;
+use crate::legacy_domain::waveform::PeakSource;
 
 #[derive(Clone, Debug)]
 pub struct AssetPeaks(pub Arc<WaveformPyramid>);

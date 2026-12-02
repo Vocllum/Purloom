@@ -350,13 +350,13 @@ pub(crate) fn drain_dsp_probe_consumer(
     let snap = studio.master_meter();
     if snap.true_peak_dbtp_l >= 0.0 || snap.clip_l {
         probe.rt_clip_l = true;
-    } else if !snap.clip_l && !batch_clip[0] && snap.peak_l < 1.0 {
+    } else if !snap.clip_l && !batch_clip[0] && snap.peak_l == 0.0 {
         // Sync explicit clear_master_clip() from Studio
         probe.rt_clip_l = false;
     }
     if snap.true_peak_dbtp_r >= 0.0 || snap.clip_r {
         probe.rt_clip_r = true;
-    } else if !snap.clip_r && !batch_clip[1] && snap.peak_r < 1.0 {
+    } else if !snap.clip_r && !batch_clip[1] && snap.peak_r == 0.0 {
         probe.rt_clip_r = false;
     }
 
@@ -593,8 +593,19 @@ fn sync_live_state_inner(
         let ph_r = tm.map_or(0.0, |m| m.peak_hold_r).max(raw[1]);
         tr.peak_hold_l = db_to_meter_norm(peak_to_db(ph_l));
         tr.peak_hold_r = db_to_meter_norm(peak_to_db(ph_r));
-        tr.clip_l = tm.is_some_and(|m| m.clip_l) || (!muted && (live_lr[0] >= 1.0 || !live_lr[0].is_finite()));
-        tr.clip_r = tm.is_some_and(|m| m.clip_r) || (!muted && (live_lr[1] >= 1.0 || !live_lr[1].is_finite()));
+        let latched = sync.track_clip.entry(tr.id).or_insert([false; 2]);
+        if !muted && (live_lr[0] >= 1.0 || !live_lr[0].is_finite()) {
+            latched[0] = true;
+        } else if !vm.master_clip_l && !tm.is_some_and(|m| m.clip_l) && master_snap.peak_l == 0.0 {
+            latched[0] = false;
+        }
+        if !muted && (live_lr[1] >= 1.0 || !live_lr[1].is_finite()) {
+            latched[1] = true;
+        } else if !vm.master_clip_r && !tm.is_some_and(|m| m.clip_r) && master_snap.peak_r == 0.0 {
+            latched[1] = false;
+        }
+        tr.clip_l = tm.is_some_and(|m| m.clip_l) || latched[0];
+        tr.clip_r = tm.is_some_and(|m| m.clip_r) || latched[1];
         tr.peak_db = held[0].max(held[1]);
     }
 
@@ -651,7 +662,9 @@ mod tests {
 
         engine.play().unwrap();
         let mut out = vec![0.0_f32; 2_048 * 2];
-        processor.process(&mut out);
+        for _ in 0..10 {
+            processor.process(&mut out);
+        }
 
         let mut studio = Studio::from_project(
             Project::new(),

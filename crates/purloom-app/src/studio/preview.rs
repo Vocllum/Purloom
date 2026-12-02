@@ -18,7 +18,7 @@ use crate::audio::PreviewOutput;
 use crate::editor::{AppAction, Applied};
 use crate::lifecycle::Generation;
 use crate::playback::PreviewPhase;
-use crate::workbench::asset_name;
+use crate::legacy_domain::asset_name;
 
 pub const PREVIEW_BUDGET_BYTES: u64 = 64 << 20;
 const RECLAIM_WAIT: Duration = Duration::from_millis(1_000);

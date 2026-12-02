@@ -5,7 +5,7 @@ use purloom_core::{ClipId, Command, History, Project, TrackId};
 use super::connections::check_connections;
 use super::mix::{Control, ControlTarget};
 use super::{Applied, Editor};
-use crate::workbench::display_text;
+use crate::legacy_domain::display_text;
 
 pub(super) const BUSY: &str = "finish the drag before editing";
 

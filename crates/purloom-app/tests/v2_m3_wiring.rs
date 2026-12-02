@@ -11,7 +11,7 @@ use purloom_app::studio::Services;
 use purloom_app::{QueuedV2Dialogs, V2HeadlessApp};
 use purloom_core::{Addr, ClipId, DeviceId, ParamKey, Tick, TrackId};
 use purloom_features::{
-    BrowserCategory, ControlPhase, StudioViewModel, TrackKindVm, V2Action, ViewMode,
+    BrowserCategory, ControlPhase, TrackKindVm, V2Action, ViewMode,
 };
 use purloom_ui_core::{BottomTab, PeekTarget, ThemeId};
 
@@ -73,11 +73,11 @@ fn write_test_wav(path: &Path) {
 }
 
 #[test]
-fn starter_launch_is_open_editable_dynamic_and_free_of_showcase_leakage() {
+fn starter_launch_is_open_editable_dynamic() {
     let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
     assert!(app.studio().is_open());
     assert!(!app.studio().is_dirty());
-    assert_ne!(app.vm().project_title, "Quiet Hours");
+    assert!(!app.vm().project_title.is_empty());
     assert_eq!(app.vm().tracks.len(), 4);
     assert_eq!(app.vm().clips.len(), 8);
 
@@ -122,10 +122,6 @@ fn starter_launch_is_open_editable_dynamic_and_free_of_showcase_leakage() {
     assert_eq!(app.vm().selected_track_id, kick_audio_id);
     assert!(app.vm().devices.is_empty());
     assert!(app.vm().midi_notes.is_empty());
-
-    // Confirm showcase() itself remains isolated and unchanged
-    let sc = StudioViewModel::showcase();
-    assert_eq!(sc.project_title, "Quiet Hours");
 }
 
 #[test]

@@ -102,7 +102,7 @@ fn key_ev(key: Key, mods: Modifiers) -> [InputEvent; 1] {
 
 #[test]
 fn renders_all_four_figma_showcase_modes_without_panic() {
-    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     for (theme, mode, peek) in [
         (ThemeId::Day, ViewMode::Arrange, true),
         (ThemeId::Night, ViewMode::Mix, true),
@@ -113,7 +113,7 @@ fn renders_all_four_figma_showcase_modes_without_panic() {
         wb.set_view_mode(mode);
         wb.workspace.peeks.clear();
         if peek {
-            wb.open_showcase_peek();
+            wb.open_context_peek();
         }
         let out = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &[]);
         assert!(!out.frame.base.commands().is_empty());
@@ -122,8 +122,8 @@ fn renders_all_four_figma_showcase_modes_without_panic() {
 
 #[test]
 fn space_toggles_play_and_escape_dismisses_peek() {
-    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
-    wb.open_showcase_peek();
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    wb.open_context_peek();
     assert_eq!(wb.workspace.peeks.len(), 1);
     let _ = wb.frame(
         1920,
@@ -153,7 +153,7 @@ fn space_toggles_play_and_escape_dismisses_peek() {
 
 #[test]
 fn clicking_theme_button_cycles_theme_and_bumps_epoch() {
-    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     let first = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &[]);
     let pt = topbar::layout_topbar(Rect::new(0.0, 0.0, 1920.0, TOPBAR_H))
         .preset_btn
@@ -178,7 +178,7 @@ fn clicking_theme_button_cycles_theme_and_bumps_epoch() {
 
 #[test]
 fn hidpi_scene_matches_exact_physical_surface_pixels() {
-    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     let scaled = wb.frame(1440, 900, 1.5, 1.0 / 60.0, &[]);
     assert_eq!(scaled.frame.width(), 2160);
     assert_eq!(scaled.frame.height(), 1350);
@@ -193,7 +193,7 @@ fn hidpi_scene_matches_exact_physical_surface_pixels() {
 #[test]
 fn parallel_rack_1440_has_disjoint_labels_and_fits_dock() {
     let mut te = TextEngine::bundled_only();
-    let vm = StudioViewModel::showcase();
+    let vm = crate::snapshot::test_fixture_vm();
     for (w, h) in [(1440_u32, 900_u32), (1280, 720), (1920, 1080)] {
         for scale in [1.0_f32, 1.25, 1.5, 2.0] {
             let mut wb = V2Workbench::bundled_for_tests(vm.clone());
@@ -274,7 +274,7 @@ fn parallel_rack_1440_has_disjoint_labels_and_fits_dock() {
 }
 
 #[test]
-fn non_showcase_project_renders_dynamic_tracks_devices_and_7_param_compressor() {
+fn dynamic_project_renders_tracks_devices_and_7_param_compressor() {
     let mut project = Project::new();
     let t_lead = project.add_track("Lead").unwrap();
     let t_kick = project.add_track("Kick B").unwrap();
@@ -389,7 +389,7 @@ fn non_showcase_project_renders_dynamic_tracks_devices_and_7_param_compressor() 
         assert!(kr.bottom() <= dock_l.cards[0].rect.bottom() + 0.01);
     }
 
-    // Switching ViewMode never overwrites selected_track_id to showcase IDs 6/8
+    // Switching ViewMode never overwrites selected_track_id to hardcoded track IDs
     for mode in [ViewMode::Mix, ViewMode::Edit, ViewMode::Comp, ViewMode::Arrange] {
         wb.set_view_mode(mode);
         assert_eq!(wb.vm.selected_track_id, t_lead.0);
@@ -417,7 +417,7 @@ fn non_showcase_project_renders_dynamic_tracks_devices_and_7_param_compressor() 
 
 #[test]
 fn menus_and_shortcuts_emit_project_and_export_actions() {
-    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
     let top_l = topbar::layout_topbar(Rect::new(0.0, 0.0, 1440.0, TOPBAR_H));
 
@@ -479,7 +479,7 @@ fn menus_and_shortcuts_emit_project_and_export_actions() {
 
 #[test]
 fn track_clip_mixer_and_window_controls_emit_all_actions() {
-    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
     let left_w = wb.workspace.left_width;
@@ -594,7 +594,7 @@ fn track_clip_mixer_and_window_controls_emit_all_actions() {
 
 #[test]
 fn piano_roll_notes_and_velocity_emit_actions() {
-    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     wb.set_view_mode(ViewMode::Edit);
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
@@ -650,7 +650,7 @@ fn piano_roll_notes_and_velocity_emit_actions() {
 
 #[test]
 fn device_rack_and_browser_search_emit_actions() {
-    let mut vm = StudioViewModel::showcase();
+    let mut vm = crate::snapshot::test_fixture_vm();
     // Test PolySynth with non-1 device ID (e.g. 42)
     vm.devices.push(DeviceVm {
         id: 42,
@@ -917,7 +917,7 @@ fn device_dock_eight_generic_devices_never_overflow_at_1280() {
 
 #[test]
 fn set_view_mode_clears_add_track_popover_and_arranger_toolbar_disjoint_at_1280() {
-    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     let _ = wb.frame(1280, 720, 1.0, 1.0 / 60.0, &[]);
 
     let left_w = wb.workspace.left_width.min(1280.0 * 0.28);
@@ -997,9 +997,9 @@ fn parallel_rack_narrow_chains_5_6_8_never_panic_or_overflow_at_1280() {
         );
     }
 
-    let showcase = StudioViewModel::showcase();
+    let fixture = crate::snapshot::test_fixture_vm();
     for dev_count in [5_usize, 6, 8] {
-        let mut vm = showcase.clone();
+        let mut vm = fixture.clone();
         while vm.devices.len() < dev_count {
             let idx = vm.devices.len();
             vm.devices.push(DeviceVm {
@@ -1230,7 +1230,7 @@ fn piano_roll_small_viewport_900x360_adjacent_semitones_do_not_overlap() {
 
 #[test]
 fn theme_aluminum_renders_cycles_all_five_and_engine_gear_opens_popover() {
-    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
     // Clicking ID_LAYOUT_PRESET cycles all 5 themes including ThemeId::Aluminum.
@@ -1320,7 +1320,7 @@ fn theme_aluminum_renders_cycles_all_five_and_engine_gear_opens_popover() {
 
 #[test]
 fn mid_drag_shift_toggles_fine_adjustment_without_jump_and_preserves_units() {
-    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
     // Ladder 24 Cutoff knob (id 201, readout "2.40 kHz").
@@ -1424,7 +1424,7 @@ fn mid_drag_shift_toggles_fine_adjustment_without_jump_and_preserves_units() {
 
 #[test]
 fn escape_drag_cancel_reverts_value_without_control_phase_end() {
-    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
     // 1. Knob drag + Escape cancel restores exact value & readout and emits NO ControlPhase::End.
@@ -1563,7 +1563,7 @@ fn escape_drag_cancel_reverts_value_without_control_phase_end() {
 
 #[test]
 fn hover_hint_sets_on_hover_enter_and_clears_on_hover_leave_and_drag_end() {
-    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
     assert!(wb.workspace.hover_hint.is_none());
 
@@ -1618,7 +1618,7 @@ fn hover_hint_sets_on_hover_enter_and_clears_on_hover_leave_and_drag_end() {
 
 #[test]
 fn steady_frame_runs_single_layout_pass_and_routes_overlay_and_backdrop_time() {
-    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     let out1 = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
     assert_eq!(wb.last_frame_layout_passes, 1);
     assert!(
@@ -1627,7 +1627,7 @@ fn steady_frame_runs_single_layout_pass_and_routes_overlay_and_backdrop_time() {
     );
 
     // Even with a Peek open, playhead stays on HighFreqOverlay.
-    wb.open_showcase_peek();
+    wb.open_context_peek();
     let out_peek = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
     assert_eq!(wb.last_frame_layout_passes, 1);
     assert!(!out_peek.frame.overlay.playheads.is_empty());
@@ -1662,7 +1662,7 @@ fn steady_frame_runs_single_layout_pass_and_routes_overlay_and_backdrop_time() {
 
 #[test]
 fn mixer_fader_grab_offset_mpe_lanes_comp_swipe_and_toast_wiring() {
-    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
 
     // 1. Mixer fader grab offset: horizontal drag near bottom of fader must not jump gain_db.
     wb.workspace.bottom_tab = BottomTab::Mixer;

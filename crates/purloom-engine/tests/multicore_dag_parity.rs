@@ -1,7 +1,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
 use std::f32::consts::PI;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -25,9 +25,81 @@ const RATE: u32 = 48_000;
 // Lock-free, TLS-free global allocation counter (safe on x86_64-pc-windows-gnu).
 struct AtomicCountingAllocator;
 
+#[cfg(windows)]
+extern "system" {
+    fn GetCurrentThreadId() -> u32;
+}
+
+#[inline]
+fn current_thread_id() -> u32 {
+    #[cfg(windows)]
+    {
+        // SAFETY: Win32 GetCurrentThreadId has no preconditions and never allocates or touches Rust TLS.
+        unsafe { GetCurrentThreadId() }
+    }
+    #[cfg(not(windows))]
+    {
+        1
+    }
+}
+
 static COUNTING_ENABLED: AtomicBool = AtomicBool::new(false);
 static ALLOC_EVENTS: AtomicUsize = AtomicUsize::new(0);
 static DEALLOC_EVENTS: AtomicUsize = AtomicUsize::new(0);
+static WATCHED_TIDS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+
+fn clear_watched_threads() {
+    for slot in &WATCHED_TIDS {
+        slot.store(0, Ordering::SeqCst);
+    }
+}
+
+fn register_watched_thread() {
+    let tid = current_thread_id();
+    if tid == 0 {
+        return;
+    }
+    for slot in &WATCHED_TIDS {
+        let cur = slot.load(Ordering::Acquire);
+        if cur == tid {
+            return;
+        }
+        if cur == 0 {
+            match slot.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(existing) if existing == tid => return,
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_watched_thread() -> bool {
+    let tid = current_thread_id();
+    if tid == 0 {
+        return false;
+    }
+    for slot in &WATCHED_TIDS {
+        let cur = slot.load(Ordering::Relaxed);
+        if cur == tid {
+            return true;
+        }
+        if cur == 0 {
+            return false;
+        }
+    }
+    false
+}
+
+struct CountingGuard;
+
+impl Drop for CountingGuard {
+    fn drop(&mut self) {
+        COUNTING_ENABLED.store(false, Ordering::SeqCst);
+        clear_watched_threads();
+    }
+}
 
 // Other tests take a shared read lock; the zero-alloc test takes an exclusive write lock.
 static ALLOC_GATE: RwLock<()> = RwLock::new(());
@@ -35,14 +107,14 @@ static ALLOC_GATE: RwLock<()> = RwLock::new(());
 // SAFETY: forwards unchanged to `System` after updating pure atomic counters (no TLS).
 unsafe impl GlobalAlloc for AtomicCountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING_ENABLED.load(Ordering::Relaxed) {
+        if COUNTING_ENABLED.load(Ordering::Acquire) && is_watched_thread() {
             ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
         }
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if COUNTING_ENABLED.load(Ordering::Relaxed) {
+        if COUNTING_ENABLED.load(Ordering::Acquire) && is_watched_thread() {
             DEALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
         }
         unsafe { System.dealloc(ptr, layout) }
@@ -619,13 +691,21 @@ fn execute_wave_performs_zero_heap_allocations_and_preserves_bit_exact_reduction
         }
     };
 
-    // Warm up workers once so OS thread stacks/state are initialized before measuring.
-    bufs_4.execute_wave(&pool_4, &wave, 128, synth_node);
+    // Warm up workers and register the test + worker OS thread IDs before measuring.
+    clear_watched_threads();
+    register_watched_thread();
+    for _ in 0..4 {
+        bufs_4.execute_wave(&pool_4, &wave, 128, |node, l, r| {
+            register_watched_thread();
+            synth_node(node, l, r);
+        });
+    }
     bufs_1.execute_wave(&pool_1, &wave, 128, synth_node);
 
     ALLOC_EVENTS.store(0, Ordering::SeqCst);
     DEALLOC_EVENTS.store(0, Ordering::SeqCst);
     COUNTING_ENABLED.store(true, Ordering::SeqCst);
+    let counting_guard = CountingGuard;
 
     for _ in 0..200 {
         bufs_4.execute_wave(&pool_4, &wave, 128, synth_node);
@@ -633,7 +713,7 @@ fn execute_wave_performs_zero_heap_allocations_and_preserves_bit_exact_reduction
         bufs_4.reduce_interleaved_into(&wave, 128, &mut out_4);
     }
 
-    COUNTING_ENABLED.store(false, Ordering::SeqCst);
+    drop(counting_guard);
     let allocs = ALLOC_EVENTS.load(Ordering::SeqCst);
     let deallocs = DEALLOC_EVENTS.load(Ordering::SeqCst);
 

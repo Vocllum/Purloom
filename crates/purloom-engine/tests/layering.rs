@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 const LAUNCHER_SOURCE: &str = "purloom-engine/src/launcher.rs";
 const LAUNCHER_CORE_IMPORT: &str =
-    "use purloom_core::{ClipId, LauncherSlot, MeterMap, RateMap, Tick, TrackId};";
+    "use purloom_core::{ClipId, LauncherSlot, Meter, MeterMap, RateMap, Tick, TrackId, PPQ};";
+const LAUNCHER_CORE_TEST_IMPORT: &str = "use purloom_core::{Tempo, TempoMap};";
 const WARP_PLAYER_SOURCE: &str = "purloom-engine/src/warp_player.rs";
 const WARP_AUDIO_IO_ITEMS: [&str; 9] = [
     "Pcm",
@@ -153,7 +154,9 @@ fn identifiers(text: &str) -> impl DoubleEndedIterator<Item = &str> {
 
 fn check_source(name: &str, text: &str) -> Result<(), String> {
     if text.lines().any(|line| {
-        line.contains("purloom_core") && (name != LAUNCHER_SOURCE || line != LAUNCHER_CORE_IMPORT)
+        line.contains("purloom_core")
+            && (name != LAUNCHER_SOURCE
+                || (line != LAUNCHER_CORE_IMPORT && line.trim() != LAUNCHER_CORE_TEST_IMPORT))
     }) {
         return Err(format!("{name} names purloom_core"));
     }

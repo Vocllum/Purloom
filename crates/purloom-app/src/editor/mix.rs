@@ -1,7 +1,7 @@
 use purloom_core::{
     Addr, ChangeSet, Command, History, Project, Target, TrackId, TrackMix, MAX_GAIN,
 };
-use purloom_ui::views::{ArrangementAction as Action, ControlPhase};
+use crate::legacy_domain::views::{ArrangementAction as Action, ControlPhase};
 
 use super::commit::BUSY;
 use super::{Applied, Editor};

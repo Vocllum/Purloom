@@ -10,7 +10,7 @@ use purloom_core::{
 use purloom_devices::{SAMPLER_KIND, SAMPLE_SLOT};
 use purloom_engine::PluginDescriptor;
 use purloom_features::{ControlPhase, TrackKindVm, V2Action};
-use purloom_ui::views::ArrangementAction;
+use crate::legacy_domain::views::ArrangementAction;
 use purloom_ui_core::{PeekState, PeekTarget, WorkspaceMsg};
 
 use crate::studio::{BrowserId, CatalogEntryId};
@@ -2716,7 +2716,17 @@ mod tests {
         let studio =
             Studio::open_folder(&proj_dir, Services::null(Arc::new(|| {}))).expect("open sample");
         let mut ctrl = V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
-        let _ = ctrl.poll_and_sync(0.0);
+        for step in 0..40 {
+            let _ = ctrl.poll_and_sync(step as f64 * 0.01);
+            if ctrl
+                .studio()
+                .audio()
+                .is_some_and(|s| s.state == crate::PlaybackState::Running)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
 
         let first_asset = *ctrl
             .studio()

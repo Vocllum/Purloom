@@ -25,6 +25,7 @@ mod preview;
 pub mod production;
 mod recording;
 pub mod recovery;
+#[cfg(test)]
 mod replacement;
 mod routing;
 mod suggestions;
@@ -43,7 +44,7 @@ use purloom_engine::{
     WorkerSupervisorBackend,
 };
 use purloom_gfx::Point;
-use purloom_ui::views::{ArrangementAction, ContextTarget, ControlPhase};
+use crate::legacy_domain::views::{ArrangementAction, ContextTarget, ControlPhase};
 
 use crate::device_params;
 use crate::editor::{AppAction, Applied, Editor, ViewContext};
@@ -51,7 +52,7 @@ use crate::export_job::ExportJob;
 use crate::lifecycle::Generation;
 use crate::playback::{null_playback, real_playback};
 use crate::waveforms::PyramidWorker;
-use crate::workbench::{locate, WorkbenchError};
+use crate::legacy_domain::{locate, WorkbenchError};
 
 pub use crate::lifecycle::DeviceAssetImport;
 pub use auto_record::{
@@ -389,6 +390,7 @@ impl Studio {
         self.apply_inner(action, ctx, None)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn apply_with_note_clips(
         &mut self,
         action: ArrangementAction,
@@ -418,6 +420,7 @@ impl Studio {
         self.perform_inner(action, ctx, None)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn perform_with_note_clips(
         &mut self,
         action: AppAction,
@@ -474,6 +477,7 @@ impl Studio {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn anchor_on(&mut self, clip: ClipId) {
         if self.is_open() {
             self.editor.anchor_on(clip);

@@ -5,7 +5,7 @@ use purloom_core::{ClipId, Command as CoreCommand, NoteId, Target, TrackId};
 use purloom_features::{
     ControlPhase, CrossfadeCurve, ExprLaneKind, StudioViewModel, V2Action, V2Workbench,
 };
-use purloom_ui::views::ControlPhase as UiControlPhase;
+use crate::legacy_domain::views::ControlPhase as UiControlPhase;
 use purloom_ui_core::InputEvent;
 
 use crate::lifecycle::{Choice, V2FileDialogs};
@@ -272,9 +272,12 @@ impl V2Controller {
                 .or(tr_custom);
         }
 
-        // Project pressure / pitch MPE envelopes into `mpe_curve` when viewing those lanes so
-        // non-timbre MPE curves remain faithfully reflected in the Piano Roll.
-        if matches!(vm.expr_lane, ExprLaneKind::Pressure | ExprLaneKind::Pitch) {
+        // Project timbre / pressure / pitch MPE envelopes into `mpe_curve` when viewing those lanes so
+        // MPE curves remain faithfully reflected in the Piano Roll.
+        if matches!(
+            vm.expr_lane,
+            ExprLaneKind::Timbre | ExprLaneKind::Pressure | ExprLaneKind::Pitch
+        ) {
             if let Some(nc) = project.note_clip(ClipId(vm.selected_clip_id)) {
                 for note_vm in &mut vm.midi_notes {
                     let Some(expr) = project.note_expression(NoteId(note_vm.id)) else {
@@ -286,6 +289,18 @@ impl V2Controller {
                         .find(|n| n.id == NoteId(note_vm.id))
                         .map_or(1.0_f32, |n| n.length.0.max(1) as f32);
                     match vm.expr_lane {
+                        ExprLaneKind::Timbre if !expr.timbre_envelope.is_empty() => {
+                            note_vm.mpe_curve = expr
+                                .timbre_envelope
+                                .iter()
+                                .map(|bp| {
+                                    (
+                                        (bp.offset_ticks.0 as f32 / note_len).clamp(0.0, 1.0),
+                                        bp.value.clamp(0.0, 1.0),
+                                    )
+                                })
+                                .collect();
+                        }
                         ExprLaneKind::Pressure if !expr.pressure_envelope.is_empty() => {
                             note_vm.mpe_curve = expr
                                 .pressure_envelope

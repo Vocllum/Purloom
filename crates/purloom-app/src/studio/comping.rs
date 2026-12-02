@@ -1980,7 +1980,7 @@ mod tests {
         ] {
             let dir = ScratchDir::new("shape");
             let (mut studio, track) = studio_with_track(&dir);
-            let asset = add_asset(&mut studio, "audio/shape.wav", 'g', BAR_FRAMES * 2);
+            let asset = add_asset(&mut studio, "audio/shape.wav", '1', BAR_FRAMES * 2);
             studio
                 .split_recording_into_take_lanes(
                     track,
@@ -2021,7 +2021,7 @@ mod tests {
     fn flatten_comp_clamps_short_middle_region_fades_without_double_counting() {
         let dir = ScratchDir::new("short-mid");
         let (mut studio, track) = studio_with_track(&dir);
-        let asset = add_asset(&mut studio, "audio/short.wav", 'h', BAR_FRAMES * 3);
+        let asset = add_asset(&mut studio, "audio/short.wav", '2', BAR_FRAMES * 3);
         studio
             .split_recording_into_take_lanes(track, asset, Tick(0), Tick(BAR_TICKS), BAR_TICKS * 3)
             .expect("3-pass split");

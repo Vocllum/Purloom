@@ -1390,7 +1390,7 @@ mod tests {
 
     #[test]
     fn pressure_tab_label_has_four_px_clearance_from_activity_dot() {
-        let vm = StudioViewModel::showcase();
+        let vm = crate::snapshot::test_fixture_vm();
         let rect = Rect::new(0.0, 0.0, 1080.0, 720.0);
         let layout = layout_piano_roll(rect, &vm);
         let mut text = TextEngine::bundled_only();
@@ -1419,7 +1419,7 @@ mod tests {
 
     #[test]
     fn automation_curve_endpoint_rings_are_inset_and_unclipped() {
-        let mut vm = StudioViewModel::showcase();
+        let mut vm = crate::snapshot::test_fixture_vm();
         let bar = PPQ * 4.0;
         vm.piano_roll_auto = vec![
             AutoPointVm {
@@ -1478,7 +1478,7 @@ mod tests {
 
     #[test]
     fn multi_lane_switching_reflects_each_expr_lane_kind() {
-        let mut vm = StudioViewModel::showcase();
+        let mut vm = crate::snapshot::test_fixture_vm();
         for note in &mut vm.midi_notes {
             if note.selected {
                 note.pitch_bend_cents = 400.0;

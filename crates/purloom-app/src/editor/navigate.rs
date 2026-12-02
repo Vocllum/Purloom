@@ -73,6 +73,7 @@ impl Editor {
         placed(project, id)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn anchor_on(&mut self, clip: ClipId) {
         self.anchor = Some(clip);
     }

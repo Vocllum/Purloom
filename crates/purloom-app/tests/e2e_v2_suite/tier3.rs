@@ -284,7 +284,7 @@ fn t3_p10_theme_switch_night_plus_peek_plus_file_menu_opaque_over_glass() {
     let mut app = SilentE2eApp::new();
     app.click_widget(topbar::ID_LAYOUT_PRESET); // Day -> Night
     assert_eq!(app.workbench().workspace.theme, ThemeId::Night);
-    app.workbench_mut().open_showcase_peek();
+    app.workbench_mut().open_context_peek();
     app.tick();
     let pid = app.workbench().workspace.peeks[0].id;
     app.click_widget(peek::ID_PEEK_PIN_BASE.child(pid));

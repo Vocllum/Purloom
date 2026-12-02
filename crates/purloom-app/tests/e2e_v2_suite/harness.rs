@@ -342,6 +342,7 @@ impl SilentE2eApp {
             time_s: 0.0,
             _owned_dir: None,
         };
+        s.app.controller_mut().studio_mut().wait_waveforms();
         s.tick();
         s
     }
@@ -359,6 +360,7 @@ impl SilentE2eApp {
             time_s: 0.0,
             _owned_dir: None,
         };
+        s.app.controller_mut().studio_mut().wait_waveforms();
         s.tick();
         s
     }
@@ -377,6 +379,7 @@ impl SilentE2eApp {
             time_s: 0.0,
             _owned_dir: None,
         };
+        s.app.controller_mut().studio_mut().wait_waveforms();
         s.tick();
         s
     }
@@ -392,6 +395,7 @@ impl SilentE2eApp {
             time_s: 0.0,
             _owned_dir: None,
         };
+        s.app.controller_mut().studio_mut().wait_waveforms();
         s.tick();
         Ok(s)
     }

@@ -19,13 +19,13 @@ use std::fmt::Display;
 
 use purloom_core::{ChangeSet, ClipId, Command, History, Project, Tick, TrackId, MAX_TIME};
 use purloom_gfx::Point;
-use purloom_ui::timeline::{GridMode, SnapSettings, Viewport};
-use purloom_ui::views::{
-    ArrangementAction as Action, ArrangementView, ClipEdge, ContextTarget, DragPhase, Ghost,
+use crate::legacy_domain::timeline::{GridMode, SnapSettings, Viewport};
+use crate::legacy_domain::views::{
+    ArrangementAction as Action, ClipEdge, ContextTarget, DragPhase, Ghost,
 };
-use purloom_ui::Modifiers;
+use crate::legacy_domain::Modifiers;
 
-use crate::workbench::display_text;
+use crate::legacy_domain::display_text;
 pub use actions::AppAction;
 use drag::Drag;
 use geometry::whole;
@@ -37,7 +37,6 @@ pub use registry::{
     ActionTrigger, ArrangementTool, DisplacedDefault, MenuPath, MouseButton, RegistryError,
     TriggerConflict, TriggerParseError, WorkbenchAction,
 };
-pub(crate) use registry::{DIGITS, LETTERS};
 pub use selection::Selection;
 pub use shortcuts_config::{shortcut_path, ShortcutConfigError};
 use trim::Trim;
@@ -94,6 +93,7 @@ struct Input {
 }
 
 #[derive(Default)]
+#[allow(dead_code)]
 struct Preview {
     ghosts: Vec<Ghost>,
     guide: Option<i64>,
@@ -143,6 +143,7 @@ impl Gesture {
         }
     }
 
+    #[allow(dead_code)]
     fn preview(&self) -> &Preview {
         match self {
             Self::Move(drag) => &drag.preview,
@@ -263,25 +264,6 @@ impl Editor {
 
     fn prune(&mut self, project: &Project) {
         self.selection.retain_existing(project);
-    }
-
-    pub fn overlay(&self, view: &mut ArrangementView) {
-        view.play_start = self.play_start.0;
-        let dims = |id| matches!(&self.gesture, Some(Gesture::Move(drag)) if drag.dims(id));
-        for clip in &mut view.clips {
-            clip.selected = self.selection.clips.contains(&ClipId(clip.id))
-                || self.selection.note_clips.contains(&ClipId(clip.id));
-            clip.dimmed = dims(clip.id);
-        }
-        for track in &mut view.tracks {
-            track.selected = self.selection.tracks.contains(&TrackId(track.id));
-        }
-        if let Some(gesture) = &self.gesture {
-            view.ghosts.clone_from(&gesture.preview().ghosts);
-            view.guide = gesture.preview().guide;
-        }
-        view.loop_enabled = self.loop_enabled;
-        view.loop_preview = self.looping.as_ref().and_then(LoopDrag::preview);
     }
 
     pub fn apply(

@@ -19,7 +19,7 @@ use super::library::{
 use super::{refused, Input, Studio};
 use crate::editor::Applied;
 use crate::lifecycle::ImportDestination;
-use crate::workbench::{asset_name, display_text};
+use crate::legacy_domain::{asset_name, display_text};
 
 pub(super) use crate::device_params::registry;
 
@@ -112,6 +112,7 @@ fn factory_entry(def: &SuiteDef) -> BrowserEntry {
 }
 
 impl Studio {
+    #[allow(dead_code)]
     pub(crate) fn ask_factory_catalogue() -> (&'static str, &'static str) {
         static CATALOGUE: OnceLock<(String, String)> = OnceLock::new();
         let (devices, presets) = CATALOGUE.get_or_init(|| {

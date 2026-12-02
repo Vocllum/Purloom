@@ -2,21 +2,19 @@ mod compile_common;
 mod instrument_common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use compile_common::Studio;
 use instrument_common::{add_lane, compiled, hand_synth, lane_point, param, RATE};
 
 struct CountingAllocator;
 
-thread_local! {
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-}
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
 // SAFETY: allocation and deallocation forward unchanged to System after counting the call.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.with(|count| count.set(count.get() + 1));
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract, which `System` shares.
         unsafe { System.alloc(layout) }
     }
@@ -51,9 +49,9 @@ fn allocations_of_compile(tracks: usize, with_lanes: bool) -> usize {
             }
         }
     }
-    let before = ALLOCATIONS.with(Cell::get);
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
     let built = compiled(&studio, RATE);
-    let after = ALLOCATIONS.with(Cell::get);
+    let after = ALLOCATIONS.load(Ordering::Relaxed);
     drop(built);
     after - before
 }

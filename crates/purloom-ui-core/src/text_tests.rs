@@ -50,7 +50,7 @@ fn chinese_ui_strings_have_no_missing_glyphs() {
 #[test]
 fn serif_and_mono_shape_and_rasterise() {
     let mut e = engine();
-    let title = e.shape_line("Quiet Hours", &type_scale::TITLE_15, None);
+    let title = e.shape_line("Reference Session", &type_scale::TITLE_15, None);
     assert_eq!(title.missing_glyphs, 0);
     let mut out = Vec::new();
     e.set_scale(2.0);

@@ -340,8 +340,8 @@ impl LauncherPanelVm {
         }
     }
 
-    /// Populates showcase scenes and slots matching `StudioViewModel::showcase()` tracks.
-    pub fn showcase(vm: &StudioViewModel) -> Self {
+    #[cfg(test)]
+    pub(crate) fn test_fixture(vm: &StudioViewModel) -> Self {
         let scenes = vec![
             LauncherSceneVm {
                 scene: 0,
@@ -1538,8 +1538,8 @@ mod tests {
 
     #[test]
     fn row_heights_and_scroll_stay_locked_one_to_one_with_arranger() {
-        let mut vm = StudioViewModel::showcase();
-        let panel = LauncherPanelVm::showcase(&vm);
+        let mut vm = crate::snapshot::test_fixture_vm();
+        let panel = LauncherPanelVm::test_fixture(&vm);
         let arr_rect = Rect::new(300.0, 48.0, 820.0, 540.0);
         let lch_rect = Rect::new(4.0, 48.0, 296.0, 540.0);
 
@@ -1581,8 +1581,8 @@ mod tests {
 
     #[test]
     fn hit_launcher_resolves_slots_scene_play_stop_return_and_toolbar_controls() {
-        let vm = StudioViewModel::showcase();
-        let panel = LauncherPanelVm::showcase(&vm);
+        let vm = crate::snapshot::test_fixture_vm();
+        let panel = LauncherPanelVm::test_fixture(&vm);
         let rect = Rect::new(0.0, 0.0, 320.0, 560.0);
         let layout = layout_launcher(rect, &vm, &panel);
 
@@ -1667,8 +1667,8 @@ mod tests {
 
     #[test]
     fn paint_launcher_renders_all_slot_states_and_five_themes_with_progress_arcs() {
-        let vm = StudioViewModel::showcase();
-        let mut panel = LauncherPanelVm::showcase(&vm);
+        let vm = crate::snapshot::test_fixture_vm();
+        let mut panel = LauncherPanelVm::test_fixture(&vm);
         // Ensure a Recording slot is also exercised alongside Playing, Queued, Stopped, and Empty.
         if let Some(slot) = panel.slots.first_mut() {
             slot.state = LauncherSlotState::Recording;

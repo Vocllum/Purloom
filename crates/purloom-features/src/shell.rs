@@ -469,18 +469,7 @@ impl V2Workbench {
         if matches!(mode, ViewMode::Comp | ViewMode::Edit) {
             self.workspace.bottom_open = false;
         }
-        if self.vm.project_title == "Quiet Hours" {
-            let showcase_tid = match mode {
-                ViewMode::Comp => Some(8),
-                ViewMode::Edit => Some(6),
-                _ => None,
-            };
-            if let Some(tid) = showcase_tid {
-                if self.vm.tracks.iter().any(|t| t.id == tid) {
-                    self.vm.selected_track_id = tid;
-                }
-            }
-        } else if self.vm.selected_track().is_none() {
+        if self.vm.selected_track().is_none() {
             self.vm.selected_track_id = self
                 .vm
                 .tracks
@@ -509,7 +498,8 @@ impl V2Workbench {
         }
     }
 
-    pub fn open_showcase_peek(&mut self) {
+    /// Opens a contextual floating Peek card anchored to the currently selected clip, device, or crossfade.
+    pub fn open_context_peek(&mut self) {
         let target = match self.vm.view_mode {
             ViewMode::Arrange => PeekTarget::Clip(self.vm.selected_clip_id),
             ViewMode::Mix => PeekTarget::Device(self.vm.selected_device_id),
@@ -1173,7 +1163,9 @@ impl V2Workbench {
 
         let cursor = {
             let hit_cursor = self.input.cursor(&self.hits);
-            if self.mod_dock.mapping_slot.is_some() && hit_cursor == CursorIcon::Default {
+            if self.mod_dock.mapping_slot.is_some()
+                && matches!(hit_cursor, CursorIcon::Default | CursorIcon::Pointer)
+            {
                 CursorIcon::Crosshair
             } else {
                 hit_cursor
@@ -2997,10 +2989,10 @@ mod w1_2_tests {
     #[test]
     fn frame_physical_collects_all_overlay_occluders_and_clamps_peek_inside_center() {
         for (w, h, scale) in [(1440_u32, 900_u32, 1.5_f32), (1280, 720, 1.0)] {
-            let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+            let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
             wb.workspace.reduced_motion = true;
             wb.set_view_mode(ViewMode::Arrange);
-            wb.open_showcase_peek();
+            wb.open_context_peek();
             let out = wb.frame(w, h, scale, 1.0 / 60.0, &[]);
 
             let win = Rect::new(0.0, 0.0, w as f32, h as f32);
@@ -3009,7 +3001,7 @@ mod w1_2_tests {
                 .overlays
                 .iter()
                 .find(|e| e.layer == ZLayer::FloatPeek)
-                .expect("showcase peek overlay")
+                .expect("context peek overlay")
                 .rect;
             assert!(
                 out.frame.overlay_occluders.contains(&peek_rect),
@@ -3035,7 +3027,7 @@ mod w1_2_tests {
                 wb.workspace.peeks.clear();
                 wb.set_theme(ThemeId::Night);
                 wb.set_view_mode(ViewMode::Mix);
-                wb.open_showcase_peek();
+                wb.open_context_peek();
                 wb.popover = ActivePopover::FileMenu;
                 wb.vm.color_picker_open = true;
                 wb.show_notice("测试提示", false);
@@ -3088,7 +3080,7 @@ mod w2_4_tests {
             .any(|&(_, k)| k == "purloom.fx-selector"));
         assert!(ADD_DEVICE_MENU_ITEMS.iter().any(|&(_, k)| k == "purloom.note-fx"));
 
-        let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
         wb.workspace.reduced_motion = true;
         wb.set_view_mode(ViewMode::Arrange);
         let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
@@ -3116,7 +3108,7 @@ mod w2_4_tests {
 
     #[test]
     fn modulator_strip_expand_add_map_mode_cursor_occluder_and_target_assignment() {
-        let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
         wb.workspace.reduced_motion = true;
         wb.set_view_mode(ViewMode::Arrange);
         wb.workspace.bottom_open = true;
@@ -3214,7 +3206,7 @@ mod w2_4_tests {
 
     #[test]
     fn clip_tab_warp_follow_env_link_and_mute_controls_update_state() {
-        let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
         wb.workspace.reduced_motion = true;
         wb.workspace.bottom_open = true;
         wb.workspace.bottom_tab = BottomTab::Clip;
@@ -3251,7 +3243,7 @@ mod w2_4_tests {
 
     #[test]
     fn launcher_dock_slot_aligns_one_to_one_and_clap_banner_and_dialog_preserve_occluders() {
-        let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
         wb.workspace.reduced_motion = true;
         wb.set_view_mode(ViewMode::Arrange);
         wb.set_launcher_open(true);

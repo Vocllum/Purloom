@@ -54,6 +54,48 @@ pub struct MixerLayout {
     pub loudness_rect: Rect,
 }
 
+const SYNTH_MASTER_TRACK_ID: u64 = u64::MAX;
+
+fn synth_master_track_vm(vm: &StudioViewModel) -> TrackVm {
+    let meter_l = vm.master_peak_hold_l.clamp(0.0, 1.0);
+    let meter_r = vm.master_peak_hold_r.clamp(0.0, 1.0);
+    TrackVm {
+        id: SYNTH_MASTER_TRACK_ID,
+        name: "Master".to_owned(),
+        kind: TrackKindVm::Master,
+        parent_group: None,
+        routing_label: "主输出".to_owned(),
+        input_label: String::new(),
+        sidechain_label: String::new(),
+        hue: purloom_ui_core::ClipHue::Slate,
+        custom_color: None,
+        gain_db: 0.0,
+        pan: 0.0,
+        fx_send: 0.0,
+        room_send: 0.0,
+        mute: false,
+        solo: false,
+        arm: false,
+        folded: false,
+        auto_open: false,
+        auto_label: String::new(),
+        auto_source: String::new(),
+        auto_readout: String::new(),
+        auto_targets: Vec::new(),
+        auto_points: Vec::new(),
+        meter_l,
+        meter_r,
+        peak_hold_l: meter_l,
+        peak_hold_r: meter_r,
+        clip_l: vm.master_clip_l,
+        clip_r: vm.master_clip_r,
+        peak_db: vm.true_peak_db,
+        inserts: Vec::new(),
+        insert_states: Vec::new(),
+        child_count: 0,
+    }
+}
+
 pub fn layout_mixer(body: Rect, vm: &StudioViewModel) -> MixerLayout {
     // Structural mixer order: children before their Group bus, then standalone tracks, Return;
     // Master is docked separately beside the Loudness panel outside `strips_clip`.
@@ -89,11 +131,16 @@ pub fn layout_mixer(body: Rect, vm: &StudioViewModel) -> MixerLayout {
             scroll_tracks.push(tr);
         }
     }
-    let master_tracks: Vec<&TrackVm> = vm
+    let synth_master = (!vm.tracks.iter().any(|tr| tr.kind == TrackKindVm::Master))
+        .then(|| synth_master_track_vm(vm));
+    let mut master_tracks: Vec<&TrackVm> = vm
         .tracks
         .iter()
         .filter(|tr| tr.kind == TrackKindVm::Master)
         .collect();
+    if let Some(m) = synth_master.as_ref() {
+        master_tracks.push(m);
+    }
 
     let loudness_w = 102.0_f32.min((body.width * 0.28).max(60.0));
     let gap = 5.0;
@@ -468,9 +515,12 @@ pub(crate) fn paint_mixer_with_overlay(
                 color: pal.line_strong,
             });
         }
+        let synth_master = synth_master_track_vm(vm);
         for st in &layout.strips[split..] {
-            let Some(tr) = vm.tracks.iter().find(|t| t.id == st.track_id) else {
-                continue;
+            let tr = match vm.tracks.iter().find(|t| t.id == st.track_id) {
+                Some(t) => t,
+                None if st.track_id == SYNTH_MASTER_TRACK_ID => &synth_master,
+                None => continue,
             };
             paint_channel_strip(
                 ctx,
@@ -1011,7 +1061,7 @@ mod tests {
 
     #[test]
     fn master_strip_is_docked_unclipped_outside_strips_clip() {
-        let vm = StudioViewModel::showcase();
+        let vm = crate::snapshot::test_fixture_vm();
         // 1440x900 Mix preset dock body dimensions: width=824, height=394
         let body = Rect::new(288.0, 422.0, 824.0, 394.0);
         let layout = layout_mixer(body, &vm);
@@ -1044,7 +1094,7 @@ mod tests {
 
     #[test]
     fn send_and_pan_knobs_have_width_for_room_plate_pan_and_are_disjoint() {
-        let vm = StudioViewModel::showcase();
+        let vm = crate::snapshot::test_fixture_vm();
         let body = Rect::new(288.0, 422.0, 824.0, 394.0);
         let layout = layout_mixer(body, &vm);
         let mut text = TextEngine::bundled_only();
@@ -1085,7 +1135,7 @@ mod tests {
 
     #[test]
     fn fader_db_and_peak_readout_rects_never_overlap() {
-        let vm = StudioViewModel::showcase();
+        let vm = crate::snapshot::test_fixture_vm();
         for body in [
             Rect::new(0.0, 0.0, 824.0, 394.0),
             Rect::new(0.0, 0.0, 824.0, 254.0),
@@ -1114,7 +1164,7 @@ mod tests {
 
     #[test]
     fn loudness_lufs_bar_stays_strictly_above_short_term_label() {
-        let vm = StudioViewModel::showcase();
+        let vm = crate::snapshot::test_fixture_vm();
         let theme = ThemeId::Night;
         let craft = ThemeCraft::for_theme(theme);
         let mut text = TextEngine::bundled_only();

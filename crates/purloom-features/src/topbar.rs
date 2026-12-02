@@ -168,9 +168,9 @@ pub fn layout_topbar(rect: Rect) -> TopBarLayout {
     cx = record.right() + 3.0;
     let capture_midi = Rect::new(cx, y_btn, 26.0, btn_h);
     cx = capture_midi.right() + 7.0;
-    let pos_field = Rect::new(cx, y_well, 76.0, well_h);
+    let pos_field = Rect::new(cx, y_well, 74.0, well_h);
     cx = pos_field.right() + 4.0;
-    let bpm_field = Rect::new(cx, y_well, 98.0, well_h);
+    let bpm_field = Rect::new(cx, y_well, 100.0, well_h);
     cx = bpm_field.right() + 6.0;
     let loop_pill = Rect::new(cx, y_btn, 64.0, btn_h);
     cx = loop_pill.right() + 4.0;
@@ -197,7 +197,7 @@ pub fn layout_topbar(rect: Rect) -> TopBarLayout {
     rx = preset_btn.x - 6.0;
     let settings = Rect::new(rx - 26.0, y_btn, 26.0, btn_h);
     rx = settings.x - 6.0;
-    let link_chip = Rect::new(rx - 62.0, y_btn, 62.0, btn_h);
+    let link_chip = Rect::new(rx - 74.0, y_btn, 74.0, btn_h);
     rx = link_chip.x - 5.0;
     let studio_chip = Rect::new(rx - 74.0, y_btn, 74.0, btn_h);
 
@@ -556,34 +556,23 @@ pub fn paint_topbar_with_auto_mode(
             .disabled(!has_track),
     );
 
-    // Right: Audio / Showcase status + Settings gear + Theme preset + Windows caption controls
+    // Right: Audio status + Settings gear + Theme preset + Windows caption controls
     if layout.studio_chip.x > layout.freeze_track.right() + 10.0 {
-        if vm.project_title == "Quiet Hours" {
-            draw_status_chip(
-                ctx,
-                layout.studio_chip,
-                Icon::Remote,
-                "Studio B",
-                Some(pal.run),
-            );
-            draw_status_chip(ctx, layout.link_chip, Icon::Link, "Link · 3", None);
+        let audio_ready = vm.buffer_frames.is_some() || vm.audio_summary.active;
+        let (audio_lbl, audio_dot) = if audio_ready {
+            ("音频就绪", Some(pal.run))
         } else {
-            let audio_ready = vm.buffer_frames.is_some() || vm.audio_summary.active;
-            let (audio_lbl, audio_dot) = if audio_ready {
-                ("音频就绪", Some(pal.run))
-            } else {
-                ("音频离线", Some(pal.muted))
-            };
-            draw_status_chip(ctx, layout.studio_chip, Icon::Remote, audio_lbl, audio_dot);
-            let buf_lbl = if let Some(bf) = vm.buffer_frames {
-                format!("{bf} smp")
-            } else if vm.audio_summary.buffer_size > 0 && vm.audio_summary.active {
-                format!("{} smp", vm.audio_summary.buffer_size)
-            } else {
-                format!("{:.1} ms", vm.latency_ms)
-            };
-            draw_status_chip(ctx, layout.link_chip, Icon::Link, &buf_lbl, None);
-        }
+            ("音频离线", Some(pal.muted))
+        };
+        draw_status_chip(ctx, layout.studio_chip, Icon::Remote, audio_lbl, audio_dot);
+        let buf_lbl = if let Some(bf) = vm.buffer_frames {
+            format!("{bf} smp")
+        } else if vm.audio_summary.buffer_size > 0 && vm.audio_summary.active {
+            format!("{} smp", vm.audio_summary.buffer_size)
+        } else {
+            format!("{:.1} ms", vm.latency_ms)
+        };
+        draw_status_chip(ctx, layout.link_chip, Icon::Link, &buf_lbl, None);
     }
     if layout.settings.x > layout.freeze_track.right() + 4.0 {
         draw_pill_button(
@@ -788,7 +777,7 @@ mod tests {
 
     #[test]
     fn topbar_paints_all_auto_modes_frozen_pill_and_hits_across_five_themes() {
-        let mut vm = StudioViewModel::showcase();
+        let mut vm = crate::snapshot::test_fixture_vm();
         if let Some(tr) = vm.tracks.first_mut() {
             vm.selected_track_id = tr.id;
             tr.inserts.push("Frozen Track State".to_owned());

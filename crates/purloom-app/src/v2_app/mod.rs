@@ -307,12 +307,12 @@ pub(super) fn create_session_dir(label: &str) -> Result<PathBuf, String> {
 
 pub(super) fn default_view_ctx() -> ViewContext {
     ViewContext {
-        viewport: purloom_ui::timeline::Viewport {
+        viewport: crate::legacy_domain::timeline::Viewport {
             left: 0.0,
             scale: 0.05,
         },
         width_px: 1200.0,
-        grid: purloom_ui::timeline::GridMode {
+        grid: crate::legacy_domain::timeline::GridMode {
             adaptive: true,
             step: 960,
         },

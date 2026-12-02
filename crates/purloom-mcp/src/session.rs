@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use purloom_app::studio::{LoomStageError, ProposalId, Services, Studio};
-use purloom_app::{TimeMap, Workbench};
+use purloom_app::TimeMap;
 use purloom_core::{
     save_to_string, ClipId, Command, Device, History, ModuleKind, NewNote, Project, SendTap, Tick,
     TrackId, TrackKind, SUITE_KIND,
@@ -861,10 +861,6 @@ fn track_kind_name(kind: TrackKind) -> &'static str {
 
 fn studio(project: Project, services: fn() -> Services) -> Studio {
     Studio::from_project(project, Default::default(), PathBuf::new(), services())
-}
-
-pub(crate) fn snapshot_workbench(project: Project, services: fn() -> Services) -> Workbench {
-    Workbench::from_studio(studio(project, services))
 }
 
 pub(crate) fn sample() -> Project {

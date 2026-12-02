@@ -5,8 +5,8 @@ use purloom_app::lifecycle::{Choice, Generation};
 use purloom_app::studio::{Jobs, Request, Studio, EVENT_LIMIT};
 use purloom_app::{AppAction as A, Applied, BackendEvent, ExportRequest, ViewContext};
 use purloom_core::{Command, Project, TrackMix};
-use purloom_ui::views::ArrangementAction as Act;
-use purloom_ui::views::ControlPhase;
+use purloom_app::legacy_domain::views::ArrangementAction as Act;
+use purloom_app::legacy_domain::views::ControlPhase;
 
 use super::generate;
 use super::{Dice, Pool};

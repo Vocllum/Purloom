@@ -10,7 +10,6 @@ use super::project::{
     project_comp_takes_for_track, project_devices_for_track, project_notes_for_clip,
     project_sends_for_track, short_kind_name,
 };
-use super::showcase;
 use super::types::{
     AudioEngineSummaryVm, AutoPointVm, BrowserCategory, ClipKindVm, ClipVm, CompToolMode,
     CompZoomTab, CrossfadeCurve, DeviceVm, EditTool, ExprLaneKind, MultiSelectSummaryVm,
@@ -136,9 +135,6 @@ impl StudioViewModel {
         }
     }
 
-    pub fn showcase() -> Self {
-        showcase::build_showcase()
-    }
 
     pub fn reproject_selection(&mut self, project: &Project) {
         self.devices = project_devices_for_track(project, self.selected_track_id);

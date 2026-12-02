@@ -17,7 +17,7 @@ use super::library::{
 use super::{refused, Studio};
 use crate::device_params;
 use crate::editor::Applied;
-use crate::workbench::display_text;
+use crate::legacy_domain::display_text;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DeviceCategory {

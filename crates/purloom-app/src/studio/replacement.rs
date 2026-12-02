@@ -485,7 +485,7 @@ mod tests {
     use purloom_engine::{
         compile_lanes, Compiled, DiagnosticKind, GraphDiag, Subject, MAX_PLAN_BYTES,
     };
-    use purloom_ui::views::ControlPhase;
+    use crate::legacy_domain::views::ControlPhase;
 
     use super::*;
     use crate::studio::{Request, Services};

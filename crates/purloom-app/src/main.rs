@@ -26,7 +26,7 @@ use purloom_engine::{
 use purloom_interchange::{AllPluginsUnavailable, SmfExportOptions, SmfImportOptions, PPQ};
 use serde_json::{json, Value};
 
-const USAGE: &str = "usage: purloom [demo <output-dir> | ui-snapshot <output-dir> [--project <folder>] | inspect <project> [--json] [--compile] | export <project> <out.wav> [options] [--json] | export-dawproject <project> <out.dawproject> [--json] | import-dawproject <in.dawproject> <out.purloom> [--json] | export-midi <project> <out.mid|out.ump> [--format 0|1|2|ump1|ump2] [--ppq N] [--json] | import-midi <in.mid|in.ump> <out.purloom> [--format smf|ump] [--json] | play <project> [options] | devices | devices --json | sample-project <dir> | window [<project-folder>] [--device-chain] [--frames N] [--exit]]\nwithout arguments purloom opens the window; a project folder alone opens it too; --version prints the version";
+const USAGE: &str = "usage: purloom [demo <output-dir> | ui-snapshot <output-dir> [--project <folder>] | inspect <project> [--json] [--compile] | export <project> <out.wav> [options] [--json] | export-dawproject <project> <out.dawproject> [--json] | import-dawproject <in.dawproject> <out.purloom> [--json] | export-midi <project> <out.mid|out.ump> [--format 0|1|2|ump1|ump2] [--ppq N] [--json] | import-midi <in.mid|in.ump> <out.purloom> [--format smf|ump] [--json] | play <project> [options] | devices | devices --json | sample-project <dir> | window [<project-folder>] [--frames N] [--exit]]\nwithout arguments purloom opens the window; a project folder alone opens it too; --version prints the version";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();

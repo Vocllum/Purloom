@@ -56,6 +56,7 @@ impl Studio {
         self.waves.as_ref().map_or(0, PyramidWorker::pending)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn start_waveforms_with(&mut self, wake: impl Fn() + Send + 'static) {
         self.snapshot_ready_peaks();
         let requests = self.waveform_requests();
@@ -79,7 +80,7 @@ impl Studio {
         self.opened_wave_keys = next_keys;
     }
 
-    pub(crate) fn wait_waveforms(&mut self) {
+    pub fn wait_waveforms(&mut self) {
         if let Some(worker) = self.waves.as_mut() {
             worker.wait();
         }

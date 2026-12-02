@@ -5,7 +5,6 @@ use purloom_canvas::CanvasError;
 use purloom_engine::{render_offline, EngineConfig, EngineError, PlanError};
 use purloom_gfx::{rasterize, RasterError};
 
-use crate::workbench::WorkbenchError;
 use crate::{compile, demo_sketch, encode_wav, paint};
 
 const PICTURE_WIDTH: u32 = 1_600;
@@ -22,7 +21,7 @@ pub enum DemoError {
     Engine(EngineError),
     Raster(RasterError),
     Io(std::io::Error),
-    Workbench(WorkbenchError),
+    Workbench(String),
 }
 
 impl fmt::Display for DemoError {

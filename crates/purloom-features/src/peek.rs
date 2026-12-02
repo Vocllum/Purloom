@@ -527,7 +527,7 @@ mod tests {
 
     #[test]
     fn peek_clamps_default_and_extreme_drag_offsets_inside_safe_bounds() {
-        let vm = StudioViewModel::showcase();
+        let vm = crate::snapshot::test_fixture_vm();
         // Arranger center pane at 1440x900 (2160x1350 @ 1.5x)
         let center = Rect::new(288.0, 56.0, 844.0, 496.0);
         for target in [
@@ -574,7 +574,7 @@ mod tests {
         let night = ThemeId::Night;
         let pal = night.palette();
         let craft = ThemeCraft::for_theme(night);
-        let vm = StudioViewModel::showcase();
+        let vm = crate::snapshot::test_fixture_vm();
         let center = Rect::new(288.0, 56.0, 844.0, 356.0);
         let peek = PeekState::new(1, PeekTarget::Device(vm.selected_device_id), [0.0; 4]);
         let layout = layout_peek_scaled(&peek, center, &vm, 1.0);

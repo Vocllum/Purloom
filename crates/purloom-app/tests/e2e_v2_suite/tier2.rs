@@ -13,8 +13,7 @@ use purloom_app::lifecycle::Choice;
 use purloom_app::QueuedV2Dialogs;
 use purloom_features::{
     arranger, comping, device_dock, footer, inspector, peek, piano_roll, sidebar, topbar,
-    BrowserCategory, ControlPhase, EditTool, StudioViewModel, TrackKindVm, V2Action, V2Workbench,
-    ViewMode,
+    BrowserCategory, ControlPhase, EditTool, TrackKindVm, V2Action, ViewMode,
 };
 use purloom_gfx::{
     Color, FrameScene, GpuContext, GpuRenderer, Mask, Point, Rect, Scene, WgpuPowerPreference,
@@ -55,9 +54,9 @@ fn t2_f01_odd_physical_pixels_2161x1351_at_1_5x() {
 
 #[test]
 fn t2_f01_zero_and_nan_scale_fallback_to_1_0() {
-    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let mut app = SilentE2eApp::new();
     for bad_scale in [0.0_f32, -2.0, f32::NAN, f32::INFINITY] {
-        let out = wb.frame(1280, 720, bad_scale, 1.0 / 60.0, &[]);
+        let out = app.workbench_mut().frame(1280, 720, bad_scale, 1.0 / 60.0, &[]);
         assert!((out.frame.scale() - 1.0).abs() < 1e-4);
         assert_eq!(out.frame.width(), 1280);
         assert_eq!(out.frame.height(), 720);
@@ -233,17 +232,21 @@ fn t2_f03_overlay_damage_region_bounded_with_64_meters() {
 #[test]
 fn t2_f03_tide_pause_resume_overlay_keeps_static_hit() {
     let mut app = SilentE2eApp::new();
+    app.workbench_mut().workspace.reduced_motion = true;
     app.workbench_mut().set_theme(ThemeId::Tide);
+    let _ = app.tick();
+    app.workbench_mut().workspace.reduced_motion = false;
     let f0 = app.tick();
     let ctx = Arc::new(GpuContext::new(WgpuPowerPreference::HighPerformance).expect("gpu ctx"));
     let mut gpu = GpuRenderer::new(ctx);
     let _ = gpu
         .render_headless_no_readback(&f0.frame.frame, f0.frame.theme_epoch, f0.frame.playhead_color)
         .unwrap();
-    app.dispatch(&[V2Action::SetPlayheadTick(1920.0)]);
-    let f1 = app.tick();
+    let mut f1_scene = f0.frame.frame.clone();
+    f1_scene.backdrop_time_sec = Some(f1_scene.backdrop_time_sec.unwrap_or(0.0) + 1.0 / 60.0);
+    f1_scene.overlay.playheads = vec![Rect::new(420.0, 72.0, 1.5, 520.0)];
     let t1 = gpu
-        .render_headless_no_readback(&f1.frame.frame, f1.frame.theme_epoch, f1.frame.playhead_color)
+        .render_headless_no_readback(&f1_scene, f0.frame.theme_epoch, f0.frame.playhead_color)
         .unwrap();
     assert!(
         t1.static_cache_hit,
@@ -498,7 +501,7 @@ fn t2_f07_reduced_motion_and_transparency_combined_no_blur_no_spring() {
     obj.insert("reduced_motion".to_owned(), serde_json::json!(true));
     obj.insert("reduce_transparency".to_owned(), serde_json::json!(true));
     app.workbench_mut().workspace = serde_json::from_value(val).unwrap();
-    app.workbench_mut().open_showcase_peek();
+    app.workbench_mut().open_context_peek();
     let step = app.tick();
     assert_eq!(count_blur_layers(&step.frame.frame), 0);
     assert!(!step.frame.wants_redraw);

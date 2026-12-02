@@ -1,5 +1,5 @@
 use purloom_core::{Command, History, LoopRange, Project, Tick, MAX_TIME};
-use purloom_ui::views::{DragPhase, LoopGrab};
+use crate::legacy_domain::views::{DragPhase, LoopGrab};
 
 use super::geometry::{snapped, step_at, whole};
 use super::{Applied, Editor, Scene, ViewContext};
@@ -18,6 +18,7 @@ pub(super) struct LoopDrag {
 }
 
 impl LoopDrag {
+    #[allow(dead_code)]
     pub(super) fn preview(&self) -> Option<(i64, i64)> {
         self.preview
     }

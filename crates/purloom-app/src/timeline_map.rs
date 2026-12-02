@@ -1,5 +1,5 @@
 use purloom_core::{Meter, MeterMap, RateMap, Tick};
-use purloom_ui::timeline::MeterEntry;
+use crate::legacy_domain::timeline::MeterEntry;
 
 pub fn meters_for_ui(meters: &MeterMap) -> Vec<MeterEntry> {
     meters

@@ -389,10 +389,17 @@ impl Studio {
     }
 
     pub fn take_peaks(&mut self) -> [f32; 2] {
-        self.audio
+        let peaks = self
+            .audio
             .port
             .as_mut()
-            .map_or([0.0; 2], |port| port.take_peaks())
+            .map_or([0.0; 2], |port| port.take_peaks());
+        let clip_l = !peaks[0].is_finite() || peaks[0] >= 1.0;
+        let clip_r = !peaks[1].is_finite() || peaks[1] >= 1.0;
+        if clip_l || clip_r {
+            self.latch_master_clip(clip_l, clip_r);
+        }
+        peaks
     }
 
     pub fn take_dsp_probe_consumer(&mut self) -> Option<purloom_engine::DspProbeConsumer> {

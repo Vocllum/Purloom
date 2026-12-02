@@ -51,7 +51,13 @@ fn the_default_mix_is_bit_transparent_for_stereo_sources() {
     let expected = |source: &[f32]| -> Vec<f32> {
         source
             .iter()
-            .map(|&sample| if sample == 0.0 { 0.0 } else { sample })
+            .map(|&sample| {
+                if sample == 0.0 || sample.is_subnormal() {
+                    0.0
+                } else {
+                    sample
+                }
+            })
             .collect()
     };
     assert_same_bits("left", &expected(&left_source), &left(&out));

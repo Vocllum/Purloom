@@ -1358,7 +1358,7 @@ mod tests {
 
     #[test]
     fn resolves_rich_dia_hints_across_all_daw_surfaces() {
-        let vm = StudioViewModel::showcase();
+        let vm = crate::snapshot::test_fixture_vm();
 
         // 1. Device knob with Shift/Alt/DblClick modifiers
         let dev_hint = resolve_context_hint(

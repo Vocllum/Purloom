@@ -2,7 +2,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 
 use purloom_core::{Clip, ClipId, Command, Project, RateMap, Tick, TrackId, MAX_TIME};
-use purloom_ui::views::Ghost;
+use crate::legacy_domain::views::Ghost;
 
 use super::geometry::{end_at, snapped, whole};
 use super::{Input, Preview, Scene};
@@ -178,6 +178,7 @@ impl Drag {
         self.preview = Preview { ghosts, guide };
     }
 
+    #[allow(dead_code)]
     pub(super) fn dims(&self, id: u64) -> bool {
         !self.copy && self.is_moving(ClipId(id))
     }

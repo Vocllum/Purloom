@@ -16,8 +16,8 @@ use purloom_core::{Addr, ClipId, DeviceId, ParamKey, Tick, TrackId};
 use purloom_devices::factory::TEMPLATES;
 use purloom_features::{
     arranger, comping, device_dock, footer, inspector, mixer, peek, piano_roll, sidebar, topbar,
-    ClipKindVm, ControlPhase, CrossfadeCurve, DeviceKindVm, ExprLaneKind, StudioViewModel,
-    TrackKindVm, V2Action, V2Workbench, ViewMode,
+    ClipKindVm, ControlPhase, CrossfadeCurve, DeviceKindVm, ExprLaneKind, TrackKindVm, V2Action,
+    ViewMode,
 };
 use purloom_gfx::{
     Command as GfxCommand, GpuContext, GpuRenderer, Mask, Point, Rect, WgpuPowerPreference,
@@ -178,7 +178,7 @@ fn t1_f01_peek_snapshot_gpu_renders_valid_png() {
 fn t1_f01_peek_blur_budget_steady_state() {
     let mut app = SilentE2eApp::new();
     app.workbench_mut().set_theme(ThemeId::Night);
-    app.workbench_mut().open_showcase_peek();
+    app.workbench_mut().open_context_peek();
     let step = app.tick();
     assert!(
         count_blur_layers(&step.frame.frame) >= 1,
@@ -390,7 +390,7 @@ fn t1_f03_tide_steady_state_preserves_static_cache() {
 #[test]
 fn t1_f03_overlay_playhead_active_even_with_peek_open() {
     let mut app = SilentE2eApp::new();
-    app.workbench_mut().open_showcase_peek();
+    app.workbench_mut().open_context_peek();
     let step = app.tick();
     assert_eq!(
         step.frame.frame.overlay.playheads.len(),
@@ -776,7 +776,7 @@ fn t1_f07_reduce_transparency_disables_blur_layers() {
         .insert("reduce_transparency".to_owned(), serde_json::json!(true));
     let updated: Workspace = serde_json::from_value(val).unwrap();
     app.workbench_mut().workspace = updated;
-    app.workbench_mut().open_showcase_peek();
+    app.workbench_mut().open_context_peek();
     let step = app.tick();
     assert_eq!(
         count_blur_layers(&step.frame.frame),
@@ -859,7 +859,7 @@ fn t1_f08_click_outside_dismisses_transient_peek() {
 fn t1_f08_popover_over_night_peek_is_opaque() {
     let mut app = SilentE2eApp::new();
     app.workbench_mut().set_theme(ThemeId::Night);
-    app.workbench_mut().open_showcase_peek();
+    app.workbench_mut().open_context_peek();
     app.tick();
     let pid = app.workbench().workspace.peeks[0].id;
     app.click_widget(peek::ID_PEEK_PIN_BASE.child(pid));
@@ -1528,14 +1528,16 @@ fn t1_f12_peek_anchor_and_spring_motion() {
 #[test]
 fn t1_f13_parallel_rack_bounds_1280_1440_1920() {
     for (w, h) in [(1280_u32, 720_u32), (1440, 900), (1920, 1080)] {
-        let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
-        let out = wb.frame(w, h, 1.5, 1.0 / 60.0, &[]);
-        assert!(!out.frame.base.commands().is_empty());
+        let mut app = SilentE2eApp::new();
+        let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+        app.dispatch(&[V2Action::SelectTrack(keys_id)]);
+        let step = app.tick_physical(w, h, 1.5, 1.0 / 60.0);
+        assert!(!step.frame.frame.base.commands().is_empty());
         let regions = crate::harness::compute_shell_regions(
-            Rect::new(0.0, 0.0, w as f32, h as f32),
-            &wb.workspace,
+            Rect::new(0.0, 0.0, w as f32 / 1.5, h as f32 / 1.5),
+            &app.workbench().workspace,
         );
-        let dock_l = device_dock::layout_dock(regions.bottom.unwrap(), &wb.vm, &wb.workspace);
+        let dock_l = device_dock::layout_dock(regions.bottom.unwrap(), app.vm(), &app.workbench().workspace);
         assert_eq!(dock_l.cards.len(), 4);
         assert!(dock_l.cards.last().unwrap().rect.right() <= dock_l.body.right() + 0.01);
     }
@@ -1902,12 +1904,11 @@ fn t1_f15_browser_grouped_sections_and_engine_gear_settings() {
 // ============================================================================
 
 #[test]
-fn t1_f16_starter_launch_no_showcase_leakage() {
+fn t1_f16_starter_launch_no_static_fixture_leakage() {
     let app = SilentE2eApp::new();
-    assert_ne!(app.vm().project_title, "Quiet Hours");
+    assert!(!app.vm().project_title.is_empty());
     assert_eq!(app.vm().tracks.len(), 4);
     assert_eq!(app.vm().clips.len(), 8);
-    assert_eq!(StudioViewModel::showcase().project_title, "Quiet Hours");
 }
 
 #[test]

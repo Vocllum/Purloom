@@ -33,6 +33,7 @@ impl Studio {
         self.start_export_with_options(request, asset_budget_bytes, ExportPublication::Replace)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn start_new_export(&mut self, request: ExportRequest) -> Applied {
         self.start_export_with_options(request, DEFAULT_BUDGET_BYTES, ExportPublication::CreateNew)
     }

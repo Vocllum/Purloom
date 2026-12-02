@@ -6,7 +6,7 @@ use purloom_core::{
 
 use super::{refused, Studio};
 use crate::editor::Applied;
-use crate::workbench::display_text;
+use crate::legacy_domain::display_text;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AutomationTarget {

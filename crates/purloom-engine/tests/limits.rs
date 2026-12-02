@@ -105,7 +105,11 @@ fn a_plan_runs_only_at_the_rate_it_was_compiled_for() {
     engine.play().unwrap();
     let mut block = vec![0.0; 8];
     processor.process(&mut block);
-    assert_eq!(engine.collect_retired(), 2);
+    assert_eq!(engine.collect_retired(), 1);
+    assert_eq!(engine.plans_in_flight(), 1);
+    processor.process(&mut block);
+    assert_eq!(engine.collect_retired(), 1);
+    assert_eq!(engine.plans_in_flight(), 0);
 }
 
 #[test]

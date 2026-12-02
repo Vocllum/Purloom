@@ -17,9 +17,9 @@ use purloom_app::studio::{
     InputFactory, PlaybackFactory, Polled, RecordingActivity, Services, Studio, StudioEvent,
 };
 use purloom_app::{
-    Applied, Backend, BackendError, Content, DeviceListing, DeviceReport, DeviceSelector, Dialog,
+    Applied, Backend, BackendError, DeviceListing, DeviceReport, DeviceSelector,
     EventSink, InputBackend, LiveConfig, LivePlayback, PlaybackPort, PlaybackState, PlaybackStatus,
-    RunningStream, Workbench,
+    RunningStream,
 };
 use purloom_audio_io::{encode_wav, Dither, OutputFormat, WavReader, WavSpec};
 use purloom_core::{AssetId, ClipId, Command, Project, Tick, TrackId};
@@ -28,7 +28,7 @@ use purloom_engine::{
     Telemetry,
 };
 use purloom_gfx::{rasterize, Point, Rect, Scene};
-use purloom_ui::{Event, Key, Modifiers, TextSystem, Ui};
+use purloom_app::legacy_domain::Modifiers;
 
 pub const WATCHDOG: Duration = Duration::from_secs(90);
 pub const MS: u64 = 1_000_000;
@@ -717,193 +717,6 @@ pub fn primary_mod() -> Modifiers {
         control: !cfg!(target_os = "macos"),
         meta: cfg!(target_os = "macos"),
         ..Modifiers::default()
-    }
-}
-
-pub struct HeadlessWindow {
-    pub content: Content,
-    pub ui: Ui,
-    pub temp: TempDir,
-    pub playback: Rc<RefCell<Option<SimPlaybackPort>>>,
-    pub input: SimInputRig,
-    pub now: f64,
-    pub scale: f32,
-}
-
-impl HeadlessWindow {
-    pub fn new(tag: &str, rate: u32) -> Self {
-        let temp = TempDir::new(tag);
-        let playback = Rc::new(RefCell::new(None));
-        let input = SimInputRig::new(rate);
-        let mut services = Services::headless();
-        services.playback = Some(SimPlaybackPort::factory(rate, Rc::clone(&playback)));
-        services.input = Some(input.factory());
-        let mut wb = Workbench::blank(services);
-        wb.set_start_directory(temp.path().to_path_buf());
-        let mut win = Self {
-            content: Content::Workbench(Box::new(wb)),
-            ui: Ui::new(TextSystem::bundled()),
-            temp,
-            playback,
-            input,
-            now: 0.0,
-            scale: 1.0,
-        };
-        win.frame(&[]);
-        win
-    }
-
-    pub fn wb(&mut self) -> &mut Workbench {
-        match &mut self.content {
-            Content::Workbench(wb) => wb,
-            Content::DeviceChain(_) => panic!("expected Workbench"),
-        }
-    }
-
-    pub fn frame_scene(&mut self, size: (u32, u32), scale: f32, events: &[Event]) -> Scene {
-        self.now += 1.0 / 60.0;
-        self.content
-            .frame(&mut self.ui, size, scale, self.now, events)
-    }
-
-    pub fn frame(&mut self, events: &[Event]) -> Scene {
-        self.frame_scene(WINDOW_SIZE, self.scale, events)
-    }
-
-    pub fn picture_png(&mut self, size: (u32, u32), scale: f32) -> Vec<u8> {
-        let scene = self.frame_scene(size, scale, &[]);
-        rasterize(&scene).unwrap().encode_png().unwrap()
-    }
-
-    pub fn poll(&mut self) -> Polled {
-        self.now += 0.05;
-        self.content.poll(self.now)
-    }
-
-    pub fn settle(&mut self) {
-        let deadline = Instant::now() + WATCHDOG;
-        loop {
-            self.poll();
-            self.frame(&[]);
-            let wb = self.wb();
-            let jobs = wb.studio().jobs();
-            let idle = !jobs.saving
-                && !jobs.opening
-                && jobs.importing == 0
-                && jobs.suite_files == 0
-                && jobs.export.is_none()
-                && wb.pending_waveforms() == 0;
-            if idle {
-                return;
-            }
-            assert!(Instant::now() < deadline, "HeadlessWindow never settled");
-            thread::yield_now();
-        }
-    }
-
-    pub fn settle_audio(&mut self) {
-        let port = self
-            .playback
-            .borrow()
-            .clone()
-            .expect("playback port initialized");
-        port.advance(60 * MS);
-        let deadline = Instant::now() + WATCHDOG;
-        loop {
-            self.poll();
-            self.frame(&[]);
-            if self
-                .wb()
-                .studio()
-                .audio()
-                .is_some_and(|a| !a.compiling && a.rate.is_some())
-            {
-                break;
-            }
-            assert!(Instant::now() < deadline, "audio never settled");
-            thread::yield_now();
-        }
-        port.render(512);
-        self.poll();
-        self.poll();
-        self.frame(&[]);
-    }
-
-    pub fn key(&mut self, key: Key, modifiers: Modifiers) {
-        self.frame(&[Event::Key {
-            key,
-            pressed: true,
-            repeat: false,
-            modifiers,
-        }]);
-        if modifiers != Modifiers::default() {
-            self.frame(&[Event::ModifiersChanged(Modifiers::default())]);
-        }
-    }
-
-    pub fn plain(&mut self, key: Key) {
-        self.key(key, Modifiers::default());
-    }
-
-    pub fn text(&mut self, text: &str) {
-        self.frame(&[Event::Text(text.to_owned())]);
-    }
-
-    pub fn click(&mut self, at: Point) {
-        self.frame(&[Event::PointerMoved(at)]);
-        self.frame(&[
-            Event::PointerPressed {
-                at,
-                modifiers: Modifiers::default(),
-            },
-            Event::PointerReleased { at },
-        ]);
-        self.frame(&[]);
-    }
-
-    pub fn double_click(&mut self, at: Point) {
-        self.frame(&[Event::PointerMoved(at)]);
-        let modifiers = Modifiers::default();
-        self.frame(&[
-            Event::PointerPressed { at, modifiers },
-            Event::PointerReleased { at },
-            Event::PointerPressed { at, modifiers },
-            Event::PointerReleased { at },
-        ]);
-        self.frame(&[]);
-    }
-
-    pub fn drag(&mut self, from: Point, to: Point, modifiers: Modifiers) {
-        self.frame(&[Event::PointerMoved(from)]);
-        self.frame(&[Event::PointerPressed {
-            at: from,
-            modifiers,
-        }]);
-        let mid = Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5);
-        self.frame(&[Event::PointerMoved(mid)]);
-        self.frame(&[Event::PointerMoved(to)]);
-        self.frame(&[Event::PointerReleased { at: to }]);
-        self.frame(&[]);
-    }
-
-    pub fn create_project(&mut self, name: &str) {
-        self.key(Key::N, primary_mod());
-        assert_eq!(self.wb().dialog(), Dialog::Chooser);
-        self.text(name);
-        self.plain(Key::Enter);
-        self.settle();
-        assert!(self.wb().studio().is_open());
-    }
-
-    pub fn clip_center(&mut self, id: ClipId) -> Point {
-        let frame = self.wb().last_frame().cloned().expect("last frame");
-        let arr = frame.arrangement.expect("arrangement output");
-        let (_, rect) = arr
-            .clips
-            .iter()
-            .find(|(cid, _)| *cid == id.0)
-            .expect("clip visible");
-        rect.center()
     }
 }
 

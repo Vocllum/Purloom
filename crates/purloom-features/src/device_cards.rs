@@ -1175,7 +1175,7 @@ fn paint_interactive_eq_curve(
 
 pub(crate) fn split_pdc_subtitle(subtitle: &str) -> (&str, Option<&str>) {
     if let Some(idx) = subtitle.find(" · PDC ") {
-        (&subtitle[..idx], Some(&subtitle[idx + 3..]))
+        (&subtitle[..idx], Some(&subtitle[idx + " · ".len()..]))
     } else if subtitle.starts_with("PDC ") {
         ("", Some(subtitle))
     } else {
@@ -2255,7 +2255,7 @@ mod tests {
 
     #[test]
     fn parallel_subtext_renders_wet_24_without_ellipsis_at_1440_and_1280_hidpi() {
-        let vm = StudioViewModel::showcase();
+        let vm = crate::snapshot::test_fixture_vm();
         let ws = Workspace::default();
         let mut text = TextEngine::bundled_only();
         text.set_scale(1.5);

@@ -1571,7 +1571,7 @@ mod tests {
 
     #[test]
     fn footer_layout_keeps_hint_and_engine_badges_disjoint_across_widths_and_themes() {
-        let mut vm = StudioViewModel::showcase();
+        let mut vm = crate::snapshot::test_fixture_vm();
         vm.cpu_pct = 18.4;
         vm.latency_ms = 8.0;
         vm.audio_summary.sample_rate = 48_000;
@@ -1679,13 +1679,20 @@ mod tests {
         }
 
         assert!(queue.dismiss(stack_l.cards[0].id));
-        // Advance beyond Info/Success TTL (3.0s) so non-errors expire while Error remains
-        assert!(queue.tick(3.5, false));
+        // Advance beyond Info/Success TTL (3.0s) in bounded 0.25s frames so non-errors expire while Error remains
+        let mut active = true;
+        for _ in 0..16 {
+            active = queue.tick(0.25, false);
+        }
+        assert!(active);
         assert!(queue
             .visible()
             .iter()
             .all(|e| e.severity == ToastSeverity::Error));
-        assert!(!queue.tick(3.5, false));
+        for _ in 0..20 {
+            active = queue.tick(0.25, false);
+        }
+        assert!(!active);
         assert!(queue.is_empty());
     }
 }

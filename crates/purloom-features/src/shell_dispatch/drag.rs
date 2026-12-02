@@ -859,23 +859,45 @@ impl V2Workbench {
                 lane,
                 cur_vel,
                 cur_val,
+                point_idx,
                 ..
             }) => {
-                if *lane == ExprLaneKind::Velocity {
-                    actions.push(V2Action::SetNoteVelocity {
-                        clip_id: *clip_id,
-                        note_id: *note_id,
-                        velocity: *cur_vel,
-                        phase,
-                    });
+                let target_ids: Vec<u64> = if point_idx.is_none() && *lane != ExprLaneKind::Velocity {
+                    if let Some(primary) = self.vm.midi_notes.iter().find(|n| n.id == *note_id) {
+                        if !primary.selected {
+                            let sb = primary.start_beat;
+                            self.vm
+                                .midi_notes
+                                .iter()
+                                .filter(|n| !n.selected && (n.start_beat - sb).abs() < 1e-4)
+                                .map(|n| n.id)
+                                .collect()
+                        } else {
+                            vec![*note_id]
+                        }
+                    } else {
+                        vec![*note_id]
+                    }
                 } else {
-                    actions.push(V2Action::SetNoteExpression {
-                        clip_id: *clip_id,
-                        note_id: *note_id,
-                        lane: *lane,
-                        value: *cur_val,
-                        phase,
-                    });
+                    vec![*note_id]
+                };
+                for nid in target_ids {
+                    if *lane == ExprLaneKind::Velocity {
+                        actions.push(V2Action::SetNoteVelocity {
+                            clip_id: *clip_id,
+                            note_id: nid,
+                            velocity: *cur_vel,
+                            phase,
+                        });
+                    } else {
+                        actions.push(V2Action::SetNoteExpression {
+                            clip_id: *clip_id,
+                            note_id: nid,
+                            lane: *lane,
+                            value: *cur_val,
+                            phase,
+                        });
+                    }
                 }
             }
             _ => {}
@@ -2060,8 +2082,29 @@ impl V2Workbench {
                 } else {
                     0.5
                 };
-                if let Some(n) = self.vm.midi_notes.iter_mut().find(|n| n.id == note_id) {
-                    apply_note_expr_to_vm(n, lane, domain_val, norm, t_frac, point_idx);
+                let target_ids: Vec<u64> = if point_idx.is_none() && lane != ExprLaneKind::Velocity {
+                    if let Some(primary) = self.vm.midi_notes.iter().find(|n| n.id == note_id) {
+                        if !primary.selected {
+                            let sb = primary.start_beat;
+                            self.vm
+                                .midi_notes
+                                .iter()
+                                .filter(|n| !n.selected && (n.start_beat - sb).abs() < 1e-4)
+                                .map(|n| n.id)
+                                .collect()
+                        } else {
+                            vec![note_id]
+                        }
+                    } else {
+                        vec![note_id]
+                    }
+                } else {
+                    vec![note_id]
+                };
+                for &nid in &target_ids {
+                    if let Some(n) = self.vm.midi_notes.iter_mut().find(|n| n.id == nid) {
+                        apply_note_expr_to_vm(n, lane, domain_val, norm, t_frac, point_idx);
+                    }
                 }
                 if let Some(ActiveDrag::NoteExpr {
                     cur_vel, cur_val, ..
@@ -2074,22 +2117,26 @@ impl V2Workbench {
                 }
                 if lane == ExprLaneKind::Velocity {
                     self.workspace.hover_hint = Some(format!("力度  {vel} · Esc 取消"));
-                    actions.push(V2Action::SetNoteVelocity {
-                        clip_id,
-                        note_id,
-                        velocity: vel,
-                        phase: ControlPhase::Update,
-                    });
+                    for nid in target_ids {
+                        actions.push(V2Action::SetNoteVelocity {
+                            clip_id,
+                            note_id: nid,
+                            velocity: vel,
+                            phase: ControlPhase::Update,
+                        });
+                    }
                 } else {
                     self.workspace.hover_hint =
                         Some(format!("{lane:?}  {domain_val:.2} · Esc 取消"));
-                    actions.push(V2Action::SetNoteExpression {
-                        clip_id,
-                        note_id,
-                        lane,
-                        value: domain_val,
-                        phase: ControlPhase::Update,
-                    });
+                    for nid in target_ids {
+                        actions.push(V2Action::SetNoteExpression {
+                            clip_id,
+                            note_id: nid,
+                            lane,
+                            value: domain_val,
+                            phase: ControlPhase::Update,
+                        });
+                    }
                 }
             }
             Some(ActiveDrag::BrowserItem { name, .. }) => {
@@ -2157,7 +2204,7 @@ mod tests {
 
     #[test]
     fn smart_clip_trim_fade_loop_time_select_alt_dup_and_slice_drag() {
-        let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
         let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
         let cid = wb.vm.clips[0].id;
@@ -2335,7 +2382,7 @@ mod tests {
 
     #[test]
     fn mid_drag_shift_fine_clip_and_delta_fader_zero_jump() {
-        let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
         wb.set_view_mode(crate::snapshot::ViewMode::Mix);
         let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 

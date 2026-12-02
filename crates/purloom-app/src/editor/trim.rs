@@ -1,5 +1,5 @@
 use purloom_core::{Clip, ClipId, Command, Project, RateMap, Tick, MAX_TIME};
-use purloom_ui::views::{ClipEdge, Ghost};
+use crate::legacy_domain::views::{ClipEdge, Ghost};
 
 use super::geometry::{end_at, snapped, whole};
 use super::{Input, Preview, Scene};

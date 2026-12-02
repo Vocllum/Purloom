@@ -269,7 +269,7 @@ mod tests {
         assert_eq!(
             reloaded.resolve_key(
                 ActionKey::J,
-                purloom_ui::Modifiers {
+                crate::legacy_domain::Modifiers {
                     alt: true,
                     ..Default::default()
                 },
@@ -282,7 +282,7 @@ mod tests {
         assert_eq!(
             reloaded.resolve_key(
                 ActionKey::B,
-                purloom_ui::Modifiers {
+                crate::legacy_domain::Modifiers {
                     control: true,
                     ..Default::default()
                 },
@@ -325,7 +325,7 @@ mod tests {
         assert_eq!(
             boot_reg.resolve_key(
                 ActionKey::J,
-                purloom_ui::Modifiers::default(),
+                crate::legacy_domain::Modifiers::default(),
                 &arrange,
                 false,
                 false
@@ -345,7 +345,7 @@ mod tests {
         assert_eq!(
             boot_reg.resolve_key(
                 ActionKey::J,
-                purloom_ui::Modifiers {
+                crate::legacy_domain::Modifiers {
                     alt: true,
                     ..Default::default()
                 },

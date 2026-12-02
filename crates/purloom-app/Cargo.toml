@@ -13,7 +13,6 @@ purloom-engine = { path = "../purloom-engine" }
 purloom-gfx = { path = "../purloom-gfx" }
 purloom-interchange = { path = "../purloom-interchange" }
 purloom-plugin-host = { path = "../purloom-plugin-host" }
-purloom-ui = { path = "../purloom-ui" }
 purloom-ui-core = { path = "../purloom-ui-core" }
 purloom-widgets = { path = "../purloom-widgets" }
 purloom-features = { path = "../purloom-features" }

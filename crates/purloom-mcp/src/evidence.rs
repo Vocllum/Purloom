@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use purloom_app::render_workbench;
+use purloom_app::render_v2_snapshot_png;
 use purloom_app::studio::Services;
 use purloom_audio_io::{needed_bytes, AssetStore, OutputFormat};
 use purloom_core::{AssetId, Device, Project, MAX_TIME};
@@ -11,10 +11,8 @@ use purloom_engine::{
     audible_errors, export_project, ExportError, ExportRange, ExportRate, ExportSettings,
     EXPORT_RATES,
 };
-use purloom_gfx::rasterize;
 use serde_json::{json, Value};
 
-use crate::session::snapshot_workbench;
 use crate::sha256::digest;
 use crate::wav::{BoundedWav, Stop, CHANNELS};
 
@@ -202,13 +200,11 @@ pub(crate) fn snapshot(
     cancel: &AtomicBool,
 ) -> Result<Artifact, Error> {
     check_cancel(cancel)?;
-    let mut workbench = snapshot_workbench(project, services);
-    let scene = render_workbench(&mut workbench, width, height, 1.0);
-    check_cancel(cancel)?;
     let failure = Error("SNAPSHOT_FAILED", "The workbench could not render a PNG");
-    let image = rasterize(&scene).map_err(|_| failure)?;
-    let bytes = image.encode_png().map_err(|_| failure)?;
-    let fields = json!({"width": image.width(), "height": image.height(), "bytes": bytes.len(), "sha256": digest(&bytes)});
+    let (img_w, img_h, bytes) =
+        render_v2_snapshot_png(project, services, width, height).map_err(|_| failure)?;
+    check_cancel(cancel)?;
+    let fields = json!({"width": img_w, "height": img_h, "bytes": bytes.len(), "sha256": digest(&bytes)});
     check_cancel(cancel)?;
     Ok(Artifact {
         bytes,

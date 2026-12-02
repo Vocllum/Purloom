@@ -7,7 +7,7 @@ use purloom_core::{
     hash_file, ClipId, Command, DeviceId, LoopRange, NewNote, ParamKey, Project, Tempo, TempoMap,
     Tick, TrackId, TrackMix,
 };
-use purloom_ui::views::ExtensionContribution;
+use crate::legacy_domain::views::ExtensionContribution;
 use serde::{Deserialize, Deserializer};
 
 use crate::editor::{ActionScope, Selection};
