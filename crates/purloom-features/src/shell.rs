@@ -1127,7 +1127,7 @@ impl V2Workbench {
         };
         self.last_palette = effective_pal;
 
-        let craft = if self.workspace.custom_palette.is_some()
+        let base_craft = if self.workspace.custom_palette.is_some()
             && self
                 .workspace
                 .active_theme_name()
@@ -1137,6 +1137,10 @@ impl V2Workbench {
             ThemeCraft::anodized_aluminum(target_pal.select.with_alpha(0.28))
         } else {
             ThemeCraft::for_theme(theme)
+        };
+        let craft = match self.workspace.craft_override {
+            Some(override_craft) => base_craft.with_control_craft(override_craft),
+            None => base_craft,
         }
         .with_reduce_transparency(self.workspace.reduce_transparency);
         let backdrop_time_sec = self.ambient.advance_with_mode(

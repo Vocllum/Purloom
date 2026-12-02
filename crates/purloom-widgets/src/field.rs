@@ -6,7 +6,7 @@ use purloom_ui_core::{radius, type_scale, ClipHue, Palette, TextAlign, ThemeId};
 
 use crate::button::draw_checkbox;
 use crate::icons::{draw_icon, Icon};
-use crate::sheet::{draw_float_glass, draw_well, FloatGlassOptions};
+use crate::sheet::{draw_float_glass, draw_well, draw_well_crafted, FloatGlassOptions};
 use crate::{emit_e1_box, emit_focus_ring, press_rect, split_inline_pair, PaintCtx, WidgetState};
 
 /// Converts vertical pointer scrub distance (`dy_px`, dragging up is negative -> increases)
@@ -32,16 +32,16 @@ pub fn draw_scrub_field(
     }
     let pal = ctx.palette;
     let r = radius::CONTROL;
-    draw_well(rect, r, None, pal, ctx.cmds);
+    draw_well_crafted(rect, r, None, pal, ctx.craft, ctx.cmds);
 
-    if state.pressed || state.focused {
+    if (state.pressed || state.focused) && !state.disabled {
         ctx.cmds.push(Command::Outline {
             rect,
             radius: r,
             width: 1.5,
             color: pal.select,
         });
-    } else if state.hovered {
+    } else if state.hovered && !state.disabled {
         ctx.cmds.push(Command::Outline {
             rect,
             radius: r,
@@ -115,7 +115,7 @@ pub fn draw_select_chip(ctx: &mut PaintCtx<'_>, rect: Rect, value: &str, state: 
             !pressed,
         );
     } else {
-        draw_well(draw_r, r, Some(fill), pal, ctx.cmds);
+        draw_well_crafted(draw_r, r, Some(fill), pal, ctx.craft, ctx.cmds);
         if pressed {
             ctx.cmds.push(Command::InnerShadow {
                 rect: draw_r,
@@ -127,7 +127,7 @@ pub fn draw_select_chip(ctx: &mut PaintCtx<'_>, rect: Rect, value: &str, state: 
             });
         }
     }
-    if state.focused {
+    if state.focused && !state.disabled {
         ctx.cmds.push(Command::Outline {
             rect: draw_r,
             radius: r,
@@ -190,15 +190,15 @@ pub fn draw_search_field(
     }
     let pal = ctx.palette;
     let r = radius::CONTROL;
-    draw_well(rect, r, None, pal, ctx.cmds);
-    if state.focused {
+    draw_well_crafted(rect, r, None, pal, ctx.craft, ctx.cmds);
+    if state.focused && !state.disabled {
         ctx.cmds.push(Command::Outline {
             rect,
             radius: r,
             width: 1.5,
             color: pal.select,
         });
-    } else if state.hovered {
+    } else if state.hovered && !state.disabled {
         ctx.cmds.push(Command::Outline {
             rect,
             radius: r,
@@ -406,7 +406,7 @@ pub fn draw_color_picker_popover(
     let custom_y = grid_y + cell * 2.0 + gap + 10.0;
     let chip_w = (rect.width - pad * 2.0).max(0.0);
     let chip_r = Rect::new(rect.x + pad, custom_y, chip_w, 24.0);
-    draw_well(chip_r, radius::CONTROL, None, pal, ctx.cmds);
+    draw_well_crafted(chip_r, radius::CONTROL, None, pal, ctx.craft, ctx.cmds);
     if chip_w >= 20.0 {
         let dot_r = Rect::new(chip_r.x + 6.0, chip_r.center().y - 6.0, 12.0, 12.0);
         draw_color_swatch(dot_r, current, false, false, pal, ctx.cmds);

@@ -216,7 +216,7 @@ pub fn draw_pill_button(
         (None, None) => {}
     }
 
-    emit_focus_ring(rect, r, state.focused, pal, ctx.cmds);
+    emit_focus_ring(rect, r, state.focused && !state.disabled, pal, ctx.cmds);
 }
 
 /// One segment in [`draw_segmented_control`].
@@ -503,5 +503,5 @@ pub fn draw_transport_button(
             );
         }
     }
-    emit_focus_ring(rect, r, state.focused, pal, ctx.cmds);
+    emit_focus_ring(rect, r, state.focused && !state.disabled, pal, ctx.cmds);
 }

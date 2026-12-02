@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use purloom_gfx::{Color, Command, LineCapStyle, Mask, PathData, Point, Rect, StrokeStyle};
-use purloom_ui_core::{Elevation, Material, Palette, ShadowKind, ThemeCraft, ThemeId};
+use purloom_ui_core::{
+    ControlCraft, Elevation, Material, Palette, ShadowKind, ThemeCraft, ThemeId,
+};
 
 /// Splitter axis orientation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -152,6 +154,79 @@ pub fn draw_well(
     }
     let fill = fill.unwrap_or(palette.well);
     Elevation::I1Well.emit(rect, radius, fill, palette, cmds);
+}
+
+/// Craft-aware recessed `I1 Well`: `Glaze` stays borderless; non-default crafts remain isolated.
+pub fn draw_well_crafted(
+    rect: Rect,
+    radius: f32,
+    fill: Option<Color>,
+    palette: &Palette,
+    craft: &ThemeCraft,
+    cmds: &mut Vec<Command>,
+) {
+    if rect.is_empty() {
+        return;
+    }
+    let base_fill = fill.unwrap_or(palette.well);
+    match craft.control_craft {
+        ControlCraft::Glaze => {
+            Elevation::I1Well.emit(rect, radius, base_fill, palette, cmds);
+        }
+        ControlCraft::Letterpress => {
+            Elevation::I1Well.emit(rect, radius, base_fill, palette, cmds);
+            cmds.push(Command::Outline {
+                rect,
+                radius,
+                width: 0.75,
+                color: palette.line.with_alpha(0.55),
+            });
+        }
+        ControlCraft::Frost => {
+            Elevation::I1Well.emit(
+                rect,
+                radius,
+                base_fill.with_alpha(base_fill.a * 0.74),
+                palette,
+                cmds,
+            );
+            cmds.push(Command::Outline {
+                rect,
+                radius,
+                width: 1.0,
+                color: palette.light.with_alpha(0.42),
+            });
+        }
+        ControlCraft::Anodized => {
+            let dye = craft
+                .brushed
+                .map_or(Color::TRANSPARENT, |metal| metal.dye);
+            let streak = craft.brushed.map_or(0.4, |metal| metal.streak * 0.7);
+            cmds.push(Command::BrushedMetal {
+                rect,
+                radius: [radius; 4],
+                base: base_fill,
+                tint: dye,
+                chamfer_light: Color::TRANSPARENT,
+                chamfer_shade: palette.shade,
+                grain_strength: streak,
+            });
+            for l in Elevation::I1Well
+                .layers(palette)
+                .into_iter()
+                .filter(|l| l.kind == ShadowKind::Inner)
+            {
+                cmds.push(Command::InnerShadow {
+                    rect,
+                    radius,
+                    blur: l.blur,
+                    spread: l.spread,
+                    offset: l.offset,
+                    color: l.color,
+                });
+            }
+        }
+    }
 }
 
 /// Paints an `E4 Float` glass surface (floating Peek card, popover, context menu):

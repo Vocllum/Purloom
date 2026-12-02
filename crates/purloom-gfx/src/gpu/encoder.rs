@@ -9,8 +9,8 @@ use super::atlas::GpuAtlas;
 use super::ir::{
     color_to_array, rect_to_dev, AtlasQuadInstance, PathVertex, SdfQuadInstance,
     ATLAS_MODE_R8_GLYPH, ATLAS_MODE_R8_TILE, ATLAS_MODE_RGBA_LINEAR, ATLAS_MODE_RGBA_NEAREST,
-    SDF_KIND_BACKDROP, SDF_KIND_BRUSHED_METAL, SDF_KIND_CIRCLE_ARC, SDF_KIND_FILL,
-    SDF_KIND_INNER_SHADOW, SDF_KIND_LINE, SDF_KIND_OUTER_SHADOW,
+    SDF_KIND_BACKDROP, SDF_KIND_BRUSHED_METAL, SDF_KIND_CERAMIC_CAP, SDF_KIND_CIRCLE_ARC,
+    SDF_KIND_FILL, SDF_KIND_INNER_SHADOW, SDF_KIND_LINE, SDF_KIND_OUTER_SHADOW,
 };
 use super::tess::{PathTessellator, TessClip};
 
@@ -462,6 +462,25 @@ impl<'a> SceneEncoder<'a> {
                 *chamfer_light,
                 *chamfer_shade,
                 *grain_strength,
+            ),
+            Command::CeramicCap {
+                rect,
+                radii,
+                base,
+                highlight,
+                rim_light,
+                rim_shade,
+                gloss,
+                warmth,
+            } => self.encode_ceramic_cap(
+                *rect,
+                *radii,
+                *base,
+                *highlight,
+                *rim_light,
+                *rim_shade,
+                *gloss,
+                *warmth,
             ),
             Command::Mask { x, y, mask, color } => {
                 let c = self.apply_opacity(*color);
@@ -1089,6 +1108,53 @@ impl<'a> SceneEncoder<'a> {
                 color_a: color_to_array(b_col),
                 color_b: color_to_array(t_col),
                 aux: [cl_packed[0], cl_packed[1], cs_packed[0], cs_packed[1]],
+            },
+            self.current_scissor(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_ceramic_cap(
+        &mut self,
+        rect: Rect,
+        radii: [f32; 4],
+        base: Color,
+        highlight: Color,
+        rim_light: Color,
+        rim_shade: Color,
+        gloss: f32,
+        warmth: f32,
+    ) {
+        let b_col = self.apply_opacity(base);
+        if rect.is_empty() || !b_col.a.is_finite() || b_col.a <= 0.001 {
+            return;
+        }
+        let hi_col = crate::scene::apply_ceramic_warmth(highlight, warmth);
+        let dev = rect_to_dev(rect, self.scale);
+        let r4 = [
+            radii[0].max(0.0) * self.scale,
+            radii[1].max(0.0) * self.scale,
+            radii[2].max(0.0) * self.scale,
+            radii[3].max(0.0) * self.scale,
+        ];
+        let (clip_rect, clip_radius) = self.current_rounded_clip();
+        let rl_packed = pack_color_2x16(rim_light);
+        let rs_packed = pack_color_2x16(rim_shade);
+        let gloss_val = if gloss.is_finite() {
+            gloss.clamp(1.0, 64.0)
+        } else {
+            18.0
+        };
+        self.out.push_sdf(
+            SdfQuadInstance {
+                bounds: expand_aa(dev, 1.0),
+                shape_rect: dev,
+                radii: r4,
+                clip_rect,
+                params: [clip_radius, gloss_val, self.scale, SDF_KIND_CERAMIC_CAP],
+                color_a: color_to_array(b_col),
+                color_b: color_to_array(hi_col),
+                aux: [rl_packed[0], rl_packed[1], rs_packed[0], rs_packed[1]],
             },
             self.current_scissor(),
         );

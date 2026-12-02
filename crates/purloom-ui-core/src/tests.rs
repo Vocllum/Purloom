@@ -404,3 +404,46 @@ fn wcag_aa_contrast_holds_across_all_themes() {
         );
     }
 }
+
+#[test]
+fn control_craft_defaults_to_glaze_and_isolates_overrides() {
+    assert_eq!(ControlCraft::default(), ControlCraft::Glaze);
+    for theme in ThemeId::ALL {
+        let craft = ThemeCraft::for_theme(theme);
+        assert_eq!(
+            craft.control_craft,
+            ControlCraft::Glaze,
+            "{theme:?} must default to Glaze without bleeding other crafts"
+        );
+        assert!(craft.brushed.is_none());
+    }
+
+    let alu = ThemeCraft::anodized_aluminum(ThemeId::Day.palette().select.with_alpha(0.28));
+    assert_eq!(alu.control_craft, ControlCraft::Anodized);
+
+    let custom = ThemeCraft::for_theme(ThemeId::Day).with_control_craft(ControlCraft::Letterpress);
+    assert_eq!(custom.control_craft, ControlCraft::Letterpress);
+    assert_eq!(custom.material, Material::CottonPaper);
+
+    let params = ControlCraftParams {
+        highlight_strength: 9.0,
+        shadow_strength: -1.0,
+        gloss_exponent: f32::NAN,
+        warmth: 2.0,
+        groove_depth: f32::INFINITY,
+    }
+    .sanitized();
+    assert_eq!(params.highlight_strength, 1.5);
+    assert_eq!(params.shadow_strength, 0.0);
+    assert_eq!(params.gloss_exponent, ControlCraftParams::DEFAULT.gloss_exponent);
+    assert_eq!(params.warmth, 1.0);
+    assert_eq!(params.groove_depth, ControlCraftParams::DEFAULT.groove_depth);
+
+    let mut ws = Workspace::default();
+    assert_eq!(ws.craft_override, None);
+    assert!(ws.update(WorkspaceMsg::SetControlCraft(Some(ControlCraft::Frost))));
+    assert_eq!(ws.craft_override, Some(ControlCraft::Frost));
+    assert!(!ws.update(WorkspaceMsg::SetControlCraft(Some(ControlCraft::Frost))));
+    assert!(ws.update(WorkspaceMsg::SetControlCraft(None)));
+    assert_eq!(ws.craft_override, None);
+}

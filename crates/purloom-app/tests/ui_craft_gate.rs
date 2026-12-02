@@ -892,6 +892,25 @@ fn verify_scene_finite_and_non_empty(scene: &Scene, context: &str, failures: &mu
                     && check_color_finite(*chamfer_shade)
                     && grain_strength.is_finite()
             }
+            Command::CeramicCap {
+                rect,
+                radii,
+                base,
+                highlight,
+                rim_light,
+                rim_shade,
+                gloss,
+                warmth,
+            } => {
+                check_rect_finite(*rect)
+                    && radii.iter().all(|r| r.is_finite())
+                    && check_color_finite(*base)
+                    && check_color_finite(*highlight)
+                    && check_color_finite(*rim_light)
+                    && check_color_finite(*rim_shade)
+                    && gloss.is_finite()
+                    && warmth.is_finite()
+            }
         };
         if !ok {
             failures.push(format!("[{context}] non-finite command #{idx}: {cmd:?}"));

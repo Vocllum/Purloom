@@ -945,6 +945,18 @@ fn assert_all_alphas_le(cmds: &[Command], max_alpha: f32, context: &str) {
                 check(chamfer_light.a, "BrushedMetal.chamfer_light");
                 check(chamfer_shade.a, "BrushedMetal.chamfer_shade");
             }
+            Command::CeramicCap {
+                base,
+                highlight,
+                rim_light,
+                rim_shade,
+                ..
+            } => {
+                check(base.a, "CeramicCap.base");
+                check(highlight.a, "CeramicCap.highlight");
+                check(rim_light.a, "CeramicCap.rim_light");
+                check(rim_shade.a, "CeramicCap.rim_shade");
+            }
             Command::BackdropShader {
                 primary, secondary, ..
             } => {
@@ -1224,5 +1236,562 @@ fn select_chip_active_without_focus_does_not_emit_selection_blue_outline() {
             )),
             "focused select_chip in {theme:?} should emit pal.select focus outline"
         );
+    }
+}
+
+#[test]
+fn glaze_is_isolated_default_and_non_default_crafts_stay_isolated() {
+    use purloom_ui_core::ControlCraft;
+    let mut text = make_text();
+    let knob_r = Rect::new(0.0, 0.0, 56.0, 64.0);
+    let fader_r = Rect::new(0.0, 0.0, 56.0, 140.0);
+    let toggle_r = Rect::new(0.0, 0.0, 34.0, 18.0);
+    let well_r = Rect::new(0.0, 0.0, 80.0, 28.0);
+
+    for theme in ThemeId::ALL {
+        let craft = ThemeCraft::for_theme(theme);
+        assert_eq!(craft.control_craft, ControlCraft::Glaze);
+
+        let mut knob_cmds = Vec::new();
+        let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut knob_cmds);
+        draw_knob(
+            &mut ctx,
+            knob_r,
+            &KnobSpec::new(0.6, ClipHue::Teal.color(theme)),
+            WidgetState::NORMAL,
+        );
+        assert!(
+            knob_cmds.iter().any(|c| matches!(c, Command::CeramicCap { .. })),
+            "Glaze knob in {theme:?} must render with Command::CeramicCap"
+        );
+        assert!(
+            !knob_cmds.iter().any(|c| matches!(c, Command::BrushedMetal { .. })),
+            "Glaze knob in {theme:?} must never bleed BrushedMetal"
+        );
+        assert!(
+            !knob_cmds.iter().any(|c| matches!(c, Command::Outline { .. })),
+            "Unfocused Glaze knob in {theme:?} must have zero dark circular Outline"
+        );
+
+        let mut fader_cmds = Vec::new();
+        let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut fader_cmds);
+        draw_vertical_fader(
+            &mut ctx,
+            fader_r,
+            &FaderSpec {
+                db: 0.0,
+                accent: ClipHue::Ochre.color(theme),
+                show_ticks: true,
+                readout: Some("0.0"),
+            },
+            WidgetState::NORMAL,
+        );
+        assert!(
+            fader_cmds.iter().any(|c| matches!(c, Command::CeramicCap { .. })),
+            "Glaze fader in {theme:?} must sculpt cap via Command::CeramicCap"
+        );
+        assert!(
+            !fader_cmds.iter().any(|c| matches!(c, Command::Outline { .. })),
+            "Unfocused Glaze fader in {theme:?} must have borderless slot and cap"
+        );
+
+        let mut toggle_cmds = Vec::new();
+        let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut toggle_cmds);
+        draw_toggle_switch(&mut ctx, toggle_r, 1.0, None, WidgetState::NORMAL);
+        assert!(
+            toggle_cmds.iter().any(|c| matches!(c, Command::CeramicCap { .. })),
+            "Glaze toggle in {theme:?} must use Command::CeramicCap thumb"
+        );
+        assert!(
+            !toggle_cmds.iter().any(|c| matches!(c, Command::Outline { .. })),
+            "Unfocused Glaze toggle in {theme:?} must use borderless I1Well track"
+        );
+
+        let mut well_cmds = Vec::new();
+        draw_well_crafted(well_r, 6.0, None, theme.palette(), &craft, &mut well_cmds);
+        assert!(
+            !well_cmds.iter().any(|c| matches!(c, Command::Outline { .. })),
+            "Glaze well in {theme:?} must have zero Outline"
+        );
+    }
+
+    // Non-default crafts remain strictly isolated behind ControlCraft.
+    let day = ThemeId::Day;
+    for craft_kind in [
+        ControlCraft::Letterpress,
+        ControlCraft::Frost,
+        ControlCraft::Anodized,
+    ] {
+        let craft = ThemeCraft::for_theme(day).with_control_craft(craft_kind);
+        let mut knob_cmds = Vec::new();
+        let mut ctx = PaintCtx::new(day, &craft, &mut text, &mut knob_cmds);
+        draw_knob(
+            &mut ctx,
+            knob_r,
+            &KnobSpec::new(0.5, ClipHue::Blue.color(day)),
+            WidgetState::NORMAL,
+        );
+        assert!(
+            !knob_cmds.iter().any(|c| matches!(c, Command::CeramicCap { .. })),
+            "{craft_kind:?} knob must not emit Glaze CeramicCap"
+        );
+        match craft_kind {
+            ControlCraft::Letterpress => {
+                assert!(
+                    !knob_cmds.iter().any(|c| matches!(c, Command::Shadow { .. })),
+                    "Letterpress knob must stay flush with zero outer drop shadow"
+                );
+            }
+            ControlCraft::Frost => {
+                assert!(
+                    knob_cmds.iter().any(|c| matches!(
+                        c,
+                        Command::RoundedRect { fill, .. } if fill.a < 0.85
+                    )),
+                    "Frost knob must emit translucent frosted cap"
+                );
+            }
+            ControlCraft::Anodized => {
+                assert!(
+                    knob_cmds.iter().any(|c| matches!(c, Command::BrushedMetal { .. })),
+                    "Anodized knob must emit BrushedMetal cap"
+                );
+            }
+            ControlCraft::Glaze => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn disabled_focused_controls_never_emit_focus_ring() {
+    use purloom_ui_core::ControlCraft;
+    let mut text = make_text();
+    let fader_r = Rect::new(0.0, 0.0, 56.0, 140.0);
+    let slider_r = Rect::new(0.0, 0.0, 120.0, 20.0);
+    let toggle_r = Rect::new(0.0, 0.0, 34.0, 18.0);
+    let check_r = Rect::new(0.0, 0.0, 120.0, 20.0);
+    let pill_r = Rect::new(0.0, 0.0, 88.0, 28.0);
+    let play_r = Rect::new(0.0, 0.0, 32.0, 28.0);
+    let knob_r = Rect::new(0.0, 0.0, 56.0, 64.0);
+    let scrub_r = Rect::new(0.0, 0.0, 90.0, 30.0);
+    let chip_r = Rect::new(0.0, 0.0, 96.0, 24.0);
+    let search_r = Rect::new(0.0, 0.0, 160.0, 26.0);
+
+    let disabled_unfocused = WidgetState::NORMAL.disabled(true);
+    let disabled_focused = WidgetState::NORMAL.disabled(true).focused(true);
+    let disabled_hover_press = WidgetState::NORMAL
+        .disabled(true)
+        .hovered(true)
+        .pressed(true)
+        .focused(true);
+    let enabled_focused = WidgetState::NORMAL.focused(true);
+
+    for theme in ThemeId::ALL {
+        let pal = theme.palette();
+        let has_focus_outline = |cmds: &[Command]| {
+            cmds.iter().any(|c| match c {
+                Command::Outline { color, .. } => color.r == pal.select.r && color.g == pal.select.g && color.b == pal.select.b,
+                Command::RoundedRect { border_color, .. } => border_color.r == pal.select.r && border_color.g == pal.select.g && border_color.b == pal.select.b,
+                _ => false,
+            })
+        };
+
+        for craft_kind in [
+            ControlCraft::Glaze,
+            ControlCraft::Letterpress,
+            ControlCraft::Frost,
+            ControlCraft::Anodized,
+        ] {
+            let craft = ThemeCraft::for_theme(theme).with_control_craft(craft_kind);
+
+            let assert_disabled_parity = |name: &str, cmds_u: &[Command], cmds_f: &[Command], cmds_hp: &[Command]| {
+                assert!(
+                    !has_focus_outline(cmds_f),
+                    "{theme:?}/{craft_kind:?}: disabled+focused {name} must not emit pal.select ring or border"
+                );
+                assert_eq!(
+                    cmds_f, cmds_u,
+                    "{theme:?}/{craft_kind:?}: disabled+focused {name} must match disabled+unfocused commands"
+                );
+                assert_eq!(
+                    cmds_hp, cmds_u,
+                    "{theme:?}/{craft_kind:?}: disabled+hovered+pressed+focused {name} must match disabled+unfocused commands"
+                );
+            };
+
+            let mut scrub_u = Vec::new();
+            let mut scrub_f = Vec::new();
+            let mut scrub_hp = Vec::new();
+            let mut scrub_en = Vec::new();
+            draw_scrub_field(&mut PaintCtx::new(theme, &craft, &mut text, &mut scrub_u), scrub_r, "120.00 BPM", Some("TEMPO"), TextAlign::Start, disabled_unfocused);
+            draw_scrub_field(&mut PaintCtx::new(theme, &craft, &mut text, &mut scrub_f), scrub_r, "120.00 BPM", Some("TEMPO"), TextAlign::Start, disabled_focused);
+            draw_scrub_field(&mut PaintCtx::new(theme, &craft, &mut text, &mut scrub_hp), scrub_r, "120.00 BPM", Some("TEMPO"), TextAlign::Start, disabled_hover_press);
+            draw_scrub_field(&mut PaintCtx::new(theme, &craft, &mut text, &mut scrub_en), scrub_r, "120.00 BPM", Some("TEMPO"), TextAlign::Start, enabled_focused);
+            assert_disabled_parity("draw_scrub_field", &scrub_u, &scrub_f, &scrub_hp);
+            assert!(has_focus_outline(&scrub_en), "{theme:?}/{craft_kind:?}: enabled+focused scrub field must emit focus ring");
+
+            for active in [false, true] {
+                let mut chip_u = Vec::new();
+                let mut chip_f = Vec::new();
+                let mut chip_hp = Vec::new();
+                draw_select_chip(&mut PaintCtx::new(theme, &craft, &mut text, &mut chip_u), chip_r, "1/16", disabled_unfocused.active(active));
+                draw_select_chip(&mut PaintCtx::new(theme, &craft, &mut text, &mut chip_f), chip_r, "1/16", disabled_focused.active(active));
+                draw_select_chip(&mut PaintCtx::new(theme, &craft, &mut text, &mut chip_hp), chip_r, "1/16", disabled_hover_press.active(active));
+                assert_disabled_parity("draw_select_chip", &chip_u, &chip_f, &chip_hp);
+            }
+
+            let mut search_u = Vec::new();
+            let mut search_f = Vec::new();
+            let mut search_hp = Vec::new();
+            let mut search_en = Vec::new();
+            draw_search_field(&mut PaintCtx::new(theme, &craft, &mut text, &mut search_u), search_r, "eq", "Search", disabled_unfocused);
+            draw_search_field(&mut PaintCtx::new(theme, &craft, &mut text, &mut search_f), search_r, "eq", "Search", disabled_focused);
+            draw_search_field(&mut PaintCtx::new(theme, &craft, &mut text, &mut search_hp), search_r, "eq", "Search", disabled_hover_press);
+            draw_search_field(&mut PaintCtx::new(theme, &craft, &mut text, &mut search_en), search_r, "eq", "Search", enabled_focused);
+            assert_disabled_parity("draw_search_field", &search_u, &search_f, &search_hp);
+            assert!(has_focus_outline(&search_en), "{theme:?}/{craft_kind:?}: enabled+focused search field must emit focus ring");
+
+            let fader_spec = FaderSpec {
+                db: 0.0,
+                accent: ClipHue::Ochre.color(theme),
+                show_ticks: false,
+                readout: None,
+            };
+            let mut fader_u = Vec::new();
+            let mut fader_f = Vec::new();
+            let mut fader_hp = Vec::new();
+            let mut fader_en = Vec::new();
+            draw_vertical_fader(&mut PaintCtx::new(theme, &craft, &mut text, &mut fader_u), fader_r, &fader_spec, disabled_unfocused);
+            draw_vertical_fader(&mut PaintCtx::new(theme, &craft, &mut text, &mut fader_f), fader_r, &fader_spec, disabled_focused);
+            draw_vertical_fader(&mut PaintCtx::new(theme, &craft, &mut text, &mut fader_hp), fader_r, &fader_spec, disabled_hover_press);
+            draw_vertical_fader(&mut PaintCtx::new(theme, &craft, &mut text, &mut fader_en), fader_r, &fader_spec, enabled_focused);
+            assert_disabled_parity("draw_vertical_fader", &fader_u, &fader_f, &fader_hp);
+            assert!(has_focus_outline(&fader_en), "{theme:?}/{craft_kind:?}: enabled+focused vertical fader must emit focus ring");
+
+            let mut slider_u = Vec::new();
+            let mut slider_f = Vec::new();
+            let mut slider_hp = Vec::new();
+            draw_horizontal_slider(&mut PaintCtx::new(theme, &craft, &mut text, &mut slider_u), slider_r, 0.5, pal.primary, disabled_unfocused);
+            draw_horizontal_slider(&mut PaintCtx::new(theme, &craft, &mut text, &mut slider_f), slider_r, 0.5, pal.primary, disabled_focused);
+            draw_horizontal_slider(&mut PaintCtx::new(theme, &craft, &mut text, &mut slider_hp), slider_r, 0.5, pal.primary, disabled_hover_press);
+            assert_disabled_parity("draw_horizontal_slider", &slider_u, &slider_f, &slider_hp);
+
+            let mut toggle_u = Vec::new();
+            let mut toggle_f = Vec::new();
+            let mut toggle_hp = Vec::new();
+            let mut toggle_en = Vec::new();
+            draw_toggle_switch(&mut PaintCtx::new(theme, &craft, &mut text, &mut toggle_u), toggle_r, 1.0, None, disabled_unfocused);
+            draw_toggle_switch(&mut PaintCtx::new(theme, &craft, &mut text, &mut toggle_f), toggle_r, 1.0, None, disabled_focused);
+            draw_toggle_switch(&mut PaintCtx::new(theme, &craft, &mut text, &mut toggle_hp), toggle_r, 1.0, None, disabled_hover_press);
+            draw_toggle_switch(&mut PaintCtx::new(theme, &craft, &mut text, &mut toggle_en), toggle_r, 1.0, None, enabled_focused);
+            assert_disabled_parity("draw_toggle_switch", &toggle_u, &toggle_f, &toggle_hp);
+            assert!(has_focus_outline(&toggle_en), "{theme:?}/{craft_kind:?}: enabled+focused toggle switch must emit focus ring");
+
+            for checked in [false, true] {
+                let mut check_u = Vec::new();
+                let mut check_f = Vec::new();
+                let mut check_hp = Vec::new();
+                draw_checkbox(&mut PaintCtx::new(theme, &craft, &mut text, &mut check_u), check_r, checked, Some("Snap"), disabled_unfocused);
+                draw_checkbox(&mut PaintCtx::new(theme, &craft, &mut text, &mut check_f), check_r, checked, Some("Snap"), disabled_focused);
+                draw_checkbox(&mut PaintCtx::new(theme, &craft, &mut text, &mut check_hp), check_r, checked, Some("Snap"), disabled_hover_press);
+                assert_disabled_parity("draw_checkbox", &check_u, &check_f, &check_hp);
+            }
+
+            for variant in [
+                PillVariant::Primary,
+                PillVariant::Neutral,
+                PillVariant::Ghost,
+                PillVariant::Tinted(ClipHue::Blue.color(theme)),
+            ] {
+                let mut pill_u = Vec::new();
+                let mut pill_f = Vec::new();
+                let mut pill_hp = Vec::new();
+                draw_pill_button(&mut PaintCtx::new(theme, &craft, &mut text, &mut pill_u), pill_r, Some("Export"), None, variant, disabled_unfocused);
+                draw_pill_button(&mut PaintCtx::new(theme, &craft, &mut text, &mut pill_f), pill_r, Some("Export"), None, variant, disabled_focused);
+                draw_pill_button(&mut PaintCtx::new(theme, &craft, &mut text, &mut pill_hp), pill_r, Some("Export"), None, variant, disabled_hover_press);
+                assert_disabled_parity("draw_pill_button", &pill_u, &pill_f, &pill_hp);
+            }
+
+            for kind in [
+                TransportKind::Play,
+                TransportKind::Stop,
+                TransportKind::Record,
+                TransportKind::Loop,
+            ] {
+                let mut tr_u = Vec::new();
+                let mut tr_f = Vec::new();
+                let mut tr_hp = Vec::new();
+                draw_transport_button(&mut PaintCtx::new(theme, &craft, &mut text, &mut tr_u), play_r, kind, false, disabled_unfocused);
+                draw_transport_button(&mut PaintCtx::new(theme, &craft, &mut text, &mut tr_f), play_r, kind, false, disabled_focused);
+                draw_transport_button(&mut PaintCtx::new(theme, &craft, &mut text, &mut tr_hp), play_r, kind, false, disabled_hover_press);
+                assert_disabled_parity("draw_transport_button", &tr_u, &tr_f, &tr_hp);
+            }
+
+            let knob_spec = KnobSpec::new(0.5, pal.select);
+            let mut knob_u = Vec::new();
+            let mut knob_f = Vec::new();
+            let mut knob_hp = Vec::new();
+            draw_knob(&mut PaintCtx::new(theme, &craft, &mut text, &mut knob_u), knob_r, &knob_spec, disabled_unfocused);
+            draw_knob(&mut PaintCtx::new(theme, &craft, &mut text, &mut knob_f), knob_r, &knob_spec, disabled_focused);
+            draw_knob(&mut PaintCtx::new(theme, &craft, &mut text, &mut knob_hp), knob_r, &knob_spec, disabled_hover_press);
+            assert_disabled_parity("draw_knob", &knob_u, &knob_f, &knob_hp);
+        }
+    }
+}
+
+fn wcag_contrast_rgba(a: [u8; 4], b: [u8; 4]) -> f32 {
+    let l = |c: [u8; 4]| {
+        let lin = |u: u8| {
+            let s = f32::from(u) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+    };
+    let la = l(a);
+    let lb = l(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[test]
+fn glaze_dark_and_saturated_buttons_preserve_rendered_contrast_on_gpu_and_cpu() {
+    use purloom_gfx::{
+        rasterize, FrameScene, GpuContext, GpuRenderer, Scene, WgpuPowerPreference,
+    };
+    use std::sync::Arc;
+
+    let gpu_ctx = GpuContext::new(WgpuPowerPreference::HighPerformance)
+        .or_else(|_| GpuContext::new(WgpuPowerPreference::LowPower))
+        .ok()
+        .map(Arc::new);
+    let mut renderer = gpu_ctx.map(GpuRenderer::new);
+    let mut text = make_text();
+
+    let render_both = |renderer: &mut Option<GpuRenderer>, pal: &Palette, cmds: Vec<Command>| {
+        let mut scene = Scene::with_scale(140, 64, 1.0, pal.sheet);
+        for cmd in cmds {
+            scene.push(cmd);
+        }
+        let cpu = rasterize(&scene).expect("cpu button render");
+        let gpu = renderer.as_mut().map(|r| {
+            r.render_headless(&FrameScene::new(scene), 1, Color::rgb(0xFF, 0xFF, 0xFF))
+                .expect("gpu button render")
+                .0
+        });
+        (cpu, gpu)
+    };
+
+    for theme in ThemeId::ALL {
+        let pal = theme.palette();
+        let craft = ThemeCraft::for_theme(theme);
+
+        // Verify emit_e1_box in Glaze raised mode emits no redundant trailing InnerShadow.
+        let mut box_cmds = Vec::new();
+        {
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut box_cmds);
+            emit_e1_box(
+                &mut ctx,
+                Rect::new(16.0, 16.0, 40.0, 28.0),
+                4.0,
+                pal.play,
+                Color::TRANSPARENT,
+                0.0,
+                false,
+                true,
+            );
+        }
+        assert!(
+            box_cmds.iter().any(|c| matches!(c, Command::CeramicCap { .. })),
+            "{theme:?}: raised Glaze box must emit Command::CeramicCap"
+        );
+        assert!(
+            !box_cmds.iter().any(|c| matches!(c, Command::InnerShadow { .. })),
+            "{theme:?}: raised Glaze box must not stack redundant InnerShadow over CeramicCap"
+        );
+
+        let play_r = Rect::new(20.0, 16.0, 32.0, 28.0);
+        let mut play_bg_cmds = Vec::new();
+        {
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut play_bg_cmds);
+            emit_e1_box(
+                &mut ctx,
+                play_r,
+                4.0,
+                pal.play,
+                Color::TRANSPARENT,
+                0.0,
+                false,
+                true,
+            );
+        }
+        let mut play_fg_cmds = Vec::new();
+        {
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut play_fg_cmds);
+            draw_transport_button(&mut ctx, play_r, TransportKind::Play, false, WidgetState::NORMAL);
+        }
+
+        let primary_r = Rect::new(20.0, 16.0, 92.0, 28.0);
+        let mut primary_bg_cmds = Vec::new();
+        {
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut primary_bg_cmds);
+            emit_e1_box(
+                &mut ctx,
+                primary_r,
+                4.0,
+                pal.primary,
+                Color::TRANSPARENT,
+                0.0,
+                false,
+                true,
+            );
+        }
+        let mut primary_fg_cmds = Vec::new();
+        {
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut primary_fg_cmds);
+            draw_pill_button(
+                &mut ctx,
+                primary_r,
+                Some("Export"),
+                None,
+                PillVariant::Primary,
+                WidgetState::NORMAL,
+            );
+        }
+
+        let mut primary_hov_bg_cmds = Vec::new();
+        {
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut primary_hov_bg_cmds);
+            emit_e1_box(
+                &mut ctx,
+                primary_r,
+                4.0,
+                pal.primary.mix(pal.raised, 0.08),
+                Color::TRANSPARENT,
+                0.0,
+                false,
+                true,
+            );
+        }
+        let mut primary_hov_fg_cmds = Vec::new();
+        {
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut primary_hov_fg_cmds);
+            draw_pill_button(
+                &mut ctx,
+                primary_r,
+                Some("Export"),
+                None,
+                PillVariant::Primary,
+                WidgetState::NORMAL.hovered(true),
+            );
+        }
+
+        let msr_r = Rect::new(20.0, 20.0, 62.0, 18.0);
+        let mut msr_fg_cmds = Vec::new();
+        let msr_rects = {
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut msr_fg_cmds);
+            draw_track_msr(
+                &mut ctx,
+                msr_r,
+                TrackMsrState {
+                    mute: true,
+                    solo: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let mut mute_bg_cmds = Vec::new();
+        {
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut mute_bg_cmds);
+            emit_e1_box(
+                &mut ctx,
+                msr_rects.mute,
+                3.0,
+                pal.ink,
+                pal.ink,
+                1.0,
+                false,
+                true,
+            );
+        }
+        let mut solo_bg_cmds = Vec::new();
+        {
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut solo_bg_cmds);
+            emit_e1_box(
+                &mut ctx,
+                msr_rects.solo,
+                3.0,
+                pal.playhead,
+                pal.playhead,
+                1.0,
+                false,
+                true,
+            );
+        }
+
+        let checks = [
+            ("Play", play_bg_cmds, play_fg_cmds, play_r, pal.play_on),
+            ("Primary", primary_bg_cmds, primary_fg_cmds, primary_r, pal.on_primary),
+            ("PrimaryHovered", primary_hov_bg_cmds, primary_hov_fg_cmds, primary_r, pal.on_primary),
+            ("ActiveMute", mute_bg_cmds, msr_fg_cmds.clone(), msr_rects.mute, pal.raised),
+            ("ActiveSolo", solo_bg_cmds, msr_fg_cmds, msr_rects.solo, pal.on_primary),
+        ];
+
+        for (label, bg_cmds, fg_cmds, rect, fg_tok) in checks {
+            let fg_px = [
+                (fg_tok.r * 255.0).round() as u8,
+                (fg_tok.g * 255.0).round() as u8,
+                (fg_tok.b * 255.0).round() as u8,
+                255,
+            ];
+            let (bg_cpu, bg_gpu) = render_both(&mut renderer, pal, bg_cmds);
+            let (fg_cpu, fg_gpu) = render_both(&mut renderer, pal, fg_cmds);
+
+            let cx = rect.center().x.round() as u32;
+            let cy = rect.center().y.round() as u32;
+            let tlx = (rect.x + rect.width * 0.36).round() as u32;
+            let tly = (rect.y + rect.height * 0.28).round() as u32;
+
+            let check_img = |backend: &str, bg_img: &purloom_gfx::Image, fg_img: &purloom_gfx::Image| {
+                let bg_center = bg_img.pixel(cx, cy).expect("bg center");
+                let bg_peak = bg_img.pixel(tlx, tly).expect("bg dome peak");
+                let c_center = wcag_contrast_rgba(bg_center, fg_px);
+                let c_peak = wcag_contrast_rgba(bg_peak, fg_px);
+                assert!(
+                    c_center >= 4.5,
+                    "{theme:?} {backend} {label}: center contrast {c_center:.2}:1 < 4.5:1 (bg={bg_center:?}, fg={fg_px:?})"
+                );
+                assert!(
+                    c_peak >= 4.5,
+                    "{theme:?} {backend} {label}: dome peak contrast {c_peak:.2}:1 < 4.5:1 (bg={bg_peak:?}, fg={fg_px:?})"
+                );
+
+                // Also verify the actual rendered foreground glyph/icon pixels inside the button center region.
+                let mut best_fg_contrast = 0.0_f32;
+                let x0 = (rect.x + 2.0).floor() as u32;
+                let y0 = (rect.y + 2.0).floor() as u32;
+                let x1 = (rect.right() - 2.0).ceil() as u32;
+                let y1 = (rect.bottom() - 2.0).ceil() as u32;
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        if let Some(p) = fg_img.pixel(x, y) {
+                            best_fg_contrast = best_fg_contrast.max(wcag_contrast_rgba(bg_center, p));
+                        }
+                    }
+                }
+                assert!(
+                    best_fg_contrast >= 4.5,
+                    "{theme:?} {backend} {label}: rendered fg-to-bg contrast {best_fg_contrast:.2}:1 < 4.5:1"
+                );
+            };
+
+            check_img("cpu", &bg_cpu, &fg_cpu);
+            if let (Some(bg_g), Some(fg_g)) = (&bg_gpu, &fg_gpu) {
+                check_img("gpu", bg_g, fg_g);
+            }
+        }
     }
 }

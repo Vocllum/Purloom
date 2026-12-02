@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use purloom_gfx::Color;
-use purloom_ui_core::{ClipHue, Key, Modifiers, ThemeId, ViewPreset, PPQ};
+use purloom_ui_core::{ClipHue, ControlCraft, Key, Modifiers, ThemeId, ViewPreset, PPQ};
 use purloom_widgets::{FilterMode, MiniMidiNote, OscWave};
 
 /// High-level view mode (3 Figma presets + Comp sub-mode for Take Lane comping).
@@ -1039,6 +1039,7 @@ pub enum V2Action {
 
     // View, Theme, Audio Settings & Window Controls (R2, M4)
     SetTheme(ThemeId),
+    SetControlCraft(Option<ControlCraft>),
     ImportCustomTheme { path: Option<PathBuf> },
     SetViewMode(ViewMode),
     SetAudioSampleRate(u32),

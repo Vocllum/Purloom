@@ -10,7 +10,7 @@ use purloom_gfx::{
 };
 use purloom_ui_core::{radius, type_scale, TextAlign};
 
-use crate::sheet::draw_well;
+use crate::sheet::draw_well_crafted;
 use crate::PaintCtx;
 
 /// Filter topology for [`draw_eq_curve`].
@@ -118,7 +118,7 @@ pub fn draw_eq_curve(
     }
     let pal = ctx.palette;
     let r = radius::CONTROL;
-    draw_well(rect, r, None, pal, ctx.cmds);
+    draw_well_crafted(rect, r, None, pal, ctx.craft, ctx.cmds);
     ctx.cmds.push(Command::PushRoundedClip { rect, radius: r });
 
     let pad_top = if spec.header_readout.is_some() {
@@ -330,7 +330,7 @@ pub fn draw_osc_display(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &OscDisplaySpe
     }
     let pal = ctx.palette;
     let r = radius::CONTROL;
-    draw_well(rect, r, None, pal, ctx.cmds);
+    draw_well_crafted(rect, r, None, pal, ctx.craft, ctx.cmds);
     ctx.cmds.push(Command::PushRoundedClip { rect, radius: r });
 
     let top_pad = if spec.header_readout.is_some() {

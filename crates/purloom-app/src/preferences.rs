@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use purloom_engine::MAX_DAG_WORKERS;
+use purloom_ui_core::ControlCraft;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 
@@ -100,10 +101,37 @@ pub enum ThemePresetPreference {
 #[serde(rename_all = "snake_case")]
 pub enum ControlStylePreference {
     #[default]
-    Paper,
-    Moonlit,
-    Meadow,
-    Tide,
+    Auto,
+    #[serde(alias = "paper")]
+    Glaze,
+    #[serde(alias = "meadow")]
+    Letterpress,
+    #[serde(alias = "tide")]
+    Frost,
+    #[serde(alias = "moonlit")]
+    Anodized,
+}
+
+impl ControlStylePreference {
+    pub const fn into_override(self) -> Option<ControlCraft> {
+        match self {
+            Self::Auto => None,
+            Self::Glaze => Some(ControlCraft::Glaze),
+            Self::Letterpress => Some(ControlCraft::Letterpress),
+            Self::Frost => Some(ControlCraft::Frost),
+            Self::Anodized => Some(ControlCraft::Anodized),
+        }
+    }
+
+    pub const fn from_override(craft: Option<ControlCraft>) -> Self {
+        match craft {
+            None => Self::Auto,
+            Some(ControlCraft::Glaze) => Self::Glaze,
+            Some(ControlCraft::Letterpress) => Self::Letterpress,
+            Some(ControlCraft::Frost) => Self::Frost,
+            Some(ControlCraft::Anodized) => Self::Anodized,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -177,7 +205,7 @@ impl Default for ThemePreferences {
     fn default() -> Self {
         Self {
             preset: ThemePresetPreference::Day,
-            control_style: ControlStylePreference::Paper,
+            control_style: ControlStylePreference::Auto,
             ambient_backdrop: AmbientBackdropModePreference::Auto,
             lch_adjust: LchAdjustPreference::default(),
             radius_scale: 1.0,
@@ -1351,7 +1379,7 @@ mod tests {
         let theme: ThemePreferences = serde_json::from_str("{}").unwrap();
         assert_eq!(theme, ThemePreferences::default());
         assert_eq!(theme.preset, ThemePresetPreference::Day);
-        assert_eq!(theme.control_style, ControlStylePreference::Paper);
+        assert_eq!(theme.control_style, ControlStylePreference::Auto);
         assert_eq!(theme.radius_scale, 1.0);
         assert!(!theme.material_policy.allow_glass_blur);
         assert_eq!(theme.material_policy.blur_radius, 0.0);
@@ -1384,7 +1412,7 @@ mod tests {
         token_overrides.insert("control/fill".to_owned(), "#112233".to_owned());
         let full_theme = ThemePreferences {
             preset: ThemePresetPreference::Tide,
-            control_style: ControlStylePreference::Tide,
+            control_style: ControlStylePreference::Glaze,
             ambient_backdrop: AmbientBackdropModePreference::Calm,
             lch_adjust: LchAdjustPreference {
                 lightness_delta: -0.05,
@@ -1443,7 +1471,7 @@ mod tests {
         let mut prefs = Preferences::default();
         prefs.set_theme(ThemePreferences {
             preset: ThemePresetPreference::Meadow,
-            control_style: ControlStylePreference::Meadow,
+            control_style: ControlStylePreference::Letterpress,
             ambient_backdrop: AmbientBackdropModePreference::Static,
             lch_adjust: LchAdjustPreference {
                 lightness_delta: 0.05,
@@ -1559,7 +1587,7 @@ mod tests {
         // Editing theme.preset still preserves unknown subkeys without rounding or unescaping.
         let mut edited_theme = loaded.preferences;
         edited_theme.theme.preset = ThemePresetPreference::Night;
-        edited_theme.theme.control_style = ControlStylePreference::Moonlit;
+        edited_theme.theme.control_style = ControlStylePreference::Anodized;
         let encoded_edited = encode_preferences(&edited_theme).unwrap();
         assert!(encoded_edited.contains(r#""preset":"night""#));
         assert!(encoded_edited.contains(r#""accent":"\u0061""#));
@@ -1653,10 +1681,28 @@ mod tests {
         .unwrap();
         assert!(!legacy.theme_fallback);
         assert_eq!(legacy.preferences.theme.preset, ThemePresetPreference::Tide);
+        assert_eq!(legacy.preferences.theme.control_style, ControlStylePreference::Frost);
         assert_eq!(
             legacy.preferences.theme.ambient_backdrop,
             AmbientBackdropModePreference::Auto
         );
+
+        for (raw, expected) in [
+            ("paper", ControlStylePreference::Glaze),
+            ("meadow", ControlStylePreference::Letterpress),
+            ("tide", ControlStylePreference::Frost),
+            ("moonlit", ControlStylePreference::Anodized),
+            ("auto", ControlStylePreference::Auto),
+            ("glaze", ControlStylePreference::Glaze),
+            ("letterpress", ControlStylePreference::Letterpress),
+            ("frost", ControlStylePreference::Frost),
+            ("anodized", ControlStylePreference::Anodized),
+        ] {
+            let json = format!(r#"{{"version":1,"theme":{{"control_style":"{raw}"}}}}"#);
+            let parsed = decode_preferences(json.as_bytes()).unwrap();
+            assert!(!parsed.theme_fallback, "failed alias {raw}");
+            assert_eq!(parsed.preferences.theme.control_style, expected);
+        }
 
         for mode in [
             AmbientBackdropModePreference::Off,

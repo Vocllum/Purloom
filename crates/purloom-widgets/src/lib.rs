@@ -17,7 +17,8 @@ mod tests;
 
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
-    Elevation, InputState, Palette, ShadowKind, TextEngine, ThemeCraft, ThemeId, WidgetId,
+    ControlCraft, ControlCraftParams, Elevation, InputState, Palette, ShadowKind, TextEngine,
+    ThemeCraft, ThemeId, WidgetId,
 };
 
 pub use button::{
@@ -45,8 +46,8 @@ pub use knob::{
 };
 pub use sheet::{
     draw_desk_backdrop, draw_desk_backdrop_with_palette, draw_float_glass,
-    draw_layout_edit_outline, draw_seam, draw_sheet, draw_splitter, draw_well, FloatGlassOptions,
-    Orientation,
+    draw_layout_edit_outline, draw_seam, draw_sheet, draw_splitter, draw_well, draw_well_crafted,
+    FloatGlassOptions, Orientation,
 };
 
 /// Interactive presentation state for a single widget, resolved from `InputState`.
@@ -184,13 +185,168 @@ pub(crate) fn emit_focus_ring(
     });
 }
 
-/// Shared tactile `E1` box surface:
-/// - `pressed`: collapses outer drop shadow, draws recessed fill + top `pal.shade` inner shadow
-///   + inverted `(0, -1)` bottom `pal.light` rim catchlight.
-/// - `!pressed && raised`: emits `E1Raised` drop shadows, surface fill (routing neutral Aluminum
-///   surfaces through `BrushedMetal`), optional border BEFORE the 1px top `pal.light` chamfer so
-///   the border never overwrites the specular highlight.
-/// - `!pressed && !raised`: flat surface + optional border.
+pub(crate) struct GlazeCapColors {
+    pub highlight: Color,
+    pub rim_light: Color,
+    pub rim_shade: Color,
+    pub gloss: f32,
+    pub warmth: f32,
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub(crate) fn relative_luminance(c: Color) -> f32 {
+    0.2126 * srgb_to_linear(c.r) + 0.7152 * srgb_to_linear(c.g) + 0.0722 * srgb_to_linear(c.b)
+}
+
+pub(crate) fn glaze_cap_colors(
+    fill: Color,
+    pal: &Palette,
+    params: ControlCraftParams,
+    pressed: bool,
+    alpha_mul: f32,
+) -> GlazeCapColors {
+    let a = alpha_mul.clamp(0.0, 1.0);
+    let hi_s = params.highlight_strength.clamp(0.0, 1.5);
+    let sh_s = params.shadow_strength.clamp(0.0, 1.5);
+    let gloss = params.gloss_exponent.clamp(4.0, 64.0);
+    let luma = relative_luminance(fill);
+    let max_c = fill.r.max(fill.g).max(fill.b).clamp(0.0, 1.0);
+    let min_c = fill.r.min(fill.g).min(fill.b).clamp(0.0, 1.0);
+    let chroma = max_c - min_c;
+
+    if luma >= 0.55 && chroma < 0.25 {
+        if pal.is_dark() {
+            let hi_rgb = fill.mix(Color::rgb(0xF5, 0xF8, 0xFF), 0.35);
+            return GlazeCapColors {
+                highlight: hi_rgb.with_alpha((0.55 * hi_s).clamp(0.0, 1.0) * a),
+                rim_light: Color::rgb(0xFF, 0xFF, 0xFF)
+                    .with_alpha((if pressed { 0.28 } else { 0.65 } * hi_s).clamp(0.0, 1.0) * a),
+                rim_shade: Color::rgb(0x03, 0x06, 0x0C)
+                    .with_alpha((if pressed { 0.42 } else { 0.28 } * sh_s).clamp(0.0, 0.55) * a),
+                gloss,
+                warmth: params.warmth.min(-0.15),
+            };
+        }
+        return GlazeCapColors {
+            highlight: Color::rgb(0xFF, 0xFD, 0xF8)
+                .with_alpha((0.92 * hi_s).clamp(0.0, 1.0) * a),
+            rim_light: Color::rgb(0xFF, 0xFF, 0xFE)
+                .with_alpha((if pressed { 0.35 } else { 0.90 } * hi_s).clamp(0.0, 1.0) * a),
+            rim_shade: pal
+                .shade
+                .with_alpha((pal.shade.a * if pressed { 0.95 } else { 0.72 } * sh_s).clamp(0.0, 0.35) * a),
+            gloss,
+            warmth: params.warmth.max(0.18),
+        };
+    }
+
+    if pal.is_dark() && luma < 0.12 && chroma < 0.20 {
+        let hi_rgb = fill.mix(Color::rgb(0x5A, 0x6A, 0x86), 0.45);
+        return GlazeCapColors {
+            highlight: hi_rgb.with_alpha((0.88 * hi_s).clamp(0.0, 1.0) * a),
+            rim_light: Color::rgb(0xDF, 0xE8, 0xFF)
+                .with_alpha((if pressed { 0.14 } else { 0.28 } * hi_s).clamp(0.0, 1.0) * a),
+            rim_shade: Color::rgb(0x03, 0x06, 0x0C)
+                .with_alpha((0.58 * sh_s).clamp(0.0, 0.85) * a),
+            gloss,
+            warmth: params.warmth.min(-0.15),
+        };
+    }
+
+    if pal.is_dark() {
+        let hi_rgb = fill.mix(Color::rgb(0xFF, 0xFD, 0xFA), 0.16);
+        GlazeCapColors {
+            highlight: hi_rgb.with_alpha((0.38 * hi_s).clamp(0.0, 1.0) * a),
+            rim_light: Color::rgb(0xFF, 0xFF, 0xFF)
+                .with_alpha((if pressed { 0.18 } else { 0.38 } * hi_s).clamp(0.0, 1.0) * a),
+            rim_shade: Color::rgb(0x03, 0x06, 0x0C)
+                .with_alpha((if pressed { 0.55 } else { 0.42 } * sh_s).clamp(0.0, 0.70) * a),
+            gloss,
+            warmth: params.warmth.min(-0.15),
+        }
+    } else {
+        let t = ((luma - 0.02) / 0.14).clamp(0.0, 1.0);
+        let lift = 0.15 - 0.10 * t;
+        let hi_alpha = 0.50 - 0.42 * t;
+        let hi_rgb = fill.mix(Color::rgb(0xFF, 0xFD, 0xF8), lift);
+        GlazeCapColors {
+            highlight: hi_rgb.with_alpha((hi_alpha * hi_s).clamp(0.0, 1.0) * a),
+            rim_light: Color::rgb(0xFF, 0xFD, 0xF8)
+                .with_alpha((if pressed { 0.16 } else { 0.34 } * hi_s).clamp(0.0, 1.0) * a),
+            rim_shade: fill
+                .mix(Color::rgb(0x06, 0x08, 0x0D), 0.72)
+                .with_alpha((if pressed { 0.62 } else { 0.48 } * sh_s).clamp(0.0, 0.72) * a),
+            gloss,
+            warmth: params.warmth.max(0.12),
+        }
+    }
+}
+
+pub(crate) fn emit_e1_drop_shadows(
+    rect: Rect,
+    radius: f32,
+    pal: &Palette,
+    params: ControlCraftParams,
+    cmds: &mut Vec<Command>,
+) {
+    let sh_s = params.shadow_strength.clamp(0.0, 1.5);
+    for l in Elevation::E1Raised
+        .layers(pal)
+        .into_iter()
+        .filter(|l| l.kind == ShadowKind::Drop)
+    {
+        cmds.push(Command::Shadow {
+            rect,
+            radius,
+            blur: l.blur,
+            spread: l.spread,
+            offset: l.offset,
+            color: l.color.with_alpha((l.color.a * sh_s).clamp(0.0, 1.0)),
+        });
+    }
+}
+
+pub(crate) fn emit_e1_pressed_inners(
+    rect: Rect,
+    radius: f32,
+    pal: &Palette,
+    is_dark: bool,
+    alpha_mul: f32,
+    cmds: &mut Vec<Command>,
+) {
+    let a = alpha_mul.clamp(0.0, 1.0);
+    cmds.push(Command::InnerShadow {
+        rect,
+        radius,
+        blur: 2.5,
+        spread: 0.0,
+        offset: Point::new(0.0, 1.0),
+        color: pal.shade.with_alpha(pal.shade.a * a),
+    });
+    let light_a = if is_dark {
+        pal.light.a
+    } else {
+        (pal.light.a * 0.7).min(0.85)
+    };
+    cmds.push(Command::InnerShadow {
+        rect,
+        radius,
+        blur: 0.0,
+        spread: 0.0,
+        offset: Point::new(0.0, -1.0),
+        color: pal.light.with_alpha(light_a * a),
+    });
+}
+
+/// Shared tactile `E1` box surface routed strictly by `ctx.craft.control_craft`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_e1_box(
     ctx: &mut PaintCtx<'_>,
@@ -211,117 +367,224 @@ pub(crate) fn emit_e1_box(
     } else {
         0.0
     };
+    let eff_alpha = fill.a.clamp(0.0, 1.0);
 
-    if pressed {
-        let is_neutral_metal = fill.a >= 0.99
-            && ctx.craft.brushed.is_some()
-            && (fill == pal.raised
+    match ctx.craft.control_craft {
+        ControlCraft::Glaze => {
+            let soft_border = if border == pal.select {
+                border
+            } else {
+                border.with_alpha(border.a * 0.40)
+            };
+            if pressed {
+                ctx.cmds.push(Command::RoundedRect {
+                    rect,
+                    radii: [radius; 4],
+                    fill,
+                    border_width: bw,
+                    border_color: soft_border,
+                });
+                emit_e1_pressed_inners(rect, radius, pal, ctx.theme.is_dark(), eff_alpha, ctx.cmds);
+                return;
+            }
+            if raised {
+                emit_e1_drop_shadows(rect, radius, pal, ctx.craft.craft_params, ctx.cmds);
+                let g = glaze_cap_colors(fill, pal, ctx.craft.craft_params, false, eff_alpha);
+                ctx.cmds.push(Command::CeramicCap {
+                    rect,
+                    radii: [radius; 4],
+                    base: fill,
+                    highlight: g.highlight,
+                    rim_light: g.rim_light,
+                    rim_shade: g.rim_shade,
+                    gloss: (g.gloss * 0.72).clamp(4.0, 64.0),
+                    warmth: g.warmth,
+                });
+                if bw > 0.0 && border == pal.select {
+                    ctx.cmds.push(Command::Outline {
+                        rect,
+                        radius,
+                        width: bw,
+                        color: border,
+                    });
+                }
+            } else {
+                ctx.cmds.push(Command::RoundedRect {
+                    rect,
+                    radii: [radius; 4],
+                    fill,
+                    border_width: bw,
+                    border_color: soft_border,
+                });
+            }
+        }
+        ControlCraft::Letterpress => {
+            let crisp_border = if bw > 0.0 {
+                border
+            } else {
+                pal.line_strong.with_alpha(pal.line_strong.a * eff_alpha)
+            };
+            let crisp_bw = if bw > 0.0 { bw } else { 1.0 };
+            ctx.cmds.push(Command::RoundedRect {
+                rect,
+                radii: [radius; 4],
+                fill,
+                border_width: crisp_bw,
+                border_color: crisp_border,
+            });
+            if pressed {
+                emit_e1_pressed_inners(rect, radius, pal, ctx.theme.is_dark(), eff_alpha, ctx.cmds);
+            } else if raised {
+                ctx.cmds.push(Command::InnerShadow {
+                    rect,
+                    radius,
+                    blur: 1.5,
+                    spread: 0.0,
+                    offset: Point::new(0.0, 1.0),
+                    color: pal.shade_2.with_alpha(pal.shade_2.a * eff_alpha),
+                });
+            }
+        }
+        ControlCraft::Frost => {
+            let frosted_fill = fill.with_alpha((fill.a * 0.80).clamp(0.0, 0.92));
+            let frost_border = if border == pal.select {
+                border
+            } else {
+                pal.light.with_alpha(0.55 * eff_alpha)
+            };
+            let frost_bw = if bw > 0.0 { bw } else { 1.0 };
+            if pressed {
+                ctx.cmds.push(Command::RoundedRect {
+                    rect,
+                    radii: [radius; 4],
+                    fill: frosted_fill,
+                    border_width: frost_bw,
+                    border_color: frost_border,
+                });
+                emit_e1_pressed_inners(rect, radius, pal, ctx.theme.is_dark(), eff_alpha, ctx.cmds);
+                return;
+            }
+            if raised {
+                emit_e1_drop_shadows(rect, radius, pal, ctx.craft.craft_params, ctx.cmds);
+                ctx.cmds.push(Command::RoundedRect {
+                    rect,
+                    radii: [radius; 4],
+                    fill: frosted_fill,
+                    border_width: frost_bw,
+                    border_color: frost_border,
+                });
+                ctx.cmds.push(Command::InnerShadow {
+                    rect,
+                    radius,
+                    blur: 0.0,
+                    spread: 0.0,
+                    offset: Point::new(0.0, 1.0),
+                    color: pal.light.with_alpha(pal.light.a * eff_alpha),
+                });
+            } else {
+                ctx.cmds.push(Command::RoundedRect {
+                    rect,
+                    radii: [radius; 4],
+                    fill: frosted_fill,
+                    border_width: frost_bw,
+                    border_color: frost_border,
+                });
+            }
+        }
+        ControlCraft::Anodized => {
+            let metal_dye = ctx
+                .craft
+                .brushed
+                .map_or(Color::TRANSPARENT, |m| m.dye);
+            let metal_streak = ctx.craft.brushed.map_or(0.45, |m| m.streak);
+            let metal_chamfer = ctx.craft.brushed.map_or(0.50, |m| m.chamfer);
+            let is_neutral = fill == pal.raised
                 || fill == pal.sheet
                 || fill == pal.sheet_2
-                || fill == pal.sheet_3);
-        if let (true, Some(metal)) = (is_neutral_metal, ctx.craft.brushed) {
-            ctx.cmds.push(Command::BrushedMetal {
-                rect,
-                radius: [radius; 4],
-                base: fill,
-                tint: metal.dye,
-                chamfer_light: Color::TRANSPARENT,
-                chamfer_shade: Color::TRANSPARENT,
-                grain_strength: metal.streak * 0.75,
-            });
-            if bw > 0.0 {
-                ctx.cmds.push(Command::Outline {
+                || fill == pal.sheet_3
+                || (ctx.craft.brushed.is_some()
+                    && (fill.r - pal.raised.r).abs() < 0.02
+                    && (fill.g - pal.raised.g).abs() < 0.02);
+            if pressed {
+                if is_neutral && eff_alpha >= 0.95 {
+                    ctx.cmds.push(Command::BrushedMetal {
+                        rect,
+                        radius: [radius; 4],
+                        base: fill,
+                        tint: metal_dye,
+                        chamfer_light: Color::TRANSPARENT,
+                        chamfer_shade: Color::TRANSPARENT,
+                        grain_strength: metal_streak * 0.75,
+                    });
+                    if bw > 0.0 {
+                        ctx.cmds.push(Command::Outline {
+                            rect,
+                            radius,
+                            width: bw,
+                            color: border,
+                        });
+                    }
+                } else {
+                    ctx.cmds.push(Command::RoundedRect {
+                        rect,
+                        radii: [radius; 4],
+                        fill,
+                        border_width: bw,
+                        border_color: border,
+                    });
+                }
+                emit_e1_pressed_inners(rect, radius, pal, ctx.theme.is_dark(), eff_alpha, ctx.cmds);
+                return;
+            }
+            if raised {
+                emit_e1_drop_shadows(rect, radius, pal, ctx.craft.craft_params, ctx.cmds);
+                if is_neutral {
+                    ctx.cmds.push(Command::BrushedMetal {
+                        rect,
+                        radius: [radius; 4],
+                        base: fill,
+                        tint: metal_dye,
+                        chamfer_light: Color::rgb(0xFF, 0xFF, 0xFF)
+                            .with_alpha(metal_chamfer * eff_alpha),
+                        chamfer_shade: Color::rgb(0x00, 0x00, 0x00)
+                            .with_alpha(metal_chamfer * 0.35 * eff_alpha),
+                        grain_strength: metal_streak,
+                    });
+                    if bw > 0.0 {
+                        ctx.cmds.push(Command::Outline {
+                            rect,
+                            radius,
+                            width: bw,
+                            color: border.with_alpha(border.a * 0.55),
+                        });
+                    }
+                } else {
+                    ctx.cmds.push(Command::RoundedRect {
+                        rect,
+                        radii: [radius; 4],
+                        fill,
+                        border_width: bw,
+                        border_color: border,
+                    });
+                }
+                ctx.cmds.push(Command::InnerShadow {
                     rect,
                     radius,
-                    width: bw,
-                    color: border,
+                    blur: 0.0,
+                    spread: 0.0,
+                    offset: Point::new(0.0, 1.0),
+                    color: pal.light.with_alpha(pal.light.a * eff_alpha),
                 });
-            }
-        } else {
-            ctx.cmds.push(Command::RoundedRect {
-                rect,
-                radii: [radius; 4],
-                fill,
-                border_width: bw,
-                border_color: border,
-            });
-        }
-        ctx.cmds.push(Command::InnerShadow {
-            rect,
-            radius,
-            blur: 2.5,
-            spread: 0.0,
-            offset: Point::new(0.0, 1.0),
-            color: pal.shade,
-        });
-        let light_a = if ctx.theme.is_dark() {
-            pal.light.a
-        } else {
-            (pal.light.a * 0.7).min(0.85)
-        };
-        ctx.cmds.push(Command::InnerShadow {
-            rect,
-            radius,
-            blur: 0.0,
-            spread: 0.0,
-            offset: Point::new(0.0, -1.0),
-            color: pal.light.with_alpha(light_a),
-        });
-        return;
-    }
-
-    if raised {
-        let layers = Elevation::E1Raised.layers(pal);
-        for l in layers.iter().filter(|l| l.kind == ShadowKind::Drop) {
-            ctx.cmds.push(Command::Shadow {
-                rect,
-                radius,
-                blur: l.blur,
-                spread: l.spread,
-                offset: l.offset,
-                color: l.color,
-            });
-        }
-        let is_neutral_metal = ctx.craft.brushed.is_some()
-            && (fill == pal.raised || fill == pal.sheet || fill == pal.sheet_2);
-        if is_neutral_metal {
-            ctx.cmds
-                .extend(ctx.craft.surface_commands(rect, radius, fill));
-            if bw > 0.0 {
-                ctx.cmds.push(Command::Outline {
+            } else {
+                ctx.cmds.push(Command::RoundedRect {
                     rect,
-                    radius,
-                    width: bw,
-                    color: border.with_alpha(border.a * 0.55),
+                    radii: [radius; 4],
+                    fill,
+                    border_width: bw,
+                    border_color: border,
                 });
             }
-        } else {
-            ctx.cmds.push(Command::RoundedRect {
-                rect,
-                radii: [radius; 4],
-                fill,
-                border_width: bw,
-                border_color: border,
-            });
         }
-        for l in layers.iter().filter(|l| l.kind == ShadowKind::Inner) {
-            ctx.cmds.push(Command::InnerShadow {
-                rect,
-                radius,
-                blur: l.blur,
-                spread: l.spread,
-                offset: l.offset,
-                color: l.color,
-            });
-        }
-    } else {
-        ctx.cmds.push(Command::RoundedRect {
-            rect,
-            radii: [radius; 4],
-            fill,
-            border_width: bw,
-            border_color: border,
-        });
     }
 }
 

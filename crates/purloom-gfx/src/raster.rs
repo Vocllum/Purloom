@@ -3,7 +3,7 @@ use std::fmt;
 use tiny_skia::{
     FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask as ClipMask,
     Paint, Path, PathBuilder, Pattern, Pixmap, PixmapPaint, PixmapRef, PremultipliedColorU8,
-    SpreadMode, Stroke, StrokeDash, Transform,
+    RadialGradient, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
 use crate::{
@@ -622,12 +622,11 @@ impl Painter {
             Command::InnerShadow {
                 rect,
                 radius,
+                blur,
+                spread,
+                offset,
                 color,
-                ..
-            } => {
-                // Lightweight software reference fallback for inner shadow/sheen.
-                self.outline(*rect, *radius, 1.0, *color);
-            }
+            } => self.inner_shadow(*rect, *radius, *blur, *spread, *offset, *color),
             Command::RoundedRect {
                 rect,
                 radii,
@@ -635,12 +634,11 @@ impl Painter {
                 border_width,
                 border_color,
             } => {
-                let r = radii.iter().copied().fold(0.0_f32, f32::max);
                 if fill.a > 0.0 {
-                    self.fill(rounded_rect(*rect, r), &paint(*fill));
+                    self.fill(rounded_rect_per_corner(*rect, *radii), &paint(*fill));
                 }
                 if *border_width > 0.0 && border_color.a > 0.0 {
-                    self.outline(*rect, r, *border_width, *border_color);
+                    self.outline_per_corner(*rect, *radii, *border_width, *border_color);
                 }
             }
             Command::BackdropShader {
@@ -666,6 +664,25 @@ impl Painter {
                 *chamfer_light,
                 *chamfer_shade,
                 *grain_strength,
+            ),
+            Command::CeramicCap {
+                rect,
+                radii,
+                base,
+                highlight,
+                rim_light,
+                rim_shade,
+                gloss,
+                warmth,
+            } => self.ceramic_cap(
+                *rect,
+                *radii,
+                *base,
+                *highlight,
+                *rim_light,
+                *rim_shade,
+                *gloss,
+                *warmth,
             ),
             Command::PushClip(_)
             | Command::PushRoundedClip { .. }
@@ -783,6 +800,10 @@ impl Painter {
     }
 
     fn outline(&mut self, rect: Rect, radius: f32, width: f32, color: Color) {
+        self.outline_per_corner(rect, [radius; 4], width, color);
+    }
+
+    fn outline_per_corner(&mut self, rect: Rect, radii: [f32; 4], width: f32, color: Color) {
         if !positive(width) {
             return;
         }
@@ -795,13 +816,90 @@ impl Painter {
             rect.height - width,
         );
         let path = if positive(inner.width) && positive(inner.height) {
-            rounded_rect(inner, (radius - half).max(0.0))
+            rounded_rect_per_corner(inner, radii.map(|r| (r - half).max(0.0)))
         } else {
             None
         };
         match path {
             Some(path) => self.stroke(Some(path), width, LineCap::Butt, color),
-            None => self.fill(rounded_rect(rect, radius), &paint(color)),
+            None => self.fill(rounded_rect_per_corner(rect, radii), &paint(color)),
+        }
+    }
+
+    fn inner_shadow(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        blur: f32,
+        spread: f32,
+        offset: Point,
+        color: Color,
+    ) {
+        if rect.is_empty() || !color.a.is_finite() || color.a <= 0.001 {
+            return;
+        }
+        let Some(path) = rounded_rect(rect, radius) else {
+            return;
+        };
+        let blur = if blur.is_finite() { blur.max(0.0) } else { 0.0 };
+        let spread = if spread.is_finite() { spread.max(0.0) } else { 0.0 };
+        let oy = if offset.y.is_finite() { offset.y } else { 0.0 };
+        if oy < -0.1 {
+            let band_h = if blur <= 0.5 {
+                1.5_f32.min(rect.height * 0.45)
+            } else {
+                (blur + spread + (-oy)).min(rect.height * 0.45).max(1.5)
+            };
+            let y0 = rect.bottom() - band_h;
+            let y1 = rect.bottom();
+            if let Some(shader) = LinearGradient::new(
+                tiny_skia::Point::from_xy(rect.x, y0),
+                tiny_skia::Point::from_xy(rect.x, y1),
+                vec![
+                    GradientStop::new(0.0, skia_color(color.with_alpha(0.0))),
+                    GradientStop::new(1.0, skia_color(color)),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                let p = Paint {
+                    shader,
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                self.fill(Some(path), &p);
+            }
+        } else {
+            let (band_h, top_c) = if oy.abs() <= 0.1 {
+                (
+                    blur.max(2.0).min(rect.height * 0.35),
+                    color.with_alpha(color.a * 0.5),
+                )
+            } else if blur <= 0.5 {
+                (1.5_f32.min(rect.height * 0.45), color)
+            } else {
+                (
+                    (blur + spread + oy).min(rect.height * 0.45).max(1.5),
+                    color,
+                )
+            };
+            if let Some(shader) = LinearGradient::new(
+                tiny_skia::Point::from_xy(rect.x, rect.y),
+                tiny_skia::Point::from_xy(rect.x, rect.y + band_h),
+                vec![
+                    GradientStop::new(0.0, skia_color(top_c)),
+                    GradientStop::new(1.0, skia_color(top_c.with_alpha(0.0))),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                let p = Paint {
+                    shader,
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                self.fill(Some(path), &p);
+            }
         }
     }
 
@@ -963,6 +1061,250 @@ impl Painter {
             );
             if !bot_strip.is_empty() {
                 self.fill(rounded_rect(bot_strip, 0.0), &paint(chamfer_shade));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ceramic_cap(
+        &mut self,
+        rect: Rect,
+        radii: [f32; 4],
+        base: Color,
+        highlight: Color,
+        rim_light: Color,
+        rim_shade: Color,
+        gloss: f32,
+        warmth: f32,
+    ) {
+        if !positive(rect.width) || !positive(rect.height) || !base.a.is_finite() {
+            return;
+        }
+        let base_a = base.a.clamp(0.0, 1.0);
+        if base_a <= 0.001 {
+            return;
+        }
+        if base_a < 0.999 {
+            let dev_bounds = rect.inflate(1.0).to_device(self.scale);
+            let local_dev = local_device_rect(
+                dev_bounds,
+                self.origin,
+                (self.pixmap.width(), self.pixmap.height()),
+            );
+            if local_dev.is_empty() {
+                return;
+            }
+            let Some(child_pixmap) = Pixmap::new(local_dev.width, local_dev.height) else {
+                return;
+            };
+            let child_origin = (
+                self.origin.0.saturating_add(local_dev.x),
+                self.origin.1.saturating_add(local_dev.y),
+            );
+            let mut sub = Painter::new(
+                child_pixmap,
+                self.scale,
+                child_origin,
+                None,
+                None,
+                self.backdrop_blur_enabled,
+            );
+            sub.ceramic_cap(
+                rect,
+                radii,
+                base.with_alpha(1.0),
+                highlight,
+                rim_light,
+                rim_shade,
+                gloss,
+                warmth,
+            );
+            let child_pixmap = sub.finish();
+            let clip_mask = self
+                .clip_active
+                .then_some(self.clip_mask_buf.as_ref())
+                .flatten();
+            let paint = PixmapPaint {
+                opacity: base_a,
+                ..PixmapPaint::default()
+            };
+            self.pixmap.draw_pixmap(
+                local_dev.x,
+                local_dev.y,
+                child_pixmap.as_ref(),
+                &paint,
+                Transform::identity(),
+                clip_mask,
+            );
+            return;
+        }
+
+        let warm_hi = crate::scene::apply_ceramic_warmth(highlight, warmth);
+        let hi_a = if warm_hi.a.is_finite() {
+            warm_hi.a.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let base_opaque = base.with_alpha(1.0);
+        let gloss_boost = if gloss.is_finite() {
+            (gloss.clamp(1.0, 64.0) / 36.0).clamp(0.0, 0.25)
+        } else {
+            0.12
+        };
+        let center_col = base_opaque
+            .mix(warm_hi, ((0.60 + gloss_boost * 0.4) * hi_a).clamp(0.0, 1.0))
+            .with_alpha(1.0);
+        let mid_col = base_opaque
+            .mix(warm_hi, (0.34 * hi_a).clamp(0.0, 1.0))
+            .with_alpha(1.0);
+        let path = rounded_rect_per_corner(rect, radii);
+        let focal =
+            tiny_skia::Point::from_xy(rect.x + rect.width * 0.36, rect.y + rect.height * 0.28);
+        let grad_r = (rect.width.max(rect.height) * 0.78).max(1.0);
+        let body_paint = if let Some(shader) = RadialGradient::new(
+            focal,
+            focal,
+            grad_r,
+            vec![
+                GradientStop::new(0.0, skia_color(center_col)),
+                GradientStop::new(0.48, skia_color(mid_col)),
+                GradientStop::new(1.0, skia_color(base_opaque)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            Paint {
+                shader,
+                anti_alias: true,
+                ..Paint::default()
+            }
+        } else {
+            paint(base_opaque)
+        };
+
+        if rect.height < 2.0 {
+            if rim_light.a > 0.001 && rect.height >= 1.0 {
+                let dev_bounds = rect.inflate(1.0).to_device(self.scale);
+                let local_dev = local_device_rect(
+                    dev_bounds,
+                    self.origin,
+                    (self.pixmap.width(), self.pixmap.height()),
+                );
+                if local_dev.is_empty() {
+                    return;
+                }
+                let Some(child_pixmap) = Pixmap::new(local_dev.width, local_dev.height) else {
+                    self.fill(path, &body_paint);
+                    return;
+                };
+                let child_origin = (
+                    self.origin.0.saturating_add(local_dev.x),
+                    self.origin.1.saturating_add(local_dev.y),
+                );
+                let mut sub = Painter::new(
+                    child_pixmap,
+                    self.scale,
+                    child_origin,
+                    None,
+                    None,
+                    self.backdrop_blur_enabled,
+                );
+                sub.fill(path, &body_paint);
+                if let Some(mut rim_pixmap) = Pixmap::new(local_dev.width, local_dev.height) {
+                    let sub_transform = Self::build_transform(self.scale, child_origin);
+                    if let Some(full_rect) = rounded_rect(rect.inflate(1.0), 0.0) {
+                        rim_pixmap.fill_path(
+                            &full_rect,
+                            &paint(rim_light),
+                            FillRule::Winding,
+                            sub_transform,
+                            None,
+                        );
+                    }
+                    let shifted_rect = Rect::new(rect.x, rect.y + 1.0, rect.width, rect.height);
+                    if let Some(hole_path) = rounded_rect_per_corner(shifted_rect, radii) {
+                        let mut cut_paint = paint(Color::rgb(0xFF, 0xFF, 0xFF));
+                        cut_paint.blend_mode = tiny_skia::BlendMode::DestinationOut;
+                        rim_pixmap.fill_path(
+                            &hole_path,
+                            &cut_paint,
+                            FillRule::Winding,
+                            sub_transform,
+                            None,
+                        );
+                    }
+                    sub.pixmap.draw_pixmap(
+                        0,
+                        0,
+                        rim_pixmap.as_ref(),
+                        &PixmapPaint {
+                            blend_mode: tiny_skia::BlendMode::SourceAtop,
+                            ..PixmapPaint::default()
+                        },
+                        Transform::identity(),
+                        None,
+                    );
+                }
+                let child_pixmap = sub.finish();
+                let clip_mask = self
+                    .clip_active
+                    .then_some(self.clip_mask_buf.as_ref())
+                    .flatten();
+                self.pixmap.draw_pixmap(
+                    local_dev.x,
+                    local_dev.y,
+                    child_pixmap.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    clip_mask,
+                );
+            } else {
+                self.fill(path, &body_paint);
+            }
+            return;
+        }
+
+        self.fill(path, &body_paint);
+
+        if rim_light.a > 0.001 || rim_shade.a > 0.001 {
+            let inner = rect.inflate(-0.5);
+            let inner_radii = radii.map(|r| (r - 0.5).max(0.0));
+            if let (Some(rim_path), Some(shader)) = (
+                rounded_rect_per_corner(inner, inner_radii),
+                LinearGradient::new(
+                    tiny_skia::Point::from_xy(rect.x, rect.y),
+                    tiny_skia::Point::from_xy(rect.x, rect.bottom()),
+                    vec![
+                        GradientStop::new(0.0, skia_color(rim_light)),
+                        GradientStop::new(0.32, skia_color(rim_light.with_alpha(0.0))),
+                        GradientStop::new(0.68, skia_color(rim_shade.with_alpha(0.0))),
+                        GradientStop::new(1.0, skia_color(rim_shade)),
+                    ],
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ),
+            ) {
+                let stroke = Stroke {
+                    width: 1.0,
+                    line_cap: LineCap::Butt,
+                    ..Stroke::default()
+                };
+                let rim_paint = Paint {
+                    shader,
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                let clip_mask = self
+                    .clip_active
+                    .then_some(self.clip_mask_buf.as_ref())
+                    .flatten();
+                self.pixmap.stroke_path(
+                    &rim_path,
+                    &rim_paint,
+                    &stroke,
+                    self.transform,
+                    clip_mask,
+                );
             }
         }
     }

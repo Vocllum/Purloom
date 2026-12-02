@@ -1,10 +1,14 @@
 //! Toggle switches, checkboxes, and compact track M / S / Arm strips (re-exported by `button`).
 
 use purloom_gfx::{Color, Command, Rect};
-use purloom_ui_core::{radius, type_scale, TextAlign};
+use purloom_ui_core::{radius, type_scale, ControlCraft, TextAlign};
 
 use crate::icons::{draw_icon, Icon};
-use crate::{emit_e1_box, emit_focus_ring, press_rect, PaintCtx, WidgetState};
+use crate::sheet::draw_well_crafted;
+use crate::{
+    emit_e1_box, emit_e1_drop_shadows, emit_e1_pressed_inners, emit_focus_ring, glaze_cap_colors,
+    press_rect, PaintCtx, WidgetState,
+};
 
 /// Draws the Figma toggle switch (`Control / toggle`). `anim_t` is `0.0` (off) to `1.0` (on).
 pub fn draw_toggle_switch(
@@ -23,13 +27,24 @@ pub fn draw_toggle_switch(
     let alpha_mul = if state.disabled { 0.45 } else { 1.0 };
     let on_color = tint.unwrap_or(pal.ink);
     let track_fill = pal.control_track.mix(on_color, t);
-    ctx.cmds.push(Command::RoundedRect {
-        rect,
-        radii: [r; 4],
-        fill: track_fill.with_alpha(track_fill.a * alpha_mul),
-        border_width: 1.0,
-        border_color: pal.line_strong.with_alpha(0.45 * alpha_mul),
-    });
+    if state.disabled {
+        ctx.cmds.push(Command::RoundedRect {
+            rect,
+            radii: [r; 4],
+            fill: track_fill.with_alpha(track_fill.a * alpha_mul),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        });
+    } else {
+        draw_well_crafted(
+            rect,
+            r,
+            Some(track_fill),
+            pal,
+            ctx.craft,
+            ctx.cmds,
+        );
+    }
 
     let pad = 2.0;
     let thumb_d = (rect.height - pad * 2.0).max(4.0);
@@ -37,17 +52,46 @@ pub fn draw_toggle_switch(
     let thumb = Rect::new(rect.x + pad + travel * t, rect.y + pad, thumb_d, thumb_d);
     let pressed = state.pressed && !state.disabled;
     let thumb = press_rect(thumb, pressed);
-    emit_e1_box(
-        ctx,
-        thumb,
-        thumb.height * 0.5,
-        pal.raised.with_alpha(pal.raised.a * alpha_mul),
-        pal.line_strong.with_alpha(0.65 * alpha_mul),
-        0.75,
-        pressed,
-        !pressed && !state.disabled,
-    );
-    emit_focus_ring(rect, r, state.focused, pal, ctx.cmds);
+    let thumb_r = thumb.height * 0.5;
+    if ctx.craft.control_craft == ControlCraft::Glaze {
+        if !pressed && !state.disabled {
+            emit_e1_drop_shadows(thumb, thumb_r, pal, ctx.craft.craft_params, ctx.cmds);
+        }
+        let thumb_fill = if pressed { pal.sheet_2 } else { pal.raised };
+        let g = glaze_cap_colors(thumb_fill, pal, ctx.craft.craft_params, pressed, alpha_mul);
+        ctx.cmds.push(Command::CeramicCap {
+            rect: thumb,
+            radii: [thumb_r; 4],
+            base: thumb_fill.with_alpha(thumb_fill.a * alpha_mul),
+            highlight: g.highlight,
+            rim_light: g.rim_light,
+            rim_shade: g.rim_shade,
+            gloss: g.gloss,
+            warmth: g.warmth,
+        });
+        if pressed {
+            emit_e1_pressed_inners(
+                thumb,
+                thumb_r,
+                pal,
+                ctx.theme.is_dark(),
+                alpha_mul,
+                ctx.cmds,
+            );
+        }
+    } else {
+        emit_e1_box(
+            ctx,
+            thumb,
+            thumb_r,
+            pal.raised.with_alpha(pal.raised.a * alpha_mul),
+            pal.line_strong.with_alpha(0.65 * alpha_mul),
+            0.75,
+            pressed,
+            !pressed && !state.disabled,
+        );
+    }
+    emit_focus_ring(rect, r, state.focused && !state.disabled, pal, ctx.cmds);
 }
 
 /// Draws a Figma checkbox (`FORM / CHECKBOX` in `00_components_motion.png`).
@@ -127,7 +171,7 @@ pub fn draw_checkbox(
             );
         }
     }
-    emit_focus_ring(box_r, radius::CHIP, state.focused, pal, ctx.cmds);
+    emit_focus_ring(box_r, radius::CHIP, state.focused && !state.disabled, pal, ctx.cmds);
 }
 
 /// Slot identifier for [`draw_track_msr`].

@@ -883,6 +883,7 @@ impl V2Controller {
             | V2Action::BypassClapSlot(_)
             | V2Action::RecoverLastSession
             | V2Action::DiscardRecovery
+            | V2Action::SetControlCraft(_)
             | V2Action::ImportCustomTheme { .. } => self.apply_settings_action(action),
         }
     }

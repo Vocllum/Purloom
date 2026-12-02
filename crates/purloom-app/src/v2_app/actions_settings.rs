@@ -12,7 +12,7 @@ use purloom_plugin_host::{
     OutOfProcessWorkerProbe, PluginProbeBackend, PluginScanCache, PluginScanner, QuarantineReason,
     ScanReport, ScannerConfig,
 };
-use purloom_ui_core::{AmbientMode, Key as UiKey, Modifiers, ThemeId, WorkspaceMsg};
+use purloom_ui_core::{AmbientMode, ControlCraft, Key as UiKey, Modifiers, ThemeId, WorkspaceMsg};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{enumerate_output_devices, DeviceListing};
@@ -57,6 +57,7 @@ pub struct V2SettingsProfile {
     pub count_in_bars: u8,
     pub dag_workers: usize,
     pub theme: ThemeId,
+    pub control_craft: Option<ControlCraft>,
     pub ambient_mode: AmbientMode,
     pub reduced_motion: bool,
     pub reduce_transparency: bool,
@@ -90,6 +91,7 @@ impl Default for V2SettingsProfile {
             count_in_bars: 1,
             dag_workers: 1,
             theme: ThemeId::Day,
+            control_craft: None,
             ambient_mode: AmbientMode::Calm,
             reduced_motion: false,
             reduce_transparency: false,
@@ -466,6 +468,7 @@ fn sync_profile_from_preferences(profile: &mut V2SettingsProfile, prefs: &Prefer
         ThemePresetPreference::Meadow => ThemeId::Meadow,
         ThemePresetPreference::Tide => ThemeId::Tide,
     };
+    profile.control_craft = t.control_style.into_override();
     profile.ambient_mode = match t.ambient_backdrop {
         AmbientBackdropModePreference::Off => AmbientMode::Off,
         AmbientBackdropModePreference::Static => AmbientMode::Static,
@@ -486,25 +489,22 @@ fn apply_profile_to_preferences(profile: &V2SettingsProfile, prefs: &mut Prefere
     match profile.theme {
         ThemeId::Day => {
             theme.preset = ThemePresetPreference::Day;
-            theme.control_style = ControlStylePreference::Paper;
             theme.custom_theme_id = None;
         }
         ThemeId::Night => {
             theme.preset = ThemePresetPreference::Night;
-            theme.control_style = ControlStylePreference::Moonlit;
             theme.custom_theme_id = None;
         }
         ThemeId::Meadow => {
             theme.preset = ThemePresetPreference::Meadow;
-            theme.control_style = ControlStylePreference::Meadow;
             theme.custom_theme_id = None;
         }
         ThemeId::Tide => {
             theme.preset = ThemePresetPreference::Tide;
-            theme.control_style = ControlStylePreference::Tide;
             theme.custom_theme_id = None;
         }
     }
+    theme.control_style = ControlStylePreference::from_override(profile.control_craft);
     theme.ambient_backdrop = match profile.ambient_mode {
         AmbientMode::Off => AmbientBackdropModePreference::Off,
         AmbientMode::Static => AmbientBackdropModePreference::Static,
@@ -902,6 +902,13 @@ impl V2Controller {
                     let _ = self.discard_crash_recovery(&folder);
                 }
             }
+            V2Action::SetControlCraft(craft) => {
+                self.settings_runtime.profile.control_craft = *craft;
+                self.workbench
+                    .workspace
+                    .update(WorkspaceMsg::SetControlCraft(*craft));
+                let _ = self.settings_runtime.persist_profile();
+            }
             V2Action::ImportCustomTheme { path } => {
                 let Some(p) = path.as_deref().filter(|p| !p.as_os_str().is_empty()) else {
                     self.record_notice("Provide a JSON theme path to import");
@@ -1063,6 +1070,9 @@ impl V2Controller {
         self.workbench.set_theme(p.theme);
         self.workbench
             .workspace
+            .update(WorkspaceMsg::SetControlCraft(p.control_craft));
+        self.workbench
+            .workspace
             .update(WorkspaceMsg::SetAmbientMode(p.ambient_mode));
         self.workbench
             .workspace
@@ -1181,6 +1191,18 @@ impl V2Controller {
     ) -> Result<(), String> {
         runtime.profile.theme = theme;
         self.workbench.set_theme(theme);
+        runtime.persist_profile()
+    }
+
+    pub fn set_control_craft_preference(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+        craft: Option<ControlCraft>,
+    ) -> Result<(), String> {
+        runtime.profile.control_craft = craft;
+        self.workbench
+            .workspace
+            .update(WorkspaceMsg::SetControlCraft(craft));
         runtime.persist_profile()
     }
 
@@ -1641,6 +1663,36 @@ mod tests {
             .set_theme_preference(&mut runtime, ThemeId::Tide)
             .unwrap();
         assert_eq!(app.workbench().workspace.theme, ThemeId::Tide);
+        assert_eq!(app.workbench().workspace.craft_override, None);
+
+        app.controller_mut()
+            .set_control_craft_preference(&mut runtime, Some(ControlCraft::Letterpress))
+            .unwrap();
+        assert_eq!(
+            app.workbench().workspace.craft_override,
+            Some(ControlCraft::Letterpress)
+        );
+        app.controller_mut()
+            .set_theme_preference(&mut runtime, ThemeId::Night)
+            .unwrap();
+        assert_eq!(
+            app.workbench().workspace.craft_override,
+            Some(ControlCraft::Letterpress),
+            "switching themes must preserve explicit control craft override"
+        );
+        let reloaded_craft = V2SettingsRuntime::in_directory(&dir.0);
+        assert_eq!(
+            reloaded_craft.profile.control_craft,
+            Some(ControlCraft::Letterpress)
+        );
+        app.dispatch_actions(&[V2Action::SetControlCraft(None)]);
+        assert_eq!(app.workbench().workspace.craft_override, None);
+        app.controller_mut()
+            .set_control_craft_preference(&mut runtime, None)
+            .unwrap();
+        app.controller_mut()
+            .set_theme_preference(&mut runtime, ThemeId::Tide)
+            .unwrap();
 
         let bound = app
             .controller_mut()

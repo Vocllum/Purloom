@@ -1,12 +1,15 @@
 //! Tactile Figma rotary DAW knob: `E1 Raised` cap + shadow + `Arc` track & active sweep
 //! + optional modulation halo arc + SDF pointer line + tabular mono readout + 1:1 vertical drag.
 
-use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use purloom_gfx::{Color, Command, Point, Rect};
-use purloom_ui_core::{type_scale, TextAlign, TextEngine, TypeStyle};
+use purloom_ui_core::{type_scale, ControlCraft, TextAlign, TextEngine, TypeStyle};
 
-use crate::{emit_e1_box, emit_focus_ring, PaintCtx, WidgetState};
+use crate::{
+    emit_e1_box, emit_e1_drop_shadows, emit_e1_pressed_inners, emit_focus_ring, glaze_cap_colors,
+    PaintCtx, WidgetState,
+};
 
 /// 7:30 o'clock start angle in screen-space radians (`+x = 0`, clockwise `+y`).
 pub const KNOB_START_ANGLE: f32 = 3.0 * FRAC_PI_4;
@@ -209,7 +212,30 @@ pub fn draw_knob(
         }
     };
 
-    // 1. Track background arc + crisp hardware scale ticks & default detent
+    // 1. Recessed knob-track groove + track background arc + crisp hardware scale ticks & default detent
+    let groove_s = ctx.craft.craft_params.groove_depth.clamp(0.0, 1.5);
+    if groove_s > 0.01 && ctx.craft.control_craft == ControlCraft::Glaze {
+        ctx.cmds.push(Command::Arc {
+            center,
+            radius: arc_r,
+            start: KNOB_START_ANGLE,
+            sweep: KNOB_SWEEP_ANGLE,
+            width: arc_w + 1.4,
+            color: pal
+                .shade
+                .with_alpha((pal.shade.a * 0.85 * groove_s).clamp(0.0, 0.55) * alpha_mul),
+        });
+        ctx.cmds.push(Command::Arc {
+            center: Point::new(center.x, center.y + 0.55),
+            radius: arc_r + arc_w * 0.32,
+            start: 0.14,
+            sweep: PI - 0.28,
+            width: 0.75,
+            color: pal
+                .light
+                .with_alpha((pal.light.a * 0.45 * groove_s).clamp(0.0, 0.50) * alpha_mul),
+        });
+    }
     ctx.cmds.push(Command::Arc {
         center,
         radius: arc_r,
@@ -353,7 +379,7 @@ pub fn draw_knob(
         }
     }
 
-    // 4. Tactile E1 Raised circular cap (press collapses shadow & inverts inner shade)
+    // 4. Tactile circular cap routed strictly by `ControlCraft`
     let pressed = state.pressed && !state.disabled;
     let cap_scale = if pressed { 0.96 } else { 1.0 };
     let r = cap_r * cap_scale;
@@ -365,26 +391,75 @@ pub fn draw_knob(
     } else {
         pal.raised.mix(pal.sheet, 0.12)
     };
-    let border_w = if state.focused || pressed { 1.25 } else { 0.9 };
-    let border_c = if state.focused || pressed {
+    let focused = state.focused && !state.disabled;
+    let border_w = if focused || pressed { 1.25 } else { 0.9 };
+    let border_c = if focused || pressed {
         pal.select
     } else if state.hovered && !state.disabled {
         pal.line_strong
     } else {
         pal.line
     };
-    emit_e1_box(
-        ctx,
-        cap_rect,
-        r,
-        cap_fill.with_alpha(cap_fill.a * alpha_mul),
-        border_c.with_alpha(border_c.a * alpha_mul),
-        border_w,
-        pressed,
-        !pressed && !state.disabled,
-    );
+    match ctx.craft.control_craft {
+        ControlCraft::Glaze => {
+            if !pressed && !state.disabled {
+                emit_e1_drop_shadows(cap_rect, r, pal, ctx.craft.craft_params, ctx.cmds);
+            }
+            let g = glaze_cap_colors(cap_fill, pal, ctx.craft.craft_params, pressed, alpha_mul);
+            ctx.cmds.push(Command::CeramicCap {
+                rect: cap_rect,
+                radii: [r; 4],
+                base: cap_fill.with_alpha(cap_fill.a * alpha_mul),
+                highlight: g.highlight,
+                rim_light: g.rim_light,
+                rim_shade: g.rim_shade,
+                gloss: g.gloss,
+                warmth: g.warmth,
+            });
+            if pressed {
+                emit_e1_pressed_inners(cap_rect, r, pal, ctx.theme.is_dark(), alpha_mul, ctx.cmds);
+            }
+        }
+        ControlCraft::Letterpress => {
+            emit_e1_box(
+                ctx,
+                cap_rect,
+                r,
+                cap_fill.with_alpha(cap_fill.a * alpha_mul),
+                border_c.with_alpha(border_c.a * alpha_mul),
+                1.0,
+                pressed,
+                false,
+            );
+        }
+        ControlCraft::Frost => {
+            emit_e1_box(
+                ctx,
+                cap_rect,
+                r,
+                cap_fill.with_alpha(0.78 * alpha_mul),
+                pal.light.with_alpha(0.60 * alpha_mul),
+                1.0,
+                pressed,
+                !pressed && !state.disabled,
+            );
+        }
+        ControlCraft::Anodized => {
+            let metal_base = if pressed { pal.sheet_2 } else { pal.raised };
+            emit_e1_box(
+                ctx,
+                cap_rect,
+                r,
+                metal_base.with_alpha(metal_base.a * alpha_mul),
+                border_c.with_alpha(border_c.a * alpha_mul),
+                border_w,
+                pressed,
+                !pressed && !state.disabled,
+            );
+        }
+    }
 
-    // 5. Crisp SDF pointer indicator line
+    // 5. Crisp SDF pointer indicator notch/line
     let angle = knob_angle(val);
     let (dx, dy) = (angle.cos(), angle.sin());
     let inner = r * 0.24;
@@ -394,13 +469,22 @@ pub fn draw_knob(
     } else {
         pal.ink
     };
+    let pointer_w = match spec.style {
+        KnobStyle::Standard => 1.75,
+        KnobStyle::Mini => 1.4,
+    };
+    if ctx.craft.control_craft == ControlCraft::Glaze && !state.disabled {
+        ctx.cmds.push(Command::Line {
+            from: Point::new(center.x + dx * inner + 0.55, center.y + dy * inner + 0.55),
+            to: Point::new(center.x + dx * outer + 0.55, center.y + dy * outer + 0.55),
+            width: pointer_w * 0.6,
+            color: pal.light.with_alpha((pal.light.a * 0.45).clamp(0.0, 0.45) * alpha_mul),
+        });
+    }
     ctx.cmds.push(Command::Line {
         from: Point::new(center.x + dx * inner, center.y + dy * inner),
         to: Point::new(center.x + dx * outer, center.y + dy * outer),
-        width: match spec.style {
-            KnobStyle::Standard => 1.75,
-            KnobStyle::Mini => 1.4,
-        },
+        width: pointer_w,
         color: pointer_c,
     });
 

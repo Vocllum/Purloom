@@ -363,6 +363,44 @@ fn fs_sdf_quad(in: SdfQuadOut) -> @location(0) vec4<f32> {
         return premul(vec4<f32>(rgb, in.color_a.a * outer_cov * clip_a));
     }
 
+    // KIND 7: Glaze Ceramic Cap (pseudo-dome normal, studio key light, SDF-conformal top/bottom catchlights)
+    if (kind == 7u) {
+        let d_outer = sd_rounded_box(local_p, half_size, in.radii);
+        let outer_cov = clamp(0.5 - d_outer, 0.0, 1.0);
+        if (outer_cov <= 0.001) {
+            discard;
+        }
+        let n = clamp(local_p / max(half_size, vec2<f32>(1.0)), vec2<f32>(-1.0), vec2<f32>(1.0));
+        let nz = sqrt(max(0.0, 1.0 - dot(n, n) * 0.58));
+        let N = normalize(vec3<f32>(n.x * 0.52, n.y * 0.52, nz));
+        let L = normalize(vec3<f32>(-0.32, -0.68, 0.66));
+        let H = normalize(L + vec3<f32>(0.0, 0.0, 1.0));
+        let diff = clamp(dot(N, L) * 0.5 + 0.5, 0.0, 1.0);
+        let gloss = max(in.params.y, 1.0);
+        let spec = pow(max(dot(N, H), 0.0), gloss);
+        let hi_strength = in.color_b.a;
+        var rgb = mix(in.color_a.rgb, in.color_b.rgb, clamp(diff * 0.58 * hi_strength, 0.0, 1.0));
+        rgb = clamp(rgb + in.color_b.rgb * (spec * 0.22 * hi_strength), vec3<f32>(0.0), vec3<f32>(1.0));
+
+        let scale = max(in.params.z, 0.5);
+        let rim_px = max(1.0, scale);
+        var top_mask = 0.0;
+        var bot_mask = 0.0;
+        if (in.shape_rect.w >= rim_px) {
+            let hole_top = clamp(0.5 - sd_rounded_box(local_p - vec2<f32>(0.0, rim_px), half_size, in.radii), 0.0, 1.0);
+            top_mask = clamp(1.0 - hole_top, 0.0, 1.0);
+        }
+        if (in.shape_rect.w >= 2.0 * rim_px) {
+            let hole_bot = clamp(0.5 - sd_rounded_box(local_p + vec2<f32>(0.0, rim_px), half_size, in.radii), 0.0, 1.0);
+            bot_mask = clamp(1.0 - hole_bot, 0.0, 1.0);
+        }
+        let c_rim_light = unpack_color_2x16(in.aux.x, in.aux.y);
+        let c_rim_shade = unpack_color_2x16(in.aux.z, in.aux.w);
+        rgb = mix(rgb, c_rim_light.rgb, c_rim_light.a * top_mask);
+        rgb = mix(rgb, c_rim_shade.rgb, c_rim_shade.a * bot_mask);
+        return premul(vec4<f32>(rgb, in.color_a.a * outer_cov * clip_a));
+    }
+
     // KIND 4: Procedural GPU Atmosphere Backdrop (0=Day paper, 1=Night moonlit, 2=Meadow, 3=Tide ocean)
     let d_bg = sd_rounded_box(local_p, half_size, in.radii);
     let bg_cov = clamp(0.5 - d_bg, 0.0, 1.0);

@@ -1,10 +1,13 @@
 //! Vertical dB channel faders, horizontal track sliders, stereo peak meters, and LUFS loudness bar.
 
 use purloom_gfx::{Color, Command, Point, Rect};
-use purloom_ui_core::{radius, type_scale, Palette, TextAlign};
+use purloom_ui_core::{radius, type_scale, ControlCraft, Palette, TextAlign};
 
-use crate::sheet::draw_well;
-use crate::{emit_e1_box, emit_focus_ring, press_rect, PaintCtx, WidgetState};
+use crate::sheet::{draw_well, draw_well_crafted};
+use crate::{
+    emit_e1_box, emit_e1_drop_shadows, emit_e1_pressed_inners, emit_focus_ring, glaze_cap_colors,
+    press_rect, PaintCtx, WidgetState,
+};
 
 /// Scale ticks matching the Figma Night mixer (`+6 / 0 / -12 / -24 / -48`).
 const FADER_TICKS: &[(f32, &str)] = &[
@@ -156,14 +159,8 @@ pub fn draw_vertical_fader(
             border_width: 0.0,
             border_color: Color::TRANSPARENT,
         });
-        ctx.cmds.push(Command::Outline {
-            rect: slot,
-            radius: slot_r,
-            width: 1.0,
-            color: pal.line.with_alpha(0.65 * alpha_mul),
-        });
     } else {
-        draw_well(slot, slot_r, None, pal, ctx.cmds);
+        draw_well_crafted(slot, slot_r, None, pal, ctx.craft, ctx.cmds);
     }
     let norm = db_to_fader_norm(spec.db);
     let cap_cy = y_for_norm(norm);
@@ -176,7 +173,7 @@ pub fn draw_vertical_fader(
         });
     }
 
-    // 3. Tactile E1 Raised fader cap + precision center line
+    // 3. Sculpted fader cap routed by ControlCraft + tactile concave center groove
     let cap = press_rect(
         Rect::new(
             slot.center().x - cap_w * 0.5,
@@ -189,37 +186,84 @@ pub fn draw_vertical_fader(
     let cap_fill = if pressed {
         pal.sheet_2
     } else if hovered {
-        pal.raised.mix(pal.sheet_2, 0.25)
+        pal.raised.mix(pal.sheet_2, 0.22)
     } else {
-        pal.raised.mix(pal.sheet_3, 0.35)
+        pal.raised.mix(pal.sheet_3, 0.28)
     };
-    let border_w = if pressed || state.focused { 1.25 } else { 0.85 };
-    let border_c = if pressed || state.focused {
+    let focused = state.focused && !state.disabled;
+    let border_w = if pressed || focused { 1.25 } else { 0.85 };
+    let border_c = if pressed || focused {
         pal.select
     } else {
         pal.line_strong
     };
-    emit_e1_box(
-        ctx,
-        cap,
-        3.0,
-        cap_fill.with_alpha(cap_fill.a * alpha_mul),
-        border_c.with_alpha(border_c.a * alpha_mul),
-        border_w,
-        pressed,
-        !pressed && !state.disabled,
-    );
-    let center_c = if pressed {
-        pal.select.with_alpha(pal.select.a * alpha_mul)
-    } else {
-        pal.ink.with_alpha(0.75 * alpha_mul)
-    };
-    ctx.cmds.push(Command::Line {
-        from: Point::new(cap.x + 3.0, cap.center().y),
-        to: Point::new(cap.right() - 3.0, cap.center().y),
-        width: 1.25,
-        color: center_c,
-    });
+    match ctx.craft.control_craft {
+        ControlCraft::Glaze => {
+            if !pressed && !state.disabled {
+                emit_e1_drop_shadows(cap, 3.5, pal, ctx.craft.craft_params, ctx.cmds);
+            }
+            let g = glaze_cap_colors(cap_fill, pal, ctx.craft.craft_params, pressed, alpha_mul);
+            ctx.cmds.push(Command::CeramicCap {
+                rect: cap,
+                radii: [3.5; 4],
+                base: cap_fill.with_alpha(cap_fill.a * alpha_mul),
+                highlight: g.highlight,
+                rim_light: g.rim_light,
+                rim_shade: g.rim_shade,
+                gloss: g.gloss,
+                warmth: g.warmth,
+            });
+            if pressed {
+                emit_e1_pressed_inners(cap, 3.5, pal, ctx.theme.is_dark(), alpha_mul, ctx.cmds);
+            }
+            let groove_c = if pressed {
+                pal.select.with_alpha(pal.select.a * alpha_mul)
+            } else {
+                pal.ink.with_alpha(0.45 * alpha_mul)
+            };
+            ctx.cmds.push(Command::Line {
+                from: Point::new(cap.x + 2.5, cap.center().y - 0.5),
+                to: Point::new(cap.right() - 2.5, cap.center().y - 0.5),
+                width: 1.0,
+                color: groove_c,
+            });
+            let groove_hi_a = if ctx.theme.is_dark() { 0.24 } else { 0.72 };
+            ctx.cmds.push(Command::Line {
+                from: Point::new(cap.x + 2.5, cap.center().y + 0.65),
+                to: Point::new(cap.right() - 2.5, cap.center().y + 0.65),
+                width: 0.9,
+                color: pal.light.with_alpha(groove_hi_a * alpha_mul),
+            });
+        }
+        ControlCraft::Letterpress | ControlCraft::Frost | ControlCraft::Anodized => {
+            let craft_fill = if ctx.craft.control_craft == ControlCraft::Anodized && !pressed {
+                pal.raised
+            } else {
+                cap_fill
+            };
+            emit_e1_box(
+                ctx,
+                cap,
+                3.0,
+                craft_fill.with_alpha(craft_fill.a * alpha_mul),
+                border_c.with_alpha(border_c.a * alpha_mul),
+                border_w,
+                pressed,
+                !pressed && !state.disabled,
+            );
+            let center_c = if pressed {
+                pal.select.with_alpha(pal.select.a * alpha_mul)
+            } else {
+                pal.ink.with_alpha(0.75 * alpha_mul)
+            };
+            ctx.cmds.push(Command::Line {
+                from: Point::new(cap.x + 3.0, cap.center().y),
+                to: Point::new(cap.right() - 3.0, cap.center().y),
+                width: 1.25,
+                color: center_c,
+            });
+        }
+    }
 
     if let Some(readout) = spec.readout {
         let rr = Rect::new(rect.x, rect.bottom() - readout_h, rect.width, readout_h);
@@ -234,7 +278,7 @@ pub fn draw_vertical_fader(
         );
     }
 
-    emit_focus_ring(cap, 3.0, state.focused, pal, ctx.cmds);
+    emit_focus_ring(cap, 3.0, state.focused && !state.disabled, pal, ctx.cmds);
     FaderGeometry { slot, cap }
 }
 
@@ -258,11 +302,22 @@ pub fn draw_horizontal_slider(
     let track_h = 3.5;
     let cy = rect.center().y;
     let track = Rect::new(rect.x, cy - track_h * 0.5, rect.width, track_h);
-    ctx.cmds.push(Command::Rect {
-        rect: track,
-        radius: track_h * 0.5,
-        color: pal.control_track.with_alpha(0.65 * alpha_mul),
-    });
+    if state.disabled {
+        ctx.cmds.push(Command::Rect {
+            rect: track,
+            radius: track_h * 0.5,
+            color: pal.control_track.with_alpha(0.65 * alpha_mul),
+        });
+    } else {
+        draw_well_crafted(
+            track,
+            track_h * 0.5,
+            Some(pal.control_track.with_alpha(0.65)),
+            pal,
+            ctx.craft,
+            ctx.cmds,
+        );
+    }
     let fill_w = (track.width * v).max(0.0);
     if fill_w > 0.5 {
         ctx.cmds.push(Command::Rect {
@@ -278,22 +333,50 @@ pub fn draw_horizontal_slider(
         pressed,
     );
     let thumb_fill = if pressed { pal.sheet_2 } else { pal.raised };
-    let thumb_border = if pressed || state.focused {
-        pal.select
+    let thumb_r = thumb.height * 0.5;
+    if ctx.craft.control_craft == ControlCraft::Glaze {
+        if !pressed && !state.disabled {
+            emit_e1_drop_shadows(thumb, thumb_r, pal, ctx.craft.craft_params, ctx.cmds);
+        }
+        let g = glaze_cap_colors(thumb_fill, pal, ctx.craft.craft_params, pressed, alpha_mul);
+        ctx.cmds.push(Command::CeramicCap {
+            rect: thumb,
+            radii: [thumb_r; 4],
+            base: thumb_fill.with_alpha(thumb_fill.a * alpha_mul),
+            highlight: g.highlight,
+            rim_light: g.rim_light,
+            rim_shade: g.rim_shade,
+            gloss: g.gloss,
+            warmth: g.warmth,
+        });
+        if pressed {
+            emit_e1_pressed_inners(
+                thumb,
+                thumb_r,
+                pal,
+                ctx.theme.is_dark(),
+                alpha_mul,
+                ctx.cmds,
+            );
+        }
     } else {
-        pal.line_strong
-    };
-    emit_e1_box(
-        ctx,
-        thumb,
-        thumb.height * 0.5,
-        thumb_fill.with_alpha(thumb_fill.a * alpha_mul),
-        thumb_border.with_alpha(thumb_border.a * alpha_mul),
-        1.0,
-        pressed,
-        !pressed && !state.disabled,
-    );
-    emit_focus_ring(thumb, thumb.height * 0.5, state.focused, pal, ctx.cmds);
+        let thumb_border = if pressed || (state.focused && !state.disabled) {
+            pal.select
+        } else {
+            pal.line_strong
+        };
+        emit_e1_box(
+            ctx,
+            thumb,
+            thumb_r,
+            thumb_fill.with_alpha(thumb_fill.a * alpha_mul),
+            thumb_border.with_alpha(thumb_border.a * alpha_mul),
+            1.0,
+            pressed,
+            !pressed && !state.disabled,
+        );
+    }
+    emit_focus_ring(thumb, thumb_r, state.focused && !state.disabled, pal, ctx.cmds);
     thumb
 }
 

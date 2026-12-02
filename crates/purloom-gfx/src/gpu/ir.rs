@@ -9,6 +9,7 @@ pub const SDF_KIND_CIRCLE_ARC: f32 = 3.0;
 pub const SDF_KIND_BACKDROP: f32 = 4.0;
 pub const SDF_KIND_LINE: f32 = 5.0;
 pub const SDF_KIND_BRUSHED_METAL: f32 = 6.0;
+pub const SDF_KIND_CERAMIC_CAP: f32 = 7.0;
 
 pub const ATLAS_MODE_R8_GLYPH: f32 = 0.0;
 pub const ATLAS_MODE_R8_TILE: f32 = 1.0;

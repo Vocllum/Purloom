@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::Locale;
+use crate::material::ControlCraft;
 use crate::tokens::{Palette, ThemeId};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -143,6 +144,9 @@ pub struct Workspace {
     /// Display name for the active custom theme override, if any.
     #[serde(default)]
     pub custom_theme_name: Option<String>,
+    /// Optional explicit control craft override decoupled from the active theme/material.
+    #[serde(default)]
+    pub craft_override: Option<ControlCraft>,
     pub view_preset: ViewPreset,
     pub left_open: bool,
     pub left_width: f32,
@@ -174,6 +178,7 @@ impl Default for Workspace {
             theme: ThemeId::Day,
             custom_palette: None,
             custom_theme_name: None,
+            craft_override: None,
             view_preset: ViewPreset::Arrange,
             left_open: true,
             left_width: LEFT_WIDTH.1,
@@ -203,6 +208,7 @@ impl Default for Workspace {
 pub enum WorkspaceMsg {
     SetTheme(ThemeId),
     SetCustomPalette(Option<(String, Palette)>),
+    SetControlCraft(Option<ControlCraft>),
     CycleTheme,
     SetPreset(ViewPreset),
     ToggleLeft,
@@ -305,6 +311,7 @@ impl Workspace {
                     self.custom_theme_name = None;
                 }
             },
+            M::SetControlCraft(craft) => self.craft_override = craft,
             M::CycleTheme => {
                 self.custom_palette = None;
                 self.custom_theme_name = None;

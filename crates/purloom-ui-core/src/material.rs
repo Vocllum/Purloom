@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use purloom_gfx::{Backdrop, Color, Command, Mask, Point, Rect};
+use serde::{Deserialize, Serialize};
 
 use crate::tokens::{Palette, ThemeId};
 use crate::workspace::AmbientMode;
@@ -143,10 +144,82 @@ pub struct BrushedMetal {
     pub chamfer: f32,
 }
 
+/// Tactile control finish decoupled from theme palette and desk material.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlCraft {
+    #[default]
+    Glaze,
+    Letterpress,
+    Frost,
+    Anodized,
+}
+
+/// Tunable physical lighting and groove parameters for [`ControlCraft`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControlCraftParams {
+    pub highlight_strength: f32,
+    pub shadow_strength: f32,
+    pub gloss_exponent: f32,
+    pub warmth: f32,
+    pub groove_depth: f32,
+}
+
+impl ControlCraftParams {
+    pub const DEFAULT: Self = Self {
+        highlight_strength: 1.0,
+        shadow_strength: 1.0,
+        gloss_exponent: 18.0,
+        warmth: 0.15,
+        groove_depth: 1.0,
+    };
+
+    pub fn sanitized(self) -> Self {
+        let clamp_finite = |v: f32, lo: f32, hi: f32, fallback: f32| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        Self {
+            highlight_strength: clamp_finite(
+                self.highlight_strength,
+                0.0,
+                1.5,
+                Self::DEFAULT.highlight_strength,
+            ),
+            shadow_strength: clamp_finite(
+                self.shadow_strength,
+                0.0,
+                1.5,
+                Self::DEFAULT.shadow_strength,
+            ),
+            gloss_exponent: clamp_finite(
+                self.gloss_exponent,
+                4.0,
+                64.0,
+                Self::DEFAULT.gloss_exponent,
+            ),
+            warmth: clamp_finite(self.warmth, -1.0, 1.0, Self::DEFAULT.warmth),
+            groove_depth: clamp_finite(self.groove_depth, 0.0, 1.5, Self::DEFAULT.groove_depth),
+        }
+    }
+}
+
+impl Default for ControlCraftParams {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Per-theme material traits consumed by surfaces, floats and the desk backdrop.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThemeCraft {
     pub material: Material,
+    pub control_craft: ControlCraft,
+    pub craft_params: ControlCraftParams,
     /// `BackdropShader` variant for the desk, if the material has a living backdrop.
     pub backdrop_variant: Option<u32>,
     /// Paper / fibre grain alpha painted over the desk (0 = none).
@@ -165,6 +238,8 @@ impl ThemeCraft {
         match theme {
             ThemeId::Day => Self {
                 material: Material::CottonPaper,
+                control_craft: ControlCraft::Glaze,
+                craft_params: ControlCraftParams::DEFAULT,
                 backdrop_variant: Some(0),
                 grain: 0.035,
                 float_blur: 0.0,
@@ -174,6 +249,11 @@ impl ThemeCraft {
             },
             ThemeId::Night => Self {
                 material: Material::MoonlitGlass,
+                control_craft: ControlCraft::Glaze,
+                craft_params: ControlCraftParams {
+                    warmth: -0.20,
+                    ..ControlCraftParams::DEFAULT
+                },
                 backdrop_variant: Some(1),
                 grain: 0.0,
                 float_blur: 24.0,
@@ -183,6 +263,8 @@ impl ThemeCraft {
             },
             ThemeId::Meadow => Self {
                 material: Material::MeadowFiber,
+                control_craft: ControlCraft::Glaze,
+                craft_params: ControlCraftParams::DEFAULT,
                 backdrop_variant: Some(2),
                 grain: 0.045,
                 float_blur: 12.0,
@@ -192,6 +274,8 @@ impl ThemeCraft {
             },
             ThemeId::Tide => Self {
                 material: Material::TideGlass,
+                control_craft: ControlCraft::Glaze,
+                craft_params: ControlCraftParams::DEFAULT,
                 backdrop_variant: Some(3),
                 grain: 0.0,
                 float_blur: 22.0,
@@ -200,6 +284,16 @@ impl ThemeCraft {
                 brushed: None,
             },
         }
+    }
+
+    pub const fn with_control_craft(mut self, craft: ControlCraft) -> Self {
+        self.control_craft = craft;
+        self
+    }
+
+    pub const fn with_craft_params(mut self, params: ControlCraftParams) -> Self {
+        self.craft_params = params;
+        self
     }
 
     /// Forces opaque floating surfaces (`float_blur = 0.0`, `float_opacity = 1.0`) when
@@ -221,6 +315,8 @@ impl ThemeCraft {
     pub const fn anodized_aluminum(dye: Color) -> Self {
         Self {
             material: Material::AnodizedAluminum,
+            control_craft: ControlCraft::Anodized,
+            craft_params: ControlCraftParams::DEFAULT,
             backdrop_variant: None,
             grain: 0.02,
             float_blur: 0.0,

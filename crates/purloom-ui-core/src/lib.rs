@@ -28,8 +28,8 @@ pub use input::{
 };
 pub use layout::{sty, CanvasViewport, LayoutError, LayoutTree, NodeKey, PPQ};
 pub use material::{
-    paper_grain_mask, AmbientClock, BrushedMetal, Elevation, Material, ShadowKind, ShadowLayer,
-    ThemeCraft, TransportMood,
+    paper_grain_mask, AmbientClock, BrushedMetal, ControlCraft, ControlCraftParams, Elevation,
+    Material, ShadowKind, ShadowLayer, ThemeCraft, TransportMood,
 };
 pub use motion::{
     nearest_snap, project, rubber_band, rubber_band_clamp, springs, AnimKey, SpringClock,

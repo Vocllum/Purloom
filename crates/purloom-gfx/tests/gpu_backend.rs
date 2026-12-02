@@ -1534,3 +1534,252 @@ fn present_pipelines_multi_format_and_overlay_parity() {
         }
     }
 }
+
+#[test]
+fn ceramic_cap_gpu_and_cpu_render_dome_lighting_and_rim_catchlights() {
+    let Some(ctx) = try_context() else {
+        eprintln!("skipping ceramic_cap_gpu_and_cpu_render_dome_lighting_and_rim_catchlights: no wgpu adapter");
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx);
+
+    let bg = Color::rgb(0xEE, 0xEE, 0xEC);
+    let cap_r = Rect::new(16.0, 16.0, 32.0, 32.0);
+    let fader_r = Rect::new(64.0, 20.0, 28.0, 12.0);
+    let base = Color::rgb(0xE8, 0xE8, 0xE4);
+    let hi = Color::rgb(0xFF, 0xFD, 0xF8);
+    let rl = Color::rgba(0xFF, 0xFF, 0xFF, 0xEB);
+    let rs = Color::rgba(0x18, 0x1A, 0x1F, 0x38);
+
+    let c1 = Command::CeramicCap {
+        rect: cap_r,
+        radii: [16.0; 4],
+        base,
+        highlight: hi,
+        rim_light: rl,
+        rim_shade: rs,
+        gloss: 18.0,
+        warmth: 0.25,
+    };
+    let c2 = Command::CeramicCap {
+        rect: fader_r,
+        radii: [3.5; 4],
+        base,
+        highlight: hi,
+        rim_light: rl,
+        rim_shade: rs,
+        gloss: 18.0,
+        warmth: 0.25,
+    };
+    assert_eq!(c1.bounds(1.0), Some(cap_r));
+    assert_eq!(
+        Command::CeramicCap {
+            rect: Rect::ZERO,
+            radii: [4.0; 4],
+            base,
+            highlight: hi,
+            rim_light: rl,
+            rim_shade: rs,
+            gloss: 18.0,
+            warmth: 0.0,
+        }
+        .bounds(1.0),
+        None
+    );
+
+    let h_a = hash_commands(&[c1.clone()]);
+    let c1_alt = Command::CeramicCap {
+        rect: cap_r,
+        radii: [16.0; 4],
+        base,
+        highlight: hi,
+        rim_light: rl,
+        rim_shade: rs,
+        gloss: 32.0,
+        warmth: 0.25,
+    };
+    let h_b = hash_commands(&[c1_alt]);
+    assert_ne!(h_a, h_b);
+
+    let mut scene = Scene::with_scale(120, 64, 1.0, bg);
+    scene.push(c1);
+    scene.push(c2);
+
+    let cpu = rasterize(&scene).expect("cpu ceramic cap");
+    let (gpu, _) = renderer
+        .render_headless(&FrameScene::new(scene), 1, Color::rgb(0xFF, 0xFF, 0xFF))
+        .expect("gpu ceramic cap");
+
+    for (name, img) in [("gpu", &gpu), ("cpu", &cpu)] {
+        let tl = img.pixel(25, 25).expect("top-left dome");
+        let br = img.pixel(39, 39).expect("bottom-right dome");
+        let tl_lum = u32::from(tl[0]) + u32::from(tl[1]) + u32::from(tl[2]);
+        let br_lum = u32::from(br[0]) + u32::from(br[1]) + u32::from(br[2]);
+        assert!(
+            tl_lum > br_lum,
+            "{name}: top-left ceramic dome ({tl:?}) must be brighter than bottom-right ({br:?})"
+        );
+        let fader_top = img.pixel(78, 20).expect("fader top rim");
+        let fader_bot = img.pixel(78, 31).expect("fader bottom rim");
+        assert!(
+            fader_top[0] > fader_bot[0],
+            "{name}: fader top rim ({fader_top:?}) must exceed bottom bounce ({fader_bot:?})"
+        );
+    }
+}
+
+#[test]
+fn rounded_rect_per_corner_and_inner_shadow_cpu_parity() {
+    let bg = Color::rgb(0xFF, 0xFF, 0xFF);
+    let fill = Color::rgb(0x20, 0x60, 0x80);
+    let mut scene = Scene::with_scale(64, 64, 1.0, bg);
+    scene.push(Command::RoundedRect {
+        rect: Rect::new(8.0, 8.0, 24.0, 20.0),
+        radii: [8.0, 8.0, 0.0, 0.0],
+        fill,
+        border_width: 0.0,
+        border_color: Color::TRANSPARENT,
+    });
+    scene.push(Command::InnerShadow {
+        rect: Rect::new(8.0, 36.0, 40.0, 20.0),
+        radius: 4.0,
+        blur: 3.0,
+        spread: 0.0,
+        offset: Point::new(0.0, 1.0),
+        color: Color::rgba(0x00, 0x00, 0x00, 0x40),
+    });
+
+    let cpu = rasterize(&scene).expect("cpu parity");
+    // Bottom-left corner at (8, 27) must remain sharp and filled (not rounded to r=8).
+    let bl = cpu.pixel(8, 27).expect("bottom-left pixel");
+    assert_eq!(bl, [0x20, 0x60, 0x80, 0xFF]);
+    // Top-left corner at (8, 8) is rounded off to bg.
+    let tl = cpu.pixel(8, 8).expect("top-left pixel");
+    assert_eq!(tl, [0xFF, 0xFF, 0xFF, 0xFF]);
+    // InnerShadow left/right mid-edge at (8, 46) must stay clean white (no 4-sided outline).
+    let mid_left = cpu.pixel(8, 46).expect("inner shadow left mid edge");
+    assert_eq!(mid_left, [0xFF, 0xFF, 0xFF, 0xFF]);
+    let top_mid = cpu.pixel(28, 36).expect("inner shadow top edge");
+    assert!(top_mid[0] < 0xF0, "top edge should carry directional inner shadow, got {top_mid:?}");
+}
+
+#[test]
+fn ceramic_cap_sub_2px_height_paints_top_edge_only_on_cpu_and_gpu() {
+    let Some(ctx) = try_context() else {
+        eprintln!("skipping ceramic_cap_sub_2px_height_paints_top_edge_only_on_cpu_and_gpu: no wgpu adapter");
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx);
+    let bg = Color::rgb(0xEE, 0xEE, 0xEC);
+    let base = Color::rgb(0x24, 0x26, 0x2B);
+    let hi = Color::rgb(0x38, 0x3A, 0x40);
+    let rim_light = Color::rgb(0xFF, 0xFF, 0xFE);
+    let rim_shade = Color::rgba(0x06, 0x08, 0x0D, 0x80);
+
+    let mut scene = Scene::with_scale(48, 32, 1.0, bg);
+    scene.push(Command::CeramicCap {
+        rect: Rect::new(10.0, 10.0, 20.0, 1.5),
+        radii: [0.0; 4],
+        base,
+        highlight: hi,
+        rim_light,
+        rim_shade,
+        gloss: 12.0,
+        warmth: 0.15,
+    });
+
+    let cpu = rasterize(&scene).expect("cpu sub-2px ceramic cap");
+    let (gpu, _) = renderer
+        .render_headless(&FrameScene::new(scene), 1, Color::rgb(0xFF, 0xFF, 0xFF))
+        .expect("gpu sub-2px ceramic cap");
+
+    for (name, img) in [("gpu", &gpu), ("cpu", &cpu)] {
+        let top = img.pixel(20, 10).expect("top 1px edge");
+        let bot = img.pixel(20, 11).expect("lower sub-2px row");
+        assert!(
+            top[0] > 230 && top[1] > 230 && top[2] > 230,
+            "{name}: top 1px row should carry rim_light catchlight, got {top:?}"
+        );
+        assert!(
+            bot[0] < top[0].saturating_sub(15),
+            "{name}: sub-2px lower row ({bot:?}) must not be filled solid with rim_light ({top:?})"
+        );
+    }
+}
+
+#[test]
+fn ceramic_cap_rounded_sub_2px_height_matches_cpu_and_gpu_at_corners() {
+    let Some(ctx) = try_context() else {
+        eprintln!("skipping ceramic_cap_rounded_sub_2px_height_matches_cpu_and_gpu_at_corners: no wgpu adapter");
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx);
+    let bg = Color::rgb(0xEE, 0xEE, 0xEC);
+    let base = Color::rgb(0x24, 0x26, 0x2B);
+    let hi = Color::rgb(0x38, 0x3A, 0x40);
+    let rim_light = Color::rgb(0xFF, 0xFF, 0xFE);
+    let rim_shade = Color::rgba(0x06, 0x08, 0x0D, 0x80);
+
+    for scale in [1.0_f32, 2.0] {
+        for h in [1.5_f32, 1.9] {
+            for radii in [[0.75_f32; 4], [4.0_f32; 4]] {
+                let mut scene = Scene::with_scale((48.0 * scale) as u32, (32.0 * scale) as u32, scale, bg);
+                scene.push(Command::CeramicCap {
+                    rect: Rect::new(10.0, 10.0, 20.0, h),
+                    radii,
+                    base,
+                    highlight: hi,
+                    rim_light,
+                    rim_shade,
+                    gloss: 12.0,
+                    warmth: 0.15,
+                });
+                let cpu = rasterize(&scene).expect("cpu rounded sub-2px");
+                let (gpu, _) = renderer
+                    .render_headless(&FrameScene::new(scene), 1, Color::rgb(0xFF, 0xFF, 0xFF))
+                    .expect("gpu rounded sub-2px");
+
+                let top_y = (10.0 * scale).round() as u32;
+                let corner_x0 = (10.0 * scale).round() as u32;
+                let corner_x1 = (30.0 * scale).round() as u32 - 1;
+                for (label, px_x) in [("top-left", corner_x0), ("top-right", corner_x1)] {
+                    let c = cpu.pixel(px_x, top_y).expect("cpu corner");
+                    let g = gpu.pixel(px_x, top_y).expect("gpu corner");
+                    let diff = (0..3)
+                        .map(|ch| (i32::from(c[ch]) - i32::from(g[ch])).abs())
+                        .max()
+                        .unwrap_or(0);
+                    assert!(
+                        diff <= 20,
+                        "scale={scale} h={h} radii={radii:?} {label} ({px_x},{top_y}): cpu={c:?} vs gpu={g:?} diverged by {diff} LSB"
+                    );
+                }
+
+                let mut max_diff = 0_i32;
+                let mut max_at = (0u32, 0u32);
+                let x_end = (30.0 * scale).ceil() as u32;
+                let y_end = ((10.0 + h) * scale).ceil() as u32;
+                for py in top_y..y_end {
+                    for px in corner_x0..x_end {
+                        let c = cpu.pixel(px, py).expect("cpu px");
+                        let g = gpu.pixel(px, py).expect("gpu px");
+                        let d = (0..3)
+                            .map(|ch| (i32::from(c[ch]) - i32::from(g[ch])).abs())
+                            .max()
+                            .unwrap_or(0);
+                        if d > max_diff {
+                            max_diff = d;
+                            max_at = (px, py);
+                        }
+                    }
+                }
+                assert!(
+                    max_diff <= 32,
+                    "scale={scale} h={h} radii={radii:?}: max_diff={max_diff} at {max_at:?} (cpu={:?}, gpu={:?})",
+                    cpu.pixel(max_at.0, max_at.1),
+                    gpu.pixel(max_at.0, max_at.1),
+                );
+            }
+        }
+    }
+}

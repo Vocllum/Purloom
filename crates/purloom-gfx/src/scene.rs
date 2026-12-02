@@ -16,6 +16,26 @@ pub struct RibbonPoint {
     pub width: f32,
 }
 
+#[inline]
+pub(crate) fn apply_ceramic_warmth(highlight: Color, warmth: f32) -> Color {
+    let w = if warmth.is_finite() {
+        warmth.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    if w > 0.0 {
+        highlight
+            .mix(Color::rgb(0xFF, 0xFB, 0xEE), w * 0.28)
+            .with_alpha(highlight.a)
+    } else if w < 0.0 {
+        highlight
+            .mix(Color::rgb(0xDC, 0xE8, 0xFF), (-w) * 0.28)
+            .with_alpha(highlight.a)
+    } else {
+        highlight
+    }
+}
+
 /// Coverage bitmap, one byte per pixel, row-major.
 #[derive(Clone, Debug)]
 pub struct Mask {
@@ -387,6 +407,17 @@ pub enum Command {
         chamfer_shade: Color,
         grain_strength: f32,
     },
+    /// Tactile glazed ceramic cap with radial dome lighting and 1 px top/bottom catchlights.
+    CeramicCap {
+        rect: Rect,
+        radii: [f32; 4],
+        base: Color,
+        highlight: Color,
+        rim_light: Color,
+        rim_shade: Color,
+        gloss: f32,
+        warmth: f32,
+    },
 }
 
 impl Command {
@@ -409,7 +440,8 @@ impl Command {
             | Self::InnerShadow { rect, .. }
             | Self::RoundedRect { rect, .. }
             | Self::BackdropShader { rect, .. }
-            | Self::BrushedMetal { rect, .. } => (!rect.is_empty()).then_some(*rect),
+            | Self::BrushedMetal { rect, .. }
+            | Self::CeramicCap { rect, .. } => (!rect.is_empty()).then_some(*rect),
             Self::Line {
                 from, to, width, ..
             } => {
@@ -1815,6 +1847,28 @@ fn hash_command(h: &mut FnvHasher, command: &Command, ignore_backdrop_time: bool
             hash_color(h, *chamfer_light);
             hash_color(h, *chamfer_shade);
             h.write_f32(*grain_strength);
+        }
+        Command::CeramicCap {
+            rect,
+            radii,
+            base,
+            highlight,
+            rim_light,
+            rim_shade,
+            gloss,
+            warmth,
+        } => {
+            h.write_u8(24);
+            hash_rect(h, *rect);
+            for &r in radii {
+                h.write_f32(r);
+            }
+            hash_color(h, *base);
+            hash_color(h, *highlight);
+            hash_color(h, *rim_light);
+            hash_color(h, *rim_shade);
+            h.write_f32(*gloss);
+            h.write_f32(*warmth);
         }
     }
 }
