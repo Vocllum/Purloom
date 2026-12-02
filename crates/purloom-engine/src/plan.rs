@@ -155,6 +155,8 @@ pub struct PlanBus {
     pub(crate) warp_scratch_l: Box<[f32]>,
     pub(crate) warp_scratch_r: Box<[f32]>,
     pub(crate) plugin_slots: Vec<HostedPluginSlot>,
+    pub(crate) compressor_device_idx: Option<u16>,
+    pub(crate) last_gr_db: Option<f32>,
 }
 
 mod bus_alloc {
@@ -207,6 +209,8 @@ mod bus_alloc {
             warp_scratch_l,
             warp_scratch_r,
             plugin_slots: Vec::new(),
+            compressor_device_idx: None,
+            last_gr_db: None,
         })
     }
 }
@@ -337,6 +341,13 @@ pub(crate) struct CompiledSend {
 }
 
 #[derive(Debug)]
+pub(crate) struct CompiledSidechainSend {
+    pub(crate) target_bus: u32,
+    pub(crate) tap: MixSendTap,
+    pub(crate) delay: Option<PdcDelay>,
+}
+
+#[derive(Debug)]
 pub(crate) struct BusMixRoute {
     pub(crate) id: u64,
     pub(crate) dest: MixDest,
@@ -349,6 +360,7 @@ pub(crate) struct BusMixRoute {
     pub(crate) edge_delay: Option<PdcDelay>,
     pub(crate) sends: Box<[CompiledSend]>,
     pub(crate) send_order: Box<[u32]>,
+    pub(crate) sidechain_sends: Box<[CompiledSidechainSend]>,
 }
 
 #[derive(Debug)]
@@ -360,6 +372,8 @@ pub(crate) struct MixPlan {
     pub(crate) route_order: Box<[u32]>,
     pub(crate) accum_left: Box<[Box<[f32]>]>,
     pub(crate) accum_right: Box<[Box<[f32]>]>,
+    pub(crate) sc_left: Box<[Box<[f32]>]>,
+    pub(crate) sc_right: Box<[Box<[f32]>]>,
     pub(crate) post_left: Box<[f32]>,
     pub(crate) post_right: Box<[f32]>,
     pub(crate) cue_left: Box<[f32]>,

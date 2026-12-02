@@ -407,10 +407,15 @@ pub(crate) fn render<const METER: bool>(
             stats.feed_dropped += dropped;
             graph.count_dropped(dropped);
             graph.run_with_restart(at, restart_kind, &bus.feed, left, right);
+            bus.last_gr_db = graph.last_compressor_gr_db().map(|(_, gr)| gr);
         }
         None => {
+            bus.last_gr_db = None;
             for effect in &mut bus.chain {
                 effect.process(left, right);
+                if let Some(gr) = effect.gain_reduction_db() {
+                    bus.last_gr_db = Some(gr);
+                }
                 flush(left);
                 flush(right);
             }
@@ -446,6 +451,31 @@ pub(crate) fn render_pre_fader(
     right: &mut [f32],
     accum_left: &[f32],
     accum_right: &[f32],
+    root_delay: Option<&mut PdcDelay>,
+    stats: &mut ProcessStats,
+) {
+    render_pre_fader_with_sidechain(
+        bus,
+        time,
+        left,
+        right,
+        accum_left,
+        accum_right,
+        None,
+        root_delay,
+        stats,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_pre_fader_with_sidechain(
+    bus: &mut PlanBus,
+    time: BusAt<'_>,
+    left: &mut [f32],
+    right: &mut [f32],
+    accum_left: &[f32],
+    accum_right: &[f32],
+    sc_in: Option<(&[f32], &[f32])>,
     root_delay: Option<&mut PdcDelay>,
     stats: &mut ProcessStats,
 ) {
@@ -519,11 +549,16 @@ pub(crate) fn render_pre_fader(
             );
             stats.feed_dropped += dropped;
             graph.count_dropped(dropped);
-            graph.run_with_restart(at, restart_kind, &bus.feed, left, right);
+            graph.run_with_restart_and_sidechain(at, restart_kind, &bus.feed, left, right, sc_in);
+            bus.last_gr_db = graph.last_compressor_gr_db().map(|(_, gr)| gr);
         }
         None => {
+            bus.last_gr_db = None;
             for effect in &mut bus.chain {
-                effect.process(left, right);
+                effect.process_with_sidechain(left, right, sc_in);
+                if let Some(gr) = effect.gain_reduction_db() {
+                    bus.last_gr_db = Some(gr);
+                }
                 flush(left);
                 flush(right);
             }

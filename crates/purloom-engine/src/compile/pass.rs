@@ -7,7 +7,7 @@ use purloom_devices::ModuleRegistry;
 use super::comping::place_track;
 use super::diagnostics;
 use super::events::{self, MAX_TABLE_EVENTS};
-use super::flatten::BypassLatency;
+use super::flatten::{compile_sidechain_plan, BypassLatency, SidechainTap};
 use super::graph::{self, Budget};
 use super::lanes;
 use super::pdc::{self, BusCompileSummary, BypassPolicy, GraphCompileSummary};
@@ -23,8 +23,8 @@ use crate::launcher::{CompiledSlot, Content, LaunchGrid, Launcher};
 use crate::mix::{audible, bus_target};
 use crate::pdc_delay::PdcDelay;
 use crate::plan::{
-    BusLanes, BusMixRoute, CompiledSend, EventTable, MixDest, MixPlan, PlanBus, MAX_PLAN_FRAMES,
-    MIX_BLOCK_FRAMES,
+    BusLanes, BusMixRoute, CompiledSend, CompiledSidechainSend, EventTable, MixDest, MixPlan,
+    MixSendTap, PlanBus, MAX_PLAN_FRAMES, MIX_BLOCK_FRAMES,
 };
 use crate::RenderPlan;
 
@@ -274,12 +274,65 @@ fn compile_limited(
         cued_flags: cued_flags.into_boxed_slice(),
     });
 
+    for (bus, track) in buses.iter_mut().zip(project.tracks().iter()) {
+        bus.compressor_device_idx = track
+            .devices
+            .iter()
+            .enumerate()
+            .find(|(_, d)| {
+                d.enabled
+                    && (d.kind.as_str() == "purloom.compressor"
+                        || d.inner.as_deref().is_some_and(|s| {
+                            s.nodes
+                                .iter()
+                                .any(|n| n.enabled && n.kind.as_str() == "purloom.compressor")
+                        }))
+            })
+            .and_then(|(idx, _)| u16::try_from(idx).ok());
+    }
+
     let has_hierarchy = project.tracks().iter().any(|t| {
         t.kind != TrackKind::AudioOrInstrument || t.parent_group.is_some() || !t.sends.is_empty()
     });
-    let needs_mix_plan =
-        has_hierarchy || mixer_pdc.delay_plan.has_delays() || !cue_routing.cued_tracks.is_empty();
+    let has_sidechains = project
+        .tracks()
+        .iter()
+        .any(|t| project.track_io_route(t.id).and_then(|io| io.sidechain_source).is_some());
+    let needs_mix_plan = has_hierarchy
+        || has_sidechains
+        || mixer_pdc.delay_plan.has_delays()
+        || !cue_routing.cued_tracks.is_empty();
     let mix_plan = if needs_mix_plan && !buses.is_empty() {
+        let mut sc_diags = Vec::new();
+        let sc_plan = if has_sidechains {
+            compile_sidechain_plan(project, registry, bypass_policy, &mut sc_diags).ok()
+        } else {
+            None
+        };
+        let mut sc_receives = vec![false; buses.len()];
+        let mut sc_sends_by_src: Vec<Vec<CompiledSidechainSend>> =
+            (0..buses.len()).map(|_| Vec::new()).collect();
+        if let Some(plan) = &sc_plan {
+            for r in &plan.sidechain_routes {
+                if let (Some(&src_idx), Some(&dst_idx)) = (
+                    id_to_idx.get(&r.source_track.0),
+                    id_to_idx.get(&r.target_track.0),
+                ) {
+                    if src_idx != dst_idx {
+                        sc_receives[dst_idx as usize] = true;
+                        sc_sends_by_src[src_idx as usize].push(CompiledSidechainSend {
+                            target_bus: dst_idx,
+                            tap: match r.tap {
+                                SidechainTap::PreFader => MixSendTap::PreFader,
+                                SidechainTap::PostFader => MixSendTap::PostFader,
+                            },
+                            delay: (r.sidechain_pdc_delay_frames > 0)
+                                .then(|| PdcDelay::new(r.sidechain_pdc_delay_frames)),
+                        });
+                    }
+                }
+            }
+        }
         let topo_ids = project
             .topological_mix_order()
             .unwrap_or_else(|_| project.tracks().iter().map(|t| t.id).collect());
@@ -357,6 +410,7 @@ fn compile_limited(
                     .then(|| PdcDelay::new(mixer_pdc.edge_delays[i])),
                 sends: compiled_sends.into_boxed_slice(),
                 send_order: send_order.into_boxed_slice(),
+                sidechain_sends: std::mem::take(&mut sc_sends_by_src[i]).into_boxed_slice(),
             });
         }
         let accum_left: Box<[Box<[f32]>]> = receives
@@ -370,6 +424,26 @@ fn compile_limited(
             })
             .collect();
         let accum_right: Box<[Box<[f32]>]> = receives
+            .iter()
+            .map(|&recv| {
+                if recv {
+                    vec![0.0; MIX_BLOCK_FRAMES].into_boxed_slice()
+                } else {
+                    Box::new([])
+                }
+            })
+            .collect();
+        let sc_left: Box<[Box<[f32]>]> = sc_receives
+            .iter()
+            .map(|&recv| {
+                if recv {
+                    vec![0.0; MIX_BLOCK_FRAMES].into_boxed_slice()
+                } else {
+                    Box::new([])
+                }
+            })
+            .collect();
+        let sc_right: Box<[Box<[f32]>]> = sc_receives
             .iter()
             .map(|&recv| {
                 if recv {
@@ -401,6 +475,12 @@ fn compile_limited(
                     }
                 }
             }
+            for sc in route.sidechain_sends.iter() {
+                let target = sc.target_bus as usize;
+                if target != i && target < buses.len() {
+                    dag_edges.push((i, target));
+                }
+            }
         }
         let dag_levels =
             crate::scheduler::DagLevels::build(&bus_ids, &dag_edges).unwrap_or_else(|_| {
@@ -422,6 +502,8 @@ fn compile_limited(
             route_order: route_order.into_boxed_slice(),
             accum_left,
             accum_right,
+            sc_left,
+            sc_right,
             post_left: vec![0.0; MIX_BLOCK_FRAMES].into_boxed_slice(),
             post_right: vec![0.0; MIX_BLOCK_FRAMES].into_boxed_slice(),
             cue_left: vec![0.0; cue_buf_len].into_boxed_slice(),

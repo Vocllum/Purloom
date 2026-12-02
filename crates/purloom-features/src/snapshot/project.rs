@@ -1,13 +1,14 @@
 use purloom_core::{
     ClipId, Device, KeySignatureSpec, PortDir, PortDomain, Project, TrackId, TrackInputSource,
-    TrackOutputDest,
+    TrackOutputDest, WarpStretchMode,
 };
 use purloom_ui_core::PPQ;
 use purloom_widgets::{FilterMode, OscWave};
 
 use super::types::{
-    device_kind_from_id, BrowserItemVm, CompTakeVm, DeviceParamVm, DevicePresetVm, DeviceVm,
-    MidiNoteVm, SendVm, TrackKindVm,
+    device_kind_from_id, BrowserItemVm, ClipWarpVm, CompTakeVm, DeviceGraphVm, DeviceParamVm,
+    DevicePresetVm, DeviceVm, GraphNodeVm, GraphPortDomainVm, GraphPortVm, GraphWireVm, MidiNoteVm,
+    SendVm, StudioViewModel, TrackKindVm,
 };
 
 pub(super) fn gain_to_db(gain: f32) -> f32 {
@@ -402,4 +403,329 @@ pub(super) fn format_track_output_label(
         }
         TrackOutputDest::None => "无输出".to_owned(),
     }
+}
+
+fn infer_port_domain(port_key: &str) -> GraphPortDomainVm {
+    let k = port_key.to_ascii_lowercase();
+    if k.contains("note") || k.contains("event") || k.contains("midi") {
+        GraphPortDomainVm::Event
+    } else if k.contains("in") || k.contains("out") || k.contains("audio") || k.contains("left") || k.contains("right") {
+        if k == "mod_out" || k == "lfo_out" || k == "env_out" {
+            GraphPortDomainVm::Control
+        } else {
+            GraphPortDomainVm::Audio
+        }
+    } else {
+        GraphPortDomainVm::Control
+    }
+}
+
+fn port_domain_from_core(domain: PortDomain) -> GraphPortDomainVm {
+    match domain {
+        PortDomain::Audio => GraphPortDomainVm::Audio,
+        PortDomain::Event => GraphPortDomainVm::Event,
+        PortDomain::Control => GraphPortDomainVm::Control,
+    }
+}
+
+pub fn project_device_graphs_for_track(project: &Project, track_id: u64) -> Vec<DeviceGraphVm> {
+    let Some(track) = project.track(TrackId(track_id)) else {
+        return Vec::new();
+    };
+    let mut graphs = Vec::new();
+    for dev in &track.devices {
+        let Some(suite) = dev.inner.as_deref() else {
+            continue;
+        };
+        let mut suite_inputs = Vec::new();
+        let mut suite_outputs = Vec::new();
+        for p in &suite.ports {
+            let vm = GraphPortVm {
+                key: p.key.as_str().to_owned(),
+                label: p.key.as_str().to_owned(),
+                is_output: p.dir == PortDir::Out,
+                domain: port_domain_from_core(p.domain),
+            };
+            if p.dir == PortDir::Out {
+                suite_outputs.push(vm);
+            } else {
+                suite_inputs.push(vm);
+            }
+        }
+        if suite_inputs.is_empty() {
+            suite_inputs.push(GraphPortVm {
+                key: "in".to_owned(),
+                label: "In".to_owned(),
+                is_output: false,
+                domain: GraphPortDomainVm::Audio,
+            });
+        }
+        if suite_outputs.is_empty() {
+            suite_outputs.push(GraphPortVm {
+                key: "out".to_owned(),
+                label: "Out".to_owned(),
+                is_output: true,
+                domain: GraphPortDomainVm::Audio,
+            });
+        }
+
+        let mut nodes = Vec::with_capacity(suite.nodes.len());
+        for (idx, n) in suite.nodes.iter().enumerate() {
+            let (x, y) = suite.node_positions.get(&n.id).map_or_else(
+                || {
+                    let col = (idx % 4) as f32;
+                    let row = (idx / 4) as f32;
+                    (110.0 + col * 168.0, 28.0 + row * 92.0)
+                },
+                |pos| (pos.x(), pos.y()),
+            );
+            let mut inputs: Vec<GraphPortVm> = Vec::new();
+            let mut outputs: Vec<GraphPortVm> = Vec::new();
+            for w in &suite.wires {
+                if w.to.node == Some(n.id) {
+                    let k = w.to.key.as_str();
+                    if !inputs.iter().any(|p| p.key == k) {
+                        inputs.push(GraphPortVm {
+                            key: k.to_owned(),
+                            label: k.to_owned(),
+                            is_output: false,
+                            domain: infer_port_domain(k),
+                        });
+                    }
+                }
+                if w.from.node == Some(n.id) {
+                    let k = w.from.key.as_str();
+                    if !outputs.iter().any(|p| p.key == k) {
+                        let domain = if n.kind.as_str().contains("lfo")
+                            || n.kind.as_str().contains("adsr")
+                            || n.kind.as_str().contains("follower")
+                            || n.kind.as_str().contains("macro")
+                            || n.kind.as_str().contains("random")
+                            || n.kind.as_str().contains("math")
+                        {
+                            GraphPortDomainVm::Control
+                        } else {
+                            infer_port_domain(k)
+                        };
+                        outputs.push(GraphPortVm {
+                            key: k.to_owned(),
+                            label: k.to_owned(),
+                            is_output: true,
+                            domain,
+                        });
+                    }
+                }
+            }
+            if inputs.is_empty() {
+                inputs.push(GraphPortVm {
+                    key: "in".to_owned(),
+                    label: "in".to_owned(),
+                    is_output: false,
+                    domain: GraphPortDomainVm::Audio,
+                });
+            }
+            if outputs.is_empty() {
+                let is_mod = n.kind.as_str().contains("lfo")
+                    || n.kind.as_str().contains("adsr")
+                    || n.kind.as_str().contains("follower")
+                    || n.kind.as_str().contains("macro");
+                outputs.push(GraphPortVm {
+                    key: "out".to_owned(),
+                    label: "out".to_owned(),
+                    is_output: true,
+                    domain: if is_mod {
+                        GraphPortDomainVm::Control
+                    } else {
+                        GraphPortDomainVm::Audio
+                    },
+                });
+            }
+            let params: Vec<(String, f32)> = n
+                .params
+                .iter()
+                .take(4)
+                .map(|(k, v)| (k.as_str().to_owned(), *v as f32))
+                .collect();
+            nodes.push(GraphNodeVm {
+                id: n.id.0,
+                kind: n.kind.as_str().to_owned(),
+                label: short_kind_name(n.kind.as_str()),
+                x,
+                y,
+                inputs,
+                outputs,
+                params,
+            });
+        }
+
+        let wires = suite
+            .wires
+            .iter()
+            .map(|w| {
+                let from_node = w.from.node.map(|id| id.0);
+                let to_node = w.to.node.map(|id| id.0);
+                let domain = if let Some(fnid) = from_node {
+                    nodes
+                        .iter()
+                        .find(|n| n.id == fnid)
+                        .and_then(|n| n.outputs.iter().find(|p| p.key == w.from.key.as_str()))
+                        .map(|p| p.domain)
+                        .unwrap_or_else(|| infer_port_domain(w.to.key.as_str()))
+                } else {
+                    suite_inputs
+                        .iter()
+                        .find(|p| p.key == w.from.key.as_str())
+                        .map(|p| p.domain)
+                        .unwrap_or_else(|| infer_port_domain(w.from.key.as_str()))
+                };
+                GraphWireVm {
+                    id: w.id.0,
+                    from_node,
+                    from_port: w.from.key.as_str().to_owned(),
+                    to_node,
+                    to_port: w.to.key.as_str().to_owned(),
+                    amount: w.amount as f32,
+                    domain,
+                }
+            })
+            .collect();
+
+        let exposed_keys = suite
+            .exposed
+            .iter()
+            .map(|e| e.key.as_str().to_owned())
+            .collect();
+
+        graphs.push(DeviceGraphVm {
+            owner_device_id: dev.id.0,
+            name: if suite.name.is_empty() {
+                short_kind_name(dev.kind.as_str())
+            } else {
+                suite.name.clone()
+            },
+            suite_inputs,
+            suite_outputs,
+            nodes,
+            wires,
+            exposed_keys,
+        });
+    }
+    graphs
+}
+
+pub fn warp_mode_label(mode: WarpStretchMode) -> &'static str {
+    match mode {
+        WarpStretchMode::Off => "关闭",
+        WarpStretchMode::Uniform => "均匀",
+        WarpStretchMode::RePitch => "重采样",
+        WarpStretchMode::Beats => "节拍",
+        WarpStretchMode::Monophonic => "音色",
+        WarpStretchMode::Polyphonic => "复音",
+        WarpStretchMode::Texture => "纹理",
+    }
+}
+
+pub fn parse_warp_mode_label(label: &str) -> WarpStretchMode {
+    match label.trim() {
+        "关闭" | "Off" | "off" => WarpStretchMode::Off,
+        "均匀" | "Uniform" | "uniform" => WarpStretchMode::Uniform,
+        "重采样" | "RePitch" | "repitch" => WarpStretchMode::RePitch,
+        "节拍" | "Beats" | "beats" => WarpStretchMode::Beats,
+        "音色" | "Monophonic" | "monophonic" | "Tones" => WarpStretchMode::Monophonic,
+        "复音" | "Polyphonic" | "polyphonic" | "Complex" => WarpStretchMode::Polyphonic,
+        "纹理" | "Texture" | "texture" => WarpStretchMode::Texture,
+        _ => WarpStretchMode::Beats,
+    }
+}
+
+pub fn project_clip_warps(project: &Project) -> Vec<ClipWarpVm> {
+    let mut out = Vec::new();
+    for clip in project.clips().values() {
+        let natural_ticks = project
+            .assets()
+            .get(&clip.asset)
+            .map(|asset| {
+                let seconds = clip.source_frames.max(1) as f64 / f64::from(asset.sample_rate.max(1));
+                let bpm = project.tempo_map().tempo_at(clip.start).bpm().max(1.0);
+                (seconds * (bpm / 60.0) * PPQ).max(1.0)
+            })
+            .unwrap_or(PPQ * 4.0);
+        let ratio = clip.stretch_length.map_or(1.0_f32, |len| {
+            (len.0 as f64 / natural_ticks).clamp(0.125, 8.0) as f32
+        });
+        let spec = project.clip_warp_spec(clip.id);
+        let mode = spec.map_or("关闭", |s| warp_mode_label(s.mode)).to_owned();
+        let markers = spec
+            .map(|s| {
+                s.pins
+                    .iter()
+                    .map(|p| (p.song_tick.0 as f64 / PPQ, p.source_frame as i64))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(ClipWarpVm {
+            clip_id: clip.id.0,
+            mode,
+            ratio,
+            markers,
+        });
+    }
+    out
+}
+
+pub fn project_launcher_panel(
+    project: &Project,
+    vm: &StudioViewModel,
+) -> crate::launcher::LauncherPanelVm {
+    let mut panel = crate::launcher::LauncherPanelVm::from_tracks(vm);
+    let mut max_scene = 3_u32;
+    for slot in project.launcher_slots().keys() {
+        max_scene = max_scene.max(slot.scene);
+    }
+    if panel.scenes.len() <= max_scene as usize {
+        for s in (panel.scenes.len() as u32)..=max_scene {
+            panel.scenes.push(crate::launcher::LauncherSceneVm {
+                scene: s,
+                name: format!("S{}", s + 1),
+                color: None,
+                playing: false,
+                queued: false,
+            });
+        }
+    }
+    for (slot, lclip) in project.launcher_slots() {
+        let track_vm = vm.tracks.iter().find(|t| t.id == slot.track.0);
+        let (title, is_midi) = match lclip {
+            purloom_core::LauncherClip::Audio(_) => (
+                format!(
+                    "{} S{}",
+                    track_vm.map_or("Audio", |t| t.name.as_str()),
+                    slot.scene + 1
+                ),
+                false,
+            ),
+            purloom_core::LauncherClip::Notes(_) => (
+                format!(
+                    "{} S{}",
+                    track_vm.map_or("MIDI", |t| t.name.as_str()),
+                    slot.scene + 1
+                ),
+                true,
+            ),
+        };
+        panel.slots.push(crate::launcher::LauncherSlotVm {
+            track_id: slot.track.0,
+            scene: slot.scene,
+            clip_id: Some(slot.track.0 * 1000 + u64::from(slot.scene) + 1),
+            title,
+            is_midi,
+            hue: track_vm.map_or(purloom_ui_core::ClipHue::Ochre, |t| t.hue),
+            custom_color: track_vm.and_then(|t| t.custom_color),
+            state: crate::launcher::LauncherSlotState::Stopped,
+            progress: 0.0,
+            follow_action: None,
+            launch_quantize: None,
+        });
+    }
+    panel
 }

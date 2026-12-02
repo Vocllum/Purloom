@@ -615,9 +615,14 @@ impl V2Controller {
         value: f32,
         phase: ControlPhase,
     ) {
-        if !self.studio.automation_write_enabled()
-            || !self.studio.audio().is_some_and(|s| s.playing)
-        {
+        let is_playing =
+            self.studio.audio().is_some_and(|s| s.playing) || self.workbench.vm.playing;
+        let write_active = self.studio.automation_write_enabled()
+            || !matches!(
+                self.auto_record.mode(),
+                AutoWriteMode::Off | AutoWriteMode::Read
+            );
+        if !write_active || !is_playing {
             return;
         }
         let tick = self.studio.playhead_tick();
@@ -628,31 +633,7 @@ impl V2Controller {
             self.auto_record.set_mode(AutoWriteMode::Touch);
             self.auto_record.start_transport(tick);
         }
-        match phase {
-            ControlPhase::Begin => {
-                self.auto_record.begin_touch(target, tick, value);
-            }
-            ControlPhase::Update => {
-                if !self.auto_record.is_touched(&target) {
-                    self.auto_record.begin_touch(target.clone(), tick, value);
-                }
-                self.auto_record.record_sample(target, tick, value);
-            }
-            ControlPhase::End => {
-                if !self.auto_record.is_touched(&target) {
-                    self.auto_record.begin_touch(target.clone(), tick, value);
-                }
-                self.auto_record.record_sample(target.clone(), tick, value);
-                let applied = self.auto_record.end_touch(&mut self.studio, &target, tick);
-                self.record_applied_message(applied.message);
-            }
-            ControlPhase::Cancel => {
-                if self.auto_record.is_touched(&target) {
-                    let applied = self.auto_record.end_touch(&mut self.studio, &target, tick);
-                    self.record_applied_message(applied.message);
-                }
-            }
-        }
+        self.record_automation_gesture(target, tick, value, phase);
     }
 
     pub(super) fn replace_owned_dir(&mut self, next: Option<PathBuf>) {
@@ -802,7 +783,11 @@ impl V2Controller {
             | V2Action::ToggleFreezeSelectedTrack
             | V2Action::BounceTrackInPlace { .. }
             | V2Action::ApplyGroove(_)
-            | V2Action::DetectClipChords(_) => self.apply_clip_action(action),
+            | V2Action::DetectClipChords(_)
+            | V2Action::SetClipWarpMode { .. }
+            | V2Action::SetClipWarpRatio { .. }
+            | V2Action::UpsertWarpMarker { .. }
+            | V2Action::RemoveWarpMarker { .. } => self.apply_clip_action(action),
 
             // D. Tracks, Routing & Mixer, G. Devices, Modulators & Sidechain, H. Browser & Audition
             V2Action::AddTrack { .. }
@@ -840,7 +825,13 @@ impl V2Controller {
             | V2Action::SetSidechainSource { .. }
             | V2Action::InsertClapPlugin { .. }
             | V2Action::StartBrowserAudition(_)
-            | V2Action::StopBrowserAudition => self.apply_device_action(action),
+            | V2Action::StopBrowserAudition
+            | V2Action::ToggleDeviceGraphView(_)
+            | V2Action::ConnectGraphPorts { .. }
+            | V2Action::DisconnectGraphPorts { .. }
+            | V2Action::AddGraphNode { .. }
+            | V2Action::RemoveGraphNode { .. }
+            | V2Action::MoveGraphNode { .. } => self.apply_device_action(action),
 
             // I. Audio Settings, Window Controls, Preferences, Recovery & CLAP UX
             V2Action::SetAudioSampleRate(_)
@@ -874,7 +865,8 @@ impl V2Controller {
             | V2Action::UnquarantineClapPlugin(_)
             | V2Action::BypassClapSlot(_)
             | V2Action::RecoverLastSession
-            | V2Action::DiscardRecovery => self.apply_settings_action(action),
+            | V2Action::DiscardRecovery
+            | V2Action::ImportCustomTheme { .. } => self.apply_settings_action(action),
         }
     }
 }

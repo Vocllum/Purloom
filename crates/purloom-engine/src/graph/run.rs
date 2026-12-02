@@ -238,7 +238,12 @@ fn settle_sample(
     bad
 }
 
-fn invoke(node: &mut Node, frame: Frame, stats: &mut GraphStats) {
+fn invoke(
+    node: &mut Node,
+    frame: Frame,
+    sidechain: Option<(&[f32], &[f32])>,
+    stats: &mut GraphStats,
+) {
     let Node {
         module,
         ports,
@@ -259,7 +264,7 @@ fn invoke(node: &mut Node, frame: Frame, stats: &mut GraphStats) {
         ins.extend(inputs.iter_mut().map(|port| port.view(frames, now)));
         let mut outs = ManuallyDrop::new(ArrayVec::<_, MAX_MODULE_PORTS>::new());
         outs.extend(outputs.iter_mut().map(|port| port.view(frames)));
-        let mut io = Io::new(frame, &ins, &mut outs, params);
+        let mut io = Io::new(frame, &ins, &mut outs, params).with_sidechain(sidechain);
         module.process(&mut io);
         for (port, value) in written.iter_mut().enumerate().take(ports.len()) {
             *value = io.control_written(port);
@@ -283,6 +288,7 @@ fn invoke_sample(
     frame: Frame,
     sample_idx: usize,
     accept_events: bool,
+    sidechain: Option<(&[f32], &[f32])>,
     stats: &mut GraphStats,
 ) {
     let Node {
@@ -309,7 +315,7 @@ fn invoke_sample(
         );
         let mut outs = ManuallyDrop::new(ArrayVec::<_, MAX_MODULE_PORTS>::new());
         outs.extend(outputs.iter_mut().map(|port| port.view_sample(sample_idx)));
-        let mut io = Io::new(frame, &ins, &mut outs, params);
+        let mut io = Io::new(frame, &ins, &mut outs, params).with_sidechain(sidechain);
         module.process(&mut io);
         for (port, value) in written.iter_mut().enumerate().take(ports.len()) {
             *value = io.control_written(port);
@@ -552,6 +558,18 @@ impl GraphPlan {
         left: &mut [f32],
         right: &mut [f32],
     ) {
+        self.run_with_restart_and_sidechain(at, restart_kind, events, left, right, None);
+    }
+
+    pub(crate) fn run_with_restart_and_sidechain(
+        &mut self,
+        at: RunAt<'_>,
+        restart_kind: RestartKind,
+        events: &[Event],
+        left: &mut [f32],
+        right: &mut [f32],
+        sidechain: Option<(&[f32], &[f32])>,
+    ) {
         // Real-time: no allocation, locks or system calls; every index was checked when the plan was built.
         let at = RunAt {
             frame: at.frame.clamp(-FRAME_LIMIT, FRAME_LIMIT),
@@ -611,12 +629,22 @@ impl GraphPlan {
                 .min(self.next_queued(frame))
                 .min(self.voices_next_fade());
             let frames = (end - frame).max(1) as usize;
-            self.segment(frame, done..done + frames, left, right);
+            let sc_seg = sidechain.and_then(|(sl, sr)| {
+                Some((sl.get(done..done + frames)?, sr.get(done..done + frames)?))
+            });
+            self.segment(frame, done..done + frames, left, right, sc_seg);
             self.voices_end_first_segment();
             done += frames;
             frame = end;
         }
         self.cursor = frame;
+    }
+
+    pub(crate) fn last_compressor_gr_db(&self) -> Option<(u64, f32)> {
+        self.nodes.iter().find_map(|node| {
+            let gr = node.module.as_ref()?.gain_reduction_db()?;
+            Some((node.id, gr))
+        })
     }
 
     pub fn release_all(&mut self) {
@@ -1065,7 +1093,7 @@ impl GraphPlan {
         let Some(node) = self.nodes.get_mut(index) else {
             return;
         };
-        invoke(node, frame, &mut self.stats);
+        invoke(node, frame, None, &mut self.stats);
         for out in &mut node.outputs[..node.ports.len()] {
             out.slope.to = out.last;
             if jump {
@@ -1084,7 +1112,13 @@ impl GraphPlan {
         }
     }
 
-    fn run_block_node(&mut self, index: usize, cut: &Cut, tick: Tick) {
+    fn run_block_node(
+        &mut self,
+        index: usize,
+        cut: &Cut,
+        tick: Tick,
+        sidechain: Option<(&[f32], &[f32])>,
+    ) {
         let voice = self.nodes.get(index).and_then(|node| node.voice);
         let slot = slot_of(&self.regions, voice).copied();
         if slot.is_some_and(|slot| slot.state == State::Free) {
@@ -1125,7 +1159,7 @@ impl GraphPlan {
                 tick: (cut.offset == 0 || fresh).then_some(tick),
                 grid: cut.frame,
             };
-            invoke(node, io_frame, &mut self.stats);
+            invoke(node, io_frame, sidechain, &mut self.stats);
             if fresh {
                 flatten_controls(node);
             }
@@ -1158,7 +1192,13 @@ impl GraphPlan {
         }
     }
 
-    fn run_sample_unit(&mut self, unit_nodes: &[usize], cut: &Cut, tick: Tick) {
+    fn run_sample_unit(
+        &mut self,
+        unit_nodes: &[usize],
+        cut: &Cut,
+        tick: Tick,
+        sidechain: Option<(&[f32], &[f32])>,
+    ) {
         let mut any_active = false;
         let mut any_fresh = false;
         for &index in unit_nodes {
@@ -1453,7 +1493,10 @@ impl GraphPlan {
                         tick: Some(Tick::new(1, tick.beats)),
                         grid: step_frame,
                     };
-                    invoke_sample(node, io_frame, s, s == 0, &mut self.stats);
+                    let sc_s = sidechain.and_then(|(sl, sr)| {
+                        Some((sl.get(s..s + 1)?, sr.get(s..s + 1)?))
+                    });
+                    invoke_sample(node, io_frame, s, s == 0, sc_s, &mut self.stats);
                 }
                 for out in &mut node.outputs[..node.ports.len()] {
                     out.slope = Slope {
@@ -1500,7 +1543,14 @@ impl GraphPlan {
         }
     }
 
-    fn segment(&mut self, frame: i64, range: Range<usize>, left: &mut [f32], right: &mut [f32]) {
+    fn segment(
+        &mut self,
+        frame: i64,
+        range: Range<usize>,
+        left: &mut [f32],
+        right: &mut [f32],
+        sidechain: Option<(&[f32], &[f32])>,
+    ) {
         let cut = Cut {
             frames: range.len(),
             offset: (frame - self.period.start) as u32,
@@ -1521,18 +1571,18 @@ impl GraphPlan {
         let tick = Tick::new(self.period.len, self.period.beats);
         if !self.has_sample_exec && self.temporal_blocks.is_empty() && self.pdc_delays.is_empty() {
             for index in 0..self.nodes.len() {
-                self.run_block_node(index, &cut, tick);
+                self.run_block_node(index, &cut, tick, sidechain);
             }
         } else {
             for unit_idx in 0..self.exec_units.len() {
                 match &self.exec_units[unit_idx] {
                     ExecUnit::Block { node } => {
                         let node = *node;
-                        self.run_block_node(node, &cut, tick);
+                        self.run_block_node(node, &cut, tick, sidechain);
                     }
                     ExecUnit::SampleNode { node } => {
                         let node = *node;
-                        self.run_sample_unit(&[node], &cut, tick);
+                        self.run_sample_unit(&[node], &cut, tick, sidechain);
                     }
                     ExecUnit::SampleScc { .. } => {
                         let nodes = std::mem::replace(
@@ -1540,7 +1590,7 @@ impl GraphPlan {
                             ExecUnit::Block { node: 0 },
                         );
                         if let ExecUnit::SampleScc { nodes: list } = &nodes {
-                            self.run_sample_unit(list, &cut, tick);
+                            self.run_sample_unit(list, &cut, tick, sidechain);
                         }
                         self.exec_units[unit_idx] = nodes;
                     }

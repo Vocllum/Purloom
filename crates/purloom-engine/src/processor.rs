@@ -363,6 +363,12 @@ impl Processor {
                 let stereo = &out[..frames * 2];
                 probe.push_master_pcm(stereo, self.sample_rate);
                 self.spectrum_probe.process_interleaved(stereo, probe);
+                for bus in self.plan.buses.iter() {
+                    if let (Some(dev_idx), Some(gr_db)) = (bus.compressor_device_idx, bus.last_gr_db)
+                    {
+                        probe.push_compressor_gr(bus.id, dev_idx, gr_db, 0.0);
+                    }
+                }
             }
         }
     }
@@ -453,6 +459,16 @@ impl Processor {
                 slice.fill(0.0);
             }
         }
+        for buf in mix.sc_left.iter_mut() {
+            if let Some(slice) = buf.get_mut(..frames) {
+                slice.fill(0.0);
+            }
+        }
+        for buf in mix.sc_right.iter_mut() {
+            if let Some(slice) = buf.get_mut(..frames) {
+                slice.fill(0.0);
+            }
+        }
         let has_cue_out = cue_out.is_some();
         if has_cue_out {
             mix.cue_left[..frames].fill(0.0);
@@ -464,6 +480,8 @@ impl Processor {
             routes,
             accum_left,
             accum_right,
+            sc_left,
+            sc_right,
             post_left,
             post_right,
             cue_left,
@@ -483,6 +501,8 @@ impl Processor {
                     routes,
                     accum_left,
                     accum_right,
+                    sc_left,
+                    sc_right,
                     frames,
                     |idx,
                      bus,
@@ -490,6 +510,8 @@ impl Processor {
                      route,
                      accum_l_ro,
                      accum_r_ro,
+                     sc_l_ro,
+                     sc_r_ro,
                      pre_l,
                      pre_r,
                      post_l,
@@ -508,13 +530,23 @@ impl Processor {
                             .get(idx)
                             .and_then(|b| b.get(..frames))
                             .unwrap_or(&[]);
-                        bus::render_pre_fader(
+                        let sc_in = match (
+                            sc_l_ro.get(idx).and_then(|b| b.get(..frames)),
+                            sc_r_ro.get(idx).and_then(|b| b.get(..frames)),
+                        ) {
+                            (Some(sl), Some(sr)) if !sl.is_empty() && !sr.is_empty() => {
+                                Some((sl, sr))
+                            }
+                            _ => None,
+                        };
+                        bus::render_pre_fader_with_sidechain(
                             bus,
                             time,
                             pre_l,
                             pre_r,
                             in_l,
                             in_r,
+                            sc_in,
                             route.root_delay.as_mut(),
                             local_stats,
                         );
@@ -534,6 +566,8 @@ impl Processor {
                      route,
                      accum_l_rw,
                      accum_r_rw,
+                     sc_l_rw,
+                     sc_r_rw,
                      pre_l,
                      pre_r,
                      post_l,
@@ -557,6 +591,8 @@ impl Processor {
                             cue_plan.as_ref(),
                             accum_l_rw,
                             accum_r_rw,
+                            sc_l_rw,
+                            sc_r_rw,
                             cue_left,
                             cue_right,
                             block,
@@ -589,13 +625,21 @@ impl Processor {
                     .get(idx)
                     .and_then(|b| b.get(..frames))
                     .unwrap_or(&[]);
-                bus::render_pre_fader(
+                let sc_in = match (
+                    sc_left.get(idx).and_then(|b| b.get(..frames)),
+                    sc_right.get(idx).and_then(|b| b.get(..frames)),
+                ) {
+                    (Some(sl), Some(sr)) if !sl.is_empty() && !sr.is_empty() => Some((sl, sr)),
+                    _ => None,
+                };
+                bus::render_pre_fader_with_sidechain(
                     bus,
                     time,
                     left,
                     right,
                     in_l,
                     in_r,
+                    sc_in,
                     route.root_delay.as_mut(),
                     &mut self.stats,
                 );
@@ -627,6 +671,8 @@ impl Processor {
                     cue_plan.as_ref(),
                     accum_left,
                     accum_right,
+                    sc_left,
+                    sc_right,
                     cue_left,
                     cue_right,
                     block,
@@ -1097,6 +1143,8 @@ fn route_bus_outputs(
     cue_plan: Option<&CuePlan>,
     accum_left: &mut [Box<[f32]>],
     accum_right: &mut [Box<[f32]>],
+    sc_left: &mut [Box<[f32]>],
+    sc_right: &mut [Box<[f32]>],
     cue_left: &mut [f32],
     cue_right: &mut [f32],
     block: &mut [f32],
@@ -1108,6 +1156,36 @@ fn route_bus_outputs(
         for send in route.sends.iter_mut() {
             if let Some(d) = send.delay.as_mut() {
                 d.reset();
+            }
+        }
+        for sc in route.sidechain_sends.iter_mut() {
+            if let Some(d) = sc.delay.as_mut() {
+                d.reset();
+            }
+        }
+    }
+
+    for sc in route.sidechain_sends.iter_mut() {
+        let target = sc.target_bus as usize;
+        let (src_l, src_r) = match sc.tap {
+            MixSendTap::PreFader => (pre_l, pre_r),
+            MixSendTap::PostFader => (post_l, post_r),
+        };
+        if let (Some(dst_l), Some(dst_r)) = (
+            sc_left.get_mut(target).and_then(|b| b.get_mut(..frames)),
+            sc_right.get_mut(target).and_then(|b| b.get_mut(..frames)),
+        ) {
+            if let Some(delay) = sc.delay.as_mut() {
+                delay.process_into_add(src_l, src_r, dst_l, dst_r, 1.0, 1.0);
+            } else {
+                for ((dl, dr), (&sl, &sr)) in dst_l
+                    .iter_mut()
+                    .zip(dst_r.iter_mut())
+                    .zip(src_l.iter().zip(src_r.iter()))
+                {
+                    *dl += sl;
+                    *dr += sr;
+                }
             }
         }
     }

@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 
 use purloom_core::{
-    Addr, ClipId, Command as CoreCommand, CompSettings, ExprBreakpoint, KeySignatureSpec,
-    LaneId, LanePoint, NewNote, Note, NoteId, Shape, Target, Tick, TrackId, TrackKind,
-    CLIP_GAIN_MAX_DB, CLIP_GAIN_MIN_DB, CLIP_PITCH_MAX_SEMITONES, CLIP_PITCH_MIN_SEMITONES,
-    MAX_NOTE_KEY, MAX_TIME, NOTE_GAIN_MAX_DB, NOTE_GAIN_MIN_DB, NOTE_PITCH_BEND_MAX_CENTS,
-    NOTE_PITCH_BEND_MIN_CENTS,
+    Addr, ClipId, ClipWarpSpec, Command as CoreCommand, CompSettings, ExprBreakpoint,
+    KeySignatureSpec, LaneId, LanePoint, NewNote, Note, NoteId, Shape, Target, Tick, TrackId,
+    TrackKind, WarpPin, WarpStretchMode, CLIP_GAIN_MAX_DB, CLIP_GAIN_MIN_DB,
+    CLIP_PITCH_MAX_SEMITONES, CLIP_PITCH_MIN_SEMITONES, MAX_NOTE_KEY, MAX_TIME, NOTE_GAIN_MAX_DB,
+    NOTE_GAIN_MIN_DB, NOTE_PITCH_BEND_MAX_CENTS, NOTE_PITCH_BEND_MIN_CENTS,
 };
 use purloom_features::{ChordVm, ControlPhase, CrossfadeCurve, ExprLaneKind, V2Action};
 use purloom_ui_core::{BottomTab, PeekState, PeekTarget, WorkspaceMsg, PPQ};
@@ -821,6 +821,160 @@ impl V2Controller {
                     self.workbench.vm.chords = chords;
                 } else {
                     self.refresh_selected_clip_chords();
+                }
+            }
+            V2Action::SetClipWarpMode { clip_id, mode } => {
+                self.finish_active_gesture();
+                if !self.studio.is_open() {
+                    return;
+                }
+                let cid = ClipId(*clip_id);
+                if !self.studio.project().clips().contains_key(&cid) {
+                    return;
+                }
+                let next_mode = purloom_features::snapshot::parse_warp_mode_label(mode);
+                let pins = self
+                    .studio
+                    .project()
+                    .clip_warp_spec(cid)
+                    .map(|s| s.pins.clone())
+                    .unwrap_or_default();
+                let applied = self.studio.commit(CoreCommand::SetClipWarpSpec {
+                    clip: cid,
+                    warp: Some(ClipWarpSpec {
+                        mode: next_mode,
+                        pins,
+                    }),
+                });
+                self.record_applied_message(applied.message);
+            }
+            V2Action::SetClipWarpRatio {
+                clip_id,
+                ratio,
+                phase,
+            } => {
+                if !self.studio.is_open() || !ratio.is_finite() {
+                    return;
+                }
+                let cid = ClipId(*clip_id);
+                let Some(clip) = self.studio.project().clips().get(&cid).cloned() else {
+                    return;
+                };
+                let sample_rate = self
+                    .studio
+                    .project()
+                    .assets()
+                    .get(&clip.asset)
+                    .map(|a| a.sample_rate)
+                    .unwrap_or_else(|| self.studio.project().preferred_sample_rate())
+                    .max(1);
+                let bpm = f64::from(
+                    self.studio
+                        .project()
+                        .tempo_map()
+                        .tempo_at(clip.start)
+                        .milli_bpm(),
+                ) / 1000.0;
+                let natural_secs = clip.source_frames as f64 / f64::from(sample_rate);
+                let natural_ticks = (natural_secs * (bpm / 60.0) * f64::from(PPQ)).max(1.0);
+                let r = ratio.clamp(0.25, 4.0);
+                let is_unity = (r - 1.0).abs() <= 0.001;
+                let new_len = Tick(((natural_ticks * f64::from(r)).round() as i64).max(1));
+
+                let mut spec = self
+                    .studio
+                    .project()
+                    .clip_warp_spec(cid)
+                    .cloned()
+                    .unwrap_or(ClipWarpSpec {
+                        mode: WarpStretchMode::Beats,
+                        pins: Vec::new(),
+                    });
+                if !is_unity && spec.mode == WarpStretchMode::Off {
+                    spec.mode = WarpStretchMode::Beats;
+                }
+                let cmd = CoreCommand::Batch(vec![
+                    CoreCommand::SetClipWarpSpec {
+                        clip: cid,
+                        warp: Some(spec),
+                    },
+                    CoreCommand::SetClipStretch {
+                        id: cid,
+                        length: (!is_unity).then_some(new_len),
+                    },
+                ]);
+                self.commit_grouped_gesture(ActiveGesture::ClipWarpRatio(*clip_id), *phase, cmd);
+            }
+            V2Action::UpsertWarpMarker {
+                clip_id,
+                beat,
+                source_frame,
+            } => {
+                self.finish_active_gesture();
+                if !self.studio.is_open() || !beat.is_finite() {
+                    return;
+                }
+                let cid = ClipId(*clip_id);
+                let Some(clip) = self.studio.project().clips().get(&cid) else {
+                    return;
+                };
+                let max_src = clip.source_frames.max(0) as u64;
+                let clamped_frame = ((*source_frame).max(0) as u64).min(max_src);
+                let song_tick = Tick(((*beat).max(0.0) * f64::from(PPQ)).round() as i64);
+                let mut spec = self
+                    .studio
+                    .project()
+                    .clip_warp_spec(cid)
+                    .cloned()
+                    .unwrap_or(ClipWarpSpec {
+                        mode: WarpStretchMode::Beats,
+                        pins: Vec::new(),
+                    });
+                if spec.mode == WarpStretchMode::Off {
+                    spec.mode = WarpStretchMode::Beats;
+                }
+                spec.pins.retain(|p| {
+                    p.source_frame != clamped_frame && p.song_tick != song_tick
+                });
+                spec.pins.push(WarpPin {
+                    source_frame: clamped_frame,
+                    song_tick,
+                    locked: true,
+                });
+                spec.pins.sort_by_key(|p| p.source_frame);
+                // Enforce strict monotonicity in both source_frame and song_tick.
+                let mut mono: Vec<WarpPin> = Vec::with_capacity(spec.pins.len());
+                for p in spec.pins {
+                    if let Some(last) = mono.last() {
+                        if p.source_frame <= last.source_frame || p.song_tick <= last.song_tick {
+                            continue;
+                        }
+                    }
+                    mono.push(p);
+                }
+                spec.pins = mono;
+                let applied = self.studio.commit(CoreCommand::SetClipWarpSpec {
+                    clip: cid,
+                    warp: Some(spec),
+                });
+                self.record_applied_message(applied.message);
+            }
+            V2Action::RemoveWarpMarker { clip_id, index } => {
+                self.finish_active_gesture();
+                if !self.studio.is_open() {
+                    return;
+                }
+                let cid = ClipId(*clip_id);
+                let Some(mut spec) = self.studio.project().clip_warp_spec(cid).cloned() else {
+                    return;
+                };
+                if *index < spec.pins.len() {
+                    spec.pins.remove(*index);
+                    let applied = self.studio.commit(CoreCommand::SetClipWarpSpec {
+                        clip: cid,
+                        warp: Some(spec),
+                    });
+                    self.record_applied_message(applied.message);
                 }
             }
 

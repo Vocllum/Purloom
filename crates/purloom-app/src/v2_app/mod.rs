@@ -69,6 +69,11 @@ pub(super) enum ActiveGesture {
         note_id: u64,
         lane: ExprLaneKind,
     },
+    ClipWarpRatio(u64),
+    GraphNodeMove {
+        owner: u64,
+        node: u64,
+    },
 }
 
 /// Pure UI-local fields on `StudioViewModel` that are not persisted inside `purloom_core::Project`
@@ -94,6 +99,7 @@ pub(super) struct UiLocalVmSnapshot {
     comp_zoom_tab: CompZoomTab,
     assistant_prompt: String,
     assistant_response: String,
+    open_device_graph_id: Option<u64>,
 }
 
 impl UiLocalVmSnapshot {
@@ -119,6 +125,7 @@ impl UiLocalVmSnapshot {
             comp_zoom_tab: vm.comp_zoom_tab,
             assistant_prompt: vm.assistant_prompt.clone(),
             assistant_response: vm.assistant_response.clone(),
+            open_device_graph_id: vm.open_device_graph_id,
         }
     }
 
@@ -143,6 +150,7 @@ impl UiLocalVmSnapshot {
         vm.comp_zoom_tab = self.comp_zoom_tab;
         vm.assistant_prompt = self.assistant_prompt;
         vm.assistant_response = self.assistant_response;
+        vm.open_device_graph_id = self.open_device_graph_id;
     }
 }
 

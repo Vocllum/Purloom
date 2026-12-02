@@ -148,15 +148,29 @@ impl SoftKneeCompressor {
     }
 
     pub fn process_frame(&mut self, left: f32, right: f32) -> (f32, f32) {
+        self.process_frame_with_sidechain(left, right, left, right)
+    }
+
+    /// Processes stereo audio `(left, right)` using an external sidechain detector `(sc_left, sc_right)`.
+    pub fn process_frame_with_sidechain(
+        &mut self,
+        left: f32,
+        right: f32,
+        sc_left: f32,
+        sc_right: f32,
+    ) -> (f32, f32) {
         let dry_l = flush_tiny(finite(left, 0.0));
         let dry_r = flush_tiny(finite(right, 0.0));
         let dl = f64::from(dry_l);
         let dr = f64::from(dry_r);
 
+        let det_l = f64::from(flush_tiny(finite(sc_left, 0.0)));
+        let det_r = f64::from(flush_tiny(finite(sc_right, 0.0)));
+
         let inst = match self.mode {
-            DetectionMode::Peak => dl.abs().max(dr.abs()),
+            DetectionMode::Peak => det_l.abs().max(det_r.abs()),
             DetectionMode::Rms => {
-                let power = 0.5 * (dl * dl + dr * dr);
+                let power = 0.5 * (det_l * det_l + det_r * det_r);
                 self.rms_sq = flush_f64(power + (self.rms_sq - power) * self.rms_coeff);
                 self.rms_sq.sqrt()
             }
@@ -205,11 +219,32 @@ impl SoftKneeCompressor {
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.process_with_sidechain(left, right, None);
+    }
+
+    pub fn process_with_sidechain(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        sidechain: Option<(&[f32], &[f32])>,
+    ) {
         let frames = left.len().min(right.len());
-        for (l, r) in left[..frames].iter_mut().zip(right[..frames].iter_mut()) {
-            let (out_l, out_r) = self.process_frame(*l, *r);
-            *l = out_l;
-            *r = out_r;
+        match sidechain {
+            Some((sc_l, sc_r)) if sc_l.len() >= frames && sc_r.len() >= frames => {
+                for i in 0..frames {
+                    let (out_l, out_r) =
+                        self.process_frame_with_sidechain(left[i], right[i], sc_l[i], sc_r[i]);
+                    left[i] = out_l;
+                    right[i] = out_r;
+                }
+            }
+            _ => {
+                for (l, r) in left[..frames].iter_mut().zip(right[..frames].iter_mut()) {
+                    let (out_l, out_r) = self.process_frame(*l, *r);
+                    *l = out_l;
+                    *r = out_r;
+                }
+            }
         }
     }
 

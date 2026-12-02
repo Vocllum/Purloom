@@ -298,6 +298,9 @@ impl V2Workbench {
                 if click_count >= 2 {
                     self.workspace.bottom_open = true;
                     self.workspace.bottom_tab = BottomTab::Clip;
+                    if self.workspace.bottom_height < 260.0 {
+                        self.workspace.bottom_height = 260.0;
+                    }
                     actions.push(V2Action::OpenClipInDock(cid));
                 } else if self.input.mods.shift {
                     let anchor = arr_l

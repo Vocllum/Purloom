@@ -727,6 +727,64 @@ pub struct MultiSelectSummaryVm {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClipWarpVm {
+    pub clip_id: u64,
+    pub mode: String,
+    pub ratio: f32,
+    pub markers: Vec<(f64, i64)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GraphPortDomainVm {
+    #[default]
+    Audio,
+    Event,
+    Control,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GraphPortVm {
+    pub key: String,
+    pub label: String,
+    pub is_output: bool,
+    pub domain: GraphPortDomainVm,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GraphNodeVm {
+    pub id: u64,
+    pub kind: String,
+    pub label: String,
+    pub x: f32,
+    pub y: f32,
+    pub inputs: Vec<GraphPortVm>,
+    pub outputs: Vec<GraphPortVm>,
+    pub params: Vec<(String, f32)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GraphWireVm {
+    pub id: u64,
+    pub from_node: Option<u64>,
+    pub from_port: String,
+    pub to_node: Option<u64>,
+    pub to_port: String,
+    pub amount: f32,
+    pub domain: GraphPortDomainVm,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceGraphVm {
+    pub owner_device_id: u64,
+    pub name: String,
+    pub suite_inputs: Vec<GraphPortVm>,
+    pub suite_outputs: Vec<GraphPortVm>,
+    pub nodes: Vec<GraphNodeVm>,
+    pub wires: Vec<GraphWireVm>,
+    pub exposed_keys: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeviceTelemetryVm {
     pub device_id: u64,
     pub pdc_frames: u32,
@@ -817,6 +875,9 @@ pub struct StudioViewModel {
     pub master_rms_db: [f32; 2],
     pub master_spectrum_bins: Vec<f32>,
     pub device_telemetry: Vec<DeviceTelemetryVm>,
+    pub device_graphs: Vec<DeviceGraphVm>,
+    pub open_device_graph_id: Option<u64>,
+    pub clip_warps: Vec<ClipWarpVm>,
     pub mixer_scroll_x: f32,
     pub mixer_show_inserts: bool,
     pub mixer_show_sends: bool,
@@ -977,6 +1038,7 @@ pub enum V2Action {
 
     // View, Theme, Audio Settings & Window Controls (R2, M4)
     SetTheme(ThemeId),
+    ImportCustomTheme { path: Option<PathBuf> },
     SetViewMode(ViewMode),
     SetAudioSampleRate(u32),
     SetAudioBufferSize(u32),
@@ -1053,9 +1115,37 @@ pub enum V2Action {
     BypassClapSlot(u64),
     RecoverLastSession,
     DiscardRecovery,
+
+    // Phase 2: Audio Warp & D04/D17 Inline Modular Graph
+    SetClipWarpMode { clip_id: u64, mode: String },
+    SetClipWarpRatio { clip_id: u64, ratio: f32, phase: ControlPhase },
+    UpsertWarpMarker { clip_id: u64, beat: f64, source_frame: i64 },
+    RemoveWarpMarker { clip_id: u64, index: usize },
+    ToggleDeviceGraphView(u64),
+    ConnectGraphPorts {
+        owner_id: u64,
+        from_node: Option<u64>,
+        from_port: String,
+        to_node: Option<u64>,
+        to_port: String,
+        amount: f32,
+    },
+    DisconnectGraphPorts { owner_id: u64, wire_id: u64 },
+    AddGraphNode { owner_id: u64, kind: String, x: f32, y: f32 },
+    RemoveGraphNode { owner_id: u64, node_id: u64 },
+    MoveGraphNode { owner_id: u64, node_id: u64, x: f32, y: f32, phase: ControlPhase },
 }
 
 impl StudioViewModel {
+    pub fn device_graph(&self, device_id: u64) -> Option<&DeviceGraphVm> {
+        self.device_graphs
+            .iter()
+            .find(|g| g.owner_device_id == device_id)
+    }
+
+    pub fn clip_warp(&self, clip_id: u64) -> Option<&ClipWarpVm> {
+        self.clip_warps.iter().find(|w| w.clip_id == clip_id)
+    }
     /// Returns all currently selected track IDs, falling back to `selected_track_id` when
     /// `selected_track_ids` is empty.
     pub fn effective_selected_track_ids(&self) -> Vec<u64> {

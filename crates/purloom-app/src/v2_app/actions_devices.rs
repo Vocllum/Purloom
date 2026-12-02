@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 
 use purloom_core::{
     Addr, AssetId, Binding, ClipId, Command as CoreCommand, Device, DeviceId, End, Exposed,
-    ModuleKind, Panel, PanelId, ParamKey, PortDir, PortDomain, Project, Suite, SuiteInit,
-    SuitePort, SuiteRef, Target, Tick, TrackId, TrackInputSource, TrackKind, TrackOutputDest,
-    Wire, WireId, MAX_TIME, SUITE_KIND,
+    ModuleKind, NodePosition, Panel, PanelId, ParamKey, PortDir, PortDomain, Project, Suite,
+    SuiteInit, SuitePort, SuiteRef, Target, Tick, TrackId, TrackInputSource, TrackKind,
+    TrackOutputDest, Wire, WireId, MAX_TIME, SUITE_KIND,
 };
 use purloom_devices::{SAMPLER_KIND, SAMPLE_SLOT};
 use purloom_engine::PluginDescriptor;
@@ -558,6 +558,124 @@ impl V2Controller {
             }
             V2Action::StopBrowserAudition => {
                 self.audition_stop();
+            }
+            V2Action::ToggleDeviceGraphView(dev_id) => {
+                self.finish_active_gesture();
+                if *dev_id == 0 || self.workbench.vm.open_device_graph_id == Some(*dev_id) {
+                    self.workbench.vm.open_device_graph_id = None;
+                } else {
+                    self.workbench.vm.open_device_graph_id = Some(*dev_id);
+                    self.workbench.vm.selected_device_id = *dev_id;
+                }
+            }
+            V2Action::ConnectGraphPorts {
+                owner_id,
+                from_node,
+                from_port,
+                to_node,
+                to_port,
+                amount,
+            } => {
+                self.finish_active_gesture();
+                if !self.studio.is_open() {
+                    return;
+                }
+                let (Ok(fk), Ok(tk)) = (ParamKey::new(from_port), ParamKey::new(to_port)) else {
+                    self.record_error("invalid modular graph port key");
+                    return;
+                };
+                let applied = self.studio.commit(CoreCommand::Connect {
+                    owner: DeviceId(*owner_id),
+                    from: End {
+                        node: from_node.map(DeviceId),
+                        key: fk,
+                    },
+                    to: End {
+                        node: to_node.map(DeviceId),
+                        key: tk,
+                    },
+                    amount: f64::from(*amount),
+                });
+                self.record_applied_message(applied.message);
+            }
+            V2Action::DisconnectGraphPorts { wire_id, .. } => {
+                self.finish_active_gesture();
+                if !self.studio.is_open() {
+                    return;
+                }
+                let applied = self.studio.commit(CoreCommand::Disconnect {
+                    id: WireId(*wire_id),
+                });
+                self.record_applied_message(applied.message);
+            }
+            V2Action::AddGraphNode {
+                owner_id,
+                kind,
+                x,
+                y,
+            } => {
+                self.finish_active_gesture();
+                if !self.studio.is_open() {
+                    return;
+                }
+                let Ok(mk) = ModuleKind::new(kind) else {
+                    self.record_error(format!("invalid modular node kind: {kind}"));
+                    return;
+                };
+                let predicted_id = DeviceId(self.studio.project().next_id());
+                let mut cmds = vec![CoreCommand::AddNode {
+                    owner: DeviceId(*owner_id),
+                    kind: mk,
+                    module_version: 1,
+                    params: BTreeMap::new(),
+                    inner: None,
+                }];
+                if let Ok(pos) = NodePosition::new(*x, *y) {
+                    cmds.push(CoreCommand::SetNodePosition {
+                        owner: DeviceId(*owner_id),
+                        node: predicted_id,
+                        position: Some(pos),
+                    });
+                }
+                let applied = self.studio.commit(CoreCommand::Batch(cmds));
+                self.record_applied_message(applied.message);
+            }
+            V2Action::RemoveGraphNode { node_id, .. } => {
+                self.finish_active_gesture();
+                if !self.studio.is_open() {
+                    return;
+                }
+                let applied = self.studio.commit(CoreCommand::RemoveNode {
+                    id: DeviceId(*node_id),
+                });
+                self.record_applied_message(applied.message);
+            }
+            V2Action::MoveGraphNode {
+                owner_id,
+                node_id,
+                x,
+                y,
+                phase,
+            } => {
+                if !self.studio.is_open() {
+                    return;
+                }
+                let Ok(pos) = NodePosition::new(*x, *y) else {
+                    return;
+                };
+                let cmd = CoreCommand::SetNodePosition {
+                    owner: DeviceId(*owner_id),
+                    node: DeviceId(*node_id),
+                    position: Some(pos),
+                };
+                self.commit_grouped_gesture(
+                    ActiveGesture::GraphNodeMove {
+                        owner: *owner_id,
+                        node: *node_id,
+                    },
+                    *phase,
+                    cmd,
+                );
             }
 
             _ => {}

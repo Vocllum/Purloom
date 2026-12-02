@@ -35,7 +35,7 @@ use crate::inspector::{self, InspectorHits};
 use crate::peek::{self, PeekLayout};
 use crate::piano_roll;
 use crate::sidebar;
-use crate::snapshot::{ClipKindVm, StudioViewModel, TrackKindVm, V2Action, ViewMode};
+use crate::snapshot::{ClipKindVm, ControlPhase, StudioViewModel, TrackKindVm, V2Action, ViewMode};
 use crate::topbar::{self, TopBarLayout, TOPBAR_H};
 use dispatch::ActiveDrag;
 
@@ -50,15 +50,11 @@ pub(crate) const ID_COLOR_DEFAULT: WidgetId = WidgetId::named("shell.color.defau
 pub(crate) const ID_TOAST_DISMISS: WidgetId = WidgetId::named("shell.toast.dismiss");
 pub(crate) const ID_PEEK_XFADE_LEN: WidgetId = WidgetId::named("peek.xfade.len");
 pub(crate) const ID_MOD_MAP_DONE: WidgetId = WidgetId::named("shell.mod_map.done");
-pub(crate) const ID_LAUNCHER_BACK_TO_ARRANGER: WidgetId =
-    WidgetId::named("shell.launcher.back_to_arranger");
-pub(crate) const ID_LAUNCHER_STOP_BASE: WidgetId = WidgetId::named("shell.launcher.stop");
 pub(crate) const ID_CLAP_BANNER_RELOAD: WidgetId = WidgetId::named("shell.clap_banner.reload");
 pub(crate) const ID_CLAP_BANNER_DISMISS: WidgetId = WidgetId::named("shell.clap_banner.dismiss");
 pub(crate) const ID_DIALOG_CLOSE: WidgetId = WidgetId::named("shell.dialog.close");
 pub(crate) const ID_DIALOG_PRIMARY: WidgetId = WidgetId::named("shell.dialog.primary");
 pub(crate) const ID_DIALOG_SECONDARY: WidgetId = WidgetId::named("shell.dialog.secondary");
-pub(crate) const ID_DIALOG_TAB_BASE: WidgetId = WidgetId::named("shell.dialog.tab");
 
 pub(crate) const ANIM_THEME_LERP: AnimKey = AnimKey(0x5448_454D_4501);
 pub(crate) const ANIM_PRESS: AnimKey = AnimKey(0x5052_4553_5301);
@@ -247,6 +243,8 @@ pub struct V2Workbench {
     pub launcher_width: f32,
     pub clap_crash_banner: Option<ClapCrashBanner>,
     pub active_dialog: Option<ShellDialogSlot>,
+    pub settings_state: crate::dialogs_settings::SettingsModalState,
+    pub graph_interaction: crate::modular_graph::ModularGraphInteraction,
     pub(crate) text: TextEngine,
     pub(crate) layout_tree: LayoutTree,
     pub(crate) hits: HitStack,
@@ -299,6 +297,8 @@ impl V2Workbench {
             launcher_width: 196.0,
             clap_crash_banner: None,
             active_dialog: None,
+            settings_state: crate::dialogs_settings::SettingsModalState::default(),
+            graph_interaction: crate::modular_graph::ModularGraphInteraction::default(),
             text,
             layout_tree: LayoutTree::with_capacity(16),
             hits: HitStack::new(),
@@ -356,26 +356,55 @@ impl V2Workbench {
     }
 
     pub fn open_preferences(&mut self, active_tab: u8) {
+        use crate::dialogs_settings::SettingsTab;
         self.popover = ActivePopover::None;
+        let tab = match active_tab {
+            0 => SettingsTab::General,
+            1 => SettingsTab::Audio,
+            2 => SettingsTab::Shortcuts,
+            3 => SettingsTab::Theme,
+            _ => SettingsTab::Extensions,
+        };
+        self.settings_state.open_tab(tab);
         self.active_dialog = Some(ShellDialogSlot::Preferences { active_tab });
+    }
+
+    pub fn open_preferences_tab(&mut self, tab: crate::dialogs_settings::SettingsTab) {
+        let idx = crate::dialogs_settings::SettingsTab::ALL
+            .iter()
+            .position(|&t| t == tab)
+            .unwrap_or(0) as u8;
+        self.open_preferences(idx);
     }
 
     pub fn open_crash_recovery(&mut self, journal_summary: impl Into<String>) {
         self.popover = ActivePopover::None;
+        let summary = journal_summary.into();
+        self.vm.crash_recovery.open = true;
+        if self.vm.crash_recovery.project_title.is_empty() {
+            self.vm.crash_recovery.project_title = self.vm.project_title.clone();
+        }
+        if self.vm.crash_recovery.checkpoint_file.is_empty() {
+            self.vm.crash_recovery.checkpoint_file = summary.clone();
+        }
         self.active_dialog = Some(ShellDialogSlot::CrashRecovery {
-            journal_summary: journal_summary.into(),
+            journal_summary: summary,
         });
     }
 
     pub fn open_plugin_scan(&mut self, status: impl Into<String>) {
         self.popover = ActivePopover::None;
-        self.active_dialog = Some(ShellDialogSlot::PluginScan {
-            status: status.into(),
-        });
+        let s = status.into();
+        self.vm.settings.clap_scan_summary = Some(s.clone());
+        self.settings_state
+            .open_tab(crate::dialogs_settings::SettingsTab::Extensions);
+        self.active_dialog = Some(ShellDialogSlot::PluginScan { status: s });
     }
 
     pub fn close_dialog(&mut self) {
         self.active_dialog = None;
+        self.settings_state.close();
+        self.vm.crash_recovery.open = false;
     }
 
     pub fn show_notice(&mut self, message: impl Into<String>, is_error: bool) {
@@ -417,6 +446,14 @@ impl V2Workbench {
             self.last_palette = *theme.palette();
             self.springs.set(ANIM_THEME_LERP, 1.0);
         }
+    }
+
+    pub fn set_custom_palette(&mut self, custom: Option<(String, Palette)>) {
+        self.workspace.update(WorkspaceMsg::SetCustomPalette(custom));
+        self.theme_epoch = self.theme_epoch.wrapping_add(1);
+        self.theme_from = None;
+        self.last_palette = self.workspace.active_palette();
+        self.springs.set(ANIM_THEME_LERP, 1.0);
     }
 
     pub(crate) fn switch_theme_animated(&mut self, theme: ThemeId) {
@@ -633,15 +670,17 @@ impl V2Workbench {
             .then(|| piano_roll::layout_piano_roll(regions.center, &self.vm));
         let mut comp_l = (self.vm.view_mode == ViewMode::Comp)
             .then(|| comping::layout_comping(regions.center, &self.vm));
+        if self.vm.launcher.track_states.is_empty() && !self.vm.tracks.is_empty() {
+            self.vm.launcher = crate::launcher::LauncherPanelVm::from_tracks(&self.vm);
+        }
         let mut launcher_l = regions
             .launcher
-            .zip(arr_l.as_ref())
-            .map(|(lr, al)| layout_launcher_dock_slot(lr, al));
+            .map(|lr| crate::launcher::layout_launcher(lr, &self.vm, &self.vm.launcher));
         let mut mod_banner_rect = layout_mod_map_banner(regions.center, &self.mod_dock);
         let mut dialog_l = self
             .active_dialog
             .as_ref()
-            .map(|d| layout_shell_dialog(win, d));
+            .map(|d| layout_active_dialog(win, d, &self.settings_state, &self.vm));
         let mut peek_ls: Vec<PeekLayout> = self
             .workspace
             .peeks
@@ -684,7 +723,7 @@ impl V2Workbench {
             &color_l,
             toast_rect,
             mod_banner_rect,
-            dialog_l.as_ref().map(|d| d.rect),
+            dialog_l.as_ref().map(ActiveDialogLayout::rect),
         );
         self.rebuild_hits(&ShellFrameLayouts {
             regions: &regions,
@@ -709,14 +748,55 @@ impl V2Workbench {
         let mut actions = Vec::new();
         let mut ui_events = Vec::new();
         for &ev in events {
-            if let InputEvent::Key {
-                key: Key::Escape, ..
-            } = ev
-            {
-                if self.active_dialog.is_some() {
-                    self.active_dialog = None;
-                } else if self.mod_dock.mapping_slot.is_some() {
-                    self.mod_dock.mapping_slot = None;
+            if let InputEvent::Key { key, mods } = ev {
+                if matches!(self.active_dialog, Some(ShellDialogSlot::Preferences { .. }))
+                    && self.settings_state.open
+                {
+                    let (handled, captured) = crate::dialogs_settings::handle_settings_key(
+                        &mut self.settings_state,
+                        self.input.focus(),
+                        key,
+                        mods,
+                    );
+                    if let Some((action_id, cap_key, cap_mods)) = captured {
+                        actions.push(V2Action::RebindShortcut {
+                            action_id,
+                            key: cap_key,
+                            mods: cap_mods,
+                        });
+                    }
+                    if handled {
+                        if !self.settings_state.open {
+                            self.active_dialog = None;
+                        }
+                        continue;
+                    }
+                }
+                if key == Key::Escape {
+                    if self.active_dialog.is_some() {
+                        self.close_dialog();
+                    } else if self.mod_dock.mapping_slot.is_some() {
+                        self.mod_dock.mapping_slot = None;
+                    } else if self.graph_interaction.connecting.is_some()
+                        || self.graph_interaction.dragging_node.is_some()
+                    {
+                        self.graph_interaction.connecting = None;
+                        self.graph_interaction.dragging_node = None;
+                    }
+                } else if key == Key::Enter
+                    && mods.shift
+                    && self.active_dialog.is_none()
+                    && self.inline_edit.is_none()
+                {
+                    // D13: Shift+Enter toggles full-screen Edit view for the selected clip.
+                    let next = if self.vm.view_mode == ViewMode::Edit {
+                        ViewMode::Arrange
+                    } else {
+                        ViewMode::Edit
+                    };
+                    self.set_view_mode(next);
+                    actions.push(V2Action::SetViewMode(next));
+                    continue;
                 }
             }
             if let InputEvent::PointerDown { pos, .. } = ev {
@@ -755,12 +835,26 @@ impl V2Workbench {
             ui_events.extend(self.input.handle(ev, &self.hits));
         }
         self.input.refresh_hover(&self.hits, &mut ui_events);
-        let remaining_events =
-            self.handle_w2_4_ui_events(&ui_events, &dock_l, &launcher_l, &mut actions);
+        let remaining_events = self.handle_w2_4_ui_events(
+            &ui_events,
+            &dock_l,
+            &launcher_l,
+            &dialog_l,
+            &mut actions,
+        );
+        let docked_pr_l = dock_l
+            .as_ref()
+            .and_then(|d| d.clip_editor.as_ref())
+            .and_then(|c| c.docked_piano_roll.clone());
+        let effective_pr_l = if pr_l.is_some() {
+            pr_l.clone()
+        } else {
+            docked_pr_l
+        };
         self.dispatch_ui_events(
             &remaining_events,
             &arr_l,
-            &pr_l,
+            &effective_pr_l,
             &comp_l,
             &dock_l,
             &side_l,
@@ -834,13 +928,12 @@ impl V2Workbench {
                 .then(|| comping::layout_comping(regions.center, &self.vm));
             launcher_l = regions
                 .launcher
-                .zip(arr_l.as_ref())
-                .map(|(lr, al)| layout_launcher_dock_slot(lr, al));
+                .map(|lr| crate::launcher::layout_launcher(lr, &self.vm, &self.vm.launcher));
             mod_banner_rect = layout_mod_map_banner(regions.center, &self.mod_dock);
             dialog_l = self
                 .active_dialog
                 .as_ref()
-                .map(|d| layout_shell_dialog(win, d));
+                .map(|d| layout_active_dialog(win, d, &self.settings_state, &self.vm));
             peek_ls = self
                 .workspace
                 .peeks
@@ -883,7 +976,7 @@ impl V2Workbench {
                 &color_l,
                 toast_rect,
                 mod_banner_rect,
-                dialog_l.as_ref().map(|d| d.rect),
+                dialog_l.as_ref().map(ActiveDialogLayout::rect),
             );
             self.rebuild_hits(&ShellFrameLayouts {
                 regions: &regions,
@@ -1022,13 +1115,19 @@ impl V2Workbench {
                 );
             }
             if let Some(ll) = &launcher_l {
-                paint_launcher_dock_slot(&mut ctx, ll, &self.vm, &self.input);
+                crate::launcher::paint_launcher(
+                    &mut ctx,
+                    ll,
+                    &self.vm,
+                    &self.vm.launcher,
+                    &self.input,
+                );
             }
             if let (Some(br), Some(banner)) = (regions.clap_banner, &self.clap_crash_banner) {
                 paint_clap_crash_banner(&mut ctx, br, banner, &self.input);
             }
             if let (Some(r), Some(l)) = (regions.bottom, &dock_l) {
-                device_dock::paint_dock_with_state(
+                device_dock::paint_dock_full(
                     &mut ctx,
                     r,
                     l,
@@ -1037,6 +1136,7 @@ impl V2Workbench {
                     &self.input,
                     &self.mod_dock,
                     &self.clip_dock,
+                    &self.graph_interaction,
                     Some(&mut overlay),
                 );
             }
@@ -1097,7 +1197,16 @@ impl V2Workbench {
                 }
             }
             if let (Some(dl), Some(dialog)) = (&dialog_l, &self.active_dialog) {
-                paint_shell_dialog(&mut ctx, win, dl, dialog, &self.vm, &self.workspace, &self.input);
+                paint_active_dialog(
+                    &mut ctx,
+                    win,
+                    dl,
+                    dialog,
+                    &self.settings_state,
+                    &self.vm,
+                    &self.workspace,
+                    &self.input,
+                );
             }
         }
 
@@ -1210,7 +1319,7 @@ impl V2Workbench {
             inspector::register_inspector_hits(insp, &mut self.hits);
         }
         if let Some(ll) = l.launcher_l {
-            register_launcher_dock_hits(ll, &mut self.hits);
+            crate::launcher::register_launcher_hits(ll, &mut self.hits);
         }
         if let Some(br) = l.regions.clap_banner {
             register_clap_banner_hits(br, &mut self.hits);
@@ -1252,7 +1361,7 @@ impl V2Workbench {
             register_mod_map_banner_hits(mr, &mut self.hits);
         }
         if let Some(dl) = l.dialog_l {
-            register_shell_dialog_hits(dl, &mut self.hits);
+            register_active_dialog_hits(dl, &mut self.hits);
         }
         if let Some(tr) = l.toast_rect {
             self.hits.add(
@@ -1338,14 +1447,14 @@ struct ShellFrameLayouts<'a> {
     comp_l: &'a Option<comping::CompLayout>,
     dock_l: &'a Option<DockLayout>,
     side_l: &'a Option<sidebar::SidebarHits>,
-    launcher_l: &'a Option<LauncherSlotLayout>,
+    launcher_l: &'a Option<crate::launcher::LauncherLayout>,
     peek_ls: &'a [PeekLayout],
     pop_l: &'a Option<PopoverLayout>,
     ctx_l: &'a Option<clicks::popover::ContextMenuLayout>,
     color_l: &'a Option<ColorPickerLayout>,
     toast_rect: Option<Rect>,
     mod_banner_rect: Option<Rect>,
-    dialog_l: &'a Option<ShellDialogLayout>,
+    dialog_l: &'a Option<ActiveDialogLayout>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1956,180 +2065,22 @@ struct ShellDialogLayout {
     close_btn: Rect,
     primary_btn: Rect,
     secondary_btn: Rect,
-    tab_rects: [Rect; 4],
 }
 
-/// Computes `LauncherSlotLayout` aligned 1:1 to `ArrangerLayout::rows` track Y bands.
-// WIRE(W2-2): replace or delegate into `crate::launcher::layout_launcher` once registered in `lib.rs`.
-fn layout_launcher_dock_slot(
-    launcher_rect: Rect,
-    arr_l: &arranger::ArrangerLayout,
-) -> LauncherSlotLayout {
-    let header = Rect::new(
-        launcher_rect.x + 6.0,
-        launcher_rect.y + 4.0,
-        (launcher_rect.width - 12.0).max(0.0),
-        22.0,
-    );
-    let back_to_arranger_btn = Rect::new(
-        (header.right() - 56.0).max(header.x),
-        header.y + 1.0,
-        56.0_f32.min(header.width),
-        20.0,
-    );
-    let rows = arr_l
-        .rows
-        .iter()
-        .filter(|r| !r.is_auto_lane)
-        .map(|r| {
-            let row_rect = Rect::new(
-                launcher_rect.x + 6.0,
-                r.header.y,
-                (launcher_rect.width - 12.0).max(0.0),
-                r.header.height,
-            );
-            let stop_h = 16.0_f32.min(row_rect.height.max(10.0));
-            let stop_rect = Rect::new(
-                (row_rect.right() - 20.0).max(row_rect.x),
-                row_rect.y + ((row_rect.height - stop_h) * 0.5).max(0.0),
-                16.0_f32.min(row_rect.width),
-                stop_h,
-            );
-            LauncherRowSlot {
-                track_id: r.track_id,
-                row_rect,
-                stop_rect,
-            }
-        })
-        .collect();
-    LauncherSlotLayout {
-        rect: launcher_rect,
-        header,
-        back_to_arranger_btn,
-        rows,
-    }
+#[derive(Clone, Debug)]
+enum ActiveDialogLayout {
+    Settings(crate::dialogs_settings::SettingsModalLayout),
+    CrashRecovery(crate::dialogs_settings::CrashRecoveryModalLayout),
+    PluginScan(ShellDialogLayout),
 }
 
-fn register_launcher_dock_hits(ll: &LauncherSlotLayout, hits: &mut HitStack) {
-    if !ll.back_to_arranger_btn.is_empty() {
-        hits.add(
-            HitRegion::new(
-                ID_LAUNCHER_BACK_TO_ARRANGER,
-                ll.back_to_arranger_btn,
-                Sense::CLICK,
-            )
-            .layer(ZLayer::Dock)
-            .cursor(CursorIcon::Pointer),
-        );
-    }
-    for row in &ll.rows {
-        if !row.stop_rect.is_empty() {
-            hits.add(
-                HitRegion::new(
-                    ID_LAUNCHER_STOP_BASE.child(row.track_id),
-                    row.stop_rect,
-                    Sense::CLICK,
-                )
-                .layer(ZLayer::Dock)
-                .cursor(CursorIcon::Pointer),
-            );
+impl ActiveDialogLayout {
+    fn rect(&self) -> Rect {
+        match self {
+            Self::Settings(l) => l.rect,
+            Self::CrashRecovery(l) => l.rect,
+            Self::PluginScan(l) => l.rect,
         }
-    }
-}
-
-// WIRE(W2-2): delegate rendering to `crate::launcher::paint_launcher` once module is wired.
-fn paint_launcher_dock_slot(
-    ctx: &mut PaintCtx<'_>,
-    ll: &LauncherSlotLayout,
-    vm: &StudioViewModel,
-    input: &InputState,
-) {
-    let pal = ctx.palette;
-    draw_sheet(ll.rect, radius::SHEET, None, pal, ctx.craft, ctx.cmds);
-    let title_w = (ll.back_to_arranger_btn.x - ll.header.x - 6.0).max(0.0);
-    ctx.text.draw_label(
-        "LAUNCHER",
-        &type_scale::CAPTION_10,
-        Rect::new(ll.header.x + 2.0, ll.header.y, title_w, ll.header.height),
-        TextAlign::Start,
-        pal.muted,
-        ctx.cmds,
-    );
-    draw_pill_button(
-        ctx,
-        ll.back_to_arranger_btn,
-        Some("编曲"),
-        None,
-        PillVariant::Neutral,
-        WidgetState::from_input(ID_LAUNCHER_BACK_TO_ARRANGER, input),
-    );
-    for row in &ll.rows {
-        if row.row_rect.bottom() > ll.rect.bottom() || row.row_rect.y < ll.header.bottom() + 2.0 {
-            continue;
-        }
-        let t_col = vm.track_color(row.track_id, ctx.theme);
-        ctx.cmds.push(Command::RoundedRect {
-            rect: row.row_rect,
-            radii: [radius::CHIP; 4],
-            fill: pal.well,
-            border_width: 0.75,
-            border_color: pal.line.with_alpha(0.65),
-        });
-        ctx.cmds.push(Command::Rect {
-            rect: Rect::new(row.row_rect.x + 1.0, row.row_rect.y + 3.0, 3.0, (row.row_rect.height - 6.0).max(2.0)),
-            radius: 1.5,
-            color: t_col,
-        });
-        let slots_w = (row.stop_rect.x - row.row_rect.x - 10.0).max(0.0);
-        let mut sx = row.row_rect.x + 7.0;
-        let mut shown = 0_usize;
-        for clip in vm.clips.iter().filter(|c| c.track_id == row.track_id).take(2) {
-            let cw = ((slots_w - 4.0) * 0.48).clamp(24.0, 68.0);
-            if sx + cw > row.stop_rect.x - 2.0 {
-                break;
-            }
-            let cr = Rect::new(sx, row.row_rect.y + 4.0, cw, (row.row_rect.height - 8.0).max(12.0));
-            ctx.cmds.push(Command::RoundedRect {
-                rect: cr,
-                radii: [3.0; 4],
-                fill: t_col.with_alpha(0.22),
-                border_width: 0.75,
-                border_color: t_col.with_alpha(0.65),
-            });
-            ctx.text.draw_label(
-                &clip.title,
-                &type_scale::CAPTION_10,
-                cr.inflate(-3.0),
-                TextAlign::Start,
-                pal.ink,
-                ctx.cmds,
-            );
-            sx += cw + 4.0;
-            shown += 1;
-        }
-        if shown == 0 && slots_w >= 28.0 {
-            let name = vm
-                .tracks
-                .iter()
-                .find(|t| t.id == row.track_id)
-                .map_or("空槽", |t| t.name.as_str());
-            ctx.text.draw_label(
-                name,
-                &type_scale::CAPTION_10,
-                Rect::new(row.row_rect.x + 8.0, row.row_rect.y, slots_w, row.row_rect.height),
-                TextAlign::Start,
-                pal.muted,
-                ctx.cmds,
-            );
-        }
-        draw_pill_button(
-            ctx,
-            row.stop_rect,
-            Some("■"),
-            None,
-            PillVariant::Ghost,
-            WidgetState::from_input(ID_LAUNCHER_STOP_BASE.child(row.track_id), input),
-        );
     }
 }
 
@@ -2277,52 +2228,58 @@ fn paint_mod_map_banner(
     );
 }
 
-fn layout_shell_dialog(win: Rect, dialog: &ShellDialogSlot) -> ShellDialogLayout {
-    let w = 480.0_f32.min((win.width - 48.0).max(260.0));
-    let h = 320.0_f32.min((win.height - 64.0).max(200.0));
-    let rect = Rect::new(win.center().x - w * 0.5, win.center().y - h * 0.5, w, h);
-    let close_btn = Rect::new(rect.right() - 30.0, rect.y + 10.0, 20.0, 20.0);
-    let primary_btn = Rect::new(rect.right() - 102.0, rect.bottom() - 40.0, 86.0, 26.0);
-    let secondary_btn = Rect::new(primary_btn.x - 86.0, rect.bottom() - 40.0, 78.0, 26.0);
-    let mut tab_rects = [Rect::ZERO; 4];
-    if matches!(dialog, ShellDialogSlot::Preferences { .. }) {
-        let mut tx = rect.x + 16.0;
-        let ty = rect.y + 44.0;
-        for tr in &mut tab_rects {
-            *tr = Rect::new(tx, ty, 66.0, 24.0);
-            tx += 72.0;
+fn layout_active_dialog(
+    win: Rect,
+    dialog: &ShellDialogSlot,
+    settings_state: &crate::dialogs_settings::SettingsModalState,
+    vm: &StudioViewModel,
+) -> ActiveDialogLayout {
+    match dialog {
+        ShellDialogSlot::Preferences { .. } => ActiveDialogLayout::Settings(
+            crate::dialogs_settings::layout_settings_modal(win, settings_state, &vm.settings),
+        ),
+        ShellDialogSlot::CrashRecovery { .. } => ActiveDialogLayout::CrashRecovery(
+            crate::dialogs_settings::layout_crash_recovery_modal(win, &vm.crash_recovery),
+        ),
+        ShellDialogSlot::PluginScan { .. } => {
+            let w = 520.0_f32.min((win.width - 48.0).max(260.0));
+            let h = 280.0_f32.min((win.height - 64.0).max(200.0));
+            let rect = Rect::new(win.center().x - w * 0.5, win.center().y - h * 0.5, w, h);
+            let close_btn = Rect::new(rect.right() - 30.0, rect.y + 10.0, 20.0, 20.0);
+            let primary_btn = Rect::new(rect.right() - 102.0, rect.bottom() - 40.0, 86.0, 26.0);
+            let secondary_btn = Rect::new(primary_btn.x - 86.0, rect.bottom() - 40.0, 78.0, 26.0);
+            ActiveDialogLayout::PluginScan(ShellDialogLayout {
+                rect,
+                close_btn,
+                primary_btn,
+                secondary_btn,
+            })
         }
-    }
-    ShellDialogLayout {
-        rect,
-        close_btn,
-        primary_btn,
-        secondary_btn,
-        tab_rects,
     }
 }
 
-fn register_shell_dialog_hits(dl: &ShellDialogLayout, hits: &mut HitStack) {
-    hits.add(HitRegion::new(ID_POPOVER_BG, dl.rect, Sense::CLICK).layer(ZLayer::Modal));
-    hits.add(
-        HitRegion::new(ID_DIALOG_CLOSE, dl.close_btn, Sense::CLICK)
-            .layer(ZLayer::Modal)
-            .cursor(CursorIcon::Pointer),
-    );
-    hits.add(
-        HitRegion::new(ID_DIALOG_PRIMARY, dl.primary_btn, Sense::CLICK)
-            .layer(ZLayer::Modal)
-            .cursor(CursorIcon::Pointer),
-    );
-    hits.add(
-        HitRegion::new(ID_DIALOG_SECONDARY, dl.secondary_btn, Sense::CLICK)
-            .layer(ZLayer::Modal)
-            .cursor(CursorIcon::Pointer),
-    );
-    for (idx, &tr) in dl.tab_rects.iter().enumerate() {
-        if !tr.is_empty() {
+fn register_active_dialog_hits(dl: &ActiveDialogLayout, hits: &mut HitStack) {
+    match dl {
+        ActiveDialogLayout::Settings(l) => {
+            crate::dialogs_settings::register_settings_modal_hits(l, hits);
+        }
+        ActiveDialogLayout::CrashRecovery(l) => {
+            crate::dialogs_settings::register_crash_recovery_hits(l, hits);
+        }
+        ActiveDialogLayout::PluginScan(dl) => {
+            hits.add(HitRegion::new(ID_POPOVER_BG, dl.rect, Sense::CLICK).layer(ZLayer::Modal));
             hits.add(
-                HitRegion::new(ID_DIALOG_TAB_BASE.child(idx as u64), tr, Sense::CLICK)
+                HitRegion::new(ID_DIALOG_CLOSE, dl.close_btn, Sense::CLICK)
+                    .layer(ZLayer::Modal)
+                    .cursor(CursorIcon::Pointer),
+            );
+            hits.add(
+                HitRegion::new(ID_DIALOG_PRIMARY, dl.primary_btn, Sense::CLICK)
+                    .layer(ZLayer::Modal)
+                    .cursor(CursorIcon::Pointer),
+            );
+            hits.add(
+                HitRegion::new(ID_DIALOG_SECONDARY, dl.secondary_btn, Sense::CLICK)
                     .layer(ZLayer::Modal)
                     .cursor(CursorIcon::Pointer),
             );
@@ -2330,121 +2287,70 @@ fn register_shell_dialog_hits(dl: &ShellDialogLayout, hits: &mut HitStack) {
     }
 }
 
-// WIRE(W2-9): replace or delegate into `crate::dialogs_settings` once registered in `lib.rs`.
-fn paint_shell_dialog(
+#[allow(clippy::too_many_arguments)]
+fn paint_active_dialog(
     ctx: &mut PaintCtx<'_>,
     win: Rect,
-    dl: &ShellDialogLayout,
+    dl: &ActiveDialogLayout,
     dialog: &ShellDialogSlot,
+    settings_state: &crate::dialogs_settings::SettingsModalState,
     vm: &StudioViewModel,
     ws: &Workspace,
     input: &InputState,
 ) {
-    let pal = ctx.palette;
-    // Non-blurred scrim + solid elevated sheet (`E2Sheet` / `E4Float` shadow, zero BackdropBlur).
-    ctx.cmds.push(Command::Rect {
-        rect: win,
-        radius: 0.0,
-        color: pal.shade_2.with_alpha(0.38),
-    });
-    draw_sheet(dl.rect, radius::FLOAT, Some(pal.sheet), pal, ctx.craft, ctx.cmds);
-
-    let (title, primary_lbl, secondary_lbl) = match dialog {
-        ShellDialogSlot::Preferences { .. } => ("偏好设置", "确定", "重置"),
-        ShellDialogSlot::CrashRecovery { .. } => ("工程崩溃恢复", "恢复快照", "新建空工程"),
-        ShellDialogSlot::PluginScan { .. } => ("CLAP 插件扫描", "重新扫描", "关闭"),
-    };
-    ctx.text.draw_label(
-        title,
-        &type_scale::TITLE_15,
-        Rect::new(dl.rect.x + 16.0, dl.rect.y + 10.0, dl.rect.width - 56.0, 24.0),
-        TextAlign::Start,
-        pal.ink,
-        ctx.cmds,
-    );
-    let close_hov = input.hovered() == Some(ID_DIALOG_CLOSE);
-    draw_icon(
-        Icon::Close,
-        dl.close_btn.inflate(-4.0),
-        if close_hov { pal.ink } else { pal.muted },
-        ctx.cmds,
-    );
-
-    let body = match dialog {
-        ShellDialogSlot::Preferences { active_tab } => {
-            let tabs = ["音频", "MIDI", "插件", "外观"];
-            for (idx, (lbl, &tr)) in tabs.iter().zip(dl.tab_rects.iter()).enumerate() {
-                let active = usize::from(*active_tab) == idx;
-                draw_pill_button(
-                    ctx,
-                    tr,
-                    Some(lbl),
-                    None,
-                    if active {
-                        PillVariant::Tinted(pal.select)
-                    } else {
-                        PillVariant::Neutral
-                    },
-                    WidgetState::from_input(ID_DIALOG_TAB_BASE.child(idx as u64), input)
-                        .active(active),
-                );
-            }
+    match dl {
+        ActiveDialogLayout::Settings(l) => {
+            crate::dialogs_settings::paint_settings_modal(
+                ctx,
+                l,
+                settings_state,
+                &vm.settings,
+                ws,
+                input,
+            );
+        }
+        ActiveDialogLayout::CrashRecovery(l) => {
+            crate::dialogs_settings::paint_crash_recovery_modal(
+                ctx,
+                l,
+                &vm.crash_recovery,
+                input,
+            );
+        }
+        ActiveDialogLayout::PluginScan(dl) => {
+            let pal = ctx.palette;
+            ctx.cmds.push(Command::Rect {
+                rect: win,
+                radius: 0.0,
+                color: pal.shade_2.with_alpha(0.38),
+            });
+            draw_sheet(dl.rect, radius::FLOAT, Some(pal.sheet), pal, ctx.craft, ctx.cmds);
+            ctx.text.draw_label(
+                "CLAP 插件扫描",
+                &type_scale::TITLE_15,
+                Rect::new(dl.rect.x + 16.0, dl.rect.y + 10.0, dl.rect.width - 56.0, 24.0),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+            let close_hov = input.hovered() == Some(ID_DIALOG_CLOSE);
+            draw_icon(
+                Icon::Close,
+                dl.close_btn.inflate(-4.0),
+                if close_hov { pal.ink } else { pal.muted },
+                ctx.cmds,
+            );
             let well_r = Rect::new(
                 dl.rect.x + 16.0,
-                dl.rect.y + 78.0,
+                dl.rect.y + 46.0,
                 dl.rect.width - 32.0,
-                (dl.primary_btn.y - dl.rect.y - 92.0).max(60.0),
+                (dl.primary_btn.y - dl.rect.y - 60.0).max(80.0),
             );
             draw_well(well_r, radius::CARD, Some(pal.well), pal, ctx.cmds);
-            let detail = match active_tab {
-                0 => format!(
-                    "音频设备: {} Hz / {} smp",
-                    vm.audio_summary.sample_rate, vm.audio_summary.buffer_size
-                ),
-                1 => "MIDI 输入端口: 自动热插拔 / MPE 通道过滤启用".to_owned(),
-                2 => "CLAP 搜索路径: 标准系统插件目录 + 用户自定义目录".to_owned(),
-                _ => format!(
-                    "主题: {:?} / 减少动态效果: {}",
-                    ws.theme,
-                    if ws.reduced_motion { "开" } else { "关" }
-                ),
+            let status = match dialog {
+                ShellDialogSlot::PluginScan { status } => status.as_str(),
+                _ => "",
             };
-            ctx.text.draw_label(
-                &detail,
-                &type_scale::BODY_12,
-                well_r.inflate(-12.0),
-                TextAlign::Start,
-                pal.ink,
-                ctx.cmds,
-            );
-            well_r
-        }
-        ShellDialogSlot::CrashRecovery { journal_summary } => {
-            let well_r = Rect::new(
-                dl.rect.x + 16.0,
-                dl.rect.y + 46.0,
-                dl.rect.width - 32.0,
-                (dl.primary_btn.y - dl.rect.y - 60.0).max(80.0),
-            );
-            draw_well(well_r, radius::CARD, Some(pal.well), pal, ctx.cmds);
-            ctx.text.draw_label(
-                journal_summary,
-                &type_scale::BODY_12,
-                well_r.inflate(-12.0),
-                TextAlign::Start,
-                pal.ink,
-                ctx.cmds,
-            );
-            well_r
-        }
-        ShellDialogSlot::PluginScan { status } => {
-            let well_r = Rect::new(
-                dl.rect.x + 16.0,
-                dl.rect.y + 46.0,
-                dl.rect.width - 32.0,
-                (dl.primary_btn.y - dl.rect.y - 60.0).max(80.0),
-            );
-            draw_well(well_r, radius::CARD, Some(pal.well), pal, ctx.cmds);
             ctx.text.draw_label(
                 status,
                 &type_scale::BODY_12,
@@ -2453,26 +2359,24 @@ fn paint_shell_dialog(
                 pal.ink,
                 ctx.cmds,
             );
-            well_r
+            draw_pill_button(
+                ctx,
+                dl.secondary_btn,
+                Some("关闭"),
+                None,
+                PillVariant::Neutral,
+                WidgetState::from_input(ID_DIALOG_SECONDARY, input),
+            );
+            draw_pill_button(
+                ctx,
+                dl.primary_btn,
+                Some("重新扫描"),
+                None,
+                PillVariant::Primary,
+                WidgetState::from_input(ID_DIALOG_PRIMARY, input),
+            );
         }
-    };
-    let _ = body;
-    draw_pill_button(
-        ctx,
-        dl.secondary_btn,
-        Some(secondary_lbl),
-        None,
-        PillVariant::Neutral,
-        WidgetState::from_input(ID_DIALOG_SECONDARY, input),
-    );
-    draw_pill_button(
-        ctx,
-        dl.primary_btn,
-        Some(primary_lbl),
-        None,
-        PillVariant::Primary,
-        WidgetState::from_input(ID_DIALOG_PRIMARY, input),
-    );
+    }
 }
 
 impl V2Workbench {
@@ -2480,13 +2384,17 @@ impl V2Workbench {
         &mut self,
         ui_events: &[UiEvent],
         dock_l: &Option<DockLayout>,
-        launcher_l: &Option<LauncherSlotLayout>,
+        launcher_l: &Option<crate::launcher::LauncherLayout>,
+        dialog_l: &Option<ActiveDialogLayout>,
         actions: &mut Vec<V2Action>,
     ) -> Vec<UiEvent> {
         let mut pass_through = Vec::with_capacity(ui_events.len());
         let Some(dock) = dock_l.as_ref() else {
             for &ev in ui_events {
-                if !self.try_handle_non_dock_w2_4_event(ev, launcher_l, actions) {
+                if let UiEvent::Press { pos, .. } = ev {
+                    self.last_press_pos = Some(pos);
+                }
+                if !self.try_handle_non_dock_w2_4_event(ev, launcher_l, dialog_l, actions) {
                     pass_through.push(ev);
                 }
             }
@@ -2494,7 +2402,10 @@ impl V2Workbench {
         };
 
         for &ev in ui_events {
-            if self.try_handle_non_dock_w2_4_event(ev, launcher_l, actions) {
+            if let UiEvent::Press { pos, .. } = ev {
+                self.last_press_pos = Some(pos);
+            }
+            if self.try_handle_non_dock_w2_4_event(ev, launcher_l, dialog_l, actions) {
                 continue;
             }
             if self.try_handle_dock_w2_4_event(ev, dock, actions) {
@@ -2505,19 +2416,130 @@ impl V2Workbench {
         pass_through
     }
 
+    fn apply_settings_ui_action(
+        &mut self,
+        act: crate::dialogs_settings::SettingsUiAction,
+        actions: &mut Vec<V2Action>,
+    ) {
+        use crate::dialogs_settings::SettingsUiAction as SA;
+        match act {
+            SA::CloseModal => self.close_dialog(),
+            SA::SelectTab(tab) => {
+                let idx = crate::dialogs_settings::SettingsTab::ALL
+                    .iter()
+                    .position(|&t| t == tab)
+                    .unwrap_or(0) as u8;
+                self.active_dialog = Some(ShellDialogSlot::Preferences { active_tab: idx });
+            }
+            SA::ToggleAutosave(v) => {
+                self.vm.settings.autosave_enabled = v;
+                actions.push(V2Action::ToggleAutosave(v));
+            }
+            SA::CycleAutosaveInterval => actions.push(V2Action::CycleAutosaveInterval),
+            SA::ToggleAutoRecovery(v) => {
+                self.vm.settings.auto_recovery_enabled = v;
+                actions.push(V2Action::ToggleAutoRecovery(v));
+            }
+            SA::ToggleWelcomeOnStartup(v) => {
+                self.vm.settings.welcome_on_startup = v;
+                actions.push(V2Action::ToggleWelcomeOnStartup(v));
+            }
+            SA::ToggleDefaultClipFades(v) => {
+                self.vm.settings.default_clip_fades = v;
+                actions.push(V2Action::ToggleDefaultClipFades(v));
+            }
+            SA::CycleAudioDriver => actions.push(V2Action::CycleAudioDriver),
+            SA::CycleOutputDevice => actions.push(V2Action::CycleOutputDevice),
+            SA::SetSampleRate(sr) => {
+                self.vm.settings.sample_rate = sr;
+                self.vm.audio_summary.sample_rate = sr;
+                actions.push(V2Action::SetAudioSampleRate(sr));
+            }
+            SA::SetBufferSize(buf) => {
+                self.vm.settings.buffer_size = buf;
+                self.vm.audio_summary.buffer_size = buf;
+                actions.push(V2Action::SetAudioBufferSize(buf));
+            }
+            SA::AdjustMetronomeVolumeDb(db) => {
+                self.vm.settings.metronome_volume_db = db;
+                actions.push(V2Action::AdjustMetronomeVolumeDb(db));
+            }
+            SA::ToggleMetronomeMute => {
+                self.vm.settings.metronome_muted = !self.vm.settings.metronome_muted;
+                actions.push(V2Action::ToggleMetronomeMute);
+            }
+            SA::CycleMetronomeRouting => actions.push(V2Action::CycleMetronomeRouting),
+            SA::CycleCountInBars => actions.push(V2Action::CycleCountInBars),
+            SA::CycleDagWorkers => actions.push(V2Action::CycleDagWorkers),
+            SA::SelectShortcutScope(_) | SA::ClearShortcutSearch | SA::BeginShortcutCapture(_) => {}
+            SA::ResetShortcut(id) => actions.push(V2Action::ResetShortcut(id)),
+            SA::ResetAllShortcuts => actions.push(V2Action::ResetAllShortcuts),
+            SA::SetTheme(tid) => {
+                self.vm.settings.active_theme = tid;
+                self.switch_theme_animated(tid);
+                actions.push(V2Action::SetTheme(tid));
+            }
+            SA::ImportCustomTheme => {
+                actions.push(V2Action::ImportCustomTheme { path: None });
+            }
+            SA::CycleAmbientMode => {
+                let next = match self.workspace.ambient_mode {
+                    AmbientMode::Off => AmbientMode::Static,
+                    AmbientMode::Static => AmbientMode::Calm,
+                    AmbientMode::Calm => AmbientMode::Off,
+                };
+                self.workspace.ambient_mode = next;
+                self.vm.settings.ambient_mode = next;
+                actions.push(V2Action::CycleAmbientMode);
+            }
+            SA::ToggleReducedMotion => {
+                self.workspace.reduced_motion = !self.workspace.reduced_motion;
+                self.vm.settings.reduced_motion = self.workspace.reduced_motion;
+                actions.push(V2Action::ToggleReducedMotion);
+            }
+            SA::ToggleReduceTransparency => {
+                self.workspace.reduce_transparency = !self.workspace.reduce_transparency;
+                self.vm.settings.reduce_transparency = self.workspace.reduce_transparency;
+                actions.push(V2Action::ToggleReduceTransparency);
+            }
+            SA::ToggleDefaultClapPaths => actions.push(V2Action::ToggleDefaultClapPaths),
+            SA::RemoveClapSearchPath(idx) => actions.push(V2Action::RemoveClapSearchPath(idx)),
+            SA::RescanClapPlugins => actions.push(V2Action::RescanClapPlugins),
+            SA::ReloadClapWorker(slot) | SA::CrashBannerReload(slot) => {
+                actions.push(V2Action::ReloadClapWorker(slot));
+            }
+            SA::UnquarantineClapPlugin(path) => {
+                actions.push(V2Action::UnquarantineClapPlugin(path));
+            }
+            SA::RecoverLastSession => {
+                self.close_dialog();
+                actions.push(V2Action::RecoverLastSession);
+            }
+            SA::DiscardRecovery => {
+                self.close_dialog();
+                actions.push(V2Action::DiscardRecovery);
+            }
+            SA::CrashBannerBypass(slot) => actions.push(V2Action::BypassClapSlot(slot)),
+            SA::CrashBannerToggleDetails => {
+                self.vm.clap_crash_banner.details_open = !self.vm.clap_crash_banner.details_open;
+            }
+            SA::CrashBannerDismiss => {
+                self.clap_crash_banner = None;
+                self.vm.clap_crash_banner.visible = false;
+            }
+        }
+    }
+
     fn try_handle_non_dock_w2_4_event(
         &mut self,
         ev: UiEvent,
-        launcher_l: &Option<LauncherSlotLayout>,
+        launcher_l: &Option<crate::launcher::LauncherLayout>,
+        dialog_l: &Option<ActiveDialogLayout>,
         actions: &mut Vec<V2Action>,
     ) -> bool {
         match ev {
             UiEvent::Click { id, .. } if id == ID_MOD_MAP_DONE => {
                 self.mod_dock.mapping_slot = None;
-                true
-            }
-            UiEvent::Click { id, .. } if id == ID_LAUNCHER_BACK_TO_ARRANGER => {
-                self.launcher_open = false;
                 true
             }
             UiEvent::Click { id, .. } if id == ID_CLAP_BANNER_DISMISS => {
@@ -2527,43 +2549,103 @@ impl V2Workbench {
             UiEvent::Click { id, .. } if id == ID_CLAP_BANNER_RELOAD => {
                 if let Some(b) = self.clap_crash_banner.take() {
                     self.show_notice(format!("正在请求重载 CLAP 插件 {}", b.plugin_name), false);
+                    actions.push(V2Action::ReloadClapWorker(b.device_id));
                 }
-                true
-            }
-            UiEvent::Click { id, .. }
-                if id == ID_DIALOG_CLOSE || id == ID_DIALOG_PRIMARY || id == ID_DIALOG_SECONDARY =>
-            {
-                if id == ID_DIALOG_PRIMARY {
-                    match &mut self.active_dialog {
-                        Some(ShellDialogSlot::PluginScan { status }) => {
-                            *status = "正在扫描 CLAP 插件目录...".to_owned();
-                            return true;
-                        }
-                        Some(ShellDialogSlot::CrashRecovery { .. }) => {
-                            self.show_notice("已请求恢复最近工程快照", false);
-                        }
-                        _ => {}
-                    }
-                }
-                self.active_dialog = None;
                 true
             }
             UiEvent::Click { id, .. } => {
-                for idx in 0..4_u64 {
-                    if id == ID_DIALOG_TAB_BASE.child(idx) {
-                        if let Some(ShellDialogSlot::Preferences { active_tab }) =
-                            &mut self.active_dialog
-                        {
-                            *active_tab = idx as u8;
+                if let Some(dl) = dialog_l {
+                    match dl {
+                        ActiveDialogLayout::Settings(sl) => {
+                            if let Some(act) = crate::dialogs_settings::handle_settings_modal_click(
+                                id,
+                                &mut self.settings_state,
+                                sl,
+                                &self.vm.settings,
+                            ) {
+                                self.apply_settings_ui_action(act, actions);
+                                return true;
+                            }
+                            return true;
                         }
-                        return true;
+                        ActiveDialogLayout::CrashRecovery(_) => {
+                            if let Some(act) =
+                                crate::dialogs_settings::handle_crash_recovery_click(id)
+                            {
+                                self.apply_settings_ui_action(act, actions);
+                                return true;
+                            }
+                            return true;
+                        }
+                        ActiveDialogLayout::PluginScan(_) => {
+                            if id == ID_DIALOG_CLOSE || id == ID_DIALOG_SECONDARY {
+                                self.close_dialog();
+                                return true;
+                            }
+                            if id == ID_DIALOG_PRIMARY {
+                                if let Some(ShellDialogSlot::PluginScan { status }) =
+                                    &mut self.active_dialog
+                                {
+                                    *status = "正在扫描 CLAP 插件目录...".to_owned();
+                                }
+                                actions.push(V2Action::RescanClapPlugins);
+                                return true;
+                            }
+                            return true;
+                        }
                     }
                 }
                 if let Some(ll) = launcher_l {
+                    if id == crate::launcher::ID_LAUNCHER_QUANTIZE {
+                        self.vm.launcher.quantize = self.vm.launcher.quantize.next();
+                        actions.push(V2Action::SetLaunchQuantize(
+                            self.vm.launcher.quantize.label().to_owned(),
+                        ));
+                        return true;
+                    }
+                    if id == crate::launcher::ID_LAUNCHER_STOP_ALL {
+                        actions.push(V2Action::StopAllLauncherClips);
+                        return true;
+                    }
+                    if id == crate::launcher::ID_LAUNCHER_RETURN_ALL {
+                        actions.push(V2Action::ReturnAllToArranger);
+                        return true;
+                    }
+                    if id == crate::launcher::ID_LAUNCHER_ADD_SCENE {
+                        let next_scene = self.vm.launcher.scenes.len() as u32;
+                        self.vm.launcher.scenes.push(crate::launcher::LauncherSceneVm {
+                            scene: next_scene,
+                            name: format!("S{}", next_scene + 1),
+                            color: None,
+                            playing: false,
+                            queued: false,
+                        });
+                        return true;
+                    }
+                    for sc in &ll.scenes {
+                        if id == crate::launcher::ID_LAUNCHER_SCENE_BASE.child(sc.scene as u64) {
+                            actions.push(V2Action::LaunchLauncherScene(sc.scene));
+                            return true;
+                        }
+                    }
                     for row in &ll.rows {
-                        if id == ID_LAUNCHER_STOP_BASE.child(row.track_id) {
-                            actions.push(V2Action::SelectTrack(row.track_id));
-                            self.show_notice(format!("停止轨 #{} Launcher 片段", row.track_id), false);
+                        if id == crate::launcher::ID_LAUNCHER_TRACK_STOP_BASE.child(row.track_id) {
+                            actions.push(V2Action::StopLauncherTrack(row.track_id));
+                            return true;
+                        }
+                        if id == crate::launcher::ID_LAUNCHER_RETURN_TRACK_BASE.child(row.track_id)
+                        {
+                            actions.push(V2Action::ReturnTrackToArranger(row.track_id));
+                            return true;
+                        }
+                    }
+                    for cell in &ll.cells {
+                        if id == crate::launcher::slot_widget_id(cell.track_id, cell.scene) {
+                            self.vm.launcher.selected_slot = Some((cell.track_id, cell.scene));
+                            actions.push(V2Action::LaunchLauncherSlot {
+                                track_id: cell.track_id,
+                                scene: cell.scene,
+                            });
                             return true;
                         }
                     }
@@ -2716,6 +2798,58 @@ impl V2Workbench {
                         }
                     }
                 }
+                // D04 / D17 Inline Modular Graph clicks & toggles
+                if let Some(gl) = &dock.modular_graph {
+                    let owner_id = gl.owner_device_id;
+                    if id == crate::modular_graph::ID_GRAPH_BACK_TO_SURFACE {
+                        self.vm.open_device_graph_id = None;
+                        actions.push(V2Action::ToggleDeviceGraphView(owner_id));
+                        return true;
+                    }
+                    for &(idx, _) in &gl.add_btns {
+                        if id == crate::modular_graph::ID_GRAPH_ADD_BASE.child(idx as u64) {
+                            let kind = crate::modular_graph::GRAPH_QUICK_MODULES[idx].1.to_owned();
+                            let count = gl.nodes.len() as f32;
+                            actions.push(V2Action::AddGraphNode {
+                                owner_id,
+                                kind,
+                                x: 140.0 + (count % 4.0) * 150.0,
+                                y: 36.0 + (count / 4.0).floor() * 88.0,
+                            });
+                            return true;
+                        }
+                    }
+                    for n in &gl.nodes {
+                        if id == crate::modular_graph::ID_GRAPH_NODE_DEL_BASE.child(n.node_id) {
+                            actions.push(V2Action::RemoveGraphNode {
+                                owner_id,
+                                node_id: n.node_id,
+                            });
+                            return true;
+                        }
+                    }
+                    for w in &gl.wires {
+                        if id == crate::modular_graph::ID_GRAPH_WIRE_BASE.child(w.wire_id) {
+                            actions.push(V2Action::DisconnectGraphPorts {
+                                owner_id,
+                                wire_id: w.wire_id,
+                            });
+                            return true;
+                        }
+                    }
+                }
+                for card in &dock.cards {
+                    if id == device_dock::ID_DEV_GRAPH_TOGGLE_BASE.child(card.device_id) {
+                        self.vm.open_device_graph_id =
+                            if self.vm.open_device_graph_id == Some(card.device_id) {
+                                None
+                            } else {
+                                Some(card.device_id)
+                            };
+                        actions.push(V2Action::ToggleDeviceGraphView(card.device_id));
+                        return true;
+                    }
+                }
                 // New `BottomTab::Clip` controls
                 let Some(clip_ed) = &dock.clip_editor else {
                     return false;
@@ -2730,9 +2864,33 @@ impl V2Workbench {
                     let next = CLIP_WARP_MODES[idx].to_owned();
                     self.clip_dock.extras_mut(cid).warp_mode = next.clone();
                     if let Some(clip) = self.vm.clips.iter_mut().find(|c| c.id == cid) {
-                        clip.stretch_mode = next;
+                        clip.stretch_mode = next.clone();
                     }
+                    actions.push(V2Action::SetClipWarpMode {
+                        clip_id: cid,
+                        mode: next,
+                    });
                     return true;
+                }
+                for (idx, &(ratio, _)) in clip_ed.warp_ratio_chips.iter().enumerate() {
+                    if id == device_dock::ID_CLIP_DOCK_WARP_RATIO_CHIP_BASE.child(idx as u64) {
+                        self.clip_dock.extras_mut(cid).stretch_ratio = ratio;
+                        actions.push(V2Action::SetClipWarpRatio {
+                            clip_id: cid,
+                            ratio,
+                            phase: ControlPhase::End,
+                        });
+                        return true;
+                    }
+                }
+                for (idx, &(take_id, _)) in clip_ed.comp_lane_chips.iter().enumerate() {
+                    if id == device_dock::ID_CLIP_DOCK_COMP_LANE_BASE.child(take_id) {
+                        actions.push(V2Action::AuditionTakeLane {
+                            track_id: self.vm.selected_track_id,
+                            lane_index: Some(idx),
+                        });
+                        return true;
+                    }
                 }
                 if id == device_dock::ID_CLIP_DOCK_FOLLOW_ACTION {
                     let ex = self.clip_dock.extras_mut(cid);
@@ -2756,6 +2914,11 @@ impl V2Workbench {
                 }
                 if id == device_dock::ID_CLIP_DOCK_STRETCH_RATIO && click_count >= 2 {
                     self.clip_dock.extras_mut(cid).stretch_ratio = 1.0;
+                    actions.push(V2Action::SetClipWarpRatio {
+                        clip_id: cid,
+                        ratio: 1.0,
+                        phase: ControlPhase::End,
+                    });
                     return true;
                 }
                 if id == device_dock::ID_CLIP_DOCK_LOOP_START {
@@ -2780,13 +2943,76 @@ impl V2Workbench {
                     return true;
                 }
                 if id == device_dock::ID_CLIP_DOCK_PREVIEW_STRIP {
-                    // WIRE(W2-4/m2): emit `V2Action::SetPlayhead` mapped to clicked preview position.
-                    let _ = actions;
+                    if let (Some(clip), Some(pos)) = (
+                        self.vm.clips.iter().find(|c| c.id == cid),
+                        self.last_press_pos,
+                    ) {
+                        let pr = clip_ed.preview_rect;
+                        let frac = ((pos.x - pr.x) / pr.width.max(1.0)).clamp(0.0, 1.0) as f64;
+                        let tick = (clip.start_tick + frac * clip.length_ticks.max(1.0))
+                            .round()
+                            .max(0.0);
+                        self.vm.playhead_tick = tick;
+                        actions.push(V2Action::SetPlayheadTick(tick));
+                    }
                     return true;
                 }
                 false
             }
-            UiEvent::DragStart { id, .. } => {
+            UiEvent::DragStart { id, origin: pos, .. } => {
+                if let Some(gl) = &dock.modular_graph {
+                    for p in &gl.ports {
+                        if id == p.widget_id && p.is_output {
+                            self.graph_interaction.connecting =
+                                Some(crate::modular_graph::PendingGraphWire {
+                                    owner_device_id: gl.owner_device_id,
+                                    from_node: p.node_id,
+                                    from_port: p.port_key.clone(),
+                                    from_pos: p.center,
+                                    domain: p.domain,
+                                    cursor_pos: pos,
+                                });
+                            return true;
+                        }
+                    }
+                    for n in &gl.nodes {
+                        if id == crate::modular_graph::ID_GRAPH_NODE_BASE.child(n.node_id) {
+                            self.graph_interaction.dragging_node =
+                                Some(crate::modular_graph::DraggingGraphNode {
+                                    owner_device_id: gl.owner_device_id,
+                                    node_id: n.node_id,
+                                    start_world: Point::new(n.world_x, n.world_y),
+                                    start_pointer: pos,
+                                    current_world: Point::new(n.world_x, n.world_y),
+                                });
+                            actions.push(V2Action::MoveGraphNode {
+                                owner_id: gl.owner_device_id,
+                                node_id: n.node_id,
+                                x: n.world_x,
+                                y: n.world_y,
+                                phase: ControlPhase::Begin,
+                            });
+                            return true;
+                        }
+                    }
+                }
+                if let Some(clip_ed) = &dock.clip_editor {
+                    if id == device_dock::ID_CLIP_DOCK_PREVIEW_STRIP {
+                        let cid = clip_ed.clip_id;
+                        if let Some(clip) = self.vm.clips.iter().find(|c| c.id == cid) {
+                            let pr = clip_ed.preview_rect;
+                            let frac = ((pos.x - pr.x) / pr.width.max(1.0)).clamp(0.0, 1.0) as f64;
+                            let tick = (clip.start_tick + frac * clip.length_ticks.max(1.0))
+                                .round()
+                                .max(0.0);
+                            self.vm.playhead_tick = tick;
+                            actions.push(V2Action::SetPlayheadTick(tick));
+                            self.dock_drag =
+                                Some(DockInteractiveDrag::ClipPreviewPlayhead { start_tick: tick });
+                            return true;
+                        }
+                    }
+                }
                 for slot in &self.mod_dock.slots {
                     if id == device_dock::ID_MOD_DEPTH_BASE.child(slot.slot_id) {
                         let start_depth = slot.targets.first().map_or(0.25, |t| t.depth);
@@ -2876,7 +3102,28 @@ impl V2Workbench {
                 }
                 false
             }
-            UiEvent::DragMove { total, .. } => {
+            UiEvent::DragMove { pos, total, .. } => {
+                if let Some(pending) = self.graph_interaction.connecting.as_mut() {
+                    pending.cursor_pos = pos;
+                    return true;
+                }
+                if let Some(drag_n) = self.graph_interaction.dragging_node.as_mut() {
+                    let scale = dock
+                        .modular_graph
+                        .as_ref()
+                        .map_or(1.0, |g| g.scale.max(0.25));
+                    let nx = drag_n.start_world.x + (pos.x - drag_n.start_pointer.x) / scale;
+                    let ny = drag_n.start_world.y + (pos.y - drag_n.start_pointer.y) / scale;
+                    drag_n.current_world = Point::new(nx, ny);
+                    actions.push(V2Action::MoveGraphNode {
+                        owner_id: drag_n.owner_device_id,
+                        node_id: drag_n.node_id,
+                        x: nx,
+                        y: ny,
+                        phase: ControlPhase::Update,
+                    });
+                    return true;
+                }
                 let Some(drag) = self.dock_drag.clone() else {
                     return false;
                 };
@@ -2885,8 +3132,13 @@ impl V2Workbench {
                         clip_id,
                         start_ratio,
                     } => {
-                        self.clip_dock.extras_mut(clip_id).stretch_ratio =
-                            (start_ratio + (-total.y * 0.005)).clamp(0.25, 4.0);
+                        let next_ratio = (start_ratio + (-total.y * 0.005)).clamp(0.25, 4.0);
+                        self.clip_dock.extras_mut(clip_id).stretch_ratio = next_ratio;
+                        actions.push(V2Action::SetClipWarpRatio {
+                            clip_id,
+                            ratio: next_ratio,
+                            phase: ControlPhase::Update,
+                        });
                     }
                     DockInteractiveDrag::ClipFinePitch {
                         clip_id,
@@ -2910,7 +3162,22 @@ impl V2Workbench {
                             clip.loop_bars = (start_bars + total.x * 0.02).clamp(0.25, 64.0);
                         }
                     }
-                    DockInteractiveDrag::ClipPreviewPlayhead { .. } => {}
+                    DockInteractiveDrag::ClipPreviewPlayhead { .. } => {
+                        if let Some(clip_ed) = &dock.clip_editor {
+                            if let Some(clip) =
+                                self.vm.clips.iter().find(|c| c.id == clip_ed.clip_id)
+                            {
+                                let pr = clip_ed.preview_rect;
+                                let frac =
+                                    ((pos.x - pr.x) / pr.width.max(1.0)).clamp(0.0, 1.0) as f64;
+                                let tick = (clip.start_tick + frac * clip.length_ticks.max(1.0))
+                                    .round()
+                                    .max(0.0);
+                                self.vm.playhead_tick = tick;
+                                actions.push(V2Action::SetPlayheadTick(tick));
+                            }
+                        }
+                    }
                     DockInteractiveDrag::ModSlotDepth {
                         slot_id,
                         start_depth,
@@ -2959,7 +3226,58 @@ impl V2Workbench {
                 }
                 true
             }
-            UiEvent::DragEnd { .. } | UiEvent::Cancel(_) => {
+            UiEvent::DragEnd { pos, .. } => {
+                if let Some(pending) = self.graph_interaction.connecting.take() {
+                    if let Some(gl) = &dock.modular_graph {
+                        if let Some(target) = gl
+                            .ports
+                            .iter()
+                            .filter(|p| !p.is_output && p.node_id != pending.from_node)
+                            .find(|p| p.hit_rect.inflate(8.0).contains(pos))
+                        {
+                            actions.push(V2Action::ConnectGraphPorts {
+                                owner_id: pending.owner_device_id,
+                                from_node: pending.from_node,
+                                from_port: pending.from_port,
+                                to_node: target.node_id,
+                                to_port: target.port_key.clone(),
+                                amount: 1.0,
+                            });
+                        }
+                    }
+                    return true;
+                }
+                if let Some(drag_n) = self.graph_interaction.dragging_node.take() {
+                    actions.push(V2Action::MoveGraphNode {
+                        owner_id: drag_n.owner_device_id,
+                        node_id: drag_n.node_id,
+                        x: drag_n.current_world.x,
+                        y: drag_n.current_world.y,
+                        phase: ControlPhase::End,
+                    });
+                    return true;
+                }
+                if let Some(drag) = self.dock_drag.take() {
+                    if let DockInteractiveDrag::ClipStretchRatio { clip_id, .. } = drag {
+                        let ratio = self.clip_dock.extras(clip_id).stretch_ratio;
+                        actions.push(V2Action::SetClipWarpRatio {
+                            clip_id,
+                            ratio,
+                            phase: ControlPhase::End,
+                        });
+                    }
+                    return true;
+                }
+                false
+            }
+            UiEvent::Cancel(_) => {
+                if self.graph_interaction.connecting.is_some()
+                    || self.graph_interaction.dragging_node.is_some()
+                {
+                    self.graph_interaction.connecting = None;
+                    self.graph_interaction.dragging_node = None;
+                    return true;
+                }
                 if self.dock_drag.is_some() {
                     self.dock_drag = None;
                     return true;
@@ -3360,10 +3678,11 @@ mod w2_4_tests {
         assert!(lr.right() <= regions.center.x + 0.01);
 
         let arr_l = arranger::layout_arranger(regions.center, &wb.vm);
-        let ll = layout_launcher_dock_slot(lr, &arr_l);
+        let ll = crate::launcher::layout_launcher(lr, &wb.vm, &wb.vm.launcher);
         let track_rows: Vec<_> = arr_l.rows.iter().filter(|r| !r.is_auto_lane).collect();
-        assert_eq!(ll.rows.len(), track_rows.len());
-        for (lrow, arow) in ll.rows.iter().zip(track_rows.iter()) {
+        let launcher_track_rows: Vec<_> = ll.rows.iter().filter(|r| !r.is_auto_lane).collect();
+        assert_eq!(launcher_track_rows.len(), track_rows.len());
+        for (lrow, arow) in launcher_track_rows.iter().zip(track_rows.iter()) {
             assert_eq!(lrow.track_id, arow.track_id);
             assert!((lrow.row_rect.y - arow.header.y).abs() < 0.01);
             assert!((lrow.row_rect.height - arow.header.height).abs() < 0.01);

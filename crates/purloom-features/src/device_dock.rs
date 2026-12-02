@@ -39,6 +39,7 @@ pub const ID_DEV_BYPASS_BASE: WidgetId = WidgetId::named("dock.dev.bypass");
 pub const ID_DEV_PARAM_BASE: WidgetId = WidgetId::named("dock.dev.param");
 pub const ID_DEV_PRESET_BASE: WidgetId = WidgetId::named("dock.dev.preset");
 pub const ID_DEV_MOD_TOGGLE_BASE: WidgetId = WidgetId::named("dock.dev.mod_toggle");
+pub const ID_DEV_GRAPH_TOGGLE_BASE: WidgetId = WidgetId::named("dock.dev.graph_toggle");
 pub const ID_MOD_DOCK_TOGGLE: WidgetId = WidgetId::named("dock.mod.header_toggle");
 pub const ID_MOD_ADD_BTN_BASE: WidgetId = WidgetId::named("dock.mod.add");
 pub const ID_MOD_CHIP_BASE: WidgetId = WidgetId::named("dock.mod.chip");
@@ -61,6 +62,9 @@ pub const ID_CLIP_DOCK_LOOP: WidgetId = WidgetId::named("dock.clip.loop");
 pub const ID_CLIP_DOCK_OPEN_EDIT: WidgetId = WidgetId::named("dock.clip.open_edit");
 pub const ID_CLIP_DOCK_WARP_MODE: WidgetId = WidgetId::named("dock.clip.warp_mode");
 pub const ID_CLIP_DOCK_STRETCH_RATIO: WidgetId = WidgetId::named("dock.clip.stretch_ratio");
+pub const ID_CLIP_DOCK_WARP_RATIO_CHIP_BASE: WidgetId =
+    WidgetId::named("dock.clip.warp_ratio_chip");
+pub const ID_CLIP_DOCK_COMP_LANE_BASE: WidgetId = WidgetId::named("dock.clip.comp_lane");
 pub const ID_CLIP_DOCK_LOOP_START: WidgetId = WidgetId::named("dock.clip.loop_start");
 pub const ID_CLIP_DOCK_LOOP_LEN: WidgetId = WidgetId::named("dock.clip.loop_len");
 pub const ID_CLIP_DOCK_FOLLOW_ACTION: WidgetId = WidgetId::named("dock.clip.follow_action");
@@ -428,6 +432,7 @@ pub struct DeviceCardLayout {
     pub bypass_dot: Rect,
     pub preset_rect: Rect,
     pub mod_toggle_rect: Rect,
+    pub graph_toggle_rect: Rect,
     pub mod_strip: Option<ModStripLayout>,
     pub knob_rects: Vec<(u64, Rect)>,
     pub mode_rects: Vec<(u8, Rect)>,
@@ -436,7 +441,7 @@ pub struct DeviceCardLayout {
     pub is_poly_synth: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ClipDockLayout {
     pub clip_id: u64,
     pub header_rect: Rect,
@@ -448,11 +453,14 @@ pub struct ClipDockLayout {
     pub fade_out_knob: Rect,
     pub warp_mode_btn: Rect,
     pub stretch_ratio_field: Rect,
+    pub warp_ratio_chips: [(f32, Rect); 3],
+    pub comp_lane_chips: Vec<(u64, Rect)>,
     pub loop_start_field: Rect,
     pub loop_len_field: Rect,
     pub follow_action_btn: Rect,
     pub env_link_btn: Rect,
     pub preview_rect: Rect,
+    pub docked_piano_roll: Option<crate::piano_roll::PianoRollLayout>,
     pub loop_btn: Rect,
     pub open_edit_btn: Rect,
 }
@@ -492,6 +500,7 @@ pub struct DockLayout {
     pub collapsed_add_btn: Rect,
     pub body: Rect,
     pub cards: Vec<DeviceCardLayout>,
+    pub modular_graph: Option<crate::modular_graph::ModularGraphLayout>,
     pub mixer: Option<MixerLayout>,
     pub mixer_toggles: [Rect; 3],
     pub clip_editor: Option<ClipDockLayout>,
@@ -540,8 +549,13 @@ fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> 
         (body.width - pad * 2.0).max(0.0),
         (body.bottom() - header_rect.bottom() - 8.0).max(0.0),
     );
+    let is_midi = clip.kind == ClipKindVm::Midi;
     let (left_w, preview_rect) = if content.width >= 440.0 {
-        let lw = (content.width * 0.50).clamp(260.0, 460.0);
+        let lw = if is_midi {
+            (content.width * 0.36).clamp(240.0, 360.0)
+        } else {
+            (content.width * 0.48).clamp(260.0, 440.0)
+        };
         let gap = 10.0;
         let pr = Rect::new(
             content.x + lw + gap,
@@ -597,6 +611,33 @@ fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> 
             (Rect::ZERO, Rect::ZERO, Rect::ZERO)
         };
 
+    let row3_y = row2_y + row_h + 5.0;
+    let mut warp_ratio_chips = [(0.5_f32, Rect::ZERO), (1.0_f32, Rect::ZERO), (2.0_f32, Rect::ZERO)];
+    let mut comp_lane_chips = Vec::new();
+    if !is_midi && row3_y + 20.0 <= content.bottom() + 0.01 && left_w >= 180.0 {
+        let chip_w = 42.0;
+        for (i, ratio) in [0.5_f32, 1.0, 2.0].into_iter().enumerate() {
+            warp_ratio_chips[i] = (
+                ratio,
+                Rect::new(content.x + i as f32 * (chip_w + 4.0), row3_y, chip_w, 20.0),
+            );
+        }
+        let mut cx = content.x + 3.0 * (chip_w + 4.0) + 6.0;
+        for take in vm.comp_takes.iter().take(4) {
+            let tw = 48.0;
+            if cx + tw <= content.x + left_w {
+                comp_lane_chips.push((take.id, Rect::new(cx, row3_y, tw, 20.0)));
+                cx += tw + 4.0;
+            }
+        }
+    }
+
+    let docked_piano_roll = if is_midi && preview_rect.width >= 260.0 && preview_rect.height >= 84.0 {
+        Some(crate::piano_roll::layout_piano_roll(preview_rect, vm))
+    } else {
+        None
+    };
+
     Some(ClipDockLayout {
         clip_id: clip.id,
         header_rect,
@@ -608,11 +649,14 @@ fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> 
         fade_out_knob,
         warp_mode_btn,
         stretch_ratio_field,
+        warp_ratio_chips,
+        comp_lane_chips,
         loop_start_field,
         loop_len_field,
         follow_action_btn,
         env_link_btn,
         preview_rect,
+        docked_piano_roll,
         loop_btn,
         open_edit_btn,
     })
@@ -720,6 +764,7 @@ pub fn layout_dock_with_state(
             collapsed_add_btn: Rect::ZERO,
             body,
             cards: Vec::new(),
+            modular_graph: None,
             mixer: Some(layout_mixer(body, vm)),
             mixer_toggles,
             clip_editor: None,
@@ -735,10 +780,29 @@ pub fn layout_dock_with_state(
             collapsed_add_btn: Rect::ZERO,
             body,
             cards: Vec::new(),
+            modular_graph: None,
             mixer: None,
             mixer_toggles: [Rect::ZERO; 3],
             clip_editor: layout_clip_dock(body, vm),
         };
+    }
+
+    if let Some(open_graph_id) = vm.open_device_graph_id {
+        if let Some(graph) = vm.device_graph(open_graph_id) {
+            return DockLayout {
+                header,
+                tab_bar,
+                tab_rects,
+                mod_header_btn: Rect::ZERO,
+                collapsed_add_btn: Rect::ZERO,
+                body,
+                cards: Vec::new(),
+                modular_graph: Some(crate::modular_graph::layout_modular_graph(body, graph)),
+                mixer: None,
+                mixer_toggles: [Rect::ZERO; 3],
+                clip_editor: None,
+            };
+        }
     }
 
     let mod_header_btn = if header.width >= 380.0 && !vm.devices.is_empty() {
@@ -799,10 +863,23 @@ pub fn layout_dock_with_state(
         } else {
             Rect::ZERO
         };
+        let has_suite_graph = vm.device_graph(dev.id).is_some();
+        let graph_toggle_rect = if has_suite_graph && card_r.width >= 145.0 && card_r.height >= 30.0 {
+            let right_edge = if mod_toggle_rect.width > 0.0 {
+                mod_toggle_rect.x - 4.0
+            } else {
+                card_r.right() - 6.0
+            };
+            Rect::new((right_edge - 40.0).max(card_r.x + 30.0), card_r.y + 7.0, 40.0, 18.0)
+        } else {
+            Rect::ZERO
+        };
         let preset_rect = if card_r.width >= 90.0 {
             let min_px = card_r.center().x + SMALL_TARGET_SLOP + 2.0;
             let px = (card_r.x + card_r.width * 0.58).max(min_px);
-            let right_lim = if mod_toggle_rect.width > 0.0 {
+            let right_lim = if graph_toggle_rect.width > 0.0 {
+                graph_toggle_rect.x - 4.0
+            } else if mod_toggle_rect.width > 0.0 {
                 mod_toggle_rect.x - 4.0
             } else {
                 card_r.right() - 6.0
@@ -1007,6 +1084,7 @@ pub fn layout_dock_with_state(
             bypass_dot,
             preset_rect,
             mod_toggle_rect,
+            graph_toggle_rect,
             mod_strip,
             knob_rects,
             mode_rects,
@@ -1025,6 +1103,7 @@ pub fn layout_dock_with_state(
         collapsed_add_btn: Rect::ZERO,
         body,
         cards: cards_out,
+        modular_graph: None,
         mixer: None,
         mixer_toggles: [Rect::ZERO; 3],
         clip_editor: None,
@@ -1080,6 +1159,10 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
         register_mixer_hits(mixer, hits);
         return;
     }
+    if let Some(graph_l) = &layout.modular_graph {
+        crate::modular_graph::register_modular_graph_hits(graph_l, hits);
+        return;
+    }
     if let Some(clip) = &layout.clip_editor {
         for (id, r) in [
             (ID_CLIP_DOCK_GAIN, clip.gain_knob),
@@ -1116,7 +1199,33 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                 );
             }
         }
-        if !clip.preview_rect.is_empty() {
+        for (idx, &(_, r)) in clip.warp_ratio_chips.iter().enumerate() {
+            if !r.is_empty() {
+                hits.add(
+                    HitRegion::new(
+                        ID_CLIP_DOCK_WARP_RATIO_CHIP_BASE.child(idx as u64),
+                        r,
+                        Sense::CLICK,
+                    )
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Pointer),
+                );
+            }
+        }
+        for &(take_id, r) in &clip.comp_lane_chips {
+            if !r.is_empty() {
+                hits.add(
+                    HitRegion::new(ID_CLIP_DOCK_COMP_LANE_BASE.child(take_id), r, Sense::CLICK)
+                        .layer(ZLayer::Base)
+                        .cursor(CursorIcon::Pointer),
+                );
+            }
+        }
+        if let Some(dpr) = &clip.docked_piano_roll {
+            hits.push_clip(clip.preview_rect);
+            crate::piano_roll::register_piano_roll_hits(dpr, hits);
+            hits.pop_clip();
+        } else if !clip.preview_rect.is_empty() {
             hits.add(
                 HitRegion::new(
                     ID_CLIP_DOCK_PREVIEW_STRIP,
@@ -1277,6 +1386,18 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                 .auto_slop(),
             );
         }
+        if card.graph_toggle_rect.width > 0.0 {
+            hits.add(
+                HitRegion::new(
+                    ID_DEV_GRAPH_TOGGLE_BASE.child(card.device_id),
+                    card.graph_toggle_rect,
+                    Sense::CLICK,
+                )
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer)
+                .auto_slop(),
+            );
+        }
         for &(pid, kr) in &card.knob_rects {
             hits.add(
                 HitRegion::new(
@@ -1349,6 +1470,34 @@ pub fn paint_dock_with_state(
     input: &InputState,
     mod_state: &ModulatorDockState,
     clip_state: &ClipDockState,
+    overlay: Option<&mut HighFreqOverlay>,
+) {
+    let default_graph = crate::modular_graph::ModularGraphInteraction::default();
+    paint_dock_full(
+        ctx,
+        rect,
+        layout,
+        vm,
+        ws,
+        input,
+        mod_state,
+        clip_state,
+        &default_graph,
+        overlay,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_dock_full(
+    ctx: &mut PaintCtx<'_>,
+    rect: Rect,
+    layout: &DockLayout,
+    vm: &StudioViewModel,
+    ws: &Workspace,
+    input: &InputState,
+    mod_state: &ModulatorDockState,
+    clip_state: &ClipDockState,
+    graph_interaction: &crate::modular_graph::ModularGraphInteraction,
     mut overlay: Option<&mut HighFreqOverlay>,
 ) {
     let pal = ctx.palette;
@@ -1535,12 +1684,23 @@ pub fn paint_dock_with_state(
         if mod_state.mapping_slot.is_some() {
             paint_mixer_mod_map_targets(ctx, mixer, input);
         }
+    } else if let Some(graph_l) = &layout.modular_graph {
+        if let Some(graph) = vm.device_graph(graph_l.owner_device_id) {
+            crate::modular_graph::paint_modular_graph(
+                ctx,
+                graph_l,
+                graph,
+                graph_interaction,
+                input,
+            );
+        }
     } else if let Some(clip_ed) = &layout.clip_editor {
         paint_clip_dock_editor(
             ctx,
             layout.body,
             clip_ed,
             vm,
+            ws,
             clip_state,
             track_color,
             input,
@@ -1573,6 +1733,16 @@ pub fn paint_dock_with_state(
                         track_color,
                         pal,
                         ov,
+                    );
+                }
+                if !card.graph_toggle_rect.is_empty() {
+                    draw_pill_button(
+                        ctx,
+                        card.graph_toggle_rect,
+                        Some("模块图"),
+                        None,
+                        PillVariant::Neutral,
+                        WidgetState::from_input(ID_DEV_GRAPH_TOGGLE_BASE.child(dev.id), input),
                     );
                 }
                 if !card.mod_toggle_rect.is_empty() {
@@ -1916,6 +2086,7 @@ fn paint_clip_dock_editor(
     body: Rect,
     clip_ed: &ClipDockLayout,
     vm: &StudioViewModel,
+    ws: &Workspace,
     clip_state: &ClipDockState,
     track_color: Color,
     input: &InputState,
@@ -2123,9 +2294,60 @@ fn paint_clip_dock_editor(
                 .active(extras.follow_action != ClipFollowAction::None),
         );
     }
+    let active_ratio = vm
+        .clip_warp(clip.id)
+        .map_or(extras.stretch_ratio, |w| w.ratio);
+    for (idx, &(ratio, r)) in clip_ed.warp_ratio_chips.iter().enumerate() {
+        if !r.is_empty() {
+            let lbl = format!("{ratio:.1}x");
+            let active = (active_ratio - ratio).abs() < 0.04;
+            draw_pill_button(
+                ctx,
+                r,
+                Some(&lbl),
+                None,
+                PillVariant::Neutral,
+                WidgetState::from_input(ID_CLIP_DOCK_WARP_RATIO_CHIP_BASE.child(idx as u64), input)
+                    .active(active),
+            );
+        }
+    }
+    for (idx, &(take_id, r)) in clip_ed.comp_lane_chips.iter().enumerate() {
+        if !r.is_empty() {
+            let lbl = format!("T{}", idx + 1);
+            let solo = vm
+                .comp_takes
+                .iter()
+                .find(|t| t.id == take_id)
+                .is_some_and(|t| t.solo);
+            draw_pill_button(
+                ctx,
+                r,
+                Some(&lbl),
+                None,
+                PillVariant::Neutral,
+                WidgetState::from_input(ID_CLIP_DOCK_COMP_LANE_BASE.child(take_id), input)
+                    .active(solo),
+            );
+        }
+    }
 
-    // 4. Right Embedded Waveform / MIDI Preview Strip + Loop Brace + Envelope + Playhead
+    // 4. Right Embedded Docked PianoRoll (MIDI, per D13) or Audio Waveform / Warp Preview
     let pr = clip_ed.preview_rect;
+    if let Some(dpr) = &clip_ed.docked_piano_roll {
+        ctx.cmds.push(Command::PushClip(pr));
+        crate::piano_roll::paint_piano_roll_with_overlay(
+            ctx,
+            dpr,
+            vm,
+            ws,
+            input,
+            None,
+            overlay.as_deref_mut(),
+        );
+        ctx.cmds.push(Command::PopClip);
+        return;
+    }
     if !pr.is_empty() && pr.width >= 60.0 && pr.height >= 40.0 {
         draw_well(pr, radius::CONTROL, Some(pal.canvas), pal, ctx.cmds);
         ctx.cmds.push(Command::PushRoundedClip {
@@ -2664,7 +2886,7 @@ mod tests {
         for clip_id in [midi_id, audio_id] {
             vm.selected_clip_id = clip_id;
             let dock_l = layout_dock(dock_r, &vm, &ws);
-            let clip_ed = dock_l.clip_editor.expect("clip editor layout");
+            let clip_ed = dock_l.clip_editor.as_ref().expect("clip editor layout");
             assert!(!clip_ed.preview_rect.is_empty());
             assert!(!clip_ed.warp_mode_btn.is_empty());
             assert!(!clip_ed.follow_action_btn.is_empty());

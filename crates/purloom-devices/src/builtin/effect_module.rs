@@ -61,7 +61,11 @@ impl<E: StereoEffect + Clone + 'static> ModuleRuntime for EffectModule<E> {
                 }
             }
             let [left, right] = &mut self.scratch;
-            self.effect.process(&mut left[..len], &mut right[..len]);
+            let sc_chunk = io.sidechain_in().and_then(|(sl, sr)| {
+                Some((sl.get(start..end)?, sr.get(start..end)?))
+            });
+            self.effect
+                .process_with_sidechain(&mut left[..len], &mut right[..len], sc_chunk);
             for (ch, buffer) in self.scratch.iter().enumerate() {
                 if let Some(output) = io.audio_out(OUTPUT, ch).get_mut(start..end) {
                     output.copy_from_slice(&buffer[..len]);
@@ -82,6 +86,10 @@ impl<E: StereoEffect + Clone + 'static> ModuleRuntime for EffectModule<E> {
 
     fn latency_samples(&self) -> u32 {
         self.effect.latency_samples()
+    }
+
+    fn gain_reduction_db(&self) -> Option<f32> {
+        self.effect.gain_reduction_db()
     }
 
     fn adopt(&mut self, previous: &mut dyn ModuleRuntime) -> bool {

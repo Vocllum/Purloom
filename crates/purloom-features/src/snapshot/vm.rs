@@ -7,7 +7,8 @@ use purloom_widgets::MiniMidiNote;
 
 use super::project::{
     format_key_signature, format_track_input_label, format_track_output_label, gain_to_db,
-    project_comp_takes_for_track, project_devices_for_track, project_notes_for_clip,
+    project_clip_warps, project_comp_takes_for_track, project_device_graphs_for_track,
+    project_devices_for_track, project_launcher_panel, project_notes_for_clip,
     project_sends_for_track, short_kind_name,
 };
 use super::types::{
@@ -116,6 +117,9 @@ impl StudioViewModel {
             master_rms_db: [-60.0; 2],
             master_spectrum_bins: Vec::new(),
             device_telemetry: Vec::new(),
+            device_graphs: Vec::new(),
+            open_device_graph_id: None,
+            clip_warps: Vec::new(),
             mixer_scroll_x: 0.0,
             mixer_show_inserts: true,
             mixer_show_sends: true,
@@ -138,9 +142,20 @@ impl StudioViewModel {
 
     pub fn reproject_selection(&mut self, project: &Project) {
         self.devices = project_devices_for_track(project, self.selected_track_id);
+        self.device_graphs = project_device_graphs_for_track(project, self.selected_track_id);
+        if let Some(open_id) = self.open_device_graph_id {
+            if !self
+                .device_graphs
+                .iter()
+                .any(|g| g.owner_device_id == open_id)
+            {
+                self.open_device_graph_id = None;
+            }
+        }
         if !self.devices.iter().any(|d| d.id == self.selected_device_id) {
             self.selected_device_id = self.devices.first().map_or(0, |d| d.id);
         }
+        self.clip_warps = project_clip_warps(project);
         self.sends = project_sends_for_track(project, self.selected_track_id);
         self.midi_notes = project_notes_for_clip(project, self.selected_clip_id);
         self.comp_takes = project_comp_takes_for_track(project, self.selected_track_id);
@@ -461,7 +476,7 @@ impl StudioViewModel {
             .map_or(0, |c| c.id);
         vm.tracks = tracks;
         vm.clips = clips;
-        vm.launcher = crate::launcher::LauncherPanelVm::from_tracks(&vm);
+        vm.launcher = project_launcher_panel(project, &vm);
         vm.reproject_selection(project);
         vm
     }

@@ -9,6 +9,7 @@ pub mod footer;
 pub mod inspector;
 pub mod launcher;
 pub mod mixer;
+pub mod modular_graph;
 pub mod peek;
 pub mod piano_roll;
 pub mod shell;

@@ -100,6 +100,19 @@ impl StereoEffect for CompressorEffect {
         self.kernel.process(left, right);
     }
 
+    fn process_with_sidechain(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        sidechain: Option<(&[f32], &[f32])>,
+    ) {
+        self.kernel.process_with_sidechain(left, right, sidechain);
+    }
+
+    fn gain_reduction_db(&self) -> Option<f32> {
+        Some(self.kernel.gain_reduction_db())
+    }
+
     fn tail_frames(&self) -> u64 {
         self.kernel.tail_frames()
     }

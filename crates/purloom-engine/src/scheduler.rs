@@ -864,6 +864,8 @@ impl ParallelMixWorkspace {
         routes: &mut [BusMixRoute],
         accum_left: &mut [Box<[f32]>],
         accum_right: &mut [Box<[f32]>],
+        sc_left: &mut [Box<[f32]>],
+        sc_right: &mut [Box<[f32]>],
         frames: usize,
         render_one: F,
         mut reduce_one: R,
@@ -873,6 +875,8 @@ impl ParallelMixWorkspace {
                 &mut PlanBus,
                 &mut BusState,
                 &mut BusMixRoute,
+                &[Box<[f32]>],
+                &[Box<[f32]>],
                 &[Box<[f32]>],
                 &[Box<[f32]>],
                 &mut [f32],
@@ -885,6 +889,8 @@ impl ParallelMixWorkspace {
         R: FnMut(
             usize,
             &mut BusMixRoute,
+            &mut [Box<[f32]>],
+            &mut [Box<[f32]>],
             &mut [Box<[f32]>],
             &mut [Box<[f32]>],
             &[f32],
@@ -922,6 +928,8 @@ impl ParallelMixWorkspace {
             {
                 let accum_l_ro: &[Box<[f32]>] = accum_left;
                 let accum_r_ro: &[Box<[f32]>] = accum_right;
+                let sc_l_ro: &[Box<[f32]>] = sc_left;
+                let sc_r_ro: &[Box<[f32]>] = sc_right;
                 self.pool
                     .execute_wave(&self.slot_indices[..chunk.len()], |slot| {
                         let idx = chunk[slot];
@@ -951,8 +959,8 @@ impl ParallelMixWorkspace {
                             let st = &mut (*stats_ref.0.get())[slot];
                             *st = ProcessStats::default();
                             let (pre_aud, cue_gains) = render_one(
-                                idx, bus, state, route, accum_l_ro, accum_r_ro, pre_l, pre_r,
-                                post_l, post_r, st,
+                                idx, bus, state, route, accum_l_ro, accum_r_ro, sc_l_ro, sc_r_ro,
+                                pre_l, pre_r, post_l, post_r, st,
                             );
                             (*pre_aud_ref.0.get())[slot] = pre_aud;
                             (*cue_gains_ref.0.get())[slot] = cue_gains;
@@ -976,6 +984,8 @@ impl ParallelMixWorkspace {
                     &mut routes[idx],
                     accum_left,
                     accum_right,
+                    sc_left,
+                    sc_right,
                     &pre_l_all[base..base + frames],
                     &pre_r_all[base..base + frames],
                     &post_l_all[base..base + frames],

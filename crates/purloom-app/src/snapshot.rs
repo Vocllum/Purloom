@@ -550,11 +550,7 @@ fn write_v2_snapshot(
     wb.workspace.reduced_motion = true;
     wb.set_theme(opts.theme);
     if let Some((name, palette)) = &opts.custom_palette {
-        wb.workspace
-            .update(purloom_ui_core::WorkspaceMsg::SetCustomPalette(Some((
-                name.clone(),
-                *palette,
-            ))));
+        wb.set_custom_palette(Some((name.clone(), *palette)));
     }
     wb.set_view_mode(opts.view);
     if opts.view == purloom_features::ViewMode::Comp && wb.vm.comp_takes.is_empty() {

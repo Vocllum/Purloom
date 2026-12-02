@@ -688,13 +688,7 @@ impl V2Controller {
             }
 
             V2Action::OpenSettings(tab) => {
-                self.workbench.open_preferences(match tab {
-                    purloom_features::SettingsTab::General => 0,
-                    purloom_features::SettingsTab::Audio => 0,
-                    purloom_features::SettingsTab::Shortcuts => 1,
-                    purloom_features::SettingsTab::Extensions => 2,
-                    purloom_features::SettingsTab::Theme => 3,
-                });
+                self.workbench.open_preferences_tab(*tab);
             }
             V2Action::ToggleAutosave(enabled) => {
                 self.settings_runtime.profile.autosave_enabled = *enabled;
@@ -905,6 +899,36 @@ impl V2Controller {
             V2Action::DiscardRecovery => {
                 if let Some(folder) = self.studio.folder().map(PathBuf::from) {
                     let _ = self.discard_crash_recovery(&folder);
+                }
+            }
+            V2Action::ImportCustomTheme { path } => {
+                let Some(p) = path.as_deref().filter(|p| !p.as_os_str().is_empty()) else {
+                    self.record_notice("Provide a JSON theme path to import");
+                    return;
+                };
+                match fs::read_to_string(p) {
+                    Ok(text) => match purloom_ui_core::Palette::from_json_str(&text) {
+                        Ok(palette) => {
+                            let name = p
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("custom")
+                                .to_owned();
+                            self.workbench
+                                .set_custom_palette(Some((name.clone(), palette)));
+                            self.record_notice(format!("Imported custom theme: {name}"));
+                        }
+                        Err(err) => {
+                            self.record_error(format!(
+                                "invalid theme JSON at {}: {err}",
+                                p.display()
+                            ));
+                        }
+                    },
+                    Err(err) => {
+                        self.record_error(format!("cannot read theme {}: {err}", p.display()));
+                    }
                 }
             }
 

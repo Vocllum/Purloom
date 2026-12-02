@@ -8,8 +8,9 @@ mod types;
 mod vm;
 
 pub use project::{
-    group_browser_items_by_section, project_comp_takes_for_track, project_devices_for_track,
-    project_notes_for_clip, project_sends_for_track,
+    group_browser_items_by_section, parse_warp_mode_label, project_clip_warps,
+    project_comp_takes_for_track, project_device_graphs_for_track, project_devices_for_track,
+    project_launcher_panel, project_notes_for_clip, project_sends_for_track, warp_mode_label,
 };
 #[cfg(test)]
 pub(crate) use test_fixture::test_fixture_vm;

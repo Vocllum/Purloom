@@ -554,6 +554,9 @@ impl AutoRecordSession {
         }
 
         let pending = std::mem::take(&mut self.streams);
+        self.transport_running = false;
+        self.transport_start = None;
+        self.transport_stop = None;
         if pending.is_empty() {
             return Applied::default();
         }
@@ -589,7 +592,6 @@ impl AutoRecordSession {
             }
         }
 
-        self.transport_running = false;
         if commands.is_empty() {
             return Applied::default();
         }

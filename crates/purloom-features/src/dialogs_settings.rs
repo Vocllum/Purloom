@@ -56,6 +56,7 @@ pub const ID_SETTINGS_SHORTCUT_RESET_ALL: WidgetId =
 
 // Theme tab
 pub const ID_SETTINGS_THEME_CARD_BASE: WidgetId = WidgetId::named("settings.theme.card");
+pub const ID_SETTINGS_THEME_IMPORT_JSON: WidgetId = WidgetId::named("settings.theme.import_json");
 pub const ID_SETTINGS_AMBIENT_MODE: WidgetId = WidgetId::named("settings.theme.ambient");
 pub const ID_SETTINGS_REDUCED_MOTION: WidgetId = WidgetId::named("settings.theme.reduced_motion");
 pub const ID_SETTINGS_REDUCE_TRANSPARENCY: WidgetId =
@@ -302,6 +303,7 @@ pub enum SettingsUiAction {
     ResetShortcut(String),
     ResetAllShortcuts,
     SetTheme(ThemeId),
+    ImportCustomTheme,
     CycleAmbientMode,
     ToggleReducedMotion,
     ToggleReduceTransparency,
@@ -354,6 +356,7 @@ pub struct SettingsModalLayout {
     pub shortcut_reset_all: Option<Rect>,
     // Theme
     pub theme_cards: Vec<(ThemeId, Rect)>,
+    pub theme_import_btn: Option<Rect>,
     pub ambient_chip: Option<Rect>,
     pub reduced_motion_toggle: Option<Rect>,
     pub reduce_transparency_toggle: Option<Rect>,
@@ -439,8 +442,8 @@ pub fn layout_settings_modal(
     state: &SettingsModalState,
     vm: &SettingsDialogVm,
 ) -> SettingsModalLayout {
-    let w = (win.width - 48.0).clamp(480.0, 760.0).min(win.width.max(320.0));
-    let h = (win.height - 48.0).clamp(360.0, 548.0).min(win.height.max(240.0));
+    let w = (win.width - 48.0).clamp(480.0, 1320.0).min(win.width.max(320.0));
+    let h = (win.height - 48.0).clamp(360.0, 840.0).min(win.height.max(240.0));
     let rect = Rect::new(
         win.center().x - w * 0.5,
         win.center().y - h * 0.5,
@@ -502,6 +505,7 @@ pub fn layout_settings_modal(
         shortcut_rows: Vec::new(),
         shortcut_reset_all: None,
         theme_cards: Vec::new(),
+        theme_import_btn: None,
         ambient_chip: None,
         reduced_motion_toggle: None,
         reduce_transparency_toggle: None,
@@ -644,8 +648,9 @@ pub fn layout_settings_modal(
             }
         }
         SettingsTab::Theme => {
-            let gap = 8.0;
-            let card_w = (body.width - gap * 4.0) / 5.0;
+            let gap = 10.0;
+            let count = ThemeId::ALL.len().max(1) as f32;
+            let card_w = (body.width - gap * (count - 1.0)) / count;
             let card_h = 96.0;
             for (i, &tid) in ThemeId::ALL.iter().enumerate() {
                 let cx = body.x + i as f32 * (card_w + gap);
@@ -654,6 +659,8 @@ pub fn layout_settings_modal(
             }
             let mut y = body.y + card_h + 14.0;
             let row_h = 40.0;
+            out.theme_import_btn = Some(Rect::new(body.right() - 166.0, y + 7.0, 156.0, 26.0));
+            y += row_h + 8.0;
             out.ambient_chip = Some(Rect::new(body.right() - 150.0, y + 7.0, 140.0, 26.0));
             y += row_h + 8.0;
             out.reduced_motion_toggle =
@@ -824,6 +831,9 @@ pub fn register_settings_modal_hits(layout: &SettingsModalLayout, hits: &mut Hit
     for (idx, &(_, r)) in layout.theme_cards.iter().enumerate() {
         add_btn(ID_SETTINGS_THEME_CARD_BASE.child(idx as u64), r, hits);
     }
+    if let Some(r) = layout.theme_import_btn {
+        add_btn(ID_SETTINGS_THEME_IMPORT_JSON, r, hits);
+    }
     if let Some(r) = layout.ambient_chip {
         add_btn(ID_SETTINGS_AMBIENT_MODE, r, hits);
     }
@@ -964,6 +974,9 @@ pub fn handle_settings_modal_click(
         if id == ID_SETTINGS_THEME_CARD_BASE.child(idx as u64) {
             return Some(SettingsUiAction::SetTheme(tid));
         }
+    }
+    if id == ID_SETTINGS_THEME_IMPORT_JSON {
+        return Some(SettingsUiAction::ImportCustomTheme);
     }
     if id == ID_SETTINGS_AMBIENT_MODE {
         return Some(SettingsUiAction::CycleAmbientMode);
@@ -1764,6 +1777,25 @@ fn paint_theme_tab(
 
     let mut y = layout.body.y + 96.0 + 14.0;
     let row_h = 40.0;
+    if let Some(ir) = layout.theme_import_btn {
+        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
+        paint_setting_row_frame(ctx, row);
+        let subtitle = if let Some(custom_name) = ws.custom_theme_name.as_deref() {
+            format!("Active custom JSON palette: {custom_name}")
+        } else {
+            "Load an external Palette JSON theme file (e.g. anodized_aluminum.json)".to_owned()
+        };
+        paint_row_labels(ctx, row, "Custom Theme JSON", &subtitle, ir.x);
+        draw_pill_button(
+            ctx,
+            ir,
+            Some("Import JSON Theme"),
+            None,
+            PillVariant::Neutral,
+            WidgetState::from_input(ID_SETTINGS_THEME_IMPORT_JSON, input),
+        );
+        y += row_h + 8.0;
+    }
     if let Some(ar) = layout.ambient_chip {
         let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
         paint_setting_row_frame(ctx, row);

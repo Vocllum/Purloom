@@ -2,6 +2,21 @@
 pub trait StereoEffect: Send {
     fn process(&mut self, left: &mut [f32], right: &mut [f32]);
 
+    /// Processes stereo audio with an optional external sidechain detector signal (RT-safe, zero alloc).
+    fn process_with_sidechain(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        _sidechain: Option<(&[f32], &[f32])>,
+    ) {
+        self.process(left, right);
+    }
+
+    /// Instantaneous positive gain reduction in dB for dynamics processors (`None` for non-dynamics).
+    fn gain_reduction_db(&self) -> Option<f32> {
+        None
+    }
+
     /// Frames after the input ends until the output stays below -120 dB.
     fn tail_frames(&self) -> u64 {
         0

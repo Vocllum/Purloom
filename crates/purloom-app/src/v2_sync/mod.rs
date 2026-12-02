@@ -426,6 +426,7 @@ fn preserve_ui_only_state(
         next.selected_clip_ids = prev.selected_clip_ids.clone();
         next.selected_note_ids = prev.selected_note_ids.clone();
         next.multi_select.active_histogram = prev.multi_select.active_histogram;
+        next.open_device_graph_id = prev.open_device_graph_id;
     }
 }
 

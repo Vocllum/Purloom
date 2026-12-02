@@ -30,8 +30,18 @@ impl V2Controller {
                     let applied = self.studio.perform(AppAction::PlayStop, default_view_ctx());
                     if applied.message.is_none() {
                         self.sync.play_pending = !was_playing;
-                        if !was_playing && self.studio.automation_write_enabled() {
-                            self.auto_record.set_mode(AutoWriteMode::Touch);
+                        let write_active = self.studio.automation_write_enabled()
+                            || !matches!(
+                                self.auto_record.mode(),
+                                AutoWriteMode::Off | AutoWriteMode::Read
+                            );
+                        if !was_playing && write_active {
+                            if matches!(
+                                self.auto_record.mode(),
+                                AutoWriteMode::Off | AutoWriteMode::Read
+                            ) {
+                                self.auto_record.set_mode(AutoWriteMode::Touch);
+                            }
                             self.auto_record.start_transport(tick);
                         }
                     }
@@ -155,8 +165,16 @@ impl V2Controller {
                 let applied = self.studio.set_automation_write_enabled(next);
                 self.record_applied_message(applied.message);
                 if next {
-                    self.auto_record.set_mode(AutoWriteMode::Touch);
-                    if self.studio.audio().is_some_and(|s| s.playing) {
+                    if matches!(
+                        self.auto_record.mode(),
+                        AutoWriteMode::Off | AutoWriteMode::Read
+                    ) {
+                        self.auto_record.set_mode(AutoWriteMode::Touch);
+                    }
+                    if self.studio.audio().is_some_and(|s| s.playing)
+                        || self.sync.play_pending
+                        || self.workbench.vm.playing
+                    {
                         self.auto_record
                             .start_transport(self.studio.playhead_tick());
                     }

@@ -113,6 +113,7 @@ pub struct Io<'a> {
     ins: &'a [PortIn<'a>],
     outs: &'a mut [PortOut<'a>],
     params: &'a [Slope],
+    sidechain: Option<(&'a [f32], &'a [f32])>,
 }
 
 impl<'a> Io<'a> {
@@ -137,7 +138,17 @@ impl<'a> Io<'a> {
             ins: &ins[..ins.len().min(MAX_MODULE_PORTS)],
             outs: &mut outs[..out_count],
             params,
+            sidechain: None,
         }
+    }
+
+    pub fn with_sidechain(mut self, sidechain: Option<(&'a [f32], &'a [f32])>) -> Self {
+        self.sidechain = sidechain;
+        self
+    }
+
+    pub fn sidechain_in(&self) -> Option<(&'a [f32], &'a [f32])> {
+        self.sidechain
     }
 
     pub fn frames(&self) -> usize {
@@ -250,6 +261,10 @@ pub trait ModuleRuntime: Send + AsAnyMut {
 
     fn latency_samples(&self) -> u32 {
         0
+    }
+
+    fn gain_reduction_db(&self) -> Option<f32> {
+        None
     }
 
     fn active(&self) -> bool {
