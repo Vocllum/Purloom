@@ -625,17 +625,12 @@ fn paint_comp_toolbar(
         (ID_COMP_FOLLOW, layout.follow_btn, "跟随", vm.comp_follow),
         (ID_COMP_AUDITION, layout.audition_btn, "试听", solo_active),
     ] {
-        let variant = if active {
-            PillVariant::Tinted(pal.select)
-        } else {
-            PillVariant::Neutral
-        };
         draw_pill_button(
             ctx,
             rect,
             Some(lbl),
             None,
-            variant,
+            PillVariant::Neutral,
             WidgetState::from_input(id, input).active(active),
         );
     }
@@ -870,7 +865,7 @@ fn paint_master_comp_lane(
                 from: Point::new(sx, ml.y),
                 to: Point::new(sx, ml.bottom()),
                 width: if hovered { 2.0 } else { 1.5 },
-                color: pal.select,
+                color: pal.playhead,
             });
             let badge = Rect::new(sx - 7.0, ml.y + 2.0, 14.0, 14.0);
             let filled = interior_idx == 0 || hovered || pressed;
@@ -878,21 +873,21 @@ fn paint_master_comp_lane(
                 rect: badge,
                 radii: [3.0; 4],
                 fill: if pressed {
-                    pal.select.mix(pal.ink, 0.15)
+                    pal.playhead.mix(pal.ink, 0.15)
                 } else if filled {
-                    pal.select
+                    pal.playhead
                 } else {
                     pal.raised
                 },
                 border_width: 1.0,
-                border_color: pal.select,
+                border_color: pal.playhead,
             });
             ctx.text.draw_label(
                 "×",
                 &type_scale::CAPTION_10,
                 badge,
                 TextAlign::Center,
-                if filled { pal.on_primary } else { pal.select },
+                if filled { pal.on_primary } else { pal.playhead },
                 ctx.cmds,
             );
             interior_idx += 1;
@@ -923,12 +918,12 @@ fn paint_master_comp_lane(
             rect: badge,
             radii: [3.0; 4],
             fill: if pressed || hovered {
-                pal.select
+                pal.playhead
             } else {
                 pal.raised
             },
             border_width: 1.0,
-            border_color: pal.select.with_alpha(0.8),
+            border_color: pal.playhead.with_alpha(0.8),
         });
         ctx.text.draw_label(
             "×",
@@ -938,7 +933,7 @@ fn paint_master_comp_lane(
             if pressed || hovered {
                 pal.on_primary
             } else {
-                pal.select
+                pal.playhead
             },
             ctx.cmds,
         );

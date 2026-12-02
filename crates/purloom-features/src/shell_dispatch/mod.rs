@@ -258,9 +258,9 @@ impl V2Workbench {
                         self.popover = ActivePopover::None;
                     } else if self.vm.color_picker_open {
                         self.vm.color_picker_open = false;
-                    } else if self.input.focus() == Some(sidebar::ID_SEARCH)
-                        || self.input.focus() == Some(sidebar::ID_ASSISTANT_INPUT)
-                    {
+                    } else if self.command_bar_open {
+                        self.close_command_bar();
+                    } else if self.input.focus() == Some(sidebar::ID_SEARCH) {
                         let mut dummy = Vec::new();
                         self.input.set_focus(None, &mut dummy);
                     } else if let Some(oid) = self.overlays.escape() {

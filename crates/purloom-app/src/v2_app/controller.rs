@@ -211,6 +211,22 @@ impl V2Controller {
         let vm = &mut self.workbench.vm;
         vm.metronome = self.studio.metronome_enabled();
         vm.automation_arm = self.studio.automation_write_enabled();
+        if vm.automation_arm
+            && matches!(
+                self.auto_record.mode(),
+                AutoWriteMode::Off | AutoWriteMode::Read
+            )
+        {
+            self.auto_record.set_mode(AutoWriteMode::Touch);
+        } else if !vm.automation_arm
+            && !matches!(
+                self.auto_record.mode(),
+                AutoWriteMode::Off | AutoWriteMode::Read
+            )
+        {
+            self.auto_record.set_mode(AutoWriteMode::Read);
+        }
+        vm.auto_write_mode = Self::topbar_auto_mode_from(self.auto_record.mode());
         vm.groove_pct = self.studio.groove_pct();
 
         let (snap_opt, grid_opt) = self.studio.snap_and_grid_labels();
@@ -780,6 +796,7 @@ impl V2Controller {
             | V2Action::SelectTrackAutomationTarget { .. }
             | V2Action::SetTrackAutoPoint { .. }
             | V2Action::CycleAutoWriteMode
+            | V2Action::SetAutoWriteMode(_)
             | V2Action::ToggleFreezeSelectedTrack
             | V2Action::BounceTrackInPlace { .. }
             | V2Action::ApplyGroove(_)

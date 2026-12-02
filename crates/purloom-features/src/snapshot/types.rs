@@ -805,6 +805,7 @@ pub struct StudioViewModel {
     pub loop_enabled: bool,
     pub metronome: bool,
     pub automation_arm: bool,
+    pub auto_write_mode: crate::topbar::TopBarAutoMode,
     pub follow_playhead: bool,
     pub groove_pct: u32,
     pub bpm: f64,
@@ -1082,6 +1083,7 @@ pub enum V2Action {
 
     // Mega-Wave 2: Automation Write Mode, Freeze, Groove & Chords (A7, A8, A9)
     CycleAutoWriteMode,
+    SetAutoWriteMode(crate::topbar::TopBarAutoMode),
     ToggleFreezeSelectedTrack,
     BounceTrackInPlace { replace_on_track: bool },
     ApplyGroove(Option<u32>),

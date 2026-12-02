@@ -185,6 +185,8 @@ impl V2Controller {
                     self.record_applied_message(flushed.message);
                     self.auto_record.set_mode(AutoWriteMode::Read);
                 }
+                self.workbench.vm.automation_arm = next;
+                self.workbench.vm.auto_write_mode = Self::topbar_auto_mode_from(self.auto_record.mode());
             }
             V2Action::SetPlayheadTick(tick) => {
                 self.finish_active_gesture();

@@ -1,7 +1,7 @@
-//! 32px Bitwig/Dia-style Footer bar + `ZLayer::Toast` floating notice stack:
+//! 28px Bitwig/Dia-style Footer bar + `ZLayer::Toast` floating notice stack:
 //! - Left: `Arrange | Mix | Edit` segmented switcher + panel dock toggles
 //! - Center: Dia-style segmented dynamic contextual hint (`[Target Path] › [Control] · [Value/Mod] · [Modifiers]`)
-//! - Right: Real-time Audio Engine status badges (DSP CPU %, PDC latency `ms`/`smp`, SampleRate/Buffer `48k / 256`)
+//! - Right: Unified borderless `I1Well` Audio Engine telemetry strip (DSP CPU %, PDC, SampleRate/Buffer)
 //! - Overlay helper: `ToastQueue` + `layout_toast_stack` / `register_toast_stack_hits` / `paint_toast_stack` (`ZLayer::Toast`)
 
 use purloom_gfx::{Color, Command, Point, Rect};
@@ -11,8 +11,8 @@ use purloom_ui_core::{
     Palette, Sense, TextAlign, TextEngine, WidgetId, Workspace, ZLayer, SMALL_TARGET_SLOP,
 };
 use purloom_widgets::{
-    draw_float_glass, draw_icon, draw_pill_button, draw_segmented_control, FloatGlassOptions, Icon,
-    PaintCtx, PillVariant, SegmentItem, WidgetState,
+    draw_float_glass, draw_icon, draw_pill_button, draw_segmented_control, draw_well,
+    FloatGlassOptions, Icon, PaintCtx, PillVariant, SegmentItem, WidgetState,
 };
 
 use crate::snapshot::{StudioViewModel, ViewMode};
@@ -103,7 +103,7 @@ impl ToastSeverity {
 
     pub fn accent(self, pal: &Palette) -> Color {
         match self {
-            Self::Info => pal.select,
+            Self::Info => pal.sub,
             Self::Success => pal.run,
             Self::Warning => pal.playhead,
             Self::Error => pal.record,
@@ -692,7 +692,7 @@ pub fn paint_toast_stack(
 }
 
 pub fn layout_footer(rect: Rect, _is_comp: bool) -> FooterLayout {
-    let h = (rect.height - 4.0).clamp(18.0, 20.0);
+    let h = (rect.height - 6.0).clamp(18.0, 22.0);
     let y = rect.center().y - h * 0.5;
     let engine_w = if rect.width >= 960.0 {
         236.0
@@ -1194,16 +1194,12 @@ fn paint_dia_hint_bar(
             rect: chip_r,
             radii: [radius::CHIP; 4],
             fill: if segs.is_modulated {
-                pal.select.with_alpha(0.14)
+                pal.playhead.with_alpha(0.14)
             } else {
                 pal.sheet_3
             },
-            border_width: 1.0,
-            border_color: if segs.is_modulated {
-                pal.select.with_alpha(0.45)
-            } else {
-                pal.line
-            },
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
         });
         let text_r = Rect::new(
             chip_r.x + 5.0,
@@ -1216,7 +1212,7 @@ fn paint_dia_hint_bar(
             val_style,
             text_r,
             TextAlign::Center,
-            if segs.is_modulated { pal.select } else { pal.ink },
+            if segs.is_modulated { pal.playhead } else { pal.ink },
             ctx.cmds,
         );
         x = chip_r.right();
@@ -1264,24 +1260,35 @@ fn paint_engine_badges(
     let eng_hovered = input.hovered() == Some(ID_ENGINE_GEAR);
     let eng_pressed = input.is_pressed(ID_ENGINE_GEAR);
 
-    let chip_fill = if eng_pressed {
+    let well_fill = if eng_pressed {
         pal.sheet_3
     } else if eng_hovered {
         pal.raised
     } else {
-        pal.sheet_3.with_alpha(0.72)
+        pal.well
     };
-    let chip_border = if eng_hovered { pal.line_strong } else { pal.line };
 
     if !layout.cpu_badge.is_empty() && !layout.pdc_badge.is_empty() {
-        // 1. DSP CPU % badge
-        ctx.cmds.push(Command::RoundedRect {
-            rect: layout.cpu_badge,
-            radii: [radius::CHIP; 4],
-            fill: chip_fill,
-            border_width: 1.0,
-            border_color: chip_border,
-        });
+        let strip_r = Rect::new(
+            layout.engine_rect.x,
+            layout.cpu_badge.y,
+            layout.engine_rect.width,
+            layout.cpu_badge.height,
+        );
+        draw_well(strip_r, radius::CONTROL, Some(well_fill), pal, ctx.cmds);
+
+        let div1_x = (layout.cpu_badge.right() + layout.pdc_badge.x) * 0.5;
+        let div2_x = (layout.pdc_badge.right() + layout.rate_badge.x) * 0.5;
+        for dx in [div1_x, div2_x] {
+            ctx.cmds.push(Command::Line {
+                from: Point::new(dx, strip_r.y + 4.0),
+                to: Point::new(dx, strip_r.bottom() - 4.0),
+                width: 1.0,
+                color: pal.line.with_alpha(0.65),
+            });
+        }
+
+        // 1. DSP CPU %
         let cpu_color = if status.cpu_pct >= 85.0 {
             pal.record
         } else if status.cpu_pct >= 60.0 {
@@ -1311,14 +1318,7 @@ fn paint_engine_badges(
             ctx.cmds,
         );
 
-        // 2. Total PDC latency (ms / smp) badge
-        ctx.cmds.push(Command::RoundedRect {
-            rect: layout.pdc_badge,
-            radii: [radius::CHIP; 4],
-            fill: chip_fill,
-            border_width: 1.0,
-            border_color: chip_border,
-        });
+        // 2. Total PDC latency (ms / smp)
         let pdc_txt = if status.pdc_samples > 0 {
             if layout.pdc_badge.width >= 88.0 {
                 format!("PDC {:.1}ms·{}s", status.pdc_ms, status.pdc_samples)
@@ -1346,14 +1346,7 @@ fn paint_engine_badges(
             ctx.cmds,
         );
 
-        // 3. Audio SampleRate / Buffer pill + Gear icon
-        ctx.cmds.push(Command::RoundedRect {
-            rect: layout.rate_badge,
-            radii: [radius::CHIP; 4],
-            fill: chip_fill,
-            border_width: 1.0,
-            border_color: chip_border,
-        });
+        // 3. Audio SampleRate / Buffer + Gear icon
         let gear = Rect::new(
             layout.rate_badge.x + 5.0,
             layout.rate_badge.center().y - 5.5,
@@ -1385,16 +1378,9 @@ fn paint_engine_badges(
             ctx.cmds,
         );
     } else {
-        if eng_hovered || eng_pressed {
-            ctx.cmds.push(Command::RoundedRect {
-                rect: layout.engine_rect.inflate_xy(-2.0, -4.0),
-                radii: [radius::CONTROL; 4],
-                fill: if eng_pressed { pal.sheet_3 } else { pal.sheet_2 },
-                border_width: 1.0,
-                border_color: pal.line,
-            });
-        }
-        let gear = Rect::new(layout.engine_rect.x + 4.0, rect.center().y - 6.0, 12.0, 12.0);
+        let strip_r = layout.rate_badge;
+        draw_well(strip_r, radius::CONTROL, Some(well_fill), pal, ctx.cmds);
+        let gear = Rect::new(layout.engine_rect.x + 5.0, rect.center().y - 6.0, 12.0, 12.0);
         draw_icon(
             Icon::Gear,
             gear,

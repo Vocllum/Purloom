@@ -806,6 +806,16 @@ impl V2Controller {
             V2Action::CycleAutoWriteMode => {
                 self.cycle_auto_write_mode();
             }
+            V2Action::SetAutoWriteMode(mode) => {
+                use purloom_features::topbar::TopBarAutoMode;
+                let mapped = match mode {
+                    TopBarAutoMode::Read => AutoWriteMode::Read,
+                    TopBarAutoMode::Touch => AutoWriteMode::Touch,
+                    TopBarAutoMode::Latch => AutoWriteMode::Latch,
+                    TopBarAutoMode::Write => AutoWriteMode::Write,
+                };
+                self.set_auto_write_mode(mapped);
+            }
             V2Action::ToggleFreezeSelectedTrack => {
                 self.toggle_freeze_selected_track();
             }
@@ -984,6 +994,17 @@ impl V2Controller {
 
     // --- A7: Real-Time Automation Recording (Read / Touch / Latch / Write + rdp_thin) ---
 
+    pub(super) fn topbar_auto_mode_from(
+        mode: AutoWriteMode,
+    ) -> purloom_features::topbar::TopBarAutoMode {
+        match mode {
+            AutoWriteMode::Off | AutoWriteMode::Read => purloom_features::topbar::TopBarAutoMode::Read,
+            AutoWriteMode::Touch => purloom_features::topbar::TopBarAutoMode::Touch,
+            AutoWriteMode::Latch => purloom_features::topbar::TopBarAutoMode::Latch,
+            AutoWriteMode::Write => purloom_features::topbar::TopBarAutoMode::Write,
+        }
+    }
+
     pub fn auto_write_mode(&self) -> AutoWriteMode {
         self.auto_record.mode()
     }
@@ -1019,6 +1040,7 @@ impl V2Controller {
             }
         }
         self.workbench.vm.automation_arm = write_enabled;
+        self.workbench.vm.auto_write_mode = Self::topbar_auto_mode_from(mode);
         self.record_notice(format!(
             "Automation mode: {}",
             format_auto_write_mode(mode)
@@ -2082,6 +2104,45 @@ mod tests {
 
         assert_eq!(app.controller_mut().cycle_auto_write_mode(), AutoWriteMode::Write);
         assert_eq!(app.controller_mut().cycle_auto_write_mode(), AutoWriteMode::Read);
+        assert!(!app.vm().automation_arm);
+    }
+
+    #[test]
+    fn topbar_auto_write_mode_persists_across_poll_and_sync_without_clobbering_auto_source() {
+        use purloom_features::topbar::TopBarAutoMode;
+
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).expect("starter");
+        let sources_before: Vec<String> = app
+            .vm()
+            .tracks
+            .iter()
+            .map(|t| t.auto_source.clone())
+            .collect();
+
+        for (action_mode, expected_auto_mode) in [
+            (TopBarAutoMode::Latch, AutoWriteMode::Latch),
+            (TopBarAutoMode::Write, AutoWriteMode::Write),
+        ] {
+            app.dispatch_actions(&[V2Action::SetAutoWriteMode(action_mode)]);
+            let _ = app.controller_mut().poll_and_sync(0.1);
+            assert_eq!(app.controller().auto_write_mode(), expected_auto_mode);
+            assert_eq!(app.vm().auto_write_mode, action_mode);
+            assert_eq!(TopBarAutoMode::from_vm(app.vm()), action_mode);
+            assert!(app.vm().automation_arm);
+            let sources_after: Vec<String> = app
+                .vm()
+                .tracks
+                .iter()
+                .map(|t| t.auto_source.clone())
+                .collect();
+            assert_eq!(sources_after, sources_before);
+        }
+
+        // Setting Read returns both TopBarAutoMode and AutoWriteMode to Read
+        app.dispatch_actions(&[V2Action::SetAutoWriteMode(TopBarAutoMode::Read)]);
+        let _ = app.controller_mut().poll_and_sync(0.2);
+        assert_eq!(app.controller().auto_write_mode(), AutoWriteMode::Read);
+        assert_eq!(TopBarAutoMode::from_vm(app.vm()), TopBarAutoMode::Read);
         assert!(!app.vm().automation_arm);
     }
 

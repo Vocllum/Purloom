@@ -525,6 +525,7 @@ pub fn action_key_from_v2_key(key: UiKey) -> Option<ActionKey> {
         UiKey::Up => Some(ActionKey::Up),
         UiKey::Down => Some(ActionKey::Down),
         UiKey::Delete => Some(ActionKey::Delete),
+        UiKey::F1 => Some(ActionKey::F1),
         UiKey::Char(ch) => match ch {
             'a'..='z' => {
                 let idx = usize::from(ch as u8 - b'a');

@@ -58,6 +58,18 @@ impl V2Workbench {
                 return;
             }
         }
+        if (key == Key::F1 && !mods.ctrl && !mods.alt && !mods.meta)
+            || ((mods.ctrl || mods.meta) && matches!(key, Key::Char('k' | 'K' | '\u{0b}')))
+        {
+            if self.active_dialog.is_none() {
+                if self.command_bar_open {
+                    self.close_command_bar();
+                } else {
+                    self.open_command_bar();
+                }
+                return;
+            }
+        }
         if mods.ctrl || mods.meta {
             match key {
                 Key::Char('n' | 'N' | '\u{0e}') if !mods.shift => {
@@ -120,7 +132,12 @@ impl V2Workbench {
             return;
         }
 
-        if focus == Some(sidebar::ID_ASSISTANT_INPUT) && !mods.ctrl && !mods.alt && !mods.meta {
+        if self.command_bar_open
+            && focus == Some(crate::shell::ID_COMMAND_BAR_INPUT)
+            && !mods.ctrl
+            && !mods.alt
+            && !mods.meta
+        {
             match key {
                 Key::Delete | Key::Char('\u{8}') => {
                     self.vm.assistant_prompt.pop();

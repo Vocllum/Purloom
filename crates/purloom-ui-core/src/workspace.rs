@@ -39,7 +39,6 @@ pub enum BottomTab {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RightTab {
-    Assistant,
     #[default]
     Browser,
     Project,

@@ -628,29 +628,27 @@ pub mod type_scale {
     };
 }
 
-/// Corner radii by industrial hierarchy: docked panes are 0 px monoplate rectangles; only
-/// floating z >= 2 overlays take a soft 10 px float radius.
+/// Corner radii by paper-on-desk hierarchy: floating sheets take 12px radius,
+/// and overlays take a 10px float radius.
 pub mod radius {
-    pub const SHEET: f32 = 0.0;
+    pub const SHEET: f32 = 12.0;
     pub const CHIP: f32 = 3.0;
     pub const CONTROL: f32 = 4.0;
     pub const CARD: f32 = 6.0;
     pub const FLOAT: f32 = 10.0;
 }
 
-/// 4-pt spacing grid and industrial zero-gutter monoplate chrome metrics.
+/// 4-pt spacing grid and paper-on-desk chrome metrics.
 pub mod space {
     pub const S1: f32 = 4.0;
     pub const S2: f32 = 8.0;
     pub const S3: f32 = 12.0;
     pub const S4: f32 = 16.0;
     pub const S6: f32 = 24.0;
-    pub const TITLEBAR_H: f32 = 28.0;
-    pub const TRANSPORT_H: f32 = 42.0;
-    pub const TOPBAR_H: f32 = TITLEBAR_H + TRANSPORT_H;
-    pub const FOOTER_H: f32 = 24.0;
+    pub const TOPBAR_H: f32 = 48.0;
+    pub const FOOTER_H: f32 = 28.0;
     pub const TOOLBAR_H: f32 = 34.0;
     pub const TRACK_ROW_H: f32 = 54.0;
-    pub const DESK_GUTTER: f32 = 0.0;
+    pub const DESK_GUTTER: f32 = 8.0;
     pub const CONTROL_H: f32 = 24.0;
 }

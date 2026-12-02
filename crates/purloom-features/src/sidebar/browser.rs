@@ -17,7 +17,6 @@ const CUE_FOOTER_H: f32 = 54.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BadgeTone {
-    Select,
     Run,
     Playhead,
     Muted,
@@ -65,7 +64,7 @@ pub(super) fn paint_browser(
             ctx.cmds.push(Command::Rect {
                 rect: Rect::new(cr.x + 6.0, cr.bottom() - 2.0, (cr.width - 12.0).max(0.0), 2.0),
                 radius: 1.0,
-                color: pal.select,
+                color: pal.ink,
             });
         } else if hovered {
             ctx.cmds.push(Command::RoundedRect {
@@ -130,7 +129,7 @@ pub(super) fn paint_browser(
                 Some(lbl),
                 None,
                 if active {
-                    PillVariant::Tinted(pal.select)
+                    PillVariant::Neutral
                 } else {
                     PillVariant::Ghost
                 },
@@ -436,7 +435,7 @@ fn classify_browser_item(item: &BrowserItemVm, active_cat: BrowserCategory) -> I
         return ItemPresentation {
             icon: Icon::Remote,
             is_clap: true,
-            badge: Some(("CLAP", BadgeTone::Select)),
+            badge: Some(("CLAP", BadgeTone::Playhead)),
         };
     }
     if is_vst3 {
@@ -457,7 +456,7 @@ fn classify_browser_item(item: &BrowserItemVm, active_cat: BrowserCategory) -> I
         return ItemPresentation {
             icon: Icon::Synth,
             is_clap: false,
-            badge: Some(("用户", BadgeTone::Select)),
+            badge: Some(("用户", BadgeTone::Muted)),
         };
     }
     if item.entry_key.starts_with("preset:")
@@ -546,7 +545,6 @@ fn classify_browser_item(item: &BrowserItemVm, active_cat: BrowserCategory) -> I
 fn draw_item_badge(ctx: &mut PaintCtx<'_>, rect: Rect, label: &str, tone: BadgeTone) {
     let pal = ctx.palette;
     let accent = match tone {
-        BadgeTone::Select => pal.select,
         BadgeTone::Run => pal.run,
         BadgeTone::Playhead => pal.playhead,
         BadgeTone::Muted => pal.muted,
@@ -637,10 +635,8 @@ fn paint_cue_footer(
 
     // Play/Stop status icon pill on left of CueBus bar
     let icon_r = Rect::new(left_top.x, left_top.y + 2.0, 16.0, 16.0);
-    let cue_col = if aud_pressed {
+    let cue_col = if aud_pressed || auditionable {
         pal.run
-    } else if auditionable {
-        pal.select
     } else {
         pal.muted
     };
@@ -688,23 +684,19 @@ fn paint_cue_footer(
         rect: cue_badge,
         radii: [radius::CHIP; 4],
         fill: if auditionable {
-            pal.select.with_alpha(0.12)
+            pal.run.with_alpha(0.12)
         } else {
             pal.well
         },
-        border_width: 0.75,
-        border_color: if auditionable {
-            pal.select.with_alpha(0.35)
-        } else {
-            pal.line
-        },
+        border_width: 0.0,
+        border_color: Color::TRANSPARENT,
     });
     ctx.text.draw_label(
         cue_txt,
         &type_scale::MONO_10_5,
         cue_badge,
         TextAlign::Center,
-        if auditionable { pal.select } else { pal.muted },
+        if auditionable { pal.run } else { pal.muted },
         ctx.cmds,
     );
 
@@ -747,17 +739,19 @@ fn draw_audition_speaker(
     let pal = ctx.palette;
     let fill = if pressed {
         pal.run.with_alpha(0.24)
-    } else if hovered {
-        pal.select.with_alpha(0.22)
     } else if selected_row {
-        pal.select.with_alpha(0.14)
+        pal.select.with_alpha(0.16)
+    } else if hovered {
+        pal.sheet_3
     } else {
         pal.sheet_3.with_alpha(0.85)
     };
     let border = if pressed {
         pal.run.with_alpha(0.75)
-    } else if hovered || selected_row {
+    } else if selected_row {
         pal.select.with_alpha(0.55)
+    } else if hovered {
+        pal.line_strong
     } else {
         Color::TRANSPARENT
     };
@@ -770,7 +764,7 @@ fn draw_audition_speaker(
     });
     let fg = if pressed {
         pal.run
-    } else if hovered || selected_row {
+    } else if selected_row {
         pal.select
     } else {
         pal.ink

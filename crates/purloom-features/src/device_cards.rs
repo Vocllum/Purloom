@@ -1518,7 +1518,7 @@ pub(crate) fn paint_device_card_with_overlay(
     ctx.cmds.push(Command::Circle {
         center: card.bypass_dot.center(),
         radius: 3.2,
-        color: if dev.enabled { pal.select } else { pal.muted },
+        color: if dev.enabled { pal.run } else { pal.muted },
     });
     let (clean_subtitle, pdc_tag) = split_pdc_subtitle(&dev.subtitle);
     let title_x = card.bypass_dot.right() + 4.0;

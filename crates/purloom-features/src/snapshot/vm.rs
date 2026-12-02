@@ -37,6 +37,7 @@ impl StudioViewModel {
             loop_enabled: false,
             metronome: false,
             automation_arm: false,
+            auto_write_mode: crate::topbar::TopBarAutoMode::Read,
             follow_playhead: false,
             groove_pct: 0,
             bpm: 120.0,
@@ -183,6 +184,11 @@ impl StudioViewModel {
         let flags = project.studio_flags();
         vm.metronome = flags.metronome_enabled;
         vm.automation_arm = flags.automation_write_enabled;
+        vm.auto_write_mode = if flags.automation_write_enabled {
+            crate::topbar::TopBarAutoMode::Touch
+        } else {
+            crate::topbar::TopBarAutoMode::Read
+        };
         vm.groove_pct = flags.groove_pct;
         vm.key_signature = flags
             .key_signature

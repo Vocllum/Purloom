@@ -1,4 +1,4 @@
-use purloom_gfx::{Command, Point, Rect};
+use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{radius, type_scale, InputState, TextAlign};
 use purloom_widgets::{draw_pill_button, Icon, PaintCtx, PillVariant, WidgetState};
 
@@ -21,22 +21,21 @@ pub(super) fn paint_project_tab(
     let pad = 10.0;
     let inner_w = (rect.width - pad * 2.0).max(0.0);
 
-    // 1. Project Metadata Card + Save action
+    // 1. Borderless Project Metadata Block + Save action
     let meta_r = Rect::new(rect.x + pad, y, inner_w, 74.0);
-    ctx.cmds.push(Command::RoundedRect {
-        rect: meta_r,
-        radii: [radius::CARD; 4],
-        fill: pal.sheet_2,
-        border_width: 1.0,
-        border_color: pal.line,
+    ctx.cmds.push(Command::Line {
+        from: Point::new(meta_r.x, meta_r.bottom() - 4.0),
+        to: Point::new(meta_r.right(), meta_r.bottom() - 4.0),
+        width: 1.0,
+        color: pal.line.with_alpha(0.65),
     });
     ctx.text.draw_label(
         &vm.project_title,
         &type_scale::LABEL_13,
         Rect::new(
-            meta_r.x + 10.0,
-            meta_r.y + 8.0,
-            (layout.project_save.x - meta_r.x - 14.0).max(40.0),
+            meta_r.x,
+            meta_r.y + 4.0,
+            (layout.project_save.x - meta_r.x - 8.0).max(40.0),
             20.0,
         ),
         TextAlign::Start,
@@ -75,7 +74,7 @@ pub(super) fn paint_project_tab(
     ctx.text.draw_label(
         &tempo_line,
         &type_scale::CAPTION_10,
-        Rect::new(meta_r.x + 10.0, meta_r.y + 34.0, inner_w - 20.0, 14.0),
+        Rect::new(meta_r.x, meta_r.y + 30.0, inner_w, 14.0),
         TextAlign::Start,
         pal.sub,
         ctx.cmds,
@@ -89,7 +88,7 @@ pub(super) fn paint_project_tab(
     ctx.text.draw_label(
         &stats_line,
         &type_scale::MONO_10_5,
-        Rect::new(meta_r.x + 10.0, meta_r.y + 52.0, inner_w - 20.0, 14.0),
+        Rect::new(meta_r.x, meta_r.y + 48.0, inner_w, 14.0),
         TextAlign::Start,
         pal.muted,
         ctx.cmds,
@@ -134,20 +133,26 @@ pub(super) fn paint_project_tab(
             let wid = ID_PROJ_TRACK_BASE.child(tid);
             let selected = tid == vm.selected_track_id;
             let hovered = input.hovered() == Some(wid);
-            let bg = if selected {
-                pal.select.with_alpha(0.16)
-            } else if hovered {
-                pal.sheet_2
-            } else {
-                pal.sheet_2.with_alpha(0.45)
-            };
-            ctx.cmds.push(Command::RoundedRect {
-                rect: r,
-                radii: [radius::CHIP; 4],
-                fill: bg,
-                border_width: if selected { 1.0 } else { 0.5 },
-                border_color: if selected { pal.select } else { pal.line },
-            });
+            if selected || hovered {
+                ctx.cmds.push(Command::RoundedRect {
+                    rect: r,
+                    radii: [radius::CHIP; 4],
+                    fill: if selected {
+                        pal.select.with_alpha(0.14)
+                    } else {
+                        pal.sheet_2
+                    },
+                    border_width: 0.0,
+                    border_color: Color::TRANSPARENT,
+                });
+            }
+            if selected {
+                ctx.cmds.push(Command::Rect {
+                    rect: Rect::new(r.x + 1.0, r.y + 4.0, 2.5, (r.height - 8.0).max(4.0)),
+                    radius: 1.25,
+                    color: pal.select,
+                });
+            }
             let tcol = tr.custom_color.unwrap_or_else(|| tr.hue.color(ctx.theme));
             ctx.cmds.push(Command::Circle {
                 center: Point::new(r.x + 10.0, r.center().y),
@@ -236,19 +241,26 @@ pub(super) fn paint_project_tab(
             let byp_wid = ID_PROJ_DEVICE_BYPASS_BASE.child(did);
             let selected = did == vm.selected_device_id;
             let hovered = input.hovered() == Some(wid) || input.hovered() == Some(byp_wid);
-            ctx.cmds.push(Command::RoundedRect {
-                rect: r,
-                radii: [radius::CHIP; 4],
-                fill: if selected {
-                    pal.select.with_alpha(0.16)
-                } else if hovered {
-                    pal.sheet_2
-                } else {
-                    pal.sheet_2.with_alpha(0.45)
-                },
-                border_width: if selected { 1.0 } else { 0.5 },
-                border_color: if selected { pal.select } else { pal.line },
-            });
+            if selected || hovered {
+                ctx.cmds.push(Command::RoundedRect {
+                    rect: r,
+                    radii: [radius::CHIP; 4],
+                    fill: if selected {
+                        pal.select.with_alpha(0.14)
+                    } else {
+                        pal.sheet_2
+                    },
+                    border_width: 0.0,
+                    border_color: Color::TRANSPARENT,
+                });
+            }
+            if selected {
+                ctx.cmds.push(Command::Rect {
+                    rect: Rect::new(r.x + 1.0, r.y + 4.0, 2.5, (r.height - 8.0).max(4.0)),
+                    radius: 1.25,
+                    color: pal.select,
+                });
+            }
             let dot_center = layout
                 .project_device_bypasses
                 .get(idx)
@@ -304,7 +316,7 @@ pub(super) fn paint_project_tab(
         layout.project_export_wav,
         Some("导出 WAV 音频"),
         Some(Icon::Export),
-        PillVariant::Tinted(pal.select),
+        PillVariant::Primary,
         WidgetState::from_input(ID_PROJ_EXPORT_WAV, input),
     );
     draw_pill_button(

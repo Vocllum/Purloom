@@ -65,7 +65,7 @@ impl Elevation {
             ],
             Self::I1Well => vec![
                 layer(Inner, 1.0, 3.0, 0.0, p.shade),
-                layer(Inner, 0.0, 0.0, 1.0, p.shade_3),
+                layer(Inner, 0.0, 2.0, 0.0, p.shade_3),
                 layer(Inner, -1.0, 0.0, 0.0, p.light),
             ],
             Self::E4Float => vec![

@@ -315,11 +315,24 @@ pub(crate) fn resolve_context_hint(
                 .modifiers("Click Toggle"),
         );
     }
-    if id == topbar::ID_AUTOMATION || id == ID_TOPBAR_AUTO_MODE {
+    if id == topbar::ID_AUTOMATION {
+        let mode = topbar::TopBarAutoMode::from_vm(vm);
         return Some(
-            DiaContextHint::new("Transport", "自动化写入 (Touch/Latch/Write)")
-                .value(if vm.automation_arm { "Write Armed" } else { "Read" })
-                .modifiers("Click Toggle · RClick Mode"),
+            DiaContextHint::new("Transport", "自动化写入开关")
+                .value(if vm.automation_arm {
+                    format!("Armed ({})", mode.label())
+                } else {
+                    "Read".to_owned()
+                })
+                .modifiers("Click Toggle Arm"),
+        );
+    }
+    if id == ID_TOPBAR_AUTO_MODE {
+        let mode = topbar::TopBarAutoMode::from_vm(vm);
+        return Some(
+            DiaContextHint::new("Transport", "自动化写入模式 (Read/Touch/Latch/Write)")
+                .value(mode.label())
+                .modifiers("Click Open Menu"),
         );
     }
     if id == ID_TOPBAR_CAPTURE_MIDI {
@@ -1063,15 +1076,18 @@ pub(crate) fn resolve_context_hint(
         return Some(
             DiaContextHint::new("Inspector", "量化步进")
                 .value(vm.snap_label.clone())
-                .modifiers("Click Cycle Division"),
+                .modifiers("Click Open Menu"),
         );
     }
-    if id == inspector::ID_INSP_IO_IN {
+    if id == inspector::ID_INSP_IO_IN
+        || id == inspector::ID_INSP_IO_MIDI_IN
+        || id == inspector::ID_INSP_IO_AUDIO_IN
+    {
         let in_lbl = vm.selected_track().map_or("—", |t| t.input_label.as_str());
         return Some(
             DiaContextHint::new("Inspector / I/O", "轨道输入")
                 .value(in_lbl)
-                .modifiers("Click Cycle Input"),
+                .modifiers("Click Open Menu"),
         );
     }
     if id == inspector::ID_INSP_IO_OUT {
@@ -1079,7 +1095,7 @@ pub(crate) fn resolve_context_hint(
         return Some(
             DiaContextHint::new("Inspector / I/O", "轨道输出 / PDC")
                 .value(out_lbl)
-                .modifiers("Click Cycle Routing"),
+                .modifiers("Click Open Menu"),
         );
     }
     if id == inspector::ID_INSP_AUTO_TARGET {
@@ -1089,14 +1105,19 @@ pub(crate) fn resolve_context_hint(
         return Some(
             DiaContextHint::new("Inspector / Automation", "自动化目标参数")
                 .value(target)
-                .modifiers("Click Cycle Target"),
+                .modifiers("Click Open Menu"),
         );
     }
     if id == inspector::ID_INSP_AUTO_MODE {
+        let mode = topbar::TopBarAutoMode::from_vm(vm);
         return Some(
             DiaContextHint::new("Inspector / Automation", "自动化写入")
-                .value(if vm.automation_arm { "Write Armed" } else { "Read" })
-                .modifiers("Click Toggle"),
+                .value(if vm.automation_arm {
+                    format!("Armed ({})", mode.label())
+                } else {
+                    "Read".to_owned()
+                })
+                .modifiers("Click Open Menu"),
         );
     }
     for (hist_id, label) in [
@@ -1199,12 +1220,9 @@ pub(crate) fn resolve_context_hint(
         }
     }
 
-    // --- Sidebar (Browser / Assistant / Project) ---
+    // --- Sidebar (Browser / Project) & Command Bar ---
     if id == sidebar::ID_SEARCH || id == sidebar::ID_SEARCH_CLEAR {
         return Some(DiaContextHint::new("Browser", "搜索设备、预设与采样").modifiers("Type Filter · Esc Clear"));
-    }
-    if id == sidebar::ID_TAB_ASSISTANT {
-        return Some(DiaContextHint::new("Sidebar", "Loom 助手标签页").modifiers("Click Switch"));
     }
     if id == sidebar::ID_TAB_BROWSER {
         return Some(DiaContextHint::new("Sidebar", "资源浏览器标签页").modifiers("Click Switch"));
@@ -1238,18 +1256,15 @@ pub(crate) fn resolve_context_hint(
             );
         }
     }
-    if id == sidebar::ID_ASSISTANT_INPUT || id == sidebar::ID_ASSISTANT_SEND {
-        return Some(DiaContextHint::new("Loom Assistant", "向 Loom 发送编曲指令").modifiers("Enter Send"));
+    if id == crate::shell::ID_COMMAND_BAR_INPUT || id == crate::shell::ID_COMMAND_BAR_SEND {
+        return Some(DiaContextHint::new("Loom Command Bar", "发送编曲或分析指令").modifiers("Enter Run · Esc Close"));
     }
-    if id == sidebar::ID_ASSISTANT_APPLY {
-        return Some(DiaContextHint::new("Loom Assistant", "提交 Loom Staging 提案").modifiers("Click Commit"));
-    }
-    if id == sidebar::ID_ASSISTANT_DISMISS {
-        return Some(DiaContextHint::new("Loom Assistant", "放弃 Loom Staging 提案").modifiers("Click Discard"));
+    if id == crate::shell::ID_COMMAND_BAR_CLOSE {
+        return Some(DiaContextHint::new("Loom Command Bar", "关闭命令栏").modifiers("Click / Esc"));
     }
     for idx in 0..4_u64 {
-        if id == sidebar::ID_ASSISTANT_ACTION_BASE.child(idx) {
-            return Some(DiaContextHint::new("Loom Assistant", "快捷分析指令").modifiers("Click Run"));
+        if id == crate::shell::ID_COMMAND_BAR_ACTION_BASE.child(idx) {
+            return Some(DiaContextHint::new("Loom Command Bar", "快捷分析指令").modifiers("Click Run"));
         }
     }
     if id == sidebar::ID_PROJ_SAVE {

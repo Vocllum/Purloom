@@ -11,18 +11,18 @@ use std::sync::Arc;
 use purloom_gfx::{
     Color, Command, FrameScene, HighFreqOverlay, Mask, MotionPolicy, Point, Rect, Scene, SpringSpec,
 };
-use purloom_ui_core::layout::sty;
+use purloom_ui_core::layout::sty::{self, StyleExt};
 use purloom_ui_core::{
-    paper_grain_mask, place_popover, radius, springs, type_scale, AmbientClock, AmbientMode,
-    AnimKey, ClayBudget, ClipHue, CursorIcon, Dismiss, HitRegion, HitStack, InputEvent,
-    InputState, Key, LayoutTree, OverlayEntry, OverlayId, OverlayStack, Palette, PeekState,
-    PeekTarget, Sense, Side, SpringClock, TextAlign, TextEngine, ThemeCraft, ThemeId,
+    paper_grain_mask, place_popover, radius, space, springs, type_scale, AmbientClock,
+    AmbientMode, AnimKey, ClayBudget, ClipHue, CursorIcon, Dismiss, HitRegion, HitStack,
+    InputEvent, InputState, Key, LayoutTree, OverlayEntry, OverlayId, OverlayStack, Palette,
+    PeekState, PeekTarget, Sense, Side, SpringClock, TextAlign, TextEngine, ThemeCraft, ThemeId,
     TransportMood, UiEvent, WidgetId, Workspace, WorkspaceMsg, ZLayer,
 };
 use purloom_widgets::{
     clip_picker_palette, draw_color_picker_popover, draw_float_glass, draw_icon, draw_pill_button,
-    draw_seam, draw_sheet, draw_splitter, draw_well, FloatGlassOptions, Icon, Orientation,
-    PaintCtx, PillVariant, WidgetState,
+    draw_sheet, draw_splitter, draw_well, FloatGlassOptions, Icon, Orientation, PaintCtx,
+    PillVariant, WidgetState,
 };
 
 use crate::arranger;
@@ -36,7 +36,7 @@ use crate::peek::{self, PeekLayout};
 use crate::piano_roll;
 use crate::sidebar;
 use crate::snapshot::{ClipKindVm, ControlPhase, StudioViewModel, TrackKindVm, V2Action, ViewMode};
-use crate::topbar::{self, TopBarLayout, TOPBAR_H};
+use crate::topbar::{self, TopBarAutoMode, TopBarLayout, TOPBAR_H};
 use dispatch::ActiveDrag;
 
 pub(crate) const ID_SPLIT_LEFT: WidgetId = WidgetId::named("shell.split.left");
@@ -55,6 +55,12 @@ pub(crate) const ID_CLAP_BANNER_DISMISS: WidgetId = WidgetId::named("shell.clap_
 pub(crate) const ID_DIALOG_CLOSE: WidgetId = WidgetId::named("shell.dialog.close");
 pub(crate) const ID_DIALOG_PRIMARY: WidgetId = WidgetId::named("shell.dialog.primary");
 pub(crate) const ID_DIALOG_SECONDARY: WidgetId = WidgetId::named("shell.dialog.secondary");
+pub(crate) const ID_COMMAND_BAR_BG: WidgetId = WidgetId::named("shell.command_bar.bg");
+pub(crate) const ID_COMMAND_BAR_INPUT: WidgetId = WidgetId::named("shell.command_bar.input");
+pub(crate) const ID_COMMAND_BAR_SEND: WidgetId = WidgetId::named("shell.command_bar.send");
+pub(crate) const ID_COMMAND_BAR_ACTION_BASE: WidgetId =
+    WidgetId::named("shell.command_bar.action");
+pub(crate) const ID_COMMAND_BAR_CLOSE: WidgetId = WidgetId::named("shell.command_bar.close");
 
 pub(crate) const ANIM_THEME_LERP: AnimKey = AnimKey(0x5448_454D_4501);
 pub(crate) const ANIM_PRESS: AnimKey = AnimKey(0x5052_4553_5301);
@@ -74,6 +80,15 @@ const OVL_TOAST: OverlayId = OverlayId(1_000_009);
 const OVL_ADD_MODULATOR_MENU: OverlayId = OverlayId(1_000_011);
 const OVL_MOD_MAP_BANNER: OverlayId = OverlayId(1_000_012);
 const OVL_MODAL_DIALOG: OverlayId = OverlayId(1_000_013);
+const OVL_COMMAND_BAR: OverlayId = OverlayId(1_000_014);
+const OVL_QUANTIZE_MENU: OverlayId = OverlayId(1_000_015);
+const OVL_IO_IN_MENU: OverlayId = OverlayId(1_000_016);
+const OVL_IO_MIDI_IN_MENU: OverlayId = OverlayId(1_000_017);
+const OVL_IO_AUDIO_IN_MENU: OverlayId = OverlayId(1_000_018);
+const OVL_IO_OUT_MENU: OverlayId = OverlayId(1_000_019);
+const OVL_AUTO_TARGET_MENU: OverlayId = OverlayId(1_000_020);
+const OVL_AUTO_MODE_MENU: OverlayId = OverlayId(1_000_021);
+const OVL_TOPBAR_AUTO_MODE_MENU: OverlayId = OverlayId(1_000_022);
 
 pub(crate) const ENGINE_SAMPLE_RATES: [u32; 4] = [44_100, 48_000, 88_200, 96_000];
 pub(crate) const ENGINE_BUFFER_SIZES: [u32; 5] = [64, 128, 256, 512, 1024];
@@ -150,7 +165,59 @@ pub(crate) enum ActivePopover {
     EngineMenu,
     DevicePresetMenu(u64),
     AddModulatorMenu(u64),
+    QuantizeMenu,
+    IoInMenu,
+    IoMidiInMenu,
+    IoAudioInMenu,
+    IoOutMenu,
+    AutoTargetMenu,
+    AutoModeMenu,
+    TopBarAutoModeMenu,
 }
+
+pub(crate) const ASSISTANT_QUICK_PROMPTS: &[(&str, &str)] = &[
+    ("量化与律动", "对当前选中轨道执行量化并匹配工程律动"),
+    (
+        "响度与平衡",
+        "分析当前主总线响度与各轨电平，提出混音平衡建议",
+    ),
+    ("推荐效果链", "为当前轨道推荐并建议添加匹配的效果器链"),
+    ("整理与并轨", "检查当前编排选区并准备整合或并轨提案"),
+];
+
+pub(crate) const INPUT_OPTIONS: &[&str] = &[
+    "立体声输入 1–2",
+    "单声道输入 1",
+    "全部 MIDI · 通道 1",
+    "全部 MIDI",
+    "无输入",
+];
+
+pub(crate) const HYBRID_MIDI_OPTIONS: &[&str] = &[
+    "全部 MIDI · 通道 1",
+    "全部 MIDI",
+    "MIDI 通道 2",
+    "无输入",
+];
+
+pub(crate) const HYBRID_AUDIO_OPTIONS: &[&str] = &[
+    "立体声输入 1–2",
+    "立体声输入 3–4",
+    "单声道输入 1",
+    "无输入",
+];
+
+pub(crate) const INSP_AUTO_MODE_OPTIONS: &[(&str, &str, bool)] = &[
+    ("只读", "Read only", false),
+    ("锁存", "Write armed", true),
+];
+
+pub(crate) const TOPBAR_AUTO_MODE_OPTIONS: &[(TopBarAutoMode, &str, &str)] = &[
+    (TopBarAutoMode::Read, "Read", "仅读取自动化"),
+    (TopBarAutoMode::Touch, "Touch", "触碰写入后回弹"),
+    (TopBarAutoMode::Latch, "Latch", "锁定写入当前值"),
+    (TopBarAutoMode::Write, "Write", "覆盖写入轨迹"),
+];
 
 #[derive(Clone, Debug)]
 pub(crate) struct PopoverLayout {
@@ -268,6 +335,7 @@ pub struct V2Workbench {
     pub(crate) context_menu: Option<clicks::popover::ContextMenuState>,
     pub(crate) param_clipboard: Option<f32>,
     pub(crate) inline_edit: Option<clicks::popover::InlineNumericSession>,
+    pub(crate) command_bar_open: bool,
     pub(crate) eq_interactive: device_dock::EqCurveInteractiveState,
     pub(crate) frame_mod_ring: Option<(Rect, f32)>,
     pub(crate) frame_drag_ghost: Option<Rect>,
@@ -322,6 +390,7 @@ impl V2Workbench {
             context_menu: None,
             param_clipboard: None,
             inline_edit: None,
+            command_bar_open: false,
             eq_interactive: device_dock::EqCurveInteractiveState::default(),
             frame_mod_ring: None,
             frame_drag_ghost: None,
@@ -353,6 +422,23 @@ impl V2Workbench {
 
     pub fn clear_clap_crash_banner(&mut self) {
         self.clap_crash_banner = None;
+    }
+
+    pub fn open_command_bar(&mut self) {
+        self.popover = ActivePopover::None;
+        self.context_menu = None;
+        self.vm.color_picker_open = false;
+        self.command_bar_open = true;
+        let mut dummy = Vec::new();
+        self.input.set_focus(Some(ID_COMMAND_BAR_INPUT), &mut dummy);
+    }
+
+    pub fn close_command_bar(&mut self) {
+        self.command_bar_open = false;
+        if self.input.focus() == Some(ID_COMMAND_BAR_INPUT) {
+            let mut dummy = Vec::new();
+            self.input.set_focus(None, &mut dummy);
+        }
     }
 
     pub fn open_preferences(&mut self, active_tab: u8) {
@@ -715,6 +801,9 @@ impl V2Workbench {
             .toast
             .as_ref()
             .map(|t| layout_toast_rect(win, regions.footer, &t.message, &mut self.text, 1.0));
+        let mut command_bar_l = self
+            .command_bar_open
+            .then(|| layout_command_bar(win, &self.vm, &mut self.text));
 
         self.sync_overlays(
             &peek_ls,
@@ -723,6 +812,7 @@ impl V2Workbench {
             &color_l,
             toast_rect,
             mod_banner_rect,
+            command_bar_l.as_ref().map(|c| c.rect),
             dialog_l.as_ref().map(ActiveDialogLayout::rect),
         );
         self.rebuild_hits(&ShellFrameLayouts {
@@ -742,6 +832,7 @@ impl V2Workbench {
             color_l: &color_l,
             toast_rect,
             mod_banner_rect,
+            command_bar_l: &command_bar_l,
             dialog_l: &dialog_l,
         });
 
@@ -818,8 +909,18 @@ impl V2Workbench {
                             | OVL_ENGINE_MENU
                             | OVL_DEVICE_PRESET_MENU
                             | OVL_ADD_MODULATOR_MENU
+                            | OVL_QUANTIZE_MENU
+                            | OVL_IO_IN_MENU
+                            | OVL_IO_MIDI_IN_MENU
+                            | OVL_IO_AUDIO_IN_MENU
+                            | OVL_IO_OUT_MENU
+                            | OVL_AUTO_TARGET_MENU
+                            | OVL_AUTO_MODE_MENU
+                            | OVL_TOPBAR_AUTO_MODE_MENU
                     ) {
                         self.popover = ActivePopover::None;
+                    } else if closed == OVL_COMMAND_BAR {
+                        self.close_command_bar();
                     } else if closed == clicks::popover::OVL_CONTEXT_MENU {
                         self.context_menu = None;
                     } else if closed == OVL_COLOR_PICKER {
@@ -969,6 +1070,9 @@ impl V2Workbench {
                 .toast
                 .as_ref()
                 .map(|t| layout_toast_rect(win, regions.footer, &t.message, &mut self.text, toast_t));
+            command_bar_l = self
+                .command_bar_open
+                .then(|| layout_command_bar(win, &self.vm, &mut self.text));
             self.sync_overlays(
                 &peek_ls,
                 &pop_l,
@@ -976,6 +1080,7 @@ impl V2Workbench {
                 &color_l,
                 toast_rect,
                 mod_banner_rect,
+                command_bar_l.as_ref().map(|c| c.rect),
                 dialog_l.as_ref().map(ActiveDialogLayout::rect),
             );
             self.rebuild_hits(&ShellFrameLayouts {
@@ -995,6 +1100,7 @@ impl V2Workbench {
                 color_l: &color_l,
                 toast_rect,
                 mod_banner_rect,
+                command_bar_l: &command_bar_l,
                 dialog_l: &dialog_l,
             });
         }
@@ -1196,6 +1302,15 @@ impl V2Workbench {
                     paint_mod_map_banner(&mut ctx, mr, slot, &self.input, popover_opaque_over_glass);
                 }
             }
+            if let Some(cb) = &command_bar_l {
+                paint_command_bar(
+                    &mut ctx,
+                    cb,
+                    &self.vm,
+                    &self.input,
+                    popover_opaque_over_glass,
+                );
+            }
             if let (Some(dl), Some(dialog)) = (&dialog_l, &self.active_dialog) {
                 paint_active_dialog(
                     &mut ctx,
@@ -1257,6 +1372,11 @@ impl V2Workbench {
                 if !tr.is_empty() {
                     overlay_occluders.push(tr);
                 }
+            }
+        }
+        if let Some(cb) = &command_bar_l {
+            if !cb.rect.is_empty() {
+                overlay_occluders.push(cb.rect);
             }
         }
         for entry in self.overlays.iter() {
@@ -1360,6 +1480,9 @@ impl V2Workbench {
         if let Some(mr) = l.mod_banner_rect {
             register_mod_map_banner_hits(mr, &mut self.hits);
         }
+        if let Some(cb) = l.command_bar_l {
+            register_command_bar_hits(cb, &mut self.hits);
+        }
         if let Some(dl) = l.dialog_l {
             register_active_dialog_hits(dl, &mut self.hits);
         }
@@ -1381,6 +1504,7 @@ impl V2Workbench {
         color_picker: &Option<ColorPickerLayout>,
         toast_rect: Option<Rect>,
         mod_banner_rect: Option<Rect>,
+        command_bar_rect: Option<Rect>,
         dialog_rect: Option<Rect>,
     ) {
         self.overlays = OverlayStack::new();
@@ -1424,6 +1548,12 @@ impl V2Workbench {
                     .dismiss(Dismiss::PINNED),
             );
         }
+        if let Some(cbr) = command_bar_rect {
+            self.overlays.open(
+                OverlayEntry::new(OVL_COMMAND_BAR, ZLayer::Popover, cbr)
+                    .dismiss(Dismiss::TRANSIENT),
+            );
+        }
         if let Some(dr) = dialog_rect {
             self.overlays.open(
                 OverlayEntry::new(OVL_MODAL_DIALOG, ZLayer::Modal, dr).dismiss(Dismiss::PINNED),
@@ -1454,6 +1584,7 @@ struct ShellFrameLayouts<'a> {
     color_l: &'a Option<ColorPickerLayout>,
     toast_rect: Option<Rect>,
     mod_banner_rect: Option<Rect>,
+    command_bar_l: &'a Option<CommandBarLayout>,
     dialog_l: &'a Option<ActiveDialogLayout>,
 }
 
@@ -1640,6 +1771,105 @@ fn layout_active_popover(
                 Side::Above,
             )
         }
+        ActivePopover::QuantizeMenu => {
+            let anchor = insp_l.as_ref().map(|i| i.quantize_chip)?;
+            let items = clicks::SNAP_DIVISIONS
+                .iter()
+                .map(|&div| (div.to_owned(), String::new(), vm.snap_label == div))
+                .collect();
+            (OVL_QUANTIZE_MENU, anchor, items, 136.0_f32, Side::Right)
+        }
+        ActivePopover::IoInMenu => {
+            let anchor = insp_l.as_ref().map(|i| i.io_in)?;
+            let cur = vm
+                .selected_track()
+                .map(|t| t.input_label.as_str())
+                .unwrap_or("");
+            let items = INPUT_OPTIONS
+                .iter()
+                .map(|&opt| (opt.to_owned(), String::new(), cur == opt))
+                .collect();
+            (OVL_IO_IN_MENU, anchor, items, 186.0_f32, Side::Right)
+        }
+        ActivePopover::IoMidiInMenu => {
+            let anchor = insp_l.as_ref().map(|i| i.io_midi_in)?;
+            let cur_midi = vm
+                .selected_track()
+                .map(|t| crate::snapshot::split_hybrid_input_labels(&t.input_label).0)
+                .unwrap_or_default();
+            let items = HYBRID_MIDI_OPTIONS
+                .iter()
+                .map(|&opt| (opt.to_owned(), String::new(), cur_midi == opt))
+                .collect();
+            (OVL_IO_MIDI_IN_MENU, anchor, items, 186.0_f32, Side::Right)
+        }
+        ActivePopover::IoAudioInMenu => {
+            let anchor = insp_l.as_ref().map(|i| i.io_audio_in)?;
+            let cur_audio = vm
+                .selected_track()
+                .map(|t| crate::snapshot::split_hybrid_input_labels(&t.input_label).1)
+                .unwrap_or_default();
+            let items = HYBRID_AUDIO_OPTIONS
+                .iter()
+                .map(|&opt| (opt.to_owned(), String::new(), cur_audio == opt))
+                .collect();
+            (OVL_IO_AUDIO_IN_MENU, anchor, items, 186.0_f32, Side::Right)
+        }
+        ActivePopover::IoOutMenu => {
+            let anchor = insp_l.as_ref().map(|i| i.io_out)?;
+            let cur = vm
+                .selected_track()
+                .map(|t| t.routing_label.as_str())
+                .unwrap_or("");
+            let items = inspector_output_options(vm)
+                .into_iter()
+                .map(|opt| {
+                    let active = cur == opt;
+                    (opt, String::new(), active)
+                })
+                .collect();
+            (OVL_IO_OUT_MENU, anchor, items, 172.0_f32, Side::Right)
+        }
+        ActivePopover::AutoTargetMenu => {
+            let anchor = insp_l.as_ref().map(|i| i.auto_target)?;
+            let targets = inspector_auto_targets(vm);
+            let cur = vm
+                .selected_track()
+                .map(|t| t.auto_label.as_str())
+                .unwrap_or("");
+            let items = targets
+                .into_iter()
+                .map(|t| {
+                    let active = cur == t;
+                    (t, String::new(), active)
+                })
+                .collect();
+            (OVL_AUTO_TARGET_MENU, anchor, items, 176.0_f32, Side::Right)
+        }
+        ActivePopover::AutoModeMenu => {
+            let anchor = insp_l.as_ref().map(|i| i.auto_mode)?;
+            let items = INSP_AUTO_MODE_OPTIONS
+                .iter()
+                .map(|&(lbl, sub, armed)| {
+                    (lbl.to_owned(), sub.to_owned(), vm.automation_arm == armed)
+                })
+                .collect();
+            (OVL_AUTO_MODE_MENU, anchor, items, 168.0_f32, Side::Right)
+        }
+        ActivePopover::TopBarAutoModeMenu => {
+            let cur = TopBarAutoMode::from_vm(vm);
+            let items = TOPBAR_AUTO_MODE_OPTIONS
+                .iter()
+                .map(|&(mode, lbl, sub)| (lbl.to_owned(), sub.to_owned(), cur == mode))
+                .collect();
+            (
+                OVL_TOPBAR_AUTO_MODE_MENU,
+                top_l.auto_mode,
+                items,
+                280.0_f32,
+                Side::Below,
+            )
+        }
     };
     let row_h = 26.0;
     let pad = 6.0;
@@ -1798,7 +2028,9 @@ fn paint_popover_menu(
         let text_w = if sub.is_empty() {
             ir.width - 16.0
         } else {
-            (ir.width * 0.62).max(40.0)
+            let avail = (ir.width - 16.0).max(40.0);
+            let sub_w = ctx.text.measure(sub, &type_scale::CAPTION_10).0.ceil() + 8.0;
+            (avail - sub_w.min(avail * 0.65)).max(avail * 0.32)
         };
         ctx.text.draw_label(
             lbl,
@@ -1838,7 +2070,7 @@ fn paint_toast_pill(
     opaque_over_glass: bool,
 ) {
     let pal = ctx.palette;
-    let accent = if toast.is_error { pal.record } else { pal.select };
+    let accent = if toast.is_error { pal.record } else { pal.run };
     let opts = FloatGlassOptions {
         radius: radius::FLOAT,
         border_color: Some(accent.with_alpha(0.75)),
@@ -1958,6 +2190,7 @@ fn compute_shell_regions_for(
     bottom_collapsed: bool,
 ) -> ShellRegions {
     tree.clear();
+    let g = space::DESK_GUTTER;
     let topbar_n = tree.leaf(sty::basis(TOPBAR_H)).expect("taffy leaf");
     let footer_n = tree.leaf(sty::basis(FOOTER_H)).expect("taffy leaf");
     let left_n = ws.left_open.then(|| {
@@ -1977,7 +2210,7 @@ fn compute_shell_regions_for(
     });
     let center_top_n = tree.leaf(sty::grow()).expect("center");
     let center_row_n = if let Some(ln) = launcher_n {
-        let mut row_style = sty::row();
+        let mut row_style = sty::row().gap(g);
         row_style.flex_grow = 1.0;
         row_style.flex_basis = purloom_ui_core::layout::taffy::prelude::Dimension::length(0.0);
         tree.node(row_style, &[ln, center_top_n])
@@ -2006,7 +2239,7 @@ fn compute_shell_regions_for(
         mid_children[mid_len] = bn;
         mid_len += 1;
     }
-    let mut mid_style = sty::column();
+    let mut mid_style = sty::column().gap(g);
     mid_style.flex_grow = 1.0;
     mid_style.flex_basis = purloom_ui_core::layout::taffy::prelude::Dimension::length(0.0);
     let mid_col_n = tree
@@ -2025,7 +2258,7 @@ fn compute_shell_regions_for(
         body_children[body_len] = rn;
         body_len += 1;
     }
-    let mut body_style = sty::row();
+    let mut body_style = sty::row().pad(g).gap(g);
     body_style.flex_grow = 1.0;
     body_style.flex_basis = purloom_ui_core::layout::taffy::prelude::Dimension::length(0.0);
     let body_n = tree
@@ -2044,6 +2277,7 @@ fn compute_shell_regions_for(
     let bottom = bottom_n.map(|n| tree.rect(n));
     let right = right_n.map(|n| tree.rect(n));
 
+    let slop = g.max(8.0);
     ShellRegions {
         topbar: tree.rect(topbar_n),
         left,
@@ -2053,9 +2287,9 @@ fn compute_shell_regions_for(
         bottom,
         right,
         footer: tree.rect(footer_n),
-        split_left: left.map(|l| Rect::new(l.right() - 4.0, l.y, 8.0, l.height)),
-        split_right: right.map(|r| Rect::new(r.x - 4.0, r.y, 8.0, r.height)),
-        split_bottom: bottom.map(|b| Rect::new(b.x, b.y - 4.0, b.width, 8.0)),
+        split_left: left.map(|l| Rect::new(l.right(), l.y, slop, l.height)),
+        split_right: right.map(|r| Rect::new(r.x - slop, r.y, slop, r.height)),
+        split_bottom: bottom.map(|b| Rect::new(b.x, b.y - slop, b.width, slop)),
     }
 }
 
@@ -3320,40 +3554,6 @@ fn paint_splitters(
     pal: &Palette,
     cmds: &mut Vec<Command>,
 ) {
-    // Crisp 1px hairline interior seams between zero-gutter monoplate panes
-    if let Some(l) = r.left {
-        draw_seam(
-            Point::new(l.right() - 0.5, l.y),
-            Point::new(l.right() - 0.5, l.bottom()),
-            pal,
-            cmds,
-        );
-    }
-    if let Some(ln) = r.launcher {
-        draw_seam(
-            Point::new(ln.right() - 0.5, ln.y),
-            Point::new(ln.right() - 0.5, ln.bottom()),
-            pal,
-            cmds,
-        );
-    }
-    if let Some(rt) = r.right {
-        draw_seam(
-            Point::new(rt.x + 0.5, rt.y),
-            Point::new(rt.x + 0.5, rt.bottom()),
-            pal,
-            cmds,
-        );
-    }
-    if let Some(b) = r.bottom {
-        draw_seam(
-            Point::new(b.x, b.y + 0.5),
-            Point::new(b.right(), b.y + 0.5),
-            pal,
-            cmds,
-        );
-    }
-
     let show_grips = ws.layout_edit_mode || input.mods.alt;
     if let Some(sr) = r.split_left {
         draw_splitter(
@@ -3387,6 +3587,241 @@ fn paint_splitters(
             pal,
             cmds,
         );
+    }
+}
+
+pub(crate) fn inspector_output_options(vm: &StudioViewModel) -> Vec<String> {
+    let tid = vm.selected_track_id;
+    let mut opts = vec![
+        "Master".to_owned(),
+        "输出 1–2".to_owned(),
+        "无输出".to_owned(),
+    ];
+    for g in &vm.tracks {
+        if g.kind == TrackKindVm::Group && g.id != tid && !opts.contains(&g.name) {
+            opts.push(g.name.clone());
+        }
+    }
+    opts
+}
+
+pub(crate) fn inspector_auto_targets(vm: &StudioViewModel) -> Vec<String> {
+    let Some(tr) = vm.selected_track() else {
+        return vec!["Volume".to_owned(), "Pan".to_owned()];
+    };
+    if tr.auto_targets.is_empty() {
+        vec!["Volume".to_owned(), "Pan".to_owned()]
+    } else {
+        tr.auto_targets.clone()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CommandBarLayout {
+    rect: Rect,
+    close_btn: Rect,
+    input_rect: Rect,
+    send_btn: Rect,
+    quick_actions: [Rect; 4],
+    response_rect: Option<Rect>,
+}
+
+fn layout_command_bar(
+    win: Rect,
+    vm: &StudioViewModel,
+    text: &mut TextEngine,
+) -> CommandBarLayout {
+    let has_resp = !vm.assistant_response.trim().is_empty();
+    let w = 540.0_f32.min((win.width - 32.0).max(280.0));
+    let pad = 14.0;
+    let h = if has_resp {
+        let wrap_w = (w - pad * 2.0 - 16.0).max(40.0);
+        let shaped = text.shape_wrapped(&vm.assistant_response, &type_scale::BODY_12, wrap_w);
+        let resp_h = (shaped.height + 16.0).max(56.0);
+        let max_h = (win.height - TOPBAR_H - 36.0).max(160.0);
+        (124.0 + resp_h).min(max_h)
+    } else {
+        142.0
+    };
+    let x = win.center().x - w * 0.5;
+    let y = (TOPBAR_H + 20.0).min((win.bottom() - h - 16.0).max(16.0));
+    let rect = Rect::new(x, y, w, h);
+    let close_btn = Rect::new(rect.right() - pad - 20.0, rect.y + 10.0, 20.0, 20.0);
+    let send_w = 64.0;
+    let input_y = rect.y + 38.0;
+    let input_rect = Rect::new(
+        rect.x + pad,
+        input_y,
+        (rect.width - pad * 2.0 - send_w - 8.0).max(120.0),
+        30.0,
+    );
+    let send_btn = Rect::new(input_rect.right() + 8.0, input_y, send_w, 30.0);
+
+    let qa_y = input_rect.bottom() + 10.0;
+    let qa_gap = 6.0;
+    let qa_w = ((rect.width - pad * 2.0 - qa_gap * 3.0) / 4.0).max(48.0);
+    let quick_actions = [
+        Rect::new(rect.x + pad, qa_y, qa_w, 24.0),
+        Rect::new(rect.x + pad + (qa_w + qa_gap), qa_y, qa_w, 24.0),
+        Rect::new(rect.x + pad + (qa_w + qa_gap) * 2.0, qa_y, qa_w, 24.0),
+        Rect::new(rect.x + pad + (qa_w + qa_gap) * 3.0, qa_y, qa_w, 24.0),
+    ];
+
+    let response_rect = has_resp.then(|| {
+        let ry = qa_y + 32.0;
+        Rect::new(
+            rect.x + pad,
+            ry,
+            rect.width - pad * 2.0,
+            (rect.bottom() - pad - ry).max(36.0),
+        )
+    });
+
+    CommandBarLayout {
+        rect,
+        close_btn,
+        input_rect,
+        send_btn,
+        quick_actions,
+        response_rect,
+    }
+}
+
+fn register_command_bar_hits(layout: &CommandBarLayout, hits: &mut HitStack) {
+    hits.add(HitRegion::new(ID_COMMAND_BAR_BG, layout.rect, Sense::CLICK).layer(ZLayer::Popover));
+    hits.add(
+        HitRegion::new(ID_COMMAND_BAR_CLOSE, layout.close_btn, Sense::CLICK)
+            .layer(ZLayer::Popover)
+            .cursor(CursorIcon::Pointer),
+    );
+    hits.add(
+        HitRegion::new(ID_COMMAND_BAR_INPUT, layout.input_rect, Sense::CLICK | Sense::FOCUS)
+            .layer(ZLayer::Popover)
+            .cursor(CursorIcon::Text),
+    );
+    hits.add(
+        HitRegion::new(ID_COMMAND_BAR_SEND, layout.send_btn, Sense::CLICK | Sense::FOCUS)
+            .layer(ZLayer::Popover)
+            .cursor(CursorIcon::Pointer),
+    );
+    for (idx, &r) in layout.quick_actions.iter().enumerate() {
+        hits.add(
+            HitRegion::new(
+                ID_COMMAND_BAR_ACTION_BASE.child(idx as u64),
+                r,
+                Sense::CLICK | Sense::HOVER,
+            )
+            .layer(ZLayer::Popover)
+            .cursor(CursorIcon::Pointer),
+        );
+    }
+}
+
+fn paint_command_bar(
+    ctx: &mut PaintCtx<'_>,
+    layout: &CommandBarLayout,
+    vm: &StudioViewModel,
+    input: &InputState,
+    opaque_over_glass: bool,
+) {
+    let pal = ctx.palette;
+    let opts = FloatGlassOptions {
+        radius: radius::FLOAT,
+        opaque_over_glass,
+        reduce_transparency: ctx.reduce_transparency,
+        ..FloatGlassOptions::default()
+    };
+    draw_float_glass(layout.rect, opts, pal, ctx.craft, ctx.cmds);
+
+    let pad = 14.0;
+    ctx.text.draw_label(
+        "Loom 助手命令栏",
+        &type_scale::LABEL_13,
+        Rect::new(layout.rect.x + pad, layout.rect.y + 10.0, 220.0, 20.0),
+        TextAlign::Start,
+        pal.ink,
+        ctx.cmds,
+    );
+    ctx.text.draw_label(
+        "Ctrl+K / F1 · Esc 关闭",
+        &type_scale::CAPTION_10,
+        Rect::new(
+            layout.close_btn.x - 148.0,
+            layout.rect.y + 10.0,
+            140.0,
+            20.0,
+        ),
+        TextAlign::End,
+        pal.muted,
+        ctx.cmds,
+    );
+    let close_hov = input.hovered() == Some(ID_COMMAND_BAR_CLOSE);
+    draw_icon(
+        Icon::Close,
+        layout.close_btn.inflate(-4.0),
+        if close_hov { pal.ink } else { pal.muted },
+        ctx.cmds,
+    );
+
+    draw_well(layout.input_rect, radius::CONTROL, Some(pal.well), pal, ctx.cmds);
+    let input_focused = input.focus() == Some(ID_COMMAND_BAR_INPUT);
+    if input_focused {
+        ctx.cmds.push(Command::Outline {
+            rect: layout.input_rect,
+            radius: radius::CONTROL,
+            width: 1.5,
+            color: pal.select,
+        });
+    }
+    let prompt_empty = vm.assistant_prompt.is_empty();
+    let prompt_display = if prompt_empty {
+        "输入混音平衡、和弦分析、效果链或冻结检查指令..."
+    } else {
+        vm.assistant_prompt.as_str()
+    };
+    ctx.text.draw_label(
+        prompt_display,
+        &type_scale::BODY_12,
+        layout.input_rect.inflate_xy(-10.0, 0.0),
+        TextAlign::Start,
+        if prompt_empty { pal.muted } else { pal.ink },
+        ctx.cmds,
+    );
+    draw_pill_button(
+        ctx,
+        layout.send_btn,
+        Some("执行"),
+        None,
+        PillVariant::Primary,
+        WidgetState::from_input(ID_COMMAND_BAR_SEND, input),
+    );
+
+    for (idx, &(lbl, _)) in ASSISTANT_QUICK_PROMPTS.iter().enumerate() {
+        draw_pill_button(
+            ctx,
+            layout.quick_actions[idx],
+            Some(lbl),
+            None,
+            PillVariant::Neutral,
+            WidgetState::from_input(ID_COMMAND_BAR_ACTION_BASE.child(idx as u64), input),
+        );
+    }
+
+    if let Some(rr) = layout.response_rect {
+        draw_well(rr, radius::CONTROL, Some(pal.well), pal, ctx.cmds);
+        ctx.cmds.push(Command::PushClip(rr));
+        let shaped = ctx.text.shape_wrapped(
+            &vm.assistant_response,
+            &type_scale::BODY_12,
+            (rr.width - 16.0).max(40.0),
+        );
+        ctx.text.draw(
+            &shaped,
+            Point::new(rr.x + 8.0, rr.y + 8.0),
+            pal.ink,
+            ctx.cmds,
+        );
+        ctx.cmds.push(Command::PopClip);
     }
 }
 

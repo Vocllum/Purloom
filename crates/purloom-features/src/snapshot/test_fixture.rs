@@ -376,6 +376,7 @@ pub(crate) fn test_fixture_vm() -> StudioViewModel {
         loop_enabled: true,
         metronome: false,
         automation_arm: false,
+        auto_write_mode: crate::topbar::TopBarAutoMode::Read,
         follow_playhead: true,
         groove_pct: 54,
         bpm: 120.0,

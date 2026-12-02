@@ -29,8 +29,8 @@ pub(crate) fn draw_badge_pill(ctx: &mut PaintCtx<'_>, rect: Rect, label: &str, t
         rect,
         radii: [radius::CHIP; 4],
         fill: tint.with_alpha(fill_a),
-        border_width: 1.0,
-        border_color: tint.with_alpha(0.55),
+        border_width: 0.0,
+        border_color: Color::TRANSPARENT,
     });
     let fg = tint.mix(pal.ink, if ctx.theme.is_dark() { 0.42 } else { 0.28 });
     ctx.text.draw_label(
@@ -421,19 +421,33 @@ pub(crate) fn paint_lower_sections(
         };
         let is_sel = vm.selected_device_id == dev_id;
         let hov = input.hovered() == Some(ID_DEVICE_ROW_BASE.child(dev_id));
-        ctx.cmds.push(Command::RoundedRect {
-            rect: row,
-            radii: [radius::CONTROL; 4],
-            fill: if is_sel {
-                pal.raised
-            } else if hov {
-                pal.sheet_3
-            } else {
-                pal.sheet_2
-            },
-            border_width: if is_sel { 1.25 } else { 1.0 },
-            border_color: if is_sel { pal.select } else { pal.line },
-        });
+        if is_sel || hov {
+            ctx.cmds.push(Command::RoundedRect {
+                rect: row,
+                radii: [radius::CONTROL; 4],
+                fill: if is_sel {
+                    pal.select.with_alpha(0.14)
+                } else {
+                    pal.sheet_2
+                },
+                border_width: 0.0,
+                border_color: Color::TRANSPARENT,
+            });
+        }
+        if is_sel {
+            ctx.cmds.push(Command::Rect {
+                rect: Rect::new(row.x + 2.0, row.y + 5.0, 2.5, (row.height - 10.0).max(4.0)),
+                radius: 1.25,
+                color: pal.select,
+            });
+        } else {
+            ctx.cmds.push(Command::Line {
+                from: Point::new(row.x + 4.0, row.bottom()),
+                to: Point::new(row.right() - 4.0, row.bottom()),
+                width: 1.0,
+                color: pal.line.with_alpha(0.42),
+            });
+        }
         ctx.text.draw_label(
             d_name,
             &type_scale::LABEL_12,
@@ -473,13 +487,22 @@ pub(crate) fn paint_lower_sections(
     for (i, &(sid, knob_r)) in layout.send_knobs.iter().enumerate() {
         if let Some(s) = vm.sends.get(i) {
             let row = Rect::new(rect.x + pad, knob_r.y - 2.0, inner_w, 26.0);
-            ctx.cmds.push(Command::RoundedRect {
-                rect: row,
-                radii: [radius::CONTROL; 4],
-                fill: pal.sheet_2,
-                border_width: 1.0,
-                border_color: pal.line,
-            });
+            if input.hovered() == Some(ID_SEND_KNOB_BASE.child(sid)) {
+                ctx.cmds.push(Command::RoundedRect {
+                    rect: row,
+                    radii: [radius::CONTROL; 4],
+                    fill: pal.sheet_2,
+                    border_width: 0.0,
+                    border_color: Color::TRANSPARENT,
+                });
+            } else {
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(row.x + 4.0, row.bottom()),
+                    to: Point::new(row.right() - 4.0, row.bottom()),
+                    width: 1.0,
+                    color: pal.line.with_alpha(0.42),
+                });
+            }
             ctx.text.draw_label(
                 &s.name,
                 &type_scale::LABEL_12,

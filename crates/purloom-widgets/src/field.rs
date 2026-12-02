@@ -7,7 +7,7 @@ use purloom_ui_core::{radius, type_scale, ClipHue, Palette, TextAlign, ThemeId};
 use crate::button::draw_checkbox;
 use crate::icons::{draw_icon, Icon};
 use crate::sheet::{draw_float_glass, draw_well, FloatGlassOptions};
-use crate::{emit_focus_ring, press_rect, split_inline_pair, PaintCtx, WidgetState};
+use crate::{emit_e1_box, emit_focus_ring, press_rect, split_inline_pair, PaintCtx, WidgetState};
 
 /// Converts vertical pointer scrub distance (`dy_px`, dragging up is negative -> increases)
 /// into a stepped delta, with 0.1× precision when Shift is held.
@@ -90,6 +90,8 @@ pub fn draw_select_chip(ctx: &mut PaintCtx<'_>, rect: Rect, value: &str, state: 
     let alpha_mul = if state.disabled { 0.45 } else { 1.0 };
     let fill = if (state.hovered || pressed) && !state.disabled {
         pal.sheet_3
+    } else if state.active && !state.disabled {
+        pal.raised
     } else {
         pal.well
     };
@@ -101,26 +103,31 @@ pub fn draw_select_chip(ctx: &mut PaintCtx<'_>, rect: Rect, value: &str, state: 
             border_width: 0.0,
             border_color: Color::TRANSPARENT,
         });
-        ctx.cmds.push(Command::Outline {
-            rect: draw_r,
-            radius: r,
-            width: 1.0,
-            color: pal.line.with_alpha(0.65 * alpha_mul),
-        });
+    } else if state.active {
+        emit_e1_box(
+            ctx,
+            draw_r,
+            r,
+            fill,
+            pal.line_strong,
+            1.0,
+            pressed,
+            !pressed,
+        );
     } else {
         draw_well(draw_r, r, Some(fill), pal, ctx.cmds);
+        if pressed {
+            ctx.cmds.push(Command::InnerShadow {
+                rect: draw_r,
+                radius: r,
+                blur: 2.0,
+                spread: 0.0,
+                offset: Point::new(0.0, 1.0),
+                color: pal.shade,
+            });
+        }
     }
-    if pressed {
-        ctx.cmds.push(Command::InnerShadow {
-            rect: draw_r,
-            radius: r,
-            blur: 2.0,
-            spread: 0.0,
-            offset: Point::new(0.0, 1.0),
-            color: pal.shade,
-        });
-    }
-    if state.focused || state.active {
+    if state.focused {
         ctx.cmds.push(Command::Outline {
             rect: draw_r,
             radius: r,

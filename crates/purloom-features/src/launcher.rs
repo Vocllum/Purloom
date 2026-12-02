@@ -12,7 +12,8 @@ use purloom_ui_core::{
     InputState, Sense, TextAlign, WidgetId, ZLayer,
 };
 use purloom_widgets::{
-    draw_icon, draw_pill_button, draw_select_chip, Icon, PaintCtx, PillVariant, WidgetState,
+    draw_icon, draw_pill_button, draw_select_chip, draw_sheet, Icon, PaintCtx, PillVariant,
+    WidgetState,
 };
 
 use crate::snapshot::{StudioViewModel, TrackKindVm, TrackVm};
@@ -905,25 +906,23 @@ pub fn paint_launcher(
         return;
     }
     let pal = ctx.palette;
-    ctx.cmds.push(Command::PushClip(layout.rect));
-    ctx.cmds.push(Command::Rect {
+    draw_sheet(
+        layout.rect,
+        radius::SHEET,
+        Some(pal.canvas),
+        pal,
+        ctx.craft,
+        ctx.cmds,
+    );
+    ctx.cmds.push(Command::PushRoundedClip {
         rect: layout.rect,
-        radius: 0.0,
-        color: pal.canvas,
+        radius: radius::SHEET,
     });
 
     paint_toolbar(ctx, layout, panel, input);
     paint_scene_headers(ctx, layout, panel, input);
     paint_grid_and_rows(ctx, layout, vm, panel, input);
     paint_bottom_bars(ctx, layout, panel);
-
-    // Crisp right divider separating Launcher from Arranger timeline.
-    ctx.cmds.push(Command::Line {
-        from: Point::new(layout.rect.right() - 0.5, layout.rect.y),
-        to: Point::new(layout.rect.right() - 0.5, layout.rect.bottom()),
-        width: 1.0,
-        color: pal.line_strong,
-    });
     ctx.cmds.push(Command::PopClip);
 }
 
@@ -962,11 +961,7 @@ fn paint_toolbar(
             layout.follow_action_btn,
             Some(&fa_lbl),
             None,
-            if fa.enabled {
-                PillVariant::Tinted(pal.select)
-            } else {
-                PillVariant::Neutral
-            },
+            PillVariant::Neutral,
             WidgetState::from_input(ID_LAUNCHER_FOLLOW_ACTION, input).active(fa.enabled),
         );
     }
@@ -1447,7 +1442,7 @@ fn paint_track_arbitration_controls(
         let prs = input.is_pressed(wid);
         let lit = ts.overridden || ts.pending_return;
         let (bg, bd, fg) = if ts.pending_return {
-            (pal.select.with_alpha(0.24), pal.select, pal.select)
+            (pal.playhead.with_alpha(0.32), pal.playhead, pal.playhead)
         } else if lit {
             (pal.playhead.with_alpha(0.22), pal.playhead, pal.playhead)
         } else if hov || prs {

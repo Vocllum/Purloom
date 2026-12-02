@@ -5,37 +5,13 @@ use purloom_ui_core::{LeftTab, RightTab, WidgetId, WorkspaceMsg};
 use crate::device_dock;
 use crate::footer;
 use crate::inspector;
-use crate::shell::{ActivePopover, V2Workbench};
-use crate::sidebar;
-use crate::snapshot::{
-    format_hybrid_input_label, split_hybrid_input_labels, BrowserCategory, ControlPhase,
-    HistogramTargetKind, TrackKindVm, V2Action, ViewMode,
+use crate::shell::{
+    ActivePopover, V2Workbench, ASSISTANT_QUICK_PROMPTS, ID_COMMAND_BAR_ACTION_BASE,
+    ID_COMMAND_BAR_BG, ID_COMMAND_BAR_CLOSE, ID_COMMAND_BAR_SEND,
 };
+use crate::sidebar;
+use crate::snapshot::{BrowserCategory, ControlPhase, HistogramTargetKind, V2Action, ViewMode};
 use crate::topbar;
-
-use super::{cycle_str, SNAP_DIVISIONS};
-
-const INPUT_OPTIONS: &[&str] = &[
-    "立体声输入 1–2",
-    "单声道输入 1",
-    "全部 MIDI · 通道 1",
-    "全部 MIDI",
-    "无输入",
-];
-
-const HYBRID_MIDI_OPTIONS: &[&str] = &[
-    "全部 MIDI · 通道 1",
-    "全部 MIDI",
-    "MIDI 通道 2",
-    "无输入",
-];
-
-const HYBRID_AUDIO_OPTIONS: &[&str] = &[
-    "立体声输入 1–2",
-    "立体声输入 3–4",
-    "单声道输入 1",
-    "无输入",
-];
 
 impl V2Workbench {
     pub(super) fn handle_chrome_click(
@@ -86,13 +62,33 @@ impl V2Workbench {
         } else if id == topbar::ID_METRONOME {
             self.vm.metronome = !self.vm.metronome;
             actions.push(V2Action::ToggleMetronome);
-        } else if id == topbar::ID_AUTOMATION || id == inspector::ID_INSP_AUTO_MODE {
-            self.vm.automation_arm = !self.vm.automation_arm;
+        } else if id == topbar::ID_AUTOMATION {
+            let next = !self.vm.automation_arm;
+            self.vm.automation_arm = next;
+            self.vm.auto_write_mode = if next {
+                if self.vm.auto_write_mode == topbar::TopBarAutoMode::Read {
+                    topbar::TopBarAutoMode::Touch
+                } else {
+                    self.vm.auto_write_mode
+                }
+            } else {
+                topbar::TopBarAutoMode::Read
+            };
             actions.push(V2Action::ToggleAutomationArm);
+        } else if id == inspector::ID_INSP_AUTO_MODE {
+            self.popover = if self.popover == ActivePopover::AutoModeMenu {
+                ActivePopover::None
+            } else {
+                ActivePopover::AutoModeMenu
+            };
         } else if id == topbar::ID_CAPTURE_MIDI {
             actions.push(V2Action::CaptureMidi);
         } else if id == topbar::ID_AUTO_MODE {
-            actions.push(V2Action::CycleAutoWriteMode);
+            self.popover = if self.popover == ActivePopover::TopBarAutoModeMenu {
+                ActivePopover::None
+            } else {
+                ActivePopover::TopBarAutoModeMenu
+            };
         } else if id == topbar::ID_FREEZE_TRACK {
             actions.push(V2Action::ToggleFreezeSelectedTrack);
         } else if id == topbar::ID_SETTINGS {
@@ -252,94 +248,41 @@ impl V2Workbench {
                 });
             }
         } else if id == inspector::ID_INSP_QUANTIZE {
-            let next = cycle_str(SNAP_DIVISIONS, &self.vm.snap_label);
-            self.vm.snap_label = next.clone();
-            actions.push(V2Action::SetSnapDivision(next));
+            self.popover = if self.popover == ActivePopover::QuantizeMenu {
+                ActivePopover::None
+            } else {
+                ActivePopover::QuantizeMenu
+            };
         } else if id == inspector::ID_INSP_IO_IN {
-            let tid = self.vm.selected_track_id;
-            if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == tid) {
-                let next = cycle_str(INPUT_OPTIONS, &tr.input_label);
-                tr.input_label = next.clone();
-                actions.push(V2Action::SetTrackInput {
-                    track_id: tid,
-                    input_label: next,
-                });
-            }
+            self.popover = if self.popover == ActivePopover::IoInMenu {
+                ActivePopover::None
+            } else {
+                ActivePopover::IoInMenu
+            };
         } else if id == inspector::ID_INSP_IO_MIDI_IN {
-            let tid = self.vm.selected_track_id;
-            if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == tid) {
-                let (cur_midi, cur_audio) = split_hybrid_input_labels(&tr.input_label);
-                let next_midi = cycle_str(HYBRID_MIDI_OPTIONS, &cur_midi);
-                let combined = format_hybrid_input_label(&next_midi, &cur_audio);
-                tr.input_label = combined.clone();
-                actions.push(V2Action::SetTrackInput {
-                    track_id: tid,
-                    input_label: combined,
-                });
-            }
+            self.popover = if self.popover == ActivePopover::IoMidiInMenu {
+                ActivePopover::None
+            } else {
+                ActivePopover::IoMidiInMenu
+            };
         } else if id == inspector::ID_INSP_IO_AUDIO_IN {
-            let tid = self.vm.selected_track_id;
-            if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == tid) {
-                let (cur_midi, cur_audio) = split_hybrid_input_labels(&tr.input_label);
-                let next_audio = cycle_str(HYBRID_AUDIO_OPTIONS, &cur_audio);
-                let combined = format_hybrid_input_label(&cur_midi, &next_audio);
-                tr.input_label = combined.clone();
-                actions.push(V2Action::SetTrackInput {
-                    track_id: tid,
-                    input_label: combined,
-                });
-            }
+            self.popover = if self.popover == ActivePopover::IoAudioInMenu {
+                ActivePopover::None
+            } else {
+                ActivePopover::IoAudioInMenu
+            };
         } else if id == inspector::ID_INSP_IO_OUT {
-            let tid = self.vm.selected_track_id;
-            let mut opts: Vec<String> = vec![
-                "Master".to_owned(),
-                "输出 1–2".to_owned(),
-                "无输出".to_owned(),
-            ];
-            for g in &self.vm.tracks {
-                if g.kind == TrackKindVm::Group && g.id != tid && !opts.contains(&g.name) {
-                    opts.push(g.name.clone());
-                }
-            }
-            if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == tid) {
-                let idx = opts
-                    .iter()
-                    .position(|s| s == &tr.routing_label)
-                    .unwrap_or(0);
-                let next = opts[(idx + 1) % opts.len()].clone();
-                tr.routing_label = next.clone();
-                actions.push(V2Action::SetTrackOutput {
-                    track_id: tid,
-                    output_label: next,
-                });
-            }
+            self.popover = if self.popover == ActivePopover::IoOutMenu {
+                ActivePopover::None
+            } else {
+                ActivePopover::IoOutMenu
+            };
         } else if id == inspector::ID_INSP_AUTO_TARGET {
-            let tid = self.vm.selected_track_id;
-            if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == tid) {
-                let param = if tr.auto_targets.is_empty() {
-                    if tr.auto_label == "Pan" {
-                        "Volume".to_owned()
-                    } else {
-                        "Pan".to_owned()
-                    }
-                } else {
-                    let idx = tr
-                        .auto_targets
-                        .iter()
-                        .position(|s| s == &tr.auto_label)
-                        .unwrap_or(0);
-                    tr.auto_targets[(idx + 1) % tr.auto_targets.len()].clone()
-                };
-                tr.auto_label = param.clone();
-                tr.auto_open = true;
-                actions.push(V2Action::SelectTrackAutomationTarget {
-                    track_id: tid,
-                    param,
-                });
-            }
-        } else if id == sidebar::ID_TAB_ASSISTANT {
-            self.workspace
-                .update(WorkspaceMsg::SetRightTab(RightTab::Assistant));
+            self.popover = if self.popover == ActivePopover::AutoTargetMenu {
+                ActivePopover::None
+            } else {
+                ActivePopover::AutoTargetMenu
+            };
         } else if id == sidebar::ID_TAB_BROWSER {
             self.workspace
                 .update(WorkspaceMsg::SetRightTab(RightTab::Browser));
@@ -362,13 +305,15 @@ impl V2Workbench {
             self.vm.browser_category = BrowserCategory::Effects;
             self.vm.browser_scroll_y = 0.0;
             actions.push(V2Action::SetBrowserCategory(BrowserCategory::Effects));
-        } else if id == sidebar::ID_ASSISTANT_SEND || id == sidebar::ID_ASSISTANT_APPLY {
+        } else if id == ID_COMMAND_BAR_BG {
+            return true;
+        } else if id == ID_COMMAND_BAR_CLOSE {
+            self.close_command_bar();
+        } else if id == ID_COMMAND_BAR_SEND {
             let prompt = self.vm.assistant_prompt.trim().to_owned();
             if !prompt.is_empty() {
                 actions.push(V2Action::RunAssistantPrompt(prompt));
             }
-        } else if id == sidebar::ID_ASSISTANT_DISMISS {
-            self.vm.assistant_response.clear();
         } else if id == sidebar::ID_PROJ_SAVE {
             actions.push(V2Action::Save);
         } else if id == sidebar::ID_PROJ_EXPORT_WAV {
@@ -409,8 +354,8 @@ impl V2Workbench {
                     return true;
                 }
             }
-            for (i, &(_, prompt)) in sidebar::ASSISTANT_QUICK_PROMPTS.iter().enumerate() {
-                if id == sidebar::ID_ASSISTANT_ACTION_BASE.child(i as u64) {
+            for (i, &(_, prompt)) in ASSISTANT_QUICK_PROMPTS.iter().enumerate() {
+                if id == ID_COMMAND_BAR_ACTION_BASE.child(i as u64) {
                     self.vm.assistant_prompt = prompt.to_owned();
                     actions.push(V2Action::RunAssistantPrompt(prompt.to_owned()));
                     return true;

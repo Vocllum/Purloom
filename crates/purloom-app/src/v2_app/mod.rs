@@ -84,6 +84,7 @@ pub(super) struct UiLocalVmSnapshot {
     arranger_overscroll_tick: f64,
     arranger_scroll_y: f32,
     arr_snap_enabled: bool,
+    auto_write_mode: purloom_features::topbar::TopBarAutoMode,
     mixer_scroll_x: f32,
     mixer_show_inserts: bool,
     mixer_show_sends: bool,
@@ -110,6 +111,7 @@ impl UiLocalVmSnapshot {
             arranger_overscroll_tick: vm.arranger_overscroll_tick,
             arranger_scroll_y: vm.arranger_scroll_y,
             arr_snap_enabled: vm.arr_snap_enabled,
+            auto_write_mode: vm.auto_write_mode,
             mixer_scroll_x: vm.mixer_scroll_x,
             mixer_show_inserts: vm.mixer_show_inserts,
             mixer_show_sends: vm.mixer_show_sends,
@@ -135,6 +137,7 @@ impl UiLocalVmSnapshot {
         vm.arranger_overscroll_tick = self.arranger_overscroll_tick;
         vm.arranger_scroll_y = self.arranger_scroll_y;
         vm.arr_snap_enabled = self.arr_snap_enabled;
+        vm.auto_write_mode = self.auto_write_mode;
         vm.mixer_scroll_x = self.mixer_scroll_x;
         vm.mixer_show_inserts = self.mixer_show_inserts;
         vm.mixer_show_sends = self.mixer_show_sends;

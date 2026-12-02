@@ -22,12 +22,17 @@ use crate::mixer;
 use crate::peek::{self, PeekLayout};
 use crate::piano_roll::{self, PianoRollLayout};
 use crate::shell::{
-    color_picker_swatch_color, ActivePopover, V2Workbench, ADD_DEVICE_MENU_ITEMS,
-    ENGINE_BUFFER_SIZES, ENGINE_SAMPLE_RATES, ID_COLOR_APPLY_TRACK, ID_COLOR_DEFAULT,
-    ID_COLOR_SWATCH_BASE, ID_MENU_ITEM_BASE, ID_PEEK_XFADE_LEN, ID_POPOVER_BG, THEME_MENU_ITEMS,
+    color_picker_swatch_color, inspector_auto_targets, inspector_output_options, ActivePopover,
+    V2Workbench, ADD_DEVICE_MENU_ITEMS, ENGINE_BUFFER_SIZES, ENGINE_SAMPLE_RATES,
+    HYBRID_AUDIO_OPTIONS, HYBRID_MIDI_OPTIONS, ID_COLOR_APPLY_TRACK, ID_COLOR_DEFAULT,
+    ID_COLOR_SWATCH_BASE, ID_MENU_ITEM_BASE, ID_PEEK_XFADE_LEN, ID_POPOVER_BG, INPUT_OPTIONS,
+    INSP_AUTO_MODE_OPTIONS, THEME_MENU_ITEMS, TOPBAR_AUTO_MODE_OPTIONS,
 };
 use crate::shell::dispatch::format_param_readout;
-use crate::snapshot::{ControlPhase, CrossfadeCurve, DeviceParamVm, TrackKindVm, V2Action, ViewMode};
+use crate::snapshot::{
+    format_hybrid_input_label, split_hybrid_input_labels, ControlPhase, CrossfadeCurve,
+    DeviceParamVm, TrackKindVm, V2Action, ViewMode,
+};
 use crate::topbar;
 
 // Seam constants for `shell.rs` overlay / hit / paint integration.
@@ -2377,6 +2382,141 @@ impl V2Workbench {
                             device_id: dev_id,
                             preset_name,
                         });
+                        return true;
+                    }
+                }
+            }
+            ActivePopover::QuantizeMenu => {
+                for (idx, &div) in super::SNAP_DIVISIONS.iter().enumerate() {
+                    if id == ID_MENU_ITEM_BASE.child(idx as u64) {
+                        self.popover = ActivePopover::None;
+                        self.vm.snap_label = div.to_owned();
+                        actions.push(V2Action::SetSnapDivision(div.to_owned()));
+                        return true;
+                    }
+                }
+            }
+            ActivePopover::IoInMenu => {
+                let tid = self.vm.selected_track_id;
+                for (idx, &opt) in INPUT_OPTIONS.iter().enumerate() {
+                    if id == ID_MENU_ITEM_BASE.child(idx as u64) {
+                        self.popover = ActivePopover::None;
+                        if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == tid) {
+                            tr.input_label = opt.to_owned();
+                        }
+                        actions.push(V2Action::SetTrackInput {
+                            track_id: tid,
+                            input_label: opt.to_owned(),
+                        });
+                        return true;
+                    }
+                }
+            }
+            ActivePopover::IoMidiInMenu => {
+                let tid = self.vm.selected_track_id;
+                for (idx, &opt) in HYBRID_MIDI_OPTIONS.iter().enumerate() {
+                    if id == ID_MENU_ITEM_BASE.child(idx as u64) {
+                        self.popover = ActivePopover::None;
+                        if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == tid) {
+                            let (_, cur_audio) = split_hybrid_input_labels(&tr.input_label);
+                            let combined = format_hybrid_input_label(opt, &cur_audio);
+                            tr.input_label = combined.clone();
+                            actions.push(V2Action::SetTrackInput {
+                                track_id: tid,
+                                input_label: combined,
+                            });
+                        }
+                        return true;
+                    }
+                }
+            }
+            ActivePopover::IoAudioInMenu => {
+                let tid = self.vm.selected_track_id;
+                for (idx, &opt) in HYBRID_AUDIO_OPTIONS.iter().enumerate() {
+                    if id == ID_MENU_ITEM_BASE.child(idx as u64) {
+                        self.popover = ActivePopover::None;
+                        if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == tid) {
+                            let (cur_midi, _) = split_hybrid_input_labels(&tr.input_label);
+                            let combined = format_hybrid_input_label(&cur_midi, opt);
+                            tr.input_label = combined.clone();
+                            actions.push(V2Action::SetTrackInput {
+                                track_id: tid,
+                                input_label: combined,
+                            });
+                        }
+                        return true;
+                    }
+                }
+            }
+            ActivePopover::IoOutMenu => {
+                let tid = self.vm.selected_track_id;
+                let opts = inspector_output_options(&self.vm);
+                for (idx, opt) in opts.into_iter().enumerate() {
+                    if id == ID_MENU_ITEM_BASE.child(idx as u64) {
+                        self.popover = ActivePopover::None;
+                        if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == tid) {
+                            tr.routing_label = opt.clone();
+                        }
+                        actions.push(V2Action::SetTrackOutput {
+                            track_id: tid,
+                            output_label: opt,
+                        });
+                        return true;
+                    }
+                }
+            }
+            ActivePopover::AutoTargetMenu => {
+                let tid = self.vm.selected_track_id;
+                let targets = inspector_auto_targets(&self.vm);
+                for (idx, param) in targets.into_iter().enumerate() {
+                    if id == ID_MENU_ITEM_BASE.child(idx as u64) {
+                        self.popover = ActivePopover::None;
+                        if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == tid) {
+                            tr.auto_label = param.clone();
+                            tr.auto_open = true;
+                        }
+                        actions.push(V2Action::SelectTrackAutomationTarget {
+                            track_id: tid,
+                            param,
+                        });
+                        return true;
+                    }
+                }
+            }
+            ActivePopover::AutoModeMenu => {
+                for (idx, &(_, _, armed)) in INSP_AUTO_MODE_OPTIONS.iter().enumerate() {
+                    if id == ID_MENU_ITEM_BASE.child(idx as u64) {
+                        self.popover = ActivePopover::None;
+                        if !armed {
+                            if self.vm.automation_arm
+                                || self.vm.auto_write_mode != topbar::TopBarAutoMode::Read
+                            {
+                                self.vm.automation_arm = false;
+                                self.vm.auto_write_mode = topbar::TopBarAutoMode::Read;
+                                actions.push(V2Action::SetAutoWriteMode(
+                                    topbar::TopBarAutoMode::Read,
+                                ));
+                            }
+                        } else if !self.vm.automation_arm
+                            || self.vm.auto_write_mode == topbar::TopBarAutoMode::Read
+                        {
+                            self.vm.automation_arm = true;
+                            self.vm.auto_write_mode = topbar::TopBarAutoMode::Touch;
+                            actions.push(V2Action::SetAutoWriteMode(
+                                topbar::TopBarAutoMode::Touch,
+                            ));
+                        }
+                        return true;
+                    }
+                }
+            }
+            ActivePopover::TopBarAutoModeMenu => {
+                for (idx, &(mode, _, _)) in TOPBAR_AUTO_MODE_OPTIONS.iter().enumerate() {
+                    if id == ID_MENU_ITEM_BASE.child(idx as u64) {
+                        self.popover = ActivePopover::None;
+                        self.vm.auto_write_mode = mode;
+                        self.vm.automation_arm = mode != topbar::TopBarAutoMode::Read;
+                        actions.push(V2Action::SetAutoWriteMode(mode));
                         return true;
                     }
                 }

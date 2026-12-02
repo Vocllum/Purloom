@@ -1186,3 +1186,43 @@ fn disabled_controls_ignore_hover_press_and_dim_uniformly() {
         }
     }
 }
+
+#[test]
+fn select_chip_active_without_focus_does_not_emit_selection_blue_outline() {
+    let mut text = TextEngine::bundled_only();
+    for theme in ThemeId::ALL {
+        let craft = ThemeCraft::for_theme(theme);
+        let pal = theme.palette();
+        let mut cmds = Vec::new();
+        let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+        draw_select_chip(
+            &mut ctx,
+            Rect::new(0.0, 0.0, 64.0, 22.0),
+            "1/16",
+            WidgetState::NORMAL.active(true),
+        );
+        assert!(
+            !cmds.iter().any(|c| matches!(
+                c,
+                Command::Outline { color, .. } if *color == pal.select
+            )),
+            "active unfocused select_chip in {theme:?} must not emit pal.select outline"
+        );
+
+        let mut focused_cmds = Vec::new();
+        let mut ctx_f = PaintCtx::new(theme, &craft, &mut text, &mut focused_cmds);
+        draw_select_chip(
+            &mut ctx_f,
+            Rect::new(0.0, 0.0, 64.0, 22.0),
+            "1/16",
+            WidgetState::NORMAL.focused(true),
+        );
+        assert!(
+            focused_cmds.iter().any(|c| matches!(
+                c,
+                Command::Outline { color, .. } if *color == pal.select
+            )),
+            "focused select_chip in {theme:?} should emit pal.select focus outline"
+        );
+    }
+}

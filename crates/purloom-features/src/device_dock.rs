@@ -1512,9 +1512,17 @@ pub fn paint_dock_full(
     let pal = ctx.palette;
     draw_sheet(rect, radius::SHEET, None, pal, ctx.craft, ctx.cmds);
     if ws.layout_edit_mode {
-        draw_layout_edit_outline(rect.inflate(-3.0), radius::SHEET, pal, ctx.cmds);
+        draw_layout_edit_outline(
+            rect.inflate(-3.0),
+            (radius::SHEET - 2.0).max(0.0),
+            pal,
+            ctx.cmds,
+        );
     }
-    ctx.cmds.push(Command::PushClip(rect));
+    ctx.cmds.push(Command::PushRoundedClip {
+        rect,
+        radius: radius::SHEET,
+    });
 
     // D12 Dynamic Empty Bottom Dock: compact 30px quiet prompt strip when no devices/clip selected
     if rect.height <= 36.0 {
@@ -1670,8 +1678,8 @@ pub fn paint_dock_full(
                 layout.mod_header_btn,
                 Some(&lbl),
                 None,
-                if mod_state.mapping_slot.is_some() || any_expanded {
-                    PillVariant::Tinted(pal.select)
+                if mod_state.mapping_slot.is_some() {
+                    PillVariant::Tinted(pal.playhead)
                 } else {
                     PillVariant::Neutral
                 },
@@ -1789,11 +1797,11 @@ fn paint_card_mod_toggle(
     let active_mods = mod_state.slots_for_device(dev.id).count();
     let has_activity = active_mods > 0 || mod_state.device_has_mod_activity(dev);
     let fill = if expanded {
-        pal.select.with_alpha(0.22)
+        pal.playhead.with_alpha(0.22)
     } else if hovered {
         pal.sheet_3
     } else if has_activity {
-        pal.select.with_alpha(0.12)
+        pal.playhead.with_alpha(0.12)
     } else {
         pal.sheet_2
     };
@@ -1801,11 +1809,11 @@ fn paint_card_mod_toggle(
         rect: r,
         radii: [radius::CHIP; 4],
         fill,
-        border_width: 1.0,
+        border_width: if expanded || has_activity { 1.0 } else { 0.0 },
         border_color: if expanded || has_activity {
-            pal.select.with_alpha(0.65)
+            pal.playhead.with_alpha(0.60)
         } else {
-            pal.line
+            Color::TRANSPARENT
         },
     });
     if active_mods > 0 {
@@ -1815,15 +1823,17 @@ fn paint_card_mod_toggle(
             &type_scale::CAPTION_10,
             r,
             TextAlign::Center,
-            if expanded { pal.ink } else { pal.select },
+            if expanded { pal.ink } else { pal.playhead },
             ctx.cmds,
         );
     } else {
         draw_icon(
             Icon::Automation,
             r.inflate(-3.0),
-            if expanded || hovered || has_activity {
-                pal.select
+            if expanded || has_activity {
+                pal.playhead
+            } else if hovered {
+                pal.ink
             } else {
                 pal.muted
             },
@@ -1883,7 +1893,7 @@ fn paint_mod_strip(
             rect: slot_l.chip_rect,
             radii: [radius::CHIP; 4],
             fill: if is_mapping {
-                pal.select.with_alpha(0.22)
+                pal.playhead.with_alpha(0.22)
             } else if is_selected {
                 pal.raised
             } else if chip_hov {
@@ -1891,13 +1901,13 @@ fn paint_mod_strip(
             } else {
                 pal.sheet_2
             },
-            border_width: if is_mapping || is_selected { 1.25 } else { 1.0 },
+            border_width: if is_mapping || is_selected { 1.25 } else { 0.0 },
             border_color: if is_mapping {
-                pal.select
+                pal.playhead
             } else if is_selected {
-                pal.line_strong
+                pal.select
             } else {
-                pal.line
+                Color::TRANSPARENT
             },
         });
 
@@ -1908,7 +1918,7 @@ fn paint_mod_strip(
         ctx.cmds.push(Command::Circle {
             center: Point::new(dot_x, dot_y),
             radius: dot_r,
-            color: if is_mapping { pal.select } else { track_color },
+            color: if is_mapping { pal.playhead } else { track_color },
         });
 
         // Slot name
@@ -1940,9 +1950,9 @@ fn paint_mod_strip(
                 rect: slot_l.depth_rect,
                 radii: [3.0; 4],
                 fill: if depth_hov {
-                    pal.select.with_alpha(0.24)
+                    pal.playhead.with_alpha(0.24)
                 } else {
-                    pal.select.with_alpha(0.12)
+                    pal.playhead.with_alpha(0.12)
                 },
                 border_width: 0.0,
                 border_color: Color::TRANSPARENT,
@@ -1952,7 +1962,7 @@ fn paint_mod_strip(
                 &type_scale::CAPTION_10,
                 slot_l.depth_rect,
                 TextAlign::Center,
-                pal.select,
+                pal.playhead,
                 ctx.cmds,
             );
         }
@@ -1964,14 +1974,14 @@ fn paint_mod_strip(
             rect: slot_l.map_btn,
             radii: [3.0; 4],
             fill: if is_mapping {
-                pal.select
+                pal.playhead
             } else if map_hov {
-                pal.select.with_alpha(0.20)
+                pal.playhead.with_alpha(0.20)
             } else {
                 pal.sheet
             },
             border_width: 0.75,
-            border_color: if is_mapping { pal.select } else { pal.line },
+            border_color: if is_mapping { pal.playhead } else { pal.line },
         });
         ctx.text.draw_label(
             "→",
@@ -2264,11 +2274,7 @@ fn paint_clip_dock_editor(
             clip_ed.env_link_btn,
             Some(if extras.envelope_linked { "包络 关联" } else { "包络 独立" }),
             Some(Icon::Link),
-            if extras.envelope_linked {
-                PillVariant::Tinted(pal.select)
-            } else {
-                PillVariant::Neutral
-            },
+            PillVariant::Neutral,
             WidgetState::from_input(ID_CLIP_DOCK_ENV_LINK, input).active(extras.envelope_linked),
         );
     }

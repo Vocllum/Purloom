@@ -744,11 +744,7 @@ fn paint_toolbar(
             layout.scale_rect,
             Some(&scale_txt),
             None,
-            if vm.pr_scale_lock {
-                PillVariant::Tinted(pal.select)
-            } else {
-                PillVariant::Neutral
-            },
+            PillVariant::Neutral,
             WidgetState::from_input(ID_PR_SCALE, input).active(vm.pr_scale_lock),
         );
     }
@@ -772,7 +768,7 @@ fn paint_toolbar(
             Some(lbl),
             None,
             if active {
-                PillVariant::Tinted(pal.select)
+                PillVariant::Neutral
             } else {
                 PillVariant::Ghost
             },

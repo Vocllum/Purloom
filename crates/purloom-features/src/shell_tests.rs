@@ -16,7 +16,7 @@ use purloom_widgets::OscWave;
 use crate::arranger;
 use crate::comping;
 use crate::device_dock::{self, parallel_chain_row_rects, parallel_columns};
-use crate::footer;
+use crate::footer::{self, FOOTER_H};
 use crate::inspector;
 use crate::mixer;
 use crate::piano_roll;
@@ -681,7 +681,7 @@ fn device_rack_and_browser_search_emit_actions() {
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
     // AddDevice popover -> pick purloom.reverb
-    let insp_r = Rect::new(8.0, TOPBAR_H + 8.0, wb.workspace.left_width, 900.0 - TOPBAR_H - 32.0 - 16.0);
+    let insp_r = Rect::new(8.0, TOPBAR_H + 8.0, wb.workspace.left_width, 900.0 - TOPBAR_H - FOOTER_H - 16.0);
     let insp_l = inspector::layout_inspector(insp_r, &wb.vm);
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(insp_l.add_device.center()));
     let rev_idx = ADD_DEVICE_MENU_ITEMS
@@ -700,7 +700,7 @@ fn device_rack_and_browser_search_emit_actions() {
     let right_w = wb.workspace.right_width;
     let dock_r = Rect::new(
         8.0 + left_w + 8.0,
-        900.0 - 32.0 - wb.workspace.bottom_height,
+        900.0 - FOOTER_H - 8.0 - wb.workspace.bottom_height,
         1440.0 - 16.0 - 16.0 - left_w - right_w,
         wb.workspace.bottom_height,
     );
@@ -876,7 +876,7 @@ fn device_dock_eight_generic_devices_never_overflow_at_1280() {
         let left_w = wb.workspace.left_width.min(1280.0 * 0.28);
         let right_w = wb.workspace.right_width.min(1280.0 * 0.28);
         let mid_w = 1280.0 - 16.0 - 16.0 - left_w - right_w;
-        let dock_r = Rect::new(8.0 + left_w + 8.0, 720.0 - 32.0 - bottom_h, mid_w, bottom_h);
+        let dock_r = Rect::new(8.0 + left_w + 8.0, 720.0 - FOOTER_H - 8.0 - bottom_h, mid_w, bottom_h);
         let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
         assert_eq!(dock_l.cards.len(), 8);
 
@@ -930,7 +930,7 @@ fn set_view_mode_clears_add_track_popover_and_arranger_toolbar_disjoint_at_1280(
         8.0 + left_w + 8.0,
         TOPBAR_H + 8.0,
         1280.0 - 16.0 - 16.0 - left_w - right_w,
-        720.0 - TOPBAR_H - 32.0 - 16.0 - wb.workspace.bottom_height - 8.0,
+        720.0 - TOPBAR_H - FOOTER_H - 16.0 - wb.workspace.bottom_height - 8.0,
     );
     let arr_l = arranger::layout_arranger(center_r, &wb.vm);
 
@@ -1052,7 +1052,7 @@ fn parallel_rack_narrow_chains_5_6_8_never_panic_or_overflow_at_1280() {
             let left_w = wb.workspace.left_width.min(w as f32 * 0.28);
             let right_w = wb.workspace.right_width.min(w as f32 * 0.28);
             let mid_w = w as f32 - 16.0 - 16.0 - left_w - right_w;
-            let dock_r = Rect::new(8.0 + left_w + 8.0, h as f32 - 32.0 - bottom_h, mid_w, bottom_h);
+            let dock_r = Rect::new(8.0 + left_w + 8.0, h as f32 - FOOTER_H - 8.0 - bottom_h, mid_w, bottom_h);
             let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
             assert_eq!(dock_l.cards.len(), dev_count);
 
@@ -1780,4 +1780,230 @@ fn mixer_fader_grab_offset_mpe_lanes_comp_swipe_and_toast_wiring() {
         .center();
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(toast_pt));
     assert!(wb.active_toast().is_none());
+}
+
+#[test]
+fn wave1_desk_gutter_explicit_popovers_and_transient_command_bar() {
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    wb.workspace.reduced_motion = true;
+    let _ = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &[]);
+
+    // 1. Paper-on-desk 8px gutter + 48px topbar + 28px footer
+    let win = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+    let regions = crate::shell::compute_shell_regions_default(win, &wb.workspace);
+    assert!((regions.topbar.height - 48.0).abs() < 0.01);
+    assert!((regions.footer.height - 28.0).abs() < 0.01);
+    let left = regions.left.expect("left inspector");
+    let right = regions.right.expect("right sidebar");
+    let bottom = regions.bottom.expect("bottom dock");
+    assert!((left.x - 8.0).abs() < 0.01);
+    assert!((left.y - (48.0 + 8.0)).abs() < 0.01);
+    assert!((regions.center.x - (left.right() + 8.0)).abs() < 0.01);
+    assert!((right.x - (regions.center.right() + 8.0)).abs() < 0.01);
+    assert!((right.right() - (1920.0 - 8.0)).abs() < 0.01);
+    assert!((bottom.y - (regions.center.bottom() + 8.0)).abs() < 0.01);
+    assert!((bottom.bottom() - (1080.0 - 28.0 - 8.0)).abs() < 0.01);
+
+    // 2. Explicit Inspector Quantize popover (no blind cycling)
+    let q_r = wb.hits.get(inspector::ID_INSP_QUANTIZE).expect("quantize hit").rect;
+    let _ = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &click_at(q_r.center()));
+    assert_eq!(wb.popover, ActivePopover::QuantizeMenu);
+    let item1 = wb.hits.get(ID_MENU_ITEM_BASE.child(1)).expect("1/8 item").rect;
+    let out_q = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &click_at(item1.center()));
+    assert_eq!(wb.popover, ActivePopover::None);
+    assert_eq!(wb.vm.snap_label, "1/8");
+    assert!(out_q.actions.contains(&V2Action::SetSnapDivision("1/8".into())));
+
+    // 3. Explicit Topbar AutoMode popover
+    let am_r = wb.hits.get(topbar::ID_AUTO_MODE).expect("auto_mode hit").rect;
+    let _ = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &click_at(am_r.center()));
+    assert_eq!(wb.popover, ActivePopover::TopBarAutoModeMenu);
+    let latch_r = wb.hits.get(ID_MENU_ITEM_BASE.child(2)).expect("Latch item").rect;
+    let out_am = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &click_at(latch_r.center()));
+    assert_eq!(wb.popover, ActivePopover::None);
+    assert!(out_am
+        .actions
+        .contains(&V2Action::SetAutoWriteMode(topbar::TopBarAutoMode::Latch)));
+
+    // 4. D28 transient Ctrl+K / F1 AI Command Bar overlay
+    let ctrl_k = [InputEvent::Key {
+        key: Key::Char('k'),
+        mods: Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    }];
+    let _ = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &ctrl_k);
+    assert!(wb.command_bar_open);
+    let send_r = wb
+        .hits
+        .get(crate::shell::ID_COMMAND_BAR_ACTION_BASE.child(0))
+        .expect("quick action hit")
+        .rect;
+    let out_cmd = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &click_at(send_r.center()));
+    assert!(out_cmd
+        .actions
+        .iter()
+        .any(|a| matches!(a, V2Action::RunAssistantPrompt(_))));
+    let _ = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &key_ev(Key::Escape, Modifiers::default()));
+    assert!(!wb.command_bar_open);
+
+    let _ = wb.frame(
+        1920,
+        1080,
+        1.0,
+        1.0 / 60.0,
+        &key_ev(Key::F1, Modifiers::default()),
+    );
+    assert!(wb.command_bar_open);
+    let _ = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &click_at(Point::new(12.0, 12.0)));
+    assert!(!wb.command_bar_open);
+}
+
+#[test]
+fn command_bar_multiline_response_resizes_and_clips_inside_response_rect() {
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    wb.workspace.reduced_motion = true;
+    wb.command_bar_open = true;
+    wb.vm.assistant_response = (1..=8)
+        .map(|i| format!("Line {i}: 混音动态与频率检查结果，主总线峰值 -1.2 dBTP，响度 -14.0 LUFS。"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let win = Rect::new(0.0, 0.0, 1280.0, 800.0);
+    let cb_l = super::layout_command_bar(win, &wb.vm, &mut wb.text);
+    let rr = cb_l.response_rect.expect("response_rect");
+    assert!(
+        rr.bottom() <= cb_l.rect.bottom() && cb_l.rect.bottom() <= win.bottom(),
+        "command bar layout must stay inside viewport: cb={:?} rr={rr:?}",
+        cb_l.rect
+    );
+
+    let out = wb.frame(1280, 800, 1.0, 1.0 / 60.0, &[]);
+    let flat = out.frame.flatten(out.playhead_color);
+    let mut push_clip_count = 0usize;
+    let mut active_clip: Option<Rect> = None;
+    let mut saw_resp_clip = false;
+    for cmd in flat.commands() {
+        match cmd {
+            purloom_gfx::Command::PushClip(r) => {
+                active_clip = Some(*r);
+                if (r.x - rr.x).abs() < 1.0
+                    && (r.y - rr.y).abs() < 1.0
+                    && (r.width - rr.width).abs() < 1.0
+                    && (r.height - rr.height).abs() < 1.0
+                {
+                    saw_resp_clip = true;
+                    push_clip_count += 1;
+                }
+            }
+            purloom_gfx::Command::PopClip => {
+                active_clip = None;
+            }
+            purloom_gfx::Command::Mask { x, y, mask, .. } => {
+                if let Some(c) = active_clip {
+                    if (c.x - rr.x).abs() < 1.0 && (c.y - rr.y).abs() < 1.0 {
+                        let m_top = *y as f32;
+                        let m_bottom = m_top + mask.height() as f32;
+                        let m_left = *x as f32;
+                        let m_right = m_left + mask.width() as f32;
+                        assert!(
+                            m_left >= rr.x - 1.0
+                                && m_right <= rr.right() + 1.0
+                                && m_top >= rr.y - 1.0
+                                && m_bottom <= rr.bottom() + 1.0,
+                            "CommandBar glyph mask ({m_left},{m_top}..{m_right},{m_bottom}) escaped {rr:?}"
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_resp_clip && push_clip_count >= 1, "response_rect must be wrapped in PushClip(rr)");
+}
+
+#[test]
+fn topbar_and_inspector_auto_mode_sync_without_clobbering_auto_source_or_truncating() {
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    wb.workspace.reduced_motion = true;
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+
+    let orig_sources: Vec<String> = wb.vm.tracks.iter().map(|t| t.auto_source.clone()).collect();
+
+    // Open TopBarAutoModeMenu and check no CJK subtitle is truncated
+    let am_r = wb.hits.get(topbar::ID_AUTO_MODE).expect("auto_mode hit").rect;
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(am_r.center()));
+    assert_eq!(wb.popover, ActivePopover::TopBarAutoModeMenu);
+    let top_l = topbar::layout_topbar(Rect::new(0.0, 0.0, 1440.0, TOPBAR_H));
+    let pop_l = super::layout_active_popover(
+        wb.popover,
+        Rect::new(0.0, 0.0, 1440.0, 900.0),
+        &top_l,
+        &footer::layout_footer(Rect::new(0.0, 872.0, 1440.0, 28.0), false),
+        &None,
+        &None,
+        &None,
+        &wb.vm,
+        &wb.workspace,
+    )
+    .expect("TopBarAutoModeMenu layout");
+    for (ir, lbl, sub, _) in &pop_l.items {
+        let avail = ir.width - 16.0;
+        let sub_w = wb.text.measure(sub, &type_scale::CAPTION_10).0.ceil() + 8.0;
+        let text_w = (avail - sub_w.min(avail * 0.65)).max(avail * 0.32);
+        let lbl_shaped = wb.text.shape_line(lbl, &type_scale::LABEL_12, Some(text_w));
+        assert!(!lbl_shaped.truncated, "TopBarAutoModeMenu label '{lbl}' truncated");
+        let sub_shaped = wb
+            .text
+            .shape_line(sub, &type_scale::CAPTION_10, Some((avail - text_w).max(0.0)));
+        assert!(!sub_shaped.truncated, "TopBarAutoModeMenu subtitle '{sub}' truncated");
+    }
+
+    // Hover hint for topbar.auto_mode reflects menu interaction
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &[InputEvent::PointerMove {
+            pos: am_r.center(),
+            time: 0.0,
+        }],
+    );
+    let hint = wb
+        .workspace
+        .hover_hint
+        .as_deref()
+        .expect("auto_mode hover hint");
+    assert!(hint.contains("Click Open Menu"), "expected menu hint, got {hint}");
+
+    // Selecting Latch does NOT overwrite tr.auto_source
+    let latch_r = wb.hits.get(ID_MENU_ITEM_BASE.child(2)).expect("Latch item").rect;
+    let out_latch = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(latch_r.center()));
+    assert!(out_latch
+        .actions
+        .contains(&V2Action::SetAutoWriteMode(topbar::TopBarAutoMode::Latch)));
+    let after_sources: Vec<String> = wb.vm.tracks.iter().map(|t| t.auto_source.clone()).collect();
+    assert_eq!(after_sources, orig_sources, "TopBarAutoModeMenu must not clobber track auto_source");
+    assert_eq!(topbar::TopBarAutoMode::from_vm(&wb.vm), topbar::TopBarAutoMode::Latch);
+
+    // Inspector AutoModeMenu "只读" syncs SetAutoWriteMode(Read), "锁存" when Read syncs SetAutoWriteMode(Touch)
+    let insp_am = wb.hits.get(inspector::ID_INSP_AUTO_MODE).expect("insp auto_mode").rect;
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(insp_am.center()));
+    assert_eq!(wb.popover, ActivePopover::AutoModeMenu);
+    let read_r = wb.hits.get(ID_MENU_ITEM_BASE.child(0)).expect("Read only item").rect;
+    let out_read = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(read_r.center()));
+    assert!(out_read
+        .actions
+        .contains(&V2Action::SetAutoWriteMode(topbar::TopBarAutoMode::Read)));
+    assert_eq!(topbar::TopBarAutoMode::from_vm(&wb.vm), topbar::TopBarAutoMode::Read);
+
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(insp_am.center()));
+    let arm_r = wb.hits.get(ID_MENU_ITEM_BASE.child(1)).expect("Write armed item").rect;
+    let out_arm = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(arm_r.center()));
+    assert!(out_arm
+        .actions
+        .contains(&V2Action::SetAutoWriteMode(topbar::TopBarAutoMode::Touch)));
+    assert_eq!(topbar::TopBarAutoMode::from_vm(&wb.vm), topbar::TopBarAutoMode::Touch);
 }

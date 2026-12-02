@@ -31,6 +31,7 @@ pub enum Key {
     Up,
     Down,
     Delete,
+    F1,
     Char(char),
 }
 

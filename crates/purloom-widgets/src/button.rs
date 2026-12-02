@@ -260,8 +260,8 @@ pub fn draw_segmented_control(
         rect,
         radii: [outer_r; 4],
         fill: pal.sheet_2,
-        border_width: 1.0,
-        border_color: pal.line.with_alpha(0.75),
+        border_width: 0.0,
+        border_color: Color::TRANSPARENT,
     });
 
     let pad = 2.0;

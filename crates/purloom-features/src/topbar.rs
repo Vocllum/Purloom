@@ -1,21 +1,20 @@
-//! Industrial 2-row 70px DAW Top Bar built with `taffy` (`28px` Row 1 title/menu/telemetry bar +
-//! `42px` Row 2 transport, recessed `I1Well` LCD readout, automation/groove controls, and stereo
-//! master peak/clip-latch meter).
+//! 48px single-row desk Top Bar built directly over the workspace desk:
+//! - Left: Menu, Purloom mark, project title + save status, undo/redo/save, export
+//! - Center: Transport, recessed 32px `I1Well` LCD readout, loop pill, metronome
+//! - Right: Automation arm/mode, groove, borderless `I1Well` master meter, theme menu, settings, window controls
 
 use purloom_gfx::{Command, Point, Rect};
 use purloom_ui_core::{
-    radius, space, sty, type_scale, CursorIcon, HitRegion, HitStack, InputState, LayoutTree,
-    Sense, TextAlign, WidgetId, Workspace, ZLayer,
+    radius, space, type_scale, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign,
+    WidgetId, Workspace, ZLayer,
 };
 use purloom_widgets::{
-    draw_icon, draw_pill_button, draw_seam, draw_transport_button, draw_well, Icon, PaintCtx,
-    PillVariant, TransportKind, WidgetState,
+    draw_pill_button, draw_transport_button, draw_well, Icon, PaintCtx, PillVariant, TransportKind,
+    WidgetState,
 };
 
 use crate::snapshot::StudioViewModel;
 
-pub const TITLEBAR_H: f32 = space::TITLEBAR_H;
-pub const TRANSPORT_H: f32 = space::TRANSPORT_H;
 pub const TOPBAR_H: f32 = space::TOPBAR_H;
 
 pub const ID_MENU: WidgetId = WidgetId::named("topbar.menu");
@@ -73,6 +72,12 @@ impl TopBarAutoMode {
     }
 
     pub fn from_vm(vm: &StudioViewModel) -> Self {
+        if !vm.automation_arm {
+            return Self::Read;
+        }
+        if vm.auto_write_mode != Self::Read {
+            return vm.auto_write_mode;
+        }
         for tr in &vm.tracks {
             let src = tr.auto_source.trim();
             if src.eq_ignore_ascii_case("Write") || src.ends_with("Write") {
@@ -85,11 +90,7 @@ impl TopBarAutoMode {
                 return Self::Touch;
             }
         }
-        if vm.automation_arm {
-            Self::Touch
-        } else {
-            Self::Read
-        }
+        Self::Touch
     }
 }
 
@@ -103,11 +104,9 @@ pub fn is_selected_track_frozen(vm: &StudioViewModel) -> bool {
 /// Computed layout rects for same-frame hit testing and painting.
 #[derive(Clone, Copy, Debug)]
 pub struct TopBarLayout {
-    pub row1: Rect,
-    pub row2: Rect,
+    pub bar: Rect,
     pub menu: Rect,
     pub brand: Rect,
-    pub menu_bar: Rect,
     pub title: Rect,
     pub save_dot: Point,
     pub save_text: Rect,
@@ -130,8 +129,6 @@ pub struct TopBarLayout {
     pub groove: Rect,
     pub freeze_track: Rect,
     pub master_meter: Rect,
-    pub studio_chip: Rect,
-    pub link_chip: Rect,
     pub settings: Rect,
     pub preset_btn: Rect,
     pub theme_menu_btn: Rect,
@@ -141,120 +138,230 @@ pub struct TopBarLayout {
 }
 
 pub fn layout_topbar(rect: Rect) -> TopBarLayout {
-    let mut tree = LayoutTree::new();
-    let r1_h = TITLEBAR_H.min(rect.height * 0.44);
-    let row1_n = tree.leaf(sty::basis(r1_h)).expect("row1");
-    let row2_n = tree.leaf(sty::grow()).expect("row2");
-    let root = tree
-        .node(sty::column(), &[row1_n, row2_n])
-        .expect("topbar_root");
-    let _ = tree.compute(root, rect);
-    let row1 = tree.rect(row1_n);
-    let row2 = tree.rect(row2_n);
+    let cy = rect.center().y;
+    let btn_h = 26.0_f32.min(rect.height - 10.0).max(20.0);
+    let y_btn = cy - btn_h * 0.5;
+    let well_h = 32.0_f32.min(rect.height - 8.0).max(24.0);
+    let y_well = cy - well_h * 0.5;
 
-    // ---- Row 1 (28px): Menu + App mark + Desktop menu | Centered plain title | DSP + Settings + Theme + Caption ----
-    let r1_cy = row1.center().y;
-    let r1_btn_h = (row1.height - 6.0).clamp(18.0, 22.0);
-    let r1_btn_y = r1_cy - r1_btn_h * 0.5;
+    let w = rect.width;
+    let compact_right = w < 1260.0;
+    let compact_center = w < 1140.0;
+    let outer_gap = if compact_center { 8.0 } else { 10.0 };
 
-    let mut lx = row1.x + 8.0;
-    let menu = Rect::new(lx, r1_btn_y, 24.0, r1_btn_h);
-    lx = menu.right() + 6.0;
-    let brand = Rect::new(lx, row1.y, 58.0, row1.height);
-    lx = brand.right() + 8.0;
-
-    // Right cluster on Row 1
-    let mut rx = row1.right() - 6.0;
-    let win_close = Rect::new(rx - 26.0, r1_btn_y, 26.0, r1_btn_h);
+    // Right cluster
+    let mut rx = rect.right() - 8.0;
+    let win_close = Rect::new(rx - 24.0, y_btn, 24.0, btn_h);
     rx = win_close.x - 2.0;
-    let win_max = Rect::new(rx - 26.0, r1_btn_y, 26.0, r1_btn_h);
+    let win_max = Rect::new(rx - 24.0, y_btn, 24.0, btn_h);
     rx = win_max.x - 2.0;
-    let win_min = Rect::new(rx - 26.0, r1_btn_y, 26.0, r1_btn_h);
-    rx = win_min.x - 8.0;
-    let preset_btn = Rect::new(rx - 96.0, r1_btn_y, 96.0, r1_btn_h);
-    let theme_menu_btn = Rect::new(preset_btn.right() - 22.0, r1_btn_y, 22.0, r1_btn_h);
-    rx = preset_btn.x - 4.0;
-    let settings = Rect::new(rx - 24.0, r1_btn_y, 24.0, r1_btn_h);
-    rx = settings.x - 6.0;
-    let link_chip = Rect::new(rx - 74.0, r1_btn_y, 74.0, r1_btn_h);
-    rx = link_chip.x - 4.0;
-    let studio_chip = Rect::new(rx - 80.0, r1_btn_y, 80.0, r1_btn_h);
+    let win_min = Rect::new(rx - 24.0, y_btn, 24.0, btn_h);
+    rx = win_min.x - if compact_center { 7.0 } else { 9.0 };
+    let settings = Rect::new(rx - 24.0, y_btn, 24.0, btn_h);
+    rx = settings.x - 4.0;
+    let preset_w = if compact_right { 76.0 } else { 88.0 };
+    let theme_menu_w = if compact_right { 20.0 } else { 22.0 };
+    let preset_btn = Rect::new(rx - preset_w, y_btn, preset_w, btn_h);
+    let theme_menu_btn = Rect::new(preset_btn.right() - theme_menu_w, y_btn, theme_menu_w, btn_h);
+    rx = preset_btn.x - if compact_right { 6.0 } else { 8.0 };
 
-    // Centered plain project title + dirty status dot
-    let title_block_w = 216.0_f32.min((studio_chip.x - lx - 16.0).max(80.0));
-    let title_block_x = (row1.center().x - title_block_w * 0.5)
-        .max(lx + 4.0)
-        .min((studio_chip.x - title_block_w - 8.0).max(lx + 4.0));
-    let title_w = (title_block_w - 58.0).max(60.0);
-    let title = Rect::new(title_block_x, row1.y, title_w, row1.height);
-    let save_dot = Point::new(title.right() + 6.0, r1_cy);
-    let save_text = Rect::new(title.right() + 13.0, row1.y, 44.0, row1.height);
+    let master_meter = if w >= 1140.0 {
+        let r = Rect::new(rx - 64.0, cy - 11.0, 64.0, 22.0);
+        rx = r.x - 6.0;
+        r
+    } else if w >= 1080.0 {
+        let r = Rect::new(rx - 44.0, cy - 11.0, 44.0, 22.0);
+        rx = r.x - 6.0;
+        r
+    } else {
+        Rect::ZERO
+    };
 
-    let menu_bar_w = (title.x - lx - 12.0).max(0.0);
-    let menu_bar = Rect::new(lx, row1.y, menu_bar_w, row1.height);
+    let groove = if w >= 1260.0 {
+        let r = Rect::new(rx - 76.0, y_btn, 76.0, btn_h);
+        rx = r.x - 4.0;
+        r
+    } else {
+        Rect::ZERO
+    };
 
-    // ---- Row 2 (42px): Zone A Undo/Redo/Save/Export | Zone B Transport + I1Well LCD + Loop/Metro | Zone C Auto + Groove + Master Peak ----
-    let r2_cy = row2.center().y;
-    let btn_h = 26.0_f32.min(row2.height - 8.0).max(20.0);
-    let y_btn = r2_cy - btn_h * 0.5;
-    let well_h = 30.0_f32.min(row2.height - 6.0).max(22.0);
-    let y_well = r2_cy - well_h * 0.5;
+    let auto_mode = if w >= 760.0 {
+        let r = Rect::new(rx - 52.0, y_btn, 52.0, btn_h);
+        rx = r.x - 4.0;
+        r
+    } else {
+        Rect::ZERO
+    };
 
-    // Zone A (Left)
-    let mut ax = row2.x + 10.0;
-    let undo = Rect::new(ax, y_btn, 26.0, btn_h);
-    ax = undo.right() + 2.0;
-    let redo = Rect::new(ax, y_btn, 26.0, btn_h);
-    ax = redo.right() + 4.0;
-    let save = Rect::new(ax, y_btn, 26.0, btn_h);
-    ax = save.right() + 6.0;
-    let export = Rect::new(ax, y_btn, 62.0, btn_h);
+    let automation = if w >= 720.0 {
+        let r = Rect::new(rx - 24.0, y_btn, 24.0, btn_h);
+        rx = r.x;
+        r
+    } else {
+        Rect::ZERO
+    };
+    let right_min = rx.min(settings.x);
 
-    // Zone C (Right): Master Peak + Groove + Auto Mode + Auto Arm
-    let mut zx = row2.right() - 10.0;
-    let master_meter = Rect::new(zx - 78.0, r2_cy - 10.0, 78.0, 20.0);
-    zx = master_meter.x - 10.0;
-    let groove = Rect::new(zx - 72.0, y_btn, 72.0, btn_h);
-    zx = groove.x - 6.0;
-    let auto_mode = Rect::new(zx - 58.0, y_btn, 58.0, btn_h);
-    zx = auto_mode.x - 4.0;
-    let automation = Rect::new(zx - 26.0, y_btn, 26.0, btn_h);
+    // Left fixed prefix
+    let mut lx = rect.x + 8.0;
+    let menu = Rect::new(lx, y_btn, 24.0, btn_h);
+    lx = menu.right() + 4.0;
+    let brand_w = if w >= 420.0 { 64.0 } else { 0.0 };
+    let brand = if brand_w > 0.0 {
+        let r = Rect::new(lx, rect.y, brand_w, rect.height);
+        lx = r.right() + 6.0;
+        r
+    } else {
+        Rect::ZERO
+    };
 
-    // Zone B (Centered between Zone A and Zone C)
-    let transport_w = 26.0 + 2.0 + 26.0 + 3.0 + 36.0 + 3.0 + 26.0 + 4.0 + 26.0;
-    let lcd_w = 108.0 + 1.0 + 116.0;
-    let loop_metro_w = 68.0 + 4.0 + 26.0;
-    let zone_b_w = transport_w + 10.0 + lcd_w + 10.0 + loop_metro_w;
-    let min_bx = export.right() + 12.0;
-    let max_bx = (automation.x - zone_b_w - 12.0).max(min_bx);
-    let mut bx = (row2.center().x - zone_b_w * 0.5).clamp(min_bx, max_bx);
+    // Center cluster
+    let show_rewind = w >= 780.0;
+    let show_capture_midi = w >= 1140.0;
+    let show_loop_metro = w >= 820.0;
+    let pos_w = if compact_center { 84.0 } else { 92.0 };
+    let bpm_w = if compact_center { 100.0 } else { 104.0 };
+    let loop_w = if compact_center { 58.0 } else { 64.0 };
+    let gap_c = if compact_center { 6.0 } else { 8.0 };
 
-    let rewind = Rect::new(bx, y_btn, 26.0, btn_h);
-    bx = rewind.right() + 2.0;
-    let stop = Rect::new(bx, y_btn, 26.0, btn_h);
+    let transport_w = (if show_rewind { 24.0 + 2.0 } else { 0.0 })
+        + 24.0
+        + 3.0
+        + 34.0
+        + 3.0
+        + 24.0
+        + (if show_capture_midi { 4.0 + 24.0 } else { 0.0 });
+    let lcd_w = pos_w + 1.0 + bpm_w;
+    let loop_metro_w = if show_loop_metro {
+        gap_c + loop_w + 4.0 + 24.0
+    } else {
+        0.0
+    };
+    let zone_b_w = transport_w + gap_c + lcd_w + loop_metro_w;
+
+    let show_save_text = w >= 1440.0;
+    let show_title = w >= 1020.0;
+    let export_w = if compact_center { 24.0 } else { 58.0 };
+    let show_history_tools = w >= 660.0;
+    let show_save_export = w >= 600.0;
+    let left_tools_w = if show_history_tools && show_save_export {
+        24.0 + 2.0 + 24.0 + 2.0 + 24.0 + 4.0 + export_w
+    } else if show_save_export {
+        24.0 + 4.0 + export_w
+    } else {
+        0.0
+    };
+    let save_area_w = if show_save_text {
+        58.0
+    } else if show_title {
+        16.0
+    } else {
+        10.0
+    };
+    let title_gap_after = if show_title { 6.0 } else { 2.0 };
+    let min_title_w = if w >= 1260.0 {
+        64.0
+    } else if show_title {
+        48.0
+    } else {
+        0.0
+    };
+    let tools_outer = if left_tools_w > 0.0 { outer_gap } else { 0.0 };
+    let min_bx = lx + min_title_w + save_area_w + title_gap_after + left_tools_w + tools_outer;
+    let max_bx = (right_min - zone_b_w - outer_gap).max(lx);
+    let mut bx = (rect.center().x - zone_b_w * 0.5).clamp(min_bx.min(max_bx), max_bx);
+
+    let title_avail = (bx - tools_outer - lx).max(0.0);
+    let title_w = if show_title {
+        (title_avail - left_tools_w - save_area_w - title_gap_after).clamp(min_title_w, 260.0)
+    } else {
+        0.0
+    };
+    let title = if title_w > 0.0 {
+        Rect::new(lx, rect.y, title_w, rect.height)
+    } else {
+        Rect::ZERO
+    };
+    let title_right = if title_w > 0.0 { title.right() } else { lx };
+    let save_dot = Point::new(title_right + if show_title { 8.0 } else { 3.0 }, cy);
+    let save_text = if show_save_text && title_w > 0.0 {
+        Rect::new(title_right + 14.0, rect.y, 42.0, rect.height)
+    } else {
+        Rect::ZERO
+    };
+
+    let mut ax = title_right + save_area_w + title_gap_after;
+    let tools_limit = bx - tools_outer;
+    let (undo, redo) = if show_history_tools && ax + 50.0 <= tools_limit + 0.01 {
+        let u = Rect::new(ax, y_btn, 24.0, btn_h);
+        ax = u.right() + 2.0;
+        let r = Rect::new(ax, y_btn, 24.0, btn_h);
+        ax = r.right() + 2.0;
+        (u, r)
+    } else {
+        (Rect::ZERO, Rect::ZERO)
+    };
+    let (save, export) = if show_save_export && ax + 24.0 + 4.0 + export_w <= tools_limit + 0.01 {
+        let s = Rect::new(ax, y_btn, 24.0, btn_h);
+        ax = s.right() + 4.0;
+        let e = Rect::new(ax, y_btn, export_w, btn_h);
+        (s, e)
+    } else {
+        (Rect::ZERO, Rect::ZERO)
+    };
+
+    let rewind = if show_rewind {
+        let r = Rect::new(bx, y_btn, 24.0, btn_h);
+        bx = r.right() + 2.0;
+        r
+    } else {
+        Rect::ZERO
+    };
+    let stop = Rect::new(bx, y_btn, 24.0, btn_h);
     bx = stop.right() + 3.0;
-    let play = Rect::new(bx, r2_cy - 14.0, 36.0, 28.0);
+    let play = Rect::new(bx, cy - 14.0, 34.0, 28.0);
     bx = play.right() + 3.0;
-    let record = Rect::new(bx, y_btn, 26.0, btn_h);
-    bx = record.right() + 4.0;
-    let capture_midi = Rect::new(bx, y_btn, 26.0, btn_h);
-    bx = capture_midi.right() + 10.0;
+    let record = Rect::new(bx, y_btn, 24.0, btn_h);
+    bx = record.right();
+    let capture_midi = if show_capture_midi {
+        let r = Rect::new(bx + 4.0, y_btn, 24.0, btn_h);
+        bx = r.right();
+        r
+    } else {
+        Rect::ZERO
+    };
+    bx += gap_c;
 
-    let lcd_well = Rect::new(bx, y_well, lcd_w, well_h);
-    let pos_field = Rect::new(lcd_well.x, lcd_well.y, 108.0, lcd_well.height);
-    let bpm_field = Rect::new(pos_field.right() + 1.0, lcd_well.y, 116.0, lcd_well.height);
-    bx = lcd_well.right() + 10.0;
+    let lcd_well = if bx + lcd_w <= right_min + 0.01 {
+        Rect::new(bx, y_well, lcd_w, well_h)
+    } else {
+        Rect::ZERO
+    };
+    let pos_field = if !lcd_well.is_empty() {
+        Rect::new(lcd_well.x, lcd_well.y, pos_w, lcd_well.height)
+    } else {
+        Rect::ZERO
+    };
+    let bpm_field = if !lcd_well.is_empty() {
+        Rect::new(pos_field.right() + 1.0, lcd_well.y, bpm_w, lcd_well.height)
+    } else {
+        Rect::ZERO
+    };
+    bx = lcd_well.right() + gap_c;
 
-    let loop_pill = Rect::new(bx, y_btn, 68.0, btn_h);
-    bx = loop_pill.right() + 4.0;
-    let metronome = Rect::new(bx, y_btn, 26.0, btn_h);
+    let (loop_pill, metronome) = if show_loop_metro && !lcd_well.is_empty() {
+        let lp = Rect::new(bx, y_btn, loop_w, btn_h);
+        bx = lp.right() + 4.0;
+        let mt = Rect::new(bx, y_btn, 24.0, btn_h);
+        (lp, mt)
+    } else {
+        (Rect::ZERO, Rect::ZERO)
+    };
 
     TopBarLayout {
-        row1,
-        row2,
+        bar: rect,
         menu,
         brand,
-        menu_bar,
         title,
         save_dot,
         save_text,
@@ -277,8 +384,6 @@ pub fn layout_topbar(rect: Rect) -> TopBarLayout {
         groove,
         freeze_track: Rect::ZERO,
         master_meter,
-        studio_chip,
-        link_chip,
         settings,
         preset_btn,
         theme_menu_btn,
@@ -289,64 +394,76 @@ pub fn layout_topbar(rect: Rect) -> TopBarLayout {
 }
 
 pub fn register_topbar_hits(layout: &TopBarLayout, hits: &mut HitStack) {
-    let btn = |id: WidgetId, r: Rect| {
-        HitRegion::new(id, r, Sense::CLICK | Sense::FOCUS)
-            .layer(ZLayer::Base)
-            .cursor(CursorIcon::Pointer)
+    let add_btn = |hits: &mut HitStack, id: WidgetId, r: Rect| {
+        if !r.is_empty() {
+            hits.add(
+                HitRegion::new(id, r, Sense::CLICK | Sense::FOCUS)
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Pointer),
+            );
+        }
     };
-    hits.add(btn(ID_MENU, layout.menu));
-    hits.add(btn(ID_UNDO, layout.undo));
-    hits.add(btn(ID_REDO, layout.redo));
-    hits.add(btn(ID_SAVE, layout.save));
-    hits.add(btn(ID_EXPORT, layout.export));
-    hits.add(btn(ID_REWIND, layout.rewind));
-    hits.add(btn(ID_STOP, layout.stop));
-    hits.add(btn(ID_PLAY, layout.play));
-    hits.add(btn(ID_RECORD, layout.record));
-    hits.add(btn(ID_CAPTURE_MIDI, layout.capture_midi));
-    hits.add(
-        HitRegion::new(
-            ID_POS_FIELD,
-            layout.pos_field,
-            Sense::CLICK | Sense::DRAG | Sense::FOCUS,
-        )
-        .layer(ZLayer::Base)
-        .cursor(CursorIcon::ResizeNs),
-    );
-    hits.add(
-        HitRegion::new(
-            ID_BPM_FIELD,
-            layout.bpm_field,
-            Sense::CLICK | Sense::DRAG | Sense::FOCUS,
-        )
-        .layer(ZLayer::Base)
-        .cursor(CursorIcon::ResizeNs),
-    );
-    hits.add(btn(ID_LOOP, layout.loop_pill));
-    hits.add(btn(ID_METRONOME, layout.metronome));
-    hits.add(btn(ID_AUTOMATION, layout.automation));
-    hits.add(btn(ID_AUTO_MODE, layout.auto_mode));
-    hits.add(
-        HitRegion::new(
-            ID_GROOVE,
-            layout.groove,
-            Sense::CLICK | Sense::DRAG | Sense::SCROLL | Sense::FOCUS,
-        )
-        .layer(ZLayer::Base)
-        .cursor(CursorIcon::ResizeNs),
-    );
-    hits.add(btn(ID_SETTINGS, layout.settings));
-    let preset_cycle_rect = Rect::new(
-        layout.preset_btn.x,
-        layout.preset_btn.y,
-        (layout.preset_btn.width - layout.theme_menu_btn.width).max(1.0),
-        layout.preset_btn.height,
-    );
-    hits.add(btn(ID_LAYOUT_PRESET, preset_cycle_rect));
-    hits.add(btn(ID_THEME_MENU_BTN, layout.theme_menu_btn));
-    hits.add(btn(ID_WIN_MIN, layout.win_min));
-    hits.add(btn(ID_WIN_MAX, layout.win_max));
-    hits.add(btn(ID_WIN_CLOSE, layout.win_close));
+    add_btn(hits, ID_MENU, layout.menu);
+    add_btn(hits, ID_UNDO, layout.undo);
+    add_btn(hits, ID_REDO, layout.redo);
+    add_btn(hits, ID_SAVE, layout.save);
+    add_btn(hits, ID_EXPORT, layout.export);
+    add_btn(hits, ID_REWIND, layout.rewind);
+    add_btn(hits, ID_STOP, layout.stop);
+    add_btn(hits, ID_PLAY, layout.play);
+    add_btn(hits, ID_RECORD, layout.record);
+    add_btn(hits, ID_CAPTURE_MIDI, layout.capture_midi);
+    if !layout.pos_field.is_empty() {
+        hits.add(
+            HitRegion::new(
+                ID_POS_FIELD,
+                layout.pos_field,
+                Sense::CLICK | Sense::DRAG | Sense::FOCUS,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::ResizeNs),
+        );
+    }
+    if !layout.bpm_field.is_empty() {
+        hits.add(
+            HitRegion::new(
+                ID_BPM_FIELD,
+                layout.bpm_field,
+                Sense::CLICK | Sense::DRAG | Sense::FOCUS,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::ResizeNs),
+        );
+    }
+    add_btn(hits, ID_LOOP, layout.loop_pill);
+    add_btn(hits, ID_METRONOME, layout.metronome);
+    add_btn(hits, ID_AUTOMATION, layout.automation);
+    add_btn(hits, ID_AUTO_MODE, layout.auto_mode);
+    if !layout.groove.is_empty() {
+        hits.add(
+            HitRegion::new(
+                ID_GROOVE,
+                layout.groove,
+                Sense::CLICK | Sense::DRAG | Sense::SCROLL | Sense::FOCUS,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::ResizeNs),
+        );
+    }
+    add_btn(hits, ID_SETTINGS, layout.settings);
+    if !layout.preset_btn.is_empty() {
+        let preset_cycle_rect = Rect::new(
+            layout.preset_btn.x,
+            layout.preset_btn.y,
+            (layout.preset_btn.width - layout.theme_menu_btn.width).max(1.0),
+            layout.preset_btn.height,
+        );
+        add_btn(hits, ID_LAYOUT_PRESET, preset_cycle_rect);
+    }
+    add_btn(hits, ID_THEME_MENU_BTN, layout.theme_menu_btn);
+    add_btn(hits, ID_WIN_MIN, layout.win_min);
+    add_btn(hits, ID_WIN_MAX, layout.win_max);
+    add_btn(hits, ID_WIN_CLOSE, layout.win_close);
 }
 
 pub fn paint_topbar(
@@ -372,33 +489,7 @@ pub fn paint_topbar_with_auto_mode(
 ) {
     let pal = ctx.palette;
 
-    // Row 1 flat desk surface + 1px bottom seam
-    ctx.cmds.push(Command::Rect {
-        rect: layout.row1,
-        radius: 0.0,
-        color: pal.desk,
-    });
-    draw_seam(
-        Point::new(layout.row1.x, layout.row1.bottom() - 0.5),
-        Point::new(layout.row1.right(), layout.row1.bottom() - 0.5),
-        pal,
-        ctx.cmds,
-    );
-
-    // Row 2 flat sheet surface + 1px bottom seam separating topbar from workspace monoplate
-    ctx.cmds.push(Command::Rect {
-        rect: layout.row2,
-        radius: 0.0,
-        color: pal.sheet,
-    });
-    draw_seam(
-        Point::new(layout.row2.x, layout.row2.bottom() - 0.5),
-        Point::new(layout.row2.right(), layout.row2.bottom() - 0.5),
-        pal,
-        ctx.cmds,
-    );
-
-    // ---- Row 1: Menu + Brand + Quiet Menu Strip + Plain UI Title + Telemetry + Theme + Caption ----
+    // Left: Menu + Brand + Project title + Save status + Undo/Redo/Save/Export
     draw_pill_button(
         ctx,
         layout.menu,
@@ -407,132 +498,49 @@ pub fn paint_topbar_with_auto_mode(
         PillVariant::Ghost,
         WidgetState::from_input(ID_MENU, input),
     );
-    let brand_style = type_scale::LABEL_13.with_weight(700).with_size(14.0);
-    ctx.text.draw_label(
-        "Purloom",
-        &brand_style,
-        layout.brand,
-        TextAlign::Start,
-        pal.ink,
-        ctx.cmds,
-    );
-
-    // Quiet desktop menu labels when space permits
-    if layout.menu_bar.width >= 160.0 {
-        const MENUS: &[&str] = &["文件", "编辑", "视图", "轨道", "片段", "设备", "传输", "窗口", "帮助"];
-        let mut mx = layout.menu_bar.x;
-        for &item in MENUS {
-            let w = ctx.text.measure(item, &type_scale::SMALL_10_5).0 + 12.0;
-            if mx + w > layout.menu_bar.right() {
-                break;
-            }
-            ctx.text.draw_label(
-                item,
-                &type_scale::SMALL_10_5,
-                Rect::new(mx, layout.menu_bar.y, w, layout.menu_bar.height),
-                TextAlign::Center,
-                pal.sub,
-                ctx.cmds,
-            );
-            mx += w;
-        }
+    if !layout.brand.is_empty() {
+        let brand_style = type_scale::LABEL_13.with_weight(700).with_size(14.0);
+        ctx.text.draw_label(
+            "Purloom",
+            &brand_style,
+            layout.brand,
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
+        );
     }
 
-    // Centered project title in crisp non-italic UI typography (never CJK italic serif)
-    ctx.text.draw_label(
-        &vm.project_title,
-        &type_scale::LABEL_13,
-        layout.title,
-        TextAlign::Center,
-        pal.ink,
-        ctx.cmds,
-    );
+    if !layout.title.is_empty() {
+        let title_style = if vm.project_title.is_ascii() {
+            &type_scale::TITLE_15
+        } else {
+            &type_scale::LABEL_13
+        };
+        ctx.text.draw_label(
+            &vm.project_title,
+            title_style,
+            layout.title,
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
+        );
+    }
     ctx.cmds.push(Command::Circle {
         center: layout.save_dot,
         radius: 2.5,
         color: if vm.is_dirty { pal.playhead } else { pal.run },
     });
-    ctx.text.draw_label(
-        &vm.save_status,
-        &type_scale::SMALL_10_5,
-        layout.save_text,
-        TextAlign::Start,
-        pal.muted,
-        ctx.cmds,
-    );
+    if !layout.save_text.is_empty() {
+        ctx.text.draw_label(
+            &vm.save_status,
+            &type_scale::SMALL_10_5,
+            layout.save_text,
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+    }
 
-    // Row 1 right telemetry chips (quiet monochrome chrome)
-    let audio_ready = vm.buffer_frames.is_some() || vm.audio_summary.active;
-    let (audio_lbl, audio_dot) = if audio_ready {
-        ("音频就绪", Some(pal.run))
-    } else {
-        ("音频离线", Some(pal.muted))
-    };
-    draw_status_chip(ctx, layout.studio_chip, Icon::Remote, audio_lbl, audio_dot);
-    let buf_lbl = if let Some(bf) = vm.buffer_frames {
-        format!("{bf} smp")
-    } else if vm.audio_summary.buffer_size > 0 && vm.audio_summary.active {
-        format!("{} smp", vm.audio_summary.buffer_size)
-    } else {
-        format!("{:.1} ms", vm.latency_ms)
-    };
-    draw_status_chip(ctx, layout.link_chip, Icon::Link, &buf_lbl, None);
-
-    draw_pill_button(
-        ctx,
-        layout.settings,
-        None,
-        Some(Icon::Gear),
-        PillVariant::Ghost,
-        WidgetState::from_input(ID_SETTINGS, input),
-    );
-
-    let theme_lbl = format!("{} ⌄", ws.active_theme_name());
-    let theme_state = WidgetState::from_input(ID_LAYOUT_PRESET, input);
-    let theme_hovered = theme_state.hovered || input.hovered() == Some(ID_THEME_MENU_BTN);
-    let theme_pressed = theme_state.pressed || input.is_pressed(ID_THEME_MENU_BTN);
-    draw_pill_button(
-        ctx,
-        layout.preset_btn,
-        Some(&theme_lbl),
-        None,
-        PillVariant::Ghost,
-        theme_state.hovered(theme_hovered).pressed(theme_pressed),
-    );
-
-    let div_x = layout.win_min.x - 4.0;
-    ctx.cmds.push(Command::Line {
-        from: Point::new(div_x, layout.row1.y + 6.0),
-        to: Point::new(div_x, layout.row1.bottom() - 6.0),
-        width: 1.0,
-        color: pal.line,
-    });
-    draw_pill_button(
-        ctx,
-        layout.win_min,
-        None,
-        Some(Icon::Minimize),
-        PillVariant::Ghost,
-        WidgetState::from_input(ID_WIN_MIN, input),
-    );
-    draw_pill_button(
-        ctx,
-        layout.win_max,
-        None,
-        Some(Icon::Maximize),
-        PillVariant::Ghost,
-        WidgetState::from_input(ID_WIN_MAX, input),
-    );
-    draw_pill_button(
-        ctx,
-        layout.win_close,
-        None,
-        Some(Icon::Close),
-        PillVariant::Ghost,
-        WidgetState::from_input(ID_WIN_CLOSE, input),
-    );
-
-    // ---- Row 2: Zone A Undo/Redo/Save/Export ----
     draw_pill_button(
         ctx,
         layout.undo,
@@ -560,13 +568,13 @@ pub fn paint_topbar_with_auto_mode(
     draw_pill_button(
         ctx,
         layout.export,
-        Some("导出"),
+        (layout.export.width >= 40.0).then_some("导出"),
         Some(Icon::Export),
         PillVariant::Neutral,
         WidgetState::from_input(ID_EXPORT, input),
     );
 
-    // ---- Row 2: Zone B Transport + Unified I1Well LCD + Loop/Metronome ----
+    // Center: Transport + Recessed I1Well LCD + Loop/Metronome
     draw_pill_button(
         ctx,
         layout.rewind,
@@ -605,58 +613,55 @@ pub fn paint_topbar_with_auto_mode(
         WidgetState::from_input(ID_CAPTURE_MIDI, input),
     );
 
-    // Unified recessed I1Well LCD display
-    draw_well(layout.lcd_well, radius::CONTROL, Some(pal.well), pal, ctx.cmds);
-    let pos_text = vm.format_playhead_bar_beat();
-    let pos_state = WidgetState::from_input(ID_POS_FIELD, input);
-    ctx.text.draw_label(
-        &pos_text,
-        &type_scale::TRANSPORT_LCD_17,
-        layout.pos_field.inflate_xy(-8.0, 0.0),
-        TextAlign::Center,
-        if pos_state.hovered || pos_state.pressed {
-            pal.ink
-        } else {
-            pal.ink
-        },
-        ctx.cmds,
-    );
-    ctx.cmds.push(Command::Line {
-        from: Point::new(layout.pos_field.right() + 0.5, layout.lcd_well.y + 5.0),
-        to: Point::new(layout.pos_field.right() + 0.5, layout.lcd_well.bottom() - 5.0),
-        width: 1.0,
-        color: pal.line,
-    });
-    let bpm_text = format!("{:.2} BPM", vm.bpm);
-    let meter_sub = format!("{}/{}", vm.meter_num, vm.meter_den);
-    let bpm_top = Rect::new(
-        layout.bpm_field.x + 6.0,
-        layout.bpm_field.y + 2.0,
-        (layout.bpm_field.width - 12.0).max(0.0),
-        15.0,
-    );
-    let bpm_bot = Rect::new(
-        layout.bpm_field.x + 6.0,
-        layout.bpm_field.y + 16.0,
-        (layout.bpm_field.width - 12.0).max(0.0),
-        12.0,
-    );
-    ctx.text.draw_label(
-        &bpm_text,
-        &type_scale::READOUT_11,
-        bpm_top,
-        TextAlign::Center,
-        pal.ink,
-        ctx.cmds,
-    );
-    ctx.text.draw_label(
-        &meter_sub,
-        &type_scale::MONO_10_5,
-        bpm_bot,
-        TextAlign::Center,
-        pal.muted,
-        ctx.cmds,
-    );
+    if !layout.lcd_well.is_empty() {
+        draw_well(layout.lcd_well, radius::CONTROL, Some(pal.well), pal, ctx.cmds);
+        let pos_text = vm.format_playhead_bar_beat();
+        let pos_pad = if layout.pos_field.width < 90.0 { -4.0 } else { -6.0 };
+        ctx.text.draw_label(
+            &pos_text,
+            &type_scale::TRANSPORT_LCD_17,
+            layout.pos_field.inflate_xy(pos_pad, 0.0),
+            TextAlign::Center,
+            pal.ink,
+            ctx.cmds,
+        );
+        ctx.cmds.push(Command::Line {
+            from: Point::new(layout.pos_field.right() + 0.5, layout.lcd_well.y + 6.0),
+            to: Point::new(layout.pos_field.right() + 0.5, layout.lcd_well.bottom() - 6.0),
+            width: 1.0,
+            color: pal.line,
+        });
+        let bpm_text = format!("{:.2} BPM", vm.bpm);
+        let meter_sub = format!("{}/{}", vm.meter_num, vm.meter_den);
+        let bpm_top = Rect::new(
+            layout.bpm_field.x + 6.0,
+            layout.bpm_field.y + 2.0,
+            (layout.bpm_field.width - 12.0).max(0.0),
+            15.0,
+        );
+        let bpm_bot = Rect::new(
+            layout.bpm_field.x + 6.0,
+            layout.bpm_field.y + 16.0,
+            (layout.bpm_field.width - 12.0).max(0.0),
+            12.0,
+        );
+        ctx.text.draw_label(
+            &bpm_text,
+            &type_scale::READOUT_11,
+            bpm_top,
+            TextAlign::Center,
+            pal.ink,
+            ctx.cmds,
+        );
+        ctx.text.draw_label(
+            &meter_sub,
+            &type_scale::MONO_10_5,
+            bpm_bot,
+            TextAlign::Center,
+            pal.muted,
+            ctx.cmds,
+        );
+    }
 
     let bar_ticks = vm.bar_ticks();
     let loop_label = format!(
@@ -685,7 +690,7 @@ pub fn paint_topbar_with_auto_mode(
         WidgetState::from_input(ID_METRONOME, input).active(vm.metronome),
     );
 
-    // ---- Row 2: Zone C Automation + Groove + Stereo Master Peak Bar ----
+    // Right: Automation + Groove + Master Peak + Theme + Settings + Window Controls
     let auto_armed = vm.automation_arm || auto_mode != TopBarAutoMode::Read;
     draw_pill_button(
         ctx,
@@ -724,9 +729,65 @@ pub fn paint_topbar_with_auto_mode(
     );
 
     draw_compact_master_peak(ctx, layout.master_meter, vm);
+
+    let theme_lbl = format!("{} ⌄", ws.active_theme_name());
+    let theme_state = WidgetState::from_input(ID_LAYOUT_PRESET, input);
+    let theme_hovered = theme_state.hovered || input.hovered() == Some(ID_THEME_MENU_BTN);
+    let theme_pressed = theme_state.pressed || input.is_pressed(ID_THEME_MENU_BTN);
+    draw_pill_button(
+        ctx,
+        layout.preset_btn,
+        Some(&theme_lbl),
+        None,
+        PillVariant::Ghost,
+        theme_state.hovered(theme_hovered).pressed(theme_pressed),
+    );
+    draw_pill_button(
+        ctx,
+        layout.settings,
+        None,
+        Some(Icon::Gear),
+        PillVariant::Ghost,
+        WidgetState::from_input(ID_SETTINGS, input),
+    );
+
+    let div_x = layout.win_min.x - 5.0;
+    ctx.cmds.push(Command::Line {
+        from: Point::new(div_x, layout.bar.y + 13.0),
+        to: Point::new(div_x, layout.bar.bottom() - 13.0),
+        width: 1.0,
+        color: pal.line,
+    });
+    draw_pill_button(
+        ctx,
+        layout.win_min,
+        None,
+        Some(Icon::Minimize),
+        PillVariant::Ghost,
+        WidgetState::from_input(ID_WIN_MIN, input),
+    );
+    draw_pill_button(
+        ctx,
+        layout.win_max,
+        None,
+        Some(Icon::Maximize),
+        PillVariant::Ghost,
+        WidgetState::from_input(ID_WIN_MAX, input),
+    );
+    draw_pill_button(
+        ctx,
+        layout.win_close,
+        None,
+        Some(Icon::Close),
+        PillVariant::Ghost,
+        WidgetState::from_input(ID_WIN_CLOSE, input),
+    );
 }
 
 fn draw_compact_master_peak(ctx: &mut PaintCtx<'_>, rect: Rect, vm: &StudioViewModel) {
+    if rect.is_empty() {
+        return;
+    }
     let pal = ctx.palette;
     draw_well(rect, radius::CHIP, Some(pal.well), pal, ctx.cmds);
     let bar_x = rect.x + 4.0;
@@ -755,8 +816,8 @@ fn draw_compact_master_peak(ctx: &mut PaintCtx<'_>, rect: Rect, vm: &StudioViewM
     };
     for (idx, peak) in [peak_l, peak_r].iter().enumerate() {
         let level = peak.clamp(0.0, 1.0);
-        let y = rect.y + 4.0 + idx as f32 * 7.0;
-        let track_r = Rect::new(bar_x, y, bar_w, 4.5);
+        let y = rect.y + 4.5 + idx as f32 * 7.5;
+        let track_r = Rect::new(bar_x, y, bar_w, 5.0);
         ctx.cmds.push(Command::Rect {
             rect: track_r,
             radius: 1.0,
@@ -772,53 +833,11 @@ fn draw_compact_master_peak(ctx: &mut PaintCtx<'_>, rect: Rect, vm: &StudioViewM
                 pal.run
             };
             ctx.cmds.push(Command::Rect {
-                rect: Rect::new(bar_x, y, fill_w, 4.5),
+                rect: Rect::new(bar_x, y, fill_w, 5.0),
                 radius: 1.0,
                 color: col,
             });
         }
-    }
-}
-
-fn draw_status_chip(
-    ctx: &mut PaintCtx<'_>,
-    rect: Rect,
-    icon: Icon,
-    label: &str,
-    dot: Option<purloom_gfx::Color>,
-) {
-    let pal = ctx.palette;
-    ctx.cmds.push(Command::RoundedRect {
-        rect,
-        radii: [radius::CHIP; 4],
-        fill: pal.sheet_2,
-        border_width: 1.0,
-        border_color: pal.line,
-    });
-    let icon_r = Rect::new(rect.x + 5.0, rect.center().y - 5.5, 11.0, 11.0);
-    draw_icon(icon, icon_r, pal.sub, ctx.cmds);
-    let text_x = icon_r.right() + 4.0;
-    let right_pad = if dot.is_some() { 13.0 } else { 5.0 };
-    let text_r = Rect::new(
-        text_x,
-        rect.y,
-        (rect.right() - right_pad - text_x).max(0.0),
-        rect.height,
-    );
-    ctx.text.draw_label(
-        label,
-        &type_scale::SMALL_10_5,
-        text_r,
-        TextAlign::Start,
-        pal.sub,
-        ctx.cmds,
-    );
-    if let Some(c) = dot {
-        ctx.cmds.push(Command::Circle {
-            center: Point::new(rect.right() - 7.0, rect.center().y),
-            radius: 2.2,
-            color: c,
-        });
     }
 }
 
@@ -831,44 +850,18 @@ mod tests {
     #[test]
     fn topbar_1440_and_1280_layout_has_no_clipping_or_overlap() {
         let mut te = TextEngine::bundled_only();
-        for width in [1440.0_f32, 1280.0] {
+        let mut te_sys = TextEngine::new();
+        for wi in 960..=1920 {
+            let width = wi as f32;
             let bar = Rect::new(0.0, 0.0, width, TOPBAR_H);
             let l = layout_topbar(bar);
-            assert!((l.row1.height - TITLEBAR_H).abs() < 0.1);
-            assert!((l.row2.height - TRANSPORT_H).abs() < 0.1);
-            assert!(l.bpm_field.width >= 100.0);
+            assert!((l.bar.height - 48.0).abs() < 0.1);
+            assert!(l.bpm_field.width >= 100.0, "bpm_field width at {width}");
+            assert!(!l.save.is_empty(), "save vanished at {width}");
+            assert!(!l.export.is_empty(), "export vanished at {width}");
 
-            let row1_ordered = [
-                l.menu,
-                l.brand,
-                l.title,
-                l.save_text,
-                l.studio_chip,
-                l.link_chip,
-                l.settings,
-                l.preset_btn,
-                l.win_min,
-                l.win_max,
-                l.win_close,
-            ];
-            for r in row1_ordered {
-                assert!(r.x >= bar.x && r.right() <= bar.right(), "row1 out of bounds at {width}: {r:?}");
-                assert!(r.y >= l.row1.y && r.bottom() <= l.row1.bottom(), "row1 vertical bounds at {width}: {r:?}");
-            }
-            for pair in row1_ordered.windows(2) {
-                assert!(
-                    pair[0].right() <= pair[1].x + 0.01,
-                    "row1 overlap at {width}: {:?} vs {:?}",
-                    pair[0],
-                    pair[1]
-                );
-            }
-
-            let row2_ordered = [
-                l.undo,
-                l.redo,
-                l.save,
-                l.export,
+            let left_items = [l.menu, l.brand, l.title, l.save_text, l.undo, l.redo, l.save, l.export];
+            let center_items = [
                 l.rewind,
                 l.stop,
                 l.play,
@@ -878,53 +871,130 @@ mod tests {
                 l.bpm_field,
                 l.loop_pill,
                 l.metronome,
+            ];
+            let right_items = [
                 l.automation,
                 l.auto_mode,
                 l.groove,
                 l.master_meter,
+                l.preset_btn,
+                l.settings,
+                l.win_min,
+                l.win_max,
+                l.win_close,
             ];
-            for r in row2_ordered {
-                assert!(r.x >= bar.x && r.right() <= bar.right(), "row2 out of bounds at {width}: {r:?}");
-                assert!(r.y >= l.row2.y && r.bottom() <= l.row2.bottom(), "row2 vertical bounds at {width}: {r:?}");
+            let ordered: Vec<Rect> = left_items
+                .into_iter()
+                .chain(center_items)
+                .chain(right_items)
+                .filter(|r| !r.is_empty())
+                .collect();
+
+            for r in &ordered {
+                assert!(r.x >= bar.x && r.right() <= bar.right(), "out of bounds at {width}: {r:?}");
+                assert!(r.y >= bar.y && r.bottom() <= bar.bottom(), "vertical bounds at {width}: {r:?}");
             }
-            for pair in row2_ordered.windows(2) {
+            for pair in ordered.windows(2) {
                 assert!(
                     pair[0].right() <= pair[1].x + 0.01,
-                    "row2 overlap at {width}: {:?} vs {:?}",
+                    "overlap at {width}: {:?} vs {:?}",
                     pair[0],
                     pair[1]
                 );
             }
+            let left_max = left_items
+                .into_iter()
+                .filter(|r| !r.is_empty())
+                .map(|r| r.right())
+                .fold(bar.x, f32::max);
+            let center_min = center_items
+                .into_iter()
+                .filter(|r| !r.is_empty())
+                .map(|r| r.x)
+                .fold(bar.right(), f32::min);
+            let center_max = center_items
+                .into_iter()
+                .filter(|r| !r.is_empty())
+                .map(|r| r.right())
+                .fold(bar.x, f32::max);
+            let right_min = right_items
+                .into_iter()
+                .filter(|r| !r.is_empty())
+                .map(|r| r.x)
+                .fold(bar.right(), f32::min);
+            assert!(left_max <= center_min + 0.01, "left overlaps center at {width}: {left_max} > {center_min}");
+            assert!(center_max <= right_min + 0.01, "center overlaps right at {width}: {center_max} > {right_min}");
 
-            for lbl in ["音频就绪", "音频离线"] {
-                let shaped = te.shape_line(
-                    lbl,
-                    &type_scale::SMALL_10_5,
-                    Some(l.studio_chip.width - 34.0),
-                );
-                assert!(!shaped.truncated, "studio_chip truncated '{lbl}'");
+            if !l.groove.is_empty() {
+                for groove_lbl in ["律动 25%", "律动 50%", "律动 66%", "律动 100%"] {
+                    let shaped = te_sys.shape_line(
+                        groove_lbl,
+                        &type_scale::LABEL_12,
+                        Some(l.groove.width - 12.0),
+                    );
+                    assert!(
+                        !shaped.truncated,
+                        "groove truncated '{groove_lbl}' inside width {} at {width}",
+                        l.groove.width
+                    );
+                }
             }
-            let smp = te.shape_line(
-                "256 smp",
-                &type_scale::SMALL_10_5,
-                Some(l.link_chip.width - 26.0),
-            );
-            assert!(!smp.truncated, "link_chip truncated '256 smp'");
-            for mode_lbl in ["Read", "Touch", "Latch", "Write"] {
-                let shaped = te.shape_line(
-                    mode_lbl,
-                    &type_scale::LABEL_12,
-                    Some(l.auto_mode.width - 12.0),
+
+            if [1920, 1440, 1280, 1260, 1200, 1080, 1024, 1020, 960].contains(&wi) {
+                let brand_shaped = te.shape_line(
+                    "Purloom",
+                    &type_scale::LABEL_13.with_weight(700).with_size(14.0),
+                    Some(l.brand.width),
                 );
-                assert!(!shaped.truncated, "auto_mode truncated '{mode_lbl}' at {width}");
+                assert!(!brand_shaped.truncated, "brand truncated at {width}");
+                if width >= 1280.0 {
+                    let title_shaped = te.shape_line(
+                        "Reference Session",
+                        &type_scale::TITLE_15,
+                        Some(l.title.width),
+                    );
+                    assert!(!title_shaped.truncated, "title truncated at {width}");
+                }
+                for mode_lbl in ["Read", "Touch", "Latch", "Write"] {
+                    let shaped = te.shape_line(
+                        mode_lbl,
+                        &type_scale::LABEL_12,
+                        Some(l.auto_mode.width - 12.0),
+                    );
+                    assert!(!shaped.truncated, "auto_mode truncated '{mode_lbl}' at {width}");
+                }
+                for theme_lbl in ["Day ⌄", "Night ⌄", "Meadow ⌄", "Tide ⌄"] {
+                    let shaped = te.shape_line(
+                        theme_lbl,
+                        &type_scale::LABEL_12,
+                        Some(l.preset_btn.width - 8.0),
+                    );
+                    assert!(!shaped.truncated, "preset_btn truncated '{theme_lbl}' at {width}");
+                }
             }
-            for theme_lbl in ["Day ⌄", "Night ⌄", "Meadow ⌄", "Tide ⌄"] {
-                let shaped = te.shape_line(
-                    theme_lbl,
-                    &type_scale::LABEL_12,
-                    Some(l.preset_btn.width - 8.0),
-                );
-                assert!(!shaped.truncated, "preset_btn truncated '{theme_lbl}' at {width}");
+        }
+
+        // Long CJK project title + save_text must not bleed or overlap across compact and wide widths
+        let mut cjk_vm = crate::snapshot::test_fixture_vm();
+        cjk_vm.project_title = "这是一个非常长的中文工程名称测试标题用于验证顶部栏不溢出不重叠".to_owned();
+        cjk_vm.save_status = "已保存 · v14".to_owned();
+        let ws = Workspace::default();
+        let input = InputState::new();
+        let craft = ThemeCraft::for_theme(ThemeId::Day);
+        for width in [1440.0_f32, 1280.0, 1024.0, 1020.0, 960.0] {
+            let bar = Rect::new(0.0, 0.0, width, TOPBAR_H);
+            let l = layout_topbar(bar);
+            let mut cmds = Vec::new();
+            let mut ctx = PaintCtx::new(ThemeId::Day, &craft, &mut te, &mut cmds);
+            paint_topbar_with_auto_mode(&mut ctx, bar, &l, &cjk_vm, &ws, &input, TopBarAutoMode::Read);
+            assert!(!cmds.is_empty());
+            if !l.title.is_empty() {
+                assert!(l.save_dot.x > l.title.right(), "save_dot overlaps title at {width}");
+                assert!(l.save_dot.x + 2.5 < l.undo.x, "save_dot overlaps undo at {width}");
+                if !l.save_text.is_empty() {
+                    assert!(l.save_text.x > l.save_dot.x, "save_text overlaps save_dot at {width}");
+                    assert!(l.save_text.right() <= l.undo.x + 0.01, "save_text overlaps undo at {width}");
+                }
             }
         }
     }

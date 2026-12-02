@@ -77,11 +77,11 @@ pub fn draw_desk_backdrop(
     draw_desk_backdrop_with_palette(rect, theme.palette(), craft, time_sec, grain, cmds);
 }
 
-/// Paints a docked monoplate pane (`0px` radius, zero outer shadows, zero 4-sided rounded outlines).
-/// Adjacent panes are separated by crisp `1px` interior [`draw_seam`] hairline dividers.
+/// Paints a floating `E2 Sheet` paper pane with drop shadows, rounded corners, and optional
+/// brushed-metal material treatment.
 pub fn draw_sheet(
     rect: Rect,
-    _radius: f32,
+    radius: f32,
     fill: Option<Color>,
     palette: &Palette,
     craft: &ThemeCraft,
@@ -92,13 +92,30 @@ pub fn draw_sheet(
     }
     let fill = fill.unwrap_or(palette.sheet);
     if craft.brushed.is_some() {
-        cmds.extend(craft.surface_commands(rect, 0.0, fill));
+        let layers = Elevation::E2Sheet.layers(palette);
+        for l in layers.iter().filter(|l| l.kind == ShadowKind::Drop) {
+            cmds.push(Command::Shadow {
+                rect,
+                radius,
+                blur: l.blur,
+                spread: l.spread,
+                offset: l.offset,
+                color: l.color,
+            });
+        }
+        cmds.extend(craft.surface_commands(rect, radius, fill));
+        for l in layers.iter().filter(|l| l.kind == ShadowKind::Inner) {
+            cmds.push(Command::InnerShadow {
+                rect,
+                radius,
+                blur: l.blur,
+                spread: l.spread,
+                offset: l.offset,
+                color: l.color,
+            });
+        }
     } else {
-        cmds.push(Command::Rect {
-            rect,
-            radius: 0.0,
-            color: fill,
-        });
+        Elevation::E2Sheet.emit(rect, radius, fill, palette, cmds);
     }
 }
 
@@ -135,12 +152,6 @@ pub fn draw_well(
     }
     let fill = fill.unwrap_or(palette.well);
     Elevation::I1Well.emit(rect, radius, fill, palette, cmds);
-    cmds.push(Command::Outline {
-        rect,
-        radius,
-        width: 1.0,
-        color: palette.line.with_alpha(0.65),
-    });
 }
 
 /// Paints an `E4 Float` glass surface (floating Peek card, popover, context menu):
@@ -432,19 +443,20 @@ mod tests {
         )));
 
         let mut sheet_cmds = Vec::new();
-        draw_sheet(rect, 0.0, None, tide.palette(), &tide_craft, &mut sheet_cmds);
+        let sheet_r = purloom_ui_core::radius::SHEET;
+        draw_sheet(rect, sheet_r, None, tide.palette(), &tide_craft, &mut sheet_cmds);
         assert_eq!(
             sheet_cmds
                 .iter()
                 .filter(|c| matches!(c, Command::Shadow { .. }))
                 .count(),
-            0,
-            "docked monoplate sheets must not emit outer drop shadows"
+            2,
+            "E2Sheet must emit two drop shadow layers"
         );
-        assert!(matches!(
-            sheet_cmds.first(),
-            Some(Command::Rect { radius, .. }) if *radius == 0.0
-        ));
+        assert!(sheet_cmds.iter().any(|c| matches!(
+            c,
+            Command::RoundedRect { radii, .. } if (radii[0] - sheet_r).abs() < 1e-4
+        )));
 
         let night = ThemeId::Night;
         let night_craft = ThemeCraft::for_theme(night);

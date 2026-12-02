@@ -740,6 +740,7 @@ fn map_key(k: &WinitKey) -> Option<Key> {
         WinitKey::Named(NamedKey::ArrowUp) => Some(Key::Up),
         WinitKey::Named(NamedKey::ArrowDown) => Some(Key::Down),
         WinitKey::Named(NamedKey::Delete | NamedKey::Backspace) => Some(Key::Delete),
+        WinitKey::Named(NamedKey::F1) => Some(Key::F1),
         WinitKey::Character(s) => s.chars().next().map(Key::Char),
         _ => None,
     }

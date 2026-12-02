@@ -19,7 +19,6 @@ use crate::snapshot::{BrowserCategory, BrowserItemVm, StudioViewModel};
 
 pub const ID_SEARCH: WidgetId = WidgetId::named("sidebar.search");
 pub const ID_SEARCH_CLEAR: WidgetId = WidgetId::named("sidebar.search.clear");
-pub const ID_TAB_ASSISTANT: WidgetId = WidgetId::named("sidebar.tab.assistant");
 pub const ID_TAB_BROWSER: WidgetId = WidgetId::named("sidebar.tab.browser");
 pub const ID_TAB_PROJECT: WidgetId = WidgetId::named("sidebar.tab.project");
 pub const ID_CAT_BASE: WidgetId = WidgetId::named("sidebar.cat");
@@ -30,12 +29,6 @@ pub const ID_BROWSER_LIST: WidgetId = WidgetId::named("sidebar.browser.list");
 pub const ID_ITEM_BASE: WidgetId = WidgetId::named("sidebar.item");
 pub const ID_ITEM_AUDITION_BASE: WidgetId = WidgetId::named("sidebar.item.audition");
 
-pub const ID_ASSISTANT_INPUT: WidgetId = WidgetId::named("sidebar.assistant.input");
-pub const ID_ASSISTANT_SEND: WidgetId = WidgetId::named("sidebar.assistant.send");
-pub const ID_ASSISTANT_ACTION_BASE: WidgetId = WidgetId::named("sidebar.assistant.action");
-pub const ID_ASSISTANT_APPLY: WidgetId = WidgetId::named("sidebar.assistant.apply");
-pub const ID_ASSISTANT_DISMISS: WidgetId = WidgetId::named("sidebar.assistant.dismiss");
-
 pub const ID_PROJ_SAVE: WidgetId = WidgetId::named("sidebar.project.save");
 pub const ID_PROJ_TRACK_BASE: WidgetId = WidgetId::named("sidebar.project.track");
 pub const ID_PROJ_DEVICE_BASE: WidgetId = WidgetId::named("sidebar.project.device");
@@ -44,17 +37,6 @@ pub const ID_PROJ_EXPORT_WAV: WidgetId = WidgetId::named("sidebar.project.export
 pub const ID_PROJ_EXPORT_MIDI: WidgetId = WidgetId::named("sidebar.project.export.midi");
 pub const ID_PROJ_EXPORT_DAWPROJECT: WidgetId =
     WidgetId::named("sidebar.project.export.dawproject");
-
-/// Quick-action prompt presets shown in the interactive Loom Assistant tab: `(button_label, prompt)`.
-pub const ASSISTANT_QUICK_PROMPTS: &[(&str, &str)] = &[
-    ("量化与律动", "对当前选中轨道执行量化并匹配工程律动"),
-    (
-        "响度与平衡",
-        "分析当前主总线响度与各轨电平，提出混音平衡建议",
-    ),
-    ("推荐效果链", "为当前轨道推荐并建议添加匹配的效果器链"),
-    ("整理与并轨", "检查当前编排选区并准备整合或并轨提案"),
-];
 
 const ROW_H: f32 = 36.0;
 const ROW_STEP: f32 = 38.0;
@@ -65,7 +47,7 @@ const SECTION_GAP: f32 = 8.0;
 pub struct SidebarHits {
     pub search_rect: Rect,
     pub search_clear: Option<Rect>,
-    pub tab_rects: [Rect; 3],
+    pub tab_rects: [Rect; 2],
     pub cat_rects: [Rect; 5],
     pub subcat_rects: Option<[Rect; 3]>,
     pub list_viewport: Rect,
@@ -74,11 +56,6 @@ pub struct SidebarHits {
     pub section_headers: Vec<(String, usize, Rect)>,
     pub item_rects: Vec<(u64, Rect)>,
     pub audition_rects: Vec<(u64, Rect)>,
-    pub assistant_input: Rect,
-    pub assistant_send: Rect,
-    pub assistant_actions: [Rect; 4],
-    pub assistant_apply: Rect,
-    pub assistant_dismiss: Rect,
     pub project_save: Rect,
     pub project_tracks_viewport: Rect,
     pub project_tracks: Vec<(u64, Rect)>,
@@ -232,7 +209,6 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
     let tab_r = Rect::new(rect.x + pad, search_rect.bottom() + 8.0, inner_w, 24.0);
     let tw = (tab_r.width - 4.0) * 0.5;
     let tab_rects = [
-        Rect::ZERO,
         Rect::new(tab_r.x + 2.0, tab_r.y + 2.0, tw, 20.0),
         Rect::new(tab_r.x + 2.0 + tw, tab_r.y + 2.0, tw, 20.0),
     ];
@@ -332,35 +308,8 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
         }
     }
 
-    // Assistant tab geometry
-    let content_y = tab_r.bottom() + 10.0;
-    let status_h = 66.0;
-    let prompt_y = content_y + status_h + 8.0;
-    let send_w = 48.0_f32.min((inner_w * 0.25).max(36.0));
-    let assistant_input = Rect::new(
-        rect.x + pad,
-        prompt_y,
-        (inner_w - send_w - 6.0).max(40.0),
-        28.0,
-    );
-    let assistant_send = Rect::new(assistant_input.right() + 6.0, prompt_y, send_w, 28.0);
-    let qa_top = prompt_y + 28.0 + 24.0;
-    let qa_gap = 6.0;
-    let qa_w = ((inner_w - qa_gap) * 0.5).max(40.0);
-    let assistant_actions = [
-        Rect::new(rect.x + pad, qa_top, qa_w, 26.0),
-        Rect::new(rect.x + pad + qa_w + qa_gap, qa_top, qa_w, 26.0),
-        Rect::new(rect.x + pad, qa_top + 32.0, qa_w, 26.0),
-        Rect::new(rect.x + pad + qa_w + qa_gap, qa_top + 32.0, qa_w, 26.0),
-    ];
-    let prop_top = qa_top + 66.0;
-    let prop_h = (rect.bottom() - prop_top - 10.0).max(96.0);
-    let prop_btn_y = prop_top + prop_h - 34.0;
-    let prop_btn_w = ((inner_w - 20.0 - 6.0) * 0.5).max(40.0);
-    let assistant_apply = Rect::new(rect.x + pad + 10.0, prop_btn_y, prop_btn_w, 24.0);
-    let assistant_dismiss = Rect::new(assistant_apply.right() + 6.0, prop_btn_y, prop_btn_w, 24.0);
-
     // Project tab geometry
+    let content_y = tab_r.bottom() + 10.0;
     let meta_h = 74.0;
     let project_save = Rect::new(rect.right() - pad - 60.0, content_y + 8.0, 52.0, 22.0);
     let export_h = 76.0;
@@ -426,11 +375,6 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
         section_headers,
         item_rects,
         audition_rects,
-        assistant_input,
-        assistant_send,
-        assistant_actions,
-        assistant_apply,
-        assistant_dismiss,
         project_save,
         project_tracks_viewport,
         project_tracks,
@@ -458,8 +402,8 @@ pub fn register_sidebar_hits(layout: &SidebarHits, ws: &Workspace, hits: &mut Hi
         );
     }
     for (id, r) in [
-        (ID_TAB_BROWSER, layout.tab_rects[1]),
-        (ID_TAB_PROJECT, layout.tab_rects[2]),
+        (ID_TAB_BROWSER, layout.tab_rects[0]),
+        (ID_TAB_PROJECT, layout.tab_rects[1]),
     ] {
         hits.add(
             HitRegion::new(id, r, Sense::CLICK | Sense::HOVER | Sense::FOCUS)
@@ -469,7 +413,7 @@ pub fn register_sidebar_hits(layout: &SidebarHits, ws: &Workspace, hits: &mut Hi
     }
 
     match ws.right_tab {
-        RightTab::Browser | RightTab::Assistant => {
+        RightTab::Browser => {
             for (i, &r) in layout.cat_rects.iter().enumerate() {
                 hits.add(
                     HitRegion::new(
@@ -629,7 +573,7 @@ pub fn paint_sidebar(
         24.0,
     );
     let active_idx = match ws.right_tab {
-        RightTab::Browser | RightTab::Assistant => 0,
+        RightTab::Browser => 0,
         RightTab::Project => 1,
     };
     let hovered = [ID_TAB_BROWSER, ID_TAB_PROJECT]
@@ -649,7 +593,7 @@ pub fn paint_sidebar(
     );
 
     match ws.right_tab {
-        RightTab::Browser | RightTab::Assistant => browser::paint_browser(ctx, rect, layout, vm, input),
+        RightTab::Browser => browser::paint_browser(ctx, rect, layout, vm, input),
         RightTab::Project => project::paint_project_tab(
             ctx,
             rect,

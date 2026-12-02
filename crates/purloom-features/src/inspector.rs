@@ -152,6 +152,7 @@ fn select_histogram(
 
 #[derive(Clone, Debug, Default)]
 pub struct InspectorHits {
+    pub rect: Rect,
     pub tab_rects: [Rect; 2],
     pub swatch_rect: Rect,
     pub device_rows: Vec<(u64, Rect)>,
@@ -274,19 +275,30 @@ pub(crate) fn layout_inspector_for(
     y = add_device.bottom() + 12.0;
 
     let mut send_knobs = Vec::new();
-    y += 18.0; // Sends header
-    for s in &vm.sends {
-        let row = Rect::new(rect.x + pad, y, inner_w, 26.0);
-        let knob_r = Rect::new(row.right() - 88.0, row.y + 2.0, 22.0, 22.0);
-        send_knobs.push((s.id, knob_r));
-        y += 28.0;
+    let mut add_send = Rect::ZERO;
+    let mut auto_target = Rect::ZERO;
+    let mut auto_mode = Rect::ZERO;
+
+    let send_hdr_y = y;
+    if send_hdr_y + 40.0 < rect.bottom() {
+        y += 18.0; // Sends header
+        for s in &vm.sends {
+            let row = Rect::new(rect.x + pad, y, inner_w, 26.0);
+            let knob_r = Rect::new(row.right() - 88.0, row.y + 2.0, 22.0, 22.0);
+            send_knobs.push((s.id, knob_r));
+            y += 28.0;
+        }
+        add_send = Rect::new(rect.x + pad, y + 2.0, inner_w, 24.0);
+        let auto_y = add_send.bottom() + 12.0;
+        if auto_y + 52.0 < rect.bottom() {
+            let auto_fy = auto_y + 18.0 + 14.0;
+            auto_target = Rect::new(rect.x + pad, auto_fy, half, 22.0);
+            auto_mode = Rect::new(rect.x + pad + half + 6.0, auto_fy, half, 22.0);
+        }
     }
-    let add_send = Rect::new(rect.x + pad, y + 2.0, inner_w, 24.0);
-    let auto_fy = add_send.bottom() + 12.0 + 18.0 + 14.0;
-    let auto_target = Rect::new(rect.x + pad, auto_fy, half, 22.0);
-    let auto_mode = Rect::new(rect.x + pad + half + 6.0, auto_fy, half, 22.0);
 
     InspectorHits {
+        rect,
         tab_rects,
         swatch_rect,
         device_rows,
@@ -313,6 +325,7 @@ pub(crate) fn layout_inspector_for(
 }
 
 pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
+    hits.push_clip(layout.rect);
     hits.add(
         HitRegion::new(
             ID_TAB_INSPECTOR,
@@ -464,6 +477,7 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
             );
         }
     }
+    hits.pop_clip();
 }
 
 pub fn paint_inspector(
@@ -512,20 +526,19 @@ pub fn paint_inspector(
         false,
     );
 
-    // Selected clip/track header card
+    // Selected clip/track borderless header block (2.5px track-color bar + subtle bottom hairline)
     let card_r = Rect::new(rect.x + pad, tab_bar.bottom() + 10.0, inner_w, 50.0);
     let track_color = vm.track_color(vm.selected_track_id, ctx.theme);
-    ctx.cmds.push(Command::RoundedRect {
-        rect: card_r,
-        radii: [radius::CARD; 4],
-        fill: pal.sheet_2,
-        border_width: 1.0,
-        border_color: pal.line,
-    });
     ctx.cmds.push(Command::Rect {
-        rect: Rect::new(card_r.x + 8.0, card_r.y + 10.0, 2.5, card_r.height - 20.0),
+        rect: Rect::new(card_r.x + 2.0, card_r.y + 6.0, 2.5, card_r.height - 14.0),
         radius: 1.25,
         color: track_color,
+    });
+    ctx.cmds.push(Command::Line {
+        from: purloom_gfx::Point::new(card_r.x, card_r.bottom()),
+        to: purloom_gfx::Point::new(card_r.right(), card_r.bottom()),
+        width: 1.0,
+        color: pal.line.with_alpha(0.65),
     });
 
     let tr = vm.selected_track();
@@ -586,17 +599,17 @@ pub fn paint_inspector(
     };
 
     let right_reserve = if is_hybrid || multi_badge.is_some() {
-        106.0
+        100.0
     } else {
-        56.0
+        50.0
     };
     let title_style = type_scale::LABEL_13.with_weight(600).with_size(13.5);
     ctx.text.draw_label(
         &clip_title,
         &title_style,
         Rect::new(
-            card_r.x + 16.0,
-            card_r.y + 6.0,
+            card_r.x + 10.0,
+            card_r.y + 5.0,
             (card_r.width - right_reserve).max(40.0),
             20.0,
         ),
@@ -608,9 +621,9 @@ pub fn paint_inspector(
         &clip_sub,
         &type_scale::CAPTION_10,
         Rect::new(
-            card_r.x + 16.0,
-            card_r.y + 27.0,
-            (card_r.width - 56.0).max(40.0),
+            card_r.x + 10.0,
+            card_r.y + 26.0,
+            (card_r.width - 50.0).max(40.0),
             15.0,
         ),
         TextAlign::Start,
@@ -1411,5 +1424,27 @@ mod tests {
         let (m_in, a_in) = split_hybrid_input_labels(&vm.tracks[0].input_label);
         assert_eq!(m_in, "MIDI 2");
         assert_eq!(a_in, "立体声输入 3–4");
+    }
+
+    #[test]
+    fn compact_inspector_hit_regions_never_exceed_rect_bounds() {
+        let mut vm = crate::snapshot::test_fixture_vm();
+        vm.view_mode = ViewMode::Edit;
+        let ws = Workspace::default();
+        for height in [800.0_f32 - 48.0 - 28.0 - 16.0, 768.0 - 48.0 - 28.0 - 16.0] {
+            let rect = Rect::new(8.0, 56.0, 240.0, height);
+            let layout = layout_inspector_for(rect, &vm, &ws);
+            let mut hits = HitStack::default();
+            register_inspector_hits(&layout, &mut hits);
+            assert!(!hits.regions().is_empty());
+            for region in hits.regions() {
+                assert!(
+                    region.rect.y >= rect.y - 0.01 && region.rect.bottom() <= rect.bottom() + 0.01,
+                    "inspector hit {:?} exceeded bounds {rect:?}: {:?}",
+                    region.id,
+                    region.rect
+                );
+            }
+        }
     }
 }
