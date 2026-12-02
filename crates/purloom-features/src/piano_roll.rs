@@ -399,18 +399,20 @@ pub fn grid_pos_to_note(layout: &PianoRollLayout, pos: Point, snap_beats: f32) -
 
 pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
     let gap = 8.0;
-    let upper_h = if vm.pr_expr_visible {
-        (rect.height * 0.66).max(240.0)
+    let (upper_sheet, lower_sheet) = if rect.height < 260.0 {
+        (
+            rect,
+            Rect::new(rect.x, rect.bottom(), rect.width, 0.0),
+        )
     } else {
-        (rect.height * 0.80).max(260.0)
+        let ratio = if vm.pr_expr_visible { 0.66 } else { 0.80 };
+        let max_upper = (rect.height - 76.0 - gap).max(160.0);
+        let upper_h = (rect.height * ratio).clamp(160.0, max_upper).min(rect.height);
+        let upper = Rect::new(rect.x, rect.y, rect.width, upper_h);
+        let lower_h = (rect.height - upper_h - gap).max(0.0);
+        let lower = Rect::new(rect.x, upper.bottom() + gap, rect.width, lower_h);
+        (upper, lower)
     };
-    let upper_sheet = Rect::new(rect.x, rect.y, rect.width, upper_h);
-    let lower_sheet = Rect::new(
-        rect.x,
-        upper_sheet.bottom() + gap,
-        rect.width,
-        (rect.height - upper_h - gap).max(76.0),
-    );
 
     let compact = upper_sheet.width < 600.0;
     let seg_w = if compact { 120.0 } else { 136.0 };
@@ -428,14 +430,36 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
     } else {
         (6.0, 68.0, 88.0, [44.0_f32, 64.0, 44.0, 44.0, 44.0])
     };
-    let snap_rect = Rect::new(tool_seg.right() + pill_gap + 2.0, ty, snap_w, 22.0);
-    let scale_rect = Rect::new(snap_rect.right() + pill_gap, ty, scale_w, 22.0);
-    let mut tx = scale_rect.right() + pill_gap;
+    let max_x = upper_sheet.right() - 6.0;
+    let snap_rect = if tool_seg.right() + pill_gap + 2.0 + snap_w <= max_x {
+        Rect::new(tool_seg.right() + pill_gap + 2.0, ty, snap_w, 22.0)
+    } else {
+        Rect::ZERO
+    };
+    let scale_x = if snap_rect.is_empty() {
+        tool_seg.right() + pill_gap + 2.0
+    } else {
+        snap_rect.right() + pill_gap
+    };
+    let scale_rect = if scale_x + scale_w <= max_x {
+        Rect::new(scale_x, ty, scale_w, 22.0)
+    } else {
+        Rect::ZERO
+    };
+    let mut tx = if !scale_rect.is_empty() {
+        scale_rect.right() + pill_gap
+    } else if !snap_rect.is_empty() {
+        snap_rect.right() + pill_gap
+    } else {
+        tool_seg.right() + pill_gap + 2.0
+    };
     let t_gap = if compact { 2.0 } else { 4.0 };
     let mut toggle_rects = [Rect::ZERO; 5];
     for (i, w) in toggle_widths.into_iter().enumerate() {
-        toggle_rects[i] = Rect::new(tx, ty, w, 22.0);
-        tx += w + t_gap;
+        if tx + w <= max_x {
+            toggle_rects[i] = Rect::new(tx, ty, w, 22.0);
+            tx += w + t_gap;
+        }
     }
 
     let grid_top = upper_sheet.y + 88.0;
@@ -443,7 +467,7 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
         upper_sheet.x + KEY_COL_W,
         grid_top,
         (upper_sheet.width - KEY_COL_W - 8.0).max(60.0),
-        (upper_sheet.bottom() - grid_top - 10.0).max(80.0),
+        (upper_sheet.bottom() - grid_top - 6.0).max(24.0),
     );
     let (pitch_min, pitch_max, clip_start_beat, clip_beats) = piano_roll_bounds(vm);
     let visible_pitches = compute_visible_pitches(vm, pitch_min, pitch_max);
@@ -507,6 +531,9 @@ pub fn register_piano_roll_hits(layout: &PianoRollLayout, hits: &mut HitStack) {
         (ID_PR_FOLLOW, layout.toggle_rects[3]),
         (ID_PR_AUDITION, layout.toggle_rects[4]),
     ] {
+        if r.is_empty() {
+            continue;
+        }
         hits.add(
             HitRegion::new(id, r, Sense::CLICK)
                 .layer(ZLayer::Base)
@@ -539,7 +566,9 @@ pub fn register_piano_roll_hits(layout: &PianoRollLayout, hits: &mut HitStack) {
     }
     hits.pop_clip();
 
-    lanes::register_lower_lane_hits(layout, hits);
+    if layout.lower_sheet.height >= 48.0 {
+        lanes::register_lower_lane_hits(layout, hits);
+    }
 }
 
 pub fn paint_piano_roll(
@@ -633,20 +662,22 @@ pub fn paint_piano_roll_with_overlay(
     ctx.cmds.push(Command::PopClip);
 
     let lo = layout.lower_sheet;
-    draw_sheet(
-        lo,
-        radius::SHEET,
-        Some(pal.canvas),
-        pal,
-        ctx.craft,
-        ctx.cmds,
-    );
-    ctx.cmds.push(Command::PushRoundedClip {
-        rect: lo,
-        radius: radius::SHEET,
-    });
-    lanes::paint_expression_and_automation(ctx, layout, vm, input, track_color, overlay);
-    ctx.cmds.push(Command::PopClip);
+    if lo.height >= 48.0 {
+        draw_sheet(
+            lo,
+            radius::SHEET,
+            Some(pal.canvas),
+            pal,
+            ctx.craft,
+            ctx.cmds,
+        );
+        ctx.cmds.push(Command::PushRoundedClip {
+            rect: lo,
+            radius: radius::SHEET,
+        });
+        lanes::paint_expression_and_automation(ctx, layout, vm, input, track_color, overlay);
+        ctx.cmds.push(Command::PopClip);
+    }
 }
 
 fn paint_toolbar(
@@ -687,36 +718,40 @@ fn paint_toolbar(
         format!("吸附 {}", vm.snap_label)
     };
     let snap_on = snap_beats_for_vm(vm, 64.0) > 0.0;
-    draw_pill_button(
-        ctx,
-        layout.snap_rect,
-        Some(&snap_lbl),
-        None,
-        if snap_on {
-            PillVariant::Neutral
-        } else {
-            PillVariant::Ghost
-        },
-        WidgetState::from_input(ID_PR_SNAP, input).active(snap_on),
-    );
+    if !layout.snap_rect.is_empty() {
+        draw_pill_button(
+            ctx,
+            layout.snap_rect,
+            Some(&snap_lbl),
+            None,
+            if snap_on {
+                PillVariant::Neutral
+            } else {
+                PillVariant::Ghost
+            },
+            WidgetState::from_input(ID_PR_SNAP, input).active(snap_on),
+        );
+    }
 
     let scale_txt = if vm.key_signature.is_empty() {
         "音阶 未设".to_owned()
     } else {
         format!("音阶 {}", vm.key_signature)
     };
-    draw_pill_button(
-        ctx,
-        layout.scale_rect,
-        Some(&scale_txt),
-        None,
-        if vm.pr_scale_lock {
-            PillVariant::Tinted(pal.select)
-        } else {
-            PillVariant::Neutral
-        },
-        WidgetState::from_input(ID_PR_SCALE, input).active(vm.pr_scale_lock),
-    );
+    if !layout.scale_rect.is_empty() {
+        draw_pill_button(
+            ctx,
+            layout.scale_rect,
+            Some(&scale_txt),
+            None,
+            if vm.pr_scale_lock {
+                PillVariant::Tinted(pal.select)
+            } else {
+                PillVariant::Neutral
+            },
+            WidgetState::from_input(ID_PR_SCALE, input).active(vm.pr_scale_lock),
+        );
+    }
 
     for (idx, (wid, lbl, active)) in [
         (ID_PR_FOLD, "折叠", vm.pr_fold),
@@ -728,6 +763,9 @@ fn paint_toolbar(
     .into_iter()
     .enumerate()
     {
+        if layout.toggle_rects[idx].is_empty() {
+            continue;
+        }
         draw_pill_button(
             ctx,
             layout.toggle_rects[idx],

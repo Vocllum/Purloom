@@ -195,7 +195,7 @@ pub(super) fn paint_browser(
 
     // Grouped section headers
     for (sec_label, count, hdr_r) in &layout.section_headers {
-        if hdr_r.bottom() < items_vp.y - 4.0 || hdr_r.y > items_vp.bottom() + 4.0 {
+        if hdr_r.y < items_vp.y || hdr_r.bottom() > items_vp.bottom() {
             continue;
         }
         ctx.cmds.push(Command::RoundedRect {
@@ -232,10 +232,10 @@ pub(super) fn paint_browser(
         let Some(&(_, row)) = layout.item_rects.get(idx) else {
             break;
         };
-        if row.bottom() < items_vp.y - 4.0 {
+        if row.bottom() <= items_vp.y {
             continue;
         }
-        if row.y > items_vp.bottom() + 4.0 {
+        if row.y >= items_vp.bottom() {
             break;
         }
         let wid = ID_ITEM_BASE.child(item.id);
@@ -329,22 +329,28 @@ pub(super) fn paint_browser(
             full_text_w
         };
 
-        ctx.text.draw_label(
-            &item.name,
-            &type_scale::LABEL_12,
-            Rect::new(text_x, row.y + 3.0, title_w, 16.0),
-            TextAlign::Start,
-            fg,
-            ctx.cmds,
-        );
-        ctx.text.draw_label(
-            &item.subtitle,
-            &type_scale::CAPTION_10,
-            Rect::new(text_x, row.y + 19.0, full_text_w, 14.0),
-            TextAlign::Start,
-            sub_fg,
-            ctx.cmds,
-        );
+        let title_r = Rect::new(text_x, row.y + 3.0, title_w, 16.0);
+        if title_r.y >= items_vp.y && title_r.bottom() <= items_vp.bottom() {
+            ctx.text.draw_label(
+                &item.name,
+                &type_scale::LABEL_12,
+                title_r,
+                TextAlign::Start,
+                fg,
+                ctx.cmds,
+            );
+        }
+        let sub_r = Rect::new(text_x, row.y + 19.0, full_text_w, 14.0);
+        if sub_r.y >= items_vp.y && sub_r.bottom() <= items_vp.bottom() {
+            ctx.text.draw_label(
+                &item.subtitle,
+                &type_scale::CAPTION_10,
+                sub_r,
+                TextAlign::Start,
+                sub_fg,
+                ctx.cmds,
+            );
+        }
 
         if show_audition {
             let aud_r = layout

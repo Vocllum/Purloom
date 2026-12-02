@@ -24,6 +24,7 @@ use crate::studio::{AutoRecordSession, Polled, Services, Studio};
 use crate::v2_sync::V2SyncState;
 use crate::ViewContext;
 
+pub use actions_settings::V2SettingsRuntime;
 pub(crate) use winit_host::run_v2_window;
 pub use winit_host::select_v2_services;
 

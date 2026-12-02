@@ -165,10 +165,25 @@ pub fn layout_mixer(body: Rect, vm: &StudioViewModel) -> MixerLayout {
     } else {
         body.width.max(48.0)
     };
-    let avail_scroll_w = (strips_clip_w - gap * scroll_count.saturating_sub(1) as f32).max(min_sw);
-    let sw = (avail_scroll_w / scroll_count.max(1) as f32).clamp(min_sw, max_sw);
-
     let strips_clip = Rect::new(body.x, body.y, strips_clip_w, body.height);
+    let sw = if scroll_count == 0 {
+        min_sw
+    } else {
+        let fit_all =
+            (strips_clip_w - gap * scroll_count.saturating_sub(1) as f32) / scroll_count as f32;
+        if fit_all >= min_sw {
+            fit_all.clamp(min_sw, max_sw)
+        } else {
+            // Fit an exact integer number of full channel strips inside `strips_clip` so no
+            // half-sliced strip dangles on the right edge before scrolling.
+            let vis_count = ((strips_clip_w + gap) / (min_sw + gap))
+                .floor()
+                .max(1.0) as usize;
+            let exact_w =
+                (strips_clip_w - gap * vis_count.saturating_sub(1) as f32) / vis_count as f32;
+            exact_w.clamp(min_sw, max_sw)
+        }
+    };
     let total_scroll_w =
         sw * scroll_count as f32 + gap * scroll_count.saturating_sub(1) as f32;
     let max_scroll = (total_scroll_w - strips_clip.width).max(0.0);
@@ -478,6 +493,11 @@ pub(crate) fn paint_mixer_with_overlay(
     let split = layout.scrollable_count.min(layout.strips.len());
     ctx.cmds.push(Command::PushClip(layout.strips_clip));
     for st in &layout.strips[..split] {
+        if st.rect.right() <= layout.strips_clip.x + 0.5
+            || st.rect.x >= layout.strips_clip.right() - 0.5
+        {
+            continue;
+        }
         let Some(tr) = vm.tracks.iter().find(|t| t.id == st.track_id) else {
             continue;
         };

@@ -10,7 +10,7 @@ pub const SNAPSHOT_WIDTH: u32 = 1_440;
 pub const SNAPSHOT_HEIGHT: u32 = 900;
 pub const V2_SNAPSHOT_WIDTH: u32 = 1_920;
 pub const V2_SNAPSHOT_HEIGHT: u32 = 1_080;
-pub const SNAPSHOT_USAGE: &str = "usage: purloom ui-snapshot <output-dir|out.png> [--project <folder>] [--gpu] [--cpu] [--theme day|night|meadow|tide|<path.json>] [--view arrange|mix|edit|comp] [--width W] [--height H] [--scale S]";
+pub const SNAPSHOT_USAGE: &str = "usage: purloom ui-snapshot <output-dir|out.png> [--project <folder>] [--gpu] [--cpu] [--theme day|night|meadow|tide|<path.json>] [--view arrange|mix|edit|comp] [--graph] [--clip-dock] [--settings general|audio|shortcuts|theme|extensions] [--width W] [--height H] [--scale S]";
 
 /// Renders a headless V2 UI PNG snapshot for any real `purloom_core::Project` (used by `purloom-mcp`).
 pub fn render_v2_snapshot_png(
@@ -52,6 +52,9 @@ pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
             custom_palette: None,
             view: purloom_features::ViewMode::Arrange,
             peek: false,
+            graph: false,
+            clip_dock: false,
+            settings_tab: None,
             width: SNAPSHOT_WIDTH,
             height: SNAPSHOT_HEIGHT,
             scale: 1.0,
@@ -67,6 +70,9 @@ struct V2SnapshotOpts {
     custom_palette: Option<(String, purloom_ui_core::Palette)>,
     view: purloom_features::ViewMode,
     peek: bool,
+    graph: bool,
+    clip_dock: bool,
+    settings_tab: Option<purloom_features::SettingsTab>,
     width: u32,
     height: u32,
     scale: f32,
@@ -566,6 +572,61 @@ fn write_v2_snapshot(
         }
     }
     crate::v2_sync::sync_from_studio(&mut studio, &mut wb.vm, &mut sync, 0.0);
+    if opts.graph {
+        if wb.vm.device_graphs.is_empty() {
+            if let Some(suite_tid) = studio
+                .project()
+                .tracks()
+                .iter()
+                .find(|t| t.devices.iter().any(|d| d.inner.is_some()))
+                .map(|t| t.id)
+            {
+                studio.select_v2_track(suite_tid);
+                wb.vm.selected_track_id = suite_tid.0;
+                crate::v2_sync::sync_from_studio(&mut studio, &mut wb.vm, &mut sync, 0.0);
+            }
+        }
+        if let Some(g) = wb.vm.device_graphs.first() {
+            wb.vm.open_device_graph_id = Some(g.owner_device_id);
+            wb.vm.selected_device_id = g.owner_device_id;
+        }
+        wb.workspace.bottom_open = true;
+        wb.workspace.bottom_tab = purloom_ui_core::BottomTab::Devices;
+        wb.workspace.bottom_height = wb.workspace.bottom_height.max(300.0);
+    }
+    if opts.clip_dock {
+        if let Some(mc) = wb
+            .vm
+            .clips
+            .iter()
+            .find(|c| {
+                c.kind == purloom_features::ClipKindVm::Midi
+                    && c.track_id == wb.vm.selected_track_id
+            })
+            .or_else(|| {
+                wb.vm
+                    .clips
+                    .iter()
+                    .find(|c| c.kind == purloom_features::ClipKindVm::Midi)
+            })
+            .cloned()
+        {
+            wb.vm.selected_track_id = mc.track_id;
+            wb.vm.selected_clip_id = mc.id;
+            studio.select_v2_track(purloom_core::TrackId(mc.track_id));
+            crate::v2_sync::sync_from_studio(&mut studio, &mut wb.vm, &mut sync, 0.0);
+            wb.vm.selected_clip_id = mc.id;
+        }
+        wb.workspace.bottom_open = true;
+        wb.workspace.bottom_tab = purloom_ui_core::BottomTab::Clip;
+        wb.workspace.bottom_height = wb.workspace.bottom_height.max(290.0);
+    }
+    if let Some(tab) = opts.settings_tab {
+        let mut settings_rt = crate::v2_app::V2SettingsRuntime::in_memory();
+        settings_rt.profile.theme = opts.theme;
+        settings_rt.sync_to_vm(&mut wb.vm, &[]);
+        wb.open_preferences_tab(tab);
+    }
     if opts.peek {
         wb.open_context_peek();
     }
@@ -654,6 +715,9 @@ pub fn snapshot_command(
     let mut custom_palette: Option<(String, purloom_ui_core::Palette)> = None;
     let mut view = purloom_features::ViewMode::Arrange;
     let mut peek = false;
+    let mut graph = false;
+    let mut clip_dock = false;
+    let mut settings_tab: Option<purloom_features::SettingsTab> = None;
     let mut width = V2_SNAPSHOT_WIDTH;
     let mut height = V2_SNAPSHOT_HEIGHT;
     let mut scale = 1.0_f32;
@@ -666,6 +730,43 @@ pub fn snapshot_command(
             Some("--cpu") => use_cpu = true,
             Some("--v2") => is_v2 = true,
             Some("--peek") => peek = true,
+            Some("--graph") => graph = true,
+            Some("--clip-dock") => clip_dock = true,
+            Some("--settings") => {
+                if let Some(next_str) = args
+                    .get(i + 1)
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.starts_with('-'))
+                {
+                    match next_str.to_ascii_lowercase().as_str() {
+                        "general" => {
+                            settings_tab = Some(purloom_features::SettingsTab::General);
+                            i += 1;
+                        }
+                        "audio" => {
+                            settings_tab = Some(purloom_features::SettingsTab::Audio);
+                            i += 1;
+                        }
+                        "shortcuts" => {
+                            settings_tab = Some(purloom_features::SettingsTab::Shortcuts);
+                            i += 1;
+                        }
+                        "theme" => {
+                            settings_tab = Some(purloom_features::SettingsTab::Theme);
+                            i += 1;
+                        }
+                        "extensions" => {
+                            settings_tab = Some(purloom_features::SettingsTab::Extensions);
+                            i += 1;
+                        }
+                        _ => {
+                            settings_tab = Some(purloom_features::SettingsTab::Theme);
+                        }
+                    }
+                } else {
+                    settings_tab = Some(purloom_features::SettingsTab::Theme);
+                }
+            }
             Some("--project") => {
                 i += 1;
                 let Some(val) = args.get(i) else {
@@ -811,6 +912,9 @@ pub fn snapshot_command(
             custom_palette,
             view,
             peek,
+            graph,
+            clip_dock,
+            settings_tab,
             width,
             height,
             scale,
@@ -962,6 +1066,9 @@ mod tests {
                 custom_palette: None,
                 view: purloom_features::ViewMode::Arrange,
                 peek: false,
+                graph: false,
+                clip_dock: false,
+                settings_tab: None,
                 width: 800,
                 height: 500,
                 scale: 1.0,

@@ -172,7 +172,11 @@ pub(crate) fn paint_rows_and_clips(
         });
     }
 
+    let body_vp = layout.body_rect;
     for row in &layout.rows {
+        if row.header.bottom() <= body_vp.y || row.header.y >= body_vp.bottom() {
+            continue;
+        }
         let Some(tr) = vm.tracks.iter().find(|t| t.id == row.track_id) else {
             continue;
         };
@@ -238,7 +242,7 @@ pub(crate) fn paint_rows_and_clips(
                     ctx.cmds,
                 );
             }
-            if let Some(mr) = row.mute_btn {
+            if let Some(mr) = row.mute_btn.filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom()) {
                 paint_msr_letter_btn(
                     ctx,
                     mr,
@@ -250,7 +254,7 @@ pub(crate) fn paint_rows_and_clips(
                     input.is_pressed(ID_MUTE_BASE.child(tr.id)),
                 );
             }
-            if let Some(sr) = row.solo_btn {
+            if let Some(sr) = row.solo_btn.filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom()) {
                 paint_msr_letter_btn(
                     ctx,
                     sr,
@@ -293,19 +297,22 @@ pub(crate) fn paint_rows_and_clips(
                 .auto_btn
                 .or(row.mute_btn)
                 .map_or(row.header.right() - 8.0, |b| b.x - 4.0);
-            ctx.text.draw_label(
-                &tr.name,
-                &type_scale::LABEL_12,
-                Rect::new(
-                    row.header.x + 28.0,
-                    row.header.y + 4.0,
-                    (name_right - (row.header.x + 28.0)).max(16.0),
-                    20.0,
-                ),
-                TextAlign::Start,
-                pal.ink,
-                ctx.cmds,
+            let name_rect = Rect::new(
+                row.header.x + 28.0,
+                row.header.y + 4.0,
+                (name_right - (row.header.x + 28.0)).max(16.0),
+                20.0,
             );
+            if name_rect.y >= body_vp.y && name_rect.bottom() <= body_vp.bottom() {
+                ctx.text.draw_label(
+                    &tr.name,
+                    &type_scale::LABEL_12,
+                    name_rect,
+                    TextAlign::Start,
+                    pal.ink,
+                    ctx.cmds,
+                );
+            }
             if let Some(ar) = row.auto_btn {
                 let wid = ID_AUTO_BASE.child(tr.id);
                 let hov = input.hovered() == Some(wid);
@@ -326,7 +333,7 @@ pub(crate) fn paint_rows_and_clips(
                 });
                 draw_icon(Icon::Automation, ar.inflate(-3.0), fg, ctx.cmds);
             }
-            if let Some(mr) = row.mute_btn {
+            if let Some(mr) = row.mute_btn.filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom()) {
                 paint_msr_letter_btn(
                     ctx,
                     mr,
@@ -338,7 +345,7 @@ pub(crate) fn paint_rows_and_clips(
                     input.is_pressed(ID_MUTE_BASE.child(tr.id)),
                 );
             }
-            if let Some(sr) = row.solo_btn {
+            if let Some(sr) = row.solo_btn.filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom()) {
                 paint_msr_letter_btn(
                     ctx,
                     sr,
@@ -386,15 +393,18 @@ pub(crate) fn paint_rows_and_clips(
                     tcol,
                     WidgetState::from_input(ID_GAIN_BASE.child(tr.id), input),
                 );
-                let db_txt = format!("{:.1}", tr.gain_db);
-                ctx.text.draw_label(
-                    &db_txt,
-                    &type_scale::MONO_10_5,
-                    Rect::new(sr.right() + 4.0, sr.y - 1.0, 36.0, 16.0),
-                    TextAlign::End,
-                    pal.muted,
-                    ctx.cmds,
-                );
+                let db_rect = Rect::new(sr.right() + 4.0, sr.y - 1.0, 36.0, 16.0);
+                if db_rect.y >= body_vp.y && db_rect.bottom() <= body_vp.bottom() {
+                    let db_txt = format!("{:.1}", tr.gain_db);
+                    ctx.text.draw_label(
+                        &db_txt,
+                        &type_scale::MONO_10_5,
+                        db_rect,
+                        TextAlign::End,
+                        pal.muted,
+                        ctx.cmds,
+                    );
+                }
             }
             if selected {
                 ctx.cmds.push(Command::Rect {
@@ -423,14 +433,24 @@ pub(crate) fn paint_rows_and_clips(
     let bar_ticks = vm.bar_ticks();
     let px_per_tick = layout.viewport.px_per_tick;
     let snap_grid = arranger_snap_ticks(vm);
+    let tl_vp = layout.timeline_rect;
     for &(clip_id, cr) in &layout.clip_rects {
+        if cr.bottom() <= tl_vp.y
+            || cr.y >= tl_vp.bottom()
+            || cr.right() <= tl_vp.x
+            || cr.x >= tl_vp.right()
+        {
+            continue;
+        }
         if let Some(clip) = vm.clips.iter().find(|c| c.id == clip_id) {
             let content = match clip.kind {
                 ClipKindVm::Audio => ClipContent::AudioWaveform(&clip.peaks),
                 ClipKindVm::Midi => ClipContent::MidiNotes(&clip.mini_notes),
             };
             let clip_col = clip.color(ctx.theme);
-            let mut spec = ClipSpec::new(&clip.title, clip_col, content);
+            let title_visible = cr.y >= tl_vp.y && cr.y + 18.0 <= tl_vp.bottom();
+            let title_str = if title_visible { clip.title.as_str() } else { "" };
+            let mut spec = ClipSpec::new(title_str, clip_col, content);
             spec.selected = vm.selected_clip_id == clip.id;
             spec.muted = clip.muted
                 || vm

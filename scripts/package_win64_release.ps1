@@ -330,12 +330,14 @@ try {
 $BuildDateUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 $RustcVersion = (& rustc --version).Trim()
 $CargoVersion = (& cargo --version).Trim()
+$rustcHostLine = (& rustc -vV 2>$null | Select-String '^host:\s+(.+)$' | Select-Object -First 1)
+$rustcHost = if ($rustcHostLine) { $rustcHostLine.Matches[0].Groups[1].Value.Trim() } else { "unknown" }
 $AppVersionLine = (Invoke-ProcessCapture -FilePath (Join-Path $CleanOutDir "purloom.exe") -Arguments @("--version")).Stdout.Trim()
 
 $VersionContent = @"
 Product: Purloom Studio (Project. Lotus)
 Version: $AppVersionLine
-Target: x86_64-pc-windows-msvc
+Target: $rustcHost
 Git Commit: $GitCommitFull ($GitCommitShort)
 Git Branch: $GitBranch
 Built (UTC): $BuildDateUtc

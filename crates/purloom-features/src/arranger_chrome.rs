@@ -322,14 +322,18 @@ pub(crate) fn paint_ruler_and_sections(
             color: if major { pal.line_strong } else { pal.line },
         });
         let lbl = format!("{}", b + 1);
-        ctx.text.draw_label(
-            &lbl,
-            &type_scale::MONO_10_5,
-            Rect::new(bx + 4.0, r.y + 22.0, 28.0, 18.0),
-            TextAlign::Start,
-            if major { pal.ink } else { pal.muted },
-            ctx.cmds,
-        );
+        let lbl_x = bx + 4.0;
+        let avail_w = r.right() - lbl_x - 2.0;
+        if avail_w >= 14.0 {
+            ctx.text.draw_label(
+                &lbl,
+                &type_scale::MONO_10_5,
+                Rect::new(lbl_x, r.y + 22.0, avail_w.min(28.0), 18.0),
+                TextAlign::Start,
+                if major { pal.ink } else { pal.muted },
+                ctx.cmds,
+            );
+        }
     }
 
     if let Some((pill, p_lbl)) = playhead_pill {

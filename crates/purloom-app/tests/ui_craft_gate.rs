@@ -1,0 +1,1467 @@
+//! UI Craft Gate & Regression Audit Suite (`ui_craft_gate`).
+//!
+//! Enforces three deterministic release-quality craft invariants across the V2 workbench:
+//! 1. 6 canonical views × 3 resolutions/scales:
+//!    - Zero missing glyphs (`ShapedText::missing_glyphs == 0` + rendered `.notdef` mask check)
+//!    - `Command::Mask` clip-containment inside the active `PushClip` intersection / viewport
+//!    - Zero sibling leaf interactive control overlaps (`>= 0.5 px²`) on the same `ZLayer`
+//!    - Non-empty scene with strictly finite geometry & color channels
+//! 2. WCAG 2.1 contrast ratios across all 4 built-in themes (`Day`, `Night`, `Meadow`, `Tide`)
+//!    plus the external `anodized_aluminum.json` custom theme fixture (`ink` >= 7.0 AAA,
+//!    `sub` >= 4.5 AA against both `desk` and `sheet`).
+//! 3. Repository hygiene: zero `"Quiet Hours"`, `fn showcase(`, or `// WIRE(` slop/stubs under `crates/`.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Once};
+
+use purloom_app::studio::{Services, Studio};
+use purloom_app::{QueuedV2Dialogs, V2Controller};
+use purloom_features::shell::ShellDialogSlot;
+use purloom_features::{
+    piano_roll, ClipKindVm, SettingsTab, StudioViewModel, V2Action, V2Workbench, ViewMode,
+};
+use purloom_gfx::{Color, Command, PathVerb, Point, Rect, Scene};
+use purloom_ui_core::{
+    type_scale, BottomTab, CursorIcon, HitRegion, Locale, Palette, TextEngine, ThemeId, TypeStyle,
+    UiStr, WidgetId,
+};
+
+const DT: f32 = 1.0 / 60.0;
+const CLIP_TOLERANCE_PX: f32 = 1.0;
+const OVERLAP_THRESHOLD_PX2: f32 = 0.5;
+
+fn ensure_silent_audio_env() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        std::env::set_var("PURLOOM_AUDIO", "null");
+    });
+}
+
+fn null_services() -> Services {
+    ensure_silent_audio_env();
+    Services::null(Arc::new(|| {}))
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "purloom-ui-craft-gate-{label}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self { path: dir }
+    }
+
+    fn child(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Known static `WidgetId::named(...)` names for human-readable diagnostic output.
+const KNOWN_WIDGET_NAMES: &[&str] = &[
+    "arr.add_track",
+    "arr.arm",
+    "arr.auto",
+    "arr.auto_lane",
+    "arr.bounce",
+    "arr.clip",
+    "arr.consolidate",
+    "arr.del_clip",
+    "arr.del_track",
+    "arr.dup",
+    "arr.fold",
+    "arr.follow",
+    "arr.gain",
+    "arr.grid",
+    "arr.header_col",
+    "arr.minimap",
+    "arr.mute",
+    "arr.quantize",
+    "arr.ruler",
+    "arr.snap",
+    "arr.solo",
+    "arr.split",
+    "arr.timeline",
+    "arr.tool.draw",
+    "arr.tool.ptr",
+    "arr.tool.slice",
+    "arr.track",
+    "arr.zoom_in",
+    "arr.zoom_out",
+    "clap_banner.bg",
+    "clap_banner.bypass",
+    "clap_banner.details",
+    "clap_banner.dismiss",
+    "clap_banner.reload",
+    "comp.flatten",
+    "comp.mode.audition",
+    "comp.mode.comp",
+    "comp.mode.trim",
+    "comp.new_clip",
+    "comp.ruler",
+    "comp.scrub.fade_in",
+    "comp.scrub.fade_out",
+    "comp.scrub.gain",
+    "comp.scrub.xfade",
+    "comp.take",
+    "comp.take.solo",
+    "comp.toolbar.audition",
+    "comp.toolbar.auto_xfade",
+    "comp.toolbar.follow",
+    "comp.toolbar.hide_unused",
+    "comp.xfade_badge",
+    "comp.xfade_badge.seam",
+    "comp.zoom.spectrum",
+    "comp.zoom.transient",
+    "comp.zoom.wave",
+    "comp.zoom.zero",
+    "dock.clip.comp_lane",
+    "dock.clip.env_link",
+    "dock.clip.fade_in",
+    "dock.clip.fade_out",
+    "dock.clip.follow_action",
+    "dock.clip.gain",
+    "dock.clip.loop",
+    "dock.clip.loop_len",
+    "dock.clip.loop_start",
+    "dock.clip.mute",
+    "dock.clip.open_edit",
+    "dock.clip.pitch_fine",
+    "dock.clip.preview_strip",
+    "dock.clip.stretch_ratio",
+    "dock.clip.transpose",
+    "dock.clip.warp_mode",
+    "dock.clip.warp_ratio_chip",
+    "dock.dev.bypass",
+    "dock.dev.card",
+    "dock.dev.graph_toggle",
+    "dock.dev.mod_toggle",
+    "dock.dev.param",
+    "dock.dev.preset",
+    "dock.eq.curve",
+    "dock.eq.node",
+    "dock.filter",
+    "dock.mix.inserts",
+    "dock.mix.io",
+    "dock.mix.sends",
+    "dock.mod.add",
+    "dock.mod.assign",
+    "dock.mod.chip",
+    "dock.mod.depth",
+    "dock.mod.header_toggle",
+    "dock.mod.map",
+    "dock.mod.remove",
+    "dock.mod.slot",
+    "dock.mod.strip",
+    "dock.tab.clip",
+    "dock.tab.devices",
+    "dock.tab.mixer",
+    "dock.wave",
+    "footer.engine.gear",
+    "footer.toast.card",
+    "footer.toast.dismiss",
+    "footer.toggle.bottom",
+    "footer.toggle.comp",
+    "footer.toggle.layout_edit",
+    "footer.toggle.left",
+    "footer.toggle.right",
+    "footer.view.arrange",
+    "footer.view.edit",
+    "footer.view.mix",
+    "graph.add_module",
+    "graph.back_surface",
+    "graph.canvas",
+    "graph.node",
+    "graph.node.del",
+    "graph.port",
+    "graph.wire",
+    "inspector.add_device",
+    "inspector.add_send",
+    "inspector.clip.gain",
+    "inspector.clip.groove",
+    "inspector.clip.loop",
+    "inspector.clip.quantize",
+    "inspector.clip.swatch",
+    "inspector.clip.transpose",
+    "inspector.device",
+    "inspector.hist.canvas",
+    "inspector.hist.chance",
+    "inspector.hist.humanize",
+    "inspector.hist.offset",
+    "inspector.hist.spread",
+    "inspector.hist.target",
+    "inspector.hist.timing",
+    "inspector.hist.velocity",
+    "inspector.send",
+    "inspector.tab.inspector",
+    "inspector.tab.track",
+    "inspector.track.auto_mode",
+    "inspector.track.auto_target",
+    "inspector.track.io_audio_in",
+    "inspector.track.io_in",
+    "inspector.track.io_midi_in",
+    "inspector.track.io_out",
+    "launcher.add_scene",
+    "launcher.back_to_arranger",
+    "launcher.body",
+    "launcher.follow_action",
+    "launcher.quantize",
+    "launcher.return_all",
+    "launcher.return_track",
+    "launcher.scene",
+    "launcher.slot",
+    "launcher.stop_all",
+    "launcher.track_stop",
+    "mix.arm",
+    "mix.fader",
+    "mix.fx",
+    "mix.insert",
+    "mix.master_meter",
+    "mix.meter",
+    "mix.mute",
+    "mix.pan",
+    "mix.room",
+    "mix.scroll",
+    "mix.solo",
+    "mix.strip",
+    "peek.body",
+    "peek.close",
+    "peek.header",
+    "peek.knob",
+    "peek.pin",
+    "peek.promote",
+    "peek.xfade.eq",
+    "peek.xfade.len",
+    "peek.xfade.lin",
+    "peek.xfade.zero",
+    "pr.audition",
+    "pr.auto_plot",
+    "pr.expr",
+    "pr.expr.plot",
+    "pr.expr.point",
+    "pr.expr.stem",
+    "pr.expr_toggle",
+    "pr.fold",
+    "pr.follow",
+    "pr.ghost",
+    "pr.grid",
+    "pr.note",
+    "pr.scale",
+    "pr.snap",
+    "pr.tool.draw",
+    "pr.tool.select",
+    "pr.tool.slice",
+    "recovery.modal.bg",
+    "recovery.modal.discard",
+    "recovery.modal.recover",
+    "settings.audio.buf",
+    "settings.audio.count_in",
+    "settings.audio.dag_workers",
+    "settings.audio.device",
+    "settings.audio.driver",
+    "settings.audio.met_down",
+    "settings.audio.met_mute",
+    "settings.audio.met_routing",
+    "settings.audio.met_up",
+    "settings.audio.sr",
+    "settings.clap.default_paths",
+    "settings.clap.reload",
+    "settings.clap.remove_path",
+    "settings.clap.rescan",
+    "settings.clap.unquarantine",
+    "settings.general.autosave",
+    "settings.general.clip_fades",
+    "settings.general.interval",
+    "settings.general.recovery",
+    "settings.general.welcome",
+    "settings.modal.bg",
+    "settings.modal.close",
+    "settings.modal.done",
+    "settings.shortcuts.rebind",
+    "settings.shortcuts.reset",
+    "settings.shortcuts.reset_all",
+    "settings.shortcuts.scope",
+    "settings.shortcuts.search",
+    "settings.shortcuts.search_clear",
+    "settings.tab",
+    "settings.theme.ambient",
+    "settings.theme.card",
+    "settings.theme.import_json",
+    "settings.theme.reduce_transparency",
+    "settings.theme.reduced_motion",
+    "shell.clap_banner.dismiss",
+    "shell.clap_banner.reload",
+    "shell.color.apply_track",
+    "shell.color.default",
+    "shell.color.swatch",
+    "shell.context_menu.bg",
+    "shell.context_menu.item",
+    "shell.dialog.close",
+    "shell.dialog.primary",
+    "shell.dialog.secondary",
+    "shell.inline_numeric_edit",
+    "shell.mod_map.done",
+    "shell.popover.bg",
+    "shell.popover.item",
+    "shell.split.bottom",
+    "shell.split.left",
+    "shell.split.right",
+    "shell.toast.dismiss",
+    "sidebar.assistant.action",
+    "sidebar.assistant.apply",
+    "sidebar.assistant.dismiss",
+    "sidebar.assistant.input",
+    "sidebar.assistant.send",
+    "sidebar.browser.list",
+    "sidebar.cat",
+    "sidebar.item",
+    "sidebar.item.audition",
+    "sidebar.project.device",
+    "sidebar.project.device.bypass",
+    "sidebar.project.export.dawproject",
+    "sidebar.project.export.midi",
+    "sidebar.project.export.wav",
+    "sidebar.project.save",
+    "sidebar.project.track",
+    "sidebar.search",
+    "sidebar.search.clear",
+    "sidebar.subcat.all",
+    "sidebar.subcat.effects",
+    "sidebar.subcat.instruments",
+    "sidebar.tab.assistant",
+    "sidebar.tab.browser",
+    "sidebar.tab.project",
+    "topbar.auto_mode",
+    "topbar.automation",
+    "topbar.bpm",
+    "topbar.capture_midi",
+    "topbar.export",
+    "topbar.freeze_track",
+    "topbar.groove",
+    "topbar.layout_preset",
+    "topbar.loop",
+    "topbar.menu",
+    "topbar.metronome",
+    "topbar.play",
+    "topbar.pos",
+    "topbar.record",
+    "topbar.redo",
+    "topbar.rewind",
+    "topbar.save",
+    "topbar.settings",
+    "topbar.stop",
+    "topbar.theme_menu",
+    "topbar.undo",
+    "topbar.win_close",
+    "topbar.win_max",
+    "topbar.win_min",
+];
+
+/// Full-panel, canvas, scroll-area, and modal/popover backdrop container IDs that intentionally
+/// sit behind leaf interactive controls on the same layer.
+const CONTAINER_WIDGET_NAMES: &[&str] = &[
+    "arr.timeline",
+    "arr.grid",
+    "arr.header_col",
+    "arr.minimap",
+    "arr.auto_lane",
+    "pr.grid",
+    "pr.auto_plot",
+    "pr.expr.plot",
+    "graph.canvas",
+    "mix.scroll",
+    "mix.room",
+    "sidebar.browser.list",
+    "launcher.body",
+    "peek.body",
+    "inspector.hist.canvas",
+    "dock.eq.curve",
+    "dock.mod.strip",
+    "shell.popover.bg",
+    "shell.context_menu.bg",
+    "settings.modal.bg",
+    "recovery.modal.bg",
+    "clap_banner.bg",
+    "footer.toast.card",
+];
+
+fn build_widget_name_map(vm: &StudioViewModel) -> HashMap<WidgetId, String> {
+    let mut map = HashMap::new();
+    let mut child_keys: Vec<u64> = (0..64).collect();
+    for tr in &vm.tracks {
+        child_keys.push(tr.id);
+    }
+    for c in &vm.clips {
+        child_keys.push(c.id);
+    }
+    for d in &vm.devices {
+        child_keys.push(d.id);
+        for p in &d.params {
+            child_keys.push(p.id);
+            child_keys.push((d.id << 32) ^ p.id);
+        }
+    }
+    for n in &vm.midi_notes {
+        child_keys.push(n.id);
+    }
+    for item in &vm.browser_items {
+        child_keys.push(item.id);
+    }
+    for g in &vm.device_graphs {
+        child_keys.push(g.owner_device_id);
+        for node in &g.nodes {
+            child_keys.push(node.id);
+        }
+        for wire in &g.wires {
+            child_keys.push(wire.id);
+        }
+    }
+    child_keys.sort_unstable();
+    child_keys.dedup();
+
+    for &name in KNOWN_WIDGET_NAMES {
+        let base = WidgetId::named(name);
+        map.insert(base, name.to_owned());
+        for &k in &child_keys {
+            map.entry(base.child(k))
+                .or_insert_with(|| format!("{name}[{k}]"));
+        }
+    }
+    map
+}
+
+fn build_container_id_set(vm: &StudioViewModel) -> HashSet<WidgetId> {
+    let mut set = HashSet::new();
+    for &name in CONTAINER_WIDGET_NAMES {
+        let base = WidgetId::named(name);
+        set.insert(base);
+        for i in 0..32u64 {
+            set.insert(base.child(i));
+        }
+        for tr in &vm.tracks {
+            set.insert(base.child(tr.id));
+        }
+        for d in &vm.devices {
+            set.insert(base.child(d.id));
+        }
+    }
+    set
+}
+
+fn format_widget_id(id: WidgetId, names: &HashMap<WidgetId, String>) -> String {
+    match names.get(&id) {
+        Some(name) => format!("{name} (0x{:016x})", id.0),
+        None => format!("WidgetId(0x{:016x})", id.0),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CanonicalView {
+    ArrangeDay,
+    ArrangeNight,
+    ArrangeModularGraph,
+    ArrangePianoRollDock,
+    MixerNight,
+    PreferencesDay,
+}
+
+impl CanonicalView {
+    const ALL: [Self; 6] = [
+        Self::ArrangeDay,
+        Self::ArrangeNight,
+        Self::ArrangeModularGraph,
+        Self::ArrangePianoRollDock,
+        Self::MixerNight,
+        Self::PreferencesDay,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::ArrangeDay => "Arrange + Day",
+            Self::ArrangeNight => "Arrange + Night",
+            Self::ArrangeModularGraph => "Arrange + ModularGraph",
+            Self::ArrangePianoRollDock => "Arrange + PianoRollDock",
+            Self::MixerNight => "Mixer + Night",
+            Self::PreferencesDay => "Preferences + Day",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ResolutionSpec {
+    Logical { width: u32, height: u32, scale: f32 },
+    Physical { phys_w: u32, phys_h: u32, scale: f32 },
+}
+
+impl ResolutionSpec {
+    const ALL: [Self; 3] = [
+        Self::Logical {
+            width: 1280,
+            height: 800,
+            scale: 1.0,
+        },
+        Self::Logical {
+            width: 1440,
+            height: 900,
+            scale: 1.0,
+        },
+        Self::Physical {
+            phys_w: 2560,
+            phys_h: 1440,
+            scale: 1.5,
+        },
+    ];
+
+    fn label(self) -> String {
+        match self {
+            Self::Logical {
+                width,
+                height,
+                scale,
+            } => format!("{width}x{height}@{scale:.1}x (logical)"),
+            Self::Physical {
+                phys_w,
+                phys_h,
+                scale,
+            } => format!("{phys_w}x{phys_h}@{scale:.1}x (physical)"),
+        }
+    }
+}
+
+fn configure_view(ctrl: &mut V2Controller, view: CanonicalView) {
+    // Reset transient shell state cleanly between views.
+    {
+        let wb = ctrl.workbench_mut();
+        wb.workspace = purloom_ui_core::Workspace::default();
+        wb.workspace.reduced_motion = true;
+        wb.launcher_open = false;
+        wb.clear_clap_crash_banner();
+        wb.clear_notice();
+        wb.close_dialog();
+        wb.vm.open_device_graph_id = None;
+    }
+
+    match view {
+        CanonicalView::ArrangeDay => {
+            let wb = ctrl.workbench_mut();
+            wb.set_theme(ThemeId::Day);
+            wb.set_custom_palette(None);
+            wb.set_view_mode(ViewMode::Arrange);
+            wb.workspace.bottom_open = true;
+            wb.workspace.bottom_tab = BottomTab::Devices;
+        }
+        CanonicalView::ArrangeNight => {
+            let wb = ctrl.workbench_mut();
+            wb.set_theme(ThemeId::Night);
+            wb.set_custom_palette(None);
+            wb.set_view_mode(ViewMode::Arrange);
+            wb.workspace.bottom_open = true;
+            wb.workspace.bottom_tab = BottomTab::Devices;
+        }
+        CanonicalView::ArrangeModularGraph => {
+            let suite_track_id = ctrl
+                .studio()
+                .project()
+                .tracks()
+                .iter()
+                .find(|t| t.devices.iter().any(|d| d.inner.is_some()))
+                .map(|t| t.id)
+                .expect("reference project must contain a track with a Suite device");
+            ctrl.dispatch_actions(&[V2Action::SelectTrack(suite_track_id.0)]);
+            let _ = ctrl.poll_and_sync(0.0);
+
+            let wb = ctrl.workbench_mut();
+            wb.set_theme(ThemeId::Day);
+            wb.set_custom_palette(None);
+            wb.set_view_mode(ViewMode::Arrange);
+            let suite_id = wb
+                .vm
+                .device_graphs
+                .first()
+                .map(|g| g.owner_device_id)
+                .expect("selected Suite track must expose at least one device_graph");
+            wb.vm.open_device_graph_id = Some(suite_id);
+            wb.vm.selected_device_id = suite_id;
+            wb.workspace.bottom_open = true;
+            wb.workspace.bottom_tab = BottomTab::Devices;
+            wb.workspace.bottom_height = 300.0;
+        }
+        CanonicalView::ArrangePianoRollDock => {
+            let midi_clip = ctrl
+                .vm()
+                .clips
+                .iter()
+                .find(|c| c.kind == ClipKindVm::Midi)
+                .expect("reference project must contain a MIDI clip")
+                .clone();
+            ctrl.dispatch_actions(&[
+                V2Action::SelectTrack(midi_clip.track_id),
+                V2Action::SelectClip(midi_clip.id),
+            ]);
+            let _ = ctrl.poll_and_sync(0.0);
+
+            let wb = ctrl.workbench_mut();
+            wb.set_theme(ThemeId::Day);
+            wb.set_custom_palette(None);
+            wb.set_view_mode(ViewMode::Arrange);
+            wb.vm.selected_track_id = midi_clip.track_id;
+            wb.vm.selected_clip_id = midi_clip.id;
+            wb.workspace.bottom_open = true;
+            wb.workspace.bottom_tab = BottomTab::Clip;
+            wb.workspace.bottom_height = 290.0;
+        }
+        CanonicalView::MixerNight => {
+            let wb = ctrl.workbench_mut();
+            wb.set_theme(ThemeId::Night);
+            wb.set_custom_palette(None);
+            wb.set_view_mode(ViewMode::Mix);
+        }
+        CanonicalView::PreferencesDay => {
+            let _ = ctrl.poll_and_sync(0.0);
+            let wb = ctrl.workbench_mut();
+            wb.set_theme(ThemeId::Day);
+            wb.set_custom_palette(None);
+            wb.set_view_mode(ViewMode::Arrange);
+            wb.open_preferences_tab(SettingsTab::Theme);
+            assert!(
+                matches!(wb.active_dialog, Some(ShellDialogSlot::Preferences { .. })),
+                "Preferences dialog must be open"
+            );
+            assert_eq!(wb.settings_state.tab, SettingsTab::Theme);
+        }
+    }
+}
+
+fn render_frame(wb: &mut V2Workbench, res: ResolutionSpec) -> purloom_features::V2FrameOutput {
+    match res {
+        ResolutionSpec::Logical {
+            width,
+            height,
+            scale,
+        } => wb.frame(width, height, scale, DT, &[]),
+        ResolutionSpec::Physical {
+            phys_w,
+            phys_h,
+            scale,
+        } => wb.frame_physical(phys_w, phys_h, scale, DT, &[]),
+    }
+}
+
+fn check_point_finite(p: Point) -> bool {
+    p.x.is_finite() && p.y.is_finite()
+}
+
+fn check_rect_finite(r: Rect) -> bool {
+    r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite()
+}
+
+fn check_color_finite(c: Color) -> bool {
+    c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && c.a.is_finite()
+}
+
+fn verify_scene_finite_and_non_empty(scene: &Scene, context: &str, failures: &mut Vec<String>) {
+    if scene.commands().is_empty() {
+        failures.push(format!("[{context}] flattened scene is empty"));
+        return;
+    }
+    if !scene.scale().is_finite() || scene.scale() <= 0.0 {
+        failures.push(format!(
+            "[{context}] non-finite/invalid scene scale: {}",
+            scene.scale()
+        ));
+    }
+    if !check_color_finite(scene.background()) {
+        failures.push(format!(
+            "[{context}] non-finite scene background: {:?}",
+            scene.background()
+        ));
+    }
+    for (idx, cmd) in scene.commands().iter().enumerate() {
+        let ok = match cmd {
+            Command::Rect {
+                rect,
+                radius,
+                color,
+            } => check_rect_finite(*rect) && radius.is_finite() && check_color_finite(*color),
+            Command::Outline {
+                rect,
+                radius,
+                width,
+                color,
+            } => {
+                check_rect_finite(*rect)
+                    && radius.is_finite()
+                    && width.is_finite()
+                    && check_color_finite(*color)
+            }
+            Command::Gradient {
+                rect,
+                radius,
+                top,
+                bottom,
+            } => {
+                check_rect_finite(*rect)
+                    && radius.is_finite()
+                    && check_color_finite(*top)
+                    && check_color_finite(*bottom)
+            }
+            Command::Line {
+                from,
+                to,
+                width,
+                color,
+            } => {
+                check_point_finite(*from)
+                    && check_point_finite(*to)
+                    && width.is_finite()
+                    && check_color_finite(*color)
+            }
+            Command::Circle {
+                center,
+                radius,
+                color,
+            } => check_point_finite(*center) && radius.is_finite() && check_color_finite(*color),
+            Command::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+                width,
+                color,
+            } => {
+                check_point_finite(*center)
+                    && radius.is_finite()
+                    && start.is_finite()
+                    && sweep.is_finite()
+                    && width.is_finite()
+                    && check_color_finite(*color)
+            }
+            Command::Ribbon { points, color } => {
+                check_color_finite(*color)
+                    && points
+                        .iter()
+                        .all(|rp| check_point_finite(rp.at) && rp.width.is_finite())
+            }
+            Command::Polygon { points, color } => {
+                check_color_finite(*color) && points.iter().all(|&p| check_point_finite(p))
+            }
+            Command::Mask { color, .. } => check_color_finite(*color),
+            Command::Tile { rect, color, .. } => {
+                check_rect_finite(*rect) && check_color_finite(*color)
+            }
+            Command::PushClip(rect) => check_rect_finite(*rect),
+            Command::PopClip | Command::PopLayer => true,
+            Command::Shadow {
+                rect,
+                radius,
+                blur,
+                spread,
+                offset,
+                color,
+            }
+            | Command::InnerShadow {
+                rect,
+                radius,
+                blur,
+                spread,
+                offset,
+                color,
+            } => {
+                check_rect_finite(*rect)
+                    && radius.is_finite()
+                    && blur.is_finite()
+                    && spread.is_finite()
+                    && check_point_finite(*offset)
+                    && check_color_finite(*color)
+            }
+            Command::LinearGradient {
+                rect,
+                radius,
+                from,
+                to,
+                stops,
+            } => {
+                check_rect_finite(*rect)
+                    && radius.is_finite()
+                    && check_point_finite(*from)
+                    && check_point_finite(*to)
+                    && stops
+                        .iter()
+                        .all(|(pos, c)| pos.is_finite() && check_color_finite(*c))
+            }
+            Command::Path { path, fill, stroke } => {
+                let verbs_ok = path.verbs().iter().all(|v| match *v {
+                    PathVerb::MoveTo(p) | PathVerb::LineTo(p) => check_point_finite(p),
+                    PathVerb::QuadTo(c, p) => check_point_finite(c) && check_point_finite(p),
+                    PathVerb::CubicTo(c1, c2, p) => {
+                        check_point_finite(c1) && check_point_finite(c2) && check_point_finite(p)
+                    }
+                    PathVerb::Close => true,
+                });
+                let fill_ok = fill.is_none_or(check_color_finite);
+                let stroke_ok = stroke.as_ref().is_none_or(|s| {
+                    s.width.is_finite()
+                        && check_color_finite(s.color)
+                        && s.dash
+                            .as_ref()
+                            .is_none_or(|d| d.iter().all(|v| v.is_finite()))
+                });
+                verbs_ok && fill_ok && stroke_ok
+            }
+            Command::Image { rect, .. } => check_rect_finite(*rect),
+            Command::PushRoundedClip { rect, radius } => {
+                check_rect_finite(*rect) && radius.is_finite()
+            }
+            Command::PushLayer {
+                bounds,
+                opacity,
+                backdrop,
+            } => {
+                check_rect_finite(*bounds)
+                    && opacity.is_finite()
+                    && backdrop.is_none_or(|b| match b {
+                        purloom_gfx::Backdrop::Blur { radius } => radius.is_finite(),
+                    })
+            }
+            Command::RoundedRect {
+                rect,
+                radii,
+                fill,
+                border_width,
+                border_color,
+            } => {
+                check_rect_finite(*rect)
+                    && radii.iter().all(|r| r.is_finite())
+                    && check_color_finite(*fill)
+                    && border_width.is_finite()
+                    && check_color_finite(*border_color)
+            }
+            Command::BackdropShader {
+                rect,
+                radius,
+                time_sec,
+                primary,
+                secondary,
+                ..
+            } => {
+                check_rect_finite(*rect)
+                    && radius.is_finite()
+                    && time_sec.is_finite()
+                    && check_color_finite(*primary)
+                    && check_color_finite(*secondary)
+            }
+            Command::BrushedMetal {
+                rect,
+                radius,
+                base,
+                tint,
+                chamfer_light,
+                chamfer_shade,
+                grain_strength,
+            } => {
+                check_rect_finite(*rect)
+                    && radius.iter().all(|r| r.is_finite())
+                    && check_color_finite(*base)
+                    && check_color_finite(*tint)
+                    && check_color_finite(*chamfer_light)
+                    && check_color_finite(*chamfer_shade)
+                    && grain_strength.is_finite()
+            }
+        };
+        if !ok {
+            failures.push(format!("[{context}] non-finite command #{idx}: {cmd:?}"));
+            break;
+        }
+        if let Some(b) = cmd.bounds(scene.scale()) {
+            if !check_rect_finite(b) {
+                failures.push(format!(
+                    "[{context}] non-finite bounds for command #{idx}: {b:?}"
+                ));
+                break;
+            }
+        }
+    }
+}
+
+/// Builds a set of exact `(width, height, coverage)` signatures for `.notdef` tofu glyphs
+/// produced by `TextEngine::new()` at `scale`, excluding any signature that also matches a
+/// legitimate character so there are zero false positives.
+fn collect_notdef_signatures(
+    te: &mut TextEngine,
+    scale: f32,
+) -> HashSet<(u32, u32, Vec<u8>)> {
+    te.set_scale(scale);
+    let styles: &[TypeStyle] = &[
+        type_scale::TITLE_15,
+        type_scale::DISPLAY_SERIF_13,
+        type_scale::TRANSPORT_LCD_17,
+        type_scale::LABEL_13,
+        type_scale::LABEL_12,
+        type_scale::BODY_12,
+        type_scale::READOUT_11,
+        type_scale::MONO_10_5,
+        type_scale::SMALL_10_5,
+        type_scale::CAPTION_10,
+    ];
+    let mut notdef_sigs = HashSet::new();
+    let mut cmds = Vec::new();
+    for style in styles {
+        // Private Use Area codepoint guaranteed not mapped in Geist/system UI fonts.
+        let shaped = te.shape_line("\u{E000}", style, None);
+        if shaped.missing_glyphs > 0 {
+            cmds.clear();
+            te.draw(&shaped, Point::new(0.0, 0.0), Color::rgb(255, 255, 255), &mut cmds);
+            for cmd in &cmds {
+                if let Command::Mask { mask, .. } = cmd {
+                    notdef_sigs.insert((mask.width(), mask.height(), mask.coverage().to_vec()));
+                }
+            }
+        }
+    }
+    // Remove any signature that could legitimately match an ordinary box-like glyph.
+    for valid_ch in ["O", "0", "口", "□", "■", "回", "日", "目"] {
+        for style in styles {
+            let shaped = te.shape_line(valid_ch, style, None);
+            if shaped.missing_glyphs == 0 {
+                cmds.clear();
+                te.draw(&shaped, Point::new(0.0, 0.0), Color::rgb(255, 255, 255), &mut cmds);
+                for cmd in &cmds {
+                    if let Command::Mask { mask, .. } = cmd {
+                        notdef_sigs.remove(&(
+                            mask.width(),
+                            mask.height(),
+                            mask.coverage().to_vec(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    notdef_sigs
+}
+
+fn verify_zero_missing_glyphs_for_vm(
+    te: &mut TextEngine,
+    vm: &StudioViewModel,
+    context: &str,
+    failures: &mut Vec<String>,
+) {
+    let mut labels: Vec<(&'static str, &str, TypeStyle)> = Vec::new();
+    for &u in UiStr::ALL {
+        labels.push(("UiStr::zh", u.get(Locale::ZhCn), type_scale::LABEL_12));
+        labels.push(("UiStr::en", u.get(Locale::EnUs), type_scale::LABEL_12));
+    }
+    labels.push(("project_title", &vm.project_title, type_scale::TITLE_15));
+    labels.push(("snap_label", &vm.snap_label, type_scale::READOUT_11));
+    labels.push(("grid_label", &vm.grid_label, type_scale::READOUT_11));
+    labels.push(("key_signature", &vm.key_signature, type_scale::MONO_10_5));
+    for tr in &vm.tracks {
+        labels.push(("track.name", &tr.name, type_scale::LABEL_12));
+    }
+    for c in &vm.clips {
+        labels.push(("clip.title", &c.title, type_scale::SMALL_10_5));
+    }
+    for d in &vm.devices {
+        labels.push(("device.name", &d.name, type_scale::LABEL_12));
+        labels.push(("device.preset", &d.preset, type_scale::SMALL_10_5));
+        for p in &d.params {
+            labels.push(("param.label", &p.label, type_scale::CAPTION_10));
+            labels.push(("param.unit", &p.unit, type_scale::MONO_10_5));
+        }
+    }
+    for g in &vm.device_graphs {
+        labels.push(("graph.name", &g.name, type_scale::LABEL_12));
+        for node in &g.nodes {
+            labels.push(("graph.node", &node.label, type_scale::SMALL_10_5));
+        }
+    }
+    for item in &vm.browser_items {
+        labels.push(("browser.name", &item.name, type_scale::BODY_12));
+        labels.push(("browser.section", &item.section, type_scale::CAPTION_10));
+    }
+    for sec in &vm.sections {
+        labels.push(("section.name", &sec.name, type_scale::CAPTION_10));
+    }
+    for sc in &vm.settings.shortcuts {
+        labels.push(("shortcut.label", &sc.label, type_scale::BODY_12));
+        labels.push(("shortcut.binding", &sc.binding, type_scale::MONO_10_5));
+    }
+
+    let mut missing_samples = Vec::new();
+    for (src, text, style) in labels {
+        if text.is_empty() {
+            continue;
+        }
+        let shaped = te.shape_line(text, &style, None);
+        if shaped.missing_glyphs > 0 {
+            missing_samples.push(format!("{src}='{text}' (missing={})", shaped.missing_glyphs));
+            if missing_samples.len() >= 10 {
+                break;
+            }
+        }
+    }
+    if !missing_samples.is_empty() {
+        failures.push(format!(
+            "[{context}] missing glyphs detected during TextEngine shaping: {}",
+            missing_samples.join(", ")
+        ));
+    }
+}
+
+fn verify_masks_clip_containment_and_notdef(
+    scene: &Scene,
+    notdef_sigs: &HashSet<(u32, u32, Vec<u8>)>,
+    context: &str,
+    failures: &mut Vec<String>,
+) {
+    let scale = scene.scale();
+    let viewport_phys = Rect::new(0.0, 0.0, scene.width() as f32, scene.height() as f32);
+    let mut clip_stack: Vec<Rect> = Vec::new();
+    let mut mask_count = 0usize;
+    let mut notdef_hits = 0usize;
+    let mut escape_samples: Vec<String> = Vec::new();
+
+    for (cmd_idx, cmd) in scene.commands().iter().enumerate() {
+        match cmd {
+            Command::PushClip(rect) | Command::PushRoundedClip { rect, .. } => {
+                let next = clip_stack
+                    .last()
+                    .map_or(*rect, |outer| outer.intersect(*rect));
+                clip_stack.push(next);
+            }
+            Command::PopClip => {
+                clip_stack.pop();
+            }
+            Command::Mask { x, y, mask, .. } => {
+                mask_count += 1;
+                if !notdef_sigs.is_empty()
+                    && notdef_sigs.contains(&(
+                        mask.width(),
+                        mask.height(),
+                        mask.coverage().to_vec(),
+                    ))
+                {
+                    notdef_hits += 1;
+                }
+
+                let m_left = *x as f32;
+                let m_top = *y as f32;
+                let m_right = m_left + mask.width() as f32;
+                let m_bottom = m_top + mask.height() as f32;
+
+                let (bound_left, bound_top, bound_right, bound_bottom, clip_desc) =
+                    if let Some(&clip) = clip_stack.last() {
+                        (
+                            clip.x * scale,
+                            clip.y * scale,
+                            clip.right() * scale,
+                            clip.bottom() * scale,
+                            format!(
+                                "clip_logical=({:.1},{:.1},{:.1}x{:.1}) clip_phys=({:.1},{:.1}..{:.1},{:.1})",
+                                clip.x,
+                                clip.y,
+                                clip.width,
+                                clip.height,
+                                clip.x * scale,
+                                clip.y * scale,
+                                clip.right() * scale,
+                                clip.bottom() * scale,
+                            ),
+                        )
+                    } else {
+                        (
+                            viewport_phys.x,
+                            viewport_phys.y,
+                            viewport_phys.right(),
+                            viewport_phys.bottom(),
+                            format!("viewport_phys=(0,0..{},{})", scene.width(), scene.height()),
+                        )
+                    };
+
+                let tol = CLIP_TOLERANCE_PX;
+                if m_left < bound_left - tol
+                    || m_top < bound_top - tol
+                    || m_right > bound_right + tol
+                    || m_bottom > bound_bottom + tol
+                {
+                    if escape_samples.len() < 8 {
+                        escape_samples.push(format!(
+                            "cmd#{cmd_idx} mask_phys=({m_left:.1},{m_top:.1}..{m_right:.1},{m_bottom:.1}) outside {clip_desc}"
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if mask_count == 0 {
+        failures.push(format!("[{context}] rendered 0 Command::Mask text glyphs"));
+    }
+    if notdef_hits > 0 {
+        failures.push(format!(
+            "[{context}] detected {notdef_hits} rendered .notdef tofu glyph mask(s)"
+        ));
+    }
+    if !escape_samples.is_empty() {
+        failures.push(format!(
+            "[{context}] Command::Mask clip-containment violation(s) ({} shown):\n  {}",
+            escape_samples.len(),
+            escape_samples.join("\n  ")
+        ));
+    }
+}
+
+fn rect_contains_with_tol(outer: Rect, inner: Rect, tol: f32) -> bool {
+    inner.x >= outer.x - tol
+        && inner.y >= outer.y - tol
+        && inner.right() <= outer.right() + tol
+        && inner.bottom() <= outer.bottom() + tol
+}
+
+fn is_splitter(region: &HitRegion) -> bool {
+    matches!(region.cursor, CursorIcon::ResizeEw | CursorIcon::ResizeNs)
+}
+
+fn verify_sibling_control_overlaps(
+    regions: &[HitRegion],
+    vm: &StudioViewModel,
+    context: &str,
+    failures: &mut Vec<String>,
+) {
+    let names = build_widget_name_map(vm);
+    let container_ids = build_container_id_set(vm);
+
+    // Filter out straddling splitters and explicit backdrop/panel containers.
+    let candidates: Vec<&HitRegion> = regions
+        .iter()
+        .filter(|r| !is_splitter(r) && !container_ids.contains(&r.id) && !r.rect.is_empty())
+        .collect();
+
+    let mut overlaps: Vec<String> = Vec::new();
+    for i in 0..candidates.len() {
+        let a = candidates[i];
+        let area_a = a.rect.area();
+        for b in &candidates[(i + 1)..] {
+            if a.layer != b.layer || a.id == b.id {
+                continue;
+            }
+            let inter = a.rect.intersect(b.rect);
+            if inter.is_empty() {
+                continue;
+            }
+            let overlap_area = inter.width * inter.height;
+            if overlap_area < OVERLAP_THRESHOLD_PX2 {
+                continue;
+            }
+            let area_b = b.rect.area();
+            // Exclude parent/container -> child nesting where one rect strictly contains the
+            // other with area ratio > 3.0x.
+            let a_contains_b = rect_contains_with_tol(a.rect, b.rect, 1.0)
+                && area_b > 0.0
+                && (area_a / area_b) > 3.0;
+            let b_contains_a = rect_contains_with_tol(b.rect, a.rect, 1.0)
+                && area_a > 0.0
+                && (area_b / area_a) > 3.0;
+            if a_contains_b || b_contains_a {
+                continue;
+            }
+
+            overlaps.push(format!(
+                "layer={:?} overlap={overlap_area:.1}px² A={} rect=({:.1},{:.1},{:.1}x{:.1}) B={} rect=({:.1},{:.1},{:.1}x{:.1})",
+                a.layer,
+                format_widget_id(a.id, &names),
+                a.rect.x,
+                a.rect.y,
+                a.rect.width,
+                a.rect.height,
+                format_widget_id(b.id, &names),
+                b.rect.x,
+                b.rect.y,
+                b.rect.width,
+                b.rect.height,
+            ));
+        }
+    }
+
+    if !overlaps.is_empty() {
+        let shown = overlaps.len().min(12);
+        failures.push(format!(
+            "[{context}] sibling leaf control overlap(s) ({} total, showing {shown}):\n  {}",
+            overlaps.len(),
+            overlaps[..shown].join("\n  ")
+        ));
+    }
+}
+
+#[test]
+fn craft_gate_6_canonical_views_x_3_resolutions() {
+    ensure_silent_audio_env();
+    let tmp = TempDir::new("views");
+    let proj_dir = tmp.child("ref_proj");
+    let studio =
+        Studio::create_reference(proj_dir.clone(), null_services()).expect("create reference");
+    // Use `bundled_text = false` so the workbench loads OS CJK fonts via `TextEngine::new()`,
+    // matching real desktop rendering and verifying zero CJK tofu across all 6 views.
+    let mut ctrl = V2Controller::new(studio, None, false, Box::new(QueuedV2Dialogs::default()));
+    ctrl.studio_mut().wait_waveforms();
+    let _ = ctrl.poll_and_sync(0.0);
+
+    let mut te = TextEngine::new();
+    let mut notdef_cache: HashMap<u32, HashSet<(u32, u32, Vec<u8>)>> = HashMap::new();
+    let mut failures: Vec<String> = Vec::new();
+    let mut checked_pairs = 0usize;
+
+    for view in CanonicalView::ALL {
+        configure_view(&mut ctrl, view);
+        for res in ResolutionSpec::ALL {
+            let context = format!("{} @ {}", view.label(), res.label());
+            let out = render_frame(ctrl.workbench_mut(), res);
+
+            // View-specific sanity assertions so we prove each view actually rendered.
+            match view {
+                CanonicalView::ArrangeModularGraph => {
+                    assert!(
+                        ctrl.vm().open_device_graph_id.is_some(),
+                        "[{context}] modular graph must remain open"
+                    );
+                }
+                CanonicalView::ArrangePianoRollDock => {
+                    assert!(
+                        ctrl.workbench()
+                            .hit_stack()
+                            .get(piano_roll::ID_PR_GRID)
+                            .is_some(),
+                        "[{context}] docked PianoRoll must register ID_PR_GRID"
+                    );
+                }
+                CanonicalView::MixerNight => {
+                    assert_eq!(ctrl.vm().view_mode, ViewMode::Mix);
+                }
+                CanonicalView::PreferencesDay => {
+                    assert!(matches!(
+                        ctrl.workbench().active_dialog,
+                        Some(ShellDialogSlot::Preferences { .. })
+                    ));
+                }
+                _ => {}
+            }
+
+            let flat = out.frame.flatten(out.playhead_color);
+            verify_scene_finite_and_non_empty(&flat, &context, &mut failures);
+
+            let scale_bits = flat.scale().to_bits();
+            let notdef_sigs = notdef_cache
+                .entry(scale_bits)
+                .or_insert_with(|| collect_notdef_signatures(&mut te, flat.scale()));
+
+            verify_zero_missing_glyphs_for_vm(&mut te, ctrl.vm(), &context, &mut failures);
+            verify_masks_clip_containment_and_notdef(&flat, notdef_sigs, &context, &mut failures);
+            verify_sibling_control_overlaps(
+                ctrl.workbench().hit_stack().regions(),
+                ctrl.vm(),
+                &context,
+                &mut failures,
+            );
+
+            eprintln!(
+                "[ui_craft_gate] checked {context}: cmds={}, hit_regions={}",
+                flat.commands().len(),
+                ctrl.workbench().hit_stack().regions().len()
+            );
+            checked_pairs += 1;
+        }
+    }
+
+    assert_eq!(checked_pairs, 18, "must verify all 6 views x 3 resolutions");
+    assert!(
+        failures.is_empty(),
+        "UI Craft Gate detected {} defect(s):\n\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+// ============================================================================
+// WCAG 2.1 Contrast Gate (4 Built-In Themes + External Anodized Aluminum JSON)
+// ============================================================================
+
+fn srgb_channel_to_linear(c: f32) -> f64 {
+    let c = f64::from(c.clamp(0.0, 1.0));
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn wcag_relative_luminance(color: Color) -> f64 {
+    0.2126 * srgb_channel_to_linear(color.r)
+        + 0.7152 * srgb_channel_to_linear(color.g)
+        + 0.0722 * srgb_channel_to_linear(color.b)
+}
+
+fn wcag_contrast_ratio(a: Color, b: Color) -> f64 {
+    let la = wcag_relative_luminance(a);
+    let lb = wcag_relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn verify_palette_contrast(name: &str, pal: &Palette, failures: &mut Vec<String>) {
+    let ink_desk = wcag_contrast_ratio(pal.ink, pal.desk);
+    let ink_sheet = wcag_contrast_ratio(pal.ink, pal.sheet);
+    let sub_desk = wcag_contrast_ratio(pal.sub, pal.desk);
+    let sub_sheet = wcag_contrast_ratio(pal.sub, pal.sheet);
+
+    eprintln!(
+        "[wcag_contrast] {name:<18} ink/desk={ink_desk:.2}:1 ink/sheet={ink_sheet:.2}:1 sub/desk={sub_desk:.2}:1 sub/sheet={sub_sheet:.2}:1"
+    );
+
+    if ink_desk < 7.0 {
+        failures.push(format!(
+            "{name}: ink vs desk contrast {ink_desk:.2}:1 < 7.0 (AAA)"
+        ));
+    }
+    if ink_sheet < 7.0 {
+        failures.push(format!(
+            "{name}: ink vs sheet contrast {ink_sheet:.2}:1 < 7.0 (AAA)"
+        ));
+    }
+    if sub_desk < 4.5 {
+        failures.push(format!(
+            "{name}: sub vs desk contrast {sub_desk:.2}:1 < 4.5 (AA)"
+        ));
+    }
+    if sub_sheet < 4.5 {
+        failures.push(format!(
+            "{name}: sub vs sheet contrast {sub_sheet:.2}:1 < 4.5 (AA)"
+        ));
+    }
+}
+
+#[test]
+fn craft_gate_wcag_contrast_all_4_builtin_themes() {
+    let mut failures = Vec::new();
+
+    for theme in ThemeId::ALL {
+        verify_palette_contrast(theme.name(), theme.palette(), &mut failures);
+    }
+
+    let aluminum_path = workspace_root()
+        .join("crates")
+        .join("purloom-app")
+        .join("tests")
+        .join("fixtures")
+        .join("themes")
+        .join("anodized_aluminum.json");
+    let aluminum_json = fs::read_to_string(&aluminum_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", aluminum_path.display()));
+    let aluminum_palette = Palette::from_json_str(&aluminum_json)
+        .unwrap_or_else(|e| panic!("failed to parse {}: {e}", aluminum_path.display()));
+    verify_palette_contrast("AnodizedAluminum", &aluminum_palette, &mut failures);
+
+    assert!(
+        failures.is_empty(),
+        "WCAG 2.1 contrast gate failed:\n  {}",
+        failures.join("\n  ")
+    );
+}
+
+// ============================================================================
+// Repo Hygiene Gate (Zero Slop / Dead Stubs)
+// ============================================================================
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read directory {}: {e}", dir.display()));
+    for entry in entries {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn craft_gate_repo_hygiene_zero_slop_stubs() {
+    let crates_dir = workspace_root().join("crates");
+    let self_file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("ui_craft_gate.rs");
+
+    let mut rs_files = Vec::new();
+    collect_rs_files(&crates_dir, &mut rs_files);
+    rs_files.sort();
+    assert!(
+        !rs_files.is_empty(),
+        "expected .rs files under {}",
+        crates_dir.display()
+    );
+
+    let forbidden: [(&str, String); 3] = [
+        ("Quiet Hours", format!("{}{}", "Quiet ", "Hours")),
+        ("fn showcase(", format!("{}{}", "fn show", "case(")),
+        ("// WIRE(", format!("{}{}", "// WI", "RE(")),
+    ];
+
+    let mut hits: Vec<String> = Vec::new();
+    let mut scanned = 0usize;
+
+    for path in &rs_files {
+        if path == &self_file {
+            continue;
+        }
+        scanned += 1;
+        let content = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        for (line_idx, line) in content.lines().enumerate() {
+            for (label, needle) in &forbidden {
+                if line.contains(needle.as_str()) {
+                    hits.push(format!(
+                        "{}:{} contains `{label}`: {}",
+                        path.display(),
+                        line_idx + 1,
+                        line.trim()
+                    ));
+                }
+            }
+        }
+    }
+
+    eprintln!("[repo_hygiene] scanned {scanned} .rs files under crates/ (0 slop stubs)");
+    assert!(
+        hits.is_empty(),
+        "Repository hygiene gate found {} forbidden stub/slop occurrence(s):\n  {}",
+        hits.len(),
+        hits.join("\n  ")
+    );
+}

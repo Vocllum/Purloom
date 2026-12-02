@@ -147,8 +147,8 @@ pub fn layout_modular_graph(rect: Rect, graph: &DeviceGraphVm) -> ModularGraphLa
 
     // Compute gentle fit transform so every node is visible inside the dock canvas.
     let rail_w = 72.0_f32.min(canvas.width * 0.14);
-    let inner_x = canvas.x + rail_w + 10.0;
-    let inner_w = (canvas.width - rail_w * 2.0 - 20.0).max(120.0);
+    let inner_x = canvas.x + rail_w + 42.0;
+    let inner_w = (canvas.width - rail_w * 2.0 - 84.0).max(120.0);
     let inner_y = canvas.y + 10.0;
     let inner_h = (canvas.height - 20.0).max(60.0);
 
@@ -220,7 +220,7 @@ pub fn layout_modular_graph(rect: Rect, graph: &DeviceGraphVm) -> ModularGraphLa
         let nx = (origin.x + n.x * scale).clamp(inner_x, (canvas.right() - rail_w - nw).max(inner_x));
         let ny = (origin.y + n.y * scale).clamp(canvas.y + 4.0, (canvas.bottom() - nh - 4.0).max(canvas.y + 4.0));
         let nr = Rect::new(nx, ny, nw, nh);
-        let header_rect = Rect::new(nr.x, nr.y, nr.width, 22.0);
+        let header_rect = Rect::new(nr.x, nr.y, (nr.width - 20.0).max(24.0), 22.0);
         let delete_btn = Rect::new(nr.right() - 18.0, nr.y + 4.0, 14.0, 14.0);
 
         let port_top = header_rect.bottom() + 9.0;
@@ -274,7 +274,7 @@ pub fn layout_modular_graph(rect: Rect, graph: &DeviceGraphVm) -> ModularGraphLa
             .map(|p| p.center)
     };
 
-    let mut wires = Vec::with_capacity(graph.wires.len());
+    let mut wires: Vec<GraphWireLayout> = Vec::with_capacity(graph.wires.len());
     for w in &graph.wires {
         let Some(from) = find_port_pt(w.from_node, &w.from_port, true) else {
             continue;
@@ -283,11 +283,20 @@ pub fn layout_modular_graph(rect: Rect, graph: &DeviceGraphVm) -> ModularGraphLa
             continue;
         };
         let mid = Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5);
+        let candidate = Rect::new(mid.x - 8.0, mid.y - 7.0, 16.0, 14.0);
+        let collides = ports.iter().any(|p| p.hit_rect.intersects(candidate))
+            || nodes
+                .iter()
+                .any(|n| n.header_rect.intersects(candidate) || n.delete_btn.intersects(candidate))
+            || wires
+                .iter()
+                .any(|ow| !ow.mid_rect.is_empty() && ow.mid_rect.intersects(candidate));
+        let mid_rect = if collides { Rect::ZERO } else { candidate };
         wires.push(GraphWireLayout {
             wire_id: w.id,
             from,
             to,
-            mid_rect: Rect::new(mid.x - 16.0, mid.y - 8.0, 32.0, 16.0),
+            mid_rect,
             amount: w.amount,
             domain: w.domain,
         });
@@ -327,12 +336,14 @@ pub fn register_modular_graph_hits(layout: &ModularGraphLayout, hits: &mut HitSt
         );
     }
     for w in &layout.wires {
-        hits.add(
-            HitRegion::new(ID_GRAPH_WIRE_BASE.child(w.wire_id), w.mid_rect, Sense::CLICK)
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::Pointer)
-                .slop(SMALL_TARGET_SLOP),
-        );
+        if !w.mid_rect.is_empty() {
+            hits.add(
+                HitRegion::new(ID_GRAPH_WIRE_BASE.child(w.wire_id), w.mid_rect, Sense::CLICK)
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Pointer)
+                    .slop(SMALL_TARGET_SLOP),
+            );
+        }
     }
     for n in &layout.nodes {
         hits.add(

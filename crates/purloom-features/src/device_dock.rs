@@ -820,6 +820,7 @@ pub fn layout_dock_with_state(
             let extra = match d.kind {
                 DeviceKindVm::Ladder24 => 0.8,
                 DeviceKindVm::ParallelRack => 2.0,
+                _ if d.params.len() <= 3 && vm.device_graph(d.id).is_some() => 0.7,
                 _ => 0.0,
             };
             (d.params.len().clamp(2, 6) as f32)
@@ -864,19 +865,27 @@ pub fn layout_dock_with_state(
             Rect::ZERO
         };
         let has_suite_graph = vm.device_graph(dev.id).is_some();
-        let graph_toggle_rect = if has_suite_graph && card_r.width >= 145.0 && card_r.height >= 30.0 {
+        let graph_toggle_rect = if has_suite_graph && card_r.width >= 155.0 && card_r.height >= 30.0 {
             let right_edge = if mod_toggle_rect.width > 0.0 {
                 mod_toggle_rect.x - 4.0
             } else {
                 card_r.right() - 6.0
             };
-            Rect::new((right_edge - 40.0).max(card_r.x + 30.0), card_r.y + 7.0, 40.0, 18.0)
+            Rect::new((right_edge - 48.0).max(card_r.x + 30.0), card_r.y + 7.0, 48.0, 18.0)
         } else {
             Rect::ZERO
         };
         let preset_rect = if card_r.width >= 90.0 {
-            let min_px = card_r.center().x + SMALL_TARGET_SLOP + 2.0;
-            let px = (card_r.x + card_r.width * 0.58).max(min_px);
+            let min_px = if graph_toggle_rect.width > 0.0 {
+                (card_r.x + card_r.width * 0.44).max(card_r.x + 96.0)
+            } else {
+                card_r.center().x + SMALL_TARGET_SLOP + 2.0
+            };
+            let px = if graph_toggle_rect.width > 0.0 {
+                (graph_toggle_rect.x - 44.0).max(min_px)
+            } else {
+                (card_r.x + card_r.width * 0.58).max(min_px)
+            };
             let right_lim = if graph_toggle_rect.width > 0.0 {
                 graph_toggle_rect.x - 4.0
             } else if mod_toggle_rect.width > 0.0 {

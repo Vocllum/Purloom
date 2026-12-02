@@ -475,7 +475,7 @@ pub fn project_device_graphs_for_track(project: &Project, track_id: u64) -> Vec<
                 || {
                     let col = (idx % 4) as f32;
                     let row = (idx / 4) as f32;
-                    (110.0 + col * 168.0, 28.0 + row * 92.0)
+                    (110.0 + col * 204.0, 24.0 + row * 102.0)
                 },
                 |pos| (pos.x(), pos.y()),
             );
