@@ -54,6 +54,7 @@ pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
             peek: false,
             graph: false,
             clip_dock: false,
+            actions_menu: false,
             settings_tab: None,
             width: SNAPSHOT_WIDTH,
             height: SNAPSHOT_HEIGHT,
@@ -72,6 +73,7 @@ struct V2SnapshotOpts {
     peek: bool,
     graph: bool,
     clip_dock: bool,
+    actions_menu: bool,
     settings_tab: Option<purloom_features::SettingsTab>,
     width: u32,
     height: u32,
@@ -638,6 +640,9 @@ fn write_v2_snapshot(
     if opts.peek {
         wb.open_context_peek();
     }
+    if opts.actions_menu {
+        wb.actions_menu_open = true;
+    }
     wb.workspace.reduced_motion = false;
     let out = wb.frame(opts.width, opts.height, opts.scale, 1.0 / 60.0, &[]);
     if let Some(tmp) = owned_temp_dir {
@@ -727,6 +732,7 @@ pub fn snapshot_command(
     let mut peek = false;
     let mut graph = false;
     let mut clip_dock = false;
+    let mut actions_menu = false;
     let mut settings_tab: Option<purloom_features::SettingsTab> = None;
     let mut width = V2_SNAPSHOT_WIDTH;
     let mut height = V2_SNAPSHOT_HEIGHT;
@@ -742,6 +748,7 @@ pub fn snapshot_command(
             Some("--peek") => peek = true,
             Some("--graph") => graph = true,
             Some("--clip-dock") => clip_dock = true,
+            Some("--actions-menu") => actions_menu = true,
             Some("--settings") => {
                 if let Some(next_str) = args
                     .get(i + 1)
@@ -929,6 +936,7 @@ pub fn snapshot_command(
             peek,
             graph,
             clip_dock,
+            actions_menu,
             settings_tab,
             width,
             height,

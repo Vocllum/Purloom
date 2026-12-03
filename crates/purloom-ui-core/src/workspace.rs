@@ -173,10 +173,19 @@ pub struct Workspace {
     /// Footer context line, e.g. `Ladder 24 › Cutoff 2.40 kHz [1.12 kHz]`. Not persisted.
     #[serde(skip)]
     pub hover_hint: Option<String>,
-    /// Per-preset panel memory: switching back restores how you left that view.
     pub preset_memory: [PanelSnapshot; 3],
-    /// Set while focus mode hides all panels; restoring brings them back exactly.
     pub focus_restore: Option<PanelSnapshot>,
+    #[serde(default = "default_pinned_actions")]
+    pub pinned_actions: Vec<String>,
+}
+
+pub fn default_pinned_actions() -> Vec<String> {
+    vec![
+        "split".to_owned(),
+        "duplicate".to_owned(),
+        "quantize".to_owned(),
+        "launcher".to_owned(),
+    ]
 }
 
 impl Default for Workspace {
@@ -207,6 +216,7 @@ impl Default for Workspace {
             hover_hint: None,
             preset_memory: ViewPreset::ALL.map(PanelSnapshot::preset_default),
             focus_restore: None,
+            pinned_actions: default_pinned_actions(),
         };
         ws.apply(PanelSnapshot::preset_default(ViewPreset::Arrange));
         ws
@@ -246,7 +256,8 @@ pub enum WorkspaceMsg {
     SetReducedMotion(bool),
     SetReduceTransparency(bool),
     SetHoverHint(Option<String>),
-    /// Esc: closes the newest unpinned Peek, else leaves layout edit mode.
+    TogglePinnedAction(String),
+    SetPinnedActions(Vec<String>),
     Escape,
 }
 
@@ -458,6 +469,22 @@ impl Workspace {
             M::SetReducedMotion(v) => self.reduced_motion = v,
             M::SetReduceTransparency(v) => self.reduce_transparency = v,
             M::SetHoverHint(h) => self.hover_hint = h,
+            M::TogglePinnedAction(action_id) => {
+                if let Some(pos) = self.pinned_actions.iter().position(|id| id == &action_id) {
+                    self.pinned_actions.remove(pos);
+                } else if !action_id.trim().is_empty() && self.pinned_actions.len() < 12 {
+                    self.pinned_actions.push(action_id);
+                }
+            }
+            M::SetPinnedActions(actions) => {
+                let mut dedup = Vec::with_capacity(actions.len().min(12));
+                for a in actions {
+                    if !a.trim().is_empty() && !dedup.contains(&a) && dedup.len() < 12 {
+                        dedup.push(a);
+                    }
+                }
+                self.pinned_actions = dedup;
+            }
             M::Escape => {
                 if let Some(i) = self.peeks.iter().rposition(|p| !p.pinned) {
                     self.peeks.remove(i);

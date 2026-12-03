@@ -61,6 +61,10 @@ pub enum Icon {
     SkipBack,
     Minimize,
     Maximize,
+    Grid,
+    Range,
+    Layers,
+    Reverse,
 }
 
 impl Icon {
@@ -75,7 +79,7 @@ impl Icon {
         Self::Quantize, Self::Bounce, Self::Pointer, Self::Draw, Self::Slice, Self::Pin,
         Self::Check, Self::DotsHorizontal, Self::TrackAudio, Self::TrackMidi, Self::WaveSaw,
         Self::WaveSquare, Self::WaveTriangle, Self::WaveSine, Self::SkipBack, Self::Minimize,
-        Self::Maximize,
+        Self::Maximize, Self::Grid, Self::Range, Self::Layers, Self::Reverse,
     ];
 }
 
@@ -487,5 +491,25 @@ fn draw_icon_impl(icon: Icon, g: &mut Canvas<'_>) {
         }
         Icon::Minimize => g.line(0.20, 0.54, 0.80, 0.54),
         Icon::Maximize => g.outline_box(0.20, 0.20, 0.60, 0.60, 0.06),
+        Icon::Grid => {
+            g.outline_box(0.16, 0.16, 0.28, 0.28, 0.06);
+            g.outline_box(0.56, 0.16, 0.28, 0.28, 0.06);
+            g.outline_box(0.16, 0.56, 0.28, 0.28, 0.06);
+            g.outline_box(0.56, 0.56, 0.28, 0.28, 0.06);
+        }
+        Icon::Range => {
+            g.poly_stroke(&[(0.28, 0.20), (0.16, 0.20), (0.16, 0.80), (0.28, 0.80)], false);
+            g.poly_stroke(&[(0.72, 0.20), (0.84, 0.20), (0.84, 0.80), (0.72, 0.80)], false);
+            g.line(0.32, 0.50, 0.68, 0.50);
+        }
+        Icon::Layers => {
+            g.poly_stroke(&[(0.50, 0.18), (0.84, 0.36), (0.50, 0.54), (0.16, 0.36)], true);
+            g.poly_stroke(&[(0.16, 0.56), (0.50, 0.74), (0.84, 0.56)], false);
+            g.poly_stroke(&[(0.16, 0.72), (0.50, 0.90), (0.84, 0.72)], false);
+        }
+        Icon::Reverse => {
+            g.poly_stroke(&[(0.80, 0.34), (0.24, 0.34), (0.40, 0.18)], false);
+            g.poly_stroke(&[(0.20, 0.66), (0.76, 0.66), (0.60, 0.82)], false);
+        }
     }
 }

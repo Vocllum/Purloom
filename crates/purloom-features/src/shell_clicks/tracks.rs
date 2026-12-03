@@ -35,10 +35,67 @@ impl V2Workbench {
             actions.push(V2Action::DeleteSelectedClip);
         } else if id == arranger::ID_TOOL_PTR || id == piano_roll::ID_PR_SELECT {
             self.vm.edit_tool = EditTool::Pointer;
+        } else if id == arranger::ID_TOOL_RANGE {
+            self.vm.edit_tool = EditTool::Range;
         } else if id == arranger::ID_TOOL_DRAW || id == piano_roll::ID_PR_DRAW {
             self.vm.edit_tool = EditTool::Draw;
         } else if id == arranger::ID_TOOL_SLICE || id == piano_roll::ID_PR_SLICE {
             self.vm.edit_tool = EditTool::Slice;
+        } else if id == arranger::ID_LAUNCHER_TOGGLE {
+            self.toggle_launcher();
+        } else if id == crate::selection_bar::ID_SELBAR_OPEN_EDITOR {
+            let cid = self.vm.selected_clip_id;
+            if cid != 0 {
+                self.workspace.bottom_open = true;
+                self.workspace.bottom_tab = BottomTab::Clip;
+                if self.workspace.bottom_height < 260.0 {
+                    self.workspace.bottom_height = 260.0;
+                }
+                actions.push(V2Action::OpenClipInDock(cid));
+            }
+        } else if id == crate::selection_bar::ID_SELBAR_OPEN_FX {
+            self.workspace.bottom_open = true;
+            self.workspace.bottom_tab = BottomTab::Devices;
+        } else if id == crate::selection_bar::ID_SELBAR_LOOP_RANGE {
+            if let Some((_, t0, t1)) = self.arranger_range {
+                let s = t0.min(t1).max(0.0);
+                let e = t0.max(t1).max(s + self.vm.beat_ticks());
+                self.vm.loop_start_tick = s;
+                self.vm.loop_end_tick = e;
+                self.vm.loop_enabled = true;
+                actions.push(V2Action::LoopSelectedRange {
+                    start_tick: s,
+                    end_tick: e,
+                });
+            } else if let Some(c) = self.vm.selected_clip().cloned() {
+                let s = c.start_tick.max(0.0);
+                let e = (c.start_tick + c.length_ticks).max(s + self.vm.beat_ticks());
+                self.vm.loop_start_tick = s;
+                self.vm.loop_end_tick = e;
+                self.vm.loop_enabled = true;
+                actions.push(V2Action::LoopSelectedRange {
+                    start_tick: s,
+                    end_tick: e,
+                });
+            }
+        } else if id == crate::selection_bar::ID_SELBAR_REVERSE {
+            if self.vm.selected_clip_id != 0 {
+                actions.push(V2Action::ReverseAudioClip(self.vm.selected_clip_id));
+            }
+        } else if id == crate::selection_bar::ID_SELBAR_NORMALIZE {
+            if self.vm.selected_clip_id != 0 {
+                actions.push(V2Action::NormalizeAudioClip {
+                    clip_id: self.vm.selected_clip_id,
+                    target_db: -0.3,
+                });
+            }
+        } else if id == crate::selection_bar::ID_SELBAR_OCTAVE_UP {
+            if self.vm.selected_clip_id != 0 {
+                actions.push(V2Action::TransposeSelectedNotes {
+                    clip_id: self.vm.selected_clip_id,
+                    semitones: 12,
+                });
+            }
         } else if id == arranger::ID_SNAP_TOGGLE {
             if self.input.mods.shift || button == PointerButton::Secondary {
                 let next = cycle_str(SNAP_DIVISIONS, &self.vm.snap_label);

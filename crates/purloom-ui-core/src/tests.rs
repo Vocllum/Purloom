@@ -24,9 +24,9 @@ fn up(x: f32, y: f32, time: f64) -> InputEvent {
 
 #[test]
 fn palettes_match_figma_and_roles_hold() {
-    assert_eq!(ThemeId::Day.palette().sheet, Color::rgb(0xF5, 0xF5, 0xF3));
+    assert_eq!(ThemeId::Day.palette().sheet, Color::rgb(0xF4, 0xF5, 0xF7));
     assert_eq!(ThemeId::Day.palette().primary, Color::rgb(0xA4, 0x4D, 0x37));
-    assert_eq!(ThemeId::Night.palette().sheet, Color::rgb(0x14, 0x18, 0x21));
+    assert_eq!(ThemeId::Night.palette().sheet, Color::rgb(0x14, 0x17, 0x1C));
     assert_eq!(
         ThemeId::Night.palette().select,
         Color::rgb(0x7C, 0xB3, 0xD9)
@@ -38,7 +38,7 @@ fn palettes_match_figma_and_roles_hold() {
     assert_eq!(ThemeId::Tide.palette().play, Color::rgb(0x1B, 0x58, 0x62));
     assert_eq!(
         ThemeId::Night.palette().shade,
-        Color::rgba(0x03, 0x06, 0x0C, 0x8C)
+        Color::rgba(0x03, 0x06, 0x0C, 0xA0)
     );
     assert_eq!(ThemeId::ALL.len(), 4);
     assert!("aluminum".parse::<ThemeId>().is_err());

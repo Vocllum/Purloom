@@ -70,6 +70,7 @@ pub struct V2SettingsProfile {
     pub reduce_transparency: bool,
     pub clap_search_paths: Vec<PathBuf>,
     pub include_default_clap_paths: bool,
+    pub pinned_actions: Vec<String>,
 }
 
 impl Default for V2SettingsProfile {
@@ -106,6 +107,7 @@ impl Default for V2SettingsProfile {
             reduce_transparency: false,
             clap_search_paths: Vec::new(),
             include_default_clap_paths: true,
+            pinned_actions: Vec::new(),
         }
     }
 }
@@ -508,6 +510,10 @@ fn sync_profile_from_preferences(profile: &mut V2SettingsProfile, prefs: &Prefer
             AmbientMode::Calm
         }
     };
+    let pinned = prefs.dock().deduped_pinned_actions();
+    if !pinned.is_empty() {
+        profile.pinned_actions = pinned;
+    }
 }
 
 fn apply_profile_to_preferences(profile: &V2SettingsProfile, prefs: &mut Preferences) {
@@ -544,6 +550,9 @@ fn apply_profile_to_preferences(profile: &V2SettingsProfile, prefs: &mut Prefere
         AmbientMode::Calm => AmbientBackdropModePreference::Calm,
     };
     prefs.set_theme(theme);
+    let mut dock = prefs.dock().clone();
+    dock.pinned_toolbar_actions = profile.pinned_actions.clone();
+    prefs.set_dock(dock);
 }
 
 /// Maps a v2 `purloom_ui_core::Key` onto `ActionKey` for shortcut capture & rebinding.
@@ -1127,6 +1136,32 @@ impl V2Controller {
             V2Action::CreateThemeFromCurrent => {
                 let _ = self.create_theme_from_current();
             }
+            V2Action::TogglePinnedAction(action_id) => {
+                if self.settings_runtime.profile.pinned_actions.is_empty() {
+                    self.settings_runtime.profile.pinned_actions =
+                        purloom_ui_core::workspace::default_pinned_actions();
+                }
+                if let Some(pos) = self
+                    .settings_runtime
+                    .profile
+                    .pinned_actions
+                    .iter()
+                    .position(|k| k == action_id)
+                {
+                    self.settings_runtime.profile.pinned_actions.remove(pos);
+                } else {
+                    self.settings_runtime
+                        .profile
+                        .pinned_actions
+                        .push(action_id.clone());
+                }
+                self.workbench
+                    .workspace
+                    .update(WorkspaceMsg::SetPinnedActions(
+                        self.settings_runtime.profile.pinned_actions.clone(),
+                    ));
+                let _ = self.settings_runtime.persist_profile();
+            }
 
             _ => {}
         }
@@ -1279,6 +1314,11 @@ impl V2Controller {
         self.workbench
             .workspace
             .update(WorkspaceMsg::SetReduceTransparency(p.reduce_transparency));
+        if !p.pinned_actions.is_empty() {
+            self.workbench
+                .workspace
+                .update(WorkspaceMsg::SetPinnedActions(p.pinned_actions.clone()));
+        }
         self.workbench.sync_settings_vm_from_workspace();
     }
 

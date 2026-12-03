@@ -770,7 +770,8 @@ impl V2Controller {
             | V2Action::SetSlotFollowAction { .. }
             | V2Action::SetMetronomeEnabled(_)
             | V2Action::TriggerCountInRecord { .. }
-            | V2Action::CaptureMidi => self.apply_transport_action(action),
+            | V2Action::CaptureMidi
+            | V2Action::LoopSelectedRange { .. } => self.apply_transport_action(action),
 
             // E. Clips, Arranger Ops & Comping, F. Piano Roll Notes & Expression,
             // D. Track Automation, A7/A8/A9 extensions
@@ -813,7 +814,13 @@ impl V2Controller {
             | V2Action::SetClipWarpMode { .. }
             | V2Action::SetClipWarpRatio { .. }
             | V2Action::UpsertWarpMarker { .. }
-            | V2Action::RemoveWarpMarker { .. } => self.apply_clip_action(action),
+            | V2Action::RemoveWarpMarker { .. }
+            | V2Action::ReverseAudioClip(_)
+            | V2Action::NormalizeAudioClip { .. }
+            | V2Action::TransposeSelectedNotes { .. }
+            | V2Action::LegatoNotes { .. }
+            | V2Action::HumanizeNotes { .. }
+            | V2Action::ScaleNoteTiming { .. } => self.apply_clip_action(action),
 
             // D. Tracks, Routing & Mixer, G. Devices, Modulators & Sidechain, H. Browser & Audition
             V2Action::AddTrack { .. }
@@ -899,7 +906,8 @@ impl V2Controller {
             | V2Action::SetBackdropPreset(_)
             | V2Action::SetCustomBackdropImage { .. }
             | V2Action::ImportCustomTheme { .. }
-            | V2Action::CreateThemeFromCurrent => self.apply_settings_action(action),
+            | V2Action::CreateThemeFromCurrent
+            | V2Action::TogglePinnedAction(_) => self.apply_settings_action(action),
         }
     }
 }

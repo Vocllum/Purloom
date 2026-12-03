@@ -1,7 +1,8 @@
 //! Topbar, sidebar, inspector, and footer chrome click handlers.
 
-use purloom_ui_core::{LeftTab, RightTab, WidgetId, WorkspaceMsg};
+use purloom_ui_core::{BottomTab, LeftTab, RightTab, WidgetId, WorkspaceMsg};
 
+use crate::actions_menu::{self, ACTION_TILES};
 use crate::device_dock;
 use crate::footer;
 use crate::inspector;
@@ -10,7 +11,9 @@ use crate::shell::{
     ID_COMMAND_BAR_BG, ID_COMMAND_BAR_CLOSE, ID_COMMAND_BAR_SEND,
 };
 use crate::sidebar;
-use crate::snapshot::{BrowserCategory, ControlPhase, HistogramTargetKind, V2Action, ViewMode};
+use crate::snapshot::{
+    BrowserCategory, ControlPhase, EditTool, HistogramTargetKind, V2Action, ViewMode,
+};
 use crate::topbar;
 
 impl V2Workbench {
@@ -91,6 +94,16 @@ impl V2Workbench {
             };
         } else if id == topbar::ID_FREEZE_TRACK {
             actions.push(V2Action::ToggleFreezeSelectedTrack);
+        } else if id == topbar::ID_TOPBAR_ACTIONS {
+            self.toggle_actions_menu();
+        } else if id == topbar::ID_TOPBAR_COMMAND_BAR {
+            if self.command_bar_open {
+                self.close_command_bar();
+            } else {
+                self.open_command_bar();
+            }
+        } else if id == actions_menu::ID_ACTIONS_MENU_BG {
+            return true;
         } else if id == topbar::ID_SETTINGS {
             self.open_preferences(0);
             actions.push(V2Action::OpenSettings(
@@ -323,6 +336,28 @@ impl V2Workbench {
         } else if id == sidebar::ID_PROJ_EXPORT_DAWPROJECT {
             actions.push(V2Action::ExportDawproject { path: None });
         } else {
+            for (idx, def) in ACTION_TILES.iter().enumerate() {
+                if id == actions_menu::ID_ACTION_TILE_BASE.child(idx as u64) {
+                    self.execute_action_tile(def.id, actions);
+                    self.actions_menu_open = false;
+                    return true;
+                }
+                if id == actions_menu::ID_ACTION_PIN_BASE.child(idx as u64) {
+                    let action_id = def.id.to_owned();
+                    self.workspace
+                        .update(WorkspaceMsg::TogglePinnedAction(action_id.clone()));
+                    actions.push(V2Action::TogglePinnedAction(action_id));
+                    return true;
+                }
+            }
+            for idx in 0..topbar::MAX_TOPBAR_PINNED {
+                if id == topbar::ID_TOPBAR_PINNED_BASE.child(idx as u64) {
+                    if let Some(action_id) = self.workspace.pinned_actions.get(idx).cloned() {
+                        self.execute_action_tile(&action_id, actions);
+                    }
+                    return true;
+                }
+            }
             let hist_targets: &[HistogramTargetKind] = if self.vm.view_mode == ViewMode::Edit
                 && self.vm.effective_selected_note_ids().len() > 1
             {
@@ -440,5 +475,68 @@ impl V2Workbench {
             return false;
         }
         true
+    }
+
+    pub(super) fn execute_action_tile(&mut self, action_id: &str, actions: &mut Vec<V2Action>) {
+        match action_id {
+            "select" => self.vm.edit_tool = EditTool::Pointer,
+            "range" => self.vm.edit_tool = EditTool::Range,
+            "draw" => self.vm.edit_tool = EditTool::Draw,
+            "slice" => self.vm.edit_tool = EditTool::Slice,
+            "snap" => self.vm.arr_snap_enabled = !self.vm.arr_snap_enabled,
+            "undo" => actions.push(V2Action::Undo),
+            "redo" => actions.push(V2Action::Redo),
+            "split" => actions.push(V2Action::SplitSelectedClip),
+            "duplicate" => actions.push(V2Action::DuplicateSelectedClip),
+            "consolidate" => actions.push(V2Action::ConsolidateSelectedClips),
+            "quantize" => {
+                if self.vm.view_mode == ViewMode::Edit && self.vm.selected_clip_id != 0 {
+                    actions.push(V2Action::QuantizeNotes {
+                        clip_id: self.vm.selected_clip_id,
+                    });
+                } else {
+                    actions.push(V2Action::QuantizeSelection);
+                }
+            }
+            "bounce" => actions.push(V2Action::BounceSelectionOrTrack),
+            "freeze" => actions.push(V2Action::ToggleFreezeSelectedTrack),
+            "capture_midi" => actions.push(V2Action::CaptureMidi),
+            "metronome" => {
+                self.vm.metronome = !self.vm.metronome;
+                actions.push(V2Action::ToggleMetronome);
+            }
+            "loop" => {
+                self.vm.loop_enabled = !self.vm.loop_enabled;
+                actions.push(V2Action::ToggleLoop);
+            }
+            "mixer" => {
+                if self.workspace.bottom_open && self.workspace.bottom_tab == BottomTab::Mixer {
+                    self.workspace.update(WorkspaceMsg::ToggleBottom);
+                } else {
+                    self.workspace.bottom_open = true;
+                    self.workspace.bottom_tab = BottomTab::Mixer;
+                }
+            }
+            "launcher" => self.toggle_launcher(),
+            "browser" => {
+                self.workspace.update(WorkspaceMsg::ToggleRight);
+            }
+            "theme" => {
+                let next = if self.workspace.theme.is_dark() {
+                    purloom_ui_core::ThemeId::Day
+                } else {
+                    purloom_ui_core::ThemeId::Night
+                };
+                self.switch_theme_animated(next);
+                actions.push(V2Action::SetTheme(next));
+            }
+            "settings" => {
+                self.open_preferences(0);
+                actions.push(V2Action::OpenSettings(
+                    crate::dialogs_settings::SettingsTab::General,
+                ));
+            }
+            _ => {}
+        }
     }
 }

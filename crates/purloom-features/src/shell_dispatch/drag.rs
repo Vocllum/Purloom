@@ -1532,6 +1532,48 @@ impl V2Workbench {
                     CLIP_DRAG_SESSION.with(|slot| *slot.borrow_mut() = Some(session));
                 }
             }
+            Some(ActiveDrag::RangeSelect {
+                track_id,
+                anchor_tick,
+                ..
+            }) => {
+                if let Some(al) = arr_l {
+                    let raw_tick = al.viewport.x_to_tick(pos.x).max(0.0);
+                    let grid = snap_ticks_from_label(&self.vm.snap_label, &self.vm);
+                    let cur_tick = if self.vm.arr_snap_enabled && !fine {
+                        al.viewport.snap_tick(raw_tick, grid, None).max(0.0)
+                    } else {
+                        raw_tick
+                    };
+                    let lo = anchor_tick.min(cur_tick);
+                    let hi = anchor_tick.max(cur_tick);
+                    if (hi - lo) >= 1.0 {
+                        self.arranger_range = Some((track_id, lo, hi));
+                        let overlapping: Vec<u64> = self
+                            .vm
+                            .clips
+                            .iter()
+                            .filter(|c| {
+                                c.track_id == track_id
+                                    && c.start_tick < hi
+                                    && c.start_tick + c.length_ticks > lo
+                            })
+                            .map(|c| c.id)
+                            .collect();
+                        if !overlapping.is_empty() {
+                            self.vm.selected_clip_id = overlapping[0];
+                            self.vm.selected_clip_ids = overlapping;
+                            self.vm.refresh_multi_select_summary();
+                        }
+                        let bar_ticks = self.vm.bar_ticks().max(1.0);
+                        self.workspace.hover_hint = Some(format!(
+                            "区间选择 › 小节 {:.2} – {:.2}",
+                            lo / bar_ticks + 1.0,
+                            hi / bar_ticks + 1.0
+                        ));
+                    }
+                }
+            }
             Some(ActiveDrag::ClipDraw {
                 start_tick,
                 lane_rect,

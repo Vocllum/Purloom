@@ -55,18 +55,18 @@ impl Elevation {
         use ShadowKind::{Drop, Inner};
         match self {
             Self::E1Raised => vec![
-                layer(Drop, 1.0, 2.0, 0.0, p.shade),
-                layer(Drop, 3.0, 6.0, -2.0, p.shade_3),
+                layer(Drop, 1.0, 2.5, 0.0, p.shade),
+                layer(Drop, 3.0, 7.0, -2.0, p.shade_2),
                 layer(Inner, 1.0, 0.0, 0.0, p.light),
             ],
             Self::E2Sheet => vec![
-                layer(Drop, 1.0, 2.0, 0.0, p.shade_3),
-                layer(Drop, 8.0, 24.0, -12.0, p.shade_2),
+                layer(Drop, 1.0, 3.0, 0.0, p.shade_2),
+                layer(Drop, 8.0, 26.0, -10.0, p.shade_2),
                 layer(Inner, 1.0, 0.0, 0.0, p.light),
             ],
             Self::I1Well => vec![
-                layer(Inner, 1.0, 3.0, 0.0, p.shade),
-                layer(Inner, 0.0, 2.0, 0.0, p.shade_3),
+                layer(Inner, 1.25, 3.5, 0.0, p.shade),
+                layer(Inner, 0.0, 2.0, 0.0, p.shade_2),
                 layer(Inner, -1.0, 0.0, 0.0, p.light),
             ],
             Self::E4Float => vec![

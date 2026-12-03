@@ -28,8 +28,8 @@ pub const LAUNCHER_TOOLBAR_H: f32 = 36.0;
 pub const LAUNCHER_RULER_H: f32 = 42.0;
 pub const LAUNCHER_MASTER_H: f32 = 34.0;
 pub const LAUNCHER_MINIMAP_H: f32 = 26.0;
-pub const LAUNCHER_GROUP_ROW_H: f32 = 28.0;
-pub const LAUNCHER_TRACK_ROW_H: f32 = 52.0;
+pub const LAUNCHER_GROUP_ROW_H: f32 = 32.0;
+pub const LAUNCHER_TRACK_ROW_H: f32 = 56.0;
 pub const LAUNCHER_AUTO_ROW_H: f32 = 58.0;
 
 pub const ID_LAUNCHER_BODY: WidgetId = WidgetId::named("launcher.body");

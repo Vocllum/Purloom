@@ -14,20 +14,22 @@ use purloom_widgets::{draw_layout_edit_outline, draw_sheet, PaintCtx};
 
 use crate::snapshot::{StudioViewModel, TrackKindVm};
 
-pub const TRACK_HEADER_W: f32 = 192.0;
+pub const TRACK_HEADER_W: f32 = 224.0;
 const TOOLBAR_H: f32 = 36.0;
 pub(crate) const RULER_H: f32 = 42.0;
 const MASTER_H: f32 = 34.0;
 const MINIMAP_H: f32 = 26.0;
-const GROUP_ROW_H: f32 = 28.0;
-const TRACK_ROW_H: f32 = 52.0;
+const GROUP_ROW_H: f32 = 32.0;
+const TRACK_ROW_H: f32 = 56.0;
 const AUTO_ROW_H: f32 = 58.0;
 
 pub const ID_TOOL_PTR: WidgetId = WidgetId::named("arr.tool.ptr");
+pub const ID_TOOL_RANGE: WidgetId = WidgetId::named("arr.tool.range");
 pub const ID_TOOL_DRAW: WidgetId = WidgetId::named("arr.tool.draw");
 pub const ID_TOOL_SLICE: WidgetId = WidgetId::named("arr.tool.slice");
 pub const ID_SNAP_TOGGLE: WidgetId = WidgetId::named("arr.snap");
 pub const ID_GRID_CYCLE: WidgetId = WidgetId::named("arr.grid");
+pub const ID_LAUNCHER_TOGGLE: WidgetId = WidgetId::named("arr.launcher_toggle");
 pub const ID_SPLIT: WidgetId = WidgetId::named("arr.split");
 pub const ID_DUP: WidgetId = WidgetId::named("arr.dup");
 pub const ID_CONSOLIDATE: WidgetId = WidgetId::named("arr.consolidate");
@@ -61,6 +63,7 @@ pub struct ArrangerRowLayout {
     pub lane: Rect,
     pub fold_btn: Option<Rect>,
     pub gain_slider: Option<Rect>,
+    pub meter_rect: Option<Rect>,
     pub auto_btn: Option<Rect>,
     pub mute_btn: Option<Rect>,
     pub solo_btn: Option<Rect>,
@@ -70,9 +73,10 @@ pub struct ArrangerRowLayout {
 #[derive(Clone, Debug)]
 pub struct ArrangerLayout {
     pub toolbar: Rect,
-    pub tool_rects: [Rect; 3],
+    pub tool_rects: [Rect; 4],
     pub snap_btn: Rect,
     pub grid_btn: Rect,
+    pub launcher_btn: Rect,
     pub split_btn: Rect,
     pub dup_btn: Rect,
     pub consolidate_btn: Rect,
@@ -94,64 +98,6 @@ pub struct ArrangerLayout {
     pub clip_rects: Vec<(u64, Rect)>,
 }
 
-fn estimate_label_width(label: &str, font_size: f32) -> f32 {
-    label
-        .chars()
-        .map(|c| {
-            if c.is_ascii() {
-                font_size * 0.58
-            } else {
-                font_size * 1.05
-            }
-        })
-        .sum()
-}
-
-fn action_pill_widths(avail: f32, gap: f32, bh: f32, labels: &[&str; 6]) -> [f32; 6] {
-    let icon_s = (bh * 0.56).clamp(11.0, 15.0);
-    let mut text_only_w = [0.0_f32; 6];
-    let mut with_icon_w = [0.0_f32; 6];
-    let mut max_w = [0.0_f32; 6];
-    for (i, &lbl) in labels.iter().enumerate() {
-        let tw = estimate_label_width(lbl, 12.0);
-        // Comfortable horizontal padding (>= 8px per side) so 2-char CJK labels never elide.
-        text_only_w[i] = (tw + 16.0).ceil();
-        // Matches `draw_pill_button` (pad_x <= 8, icon, 5px gap, text, pad_x) + press slack.
-        with_icon_w[i] = (16.0 + icon_s + 5.0 + tw + 2.0).ceil();
-        max_w[i] = with_icon_w[i] + 8.0;
-    }
-    let usable = (avail - gap * 5.0).max(0.0);
-    let sum_icon: f32 = with_icon_w.iter().sum();
-    let sum_text: f32 = text_only_w.iter().sum();
-    let mut out = [0.0_f32; 6];
-    if usable >= sum_icon {
-        let sum_max: f32 = max_w.iter().sum();
-        if usable >= sum_max {
-            out = max_w;
-        } else {
-            let extra = usable - sum_icon;
-            let slack = (sum_max - sum_icon).max(1.0);
-            let t = (extra / slack).clamp(0.0, 1.0);
-            for ((dst, &lo), &hi) in out.iter_mut().zip(&with_icon_w).zip(&max_w) {
-                *dst = lo + (hi - lo) * t;
-            }
-        }
-    } else if usable >= sum_text {
-        // Fit every label cleanly with text-only padding without forcing icons that squeeze text.
-        let per_extra = (usable - sum_text) / 6.0;
-        for ((dst, &lo), &icon_w) in out.iter_mut().zip(&text_only_w).zip(&with_icon_w) {
-            let cap = (icon_w - 1.0).max(lo);
-            *dst = (lo + per_extra).min(cap);
-        }
-    } else if sum_text > 0.0 {
-        let scale = usable / sum_text;
-        for (dst, &lo) in out.iter_mut().zip(&text_only_w) {
-            *dst = lo * scale;
-        }
-    }
-    out
-}
-
 pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
     let toolbar = Rect::new(rect.x, rect.y, rect.width, TOOLBAR_H);
     let bh = 22.0;
@@ -161,55 +107,46 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         Rect::new(x, by, 24.0, bh),
         Rect::new(x + 26.0, by, 24.0, bh),
         Rect::new(x + 52.0, by, 24.0, bh),
+        Rect::new(x + 78.0, by, 24.0, bh),
     ];
-    let compact = toolbar.width < 780.0;
-    let (snap_btn, grid_btn, zoom_in, zoom_out, follow_btn, ax, btn_gap) = if compact {
-        let sx = tool_rects[2].right() + 6.0;
+    let compact = toolbar.width < 760.0;
+    let (snap_btn, grid_btn, launcher_btn, zoom_in, zoom_out, follow_btn) = if compact {
+        let sx = tool_rects[3].right() + 6.0;
         let snap_btn = Rect::new(sx, by, 44.0, bh);
         let grid_btn = Rect::new(snap_btn.right() + 4.0, by, 51.0, bh);
         let zoom_in = Rect::new(toolbar.right() - 26.0, by, 20.0, bh);
         let zoom_out = Rect::new(zoom_in.x - 62.0, by, 20.0, bh);
         let follow_btn = Rect::new(zoom_out.x - 48.0, by, 42.0, bh);
-        (
-            snap_btn,
-            grid_btn,
-            zoom_in,
-            zoom_out,
-            follow_btn,
-            grid_btn.right() + 6.0,
-            3.0,
-        )
+        let launcher_x = grid_btn.right() + 6.0;
+        let launcher_btn = if launcher_x + 24.0 <= follow_btn.x - 6.0 {
+            Rect::new(launcher_x, by, 24.0, bh)
+        } else {
+            Rect::ZERO
+        };
+        (snap_btn, grid_btn, launcher_btn, zoom_in, zoom_out, follow_btn)
     } else {
-        let sx = tool_rects[2].right() + 8.0;
-        let snap_btn = Rect::new(sx + 24.0, by, 46.0, bh);
-        let grid_btn = Rect::new(snap_btn.right() + 30.0, by, 60.0, bh);
+        let sx = tool_rects[3].right() + 10.0;
+        let snap_btn = Rect::new(sx + 24.0, by, 48.0, bh);
+        let grid_btn = Rect::new(snap_btn.right() + 30.0, by, 62.0, bh);
         let zoom_in = Rect::new(toolbar.right() - 30.0, by, 22.0, bh);
         let zoom_out = Rect::new(zoom_in.x - 70.0, by, 22.0, bh);
         let follow_btn = Rect::new(zoom_out.x - 72.0, by, 64.0, bh);
-        (
-            snap_btn,
-            grid_btn,
-            zoom_in,
-            zoom_out,
-            follow_btn,
-            grid_btn.right() + 8.0,
-            4.0,
-        )
+        let launcher_x = grid_btn.right() + 10.0;
+        let launcher_btn = if launcher_x + 78.0 <= follow_btn.x - 8.0 {
+            Rect::new(launcher_x, by, 78.0, bh)
+        } else if launcher_x + 26.0 <= follow_btn.x - 8.0 {
+            Rect::new(launcher_x, by, 26.0, bh)
+        } else {
+            Rect::ZERO
+        };
+        (snap_btn, grid_btn, launcher_btn, zoom_in, zoom_out, follow_btn)
     };
-    let right_gap = if compact { 6.0 } else { 8.0 };
-    let avail_btns = (follow_btn.x - right_gap - ax).max(0.0);
-    let widths = action_pill_widths(
-        avail_btns,
-        btn_gap,
-        bh,
-        &["分割", "复制", "合并", "量化", "并轨", "删除"],
-    );
-    let split_btn = Rect::new(ax, by, widths[0], bh);
-    let dup_btn = Rect::new(split_btn.right() + btn_gap, by, widths[1], bh);
-    let consolidate_btn = Rect::new(dup_btn.right() + btn_gap, by, widths[2], bh);
-    let quantize_btn = Rect::new(consolidate_btn.right() + btn_gap, by, widths[3], bh);
-    let bounce_btn = Rect::new(quantize_btn.right() + btn_gap, by, widths[4], bh);
-    let del_clip = Rect::new(bounce_btn.right() + btn_gap, by, widths[5], bh);
+    let split_btn = Rect::ZERO;
+    let dup_btn = Rect::ZERO;
+    let consolidate_btn = Rect::ZERO;
+    let quantize_btn = Rect::ZERO;
+    let bounce_btn = Rect::ZERO;
+    let del_clip = Rect::ZERO;
 
     let ruler_y = toolbar.bottom();
     let add_track = Rect::new(rect.x + TRACK_HEADER_W - 72.0, ruler_y + 10.0, 64.0, 22.0);
@@ -267,25 +204,31 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         };
         let header = Rect::new(rect.x, y, TRACK_HEADER_W, h);
         let lane = Rect::new(timeline_rect.x, y, timeline_rect.width, h);
-        let (fold_btn, gain_slider, auto_btn, mute_btn, solo_btn, arm_btn) =
+        let (fold_btn, gain_slider, meter_rect, auto_btn, mute_btn, solo_btn, arm_btn) =
             if tr.kind == TrackKindVm::Group {
-                let fold = Rect::new(header.x + 6.0, header.center().y - 8.0, 16.0, 16.0);
-                let s = 15.0;
-                let g = 7.0;
-                let rx = header.right() - 10.0;
-                let solo = Rect::new(rx - s, header.center().y - 8.0, s, 16.0);
-                let mute = Rect::new(solo.x - g - s, header.center().y - 8.0, s, 16.0);
-                (Some(fold), None, None, Some(mute), Some(solo), None)
+                let fold = Rect::new(header.x + 8.0, header.center().y - 8.0, 16.0, 16.0);
+                let meter = Rect::new(header.right() - 10.0, header.y + 5.0, 6.0, header.height - 10.0);
+                let s = 18.0;
+                let g = 4.0;
+                let rx = meter.x - 6.0;
+                let solo = Rect::new(rx - s, header.center().y - s * 0.5, s, s);
+                let mute = Rect::new(solo.x - g - s, header.center().y - s * 0.5, s, s);
+                (Some(fold), None, Some(meter), None, Some(mute), Some(solo), None)
             } else {
-                let (my, s, g, rx) = (header.y + 7.0, 14.0, 7.0, header.right() - 10.0);
-                let arm = Rect::new(rx - s, my, s, s);
-                let solo = Rect::new(arm.x - g - s, my, s, s);
-                let mute = Rect::new(solo.x - g - s, my, s, s);
-                let auto = Rect::new(mute.x - g - s, my, s, s);
-                let slider = Rect::new(header.x + 14.0, header.y + 31.0, header.width - 58.0, 14.0);
+                let meter = Rect::new(header.right() - 11.0, header.y + 5.0, 7.0, header.height - 10.0);
+                let rx = meter.x - 6.0;
+                let gain_pill = Rect::new(rx - 56.0, header.y + 6.0, 56.0, 18.0);
+                let s = 18.0;
+                let g = 3.0;
+                let by = header.bottom() - s - 5.0;
+                let arm = Rect::new(rx - s, by, s, s);
+                let solo = Rect::new(arm.x - g - s, by, s, s);
+                let mute = Rect::new(solo.x - g - s, by, s, s);
+                let auto = Rect::new(mute.x - g - s, by, s, s);
                 (
                     None,
-                    Some(slider),
+                    Some(gain_pill),
+                    Some(meter),
                     Some(auto),
                     Some(mute),
                     Some(solo),
@@ -299,6 +242,7 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
             lane,
             fold_btn,
             gain_slider,
+            meter_rect,
             auto_btn,
             mute_btn,
             solo_btn,
@@ -313,6 +257,7 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
                 lane: Rect::new(timeline_rect.x, y, timeline_rect.width, AUTO_ROW_H),
                 fold_btn: None,
                 gain_slider: None,
+                meter_rect: None,
                 auto_btn: None,
                 mute_btn: None,
                 solo_btn: None,
@@ -347,6 +292,7 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         tool_rects,
         snap_btn,
         grid_btn,
+        launcher_btn,
         split_btn,
         dup_btn,
         consolidate_btn,
@@ -372,10 +318,12 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
 pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
     for (id, r) in [
         (ID_TOOL_PTR, layout.tool_rects[0]),
-        (ID_TOOL_DRAW, layout.tool_rects[1]),
-        (ID_TOOL_SLICE, layout.tool_rects[2]),
+        (ID_TOOL_RANGE, layout.tool_rects[1]),
+        (ID_TOOL_DRAW, layout.tool_rects[2]),
+        (ID_TOOL_SLICE, layout.tool_rects[3]),
         (ID_SNAP_TOGGLE, layout.snap_btn),
         (ID_GRID_CYCLE, layout.grid_btn),
+        (ID_LAUNCHER_TOGGLE, layout.launcher_btn),
         (ID_SPLIT, layout.split_btn),
         (ID_DUP, layout.dup_btn),
         (ID_CONSOLIDATE, layout.consolidate_btn),
@@ -388,11 +336,13 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
         (ID_ADD_TRACK, layout.add_track),
         (ID_DEL_TRACK, layout.del_track),
     ] {
-        hits.add(
-            HitRegion::new(id, r, Sense::CLICK | Sense::FOCUS)
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::Pointer),
-        );
+        if !r.is_empty() {
+            hits.add(
+                HitRegion::new(id, r, Sense::CLICK | Sense::FOCUS)
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Pointer),
+            );
+        }
     }
     hits.add(
         HitRegion::new(ID_RULER, layout.ruler_rect, Sense::CLICK | Sense::DRAG)
@@ -446,62 +396,29 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
             hits.pop_clip();
             continue;
         }
-        // Carve small-button slop zones (6px) and gain_slider out of ID_TRACK_BASE exact bounds
-        // so HitStack's slop pass resolves near-misses around [Auto] M S Arm cleanly (`t1_f08`).
         let track_id = ID_TRACK_BASE.child(row.track_id);
-        let btn_left = [row.auto_btn, row.mute_btn, row.solo_btn, row.arm_btn]
+        let btn_left = [row.gain_slider, row.auto_btn, row.mute_btn, row.solo_btn, row.arm_btn]
             .into_iter()
             .flatten()
             .map(|r| r.x)
             .min_by(|a, b| a.total_cmp(b));
         if let Some(bx) = btn_left {
             let safe_right = (bx - SMALL_TARGET_SLOP).max(row.header.x);
-            if let Some(fb) = row.fold_btn {
-                let left_x = (fb.right() + SMALL_TARGET_SLOP).min(safe_right);
-                let top_strip = Rect::new(
-                    left_x,
-                    row.header.y,
-                    (safe_right - left_x).max(0.0),
-                    row.header.height,
+            let left_x = row
+                .fold_btn
+                .map_or(row.header.x, |fb| (fb.right() + SMALL_TARGET_SLOP).min(safe_right));
+            let select_strip = Rect::new(
+                left_x,
+                row.header.y,
+                (safe_right - left_x).max(0.0),
+                row.header.height,
+            );
+            if !select_strip.is_empty() {
+                hits.add(
+                    HitRegion::new(track_id, select_strip, Sense::CLICK | Sense::FOCUS)
+                        .layer(ZLayer::Base)
+                        .cursor(CursorIcon::Pointer),
                 );
-                if !top_strip.is_empty() {
-                    hits.add(
-                        HitRegion::new(track_id, top_strip, Sense::CLICK | Sense::FOCUS)
-                            .layer(ZLayer::Base)
-                            .cursor(CursorIcon::Pointer),
-                    );
-                }
-            } else {
-                let title_strip = Rect::new(
-                    row.header.x,
-                    row.header.y,
-                    (safe_right - row.header.x).max(0.0),
-                    28.0_f32.min(row.header.height),
-                );
-                if !title_strip.is_empty() {
-                    hits.add(
-                        HitRegion::new(track_id, title_strip, Sense::CLICK | Sense::FOCUS)
-                            .layer(ZLayer::Base)
-                            .cursor(CursorIcon::Pointer),
-                    );
-                }
-                if let Some(sr) = row.gain_slider {
-                    let bot_y = (row.header.y + 28.0).min(row.header.bottom());
-                    let bot_h = (row.header.bottom() - bot_y).max(0.0);
-                    let right_strip = Rect::new(
-                        sr.right() + 2.0,
-                        bot_y,
-                        (row.header.right() - (sr.right() + 2.0)).max(0.0),
-                        bot_h,
-                    );
-                    if !right_strip.is_empty() {
-                        hits.add(
-                            HitRegion::new(track_id, right_strip, Sense::CLICK | Sense::FOCUS)
-                                .layer(ZLayer::Base)
-                                .cursor(CursorIcon::Pointer),
-                        );
-                    }
-                }
             }
         } else {
             hits.add(
@@ -701,64 +618,16 @@ mod tests {
     fn toolbar_action_buttons_fit_cjk_labels_without_truncation_at_1440_and_1280() {
         let vm = crate::snapshot::test_fixture_vm();
         let mut te = TextEngine::new();
-        let labels = ["分割", "复制", "合并", "量化", "并轨", "删除"];
 
         for (label, center_w) in [("1440x900@1.5x", 844.0_f32), ("1280x720@1.5x", 684.0_f32)] {
             let layout = layout_arranger(Rect::new(0.0, 0.0, center_w, 520.0), &vm);
-            let btns = [
-                layout.split_btn,
-                layout.dup_btn,
-                layout.consolidate_btn,
-                layout.quantize_btn,
-                layout.bounce_btn,
-                layout.del_clip,
-            ];
-
-            for (r, &txt) in btns.iter().zip(labels.iter()) {
-                assert!(
-                    r.width > 48.0,
-                    "{label}: button `{txt}` squeezed to <= 48px: {}",
-                    r.width
-                );
-                let text_ideal = pill_ideal_width(&mut te, Some(txt), false, r.height);
-                assert!(
-                    r.width + 0.5 >= text_ideal,
-                    "{label}: button `{txt}` width {} < text ideal {text_ideal}",
-                    r.width
-                );
-            }
-
-            // No wide empty void left between action pills and Follow button.
-            assert!(
-                layout.follow_btn.x - layout.del_clip.right() <= 12.0,
-                "{label}: unexpected wide gap before follow_btn: {}..{}",
-                layout.del_clip.right(),
-                layout.follow_btn.x
-            );
-
-            let min_w = btns.iter().map(|r| r.width).fold(f32::INFINITY, f32::min);
-            let max_icon_ideal = btns
-                .iter()
-                .zip(labels.iter())
-                .map(|(r, &txt)| pill_ideal_width(&mut te, Some(txt), true, r.height) + 2.0)
-                .fold(0.0_f32, f32::max);
-            let show_icons = min_w >= max_icon_ideal;
-
-            for (r, &txt) in btns.iter().zip(labels.iter()) {
-                let avail_w = if show_icons {
-                    let pad_x = 8.0_f32.min(r.width * 0.12);
-                    let icon_s = (r.height * 0.56).clamp(11.0, 15.0);
-                    r.width - pad_x * 2.0 - icon_s - 5.0
-                } else {
-                    let pad_x = 6.0_f32.min(r.width * 0.15);
-                    r.width - pad_x * 2.0
-                };
-                let shaped = te.shape_line(txt, &type_scale::LABEL_12, Some(avail_w));
-                assert!(
-                    !shaped.truncated,
-                    "{label}: label `{txt}` truncated inside width={} (avail_w={avail_w}, show_icons={show_icons})",
-                    r.width
-                );
+            assert!(layout.split_btn.is_empty(), "{label}: clip ops moved to contextual selection bar");
+            assert!(!layout.launcher_btn.is_empty(), "{label}: launcher toggle visible");
+            let sel_bar = crate::selection_bar::layout_selection_bar(&layout, &vm, None)
+                .expect("selection bar visible for selected fixture clip");
+            assert!(!sel_bar.buttons.is_empty());
+            for pair in sel_bar.buttons.windows(2) {
+                assert!(pair[0].rect.right() <= pair[1].rect.x + 0.01);
             }
 
             let follow_icon_ideal =

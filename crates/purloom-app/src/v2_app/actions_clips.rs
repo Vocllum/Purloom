@@ -886,7 +886,7 @@ impl V2Controller {
                         .milli_bpm(),
                 ) / 1000.0;
                 let natural_secs = clip.source_frames as f64 / f64::from(sample_rate);
-                let natural_ticks = (natural_secs * (bpm / 60.0) * f64::from(PPQ)).max(1.0);
+                let natural_ticks = (natural_secs * (bpm / 60.0) * PPQ).max(1.0);
                 let r = ratio.clamp(0.25, 4.0);
                 let is_unity = (r - 1.0).abs() <= 0.001;
                 let new_len = Tick(((natural_ticks * f64::from(r)).round() as i64).max(1));
@@ -930,7 +930,7 @@ impl V2Controller {
                 };
                 let max_src = clip.source_frames.max(0) as u64;
                 let clamped_frame = ((*source_frame).max(0) as u64).min(max_src);
-                let song_tick = Tick(((*beat).max(0.0) * f64::from(PPQ)).round() as i64);
+                let song_tick = Tick(((*beat).max(0.0) * PPQ).round() as i64);
                 let mut spec = self
                     .studio
                     .project()
@@ -984,6 +984,215 @@ impl V2Controller {
                         clip: cid,
                         warp: Some(spec),
                     });
+                    self.record_applied_message(applied.message);
+                }
+            }
+            V2Action::ReverseAudioClip(clip_id) => {
+                self.finish_active_gesture();
+                if !self.studio.is_open() {
+                    return;
+                }
+                let raw_id = if *clip_id != 0 {
+                    *clip_id
+                } else {
+                    self.workbench.vm.selected_clip_id
+                };
+                let cid = ClipId(raw_id);
+                if !self.studio.project().clips().contains_key(&cid) {
+                    return;
+                }
+                let mut mix = self.studio.clip_mix_props(cid);
+                mix.reverse = !mix.reverse;
+                let applied = self.studio.commit(CoreCommand::SetClipMixProps {
+                    clip: cid,
+                    props: (!mix.is_default()).then_some(mix),
+                });
+                if applied.changed {
+                    v2_sync::reproject_and_enrich(
+                        &self.studio,
+                        &mut self.workbench.vm,
+                        &mut self.sync,
+                    );
+                    self.record_notice(if mix.reverse {
+                        "音频片段已倒放"
+                    } else {
+                        "已恢复正向播放"
+                    });
+                }
+                self.record_applied_message(applied.message);
+            }
+            V2Action::NormalizeAudioClip { clip_id, target_db } => {
+                self.finish_active_gesture();
+                if !self.studio.is_open() || !target_db.is_finite() {
+                    return;
+                }
+                let raw_id = if *clip_id != 0 {
+                    *clip_id
+                } else {
+                    self.workbench.vm.selected_clip_id
+                };
+                let cid = ClipId(raw_id);
+                let Some(clip) = self.studio.project().clips().get(&cid).copied() else {
+                    return;
+                };
+                let mut peak = 0.0_f32;
+                for (lo, hi) in self.studio.clip_peaks(cid, 4096) {
+                    peak = peak.max(lo.abs()).max(hi.abs());
+                }
+                if peak <= 1e-5 {
+                    if let (Some(folder), Some(asset)) = (
+                        self.studio.folder(),
+                        self.studio.project().assets().get(&clip.asset),
+                    ) {
+                        let path = folder.join(&asset.rel_path);
+                        if let Ok(file) = std::fs::File::open(&path) {
+                            if let Ok(mut reader) =
+                                purloom_audio_io::WavReader::new(std::io::BufReader::new(file))
+                            {
+                                let ch = usize::from(reader.spec().channels).max(1);
+                                let start_f = clip.source_offset.max(0) as usize;
+                                let end_f = start_f.saturating_add(clip.source_frames.max(0) as usize);
+                                let mut buf = vec![0.0_f32; 4096 * ch];
+                                let mut frame_idx = 0usize;
+                                while let Ok(n) = reader.read_frames(&mut buf) {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    let chunk_end = frame_idx.saturating_add(n);
+                                    if chunk_end > start_f && frame_idx < end_f {
+                                        let lo_f = start_f.saturating_sub(frame_idx);
+                                        let hi_f = end_f.min(chunk_end).saturating_sub(frame_idx);
+                                        for &s in &buf[lo_f * ch..hi_f * ch] {
+                                            peak = peak.max(s.abs());
+                                        }
+                                    }
+                                    frame_idx = chunk_end;
+                                    if frame_idx >= end_f {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if peak <= 1e-5 {
+                    self.record_notice("音频片段无有效峰值，跳过标准化");
+                    return;
+                }
+                let peak_db = 20.0 * peak.log10();
+                let next_gain =
+                    (target_db - peak_db).clamp(CLIP_GAIN_MIN_DB, CLIP_GAIN_MAX_DB);
+                let mut mix = self.studio.clip_mix_props(cid);
+                mix.gain_db = next_gain;
+                let applied = self.studio.commit(CoreCommand::SetClipMixProps {
+                    clip: cid,
+                    props: (!mix.is_default()).then_some(mix),
+                });
+                if applied.changed {
+                    v2_sync::reproject_and_enrich(
+                        &self.studio,
+                        &mut self.workbench.vm,
+                        &mut self.sync,
+                    );
+                    self.record_notice(format!("已标准化至 {target_db:.1} dBFS ({next_gain:+.1} dB)"));
+                }
+                self.record_applied_message(applied.message);
+            }
+            V2Action::TransposeSelectedNotes { clip_id, semitones } => {
+                let st = (*semitones).clamp(-127, 127) as i8;
+                let _ = self.apply_midi_transform(*clip_id, MidiTransformOp::Transpose { semitones: st });
+            }
+            V2Action::LegatoNotes { clip_id } => {
+                let _ = self.apply_midi_transform(*clip_id, MidiTransformOp::Legato { gap_ticks: 0 });
+            }
+            V2Action::HumanizeNotes {
+                clip_id,
+                timing_ticks,
+                velocity_delta,
+            } => {
+                let _ = self.apply_midi_transform(
+                    *clip_id,
+                    MidiTransformOp::Humanize {
+                        timing_jitter_ticks: *timing_ticks,
+                        velocity_jitter: *velocity_delta,
+                    },
+                );
+            }
+            V2Action::ScaleNoteTiming { clip_id, factor } => {
+                if !factor.is_finite() || *factor <= 0.0 {
+                    return;
+                }
+                if (*factor - 0.5).abs() < 1e-3 {
+                    let _ = self.apply_midi_transform(*clip_id, MidiTransformOp::DoubleSpeed);
+                } else if (*factor - 2.0).abs() < 1e-3 {
+                    let _ = self.apply_midi_transform(*clip_id, MidiTransformOp::HalfSpeed);
+                } else {
+                    self.finish_active_gesture();
+                    let cid = if *clip_id != 0 {
+                        ClipId(*clip_id)
+                    } else {
+                        ClipId(self.workbench.vm.selected_clip_id)
+                    };
+                    let Some(nc) = self.studio.project().note_clip(cid) else {
+                        return;
+                    };
+                    let nc_start = nc.start.0;
+                    let nc_length = nc.length.0;
+                    let all_notes: Vec<Note> = nc.notes().to_vec();
+                    let selected = self.selected_note_ids_for_clip(cid);
+                    let targets: Vec<Note> = if selected.is_empty() {
+                        all_notes
+                    } else {
+                        all_notes
+                            .into_iter()
+                            .filter(|n| selected.contains(&n.id))
+                            .collect()
+                    };
+                    if targets.is_empty() {
+                        return;
+                    }
+                    let f = f64::from(factor.clamp(0.125, 8.0));
+                    let anchor = targets.iter().map(|n| n.start.0).min().unwrap_or(0);
+                    let mut edited = Vec::with_capacity(targets.len());
+                    let mut max_end = nc_length;
+                    for mut note in targets {
+                        let rel = note.start.0.saturating_sub(anchor) as f64;
+                        let next_start = anchor
+                            .saturating_add((rel * f).round() as i64)
+                            .clamp(0, MAX_TIME - 1);
+                        let next_len = ((note.length.0 as f64 * f).round() as i64)
+                            .clamp(1, MAX_TIME.saturating_sub(next_start).max(1));
+                        note.start = Tick(next_start);
+                        note.length = Tick(next_len);
+                        max_end = max_end.max(next_start.saturating_add(next_len));
+                        edited.push(note);
+                    }
+                    let target_clip_len = max_end.min(MAX_TIME.saturating_sub(nc_start).max(1));
+                    let applied = if target_clip_len > nc_length {
+                        self.studio.commit(CoreCommand::Batch(vec![
+                            CoreCommand::ResizeNoteClip {
+                                id: cid,
+                                length: Tick(target_clip_len),
+                            },
+                            CoreCommand::EditNotes {
+                                clip: cid,
+                                notes: edited,
+                            },
+                        ]))
+                    } else {
+                        self.studio.commit(CoreCommand::EditNotes {
+                            clip: cid,
+                            notes: edited,
+                        })
+                    };
+                    if applied.changed {
+                        v2_sync::reproject_and_enrich(
+                            &self.studio,
+                            &mut self.workbench.vm,
+                            &mut self.sync,
+                        );
+                        self.refresh_selected_clip_chords();
+                    }
                     self.record_applied_message(applied.message);
                 }
             }

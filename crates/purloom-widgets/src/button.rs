@@ -12,6 +12,7 @@ use purloom_gfx::{Color, Command, Rect};
 use purloom_ui_core::{radius, type_scale, ClayBudget, TextAlign, TextEngine};
 
 use crate::icons::{draw_icon, Icon};
+use crate::sheet::draw_well_crafted;
 use crate::{emit_e1_box, emit_focus_ring, press_rect, PaintCtx, WidgetState};
 
 /// Visual tone for [`draw_pill_button`].
@@ -69,12 +70,12 @@ pub fn draw_pill_button(
         return;
     }
     let pal = ctx.palette;
-    let r = radius::CONTROL.min(rect.height * 0.5);
+    let r = (radius::CONTROL + 1.5).min(rect.height * 0.5);
     let pressed = state.pressed && !state.disabled;
     let hovered = state.hovered && !state.disabled;
     let draw_r = press_rect(rect, pressed);
 
-    let (fill, border, fg, elevated) = match variant {
+    let (fill, border, border_w, fg, elevated) = match variant {
         PillVariant::Primary => {
             let base = if pressed {
                 pal.primary.mix(pal.ink, 0.14)
@@ -83,46 +84,53 @@ pub fn draw_pill_button(
             } else {
                 pal.primary
             };
-            (base, Color::TRANSPARENT, pal.on_primary, !pressed)
+            (base, Color::TRANSPARENT, 0.0, pal.on_primary, !pressed)
         }
         PillVariant::Tinted(tint) => {
             let alpha = if state.active {
-                0.22
+                0.24
             } else if hovered {
-                0.14
+                0.15
             } else {
                 0.10
             };
             let bg = pal.sheet.mix(tint, alpha);
-            let bd = tint.with_alpha(if state.active { 0.55 } else { 0.30 });
+            let bd = tint.with_alpha(if state.active { 0.58 } else { 0.30 });
             let fg = if state.active { pal.ink } else { pal.sub };
-            (bg, bd, fg, state.active && !pressed)
+            (bg, bd, 0.85, fg, state.active && !pressed)
         }
         PillVariant::Ghost => {
             if state.active {
-                (pal.raised, pal.line, pal.ink, !pressed)
+                (pal.raised, pal.line.with_alpha(0.75), 0.75, pal.ink, !pressed)
             } else if pressed {
-                (pal.sheet_3, pal.line, pal.ink, false)
+                (pal.sheet_3, pal.line.with_alpha(0.75), 0.75, pal.ink, false)
             } else if hovered {
-                (pal.sheet_2, pal.line.with_alpha(0.6), pal.ink, false)
+                (pal.sheet_2.mix(pal.raised, 0.45), pal.line.with_alpha(0.55), 0.75, pal.ink, false)
             } else {
-                (Color::TRANSPARENT, Color::TRANSPARENT, pal.muted, false)
+                (Color::TRANSPARENT, Color::TRANSPARENT, 0.0, pal.muted, false)
             }
         }
         PillVariant::Neutral => {
             if state.active {
-                (pal.raised, pal.line_strong, pal.ink, !pressed)
+                (pal.raised, pal.line_strong.with_alpha(0.85), 0.85, pal.ink, !pressed)
             } else if pressed {
-                (pal.sheet_3, pal.line_strong, pal.ink, false)
+                (pal.sheet_3, pal.line_strong.with_alpha(0.85), 0.85, pal.ink, false)
             } else if hovered {
                 (
-                    pal.raised.mix(pal.sheet_2, 0.4),
-                    pal.line_strong,
+                    pal.raised,
+                    pal.line_strong.with_alpha(0.80),
+                    0.75,
                     pal.ink,
-                    false,
+                    true,
                 )
             } else {
-                (pal.sheet_2, pal.line, pal.sub, false)
+                (
+                    pal.raised.mix(pal.sheet_2, 0.24),
+                    pal.line.with_alpha(0.70),
+                    0.75,
+                    pal.sub,
+                    true,
+                )
             }
         }
     };
@@ -136,7 +144,7 @@ pub fn draw_pill_button(
             r,
             fill.with_alpha(fill.a * alpha_mul),
             border.with_alpha(border.a * alpha_mul),
-            if border.a > 0.001 { 1.0 } else { 0.0 },
+            if border.a > 0.001 { border_w } else { 0.0 },
             pressed,
             raised,
         );
@@ -144,7 +152,7 @@ pub fn draw_pill_button(
         ctx.cmds.push(Command::Outline {
             rect: draw_r,
             radius: r,
-            width: 1.0,
+            width: border_w.max(0.75),
             color: border.with_alpha(border.a * alpha_mul),
         });
     }
@@ -255,14 +263,8 @@ pub fn draw_segmented_control(
         return Vec::new();
     }
     let pal = ctx.palette;
-    let outer_r = radius::CONTROL + 1.0;
-    ctx.cmds.push(Command::RoundedRect {
-        rect,
-        radii: [outer_r; 4],
-        fill: pal.sheet_2,
-        border_width: 0.0,
-        border_color: Color::TRANSPARENT,
-    });
+    let outer_r = (radius::CONTROL + 2.0).min(rect.height * 0.5);
+    draw_well_crafted(rect, outer_r, Some(pal.well), pal, ctx.craft, ctx.cmds);
 
     let pad = 2.0;
     let inner = rect.inflate(-pad);

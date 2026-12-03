@@ -136,6 +136,29 @@ impl V2Workbench {
                 });
                 return;
             }
+            if button == PointerButton::Primary && self.vm.edit_tool == EditTool::Range {
+                if let Some(al) = arr_l {
+                    if let Some(row) = al.rows.iter().find(|r| {
+                        !r.is_auto_lane && pos.y >= r.lane.y && pos.y <= r.lane.bottom()
+                    }) {
+                        let raw_tick = al.viewport.x_to_tick(pos.x).max(0.0);
+                        let anchor_tick = if self.vm.arr_snap_enabled && !mods.shift {
+                            let grid = snap_ticks_from_label(&self.vm.snap_label, &self.vm);
+                            al.viewport.snap_tick(raw_tick, grid, None).max(0.0)
+                        } else {
+                            raw_tick
+                        };
+                        let prev_range = self.arranger_range;
+                        self.arranger_range = Some((row.track_id, anchor_tick, anchor_tick));
+                        self.drag = Some(ActiveDrag::RangeSelect {
+                            track_id: row.track_id,
+                            anchor_tick,
+                            prev_range,
+                        });
+                    }
+                }
+                return;
+            }
             if button == PointerButton::Primary && self.vm.edit_tool == EditTool::Draw {
                 if let Some(al) = arr_l {
                     if let Some(row) = al.rows.iter().find(|r| {
@@ -335,6 +358,25 @@ impl V2Workbench {
                             .map(|&(_, r)| r)
                     })
                     .unwrap_or(Rect::ZERO);
+                if self.vm.edit_tool == EditTool::Range {
+                    if let Some(al) = arr_l {
+                        let raw_tick = al.viewport.x_to_tick(pos.x).max(0.0);
+                        let anchor_tick = if self.vm.arr_snap_enabled && !mods.shift {
+                            let grid = snap_ticks_from_label(&self.vm.snap_label, &self.vm);
+                            al.viewport.snap_tick(raw_tick, grid, None).max(0.0)
+                        } else {
+                            raw_tick
+                        };
+                        let prev_range = self.arranger_range;
+                        self.arranger_range = Some((clip.track_id, anchor_tick, anchor_tick));
+                        self.drag = Some(ActiveDrag::RangeSelect {
+                            track_id: clip.track_id,
+                            anchor_tick,
+                            prev_range,
+                        });
+                        return;
+                    }
+                }
                 self.drag = Some(ActiveDrag::Clip {
                     clip_id: clip.id,
                     start_tick: clip.start_tick,

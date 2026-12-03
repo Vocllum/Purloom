@@ -28,6 +28,7 @@ impl ViewMode {
 pub enum EditTool {
     #[default]
     Pointer,
+    Range,
     Draw,
     Slice,
 }
@@ -1191,6 +1192,15 @@ pub enum V2Action {
     AddGraphNode { owner_id: u64, kind: String, x: f32, y: f32 },
     RemoveGraphNode { owner_id: u64, node_id: u64 },
     MoveGraphNode { owner_id: u64, node_id: u64, x: f32, y: f32, phase: ControlPhase },
+
+    TogglePinnedAction(String),
+    LoopSelectedRange { start_tick: f64, end_tick: f64 },
+    ReverseAudioClip(u64),
+    NormalizeAudioClip { clip_id: u64, target_db: f32 },
+    TransposeSelectedNotes { clip_id: u64, semitones: i32 },
+    LegatoNotes { clip_id: u64 },
+    HumanizeNotes { clip_id: u64, timing_ticks: i64, velocity_delta: u8 },
+    ScaleNoteTiming { clip_id: u64, factor: f32 },
 }
 
 impl StudioViewModel {

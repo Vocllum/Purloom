@@ -178,36 +178,36 @@ pub fn draw_knob(
     let knob_area_h = (knob_bot - knob_top).max(12.0);
 
     let max_d = match spec.style {
-        KnobStyle::Standard => 34.0,
-        KnobStyle::Mini => 20.0,
+        KnobStyle::Standard => 38.0,
+        KnobStyle::Mini => 22.0,
     };
     let outer_d = rect.width.min(knob_area_h).min(max_d);
     let center = Point::new(rect.center().x, knob_top + knob_area_h * 0.5);
     let arc_w = match spec.style {
-        KnobStyle::Standard => 2.25,
-        KnobStyle::Mini => 1.75,
+        KnobStyle::Standard => 2.6,
+        KnobStyle::Mini => 2.0,
     };
     let (arc_r, cap_r, tick_r0, tick_minor_r1, tick_major_r1) = match spec.style {
         KnobStyle::Standard if outer_d >= 24.0 => {
-            let ar = (outer_d * 0.5 - arc_w * 0.5 - 2.25).max(4.0);
-            let cr = (ar - arc_w - 1.75).max(3.5);
+            let ar = (outer_d * 0.5 - arc_w * 0.5 - 2.0).max(4.5);
+            let cr = (ar - arc_w * 0.85 - 1.1).max(ar * 0.66).max(4.0);
             (
                 ar,
                 cr,
                 ar + arc_w * 0.55,
-                ar + arc_w * 0.55 + 1.4,
-                ar + arc_w * 0.55 + 2.4,
+                ar + arc_w * 0.55 + 1.2,
+                ar + arc_w * 0.55 + 2.1,
             )
         }
         _ => {
-            let ar = (outer_d * 0.5 - arc_w * 0.5 - 1.2).max(4.0);
-            let cr = (ar - arc_w - 1.6).max(3.5);
+            let ar = (outer_d * 0.5 - arc_w * 0.5 - 1.1).max(4.0);
+            let cr = (ar - arc_w * 0.80 - 0.9).max(ar * 0.62).max(3.5);
             (
                 ar,
                 cr,
                 ar + arc_w * 0.45,
-                ar + arc_w * 0.45 + 1.0,
-                ar + arc_w * 0.45 + 1.7,
+                ar + arc_w * 0.45 + 0.9,
+                ar + arc_w * 0.45 + 1.6,
             )
         }
     };
@@ -379,17 +379,31 @@ pub fn draw_knob(
         }
     }
 
-    // 4. Tactile circular cap routed strictly by `ControlCraft`
     let pressed = state.pressed && !state.disabled;
     let cap_scale = if pressed { 0.96 } else { 1.0 };
     let r = cap_r * cap_scale;
+    let collar_r = (r + 1.35).min(arc_r - arc_w * 0.45);
+    if collar_r > r + 0.3 {
+        let collar_col = if ctx.is_dark() {
+            pal.well.with_alpha(0.92 * alpha_mul)
+        } else {
+            pal.shade.with_alpha((pal.shade.a * 1.45).clamp(0.14, 0.36) * alpha_mul)
+        };
+        ctx.cmds.push(Command::Circle {
+            center: Point::new(center.x, center.y + 0.5),
+            radius: collar_r,
+            color: collar_col,
+        });
+    }
     let cap_rect = Rect::new(center.x - r, center.y - r, r * 2.0, r * 2.0);
     let cap_fill = if pressed {
         pal.sheet_2
     } else if state.hovered && !state.disabled {
         pal.raised
+    } else if ctx.is_dark() {
+        pal.raised.mix(pal.sheet_3, 0.15)
     } else {
-        pal.raised.mix(pal.sheet, 0.12)
+        pal.raised.mix(pal.sheet_2, 0.10)
     };
     let focused = state.focused && !state.disabled;
     let border_w = if focused || pressed { 1.25 } else { 0.9 };
@@ -459,19 +473,18 @@ pub fn draw_knob(
         }
     }
 
-    // 5. Crisp SDF pointer indicator notch/line
     let angle = knob_angle(val);
     let (dx, dy) = (angle.cos(), angle.sin());
-    let inner = r * 0.24;
-    let outer = r * 0.82;
+    let inner = r * 0.22;
+    let outer = r * 0.84;
     let pointer_c = if state.disabled {
         pal.muted.with_alpha(pal.muted.a * alpha_mul)
     } else {
         pal.ink
     };
     let pointer_w = match spec.style {
-        KnobStyle::Standard => 1.75,
-        KnobStyle::Mini => 1.4,
+        KnobStyle::Standard => 2.0,
+        KnobStyle::Mini => 1.5,
     };
     if ctx.craft.control_craft == ControlCraft::Glaze && !state.disabled {
         ctx.cmds.push(Command::Line {

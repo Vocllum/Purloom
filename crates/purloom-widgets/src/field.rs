@@ -1,7 +1,7 @@
 //! Recessed `I1 Well` scrub numeric fields, select chips, search inputs, clip colour swatches,
 //! and the 16-colour user-owned clip colour picker popover.
 
-use purloom_gfx::{Color, Command, Point, Rect};
+use purloom_gfx::{Color, Command, Rect};
 use purloom_ui_core::{radius, type_scale, ClipHue, Palette, TextAlign, ThemeId};
 
 use crate::button::draw_checkbox;
@@ -78,22 +78,24 @@ pub fn draw_scrub_field(
     }
 }
 
-/// Draws a dropdown select chip (`1/16 · 80%`, `自适应`, `全部 MIDI · 通道 1`, `Master`).
 pub fn draw_select_chip(ctx: &mut PaintCtx<'_>, rect: Rect, value: &str, state: WidgetState) {
     if rect.is_empty() {
         return;
     }
     let pal = ctx.palette;
-    let r = radius::CONTROL;
+    let r = (radius::CONTROL + 1.0).min(rect.height * 0.5);
     let pressed = state.pressed && !state.disabled;
+    let hovered = state.hovered && !state.disabled;
     let draw_r = press_rect(rect, pressed);
     let alpha_mul = if state.disabled { 0.45 } else { 1.0 };
-    let fill = if (state.hovered || pressed) && !state.disabled {
+    let fill = if state.disabled {
+        pal.raised.mix(pal.sheet_2, 0.28)
+    } else if pressed {
         pal.sheet_3
-    } else if state.active && !state.disabled {
+    } else if hovered || state.active {
         pal.raised
     } else {
-        pal.well
+        pal.raised.mix(pal.sheet_2, 0.28)
     };
     if state.disabled {
         ctx.cmds.push(Command::RoundedRect {
@@ -103,29 +105,13 @@ pub fn draw_select_chip(ctx: &mut PaintCtx<'_>, rect: Rect, value: &str, state: 
             border_width: 0.0,
             border_color: Color::TRANSPARENT,
         });
-    } else if state.active {
-        emit_e1_box(
-            ctx,
-            draw_r,
-            r,
-            fill,
-            pal.line_strong,
-            1.0,
-            pressed,
-            !pressed,
-        );
     } else {
-        draw_well_crafted(draw_r, r, Some(fill), pal, ctx.craft, ctx.cmds);
-        if pressed {
-            ctx.cmds.push(Command::InnerShadow {
-                rect: draw_r,
-                radius: r,
-                blur: 2.0,
-                spread: 0.0,
-                offset: Point::new(0.0, 1.0),
-                color: pal.shade,
-            });
-        }
+        let bd = if state.active || state.hovered {
+            pal.line_strong.with_alpha(0.85)
+        } else {
+            pal.line.with_alpha(0.70)
+        };
+        emit_e1_box(ctx, draw_r, r, fill, bd, 0.75, pressed, !pressed);
     }
     if state.focused && !state.disabled {
         ctx.cmds.push(Command::Outline {

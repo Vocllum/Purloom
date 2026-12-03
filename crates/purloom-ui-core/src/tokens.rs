@@ -231,34 +231,32 @@ pub struct Palette {
     pub control_track: Color,
 }
 
-/// Day: crisp neutral Swiss architectural paper (#F5F5F3, zero warm-cream cast).
 #[rustfmt::skip]
 pub const DAY: Palette = Palette {
-    desk: hex(0xEAEAE6), sheet: hex(0xF5F5F3), sheet_2: hex(0xEEEEEC), sheet_3: hex(0xE5E5E1),
-    canvas: hex(0xFAFAFA), well: hex(0xE7E7E3), raised: hex(0xFFFFFF),
-    line: hex(0xD6D6D1), line_strong: hex(0xB8B8B0),
-    ink: hex(0x181A1F), sub: hex(0x3E434D), muted: hex(0x525863), on_primary: hex(0xFDFCF9),
+    desk: hex(0xE2E5EC), sheet: hex(0xF4F5F7), sheet_2: hex(0xEAEDF2), sheet_3: hex(0xDFE3EA),
+    canvas: hex(0xF9FAFC), well: hex(0xDFE3EC), raised: hex(0xFFFFFF),
+    line: hex(0xCFD4DE), line_strong: hex(0xAEB6C4),
+    ink: hex(0x16181D), sub: hex(0x3A404B), muted: hex(0x4F5663), on_primary: hex(0xFDFCF9),
     primary: hex(0xA44D37), primary_soft: hex(0xF3DDD4), select: hex(0x24627A),
-    play: hex(0x24262B), play_on: hex(0xFAFAFA),
-    run: hex(0x3B6E3A), playhead: hex(0x8E681E), record: hex(0xB83B28),
-    shade: hexa(0x181A1F22), shade_2: hexa(0x181A1F14), shade_3: hexa(0x181A1F0A), light: hexa(0xFFFFFFF2),
-    footer_bg: hex(0xEEEEEC), footer_icon: hex(0x525863), footer_icon_on: hex(0x181A1F),
-    footer_icon_on_bg: hex(0xFFFFFF), control_track: hex(0xB8B8B0),
+    play: hex(0x1F232B), play_on: hex(0xFAFAFA),
+    run: hex(0x367443), playhead: hex(0x8A6416), record: hex(0xB83928),
+    shade: hexa(0x12161F2A), shade_2: hexa(0x12161F18), shade_3: hexa(0x12161F0D), light: hexa(0xFFFFFFFA),
+    footer_bg: hex(0xEAEDF2), footer_icon: hex(0x4F5663), footer_icon_on: hex(0x16181D),
+    footer_icon_on_bg: hex(0xFFFFFF), control_track: hex(0xB4BCC9),
 };
 
-/// Night: cool moonlit studio obsidian (#141821).
 #[rustfmt::skip]
 pub const NIGHT: Palette = Palette {
-    desk: hex(0x0F1219), sheet: hex(0x141821), sheet_2: hex(0x181D27), sheet_3: hex(0x1D232F),
-    canvas: hex(0x11151D), well: hex(0x0D1017), raised: hex(0x232A38),
-    line: hex(0x252C3A), line_strong: hex(0x374154),
-    ink: hex(0xE6EBF3), sub: hex(0xB8C1CF), muted: hex(0x969FAF), on_primary: hex(0x11151D),
+    desk: hex(0x0B0D10), sheet: hex(0x14171C), sheet_2: hex(0x1A1E25), sheet_3: hex(0x20252E),
+    canvas: hex(0x0E1014), well: hex(0x08090C), raised: hex(0x242A34),
+    line: hex(0x282F3B), line_strong: hex(0x3A4354),
+    ink: hex(0xECEFF4), sub: hex(0xB8C0CC), muted: hex(0x8E97A6), on_primary: hex(0x0E1014),
     primary: hex(0xE2947A), primary_soft: hex(0x3D2824), select: hex(0x7CB3D9),
-    play: hex(0xD8DEEC), play_on: hex(0x11151D),
-    run: hex(0x8FC482), playhead: hex(0xDFC37A), record: hex(0xE57A63),
-    shade: hexa(0x03060C8C), shade_2: hexa(0x03060C52), shade_3: hexa(0x03060C2E), light: hexa(0xDFE8FF14),
-    footer_bg: hex(0x181D27), footer_icon: hex(0x969FAF), footer_icon_on: hex(0xE6EBF3),
-    footer_icon_on_bg: hex(0x232A38), control_track: hex(0x374154),
+    play: hex(0xDCE2EE), play_on: hex(0x11151D),
+    run: hex(0x7EC882), playhead: hex(0xE2C16B), record: hex(0xE56F5B),
+    shade: hexa(0x03060CA0), shade_2: hexa(0x03060C62), shade_3: hexa(0x03060C36), light: hexa(0xEDF3FF20),
+    footer_bg: hex(0x171B21), footer_icon: hex(0x8E97A6), footer_icon_on: hex(0xECEFF4),
+    footer_icon_on_bg: hex(0x242A34), control_track: hex(0x343D4D),
 };
 
 /// Meadow: restrained botanical studio linen with terracotta primary (#9A4A35).

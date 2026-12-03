@@ -499,10 +499,14 @@ fn track_clip_mixer_and_window_controls_emit_all_actions() {
         name: None,
     }));
 
-    // Delete Track & Delete Clip buttons
     let out_dt = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(arr_l.del_track.center()));
     assert!(out_dt.actions.contains(&V2Action::DeleteSelectedTrack));
-    let out_dc = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(arr_l.del_clip.center()));
+    let del_clip_rect = wb
+        .hits
+        .get(arranger::ID_DEL_CLIP)
+        .expect("selection bar del clip hit")
+        .rect;
+    let out_dc = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(del_clip_rect.center()));
     assert!(out_dc.actions.contains(&V2Action::DeleteSelectedClip));
 
     // Drag Clip -> MoveClip Begin, Update, End
@@ -938,17 +942,14 @@ fn set_view_mode_clears_add_track_popover_and_arranger_toolbar_disjoint_at_1280(
     );
     let arr_l = arranger::layout_arranger(center_r, &wb.vm);
 
-    // Arranger toolbar items must stay strictly inside toolbar and pairwise disjoint at 1280px
     let toolbar_items = [
         arr_l.tool_rects[0],
         arr_l.tool_rects[1],
         arr_l.tool_rects[2],
-        arr_l.split_btn,
-        arr_l.dup_btn,
-        arr_l.consolidate_btn,
-        arr_l.quantize_btn,
-        arr_l.bounce_btn,
-        arr_l.del_clip,
+        arr_l.tool_rects[3],
+        arr_l.snap_btn,
+        arr_l.grid_btn,
+        arr_l.launcher_btn,
         arr_l.follow_btn,
         arr_l.zoom_out,
         arr_l.zoom_in,

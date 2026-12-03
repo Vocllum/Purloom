@@ -234,6 +234,34 @@ pub(crate) fn resolve_context_hint(
     clip_rect: Option<Rect>,
 ) -> Option<DiaContextHint> {
     // --- Transport & Topbar controls ---
+    if id == topbar::ID_TOPBAR_ACTIONS {
+        return Some(
+            DiaContextHint::new("Topbar", "Actions 工具抽屉")
+                .value("展开全部工具并可固定到顶栏")
+                .modifiers("Click Toggle"),
+        );
+    }
+    if id == topbar::ID_TOPBAR_COMMAND_BAR {
+        return Some(
+            DiaContextHint::new("Topbar", "命令面板")
+                .value("搜索命令 / 轨道 / 设备")
+                .modifiers("Ctrl+K"),
+        );
+    }
+    if id == arranger::ID_TOOL_RANGE {
+        return Some(
+            DiaContextHint::new("Arranger", "时间区间工具")
+                .value("框选轨道时间片段并循环或编辑")
+                .modifiers("Click Select"),
+        );
+    }
+    if id == arranger::ID_LAUNCHER_TOGGLE {
+        return Some(
+            DiaContextHint::new("Arranger", "触发器面板")
+                .value("展开/收起混合触发网格")
+                .modifiers("Click Toggle"),
+        );
+    }
     if id == topbar::ID_MENU {
         return Some(
             DiaContextHint::new("Topbar", "工程菜单")

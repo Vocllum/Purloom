@@ -1,6 +1,7 @@
 //! Modular DAW feature views for Purloom Studio v2 (shell, arranger, inspector, browser,
 //! device dock, mixer, piano roll, comping, floating peeks).
 
+pub mod actions_menu;
 pub mod arranger;
 pub mod comping;
 pub mod device_dock;
@@ -12,6 +13,7 @@ pub mod mixer;
 pub mod modular_graph;
 pub mod peek;
 pub mod piano_roll;
+pub mod selection_bar;
 pub mod shell;
 pub mod sidebar;
 pub mod snapshot;

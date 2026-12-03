@@ -8,9 +8,9 @@ use purloom_widgets::{
 };
 
 use crate::arranger::{
-    ArrangerLayout, ID_ADD_TRACK, ID_BOUNCE, ID_CONSOLIDATE, ID_DEL_CLIP, ID_DEL_TRACK, ID_DUP,
-    ID_FOLLOW, ID_GRID_CYCLE, ID_QUANTIZE, ID_SNAP_TOGGLE, ID_SPLIT, ID_TOOL_DRAW, ID_TOOL_PTR,
-    ID_TOOL_SLICE, ID_ZOOM_IN, ID_ZOOM_OUT, RULER_H, TRACK_HEADER_W,
+    ArrangerLayout, ID_ADD_TRACK, ID_DEL_TRACK, ID_FOLLOW, ID_GRID_CYCLE, ID_LAUNCHER_TOGGLE,
+    ID_SNAP_TOGGLE, ID_TOOL_DRAW, ID_TOOL_PTR, ID_TOOL_RANGE, ID_TOOL_SLICE, ID_ZOOM_IN,
+    ID_ZOOM_OUT, RULER_H, TRACK_HEADER_W,
 };
 use crate::snapshot::{EditTool, StudioViewModel};
 
@@ -36,6 +36,7 @@ pub(crate) fn paint_toolbar(
 
     for (i, (id, ic, tool)) in [
         (ID_TOOL_PTR, Icon::Pointer, EditTool::Pointer),
+        (ID_TOOL_RANGE, Icon::Range, EditTool::Range),
         (ID_TOOL_DRAW, Icon::Draw, EditTool::Draw),
         (ID_TOOL_SLICE, Icon::Slice, EditTool::Slice),
     ]
@@ -52,8 +53,8 @@ pub(crate) fn paint_toolbar(
         );
     }
 
-    let compact = tb.width < 780.0;
-    let sx = layout.tool_rects[2].right() + if compact { 6.0 } else { 8.0 };
+    let compact = tb.width < 760.0;
+    let sx = layout.tool_rects[3].right() + if compact { 6.0 } else { 10.0 };
     let snap_lbl = if vm.arr_snap_enabled {
         vm.snap_label.as_str()
     } else {
@@ -89,40 +90,15 @@ pub(crate) fn paint_toolbar(
         &vm.grid_label,
         WidgetState::from_input(ID_GRID_CYCLE, input),
     );
-
-    let action_buttons = [
-        (ID_SPLIT, layout.split_btn, "分割", Icon::Split),
-        (ID_DUP, layout.dup_btn, "复制", Icon::Duplicate),
-        (
-            ID_CONSOLIDATE,
-            layout.consolidate_btn,
-            "合并",
-            Icon::Consolidate,
-        ),
-        (ID_QUANTIZE, layout.quantize_btn, "量化", Icon::Quantize),
-        (ID_BOUNCE, layout.bounce_btn, "并轨", Icon::Bounce),
-        (ID_DEL_CLIP, layout.del_clip, "删除", Icon::Close),
-    ];
-    let min_btn_w = action_buttons
-        .iter()
-        .map(|(_, r, _, _)| r.width)
-        .fold(f32::INFINITY, f32::min);
-    let max_icon_ideal = action_buttons
-        .iter()
-        .map(|(_, r, lbl, _)| pill_ideal_width(ctx.text, Some(lbl), true, r.height) + 2.0)
-        .fold(0.0_f32, f32::max);
-    let show_icons = min_btn_w >= max_icon_ideal;
-    for (id, r, lbl, ic) in action_buttons {
-        let text_ideal = pill_ideal_width(ctx.text, Some(lbl), false, r.height);
-        let show_lbl = (r.width + 0.5 >= text_ideal || r.width >= 34.0).then_some(lbl);
-        let icon = (show_icons || show_lbl.is_none()).then_some(ic);
+    if !layout.launcher_btn.is_empty() {
+        let lbl = (layout.launcher_btn.width >= 58.0).then_some("启动台");
         draw_pill_button(
             ctx,
-            r,
-            show_lbl,
-            icon,
-            PillVariant::Ghost,
-            WidgetState::from_input(id, input),
+            layout.launcher_btn,
+            lbl,
+            Some(Icon::Grid),
+            PillVariant::Neutral,
+            WidgetState::from_input(ID_LAUNCHER_TOGGLE, input),
         );
     }
 

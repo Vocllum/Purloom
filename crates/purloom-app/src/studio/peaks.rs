@@ -223,11 +223,15 @@ impl Studio {
         let to_frame = clip_data
             .source_offset
             .saturating_add(clip_data.source_frames);
-        peaks
+        let mut out: Vec<(f32, f32)> = peaks
             .sample_columns(from_frame, to_frame, cols as f64)
             .into_iter()
             .map(|opt| opt.unwrap_or((0.0, 0.0)))
-            .collect()
+            .collect();
+        if self.clip_mix_props(clip).reverse {
+            out.reverse();
+        }
+        out
     }
 
     pub fn take_lane_peaks(&self, lane: LaneId, columns: usize) -> Vec<(f32, f32)> {

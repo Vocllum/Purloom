@@ -39,6 +39,11 @@ pub(crate) enum ActiveDrag {
         cur_len_ticks: f64,
         lane_rect: Rect,
     },
+    RangeSelect {
+        track_id: u64,
+        anchor_tick: f64,
+        prev_range: Option<(u64, f64, f64)>,
+    },
     TimelinePan {
         start_origin_tick: f64,
         start_scroll_y: f32,

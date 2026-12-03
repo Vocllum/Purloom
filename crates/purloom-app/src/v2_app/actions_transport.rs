@@ -360,6 +360,35 @@ impl V2Controller {
                 let sr = self.workbench.vm.audio_summary.sample_rate.max(8_000);
                 self.capture_retrospective_midi(&[], sr);
             }
+            V2Action::LoopSelectedRange {
+                start_tick,
+                end_tick,
+            } => {
+                self.finish_active_gesture();
+                if !self.studio.is_open() || !start_tick.is_finite() || !end_tick.is_finite() {
+                    return;
+                }
+                let lo = start_tick.min(*end_tick).max(0.0).round() as i64;
+                let hi = start_tick
+                    .max(*end_tick)
+                    .round()
+                    .max((lo + 120) as f64)
+                    .min(MAX_TIME as f64) as i64;
+                let applied = self.studio.commit(CoreCommand::SetLoopRange(Some(LoopRange {
+                    start: Tick(lo),
+                    end: Tick(hi),
+                })));
+                self.record_applied_message(applied.message);
+                if !self.studio.editor().loop_enabled() {
+                    let t = self
+                        .studio
+                        .perform(AppAction::ToggleLoop, default_view_ctx());
+                    self.record_applied_message(t.message);
+                }
+                self.workbench.vm.loop_enabled = true;
+                self.workbench.vm.loop_start_tick = lo as f64;
+                self.workbench.vm.loop_end_tick = hi as f64;
+            }
 
             _ => {}
         }

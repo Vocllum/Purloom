@@ -47,6 +47,9 @@ impl V2Workbench {
                 self.vm.arranger_scroll_y = start_scroll_y;
                 self.springs.remove(ANIM_ARR_OVERSCROLL);
             }
+            ActiveDrag::RangeSelect { prev_range, .. } => {
+                self.arranger_range = prev_range;
+            }
             ActiveDrag::Clip {
                 clip_id,
                 start_tick,

@@ -337,6 +337,8 @@ pub struct V2Workbench {
     pub(crate) param_clipboard: Option<f32>,
     pub(crate) inline_edit: Option<clicks::popover::InlineNumericSession>,
     pub(crate) command_bar_open: bool,
+    pub actions_menu_open: bool,
+    pub arranger_range: Option<(u64, f64, f64)>,
     pub(crate) eq_interactive: device_dock::EqCurveInteractiveState,
     pub(crate) frame_mod_ring: Option<(Rect, f32)>,
     pub(crate) frame_drag_ghost: Option<Rect>,
@@ -392,6 +394,8 @@ impl V2Workbench {
             param_clipboard: None,
             inline_edit: None,
             command_bar_open: false,
+            actions_menu_open: false,
+            arranger_range: None,
             eq_interactive: device_dock::EqCurveInteractiveState::default(),
             frame_mod_ring: None,
             frame_drag_ghost: None,
@@ -427,11 +431,20 @@ impl V2Workbench {
 
     pub fn open_command_bar(&mut self) {
         self.popover = ActivePopover::None;
+        self.actions_menu_open = false;
         self.context_menu = None;
         self.vm.color_picker_open = false;
         self.command_bar_open = true;
         let mut dummy = Vec::new();
         self.input.set_focus(Some(ID_COMMAND_BAR_INPUT), &mut dummy);
+    }
+
+    pub fn toggle_actions_menu(&mut self) {
+        self.popover = ActivePopover::None;
+        self.command_bar_open = false;
+        self.context_menu = None;
+        self.vm.color_picker_open = false;
+        self.actions_menu_open = !self.actions_menu_open;
     }
 
     pub fn close_command_bar(&mut self) {
@@ -856,7 +869,7 @@ impl V2Workbench {
         );
         self.last_frame_layout_passes += 1;
 
-        let mut top_l = topbar::layout_topbar(regions.topbar);
+        let mut top_l = topbar::layout_topbar_with_pins(regions.topbar, self.workspace.pinned_actions.len());
         let mut foot_l = footer::layout_footer(regions.footer, self.vm.view_mode == ViewMode::Comp);
         let mut insp_l = regions
             .left
@@ -867,6 +880,13 @@ impl V2Workbench {
         });
         let mut arr_l = matches!(self.vm.view_mode, ViewMode::Arrange | ViewMode::Mix)
             .then(|| arranger::layout_arranger(regions.center, &self.vm));
+        let mut sel_bar_l = arr_l.as_ref().and_then(|al| {
+            if self.active_dialog.is_none() && self.vm.view_mode == ViewMode::Arrange {
+                crate::selection_bar::layout_selection_bar(al, &self.vm, self.arranger_range)
+            } else {
+                None
+            }
+        });
         let mut pr_l = (self.vm.view_mode == ViewMode::Edit)
             .then(|| piano_roll::layout_piano_roll(regions.center, &self.vm));
         let mut comp_l = (self.vm.view_mode == ViewMode::Comp)
@@ -906,6 +926,14 @@ impl V2Workbench {
             &self.vm,
             &self.workspace,
         );
+        let mut actions_menu_l = self.actions_menu_open.then(|| {
+            let anchor = if !top_l.actions_btn.is_empty() {
+                top_l.actions_btn
+            } else {
+                top_l.settings
+            };
+            crate::actions_menu::layout_actions_menu(anchor, win)
+        });
         let mut color_l = self
             .vm
             .color_picker_open
@@ -926,6 +954,7 @@ impl V2Workbench {
         self.sync_overlays(
             &peek_ls,
             &pop_l,
+            &actions_menu_l,
             &ctx_l,
             &color_l,
             toast_rect,
@@ -939,6 +968,7 @@ impl V2Workbench {
             foot_l: &foot_l,
             insp_l: &insp_l,
             arr_l: &arr_l,
+            sel_bar_l: &sel_bar_l,
             pr_l: &pr_l,
             comp_l: &comp_l,
             dock_l: &dock_l,
@@ -946,6 +976,7 @@ impl V2Workbench {
             launcher_l: &launcher_l,
             peek_ls: &peek_ls,
             pop_l: &pop_l,
+            actions_menu_l: &actions_menu_l,
             ctx_l: &ctx_l,
             color_l: &color_l,
             toast_rect,
@@ -984,6 +1015,10 @@ impl V2Workbench {
                 if key == Key::Escape {
                     if self.active_dialog.is_some() {
                         self.close_dialog();
+                    } else if self.actions_menu_open {
+                        self.actions_menu_open = false;
+                    } else if self.arranger_range.is_some() {
+                        self.arranger_range = None;
                     } else if self.mod_dock.mapping_slot.is_some() {
                         self.mod_dock.mapping_slot = None;
                     } else if self.graph_interaction.connecting.is_some()
@@ -1037,6 +1072,8 @@ impl V2Workbench {
                             | OVL_TOPBAR_AUTO_MODE_MENU
                     ) {
                         self.popover = ActivePopover::None;
+                    } else if closed == crate::actions_menu::OVL_ACTIONS_MENU {
+                        self.actions_menu_open = false;
                     } else if closed == OVL_COMMAND_BAR {
                         self.close_command_bar();
                     } else if closed == clicks::popover::OVL_CONTEXT_MENU {
@@ -1130,7 +1167,7 @@ impl V2Workbench {
             self.last_frame_layout_passes += 1;
         }
         if panel_geom_changed || !events.is_empty() || springs_active {
-            top_l = topbar::layout_topbar(regions.topbar);
+            top_l = topbar::layout_topbar_with_pins(regions.topbar, self.workspace.pinned_actions.len());
             foot_l = footer::layout_footer(regions.footer, self.vm.view_mode == ViewMode::Comp);
             insp_l = regions
                 .left
@@ -1141,6 +1178,13 @@ impl V2Workbench {
             });
             arr_l = matches!(self.vm.view_mode, ViewMode::Arrange | ViewMode::Mix)
                 .then(|| arranger::layout_arranger(regions.center, &self.vm));
+            sel_bar_l = arr_l.as_ref().and_then(|al| {
+                if self.active_dialog.is_none() && self.vm.view_mode == ViewMode::Arrange {
+                    crate::selection_bar::layout_selection_bar(al, &self.vm, self.arranger_range)
+                } else {
+                    None
+                }
+            });
             pr_l = (self.vm.view_mode == ViewMode::Edit)
                 .then(|| piano_roll::layout_piano_roll(regions.center, &self.vm));
             comp_l = (self.vm.view_mode == ViewMode::Comp)
@@ -1177,6 +1221,14 @@ impl V2Workbench {
                 &self.vm,
                 &self.workspace,
             );
+            actions_menu_l = self.actions_menu_open.then(|| {
+                let anchor = if !top_l.actions_btn.is_empty() {
+                    top_l.actions_btn
+                } else {
+                    top_l.settings
+                };
+                crate::actions_menu::layout_actions_menu(anchor, win)
+            });
             color_l = self
                 .vm
                 .color_picker_open
@@ -1197,6 +1249,7 @@ impl V2Workbench {
             self.sync_overlays(
                 &peek_ls,
                 &pop_l,
+                &actions_menu_l,
                 &ctx_l,
                 &color_l,
                 toast_rect,
@@ -1210,6 +1263,7 @@ impl V2Workbench {
                 foot_l: &foot_l,
                 insp_l: &insp_l,
                 arr_l: &arr_l,
+                sel_bar_l: &sel_bar_l,
                 pr_l: &pr_l,
                 comp_l: &comp_l,
                 dock_l: &dock_l,
@@ -1217,6 +1271,7 @@ impl V2Workbench {
                 launcher_l: &launcher_l,
                 peek_ls: &peek_ls,
                 pop_l: &pop_l,
+                actions_menu_l: &actions_menu_l,
                 ctx_l: &ctx_l,
                 color_l: &color_l,
                 toast_rect,
@@ -1315,6 +1370,24 @@ impl V2Workbench {
                 ) {
                     overlay.push_playhead(ph);
                 }
+                if let Some((_tid, t0, t1)) = self.arranger_range.filter(|(_, a, b)| (*b - *a).abs() > 1.0) {
+                    let x0 = l.viewport.tick_to_x(t0.min(t1)).clamp(l.timeline_rect.x, l.timeline_rect.right());
+                    let x1 = l.viewport.tick_to_x(t0.max(t1)).clamp(l.timeline_rect.x, l.timeline_rect.right());
+                    if x1 > x0 + 1.0 {
+                        let range_r = Rect::new(x0, l.timeline_rect.y, x1 - x0, l.timeline_rect.height);
+                        ctx.cmds.push(Command::Rect {
+                            rect: range_r,
+                            radius: 0.0,
+                            color: effective_pal.select.with_alpha(0.16),
+                        });
+                        ctx.cmds.push(Command::Outline {
+                            rect: range_r,
+                            radius: 0.0,
+                            width: 1.0,
+                            color: effective_pal.select.with_alpha(0.65),
+                        });
+                    }
+                }
             } else if let Some(l) = &pr_l {
                 piano_roll::paint_piano_roll_with_overlay(
                     &mut ctx,
@@ -1374,6 +1447,9 @@ impl V2Workbench {
                 &self.input,
             );
             paint_splitters(&regions, &self.workspace, &self.input, &effective_pal, ctx.cmds);
+            if let Some(sbl) = &sel_bar_l {
+                crate::selection_bar::paint_selection_bar(&mut ctx, sbl, &self.input, false);
+            }
 
             for (p, pl) in self.workspace.peeks.iter().zip(peek_ls.iter()) {
                 peek::paint_peek(&mut ctx, pl, p, &self.vm, &self.input);
@@ -1398,6 +1474,17 @@ impl V2Workbench {
             }
             if let Some(pl) = &pop_l {
                 paint_popover_menu(&mut ctx, pl, &self.input, popover_opaque_over_glass);
+            }
+            if let Some(aml) = &actions_menu_l {
+                crate::actions_menu::paint_actions_menu(
+                    &mut ctx,
+                    aml,
+                    &self.vm,
+                    &self.workspace,
+                    self.launcher_open,
+                    &self.input,
+                    popover_opaque_over_glass,
+                );
             }
             if let Some(cl) = &ctx_l {
                 clicks::popover::paint_context_menu(
@@ -1572,6 +1659,9 @@ impl V2Workbench {
         if let Some(arr) = l.arr_l {
             arranger::register_arranger_hits(arr, &mut self.hits);
         }
+        if let Some(sbl) = l.sel_bar_l {
+            crate::selection_bar::register_selection_bar_hits(sbl, &mut self.hits);
+        }
         if let Some(pr) = l.pr_l {
             piano_roll::register_piano_roll_hits(pr, &mut self.hits);
         }
@@ -1592,6 +1682,9 @@ impl V2Workbench {
         }
         if let Some(pl) = l.pop_l {
             register_popover_hits(pl, &mut self.hits);
+        }
+        if let Some(aml) = l.actions_menu_l {
+            crate::actions_menu::register_actions_menu_hits(aml, &mut self.hits);
         }
         if let Some(cl) = l.ctx_l {
             clicks::popover::register_context_menu_hits(cl, &mut self.hits);
@@ -1625,6 +1718,7 @@ impl V2Workbench {
         &mut self,
         peeks: &[PeekLayout],
         popover: &Option<PopoverLayout>,
+        actions_menu: &Option<crate::actions_menu::ActionsMenuLayout>,
         context_menu: &Option<clicks::popover::ContextMenuLayout>,
         color_picker: &Option<ColorPickerLayout>,
         toast_rect: Option<Rect>,
@@ -1657,6 +1751,13 @@ impl V2Workbench {
             self.overlays.open(
                 OverlayEntry::new(pl.overlay_id, ZLayer::Popover, pl.rect)
                     .anchored(pl.anchor)
+                    .dismiss(Dismiss::TRANSIENT),
+            );
+        }
+        if let Some(aml) = actions_menu {
+            self.overlays.open(
+                OverlayEntry::new(crate::actions_menu::OVL_ACTIONS_MENU, ZLayer::Popover, aml.rect)
+                    .anchored(aml.anchor)
                     .dismiss(Dismiss::TRANSIENT),
             );
         }
@@ -1698,6 +1799,7 @@ struct ShellFrameLayouts<'a> {
     foot_l: &'a FooterLayout,
     insp_l: &'a Option<InspectorHits>,
     arr_l: &'a Option<arranger::ArrangerLayout>,
+    sel_bar_l: &'a Option<crate::selection_bar::SelectionBarLayout>,
     pr_l: &'a Option<piano_roll::PianoRollLayout>,
     comp_l: &'a Option<comping::CompLayout>,
     dock_l: &'a Option<DockLayout>,
@@ -1705,6 +1807,7 @@ struct ShellFrameLayouts<'a> {
     launcher_l: &'a Option<crate::launcher::LauncherLayout>,
     peek_ls: &'a [PeekLayout],
     pop_l: &'a Option<PopoverLayout>,
+    actions_menu_l: &'a Option<crate::actions_menu::ActionsMenuLayout>,
     ctx_l: &'a Option<clicks::popover::ContextMenuLayout>,
     color_l: &'a Option<ColorPickerLayout>,
     toast_rect: Option<Rect>,

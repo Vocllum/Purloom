@@ -692,7 +692,7 @@ fn paint_toolbar(
 
     let active_tool = match vm.edit_tool {
         EditTool::Draw => 0,
-        EditTool::Pointer => 1,
+        EditTool::Pointer | EditTool::Range => 1,
         EditTool::Slice => 2,
     };
     let tool_ids = [ID_PR_DRAW, ID_PR_SELECT, ID_PR_SLICE];

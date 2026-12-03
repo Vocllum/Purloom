@@ -7,7 +7,7 @@ use purloom_gfx::{
 };
 use purloom_ui_core::{radius, type_scale, CanvasViewport, Elevation, InputState, TextAlign, PPQ};
 use purloom_widgets::{
-    db_to_fader_norm, draw_clip, draw_horizontal_slider, draw_icon, ClipContent, ClipSpec, Icon,
+    db_to_fader_norm, draw_clip, draw_icon, draw_well_crafted, ClipContent, ClipSpec, Icon,
     PaintCtx, WidgetState,
 };
 
@@ -197,11 +197,11 @@ pub(crate) fn paint_rows_and_clips(
             );
             continue;
         }
-        let selected = vm.selected_track_id == tr.id;
+        let selected = vm.selected_track_id == tr.id || vm.selected_track_ids.contains(&tr.id);
         let hdr_fill = if tr.kind == TrackKindVm::Group {
             pal.sheet_2
         } else if selected {
-            pal.sheet.mix(pal.select, 0.10)
+            pal.sheet.mix(pal.select, if ctx.is_dark() { 0.16 } else { 0.09 })
         } else {
             pal.sheet
         };
@@ -210,11 +210,42 @@ pub(crate) fn paint_rows_and_clips(
             radius: 0.0,
             color: hdr_fill,
         });
+        let indent_x = if tr.parent_group.is_some() { 8.0 } else { 0.0 };
+        if let Some(parent_id) = tr.parent_group {
+            let pcol = vm
+                .tracks
+                .iter()
+                .find(|g| g.id == parent_id)
+                .map(|g| g.custom_color.unwrap_or_else(|| g.hue.color(ctx.theme)))
+                .unwrap_or(pal.line_strong);
+            ctx.cmds.push(Command::Rect {
+                rect: Rect::new(row.header.x + 3.0, row.header.y, 2.0, row.header.height),
+                radius: 0.0,
+                color: pcol.with_alpha(0.45),
+            });
+        }
         ctx.cmds.push(Command::Rect {
-            rect: Rect::new(row.header.x, row.header.y, 3.0, row.header.height),
-            radius: 0.0,
+            rect: Rect::new(
+                row.header.x + indent_x + 4.0,
+                row.header.y + 5.0,
+                4.0,
+                (row.header.height - 10.0).max(6.0),
+            ),
+            radius: 2.0,
             color: tcol,
         });
+        if selected && tr.kind != TrackKindVm::Group {
+            ctx.cmds.push(Command::Rect {
+                rect: Rect::new(row.header.x, row.header.y, 2.0, row.header.height),
+                radius: 0.0,
+                color: pal.select,
+            });
+        }
+
+        let mute_active_bg = Color::rgb(0xD8, 0x90, 0x20);
+        let mute_active_fg = Color::rgb(0x14, 0x16, 0x1A);
+        let solo_active_bg = Color::rgb(0x2A, 0x82, 0xBA);
+        let solo_active_fg = Color::rgb(0xFA, 0xFC, 0xFF);
 
         if tr.kind == TrackKindVm::Group {
             if let Some(fr) = row.fold_btn {
@@ -239,7 +270,7 @@ pub(crate) fn paint_rows_and_clips(
                 ctx.cmds.push(Command::PushClip(title_rect));
                 ctx.text.draw_label(
                     &tr.name,
-                    &type_scale::LABEL_12,
+                    &type_scale::LABEL_13.with_weight(600),
                     title_rect,
                     TextAlign::Start,
                     pal.ink,
@@ -266,8 +297,8 @@ pub(crate) fn paint_rows_and_clips(
                     mr,
                     "M",
                     tr.mute,
-                    pal.ink,
-                    pal.raised,
+                    mute_active_bg,
+                    mute_active_fg,
                     input.hovered() == Some(ID_MUTE_BASE.child(tr.id)),
                     input.is_pressed(ID_MUTE_BASE.child(tr.id)),
                 );
@@ -278,11 +309,14 @@ pub(crate) fn paint_rows_and_clips(
                     sr,
                     "S",
                     tr.solo,
-                    pal.playhead,
-                    pal.on_primary,
+                    solo_active_bg,
+                    solo_active_fg,
                     input.hovered() == Some(ID_SOLO_BASE.child(tr.id)),
                     input.is_pressed(ID_SOLO_BASE.child(tr.id)),
                 );
+            }
+            if let Some(meter_r) = row.meter_rect {
+                paint_track_header_meter(ctx, meter_r, tr);
             }
             let (group_wash, group_bar) = if dark_scenic_timeline {
                 let lit = tcol.mix(Color::rgb(0xE8, 0xFA, 0xFC), 0.35);
@@ -306,56 +340,117 @@ pub(crate) fn paint_rows_and_clips(
                 color: group_bar,
             });
         } else {
-            let ic = if tr.kind == TrackKindVm::Midi {
-                Icon::TrackMidi
-            } else {
-                Icon::TrackAudio
-            };
-            draw_icon(
-                ic,
-                Rect::new(row.header.x + 12.0, row.header.y + 8.0, 12.0, 12.0),
-                pal.muted,
-                ctx.cmds,
-            );
-            let name_right = row
+            let text_left = row.header.x + indent_x + 13.0;
+            let top_right = row
+                .gain_slider
+                .map_or(row.header.right() - 18.0, |g| g.x - 6.0);
+            let bot_right = row
                 .auto_btn
                 .or(row.mute_btn)
-                .map_or(row.header.right() - 8.0, |b| b.x - 4.0);
+                .map_or(row.header.right() - 18.0, |b| b.x - 6.0);
             let name_rect = Rect::new(
-                row.header.x + 28.0,
-                row.header.y + 4.0,
-                (name_right - (row.header.x + 28.0)).max(16.0),
-                20.0,
+                text_left,
+                row.header.y + 6.0,
+                (top_right - text_left).max(16.0),
+                19.0,
             );
             if name_rect.y >= body_vp.y && name_rect.bottom() <= body_vp.bottom() {
+                ctx.cmds.push(Command::PushClip(name_rect));
                 ctx.text.draw_label(
                     &tr.name,
-                    &type_scale::LABEL_12,
+                    &type_scale::LABEL_13.with_weight(600),
                     name_rect,
                     TextAlign::Start,
                     pal.ink,
                     ctx.cmds,
                 );
+                ctx.cmds.push(Command::PopClip);
+            }
+            let sub_text = tr
+                .inserts
+                .first()
+                .filter(|s| !s.trim().is_empty())
+                .map(String::as_str)
+                .unwrap_or_else(|| {
+                    if !tr.input_label.trim().is_empty() {
+                        tr.input_label.as_str()
+                    } else {
+                        tr.kind.badge_label()
+                    }
+                });
+            let sub_rect = Rect::new(
+                text_left,
+                row.header.y + 29.0,
+                (bot_right - text_left).max(16.0),
+                17.0,
+            );
+            if sub_rect.y >= body_vp.y && sub_rect.bottom() <= body_vp.bottom() {
+                ctx.cmds.push(Command::PushClip(sub_rect));
+                ctx.text.draw_label(
+                    sub_text,
+                    &type_scale::SMALL_10_5,
+                    sub_rect,
+                    TextAlign::Start,
+                    pal.muted,
+                    ctx.cmds,
+                );
+                ctx.cmds.push(Command::PopClip);
+            }
+            if let Some(gr) = row.gain_slider {
+                let g_state = WidgetState::from_input(ID_GAIN_BASE.child(tr.id), input);
+                draw_well_crafted(gr, radius::CONTROL, None, pal, ctx.craft, ctx.cmds);
+                if g_state.hovered || g_state.pressed {
+                    ctx.cmds.push(Command::Outline {
+                        rect: gr,
+                        radius: radius::CONTROL,
+                        width: 1.0,
+                        color: if g_state.pressed { pal.select } else { pal.line_strong },
+                    });
+                }
+                let norm = db_to_fader_norm(tr.gain_db);
+                let fill_w = ((gr.width - 4.0) * norm).clamp(0.0, gr.width - 4.0);
+                if fill_w > 1.0 {
+                    ctx.cmds.push(Command::Rect {
+                        rect: Rect::new(gr.x + 2.0, gr.bottom() - 3.0, fill_w, 2.0),
+                        radius: 1.0,
+                        color: tcol.with_alpha(0.85),
+                    });
+                }
+                if gr.y >= body_vp.y && gr.bottom() <= body_vp.bottom() {
+                    let db_txt = if tr.gain_db <= -59.5 {
+                        "-∞ dB".to_owned()
+                    } else {
+                        format!("{:.1} dB", tr.gain_db)
+                    };
+                    ctx.text.draw_label(
+                        &db_txt,
+                        &type_scale::MONO_10_5.with_size(10.0),
+                        Rect::new(gr.x + 3.0, gr.y + 1.0, (gr.width - 6.0).max(0.0), gr.height - 4.0),
+                        TextAlign::End,
+                        if g_state.hovered || g_state.pressed { pal.ink } else { pal.sub },
+                        ctx.cmds,
+                    );
+                }
             }
             if let Some(ar) = row.auto_btn {
                 let wid = ID_AUTO_BASE.child(tr.id);
                 let hov = input.hovered() == Some(wid);
                 let prs = input.is_pressed(wid);
                 let (bg, bd, fg) = if tr.auto_open {
-                    (pal.raised, pal.line_strong, pal.ink)
+                    (pal.select, pal.select, pal.on_primary)
                 } else if hov || prs {
-                    (pal.sheet_3, pal.line_strong, pal.sub)
+                    (pal.raised, pal.line_strong, pal.ink)
                 } else {
-                    (pal.sheet_2, pal.line, pal.muted)
+                    (pal.raised.mix(pal.sheet_2, 0.35), pal.line.with_alpha(0.75), pal.muted)
                 };
-                Elevation::E1Raised.emit(ar, ar.height * 0.5, bg, pal, ctx.cmds);
+                Elevation::E1Raised.emit(ar, radius::CONTROL, bg, pal, ctx.cmds);
                 ctx.cmds.push(Command::Outline {
                     rect: ar,
-                    radius: ar.height * 0.5,
-                    width: 1.0,
+                    radius: radius::CONTROL,
+                    width: 0.75,
                     color: bd,
                 });
-                draw_icon(Icon::Automation, ar.inflate(-3.0), fg, ctx.cmds);
+                draw_icon(Icon::Automation, ar.inflate(-3.5), fg, ctx.cmds);
             }
             if let Some(mr) = row.mute_btn.filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom()) {
                 paint_msr_letter_btn(
@@ -363,8 +458,8 @@ pub(crate) fn paint_rows_and_clips(
                     mr,
                     "M",
                     tr.mute,
-                    pal.ink,
-                    pal.raised,
+                    mute_active_bg,
+                    mute_active_fg,
                     input.hovered() == Some(ID_MUTE_BASE.child(tr.id)),
                     input.is_pressed(ID_MUTE_BASE.child(tr.id)),
                 );
@@ -375,8 +470,8 @@ pub(crate) fn paint_rows_and_clips(
                     sr,
                     "S",
                     tr.solo,
-                    pal.playhead,
-                    pal.on_primary,
+                    solo_active_bg,
+                    solo_active_fg,
                     input.hovered() == Some(ID_SOLO_BASE.child(tr.id)),
                     input.is_pressed(ID_SOLO_BASE.child(tr.id)),
                 );
@@ -386,49 +481,31 @@ pub(crate) fn paint_rows_and_clips(
                 let hov = input.hovered() == Some(wid);
                 let prs = input.is_pressed(wid);
                 let bg = if tr.arm {
-                    pal.record.with_alpha(0.22)
+                    pal.record
                 } else if hov || prs {
-                    pal.sheet_3
+                    pal.raised
                 } else {
-                    pal.sheet_2
+                    pal.raised.mix(pal.sheet_2, 0.35)
                 };
-                Elevation::E1Raised.emit(arm_r, radius::CHIP, bg, pal, ctx.cmds);
+                Elevation::E1Raised.emit(arm_r, radius::CONTROL, bg, pal, ctx.cmds);
                 ctx.cmds.push(Command::Outline {
                     rect: arm_r,
-                    radius: radius::CHIP,
-                    width: 1.0,
-                    color: if tr.arm { pal.record } else { pal.line },
+                    radius: radius::CONTROL,
+                    width: 0.75,
+                    color: if tr.arm { pal.record } else { pal.line.with_alpha(0.75) },
                 });
                 ctx.cmds.push(Command::Circle {
                     center: arm_r.center(),
-                    radius: 2.8,
+                    radius: 3.1,
                     color: if tr.arm {
-                        pal.record
+                        Color::rgb(0xFF, 0xFA, 0xFA)
                     } else {
-                        pal.record.with_alpha(0.65)
+                        pal.record.with_alpha(0.75)
                     },
                 });
             }
-            if let Some(sr) = row.gain_slider {
-                let _ = draw_horizontal_slider(
-                    ctx,
-                    sr,
-                    db_to_fader_norm(tr.gain_db),
-                    tcol,
-                    WidgetState::from_input(ID_GAIN_BASE.child(tr.id), input),
-                );
-                let db_rect = Rect::new(sr.right() + 4.0, sr.y - 1.0, 36.0, 16.0);
-                if db_rect.y >= body_vp.y && db_rect.bottom() <= body_vp.bottom() {
-                    let db_txt = format!("{:.1}", tr.gain_db);
-                    ctx.text.draw_label(
-                        &db_txt,
-                        &type_scale::MONO_10_5,
-                        db_rect,
-                        TextAlign::End,
-                        pal.muted,
-                        ctx.cmds,
-                    );
-                }
+            if let Some(meter_r) = row.meter_rect {
+                paint_track_header_meter(ctx, meter_r, tr);
             }
             if selected {
                 ctx.cmds.push(Command::Rect {
@@ -1029,6 +1106,45 @@ pub(crate) fn paint_master_and_minimap(
     });
 }
 
+fn paint_track_header_meter(ctx: &mut PaintCtx<'_>, rect: Rect, tr: &TrackVm) {
+    let pal = ctx.palette;
+    draw_well_crafted(rect, 2.0, Some(pal.well), pal, ctx.craft, ctx.cmds);
+    let inner = rect.inflate(-1.0);
+    if inner.width < 2.0 || inner.height < 6.0 {
+        return;
+    }
+    let ch_w = ((inner.width - 1.0) * 0.5).max(1.5);
+    let bars = [
+        (tr.meter_l.max(tr.peak_hold_l * 0.85), tr.clip_l, inner.x),
+        (tr.meter_r.max(tr.peak_hold_r * 0.85), tr.clip_r, inner.x + ch_w + 1.0),
+    ];
+    for (level_raw, clipped, x) in bars {
+        let lvl = level_raw.clamp(0.0, 1.0);
+        if clipped {
+            ctx.cmds.push(Command::Rect {
+                rect: Rect::new(x, inner.y, ch_w, 2.0),
+                radius: 0.5,
+                color: pal.record,
+            });
+        }
+        let h = (lvl * inner.height).min(inner.height);
+        if h > 0.75 {
+            let col = if lvl > 0.92 {
+                pal.record
+            } else if lvl > 0.74 {
+                pal.playhead
+            } else {
+                pal.run
+            };
+            ctx.cmds.push(Command::Rect {
+                rect: Rect::new(x, inner.bottom() - h, ch_w, h),
+                radius: 0.75,
+                color: col,
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_msr_letter_btn(
     ctx: &mut PaintCtx<'_>,
@@ -1044,15 +1160,15 @@ fn paint_msr_letter_btn(
     let (bg, bd, fg) = if active {
         (active_bg, active_bg, active_fg)
     } else if hovered || pressed {
-        (pal.sheet_3, pal.line_strong, pal.ink)
+        (pal.raised, pal.line_strong, pal.ink)
     } else {
-        (pal.sheet_2, pal.line, pal.muted)
+        (pal.raised.mix(pal.sheet_2, 0.35), pal.line.with_alpha(0.75), pal.sub)
     };
-    Elevation::E1Raised.emit(rect, radius::CHIP, bg, pal, ctx.cmds);
+    Elevation::E1Raised.emit(rect, radius::CONTROL, bg, pal, ctx.cmds);
     ctx.cmds.push(Command::Outline {
         rect,
-        radius: radius::CHIP,
-        width: 1.0,
+        radius: radius::CONTROL,
+        width: 0.75,
         color: bd,
     });
     ctx.text.draw_label(
