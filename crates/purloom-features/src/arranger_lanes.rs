@@ -182,7 +182,7 @@ pub(crate) fn paint_rows_and_clips(
         };
         let tcol = tr.custom_color.unwrap_or_else(|| tr.hue.color(ctx.theme));
         if row.is_auto_lane {
-            paint_auto_lane(ctx, row, tr, tcol, &layout.viewport);
+            paint_auto_lane(ctx, row, tr, tcol, &layout.viewport, body_vp);
             continue;
         }
         let selected = vm.selected_track_id == tr.id;
@@ -220,7 +220,10 @@ pub(crate) fn paint_rows_and_clips(
             let cnt = format!("{} 轨", tr.child_count);
             let (cnt_w, _) = ctx.text.measure(&cnt, &type_scale::CAPTION_10);
             let (title_rect, badge_rect) = group_header_label_rects(row, cnt_w);
-            if title_rect.width >= 4.0 {
+            if title_rect.width >= 4.0
+                && title_rect.y >= body_vp.y
+                && title_rect.bottom() <= body_vp.bottom()
+            {
                 ctx.cmds.push(Command::PushClip(title_rect));
                 ctx.text.draw_label(
                     &tr.name,
@@ -232,7 +235,10 @@ pub(crate) fn paint_rows_and_clips(
                 );
                 ctx.cmds.push(Command::PopClip);
             }
-            if badge_rect.width >= 4.0 {
+            if badge_rect.width >= 4.0
+                && badge_rect.y >= body_vp.y
+                && badge_rect.bottom() <= body_vp.bottom()
+            {
                 ctx.text.draw_label(
                     &cnt,
                     &type_scale::CAPTION_10,
@@ -682,6 +688,7 @@ fn paint_auto_lane(
     tr: &TrackVm,
     tcol: Color,
     vp: &CanvasViewport,
+    body_vp: Rect,
 ) {
     let pal = ctx.palette;
     ctx.cmds.push(Command::Rect {
@@ -700,30 +707,39 @@ fn paint_auto_lane(
         pal.muted,
         ctx.cmds,
     );
-    ctx.text.draw_label(
-        &tr.auto_label,
-        &type_scale::LABEL_12,
-        Rect::new(row.header.x + 26.0, row.header.y + 8.0, 96.0, 16.0),
-        TextAlign::Start,
-        pal.ink,
-        ctx.cmds,
-    );
-    ctx.text.draw_label(
-        &tr.auto_readout,
-        &type_scale::MONO_10_5,
-        Rect::new(row.header.right() - 62.0, row.header.y + 8.0, 54.0, 16.0),
-        TextAlign::End,
-        tcol,
-        ctx.cmds,
-    );
-    ctx.text.draw_label(
-        &tr.auto_source,
-        &type_scale::CAPTION_10,
-        Rect::new(row.header.x + 26.0, row.header.y + 28.0, 140.0, 14.0),
-        TextAlign::Start,
-        pal.muted,
-        ctx.cmds,
-    );
+    let label_rect = Rect::new(row.header.x + 26.0, row.header.y + 8.0, 96.0, 16.0);
+    if label_rect.y >= body_vp.y && label_rect.bottom() <= body_vp.bottom() {
+        ctx.text.draw_label(
+            &tr.auto_label,
+            &type_scale::LABEL_12,
+            label_rect,
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
+        );
+    }
+    let readout_rect = Rect::new(row.header.right() - 62.0, row.header.y + 8.0, 54.0, 16.0);
+    if readout_rect.y >= body_vp.y && readout_rect.bottom() <= body_vp.bottom() {
+        ctx.text.draw_label(
+            &tr.auto_readout,
+            &type_scale::MONO_10_5,
+            readout_rect,
+            TextAlign::End,
+            tcol,
+            ctx.cmds,
+        );
+    }
+    let source_rect = Rect::new(row.header.x + 26.0, row.header.y + 28.0, 140.0, 14.0);
+    if source_rect.y >= body_vp.y && source_rect.bottom() <= body_vp.bottom() {
+        ctx.text.draw_label(
+            &tr.auto_source,
+            &type_scale::CAPTION_10,
+            source_rect,
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+    }
 
     ctx.cmds.push(Command::Rect {
         rect: row.lane,

@@ -10,7 +10,7 @@ pub const SNAPSHOT_WIDTH: u32 = 1_440;
 pub const SNAPSHOT_HEIGHT: u32 = 900;
 pub const V2_SNAPSHOT_WIDTH: u32 = 1_920;
 pub const V2_SNAPSHOT_HEIGHT: u32 = 1_080;
-pub const SNAPSHOT_USAGE: &str = "usage: purloom ui-snapshot <output-dir|out.png> [--project <folder>] [--gpu] [--cpu] [--theme day|night|meadow|tide|<path.json>] [--view arrange|mix|edit|comp] [--graph] [--clip-dock] [--settings general|audio|shortcuts|theme|extensions] [--width W] [--height H] [--scale S]";
+pub const SNAPSHOT_USAGE: &str = "usage: purloom ui-snapshot <output-dir|out.png> [--project <folder>] [--gpu] [--cpu] [--theme day|night|meadow|tide|anodized|letterpress|frost|<path.json>] [--view arrange|mix|edit|comp] [--graph] [--clip-dock] [--settings general|audio|shortcuts|theme|extensions] [--width W] [--height H] [--scale S]";
 
 /// Renders a headless V2 UI PNG snapshot for any real `purloom_core::Project` (used by `purloom-mcp`).
 pub fn render_v2_snapshot_png(
@@ -624,6 +624,11 @@ fn write_v2_snapshot(
     if let Some(tab) = opts.settings_tab {
         let mut settings_rt = crate::v2_app::V2SettingsRuntime::in_memory();
         settings_rt.profile.theme = opts.theme;
+        if let Some(pack) = &opts.custom_theme {
+            settings_rt.profile.custom_theme_id = Some(pack.pack.id.clone());
+            settings_rt.profile.control_craft = pack.pack.control_craft;
+            wb.vm.settings.custom_theme_name = Some(pack.pack.name.clone());
+        }
         settings_rt.sync_to_vm(&mut wb.vm, &[]);
         wb.open_preferences_tab(tab);
     }
@@ -799,6 +804,21 @@ pub fn snapshot_command(
                     Some("tide") => {
                         theme = purloom_ui_core::ThemeId::Tide;
                         custom_theme = None;
+                    }
+                    Some("anodized" | "anodized_aluminum" | "anodized-aluminum") => {
+                        let loaded = purloom_ui_core::CuratedThemeKind::AnodizedAluminum.load();
+                        theme = loaded.effective_theme_id();
+                        custom_theme = Some(loaded);
+                    }
+                    Some("letterpress" | "letterpress_cotton" | "letterpress-cotton") => {
+                        let loaded = purloom_ui_core::CuratedThemeKind::LetterpressCotton.load();
+                        theme = loaded.effective_theme_id();
+                        custom_theme = Some(loaded);
+                    }
+                    Some("frost" | "frost_glass" | "frost-glass") => {
+                        let loaded = purloom_ui_core::CuratedThemeKind::FrostGlass.load();
+                        theme = loaded.effective_theme_id();
+                        custom_theme = Some(loaded);
                     }
                     _ => {
                         let theme_path = Path::new(raw);
@@ -1152,5 +1172,43 @@ mod tests {
             bytes_night, bytes_pack,
             "CLI --theme dark_night.json must produce identical pixels to --theme night"
         );
+    }
+
+    #[test]
+    fn snapshot_cli_supports_meadow_and_curated_craft_themes() {
+        let scratch = TestScratch::new("cli-curated-themes");
+        let proj_dir = scratch.0.join("sample");
+        crate::sample::write_sample_project(&proj_dir).expect("write sample project");
+
+        for theme_arg in ["meadow", "anodized", "letterpress", "frost"] {
+            let png = scratch.0.join(format!("{theme_arg}.png"));
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let rc = snapshot_command(
+                &[
+                    png.to_str().unwrap(),
+                    "--project",
+                    proj_dir.to_str().unwrap(),
+                    "--v2",
+                    "--cpu",
+                    "--theme",
+                    theme_arg,
+                    "--width",
+                    "800",
+                    "--height",
+                    "500",
+                ],
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(
+                rc,
+                0,
+                "theme {theme_arg} failed: {}",
+                String::from_utf8_lossy(&err)
+            );
+            let bytes = std::fs::read(&png).expect("read rendered png");
+            assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
+        }
     }
 }

@@ -15,6 +15,7 @@ mod picture;
 mod play;
 mod playback;
 pub mod preferences;
+mod ref_synth;
 mod sample;
 mod sketch;
 mod snapshot;

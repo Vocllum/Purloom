@@ -1380,6 +1380,143 @@ fn craft_gate_6_canonical_views_x_3_resolutions() {
     );
 }
 
+#[test]
+fn craft_gate_all_7_themes_craft_closure() {
+    ensure_silent_audio_env();
+    let tmp = TempDir::new("all_themes");
+    let proj_dir = tmp.child("ref_proj");
+    let studio =
+        Studio::create_reference(proj_dir.clone(), null_services()).expect("create reference");
+    let mut ctrl = V2Controller::new(studio, None, false, Box::new(QueuedV2Dialogs::default()));
+    ctrl.studio_mut().wait_waveforms();
+    let _ = ctrl.poll_and_sync(0.0);
+
+    let mut te = TextEngine::new();
+    let mut notdef_cache: HashMap<u32, HashSet<(u32, u32, Vec<u8>)>> = HashMap::new();
+    let mut failures: Vec<String> = Vec::new();
+
+    #[derive(Clone, Copy)]
+    enum ThemeTarget {
+        Builtin(ThemeId),
+        Curated(purloom_ui_core::CuratedThemeKind),
+    }
+
+    impl ThemeTarget {
+        const ALL: [Self; 7] = [
+            Self::Builtin(ThemeId::Day),
+            Self::Builtin(ThemeId::Night),
+            Self::Builtin(ThemeId::Meadow),
+            Self::Builtin(ThemeId::Tide),
+            Self::Curated(purloom_ui_core::CuratedThemeKind::AnodizedAluminum),
+            Self::Curated(purloom_ui_core::CuratedThemeKind::LetterpressCotton),
+            Self::Curated(purloom_ui_core::CuratedThemeKind::FrostGlass),
+        ];
+
+        fn label(self) -> &'static str {
+            match self {
+                Self::Builtin(t) => t.name(),
+                Self::Curated(c) => c.title(),
+            }
+        }
+
+        fn apply(self, wb: &mut V2Workbench) {
+            match self {
+                Self::Builtin(t) => {
+                    wb.set_theme_pack(None);
+                    wb.set_theme(t);
+                }
+                Self::Curated(c) => {
+                    let pack = c.load();
+                    wb.set_theme(pack.effective_theme_id());
+                    wb.set_theme_pack(Some(pack));
+                }
+            }
+        }
+    }
+
+    let resolutions = [
+        ResolutionSpec::Logical {
+            width: 1280,
+            height: 800,
+            scale: 1.0,
+        },
+        ResolutionSpec::Logical {
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+        },
+        ResolutionSpec::Physical {
+            phys_w: 2560,
+            phys_h: 1440,
+            scale: 1.5,
+        },
+    ];
+
+    let mut checked = 0usize;
+    for target in ThemeTarget::ALL {
+        for view_kind in ["arrange", "settings_theme", "mix"] {
+            {
+                let wb = ctrl.workbench_mut();
+                wb.workspace = purloom_ui_core::Workspace::default();
+                wb.workspace.reduced_motion = true;
+                wb.launcher_open = false;
+                wb.clear_clap_crash_banner();
+                wb.clear_notice();
+                wb.close_dialog();
+                wb.vm.open_device_graph_id = None;
+                target.apply(wb);
+                match view_kind {
+                    "arrange" => {
+                        wb.set_view_mode(ViewMode::Arrange);
+                        wb.workspace.bottom_open = true;
+                        wb.workspace.bottom_tab = BottomTab::Devices;
+                    }
+                    "settings_theme" => {
+                        wb.set_view_mode(ViewMode::Arrange);
+                        wb.open_preferences_tab(SettingsTab::Theme);
+                    }
+                    _ => {
+                        wb.set_view_mode(ViewMode::Mix);
+                    }
+                }
+            }
+            for res in resolutions {
+                let context = format!("{} / {view_kind} @ {}", target.label(), res.label());
+                let out = render_frame(ctrl.workbench_mut(), res);
+                let flat = out.frame.flatten(out.playhead_color);
+                verify_scene_finite_and_non_empty(&flat, &context, &mut failures);
+
+                let scale_bits = flat.scale().to_bits();
+                let notdef_sigs = notdef_cache
+                    .entry(scale_bits)
+                    .or_insert_with(|| collect_notdef_signatures(&mut te, flat.scale()));
+                verify_zero_missing_glyphs_for_vm(&mut te, ctrl.vm(), &context, &mut failures);
+                verify_masks_clip_containment_and_notdef(
+                    &flat,
+                    notdef_sigs,
+                    &context,
+                    &mut failures,
+                );
+                verify_sibling_control_overlaps(
+                    ctrl.workbench().hit_stack().regions(),
+                    ctrl.vm(),
+                    &context,
+                    &mut failures,
+                );
+                checked += 1;
+            }
+        }
+    }
+
+    assert_eq!(checked, 63, "7 themes x 3 views x 3 resolutions = 63 checks");
+    assert!(
+        failures.is_empty(),
+        "7-theme craft gate detected {} defect(s):\n\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
 // ============================================================================
 // WCAG 2.1 Contrast Gate (4 Built-In Themes + External Anodized Aluminum JSON)
 // ============================================================================
