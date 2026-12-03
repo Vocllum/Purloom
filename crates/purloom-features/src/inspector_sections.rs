@@ -414,6 +414,9 @@ pub(crate) fn paint_lower_sections(
     draw_section_header(ctx, rect.x + pad, y, inner_w, dev_hdr, Some(&dev_cnt_lbl));
 
     for &(dev_id, row) in &layout.device_rows {
+        if row.bottom() > rect.bottom() - 2.0 {
+            continue;
+        }
         let (d_name, d_preset) = if let Some(d) = vm.devices.iter().find(|d| d.id == dev_id) {
             (d.name.as_str(), d.preset.as_str())
         } else {
@@ -470,14 +473,16 @@ pub(crate) fn paint_lower_sections(
             ctx.cmds,
         );
     }
-    draw_pill_button(
-        ctx,
-        layout.add_device,
-        Some("添加设备"),
-        Some(Icon::Plus),
-        PillVariant::Neutral,
-        WidgetState::from_input(ID_ADD_DEVICE, input),
-    );
+    if layout.add_device.bottom() <= rect.bottom() - 2.0 {
+        draw_pill_button(
+            ctx,
+            layout.add_device,
+            Some("添加设备"),
+            Some(Icon::Plus),
+            PillVariant::Neutral,
+            WidgetState::from_input(ID_ADD_DEVICE, input),
+        );
+    }
 
     let send_hdr_y = layout.add_device.bottom() + 12.0;
     if send_hdr_y + 40.0 >= rect.bottom() {
@@ -529,14 +534,16 @@ pub(crate) fn paint_lower_sections(
             );
         }
     }
-    draw_pill_button(
-        ctx,
-        layout.add_send,
-        Some("添加发送"),
-        Some(Icon::Plus),
-        PillVariant::Neutral,
-        WidgetState::from_input(ID_ADD_SEND, input),
-    );
+    if layout.add_send.bottom() <= rect.bottom() - 2.0 {
+        draw_pill_button(
+            ctx,
+            layout.add_send,
+            Some("添加发送"),
+            Some(Icon::Plus),
+            PillVariant::Neutral,
+            WidgetState::from_input(ID_ADD_SEND, input),
+        );
+    }
 
     let auto_y = layout.add_send.bottom() + 12.0;
     if auto_y + 52.0 < rect.bottom() {

@@ -1310,3 +1310,246 @@ fn expandable_2d_device_container_serial_parallel_bypass_wrap_and_undo() {
     assert!(wrapped.is_some(), "wrapped device must become a 2D container");
     assert!(purloom_core::validate_project(app.studio().project()).is_ok());
 }
+
+#[test]
+fn commercial_daw_workflows_pins_range_loop_reverse_normalize_and_midi_ops() {
+    let tmp = TempDir::new("commercial_daw");
+    let prefs_dir = tmp.child("prefs");
+    fs::create_dir_all(&prefs_dir).unwrap();
+
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+    app.controller_mut()
+        .set_settings_runtime(purloom_app::v2_app::V2SettingsRuntime::in_directory(
+            &prefs_dir,
+        ));
+    assert!(
+        !app.workbench()
+            .workspace
+            .pinned_actions
+            .iter()
+            .any(|k| k == "freeze"),
+        "freeze should not be pinned by default"
+    );
+    app.dispatch_actions(&[V2Action::TogglePinnedAction("freeze".to_owned())]);
+    assert!(app
+        .workbench()
+        .workspace
+        .pinned_actions
+        .iter()
+        .any(|k| k == "freeze"));
+
+    let mut app_reloaded = V2HeadlessApp::new_starter(null_services()).unwrap();
+    app_reloaded
+        .controller_mut()
+        .set_settings_runtime(purloom_app::v2_app::V2SettingsRuntime::in_directory(
+            &prefs_dir,
+        ));
+    assert!(
+        app_reloaded
+            .workbench()
+            .workspace
+            .pinned_actions
+            .iter()
+            .any(|k| k == "freeze"),
+        "pinned action must persist across settings reload"
+    );
+
+    app.dispatch_actions(&[V2Action::LoopSelectedRange {
+        start_tick: 1920.0,
+        end_tick: 5760.0,
+    }]);
+    assert!(app.vm().loop_enabled);
+    assert!((app.vm().loop_start_tick - 1920.0).abs() < 1e-2);
+    assert!((app.vm().loop_end_tick - 5760.0).abs() < 1e-2);
+
+    let ramp_wav = tmp.child("ramp.wav");
+    {
+        let rate = 48_000_u32;
+        let frames = 24_000_usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let amp = 0.04 + 0.36 * (i as f32 / frames as f32);
+            let s = ((i as f32 / rate as f32) * 330.0 * std::f32::consts::TAU).sin() * amp;
+            samples.push(s);
+            samples.push(s);
+        }
+        let bytes = encode_wav(&samples, 2, rate, OutputFormat::Pcm16, Dither::None).unwrap();
+        fs::write(&ramp_wav, bytes).unwrap();
+    }
+    let audio_tid = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.kind == TrackKindVm::Audio)
+        .expect("starter audio track")
+        .id;
+    let clips_before = app.studio().project().clips().len();
+    app.dispatch_actions(&[
+        V2Action::SelectTrack(audio_tid),
+        V2Action::ImportAudio {
+            files: vec![ramp_wav],
+        },
+    ]);
+    assert!(
+        pump_until(&mut app, Duration::from_secs(3), |a| {
+            a.studio().project().clips().len() > clips_before
+        }),
+        "expected ramp WAV import"
+    );
+    app.studio_mut().wait_waveforms();
+    app.poll_and_sync(0.1);
+    let ramp_cid = app
+        .studio()
+        .project()
+        .clips()
+        .keys()
+        .copied()
+        .max_by_key(|c| c.0)
+        .expect("imported audio clip")
+        .0;
+    let peaks_fwd = app.studio().clip_peaks(ClipId(ramp_cid), 64);
+    assert!(peaks_fwd.len() >= 4);
+    let fwd_first = peaks_fwd.first().map_or(0.0, |(lo, hi)| lo.abs().max(hi.abs()));
+    let fwd_last = peaks_fwd.last().map_or(0.0, |(lo, hi)| lo.abs().max(hi.abs()));
+    assert!(
+        fwd_last > fwd_first * 2.0,
+        "forward ramp peaks should grow toward tail ({fwd_first} -> {fwd_last})"
+    );
+
+    app.dispatch_actions(&[V2Action::ReverseAudioClip(ramp_cid)]);
+    assert!(app.studio().clip_mix_props(ClipId(ramp_cid)).reverse);
+    let peaks_rev = app.studio().clip_peaks(ClipId(ramp_cid), 64);
+    let rev_first = peaks_rev.first().map_or(0.0, |(lo, hi)| lo.abs().max(hi.abs()));
+    let rev_last = peaks_rev.last().map_or(0.0, |(lo, hi)| lo.abs().max(hi.abs()));
+    assert!(
+        rev_first > rev_last * 2.0,
+        "reversed ramp peaks should flip ({rev_first} -> {rev_last})"
+    );
+    app.dispatch_actions(&[V2Action::Undo]);
+    assert!(!app.studio().clip_mix_props(ClipId(ramp_cid)).reverse);
+
+    app.dispatch_actions(&[V2Action::NormalizeAudioClip {
+        clip_id: ramp_cid,
+        target_db: -1.0,
+    }]);
+    let norm_gain = app.studio().clip_mix_props(ClipId(ramp_cid)).gain_db;
+    assert!(
+        norm_gain > 5.5 && norm_gain < 9.5,
+        "0.40 peak normalized to -1.0 dBFS should gain ~+7.0 dB, got {norm_gain}"
+    );
+    app.dispatch_actions(&[V2Action::Undo]);
+    assert!(app.studio().clip_mix_props(ClipId(ramp_cid)).gain_db.abs() < 0.05);
+
+    let keys_tid = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .expect("Keys track")
+        .id;
+    let midi_cid = app
+        .vm()
+        .clips
+        .iter()
+        .find(|c| c.track_id == keys_tid && c.kind == purloom_features::ClipKindVm::Midi)
+        .expect("Keys MIDI clip")
+        .id;
+    app.dispatch_actions(&[
+        V2Action::SelectTrack(keys_tid),
+        V2Action::SelectClip(midi_cid),
+    ]);
+    let orig_notes: Vec<(u64, u8, i64, i64)> = app
+        .studio()
+        .project()
+        .note_clip(ClipId(midi_cid))
+        .unwrap()
+        .notes()
+        .iter()
+        .map(|n| (n.id.0, n.key, n.start.0, n.length.0))
+        .collect();
+    assert!(orig_notes.len() >= 2);
+    for n in &mut app.workbench_mut().vm.midi_notes {
+        n.selected = true;
+    }
+
+    app.dispatch_actions(&[V2Action::TransposeSelectedNotes {
+        clip_id: midi_cid,
+        semitones: 12,
+    }]);
+    let transposed_keys: Vec<u8> = app
+        .studio()
+        .project()
+        .note_clip(ClipId(midi_cid))
+        .unwrap()
+        .notes()
+        .iter()
+        .map(|n| n.key)
+        .collect();
+    for ((_, orig_k, _, _), new_k) in orig_notes.iter().zip(transposed_keys.iter()) {
+        assert_eq!(*new_k, (*orig_k).saturating_add(12).min(127));
+    }
+    app.dispatch_actions(&[V2Action::Undo]);
+
+    app.dispatch_actions(&[
+        V2Action::AddNote {
+            clip_id: midi_cid,
+            start_tick: 0,
+            length_ticks: 240,
+            key: 60,
+            velocity: 96,
+        },
+        V2Action::AddNote {
+            clip_id: midi_cid,
+            start_tick: 960,
+            length_ticks: 240,
+            key: 64,
+            velocity: 96,
+        },
+    ]);
+    for n in &mut app.workbench_mut().vm.midi_notes {
+        n.selected = true;
+    }
+    app.dispatch_actions(&[V2Action::LegatoNotes { clip_id: midi_cid }]);
+    assert!(purloom_core::validate_project(app.studio().project()).is_ok());
+
+    for n in &mut app.workbench_mut().vm.midi_notes {
+        n.selected = true;
+    }
+    app.dispatch_actions(&[V2Action::HumanizeNotes {
+        clip_id: midi_cid,
+        timing_ticks: 18,
+        velocity_delta: 10,
+    }]);
+    assert!(purloom_core::validate_project(app.studio().project()).is_ok());
+
+    for n in &mut app.workbench_mut().vm.midi_notes {
+        n.selected = true;
+    }
+    let total_len_before: i64 = app
+        .studio()
+        .project()
+        .note_clip(ClipId(midi_cid))
+        .unwrap()
+        .notes()
+        .iter()
+        .map(|n| n.length.0)
+        .sum();
+    app.dispatch_actions(&[V2Action::ScaleNoteTiming {
+        clip_id: midi_cid,
+        factor: 0.5,
+    }]);
+    let total_len_after: i64 = app
+        .studio()
+        .project()
+        .note_clip(ClipId(midi_cid))
+        .unwrap()
+        .notes()
+        .iter()
+        .map(|n| n.length.0)
+        .sum();
+    assert!(
+        total_len_after < total_len_before,
+        "ScaleNoteTiming(0.5) must shorten note lengths ({total_len_before} -> {total_len_after})"
+    );
+    assert!(purloom_core::validate_project(app.studio().project()).is_ok());
+}

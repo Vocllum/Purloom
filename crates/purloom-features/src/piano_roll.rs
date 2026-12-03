@@ -10,12 +10,12 @@ use purloom_gfx::{
     StrokeStyle,
 };
 use purloom_ui_core::{
-    radius, type_scale, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign, WidgetId,
-    Workspace, ZLayer, PPQ,
+    radius, type_scale, CursorIcon, Elevation, HitRegion, HitStack, InputState, Sense, TextAlign,
+    WidgetId, Workspace, ZLayer, PPQ,
 };
 use purloom_widgets::{
-    draw_layout_edit_outline, draw_pill_button, draw_segmented_control, draw_sheet, PaintCtx,
-    PillVariant, SegmentItem, WidgetState,
+    draw_float_glass, draw_layout_edit_outline, draw_pill_button, draw_segmented_control,
+    draw_sheet, FloatGlassOptions, PaintCtx, PillVariant, SegmentItem, WidgetState,
 };
 
 pub use lanes::{
@@ -42,6 +42,13 @@ pub const ID_PR_EXPR_TOGGLE: WidgetId = WidgetId::named("pr.expr_toggle");
 pub const ID_PR_FOLLOW: WidgetId = WidgetId::named("pr.follow");
 pub const ID_PR_AUDITION: WidgetId = WidgetId::named("pr.audition");
 pub const ID_PR_AUTO_PLOT: WidgetId = WidgetId::named("pr.auto_plot");
+pub const ID_PR_SELBAR_QUANTIZE: WidgetId = WidgetId::named("pr.selbar.quantize");
+pub const ID_PR_SELBAR_LEGATO: WidgetId = WidgetId::named("pr.selbar.legato");
+pub const ID_PR_SELBAR_OCT_DOWN: WidgetId = WidgetId::named("pr.selbar.oct_down");
+pub const ID_PR_SELBAR_OCT_UP: WidgetId = WidgetId::named("pr.selbar.oct_up");
+pub const ID_PR_SELBAR_HUMANIZE: WidgetId = WidgetId::named("pr.selbar.humanize");
+pub const ID_PR_SELBAR_HALF_TIME: WidgetId = WidgetId::named("pr.selbar.half_time");
+pub const ID_PR_SELBAR_DELETE: WidgetId = WidgetId::named("pr.selbar.delete");
 
 const KEY_COL_W: f32 = 48.0;
 
@@ -87,6 +94,8 @@ pub struct PianoRollLayout {
     pub expr_stems: Vec<(u64, Rect)>,
     pub expr_points: Vec<(u64, usize, Rect)>,
     pub auto_plot: Rect,
+    pub note_selbar_rect: Rect,
+    pub note_selbar_btns: Vec<(WidgetId, &'static str, Rect)>,
 }
 
 impl PianoRollLayout {
@@ -494,6 +503,44 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
         note_rects.push((note.id, nr));
     }
 
+    let mut note_selbar_rect = Rect::ZERO;
+    let mut note_selbar_btns = Vec::new();
+    let has_sel_notes =
+        vm.midi_notes.iter().any(|n| n.selected) || !vm.selected_note_ids.is_empty();
+    if has_sel_notes && grid_rect.width >= 360.0 && grid_rect.height >= 90.0 {
+        const SPECS: [(WidgetId, &str, f32); 7] = [
+            (ID_PR_SELBAR_QUANTIZE, "量化", 42.0),
+            (ID_PR_SELBAR_LEGATO, "连奏", 42.0),
+            (ID_PR_SELBAR_OCT_DOWN, "-12", 34.0),
+            (ID_PR_SELBAR_OCT_UP, "+12", 36.0),
+            (ID_PR_SELBAR_HUMANIZE, "人性化", 52.0),
+            (ID_PR_SELBAR_HALF_TIME, "半速", 42.0),
+            (ID_PR_SELBAR_DELETE, "删除", 42.0),
+        ];
+        let pad_x = 6.0;
+        let badge_w = 46.0;
+        let gap = 4.0;
+        let bh = 22.0;
+        let bar_h = 30.0;
+        let max_w = (grid_rect.width - 20.0).max(0.0);
+        let btns_w: f32 =
+            SPECS.iter().map(|(_, _, w)| *w).sum::<f32>() + gap * (SPECS.len() as f32 - 1.0);
+        let bar_w = (pad_x * 2.0 + badge_w + 6.0 + btns_w).min(max_w);
+        let bar_x = (grid_rect.right() - bar_w - 10.0).max(grid_rect.x + 8.0);
+        let bar_y = grid_rect.y + 8.0;
+        note_selbar_rect = Rect::new(bar_x, bar_y, bar_w, bar_h);
+
+        let mut bx = bar_x + pad_x + badge_w + 6.0;
+        let by = bar_y + (bar_h - bh) * 0.5;
+        for (id, label, w) in SPECS {
+            if bx + w > note_selbar_rect.right() - pad_x + 0.5 {
+                break;
+            }
+            note_selbar_btns.push((id, label, Rect::new(bx, by, w, bh)));
+            bx += w + gap;
+        }
+    }
+
     let lower = lanes::layout_lower_lanes(lower_sheet, vm, clip_beats);
     PianoRollLayout {
         upper_sheet,
@@ -515,6 +562,8 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
         expr_stems: lower.expr_stems,
         expr_points: lower.expr_points,
         auto_plot: lower.auto_plot,
+        note_selbar_rect,
+        note_selbar_btns,
     }
 }
 
@@ -565,6 +614,14 @@ pub fn register_piano_roll_hits(layout: &PianoRollLayout, hits: &mut HitStack) {
         );
     }
     hits.pop_clip();
+
+    for &(id, _, r) in &layout.note_selbar_btns {
+        hits.add(
+            HitRegion::new(id, r, Sense::CLICK | Sense::FOCUS)
+                .layer(ZLayer::Dock)
+                .cursor(CursorIcon::Pointer),
+        );
+    }
 
     if layout.lower_sheet.height >= 48.0 {
         lanes::register_lower_lane_hits(layout, hits);
@@ -659,6 +716,9 @@ pub fn paint_piano_roll_with_overlay(
             push_rect(ctx.cmds, ph_rect, 0.0, pal.playhead);
         }
     }
+    if !layout.note_selbar_rect.is_empty() && !layout.note_selbar_btns.is_empty() {
+        paint_note_selection_bar(ctx, layout, vm, input);
+    }
     ctx.cmds.push(Command::PopClip);
 
     let lo = layout.lower_sheet;
@@ -677,6 +737,73 @@ pub fn paint_piano_roll_with_overlay(
         });
         lanes::paint_expression_and_automation(ctx, layout, vm, input, track_color, overlay);
         ctx.cmds.push(Command::PopClip);
+    }
+}
+
+fn paint_note_selection_bar(
+    ctx: &mut PaintCtx<'_>,
+    layout: &PianoRollLayout,
+    vm: &StudioViewModel,
+    input: &InputState,
+) {
+    let pal = ctx.palette;
+    let rect = layout.note_selbar_rect;
+    draw_float_glass(
+        rect,
+        FloatGlassOptions {
+            radius: 8.0,
+            reduce_transparency: ctx.reduce_transparency,
+            ..FloatGlassOptions::default()
+        },
+        pal,
+        ctx.craft,
+        ctx.cmds,
+    );
+
+    let sel_count = vm
+        .midi_notes
+        .iter()
+        .filter(|n| n.selected)
+        .count()
+        .max(vm.selected_note_ids.len());
+    let badge_text = if sel_count > 0 && sel_count <= 99 {
+        format!("{sel_count} 音符")
+    } else {
+        "音符".to_owned()
+    };
+    let badge_r = Rect::new(rect.x + 6.0, rect.y + 4.0, 46.0, rect.height - 8.0);
+    Elevation::I1Well.emit(badge_r, radius::CONTROL, pal.well, pal, ctx.cmds);
+    ctx.text.draw_label(
+        &badge_text,
+        &type_scale::CAPTION_10,
+        badge_r,
+        TextAlign::Center,
+        pal.select,
+        ctx.cmds,
+    );
+
+    let div_x = badge_r.right() + 3.0;
+    ctx.cmds.push(Command::Line {
+        from: Point::new(div_x, rect.y + 6.0),
+        to: Point::new(div_x, rect.bottom() - 6.0),
+        width: 1.0,
+        color: pal.line.with_alpha(0.7),
+    });
+
+    for &(id, label, br) in &layout.note_selbar_btns {
+        let variant = if id == ID_PR_SELBAR_DELETE {
+            PillVariant::Tinted(pal.record)
+        } else {
+            PillVariant::Ghost
+        };
+        draw_pill_button(
+            ctx,
+            br,
+            Some(label),
+            None,
+            variant,
+            WidgetState::from_input(id, input),
+        );
     }
 }
 

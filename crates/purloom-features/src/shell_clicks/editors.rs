@@ -77,6 +77,69 @@ impl V2Workbench {
             }
         }
         let cid = self.vm.selected_clip_id;
+        if id == piano_roll::ID_PR_SELBAR_QUANTIZE {
+            if cid != 0 {
+                actions.push(V2Action::QuantizeNotes { clip_id: cid });
+            }
+            return true;
+        }
+        if id == piano_roll::ID_PR_SELBAR_LEGATO {
+            if cid != 0 {
+                actions.push(V2Action::LegatoNotes { clip_id: cid });
+            }
+            return true;
+        }
+        if id == piano_roll::ID_PR_SELBAR_OCT_DOWN {
+            if cid != 0 {
+                actions.push(V2Action::TransposeSelectedNotes {
+                    clip_id: cid,
+                    semitones: -12,
+                });
+            }
+            return true;
+        }
+        if id == piano_roll::ID_PR_SELBAR_OCT_UP {
+            if cid != 0 {
+                actions.push(V2Action::TransposeSelectedNotes {
+                    clip_id: cid,
+                    semitones: 12,
+                });
+            }
+            return true;
+        }
+        if id == piano_roll::ID_PR_SELBAR_HUMANIZE {
+            if cid != 0 {
+                actions.push(V2Action::HumanizeNotes {
+                    clip_id: cid,
+                    timing_ticks: 18,
+                    velocity_delta: 10,
+                });
+            }
+            return true;
+        }
+        if id == piano_roll::ID_PR_SELBAR_HALF_TIME {
+            if cid != 0 {
+                actions.push(V2Action::ScaleNoteTiming {
+                    clip_id: cid,
+                    factor: 0.5,
+                });
+            }
+            return true;
+        }
+        if id == piano_roll::ID_PR_SELBAR_DELETE {
+            let sel_ids = self.vm.effective_selected_note_ids();
+            if cid != 0 && !sel_ids.is_empty() {
+                self.vm.midi_notes.retain(|n| !sel_ids.contains(&n.id));
+                self.vm.selected_note_ids.clear();
+                for nid in sel_ids {
+                    actions.push(V2Action::RemoveNote {
+                        clip_id: cid,
+                        note_id: nid,
+                    });
+                }
+            }
+            return true;
+        }
         if let Some(pos) = self
             .vm
             .midi_notes

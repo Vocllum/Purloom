@@ -579,6 +579,14 @@ fn write_v2_snapshot(
         }
     }
     crate::v2_sync::sync_from_studio(&mut studio, &mut wb.vm, &mut sync, 0.0);
+    if opts.view == purloom_features::ViewMode::Edit
+        && !wb.vm.midi_notes.is_empty()
+        && !wb.vm.midi_notes.iter().any(|n| n.selected)
+    {
+        for note in wb.vm.midi_notes.iter_mut().take(4) {
+            note.selected = true;
+        }
+    }
     if opts.graph {
         if wb.vm.device_graphs.is_empty() {
             if let Some(suite_tid) = studio
@@ -1131,6 +1139,8 @@ mod tests {
                 peek: false,
                 graph: false,
                 clip_dock: false,
+                actions_menu: false,
+                container: false,
                 settings_tab: None,
                 width: 800,
                 height: 500,

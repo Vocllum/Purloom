@@ -100,6 +100,11 @@ impl V2Controller {
         self.unsaved_choice = choice;
     }
 
+    pub fn set_settings_runtime(&mut self, runtime: super::actions_settings::V2SettingsRuntime) {
+        self.apply_settings_profile_to_runtime(&runtime);
+        self.settings_runtime = runtime;
+    }
+
     pub fn dialogs_mut(&mut self) -> &mut dyn V2FileDialogs {
         self.dialogs.as_mut()
     }

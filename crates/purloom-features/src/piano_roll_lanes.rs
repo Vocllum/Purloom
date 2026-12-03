@@ -200,12 +200,17 @@ pub(crate) fn layout_lower_lanes(
     } else {
         lower_sheet.y + 24.0
     };
-    let auto_plot = Rect::new(
-        lower_sheet.x + EXPR_PLOT_LEFT_INSET,
-        auto_top,
-        plot_w,
-        (lower_sheet.bottom() - auto_top - 6.0).max(28.0),
-    );
+    let auto_avail_h = lower_sheet.bottom() - auto_top - 6.0;
+    let auto_plot = if auto_avail_h >= 20.0 {
+        Rect::new(
+            lower_sheet.x + EXPR_PLOT_LEFT_INSET,
+            auto_top,
+            plot_w,
+            auto_avail_h,
+        )
+    } else {
+        Rect::ZERO
+    };
     LowerLanesLayout {
         expr_list,
         expr_plot,

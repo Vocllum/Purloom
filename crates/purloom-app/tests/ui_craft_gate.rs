@@ -21,7 +21,8 @@ use purloom_app::studio::{Services, Studio};
 use purloom_app::{QueuedV2Dialogs, V2Controller};
 use purloom_features::shell::ShellDialogSlot;
 use purloom_features::{
-    piano_roll, ClipKindVm, SettingsTab, StudioViewModel, V2Action, V2Workbench, ViewMode,
+    actions_menu, device_dock, piano_roll, selection_bar, ClipKindVm, SettingsTab,
+    StudioViewModel, V2Action, V2Workbench, ViewMode,
 };
 use purloom_gfx::{Color, Command, PathVerb, Point, Rect, Scene};
 use purloom_ui_core::{
@@ -293,6 +294,13 @@ const KNOWN_WIDGET_NAMES: &[&str] = &[
     "pr.grid",
     "pr.note",
     "pr.scale",
+    "pr.selbar.delete",
+    "pr.selbar.half_time",
+    "pr.selbar.humanize",
+    "pr.selbar.legato",
+    "pr.selbar.oct_down",
+    "pr.selbar.oct_up",
+    "pr.selbar.quantize",
     "pr.snap",
     "pr.tool.draw",
     "pr.tool.select",
@@ -1196,16 +1204,15 @@ fn verify_masks_clip_containment_and_notdef(
                     };
 
                 let tol = CLIP_TOLERANCE_PX;
-                if m_left < bound_left - tol
+                if (m_left < bound_left - tol
                     || m_top < bound_top - tol
                     || m_right > bound_right + tol
-                    || m_bottom > bound_bottom + tol
+                    || m_bottom > bound_bottom + tol)
+                    && escape_samples.len() < 8
                 {
-                    if escape_samples.len() < 8 {
-                        escape_samples.push(format!(
-                            "cmd#{cmd_idx} mask_phys=({m_left:.1},{m_top:.1}..{m_right:.1},{m_bottom:.1}) outside {clip_desc}"
-                        ));
-                    }
+                    escape_samples.push(format!(
+                        "cmd#{cmd_idx} mask_phys=({m_left:.1},{m_top:.1}..{m_right:.1},{m_bottom:.1}) outside {clip_desc}"
+                    ));
                 }
             }
             _ => {}
@@ -2008,6 +2015,189 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+#[test]
+fn craft_gate_v5_actions_menu_selection_bar_arc_settings_and_2d_containers() {
+    ensure_silent_audio_env();
+    let tmp = TempDir::new("v5_craft");
+    let studio = Studio::create_reference(tmp.child("ref_proj"), null_services())
+        .expect("create reference");
+    let mut ctrl = V2Controller::new(studio, None, false, Box::new(QueuedV2Dialogs::default()));
+    ctrl.studio_mut().wait_waveforms();
+    let _ = ctrl.poll_and_sync(0.0);
+
+    let mut te = TextEngine::new();
+    let mut notdef_cache: HashMap<u32, HashSet<(u32, u32, Vec<u8>)>> = HashMap::new();
+    let mut failures: Vec<String> = Vec::new();
+
+    let res_1920 = ResolutionSpec::Logical {
+        width: 1920,
+        height: 1080,
+        scale: 1.0,
+    };
+    let res_1280 = ResolutionSpec::Logical {
+        width: 1280,
+        height: 720,
+        scale: 1.0,
+    };
+    let res_960 = ResolutionSpec::Logical {
+        width: 960,
+        height: 600,
+        scale: 1.0,
+    };
+
+    let mut check = |ctrl: &mut V2Controller, res: ResolutionSpec, ctx: &str| {
+        let out = render_frame(ctrl.workbench_mut(), res);
+        let flat = out.frame.flatten(out.playhead_color);
+        verify_scene_finite_and_non_empty(&flat, ctx, &mut failures);
+        let scale_bits = flat.scale().to_bits();
+        let notdef_sigs = notdef_cache
+            .entry(scale_bits)
+            .or_insert_with(|| collect_notdef_signatures(&mut te, flat.scale()));
+        verify_zero_missing_glyphs_for_vm(&mut te, ctrl.vm(), ctx, &mut failures);
+        verify_masks_clip_containment_and_notdef(&flat, notdef_sigs, ctx, &mut failures);
+        verify_sibling_control_overlaps(
+            ctrl.workbench().hit_stack().regions(),
+            ctrl.vm(),
+            ctx,
+            &mut failures,
+        );
+    };
+
+    // 1. Arrange + Actions Popover
+    ctrl.workbench_mut().set_theme(ThemeId::Day);
+    ctrl.workbench_mut().vm.view_mode = ViewMode::Arrange;
+    ctrl.workbench_mut().actions_menu_open = true;
+    for res in [res_1920, res_1280] {
+        check(&mut ctrl, res, &format!("V5 ActionsMenu @ {}", res.label()));
+        assert!(
+            ctrl.workbench()
+                .hit_stack()
+                .get(actions_menu::ID_ACTIONS_MENU_BG)
+                .is_some(),
+            "Actions popover backdrop must register hit region"
+        );
+    }
+
+    // 2. Arrange + Clip & Range Contextual Selection Bar
+    ctrl.workbench_mut().actions_menu_open = false;
+    let first_tid = ctrl.vm().tracks.first().map_or(1, |t| t.id);
+    ctrl.workbench_mut().arranger_range = Some((first_tid, 0.0, 3840.0));
+    for res in [res_1920, res_1280] {
+        check(
+            &mut ctrl,
+            res,
+            &format!("V5 SelectionBar Range @ {}", res.label()),
+        );
+        assert!(
+            ctrl.workbench()
+                .hit_stack()
+                .get(selection_bar::ID_SELBAR_LOOP_RANGE)
+                .is_some(),
+            "Range selection bar must expose Loop Range button"
+        );
+    }
+    ctrl.workbench_mut().arranger_range = None;
+
+    // 3. All 5 Arc Bento Mini-Card Settings Tabs at 1920x1080 and 960x600
+    for tab in [
+        SettingsTab::General,
+        SettingsTab::Audio,
+        SettingsTab::Shortcuts,
+        SettingsTab::Theme,
+        SettingsTab::Extensions,
+    ] {
+        ctrl.workbench_mut().open_preferences_tab(tab);
+        for res in [res_1920, res_960] {
+            check(
+                &mut ctrl,
+                res,
+                &format!("V5 ArcSettings {tab:?} @ {}", res.label()),
+            );
+        }
+    }
+    ctrl.workbench_mut().active_dialog = None;
+
+    // 4. Expandable 2D Device Container in Device Dock
+    let tid = ctrl.vm().selected_track_id;
+    ctrl.dispatch_actions(&[V2Action::AddDevice {
+        track_id: tid,
+        kind: "purloom.fx-layer".to_owned(),
+    }]);
+    let cid = ctrl.vm().selected_device_id;
+    ctrl.dispatch_actions(&[
+        V2Action::AppendContainerSerialStage {
+            owner_id: cid,
+            layer_index: 0,
+            module_kind: "purloom.peq".to_owned(),
+        },
+        V2Action::AddContainerParallelLayer {
+            owner_id: cid,
+            module_kind: "purloom.chorus".to_owned(),
+        },
+    ]);
+    let _ = ctrl.poll_and_sync(0.0);
+    ctrl.workbench_mut().set_theme(ThemeId::Night);
+    ctrl.workbench_mut().workspace.bottom_open = true;
+    ctrl.workbench_mut().workspace.bottom_tab = BottomTab::Devices;
+    ctrl.workbench_mut().workspace.bottom_height = 260.0;
+    check(&mut ctrl, res_1920, "V5 2D DeviceContainer @ 1920x1080");
+    assert!(
+        ctrl.workbench()
+            .hit_stack()
+            .get(device_dock::ID_CONTAINER_ADD_LAYER_BASE.child(cid))
+            .is_some(),
+        "2D container card must expose add-layer button"
+    );
+
+    // 5. Piano Roll + Selected-Note Quick-Edit Bar
+    if let Some(mc) = ctrl
+        .vm()
+        .clips
+        .iter()
+        .find(|c| c.kind == ClipKindVm::Midi)
+        .cloned()
+    {
+        ctrl.dispatch_actions(&[
+            V2Action::SelectTrack(mc.track_id),
+            V2Action::SelectClip(mc.id),
+        ]);
+        let _ = ctrl.poll_and_sync(0.0);
+    }
+    ctrl.workbench_mut().set_theme(ThemeId::Day);
+    ctrl.workbench_mut().vm.view_mode = ViewMode::Edit;
+    for note in ctrl.workbench_mut().vm.midi_notes.iter_mut().take(4) {
+        note.selected = true;
+    }
+    for res in [res_1920, res_1280] {
+        check(
+            &mut ctrl,
+            res,
+            &format!("V5 PianoRoll NoteSelBar @ {}", res.label()),
+        );
+        assert!(
+            ctrl.workbench()
+                .hit_stack()
+                .get(piano_roll::ID_PR_SELBAR_QUANTIZE)
+                .is_some(),
+            "Piano Roll selection bar must expose Quantize button"
+        );
+        assert!(
+            ctrl.workbench()
+                .hit_stack()
+                .get(piano_roll::ID_PR_SELBAR_LEGATO)
+                .is_some(),
+            "Piano Roll selection bar must expose Legato button"
+        );
+    }
+
+    assert!(
+        failures.is_empty(),
+        "V5 Craft Gate detected {} defect(s):\n\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
 }
 
 #[test]

@@ -219,7 +219,7 @@ fn import_wav_at(
         .find(|id| !before.contains(id))
         .expect("imported clip should be present in project");
     // Ensure clip sits on the target track at the exact requested start_tick.
-    let clip = ctrl.studio().project().clips()[&cid].clone();
+    let clip = ctrl.studio().project().clips()[&cid];
     if clip.track != track_id || clip.start != start_tick {
         let applied = ctrl.studio_mut().commit(CoreCommand::MoveClip {
             id: cid,
