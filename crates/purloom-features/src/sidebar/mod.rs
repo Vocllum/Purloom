@@ -196,7 +196,17 @@ pub fn clamp_browser_scroll(layout: &SidebarHits, scroll_y: f32) -> f32 {
 pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
     let pad = 10.0;
     let inner_w = (rect.width - pad * 2.0).max(0.0);
-    let search_rect = Rect::new(rect.x + pad, rect.y + 10.0, inner_w, 28.0);
+    let inline_tabs = inner_w >= 196.0;
+    let (search_rect, tab_r) = if inline_tabs {
+        let tab_w = 78.0;
+        let sr = Rect::new(rect.x + pad, rect.y + 10.0, (inner_w - tab_w - 6.0).max(60.0), 26.0);
+        let tr = Rect::new(sr.right() + 6.0, rect.y + 11.0, tab_w, 24.0);
+        (sr, tr)
+    } else {
+        let sr = Rect::new(rect.x + pad, rect.y + 10.0, inner_w, 28.0);
+        let tr = Rect::new(rect.x + pad, sr.bottom() + 8.0, inner_w, 24.0);
+        (sr, tr)
+    };
     let search_clear = (!vm.browser_query.is_empty()).then(|| {
         Rect::new(
             search_rect.right() - 8.0 - 14.0,
@@ -206,15 +216,13 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
         )
     });
 
-    let tab_r = Rect::new(rect.x + pad, search_rect.bottom() + 8.0, inner_w, 24.0);
     let tw = (tab_r.width - 4.0) * 0.5;
     let tab_rects = [
         Rect::new(tab_r.x + 2.0, tab_r.y + 2.0, tw, 20.0),
         Rect::new(tab_r.x + 2.0 + tw, tab_r.y + 2.0, tw, 20.0),
     ];
 
-    // Browser category bar (exact 5-slot mapping: Devices, Presets, Samples, Clips, Files)
-    let cat_y = tab_r.bottom() + 10.0;
+    let cat_y = search_rect.bottom().max(tab_r.bottom()) + 8.0;
     let cw = inner_w / 5.0;
     let cat_rects = [
         Rect::new(rect.x + pad, cat_y, cw, 22.0),
@@ -308,8 +316,7 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
         }
     }
 
-    // Project tab geometry
-    let content_y = tab_r.bottom() + 10.0;
+    let content_y = search_rect.bottom().max(tab_r.bottom()) + 8.0;
     let meta_h = 74.0;
     let project_save = Rect::new(rect.right() - pad - 60.0, content_y + 8.0, 52.0, 22.0);
     let export_h = 76.0;
@@ -556,7 +563,6 @@ pub fn paint_sidebar(
         radius: radius::SHEET,
     });
 
-    // Search bar
     let _ = draw_search_field(
         ctx,
         layout.search_rect,
@@ -565,11 +571,10 @@ pub fn paint_sidebar(
         WidgetState::from_input(ID_SEARCH, input),
     );
 
-    // D28 / D21: Docked right sidebar shows only 浏览器 | 项目 (AI stays overlay-only via Ctrl+K / F1)
     let tab_bar = Rect::new(
-        layout.search_rect.x,
-        layout.search_rect.bottom() + 8.0,
-        layout.search_rect.width,
+        layout.tab_rects[0].x - 2.0,
+        layout.tab_rects[0].y - 2.0,
+        layout.tab_rects[0].width + layout.tab_rects[1].width + 4.0,
         24.0,
     );
     let active_idx = match ws.right_tab {
@@ -582,10 +587,15 @@ pub fn paint_sidebar(
     let pressed = [ID_TAB_BROWSER, ID_TAB_PROJECT]
         .iter()
         .position(|&id| input.is_pressed(id));
+    let (lbl_a, lbl_b) = if tab_bar.width <= 90.0 {
+        ("库", "工程")
+    } else {
+        ("浏览器", "项目")
+    };
     let _ = draw_segmented_control(
         ctx,
         tab_bar,
-        &[SegmentItem::text("浏览器"), SegmentItem::text("项目")],
+        &[SegmentItem::text(lbl_a), SegmentItem::text(lbl_b)],
         active_idx,
         hovered,
         pressed,
@@ -597,7 +607,7 @@ pub fn paint_sidebar(
         RightTab::Project => project::paint_project_tab(
             ctx,
             rect,
-            tab_bar.bottom() + 10.0,
+            layout.search_rect.bottom().max(tab_bar.bottom()) + 8.0,
             layout,
             vm,
             input,

@@ -78,6 +78,8 @@ impl V2Workbench {
                     end_tick: e,
                 });
             }
+        } else if id == crate::selection_bar::ID_SELBAR_CUSTOMIZE {
+            self.toggle_actions_menu_zone(crate::actions_menu::ActionsMenuZone::Arrange);
         } else if id == crate::selection_bar::ID_SELBAR_REVERSE {
             if self.vm.selected_clip_id != 0 {
                 actions.push(V2Action::ReverseAudioClip(self.vm.selected_clip_id));

@@ -81,7 +81,7 @@ impl PeekState {
 
 pub const LEFT_WIDTH: (f32, f32, f32) = (220.0, 272.0, 420.0);
 pub const RIGHT_WIDTH: (f32, f32, f32) = (240.0, 292.0, 440.0);
-pub const BOTTOM_HEIGHT: (f32, f32, f32) = (160.0, 300.0, 640.0);
+pub const BOTTOM_HEIGHT: (f32, f32, f32) = (160.0, 264.0, 640.0);
 pub const MAX_PEEKS: usize = 3;
 
 /// Panel configuration remembered per view preset.
@@ -183,8 +183,10 @@ pub fn default_pinned_actions() -> Vec<String> {
     vec![
         "split".to_owned(),
         "duplicate".to_owned(),
+        "reverse".to_owned(),
+        "normalize".to_owned(),
         "quantize".to_owned(),
-        "launcher".to_owned(),
+        "bounce".to_owned(),
     ]
 }
 

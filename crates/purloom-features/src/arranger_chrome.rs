@@ -34,6 +34,19 @@ pub(crate) fn paint_toolbar(
         color: pal.line,
     });
 
+    let tool_tray = Rect::new(
+        layout.tool_rects[0].x - 2.0,
+        layout.tool_rects[0].y - 2.0,
+        (layout.tool_rects[3].right() - layout.tool_rects[0].x) + 4.0,
+        layout.tool_rects[0].height + 4.0,
+    );
+    ctx.cmds.push(Command::RoundedRect {
+        rect: tool_tray,
+        radii: [radius::CONTROL + 2.0; 4],
+        fill: pal.sheet_2.with_alpha(0.55),
+        border_width: 0.0,
+        border_color: purloom_gfx::Color::TRANSPARENT,
+    });
     for (i, (id, ic, tool)) in [
         (ID_TOOL_PTR, Icon::Pointer, EditTool::Pointer),
         (ID_TOOL_RANGE, Icon::Range, EditTool::Range),
@@ -158,6 +171,20 @@ pub(crate) fn paint_ruler_and_sections(
         rect: Rect::new(rect.x, layout.ruler_rect.y, TRACK_HEADER_W, RULER_H),
         radius: 0.0,
         color: pal.sheet,
+    });
+    ctx.text.draw_label(
+        "轨道",
+        &type_scale::LABEL_12,
+        Rect::new(rect.x + 12.0, layout.ruler_rect.y, 48.0, RULER_H),
+        TextAlign::Start,
+        pal.sub,
+        ctx.cmds,
+    );
+    ctx.cmds.push(Command::Line {
+        from: Point::new(rect.x, layout.ruler_rect.bottom() - 0.5),
+        to: Point::new(rect.x + TRACK_HEADER_W, layout.ruler_rect.bottom() - 0.5),
+        width: 1.0,
+        color: pal.line,
     });
     draw_pill_button(
         ctx,

@@ -509,29 +509,45 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
         vm.midi_notes.iter().any(|n| n.selected) || !vm.selected_note_ids.is_empty();
     if has_sel_notes && grid_rect.width >= 360.0 && grid_rect.height >= 90.0 {
         const SPECS: [(WidgetId, &str, f32); 7] = [
-            (ID_PR_SELBAR_QUANTIZE, "量化", 42.0),
-            (ID_PR_SELBAR_LEGATO, "连奏", 42.0),
+            (ID_PR_SELBAR_QUANTIZE, "量化", 40.0),
+            (ID_PR_SELBAR_LEGATO, "连奏", 40.0),
             (ID_PR_SELBAR_OCT_DOWN, "-12", 34.0),
             (ID_PR_SELBAR_OCT_UP, "+12", 36.0),
-            (ID_PR_SELBAR_HUMANIZE, "人性化", 52.0),
-            (ID_PR_SELBAR_HALF_TIME, "半速", 42.0),
-            (ID_PR_SELBAR_DELETE, "删除", 42.0),
+            (ID_PR_SELBAR_HUMANIZE, "人性化", 50.0),
+            (ID_PR_SELBAR_HALF_TIME, "半速", 40.0),
+            (ID_PR_SELBAR_DELETE, "删除", 40.0),
         ];
-        let pad_x = 6.0;
-        let badge_w = 46.0;
-        let gap = 4.0;
+        let pad_x = 5.0;
+        let badge_w = 44.0;
+        let gap = 3.0;
         let bh = 22.0;
-        let bar_h = 30.0;
-        let max_w = (grid_rect.width - 20.0).max(0.0);
+        let bar_h = 28.0;
         let btns_w: f32 =
             SPECS.iter().map(|(_, _, w)| *w).sum::<f32>() + gap * (SPECS.len() as f32 - 1.0);
-        let bar_w = (pad_x * 2.0 + badge_w + 6.0 + btns_w).min(max_w);
-        let bar_x = (grid_rect.right() - bar_w - 10.0).max(grid_rect.x + 8.0);
-        let bar_y = grid_rect.y + 8.0;
-        note_selbar_rect = Rect::new(bar_x, bar_y, bar_w, bar_h);
+        let ideal_w = pad_x * 2.0 + badge_w + 6.0 + btns_w;
 
-        let mut bx = bar_x + pad_x + badge_w + 6.0;
-        let by = bar_y + (bar_h - bh) * 0.5;
+        let tb_left = toggle_rects
+            .iter()
+            .filter(|r| !r.is_empty())
+            .map(|r| r.right())
+            .fold(scale_rect.right().max(tool_seg.right()), f32::max)
+            + 10.0;
+        let tb_right = upper_sheet.right() - 104.0;
+        if tb_right - tb_left >= 280.0 {
+            let bar_w = ideal_w.min(tb_right - tb_left);
+            let bar_x = (tb_right - bar_w).max(tb_left);
+            let bar_y = upper_sheet.y + (40.0 - bar_h) * 0.5;
+            note_selbar_rect = Rect::new(bar_x, bar_y, bar_w, bar_h);
+        } else {
+            let max_w = (grid_rect.width - 20.0).max(0.0);
+            let bar_w = ideal_w.min(max_w);
+            let bar_x = (grid_rect.right() - bar_w - 10.0).max(grid_rect.x + 8.0);
+            let bar_y = grid_rect.y + 6.0;
+            note_selbar_rect = Rect::new(bar_x, bar_y, bar_w, bar_h);
+        }
+
+        let mut bx = note_selbar_rect.x + pad_x + badge_w + 6.0;
+        let by = note_selbar_rect.y + (bar_h - bh) * 0.5;
         for (id, label, w) in SPECS {
             if bx + w > note_selbar_rect.right() - pad_x + 0.5 {
                 break;

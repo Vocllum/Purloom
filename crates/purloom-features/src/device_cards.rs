@@ -1519,16 +1519,57 @@ pub(crate) fn paint_device_card_with_overlay(
     let pal = ctx.palette;
     let r = card.rect;
     let selected = vm.selected_device_id == dev.id;
+    let is_light = !pal.is_dark();
+    if r.width >= 32.0 && r.height >= 40.0 {
+        ctx.cmds.push(Command::Shadow {
+            rect: r,
+            radius: radius::CARD,
+            blur: 5.0,
+            spread: 0.0,
+            offset: Point::new(0.0, 1.5),
+            color: Color::rgb(0x00, 0x00, 0x00).with_alpha(if is_light { 0.045 } else { 0.22 }),
+        });
+    }
     ctx.cmds.push(Command::RoundedRect {
         rect: r,
         radii: [radius::CARD; 4],
         fill: pal.raised,
-        border_width: if selected { 1.5 } else { 1.0 },
-        border_color: if selected { pal.select } else { pal.line },
+        border_width: if selected { 1.5 } else { 0.75 },
+        border_color: if selected {
+            pal.select
+        } else {
+            pal.line.with_alpha(0.68)
+        },
     });
+    if r.width > 16.0 {
+        ctx.cmds.push(Command::Line {
+            from: Point::new(r.x + radius::CARD * 0.7, r.y + 1.0),
+            to: Point::new(r.right() - radius::CARD * 0.7, r.y + 1.0),
+            width: 1.0,
+            color: Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(if is_light { 0.62 } else { 0.07 }),
+        });
+    }
 
     if r.width < 12.0 || r.height < 24.0 {
         return;
+    }
+
+    if r.height >= 42.0 && r.width >= 48.0 {
+        ctx.cmds.push(Command::Rect {
+            rect: Rect::new(r.x + 3.0, r.y + 8.0, 2.5, 14.0),
+            radius: 1.25,
+            color: if dev.enabled {
+                track_color.with_alpha(0.85)
+            } else {
+                pal.muted.with_alpha(0.35)
+            },
+        });
+        ctx.cmds.push(Command::Line {
+            from: Point::new(r.x + 6.0, r.y + 28.0),
+            to: Point::new(r.right() - 6.0, r.y + 28.0),
+            width: 1.0,
+            color: pal.line.with_alpha(0.38),
+        });
     }
 
     // Header: bypass dot + device title + optional PDC badge + preset dropdown (strictly non-overlapping)

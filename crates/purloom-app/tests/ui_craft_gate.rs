@@ -119,6 +119,9 @@ const KNOWN_WIDGET_NAMES: &[&str] = &[
     "arr.track",
     "arr.zoom_in",
     "arr.zoom_out",
+    "dock.beam.add_parallel",
+    "dock.beam_toggle",
+    "selbar.customize",
     "selbar.loop_range",
     "selbar.normalize",
     "selbar.octave_up",
@@ -2065,23 +2068,47 @@ fn craft_gate_v5_actions_menu_selection_bar_arc_settings_and_2d_containers() {
         );
     };
 
-    // 1. Arrange + Actions Popover
     ctrl.workbench_mut().set_theme(ThemeId::Day);
     ctrl.workbench_mut().vm.view_mode = ViewMode::Arrange;
-    ctrl.workbench_mut().actions_menu_open = true;
-    for res in [res_1920, res_1280] {
-        check(&mut ctrl, res, &format!("V5 ActionsMenu @ {}", res.label()));
-        assert!(
-            ctrl.workbench()
-                .hit_stack()
-                .get(actions_menu::ID_ACTIONS_MENU_BG)
-                .is_some(),
-            "Actions popover backdrop must register hit region"
-        );
+    for zone in [
+        actions_menu::ActionsMenuZone::Transport,
+        actions_menu::ActionsMenuZone::Arrange,
+    ] {
+        ctrl.workbench_mut().actions_menu_open = true;
+        ctrl.workbench_mut().actions_menu_zone = zone;
+        for res in [res_1920, res_1280] {
+            check(
+                &mut ctrl,
+                res,
+                &format!("V6 ActionsMenu {zone:?} @ {}", res.label()),
+            );
+            assert!(
+                ctrl.workbench()
+                    .hit_stack()
+                    .get(actions_menu::ID_ACTIONS_MENU_BG)
+                    .is_some(),
+                "Actions popover backdrop must register hit region"
+            );
+        }
     }
 
-    // 2. Arrange + Clip & Range Contextual Selection Bar
     ctrl.workbench_mut().actions_menu_open = false;
+    check(&mut ctrl, res_1920, "V6 SelectionBar Clip Inline @ 1920x1080");
+    let sel_customize = ctrl
+        .workbench()
+        .hit_stack()
+        .get(selection_bar::ID_SELBAR_CUSTOMIZE)
+        .expect("inline clip selection bar must expose customize pin button")
+        .rect;
+    for reg in ctrl.workbench().hit_stack().regions() {
+        if reg.rect.height >= 44.0 && reg.rect.y > sel_customize.bottom() + 4.0 {
+            assert!(
+                !sel_customize.intersects(reg.rect),
+                "inline selection bar must never occlude arranger lanes"
+            );
+        }
+    }
+
     let first_tid = ctrl.vm().tracks.first().map_or(1, |t| t.id);
     ctrl.workbench_mut().arranger_range = Some((first_tid, 0.0, 3840.0));
     for res in [res_1920, res_1280] {
@@ -2099,6 +2126,21 @@ fn craft_gate_v5_actions_menu_selection_bar_arc_settings_and_2d_containers() {
         );
     }
     ctrl.workbench_mut().arranger_range = None;
+
+    ctrl.workbench_mut().set_theme(ThemeId::Night);
+    ctrl.workbench_mut().workspace.bottom_open = true;
+    ctrl.workbench_mut().workspace.bottom_tab = BottomTab::Devices;
+    ctrl.workbench_mut().workspace.bottom_height = 412.0;
+    check(&mut ctrl, res_1920, "V6 Parallel BEAM Lane @ 1920x1080");
+    assert!(
+        ctrl.workbench()
+            .hit_stack()
+            .get(device_dock::ID_DOCK_ADD_PARALLEL_BEAM)
+            .is_some(),
+        "2x BEAM dock without container must expose parallel route insert button"
+    );
+    ctrl.workbench_mut().workspace.bottom_height = 264.0;
+    ctrl.workbench_mut().set_theme(ThemeId::Day);
 
     // 3. All 5 Arc Bento Mini-Card Settings Tabs at 1920x1080 and 960x600
     for tab in [
@@ -2141,15 +2183,22 @@ fn craft_gate_v5_actions_menu_selection_bar_arc_settings_and_2d_containers() {
     ctrl.workbench_mut().set_theme(ThemeId::Night);
     ctrl.workbench_mut().workspace.bottom_open = true;
     ctrl.workbench_mut().workspace.bottom_tab = BottomTab::Devices;
-    ctrl.workbench_mut().workspace.bottom_height = 260.0;
-    check(&mut ctrl, res_1920, "V5 2D DeviceContainer @ 1920x1080");
-    assert!(
-        ctrl.workbench()
-            .hit_stack()
-            .get(device_dock::ID_CONTAINER_ADD_LAYER_BASE.child(cid))
-            .is_some(),
-        "2D container card must expose add-layer button"
-    );
+    for dock_h in [264.0, 412.0] {
+        ctrl.workbench_mut().workspace.bottom_height = dock_h;
+        check(
+            &mut ctrl,
+            res_1920,
+            &format!("V6 2D DeviceContainer h={dock_h} @ 1920x1080"),
+        );
+        assert!(
+            ctrl.workbench()
+                .hit_stack()
+                .get(device_dock::ID_CONTAINER_ADD_LAYER_BASE.child(cid))
+                .is_some(),
+            "2D container card must expose add-layer button"
+        );
+    }
+    ctrl.workbench_mut().workspace.bottom_height = 264.0;
 
     // 5. Piano Roll + Selected-Note Quick-Edit Bar
     if let Some(mc) = ctrl

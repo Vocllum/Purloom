@@ -54,23 +54,16 @@ pub(super) fn paint_browser(
                     BrowserCategory::Instruments | BrowserCategory::Effects
                 ));
         if active {
-            ctx.cmds.push(Command::RoundedRect {
-                rect: cr.inflate_xy(-1.5, -1.0),
-                radii: [radius::CHIP; 4],
-                fill: pal.raised,
-                border_width: 0.75,
-                border_color: pal.line,
-            });
             ctx.cmds.push(Command::Rect {
-                rect: Rect::new(cr.x + 6.0, cr.bottom() - 2.0, (cr.width - 12.0).max(0.0), 2.0),
+                rect: Rect::new(cr.x + 8.0, cr.bottom() - 2.0, (cr.width - 16.0).max(0.0), 2.0),
                 radius: 1.0,
                 color: pal.ink,
             });
         } else if hovered {
             ctx.cmds.push(Command::RoundedRect {
-                rect: cr.inflate_xy(-2.0, -1.0),
+                rect: cr.inflate_xy(-2.0, -2.0),
                 radii: [radius::CHIP; 4],
-                fill: pal.sheet_2,
+                fill: pal.sheet_2.with_alpha(0.55),
                 border_width: 0.0,
                 border_color: Color::TRANSPARENT,
             });
@@ -296,10 +289,12 @@ pub(super) fn paint_browser(
             pal.muted
         };
         let icon_rect = Rect::new(row.x + 7.0, row.y + 11.0, 14.0, 14.0);
-        if pres.is_clap {
-            draw_clap_plugin_glyph(icon_rect, icon_col, ctx.cmds);
-        } else {
-            draw_icon(pres.icon, icon_rect, icon_col, ctx.cmds);
+        if icon_rect.y >= items_vp.y && icon_rect.bottom() <= items_vp.bottom() {
+            if pres.is_clap {
+                draw_clap_plugin_glyph(icon_rect, icon_col, ctx.cmds);
+            } else {
+                draw_icon(pres.icon, icon_rect, icon_col, ctx.cmds);
+            }
         }
 
         let auditionable = is_auditionable_item(item, vm.browser_category);
@@ -319,7 +314,9 @@ pub(super) fn paint_browser(
                 .clamp(28.0, 44.0);
             if full_text_w > bw + 36.0 {
                 let badge_r = Rect::new(row.right() - right_reserve - bw, row.y + 4.0, bw, 14.0);
-                draw_item_badge(ctx, badge_r, badge_txt, tone);
+                if badge_r.y >= items_vp.y && badge_r.bottom() <= items_vp.bottom() {
+                    draw_item_badge(ctx, badge_r, badge_txt, tone);
+                }
                 (badge_r.x - 4.0 - text_x).max(0.0)
             } else {
                 full_text_w

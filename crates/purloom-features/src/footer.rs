@@ -15,7 +15,7 @@ use purloom_widgets::{
     FloatGlassOptions, Icon, PaintCtx, PillVariant, SegmentItem, WidgetState,
 };
 
-use crate::snapshot::{StudioViewModel, ViewMode};
+use crate::snapshot::{ExprLaneKind, StudioViewModel, ViewMode};
 
 pub const FOOTER_H: f32 = space::FOOTER_H;
 
@@ -962,10 +962,19 @@ pub fn default_dia_hint_for_vm(vm: &StudioViewModel) -> DiaHintSegments {
         ViewMode::Edit => {
             let clip_name = vm.selected_clip().map_or("Piano Roll", |c| c.title.as_str());
             let sel_cnt = vm.midi_notes.iter().filter(|n| n.selected).count();
+            let lane_lbl = match vm.expr_lane {
+                ExprLaneKind::Velocity => "力度",
+                ExprLaneKind::Chance => "概率",
+                ExprLaneKind::Gain => "增益",
+                ExprLaneKind::Pan => "声像",
+                ExprLaneKind::Timbre => "音色",
+                ExprLaneKind::Pressure => "触后",
+                ExprLaneKind::Pitch => "音高",
+            };
             let val = if sel_cnt > 0 {
-                format!("已选 {sel_cnt} 音符 · {:?}", vm.expr_lane)
+                format!("已选 {sel_cnt} 音符 · {lane_lbl}")
             } else {
-                format!("{} 音符 · {:?}", vm.midi_notes.len(), vm.expr_lane)
+                format!("{} 音符 · {lane_lbl}", vm.midi_notes.len())
             };
             DiaHintSegments {
                 target_path: "Piano Roll".to_owned(),

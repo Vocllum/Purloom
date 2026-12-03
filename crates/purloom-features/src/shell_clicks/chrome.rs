@@ -352,7 +352,11 @@ impl V2Workbench {
             }
             for idx in 0..topbar::MAX_TOPBAR_PINNED {
                 if id == topbar::ID_TOPBAR_PINNED_BASE.child(idx as u64) {
-                    if let Some(action_id) = self.workspace.pinned_actions.get(idx).cloned() {
+                    let top_pins: Vec<String> = topbar::topbar_pinned_actions(&self.workspace)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    if let Some(action_id) = top_pins.get(idx).cloned() {
                         self.execute_action_tile(&action_id, actions);
                     }
                     return true;
@@ -499,6 +503,19 @@ impl V2Workbench {
                 }
             }
             "bounce" => actions.push(V2Action::BounceSelectionOrTrack),
+            "reverse" => {
+                if self.vm.selected_clip_id != 0 {
+                    actions.push(V2Action::ReverseAudioClip(self.vm.selected_clip_id));
+                }
+            }
+            "normalize" => {
+                if self.vm.selected_clip_id != 0 {
+                    actions.push(V2Action::NormalizeAudioClip {
+                        clip_id: self.vm.selected_clip_id,
+                        target_db: -0.3,
+                    });
+                }
+            }
             "freeze" => actions.push(V2Action::ToggleFreezeSelectedTrack),
             "capture_midi" => actions.push(V2Action::CaptureMidi),
             "metronome" => {

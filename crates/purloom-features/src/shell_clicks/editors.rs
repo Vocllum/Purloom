@@ -266,6 +266,38 @@ impl V2Workbench {
         } else if id == device_dock::ID_TAB_DEVICES {
             self.workspace
                 .update(WorkspaceMsg::SetBottomTab(BottomTab::Devices));
+        } else if id == device_dock::ID_DOCK_BEAM_TOGGLE {
+            self.workspace.bottom_open = true;
+            self.workspace.bottom_tab = BottomTab::Devices;
+            let next_h = if self.workspace.bottom_height >= 352.0 {
+                264.0
+            } else {
+                412.0
+            };
+            self.workspace.update(WorkspaceMsg::ResizeBottom(next_h));
+        } else if id == device_dock::ID_DOCK_ADD_PARALLEL_BEAM {
+            let tid = self.vm.selected_track_id;
+            if let Some(cont_dev) = self.vm.devices.iter().find(|d| d.container.is_some()) {
+                actions.push(V2Action::AddContainerParallelLayer {
+                    owner_id: cont_dev.id,
+                    module_kind: "purloom.chorus".to_owned(),
+                });
+            } else if let Some(target_dev) = self
+                .vm
+                .selected_device()
+                .or_else(|| self.vm.devices.last())
+                .map(|d| d.id)
+            {
+                actions.push(V2Action::WrapDeviceInContainer {
+                    track_id: tid,
+                    device_id: target_dev,
+                });
+            } else if tid != 0 {
+                actions.push(V2Action::AddDevice {
+                    track_id: tid,
+                    kind: "purloom.fx-layer".to_owned(),
+                });
+            }
         } else if id == device_dock::ID_TAB_CLIP {
             self.workspace
                 .update(WorkspaceMsg::SetBottomTab(BottomTab::Clip));

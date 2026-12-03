@@ -2204,8 +2204,21 @@ impl V2Workbench {
                     .update(WorkspaceMsg::ResizeRight(start_w - total.x));
             }
             Some(ActiveDrag::SplitBottom { start_h }) => {
+                let raw_h = start_h - total.y;
+                let snapped_h = if self.workspace.bottom_tab == purloom_ui_core::BottomTab::Devices {
+                    let mut h = raw_h;
+                    for detent in [264.0_f32, 412.0, 548.0] {
+                        if (raw_h - detent).abs() <= 9.0 {
+                            h = detent;
+                            break;
+                        }
+                    }
+                    h
+                } else {
+                    raw_h
+                };
                 self.workspace
-                    .update(WorkspaceMsg::ResizeBottom(start_h - total.y));
+                    .update(WorkspaceMsg::ResizeBottom(snapped_h));
             }
             None => {}
         }

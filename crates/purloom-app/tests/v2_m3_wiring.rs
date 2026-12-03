@@ -1553,3 +1553,132 @@ fn commercial_daw_workflows_pins_range_loop_reverse_normalize_and_midi_ops() {
     );
     assert!(purloom_core::validate_project(app.studio().project()).is_ok());
 }
+
+#[test]
+fn fixed_grid_beam_toggle_and_one_click_parallel_branch_build_real_suite_and_undo() {
+    use purloom_features::{actions_menu, device_dock, selection_bar};
+    use purloom_ui_core::{InputEvent, Modifiers, PointerButton, WidgetId};
+
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+    app.dispatch_actions(&[V2Action::AddTrack {
+        kind: TrackKindVm::Midi,
+        name: Some("GridBeam".to_owned()),
+    }]);
+    let tid = app.vm().selected_track_id;
+    app.dispatch_actions(&[
+        V2Action::AddDevice {
+            track_id: tid,
+            kind: "purloom.wavetable-synth".to_owned(),
+        },
+        V2Action::AddDevice {
+            track_id: tid,
+            kind: "purloom.peq".to_owned(),
+        },
+        V2Action::AddDevice {
+            track_id: tid,
+            kind: "purloom.gain".to_owned(),
+        },
+    ]);
+    assert_eq!(app.vm().devices.len(), 3);
+
+    for win_w in [1600.0_f32, 2200.0_f32] {
+        let regions = purloom_features::compute_shell_regions_for_vm(
+            purloom_gfx::Rect::new(0.0, 0.0, win_w, 1080.0),
+            &app.workbench().workspace,
+            app.vm(),
+        );
+        let dock_l =
+            device_dock::layout_dock(regions.bottom.unwrap(), app.vm(), &app.workbench().workspace);
+        assert_eq!(dock_l.cards.len(), 3);
+        assert!((dock_l.cards[0].rect.width - 324.0).abs() < 0.5);
+        assert!((dock_l.cards[1].rect.width - 216.0).abs() < 0.5);
+        assert!((dock_l.cards[2].rect.width - 108.0).abs() < 0.5);
+        assert!((dock_l.cards[0].rect.height - device_dock::GRID_LANE_H).abs() < 1.0);
+    }
+
+    let click_widget = |app: &mut V2HeadlessApp, id: WidgetId, t0: f64| {
+        let _ = app.tick(1920, 1080, 1.0, 1.0 / 60.0, &[], t0);
+        let pos = app
+            .workbench()
+            .hit_stack()
+            .get(id)
+            .unwrap_or_else(|| panic!("missing hit region for {id:?}"))
+            .rect
+            .center();
+        let evs = [
+            InputEvent::PointerMove {
+                pos,
+                time: t0 + 0.01,
+            },
+            InputEvent::PointerDown {
+                pos,
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+                time: t0 + 0.02,
+            },
+            InputEvent::PointerUp {
+                pos,
+                button: PointerButton::Primary,
+                time: t0 + 0.04,
+            },
+        ];
+        app.tick(1920, 1080, 1.0, 1.0 / 60.0, &evs, t0 + 0.05)
+    };
+
+    click_widget(&mut app, device_dock::ID_DOCK_BEAM_TOGGLE, 0.10);
+    assert!(
+        (app.workbench().workspace.bottom_height - 412.0).abs() < 0.5,
+        "clicking BEAM toggle must expand dock to 2-lane height"
+    );
+    let regions_2x = purloom_features::compute_shell_regions_for_vm(
+        purloom_gfx::Rect::new(0.0, 0.0, 1920.0, 1080.0),
+        &app.workbench().workspace,
+        app.vm(),
+    );
+    let dock_2x =
+        device_dock::layout_dock(regions_2x.bottom.unwrap(), app.vm(), &app.workbench().workspace);
+    assert!(dock_2x.parallel_beam_lane.is_some());
+    assert!(
+        (dock_2x.cards[0].rect.height - device_dock::GRID_LANE_H).abs() < 1.0,
+        "leaf cards must keep fixed 1-lane height even when dock unfolds to 2 lanes"
+    );
+
+    click_widget(&mut app, device_dock::ID_DOCK_ADD_PARALLEL_BEAM, 0.30);
+    app.poll_and_sync(0.36);
+    let cont_dev = app
+        .vm()
+        .devices
+        .iter()
+        .find(|d| d.container.is_some())
+        .expect("clicking parallel BEAM button must create a 2D parallel container");
+    assert_eq!(cont_dev.container.as_ref().unwrap().layers.len(), 2);
+    assert!(purloom_core::validate_project(app.studio().project()).is_ok());
+
+    let dock_cont =
+        device_dock::layout_dock(regions_2x.bottom.unwrap(), app.vm(), &app.workbench().workspace);
+    let cont_card = dock_cont
+        .cards
+        .iter()
+        .find(|c| c.device_id == cont_dev.id)
+        .unwrap();
+    assert!(
+        cont_card.rect.height > 320.0,
+        "2D container card must unfold vertically across both lanes in 2x BEAM mode"
+    );
+
+    app.dispatch_actions(&[V2Action::Undo]);
+    app.poll_and_sync(0.45);
+    assert!(app.vm().devices.iter().all(|d| d.container.is_none()));
+
+    let existing_clip = app.vm().clips.first().cloned().expect("starter clip");
+    app.dispatch_actions(&[
+        V2Action::SelectTrack(existing_clip.track_id),
+        V2Action::SelectClip(existing_clip.id),
+    ]);
+    click_widget(&mut app, selection_bar::ID_SELBAR_CUSTOMIZE, 0.60);
+    assert!(app.workbench().actions_menu_open);
+    assert_eq!(
+        app.workbench().actions_menu_zone,
+        actions_menu::ActionsMenuZone::Arrange
+    );
+}

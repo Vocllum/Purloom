@@ -338,6 +338,7 @@ pub struct V2Workbench {
     pub(crate) inline_edit: Option<clicks::popover::InlineNumericSession>,
     pub(crate) command_bar_open: bool,
     pub actions_menu_open: bool,
+    pub actions_menu_zone: crate::actions_menu::ActionsMenuZone,
     pub arranger_range: Option<(u64, f64, f64)>,
     pub(crate) eq_interactive: device_dock::EqCurveInteractiveState,
     pub(crate) frame_mod_ring: Option<(Rect, f32)>,
@@ -395,6 +396,7 @@ impl V2Workbench {
             inline_edit: None,
             command_bar_open: false,
             actions_menu_open: false,
+            actions_menu_zone: crate::actions_menu::ActionsMenuZone::Transport,
             arranger_range: None,
             eq_interactive: device_dock::EqCurveInteractiveState::default(),
             frame_mod_ring: None,
@@ -440,11 +442,20 @@ impl V2Workbench {
     }
 
     pub fn toggle_actions_menu(&mut self) {
+        self.toggle_actions_menu_zone(crate::actions_menu::ActionsMenuZone::Transport);
+    }
+
+    pub fn toggle_actions_menu_zone(&mut self, zone: crate::actions_menu::ActionsMenuZone) {
         self.popover = ActivePopover::None;
         self.command_bar_open = false;
         self.context_menu = None;
         self.vm.color_picker_open = false;
-        self.actions_menu_open = !self.actions_menu_open;
+        if self.actions_menu_open && self.actions_menu_zone == zone {
+            self.actions_menu_open = false;
+        } else {
+            self.actions_menu_zone = zone;
+            self.actions_menu_open = true;
+        }
     }
 
     pub fn close_command_bar(&mut self) {
@@ -869,7 +880,8 @@ impl V2Workbench {
         );
         self.last_frame_layout_passes += 1;
 
-        let mut top_l = topbar::layout_topbar_with_pins(regions.topbar, self.workspace.pinned_actions.len());
+        let top_pin_cnt = topbar::topbar_pinned_actions(&self.workspace).len();
+        let mut top_l = topbar::layout_topbar_with_pins(regions.topbar, top_pin_cnt);
         let mut foot_l = footer::layout_footer(regions.footer, self.vm.view_mode == ViewMode::Comp);
         let mut insp_l = regions
             .left
@@ -882,7 +894,12 @@ impl V2Workbench {
             .then(|| arranger::layout_arranger(regions.center, &self.vm));
         let mut sel_bar_l = arr_l.as_ref().and_then(|al| {
             if self.active_dialog.is_none() && self.vm.view_mode == ViewMode::Arrange {
-                crate::selection_bar::layout_selection_bar(al, &self.vm, self.arranger_range)
+                crate::selection_bar::layout_selection_bar_with_pins(
+                    al,
+                    &self.vm,
+                    self.arranger_range,
+                    Some(&self.workspace.pinned_actions),
+                )
             } else {
                 None
             }
@@ -927,12 +944,28 @@ impl V2Workbench {
             &self.workspace,
         );
         let mut actions_menu_l = self.actions_menu_open.then(|| {
-            let anchor = if !top_l.actions_btn.is_empty() {
+            let anchor = if self.actions_menu_zone == crate::actions_menu::ActionsMenuZone::Arrange {
+                sel_bar_l
+                    .as_ref()
+                    .and_then(|sb| {
+                        sb.buttons
+                            .iter()
+                            .find(|b| b.id == crate::selection_bar::ID_SELBAR_CUSTOMIZE)
+                            .map(|b| b.rect)
+                    })
+                    .unwrap_or_else(|| {
+                        if !top_l.actions_btn.is_empty() {
+                            top_l.actions_btn
+                        } else {
+                            top_l.settings
+                        }
+                    })
+            } else if !top_l.actions_btn.is_empty() {
                 top_l.actions_btn
             } else {
                 top_l.settings
             };
-            crate::actions_menu::layout_actions_menu(anchor, win)
+            crate::actions_menu::layout_actions_menu_for_zone(anchor, win, self.actions_menu_zone)
         });
         let mut color_l = self
             .vm
@@ -1167,7 +1200,8 @@ impl V2Workbench {
             self.last_frame_layout_passes += 1;
         }
         if panel_geom_changed || !events.is_empty() || springs_active {
-            top_l = topbar::layout_topbar_with_pins(regions.topbar, self.workspace.pinned_actions.len());
+            let top_pin_cnt = topbar::topbar_pinned_actions(&self.workspace).len();
+            top_l = topbar::layout_topbar_with_pins(regions.topbar, top_pin_cnt);
             foot_l = footer::layout_footer(regions.footer, self.vm.view_mode == ViewMode::Comp);
             insp_l = regions
                 .left
@@ -1180,7 +1214,12 @@ impl V2Workbench {
                 .then(|| arranger::layout_arranger(regions.center, &self.vm));
             sel_bar_l = arr_l.as_ref().and_then(|al| {
                 if self.active_dialog.is_none() && self.vm.view_mode == ViewMode::Arrange {
-                    crate::selection_bar::layout_selection_bar(al, &self.vm, self.arranger_range)
+                    crate::selection_bar::layout_selection_bar_with_pins(
+                        al,
+                        &self.vm,
+                        self.arranger_range,
+                        Some(&self.workspace.pinned_actions),
+                    )
                 } else {
                     None
                 }
@@ -1222,12 +1261,32 @@ impl V2Workbench {
                 &self.workspace,
             );
             actions_menu_l = self.actions_menu_open.then(|| {
-                let anchor = if !top_l.actions_btn.is_empty() {
+                let anchor = if self.actions_menu_zone == crate::actions_menu::ActionsMenuZone::Arrange {
+                    sel_bar_l
+                        .as_ref()
+                        .and_then(|sb| {
+                            sb.buttons
+                                .iter()
+                                .find(|b| b.id == crate::selection_bar::ID_SELBAR_CUSTOMIZE)
+                                .map(|b| b.rect)
+                        })
+                        .unwrap_or_else(|| {
+                            if !top_l.actions_btn.is_empty() {
+                                top_l.actions_btn
+                            } else {
+                                top_l.settings
+                            }
+                        })
+                } else if !top_l.actions_btn.is_empty() {
                     top_l.actions_btn
                 } else {
                     top_l.settings
                 };
-                crate::actions_menu::layout_actions_menu(anchor, win)
+                crate::actions_menu::layout_actions_menu_for_zone(
+                    anchor,
+                    win,
+                    self.actions_menu_zone,
+                )
             });
             color_l = self
                 .vm

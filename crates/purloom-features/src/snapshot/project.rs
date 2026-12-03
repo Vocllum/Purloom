@@ -292,6 +292,17 @@ pub(super) fn gain_to_db(gain: f32) -> f32 {
 
 pub(super) fn short_kind_name(kind: &str) -> String {
     let tail = kind.rsplit('.').next().unwrap_or(kind);
+    match tail {
+        "peq" | "peak-eq" | "peak_eq" => return "Peak EQ".to_owned(),
+        "eq" => return "EQ".to_owned(),
+        "lfo" => return "LFO".to_owned(),
+        "svf" => return "SVF Filter".to_owned(),
+        "lowpass" => return "Ladder 24".to_owned(),
+        "fm-synth" | "fm_synth" => return "FM Synth".to_owned(),
+        "audio-rate-fm" | "audio_rate_fm" => return "Audio-Rate FM".to_owned(),
+        "gain_db" | "gain-db" => return "Gain".to_owned(),
+        _ => {}
+    }
     let mut out = String::new();
     for (i, part) in tail.split(['-', '_']).filter(|s| !s.is_empty()).enumerate() {
         if i > 0 {

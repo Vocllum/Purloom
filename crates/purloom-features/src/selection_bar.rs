@@ -1,7 +1,7 @@
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
-    radius, type_scale, CursorIcon, Elevation, HitRegion, HitStack, InputState, Sense, TextAlign,
-    WidgetId, ZLayer,
+    radius, type_scale, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign, WidgetId,
+    ZLayer,
 };
 use purloom_widgets::{
     draw_float_glass, draw_pill_button, pill_ideal_width, FloatGlassOptions, Icon, PaintCtx,
@@ -19,6 +19,7 @@ pub const ID_SELBAR_LOOP_RANGE: WidgetId = WidgetId::named("selbar.loop_range");
 pub const ID_SELBAR_REVERSE: WidgetId = WidgetId::named("selbar.reverse");
 pub const ID_SELBAR_NORMALIZE: WidgetId = WidgetId::named("selbar.normalize");
 pub const ID_SELBAR_OCTAVE_UP: WidgetId = WidgetId::named("selbar.octave_up");
+pub const ID_SELBAR_CUSTOMIZE: WidgetId = WidgetId::named("selbar.customize");
 
 #[derive(Clone, Copy, Debug)]
 pub struct SelectionBarButton {
@@ -31,8 +32,29 @@ pub struct SelectionBarButton {
 #[derive(Clone, Debug)]
 pub struct SelectionBarLayout {
     pub rect: Rect,
+    pub inline_in_toolbar: bool,
     pub context_badge: &'static str,
     pub buttons: Vec<SelectionBarButton>,
+}
+
+fn pin_key_for_button(id: WidgetId) -> Option<&'static str> {
+    if id == ID_SPLIT {
+        Some("split")
+    } else if id == ID_DUP {
+        Some("duplicate")
+    } else if id == ID_CONSOLIDATE {
+        Some("consolidate")
+    } else if id == ID_QUANTIZE {
+        Some("quantize")
+    } else if id == ID_SELBAR_REVERSE {
+        Some("reverse")
+    } else if id == ID_SELBAR_NORMALIZE {
+        Some("normalize")
+    } else if id == ID_BOUNCE {
+        Some("bounce")
+    } else {
+        None
+    }
 }
 
 pub fn layout_selection_bar(
@@ -40,18 +62,23 @@ pub fn layout_selection_bar(
     vm: &StudioViewModel,
     range_selection: Option<(u64, f64, f64)>,
 ) -> Option<SelectionBarLayout> {
+    layout_selection_bar_with_pins(arr, vm, range_selection, None)
+}
+
+pub fn layout_selection_bar_with_pins(
+    arr: &ArrangerLayout,
+    vm: &StudioViewModel,
+    range_selection: Option<(u64, f64, f64)>,
+    pinned_actions: Option<&[String]>,
+) -> Option<SelectionBarLayout> {
     if arr.timeline_rect.width < 200.0 || arr.timeline_rect.height < 64.0 {
         return None;
     }
 
     let sel_ids = vm.effective_selected_clip_ids();
-    let (anchor_rect, badge, specs): (Rect, &'static str, Vec<(WidgetId, &'static str, Icon)>) =
-        if let Some((_tid, t0, t1)) = range_selection.filter(|(_, a, b)| (*b - *a).abs() > 1.0) {
-            let x0 = arr.viewport.tick_to_x(t0.min(t1)).clamp(arr.timeline_rect.x, arr.timeline_rect.right());
-            let x1 = arr.viewport.tick_to_x(t0.max(t1)).clamp(arr.timeline_rect.x, arr.timeline_rect.right());
-            let anchor = Rect::new(x0, arr.timeline_rect.y + 8.0, (x1 - x0).max(24.0), 44.0);
+    let (badge, mut specs): (&'static str, Vec<(WidgetId, &'static str, Icon)>) =
+        if range_selection.is_some_and(|(_, a, b)| (b - a).abs() > 1.0) {
             (
-                anchor,
                 "区间",
                 vec![
                     (ID_SELBAR_LOOP_RANGE, "循环", Icon::Loop),
@@ -64,32 +91,12 @@ pub fn layout_selection_bar(
                 ],
             )
         } else if !sel_ids.is_empty() {
-            let mut min_x = f32::INFINITY;
-            let mut min_y = f32::INFINITY;
-            let mut max_x = f32::NEG_INFINITY;
-            let mut max_y = f32::NEG_INFINITY;
-            let mut any_visible = false;
-            for &(cid, cr) in &arr.clip_rects {
-                if sel_ids.contains(&cid) {
-                    min_x = min_x.min(cr.x);
-                    min_y = min_y.min(cr.y);
-                    max_x = max_x.max(cr.right());
-                    max_y = max_y.max(cr.bottom());
-                    any_visible = true;
-                }
-            }
-            let anchor = if any_visible {
-                Rect::new(min_x, min_y, (max_x - min_x).max(24.0), (max_y - min_y).max(24.0))
-            } else {
-                Rect::new(arr.timeline_rect.x + 12.0, arr.timeline_rect.y + 8.0, 120.0, 44.0)
-            };
             let first_clip = vm.clips.iter().find(|c| sel_ids.contains(&c.id));
             let is_multi = sel_ids.len() > 1;
             let is_midi = first_clip.is_some_and(|c| c.kind == ClipKindVm::Midi);
             if is_multi {
                 (
-                    anchor,
-                    "多片段",
+                    "多选",
                     vec![
                         (ID_CONSOLIDATE, "合并", Icon::Consolidate),
                         (ID_DUP, "复制", Icon::Duplicate),
@@ -101,14 +108,11 @@ pub fn layout_selection_bar(
                 )
             } else if is_midi {
                 (
-                    anchor,
                     "MIDI",
                     vec![
-                        (ID_SELBAR_OPEN_EDITOR, "音符", Icon::TrackMidi),
-                        (ID_SELBAR_OPEN_FX, "效果", Icon::Synth),
+                        (ID_SELBAR_OPEN_EDITOR, "编辑", Icon::TrackMidi),
                         (ID_SPLIT, "分割", Icon::Split),
                         (ID_DUP, "复制", Icon::Duplicate),
-                        (ID_CONSOLIDATE, "合并", Icon::Consolidate),
                         (ID_QUANTIZE, "量化", Icon::Quantize),
                         (ID_SELBAR_OCTAVE_UP, "+12", Icon::ChevronUp),
                         (ID_BOUNCE, "并轨", Icon::Bounce),
@@ -117,15 +121,11 @@ pub fn layout_selection_bar(
                 )
             } else {
                 (
-                    anchor,
                     "音频",
                     vec![
-                        (ID_SELBAR_OPEN_EDITOR, "弯曲", Icon::TrackAudio),
-                        (ID_SELBAR_OPEN_FX, "效果", Icon::Synth),
+                        (ID_SELBAR_OPEN_EDITOR, "采样", Icon::TrackAudio),
                         (ID_SPLIT, "分割", Icon::Split),
                         (ID_DUP, "复制", Icon::Duplicate),
-                        (ID_CONSOLIDATE, "合并", Icon::Consolidate),
-                        (ID_QUANTIZE, "量化", Icon::Quantize),
                         (ID_SELBAR_REVERSE, "反转", Icon::Reverse),
                         (ID_SELBAR_NORMALIZE, "归一", Icon::Bounce),
                         (ID_BOUNCE, "并轨", Icon::Export),
@@ -137,60 +137,104 @@ pub fn layout_selection_bar(
             return None;
         };
 
-    let pad_x = 6.0;
+    if let Some(pins) = pinned_actions {
+        let any_edit_pin = pins.iter().any(|p| {
+            matches!(
+                p.as_str(),
+                "split" | "duplicate" | "consolidate" | "quantize" | "reverse" | "normalize" | "bounce"
+            )
+        });
+        if any_edit_pin {
+            specs.retain(|&(id, _, _)| {
+                pin_key_for_button(id)
+                    .is_none_or(|key| pins.iter().any(|p| p == key))
+            });
+        }
+    }
+    specs.push((ID_SELBAR_CUSTOMIZE, "定制", Icon::Pin));
+
+    let inline_left = [
+        arr.launcher_btn.right(),
+        arr.grid_btn.right(),
+        arr.snap_btn.right(),
+        arr.tool_rects[3].right(),
+    ]
+    .into_iter()
+    .fold(arr.toolbar.x + 8.0, f32::max)
+        + 10.0;
+    let inline_right = arr.follow_btn.x - 8.0;
+    let inline_avail = inline_right - inline_left;
+    let inline_in_toolbar = inline_avail >= 240.0;
+
+    let pad_x = 5.0;
     let gap = 3.0;
     let bh = 22.0;
-    let bar_h = 30.0;
-    let max_bar_w = (arr.timeline_rect.width - 12.0).max(160.0);
+    let bar_h = 28.0;
+    let badge_w = 36.0;
+    let max_bar_w = if inline_in_toolbar {
+        inline_avail
+    } else {
+        (arr.ruler_rect.width - 16.0).max(160.0)
+    };
 
-    let est_w = |lbl: &str, with_icon: bool| -> f32 {
+    let est_w = |id: WidgetId, lbl: &str, with_icon: bool| -> f32 {
+        if id == ID_SELBAR_CUSTOMIZE {
+            return 24.0;
+        }
         let tw: f32 = lbl
             .chars()
-            .map(|c| if c.is_ascii() { 7.0 } else { 12.4 })
+            .map(|c| if c.is_ascii() { 6.8 } else { 12.2 })
             .sum();
         if with_icon {
-            (14.0 + 12.0 + 4.0 + tw).ceil()
+            (12.0 + 12.0 + 4.0 + tw).ceil()
         } else {
-            (12.0 + tw).ceil()
+            (11.0 + tw).ceil()
         }
     };
 
-    let badge_w = 38.0;
-    let sum_with_icons: f32 = specs.iter().map(|(_, l, _)| est_w(l, true)).sum::<f32>()
+    let sum_with_icons: f32 = specs
+        .iter()
+        .map(|&(id, l, _)| est_w(id, l, true))
+        .sum::<f32>()
         + gap * specs.len().saturating_sub(1) as f32
         + pad_x * 2.0
         + badge_w
         + 6.0;
     let use_icons = sum_with_icons <= max_bar_w;
 
-    let mut widths: Vec<f32> = specs.iter().map(|(_, l, _)| est_w(l, use_icons)).collect();
+    let mut widths: Vec<f32> = specs
+        .iter()
+        .map(|&(id, l, _)| est_w(id, l, use_icons))
+        .collect();
     let mut total_w = pad_x * 2.0
         + badge_w
         + 6.0
         + widths.iter().sum::<f32>()
         + gap * widths.len().saturating_sub(1) as f32;
     if total_w > max_bar_w {
-        let avail = (max_bar_w - pad_x * 2.0 - badge_w - 6.0 - gap * widths.len().saturating_sub(1) as f32).max(40.0);
+        let avail = (max_bar_w
+            - pad_x * 2.0
+            - badge_w
+            - 6.0
+            - gap * widths.len().saturating_sub(1) as f32)
+            .max(40.0);
         let raw_sum: f32 = widths.iter().sum::<f32>().max(1.0);
         let scale = avail / raw_sum;
         for w in &mut widths {
-            *w = (*w * scale).max(24.0);
+            *w = (*w * scale).max(22.0);
         }
         total_w = max_bar_w;
     }
 
-    let safe = arr.timeline_rect.inflate_xy(-6.0, -4.0);
-    let desired_x = (anchor_rect.x).clamp(safe.x, (safe.right() - total_w).max(safe.x));
-    let below_y = anchor_rect.bottom() + 6.0;
-    let above_y = anchor_rect.y - bar_h - 6.0;
-    let y = if below_y + bar_h <= safe.bottom() {
-        below_y
-    } else if above_y >= safe.y {
-        above_y
+    let rect = if inline_in_toolbar {
+        let w = total_w.min(inline_avail);
+        let x = (inline_right - w).max(inline_left);
+        Rect::new(x, arr.toolbar.center().y - bar_h * 0.5, w, bar_h)
     } else {
-        (safe.bottom() - bar_h).max(safe.y)
+        let w = total_w.min((arr.ruler_rect.width - 12.0).max(120.0));
+        let x = (arr.ruler_rect.right() - w - 6.0).max(arr.ruler_rect.x + 6.0);
+        Rect::new(x, arr.ruler_rect.y + 6.0, w, bar_h)
     };
-    let rect = Rect::new(desired_x, y, total_w.min(safe.width), bar_h);
 
     let mut bx = rect.x + pad_x + badge_w + 6.0;
     let by = rect.center().y - bh * 0.5;
@@ -210,6 +254,7 @@ pub fn layout_selection_bar(
 
     Some(SelectionBarLayout {
         rect,
+        inline_in_toolbar,
         context_badge: badge,
         buttons,
     })
@@ -232,22 +277,43 @@ pub fn paint_selection_bar(
     opaque_over_glass: bool,
 ) {
     let pal = ctx.palette;
-    let r = 8.0;
-    draw_float_glass(
-        layout.rect,
-        FloatGlassOptions {
-            radius: r,
-            opaque_over_glass,
-            reduce_transparency: ctx.reduce_transparency,
-            ..FloatGlassOptions::default()
-        },
-        pal,
-        ctx.craft,
-        ctx.cmds,
-    );
+    let r = 7.0;
+    if layout.inline_in_toolbar {
+        ctx.cmds.push(Command::RoundedRect {
+            rect: layout.rect,
+            radii: [r; 4],
+            fill: pal.sheet_2.with_alpha(0.76),
+            border_width: 0.75,
+            border_color: pal.select.with_alpha(0.28),
+        });
+    } else {
+        draw_float_glass(
+            layout.rect,
+            FloatGlassOptions {
+                radius: r,
+                opaque_over_glass,
+                reduce_transparency: ctx.reduce_transparency,
+                ..FloatGlassOptions::default()
+            },
+            pal,
+            ctx.craft,
+            ctx.cmds,
+        );
+    }
 
-    let badge_r = Rect::new(layout.rect.x + 6.0, layout.rect.y + 5.0, 38.0, layout.rect.height - 10.0);
-    Elevation::I1Well.emit(badge_r, radius::CONTROL, pal.well, pal, ctx.cmds);
+    let badge_r = Rect::new(
+        layout.rect.x + 5.0,
+        layout.rect.y + 4.0,
+        36.0,
+        layout.rect.height - 8.0,
+    );
+    ctx.cmds.push(Command::RoundedRect {
+        rect: badge_r,
+        radii: [radius::CHIP; 4],
+        fill: pal.select.with_alpha(if ctx.is_dark() { 0.20 } else { 0.12 }),
+        border_width: 0.0,
+        border_color: Color::TRANSPARENT,
+    });
     ctx.text.draw_label(
         layout.context_badge,
         &type_scale::CAPTION_10,
@@ -262,10 +328,21 @@ pub fn paint_selection_bar(
         from: Point::new(div_x, layout.rect.y + 6.0),
         to: Point::new(div_x, layout.rect.bottom() - 6.0),
         width: 1.0,
-        color: pal.line.with_alpha(0.7),
+        color: pal.line.with_alpha(0.55),
     });
 
     for b in &layout.buttons {
+        if b.id == ID_SELBAR_CUSTOMIZE {
+            draw_pill_button(
+                ctx,
+                b.rect,
+                None,
+                Some(b.icon),
+                PillVariant::Ghost,
+                WidgetState::from_input(b.id, input),
+            );
+            continue;
+        }
         let icon_ideal = pill_ideal_width(ctx.text, Some(b.label), true, b.rect.height);
         let text_ideal = pill_ideal_width(ctx.text, Some(b.label), false, b.rect.height);
         let show_lbl = (b.rect.width + 0.5 >= text_ideal || b.rect.width >= 30.0).then_some(b.label);

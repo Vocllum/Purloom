@@ -46,7 +46,58 @@ pub const ID_DEV_WRAP_CONTAINER_BASE: WidgetId = WidgetId::named("dock.dev.wrap_
 pub const ID_CONTAINER_CELL_BASE: WidgetId = WidgetId::named("dock.container.cell");
 pub const ID_CONTAINER_ADD_STAGE_BASE: WidgetId = WidgetId::named("dock.container.add_stage");
 pub const ID_CONTAINER_ADD_LAYER_BASE: WidgetId = WidgetId::named("dock.container.add_layer");
+pub const ID_DOCK_BEAM_TOGGLE: WidgetId = WidgetId::named("dock.beam_toggle");
+pub const ID_DOCK_ADD_PARALLEL_BEAM: WidgetId = WidgetId::named("dock.beam.add_parallel");
 pub const ID_MOD_DOCK_TOGGLE: WidgetId = WidgetId::named("dock.mod.header_toggle");
+
+pub const GRID_CELL_W: f32 = 108.0;
+pub const GRID_LANE_H: f32 = 214.0;
+pub const MULTI_LANE_BODY_MIN_H: f32 = 304.0;
+
+pub fn device_grid_cols(dev: &DeviceVm) -> usize {
+    if let Some(cont) = &dev.container {
+        let max_stages = cont.layers.iter().map(|l| l.cells.len()).max().unwrap_or(1);
+        return (3 + max_stages.saturating_sub(1)).clamp(4, 5);
+    }
+    let vis_count = displayed_param_ids(dev).len();
+    match &dev.kind {
+        DeviceKindVm::ParallelRack => 4,
+        DeviceKindVm::PolySynth
+        | DeviceKindVm::WavetableSynth
+        | DeviceKindVm::BasicSynth
+        | DeviceKindVm::FmSynth
+        | DeviceKindVm::AudioRateFm
+        | DeviceKindVm::ModMatrixVoice
+        | DeviceKindVm::Ladder24
+        | DeviceKindVm::DrumKit
+        | DeviceKindVm::DrumMachine
+        | DeviceKindVm::Reverb
+        | DeviceKindVm::Chorus => 3,
+        DeviceKindVm::PeakEq
+        | DeviceKindVm::TiltEq
+        | DeviceKindVm::Compressor
+        | DeviceKindVm::Delay
+        | DeviceKindVm::FeedbackEcho => 2,
+        DeviceKindVm::Gain => 1,
+        DeviceKindVm::Generic { suite_id, .. } => {
+            if suite_id.contains("gain") || suite_id.contains("utility") {
+                1
+            } else if vis_count >= 5
+                || suite_id.contains("synth")
+                || suite_id.contains("voice")
+                || suite_id.contains("chorus")
+                || suite_id.contains("reverb")
+                || suite_id.contains("drum")
+            {
+                3
+            } else if vis_count <= 2 {
+                1
+            } else {
+                2
+            }
+        }
+    }
+}
 pub const ID_MOD_ADD_BTN_BASE: WidgetId = WidgetId::named("dock.mod.add");
 pub const ID_MOD_CHIP_BASE: WidgetId = WidgetId::named("dock.mod.chip");
 pub const ID_MOD_MAP_BTN_BASE: WidgetId = WidgetId::named("dock.mod.map");
@@ -522,9 +573,12 @@ pub struct DockLayout {
     pub header: Rect,
     pub tab_bar: Rect,
     pub tab_rects: [Rect; 3],
+    pub beam_toggle_btn: Rect,
     pub mod_header_btn: Rect,
     pub collapsed_add_btn: Rect,
     pub body: Rect,
+    pub parallel_beam_lane: Option<Rect>,
+    pub parallel_beam_add_btn: Rect,
     pub cards: Vec<DeviceCardLayout>,
     pub chain_insert_slots: Vec<(usize, Rect)>,
     pub modular_graph: Option<crate::modular_graph::ModularGraphLayout>,
@@ -842,15 +896,10 @@ pub fn layout_dock_with_state(
             header,
             tab_bar,
             tab_rects,
-            mod_header_btn: Rect::ZERO,
-            collapsed_add_btn: Rect::ZERO,
             body,
-            cards: Vec::new(),
-            chain_insert_slots: Vec::new(),
-            modular_graph: None,
             mixer: Some(layout_mixer(body, vm)),
             mixer_toggles,
-            clip_editor: None,
+            ..DockLayout::default()
         };
     }
 
@@ -859,15 +908,9 @@ pub fn layout_dock_with_state(
             header,
             tab_bar,
             tab_rects,
-            mod_header_btn: Rect::ZERO,
-            collapsed_add_btn: Rect::ZERO,
             body,
-            cards: Vec::new(),
-            chain_insert_slots: Vec::new(),
-            modular_graph: None,
-            mixer: None,
-            mixer_toggles: [Rect::ZERO; 3],
             clip_editor: layout_clip_dock(body, vm),
+            ..DockLayout::default()
         };
     }
 
@@ -877,15 +920,9 @@ pub fn layout_dock_with_state(
                 header,
                 tab_bar,
                 tab_rects,
-                mod_header_btn: Rect::ZERO,
-                collapsed_add_btn: Rect::ZERO,
                 body,
-                cards: Vec::new(),
-                chain_insert_slots: Vec::new(),
                 modular_graph: Some(crate::modular_graph::layout_modular_graph(body, graph)),
-                mixer: None,
-                mixer_toggles: [Rect::ZERO; 3],
-                clip_editor: None,
+                ..DockLayout::default()
             };
         }
     }
@@ -895,8 +932,22 @@ pub fn layout_dock_with_state(
     } else {
         Rect::ZERO
     };
+    let beam_toggle_btn = if header.width >= 500.0 {
+        let right_x = if !mod_header_btn.is_empty() {
+            mod_header_btn.x - 6.0
+        } else {
+            header.right() - 10.0
+        };
+        Rect::new(right_x - 86.0, header.y + 6.0, 86.0, 22.0)
+    } else {
+        Rect::ZERO
+    };
 
-    let show_chain_slots = body.width >= 120.0 && body.height >= 40.0;
+    let multi_lane = body.height >= MULTI_LANE_BODY_MIN_H;
+    let lane1_h = body.height.min(GRID_LANE_H);
+    let lane1_cy = body.y + lane1_h * 0.5;
+
+    let show_chain_slots = body.width >= 120.0 && lane1_h >= 40.0;
     let between_step = if show_chain_slots { 18.0 } else { 8.0 };
     let trailing_reserve = if show_chain_slots && !vm.devices.is_empty() {
         24.0
@@ -905,57 +956,44 @@ pub fn layout_dock_with_state(
     };
     let between_count = vm.devices.len().saturating_sub(1);
     let avail = (body.width - between_step * between_count as f32 - trailing_reserve).max(0.0);
-    let raw_weights: Vec<f32> = vm
-        .devices
-        .iter()
-        .map(|d| {
-            let vis_count = displayed_param_ids(d).len();
-            if let Some(cont) = &d.container {
-                let max_stages = cont.layers.iter().map(|l| l.cells.len()).max().unwrap_or(1);
-                return 6.2 + max_stages.min(4) as f32 * 1.1;
-            }
-            let extra = match d.kind {
-                DeviceKindVm::Ladder24 => 0.8,
-                DeviceKindVm::ParallelRack => 2.0,
-                _ if vis_count <= 3 && vm.device_graph(d.id).is_some() => 0.7,
-                _ => 0.0,
-            };
-            (vis_count.clamp(2, 6) as f32) + if vis_count > 4 { 1.2 } else { 0.0 } + extra
-        })
-        .collect();
-    let total_w: f32 = raw_weights.iter().sum::<f32>().max(1.0);
+    let raw_cols: Vec<usize> = vm.devices.iter().map(device_grid_cols).collect();
+    let total_cols: usize = raw_cols.iter().sum::<usize>().max(1);
+    let unit_w = if (total_cols as f32 * GRID_CELL_W) > avail {
+        (avail / total_cols as f32).clamp(8.0, GRID_CELL_W)
+    } else {
+        GRID_CELL_W
+    };
+
     let mut x = body.x;
     let mut cards_out = Vec::with_capacity(vm.devices.len());
     let mut chain_insert_slots = Vec::new();
     if vm.devices.is_empty() && show_chain_slots {
         chain_insert_slots.push((
             0usize,
-            Rect::new(body.x + 8.0, body.center().y - 13.0, 26.0, 26.0),
+            Rect::new(body.x + 8.0, lane1_cy - 13.0, 26.0, 26.0),
         ));
     }
     for (idx, dev) in vm.devices.iter().enumerate() {
-        let share = avail * (raw_weights[idx] / total_w);
-        let w = if dev.container.is_some() {
-            share.min(480.0)
-        } else if vm.devices.len() <= 2 {
-            share.min(340.0)
-        } else {
-            share
-        };
+        let w = raw_cols[idx] as f32 * unit_w;
         let card_x = x.min(body.right());
         let card_w = w.min((body.right() - card_x).max(0.0));
-        let expanded = mod_state.is_expanded(dev.id) && body.height >= 150.0 && card_w >= 84.0;
+        let target_card_h = if dev.container.is_some() && multi_lane {
+            body.height
+        } else {
+            lane1_h
+        };
+        let expanded = mod_state.is_expanded(dev.id) && target_card_h >= 150.0 && card_w >= 84.0;
         let (mod_strip, card_r) = if expanded {
             let strip_r = Rect::new(card_x, body.y, card_w, MOD_STRIP_H);
             let cr = Rect::new(
                 card_x,
                 body.y + MOD_STRIP_H + 2.0,
                 card_w,
-                (body.height - MOD_STRIP_H - 2.0).max(0.0),
+                (target_card_h - MOD_STRIP_H - 2.0).max(0.0),
             );
             (Some(layout_mod_strip(dev.id, strip_r, mod_state)), cr)
         } else {
-            (None, Rect::new(card_x, body.y, card_w, body.height))
+            (None, Rect::new(card_x, body.y, card_w, target_card_h))
         };
         let bypass_dot = Rect::new(
             (card_r.x + 10.0).min(card_r.right()),
@@ -1044,7 +1082,8 @@ pub fn layout_dock_with_state(
                 (card_r.x + card_r.width * 0.58).max(min_px)
             };
             let pw = (right_lim - px).max(0.0);
-            if pw >= 22.0 {
+            let min_pw = if has_extra_btns { 34.0 } else { 22.0 };
+            if pw >= min_pw {
                 Rect::new(px, card_r.y + 5.0, pw, 22.0)
             } else {
                 Rect::ZERO
@@ -1097,10 +1136,11 @@ pub fn layout_dock_with_state(
             let rows_top = well_rect.y + 6.0;
             let rows_avail_h = (add_layer_btn.y - rows_top - 6.0).max(16.0);
             let vis_layers = cont.layers.len().clamp(1, 4);
-            let row_gap = 5.0;
+            let row_gap = if card_r.height >= 300.0 { 7.0 } else { 5.0 };
+            let max_row_h = if card_r.height >= 300.0 { 68.0 } else { 42.0 };
             let row_h = ((rows_avail_h - row_gap * vis_layers.saturating_sub(1) as f32)
                 / vis_layers as f32)
-                .clamp(22.0, 42.0);
+                .clamp(22.0, max_row_h);
             let mut cells = Vec::new();
             let mut add_stage_btns = Vec::new();
             for (li, layer) in cont.layers.iter().take(vis_layers).enumerate() {
@@ -1393,7 +1433,7 @@ pub fn layout_dock_with_state(
                 if slot_x + 14.0 <= body.right() + 0.01 {
                     chain_insert_slots.push((
                         idx + 1,
-                        Rect::new(slot_x, body.center().y - 13.0, 14.0, 26.0),
+                        Rect::new(slot_x, lane1_cy - 13.0, 14.0, 26.0),
                     ));
                 }
             } else {
@@ -1402,21 +1442,42 @@ pub fn layout_dock_with_state(
                 if slot_w >= 14.0 {
                     chain_insert_slots.push((
                         vm.devices.len(),
-                        Rect::new(slot_x, body.center().y - 13.0, slot_w, 26.0),
+                        Rect::new(slot_x, lane1_cy - 13.0, slot_w, 26.0),
                     ));
                 }
             }
         }
-        x += w + between_step;
+        x += card_w + between_step;
     }
+
+    let has_container_card = vm.devices.iter().any(|d| d.container.is_some());
+    let (parallel_beam_lane, parallel_beam_add_btn) =
+        if multi_lane && !has_container_card && body.width >= 240.0 {
+            let lane2_y = body.y + lane1_h + 10.0;
+            let lane2_h = (body.bottom() - lane2_y).max(60.0);
+            let lane2_r = Rect::new(body.x, lane2_y, body.width, lane2_h);
+            let add_w = 248.0_f32.min((lane2_r.width - 80.0).max(110.0));
+            let add_btn = Rect::new(
+                lane2_r.x + 62.0,
+                lane2_r.center().y - 15.0,
+                add_w,
+                30.0,
+            );
+            (Some(lane2_r), add_btn)
+        } else {
+            (None, Rect::ZERO)
+        };
 
     DockLayout {
         header,
         tab_bar,
         tab_rects,
+        beam_toggle_btn,
         mod_header_btn,
         collapsed_add_btn: Rect::ZERO,
         body,
+        parallel_beam_lane,
+        parallel_beam_add_btn,
         cards: cards_out,
         chain_insert_slots,
         modular_graph: None,
@@ -1453,11 +1514,29 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                 .cursor(CursorIcon::Pointer),
         );
     }
+    if !layout.beam_toggle_btn.is_empty() {
+        hits.add(
+            HitRegion::new(ID_DOCK_BEAM_TOGGLE, layout.beam_toggle_btn, Sense::CLICK)
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer),
+        );
+    }
     if !layout.mod_header_btn.is_empty() {
         hits.add(
             HitRegion::new(ID_MOD_DOCK_TOGGLE, layout.mod_header_btn, Sense::CLICK)
                 .layer(ZLayer::Base)
                 .cursor(CursorIcon::Pointer),
+        );
+    }
+    if !layout.parallel_beam_add_btn.is_empty() {
+        hits.add(
+            HitRegion::new(
+                ID_DOCK_ADD_PARALLEL_BEAM,
+                layout.parallel_beam_add_btn,
+                Sense::CLICK,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::Pointer),
         );
     }
     if let Some(mixer) = &layout.mixer {
@@ -2022,20 +2101,44 @@ pub fn paint_dock_full(
             pal.ink,
             ctx.cmds,
         );
-        let cnt = format!("{} 个设备", vm.devices.len());
+        let grid_mode_lbl = if layout.body.height >= MULTI_LANE_BODY_MIN_H {
+            format!("{} 个模块 · 2× 并行流", vm.devices.len())
+        } else {
+            format!("{} 个模块 · 固定网格", vm.devices.len())
+        };
         ctx.text.draw_label(
-            &cnt,
+            &grid_mode_lbl,
             &type_scale::SMALL_10_5,
             Rect::new(
                 dot_x + 16.0 + name_w,
                 layout.header.y,
-                90.0,
+                136.0,
                 layout.header.height,
             ),
             TextAlign::Start,
             pal.muted,
             ctx.cmds,
         );
+        if !layout.beam_toggle_btn.is_empty() {
+            let multi_active = layout.body.height >= MULTI_LANE_BODY_MIN_H;
+            let beam_lbl = if multi_active {
+                "⇕ 2× 并行流"
+            } else {
+                "⇕ 展开并行"
+            };
+            draw_pill_button(
+                ctx,
+                layout.beam_toggle_btn,
+                Some(beam_lbl),
+                None,
+                if multi_active {
+                    PillVariant::Tinted(track_color)
+                } else {
+                    PillVariant::Ghost
+                },
+                WidgetState::from_input(ID_DOCK_BEAM_TOGGLE, input).active(multi_active),
+            );
+        }
         if !layout.mod_header_btn.is_empty() {
             let sel_dev_id = vm
                 .selected_device()
@@ -2103,6 +2206,7 @@ pub fn paint_dock_full(
             overlay.as_deref_mut(),
         );
     } else {
+        paint_grid_rack_chassis(ctx, layout, track_color, input);
         for card in &layout.cards {
             if let Some(dev) = vm.devices.iter().find(|d| d.id == card.device_id) {
                 if let Some(strip) = &card.mod_strip {
@@ -2226,6 +2330,194 @@ pub fn paint_dock_full(
         }
     }
     ctx.cmds.push(Command::PopClip);
+}
+
+fn paint_grid_rack_chassis(
+    ctx: &mut PaintCtx<'_>,
+    layout: &DockLayout,
+    track_color: Color,
+    input: &InputState,
+) {
+    if layout.body.is_empty() {
+        return;
+    }
+    let pal = ctx.palette;
+    let lane1_h = layout.body.height.min(GRID_LANE_H);
+    let lane1_cy = layout.body.y + lane1_h * 0.5;
+    let cards_right = layout
+        .cards
+        .last()
+        .map_or(layout.body.x, |c| c.rect.right());
+    let open_start_x = layout
+        .chain_insert_slots
+        .last()
+        .map_or(cards_right, |(_, r)| r.right())
+        + 8.0;
+
+    let mut gx = layout.body.x + GRID_CELL_W;
+    while gx < layout.body.right() - 8.0 {
+        if gx >= open_start_x {
+            ctx.cmds.push(Command::Line {
+                from: Point::new(gx, layout.body.y + 4.0),
+                to: Point::new(gx, layout.body.y + lane1_h - 4.0),
+                width: 1.0,
+                color: pal.line.with_alpha(0.22),
+            });
+            ctx.cmds.push(Command::Circle {
+                center: Point::new(gx, lane1_cy),
+                radius: 1.5,
+                color: pal.muted.with_alpha(0.28),
+            });
+        }
+        gx += GRID_CELL_W;
+    }
+
+    for pair in layout.cards.windows(2) {
+        let x0 = pair[0].rect.right();
+        let x1 = pair[1].rect.x;
+        if x1 > x0 + 1.0 {
+            ctx.cmds.push(Command::Line {
+                from: Point::new(x0, lane1_cy),
+                to: Point::new(x1, lane1_cy),
+                width: 1.5,
+                color: track_color.with_alpha(0.38),
+            });
+        }
+    }
+
+    let Some(lane2_r) = layout.parallel_beam_lane else {
+        return;
+    };
+
+    ctx.cmds.push(Command::RoundedRect {
+        rect: lane2_r,
+        radii: [radius::CARD; 4],
+        fill: pal.well.with_alpha(0.34),
+        border_width: 1.0,
+        border_color: track_color.with_alpha(0.26),
+    });
+
+    let mut lgx = lane2_r.x + GRID_CELL_W;
+    while lgx < lane2_r.right() - 8.0 {
+        ctx.cmds.push(Command::Line {
+            from: Point::new(lgx, lane2_r.y + 5.0),
+            to: Point::new(lgx, lane2_r.bottom() - 5.0),
+            width: 1.0,
+            color: pal.line.with_alpha(0.18),
+        });
+        lgx += GRID_CELL_W;
+    }
+
+    let lane2_cy = lane2_r.center().y;
+    let split_x = (lane2_r.x + 8.0).min(lane2_r.right());
+    let sum_x = (lane2_r.right() - 10.0).max(split_x + 12.0);
+    let bus_col = track_color.with_alpha(0.52);
+
+    ctx.cmds.push(Command::Line {
+        from: Point::new(split_x, lane1_cy),
+        to: Point::new(split_x, lane2_cy),
+        width: 1.5,
+        color: bus_col,
+    });
+    ctx.cmds.push(Command::Line {
+        from: Point::new(split_x, lane2_cy),
+        to: Point::new((lane2_r.x + 15.0).min(sum_x), lane2_cy),
+        width: 1.5,
+        color: bus_col,
+    });
+    ctx.cmds.push(Command::Circle {
+        center: Point::new(split_x, lane1_cy),
+        radius: 2.6,
+        color: track_color.with_alpha(0.84),
+    });
+    ctx.cmds.push(Command::Circle {
+        center: Point::new(split_x, lane2_cy),
+        radius: 2.6,
+        color: track_color.with_alpha(0.84),
+    });
+
+    if sum_x > open_start_x + 4.0 {
+        ctx.cmds.push(Command::Line {
+            from: Point::new(open_start_x, lane1_cy),
+            to: Point::new(sum_x, lane1_cy),
+            width: 1.25,
+            color: track_color.with_alpha(0.24),
+        });
+    }
+    ctx.cmds.push(Command::Line {
+        from: Point::new(sum_x, lane2_cy),
+        to: Point::new(sum_x, lane1_cy),
+        width: 1.5,
+        color: track_color.with_alpha(0.42),
+    });
+    ctx.cmds.push(Command::Circle {
+        center: Point::new(sum_x, lane1_cy),
+        radius: 2.6,
+        color: track_color.with_alpha(0.76),
+    });
+    ctx.cmds.push(Command::Circle {
+        center: Point::new(sum_x, lane2_cy),
+        radius: 2.6,
+        color: track_color.with_alpha(0.76),
+    });
+
+    let badge_r = Rect::new(lane2_r.x + 16.0, lane2_cy - 10.0, 40.0, 20.0);
+    if badge_r.right() + 4.0 <= layout.parallel_beam_add_btn.x {
+        ctx.cmds.push(Command::RoundedRect {
+            rect: badge_r,
+            radii: [radius::CHIP; 4],
+            fill: track_color.with_alpha(0.16),
+            border_width: 0.75,
+            border_color: track_color.with_alpha(0.36),
+        });
+        ctx.text.draw_label(
+            "路线 B",
+            &type_scale::CAPTION_10,
+            badge_r,
+            TextAlign::Center,
+            pal.sub,
+            ctx.cmds,
+        );
+    }
+
+    if !layout.parallel_beam_add_btn.is_empty() {
+        let lbl = if layout.parallel_beam_add_btn.width >= 196.0 {
+            "并行插入模块 · 建立并行流"
+        } else {
+            "并行插入模块"
+        };
+        draw_pill_button(
+            ctx,
+            layout.parallel_beam_add_btn,
+            Some(lbl),
+            Some(Icon::Plus),
+            PillVariant::Tinted(track_color),
+            WidgetState::from_input(ID_DOCK_ADD_PARALLEL_BEAM, input),
+        );
+
+        let beam_x0 = layout.parallel_beam_add_btn.right() + 8.0;
+        if sum_x > beam_x0 + 6.0 {
+            ctx.cmds.push(Command::Line {
+                from: Point::new(beam_x0, lane2_cy),
+                to: Point::new(sum_x, lane2_cy),
+                width: 1.5,
+                color: track_color.with_alpha(0.32),
+            });
+        }
+        let hint_x = layout.parallel_beam_add_btn.right() + 16.0;
+        let hint_w = sum_x - 14.0 - hint_x;
+        if hint_w >= 210.0 && lane2_r.height >= 64.0 {
+            let hint_r = Rect::new(hint_x, lane2_cy - 20.0, hint_w, 16.0);
+            ctx.text.draw_label(
+                "固定 1×1 · 2×1 · 3×1 模块网格 · 并行信号汇入主线",
+                &type_scale::CAPTION_10,
+                hint_r,
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+        }
+    }
 }
 
 fn paint_card_mod_toggle(

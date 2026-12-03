@@ -13,6 +13,13 @@ pub const ID_ACTIONS_MENU_BG: WidgetId = WidgetId::named("actions_menu.bg");
 pub const ID_ACTION_TILE_BASE: WidgetId = WidgetId::named("actions_menu.tile");
 pub const ID_ACTION_PIN_BASE: WidgetId = WidgetId::named("actions_menu.pin");
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActionsMenuZone {
+    #[default]
+    Transport,
+    Arrange,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ActionTileDef {
     pub id: &'static str,
@@ -33,7 +40,9 @@ pub const ACTION_TILES: &[ActionTileDef] = &[
     ActionTileDef { id: "duplicate", section: "EDIT", label: "复制", icon: Icon::Duplicate },
     ActionTileDef { id: "consolidate", section: "EDIT", label: "合并", icon: Icon::Consolidate },
     ActionTileDef { id: "quantize", section: "EDIT", label: "量化", icon: Icon::Quantize },
-    ActionTileDef { id: "bounce", section: "EDIT", label: "并轨", icon: Icon::Bounce },
+    ActionTileDef { id: "reverse", section: "EDIT", label: "反转", icon: Icon::Reverse },
+    ActionTileDef { id: "normalize", section: "EDIT", label: "归一化", icon: Icon::Bounce },
+    ActionTileDef { id: "bounce", section: "EDIT", label: "并轨", icon: Icon::Export },
     ActionTileDef { id: "freeze", section: "PRODUCTION", label: "冻结轨道", icon: Icon::Layers },
     ActionTileDef { id: "capture_midi", section: "PRODUCTION", label: "捕获 MIDI", icon: Icon::TrackMidi },
     ActionTileDef { id: "metronome", section: "PRODUCTION", label: "节拍器", icon: Icon::Metronome },
@@ -45,11 +54,14 @@ pub const ACTION_TILES: &[ActionTileDef] = &[
     ActionTileDef { id: "settings", section: "VIEW", label: "设置中心", icon: Icon::Gear },
 ];
 
-const SECTIONS: &[(&str, &str)] = &[
-    ("TOOLS", "工具 TOOLS"),
-    ("EDIT", "编辑 EDIT"),
-    ("PRODUCTION", "制作 PRODUCTION"),
-    ("VIEW", "视图 VIEW"),
+const TRANSPORT_SECTIONS: &[(&str, &str)] = &[
+    ("PRODUCTION", "全局与制作"),
+    ("VIEW", "工作区面板"),
+];
+
+const ARRANGE_SECTIONS: &[(&str, &str)] = &[
+    ("TOOLS", "编排工具"),
+    ("EDIT", "片段与区间快捷动作"),
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -64,41 +76,54 @@ pub struct ActionTileLayout {
 pub struct ActionsMenuLayout {
     pub rect: Rect,
     pub anchor: Rect,
+    pub zone: ActionsMenuZone,
     pub header_rect: Rect,
     pub sections: Vec<(&'static str, Rect)>,
     pub tiles: Vec<ActionTileLayout>,
 }
 
 pub fn layout_actions_menu(anchor: Rect, viewport: Rect) -> ActionsMenuLayout {
+    layout_actions_menu_for_zone(anchor, viewport, ActionsMenuZone::Transport)
+}
+
+pub fn layout_actions_menu_for_zone(
+    anchor: Rect,
+    viewport: Rect,
+    zone: ActionsMenuZone,
+) -> ActionsMenuLayout {
+    let active_sections = match zone {
+        ActionsMenuZone::Transport => TRANSPORT_SECTIONS,
+        ActionsMenuZone::Arrange => ARRANGE_SECTIONS,
+    };
     let cols = 4usize;
-    let pad = 14.0;
-    let gap = 8.0;
-    let tile_w = 98.0;
-    let tile_h = 52.0;
-    let header_h = 34.0;
-    let sec_h = 18.0;
+    let pad = 12.0;
+    let gap = 7.0;
+    let tile_w = 92.0;
+    let tile_h = 48.0;
+    let header_h = 30.0;
+    let sec_h = 16.0;
 
     let mut content_h = pad + header_h + 6.0;
-    for &(sec_key, _) in SECTIONS {
+    for &(sec_key, _) in active_sections {
         let count = ACTION_TILES.iter().filter(|t| t.section == sec_key).count();
         let rows = count.div_ceil(cols);
-        content_h += sec_h + 4.0 + rows as f32 * tile_h + rows.saturating_sub(1) as f32 * gap + 10.0;
+        content_h += sec_h + 4.0 + rows as f32 * tile_h + rows.saturating_sub(1) as f32 * gap + 8.0;
     }
     content_h += 4.0;
 
     let menu_w = (pad * 2.0 + cols as f32 * tile_w + (cols - 1) as f32 * gap)
         .min((viewport.width - 16.0).max(260.0));
-    let menu_h = content_h.min((viewport.height - 24.0).max(240.0));
+    let menu_h = content_h.min((viewport.height - 24.0).max(180.0));
     let placed = place_popover(anchor, (menu_w, menu_h), viewport, Side::Below, 6.0, 8.0);
     let rect = placed.rect;
-    let header_rect = Rect::new(rect.x + pad, rect.y + 10.0, (rect.width - pad * 2.0).max(0.0), header_h);
+    let header_rect = Rect::new(rect.x + pad, rect.y + 8.0, (rect.width - pad * 2.0).max(0.0), header_h);
 
     let eff_tile_w = ((rect.width - pad * 2.0 - (cols - 1) as f32 * gap) / cols as f32).max(52.0);
     let mut y = header_rect.bottom() + 6.0;
-    let mut sections = Vec::with_capacity(SECTIONS.len());
+    let mut sections = Vec::with_capacity(active_sections.len());
     let mut tiles = Vec::with_capacity(ACTION_TILES.len());
 
-    for &(sec_key, sec_title) in SECTIONS {
+    for &(sec_key, sec_title) in active_sections {
         if y + sec_h > rect.bottom() - 8.0 {
             break;
         }
@@ -132,12 +157,13 @@ pub fn layout_actions_menu(anchor: Rect, viewport: Rect) -> ActionsMenuLayout {
         if col > 0 {
             y += tile_h + gap;
         }
-        y += 6.0;
+        y += 5.0;
     }
 
     ActionsMenuLayout {
         rect,
         anchor,
+        zone,
         header_rect,
         sections,
         tiles,
@@ -206,21 +232,25 @@ pub fn paint_actions_menu(
         ctx.cmds,
     );
 
+    let (hdr_title, hdr_sub) = match layout.zone {
+        ActionsMenuZone::Transport => ("顶栏定制", "点击执行 · 图钉固定顶栏"),
+        ActionsMenuZone::Arrange => ("编排快捷栏", "点击执行 · 图钉定制快捷栏"),
+    };
     ctx.text.draw_label(
-        "Actions",
-        &type_scale::TITLE_15.with_size(18.0),
-        Rect::new(layout.header_rect.x, layout.header_rect.y, 120.0, layout.header_rect.height),
+        hdr_title,
+        &type_scale::LABEL_13.with_weight(600).with_size(14.0),
+        Rect::new(layout.header_rect.x, layout.header_rect.y, 110.0, layout.header_rect.height),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
     );
     ctx.text.draw_label(
-        "点击执行 · 点亮图钉固定到顶栏",
+        hdr_sub,
         &type_scale::SMALL_10_5,
         Rect::new(
-            layout.header_rect.x + 124.0,
+            layout.header_rect.x + 114.0,
             layout.header_rect.y,
-            (layout.header_rect.width - 124.0).max(0.0),
+            (layout.header_rect.width - 118.0).max(0.0),
             layout.header_rect.height,
         ),
         TextAlign::End,

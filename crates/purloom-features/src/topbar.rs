@@ -106,6 +106,29 @@ pub fn is_selected_track_frozen(vm: &StudioViewModel) -> bool {
 
 pub const MAX_TOPBAR_PINNED: usize = 6;
 
+pub fn is_topbar_pin_domain(action_id: &str) -> bool {
+    matches!(
+        action_id,
+        "freeze"
+            | "capture_midi"
+            | "metronome"
+            | "loop"
+            | "mixer"
+            | "browser"
+            | "theme"
+            | "settings"
+    )
+}
+
+pub fn topbar_pinned_actions(ws: &Workspace) -> Vec<&str> {
+    ws.pinned_actions
+        .iter()
+        .map(String::as_str)
+        .filter(|id| is_topbar_pin_domain(id))
+        .take(MAX_TOPBAR_PINNED)
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TopBarLayout {
     pub bar: Rect,
@@ -645,8 +668,9 @@ pub fn paint_topbar_with_auto_mode(
     );
 
     if layout.pinned_count > 0 {
+        let top_pins = topbar_pinned_actions(ws);
         for (idx, r) in layout.pinned_slots.iter().take(layout.pinned_count).enumerate() {
-            let Some(action_id) = ws.pinned_actions.get(idx) else {
+            let Some(&action_id) = top_pins.get(idx) else {
                 break;
             };
             let (icon, active) = pinned_action_icon_and_active(action_id, vm, ws);
@@ -655,7 +679,11 @@ pub fn paint_topbar_with_auto_mode(
                 *r,
                 None,
                 Some(icon),
-                PillVariant::Neutral,
+                if active {
+                    PillVariant::Neutral
+                } else {
+                    PillVariant::Ghost
+                },
                 WidgetState::from_input(ID_TOPBAR_PINNED_BASE.child(idx as u64), input)
                     .active(active),
             );
@@ -870,7 +898,7 @@ pub fn paint_topbar_with_auto_mode(
         WidgetState::from_input(ID_AUTOMATION, input).active(auto_armed),
     );
     let mode_variant = match auto_mode {
-        TopBarAutoMode::Read => PillVariant::Neutral,
+        TopBarAutoMode::Read => PillVariant::Ghost,
         TopBarAutoMode::Touch => PillVariant::Tinted(pal.playhead),
         TopBarAutoMode::Latch => PillVariant::Neutral,
         TopBarAutoMode::Write => PillVariant::Tinted(pal.record),
@@ -889,8 +917,12 @@ pub fn paint_topbar_with_auto_mode(
         layout.groove,
         Some(&groove_label),
         None,
-        PillVariant::Neutral,
-        WidgetState::from_input(ID_GROOVE, input),
+        if vm.groove_pct > 0 {
+            PillVariant::Neutral
+        } else {
+            PillVariant::Ghost
+        },
+        WidgetState::from_input(ID_GROOVE, input).active(vm.groove_pct > 0),
     );
 
     draw_compact_master_peak(ctx, layout.master_meter, vm);
@@ -912,7 +944,7 @@ pub fn paint_topbar_with_auto_mode(
         layout.actions_btn,
         None,
         Some(Icon::Grid),
-        PillVariant::Neutral,
+        PillVariant::Ghost,
         WidgetState::from_input(ID_TOPBAR_ACTIONS, input),
     );
     draw_pill_button(
@@ -920,7 +952,7 @@ pub fn paint_topbar_with_auto_mode(
         layout.command_bar_btn,
         Some("⌘K"),
         Some(Icon::Search),
-        PillVariant::Neutral,
+        PillVariant::Ghost,
         WidgetState::from_input(ID_TOPBAR_COMMAND_BAR, input),
     );
     draw_pill_button(

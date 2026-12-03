@@ -125,11 +125,11 @@ pub fn draw_pill_button(
                 )
             } else {
                 (
-                    pal.raised.mix(pal.sheet_2, 0.24),
-                    pal.line.with_alpha(0.70),
-                    0.75,
+                    pal.sheet_2.with_alpha(0.68),
+                    pal.line.with_alpha(0.38),
+                    0.65,
                     pal.sub,
-                    true,
+                    false,
                 )
             }
         }

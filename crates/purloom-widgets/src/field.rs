@@ -32,21 +32,35 @@ pub fn draw_scrub_field(
     }
     let pal = ctx.palette;
     let r = radius::CONTROL;
-    draw_well_crafted(rect, r, None, pal, ctx.craft, ctx.cmds);
+    let active_focus = (state.pressed || state.focused) && !state.disabled;
+    let active_hover = state.hovered && !state.disabled;
+    if subtitle.is_some() || active_focus {
+        draw_well_crafted(rect, r, None, pal, ctx.craft, ctx.cmds);
+    } else {
+        let fill = if active_hover {
+            pal.well.with_alpha(0.62)
+        } else {
+            pal.sheet_2.with_alpha(0.55)
+        };
+        ctx.cmds.push(Command::RoundedRect {
+            rect,
+            radii: [r; 4],
+            fill,
+            border_width: if active_hover { 0.75 } else { 0.0 },
+            border_color: if active_hover {
+                pal.line.with_alpha(0.65)
+            } else {
+                Color::TRANSPARENT
+            },
+        });
+    }
 
-    if (state.pressed || state.focused) && !state.disabled {
+    if active_focus {
         ctx.cmds.push(Command::Outline {
             rect,
             radius: r,
             width: 1.5,
             color: pal.select,
-        });
-    } else if state.hovered && !state.disabled {
-        ctx.cmds.push(Command::Outline {
-            rect,
-            radius: r,
-            width: 1.0,
-            color: pal.line_strong,
         });
     }
 
@@ -89,13 +103,13 @@ pub fn draw_select_chip(ctx: &mut PaintCtx<'_>, rect: Rect, value: &str, state: 
     let draw_r = press_rect(rect, pressed);
     let alpha_mul = if state.disabled { 0.45 } else { 1.0 };
     let fill = if state.disabled {
-        pal.raised.mix(pal.sheet_2, 0.28)
+        pal.sheet_2.with_alpha(0.45)
     } else if pressed {
         pal.sheet_3
     } else if hovered || state.active {
         pal.raised
     } else {
-        pal.raised.mix(pal.sheet_2, 0.28)
+        pal.sheet_2.with_alpha(0.66)
     };
     if state.disabled {
         ctx.cmds.push(Command::RoundedRect {
@@ -106,12 +120,21 @@ pub fn draw_select_chip(ctx: &mut PaintCtx<'_>, rect: Rect, value: &str, state: 
             border_color: Color::TRANSPARENT,
         });
     } else {
-        let bd = if state.active || state.hovered {
-            pal.line_strong.with_alpha(0.85)
+        let bd = if state.active || hovered {
+            pal.line_strong.with_alpha(0.80)
         } else {
-            pal.line.with_alpha(0.70)
+            pal.line.with_alpha(0.36)
         };
-        emit_e1_box(ctx, draw_r, r, fill, bd, 0.75, pressed, !pressed);
+        emit_e1_box(
+            ctx,
+            draw_r,
+            r,
+            fill,
+            bd,
+            0.65,
+            pressed,
+            (state.active || hovered) && !pressed,
+        );
     }
     if state.focused && !state.disabled {
         ctx.cmds.push(Command::Outline {

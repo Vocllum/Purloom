@@ -266,15 +266,13 @@ pub fn draw_track_msr(ctx: &mut PaintCtx<'_>, rect: Rect, state: TrackMsrState) 
 
     let sr = Rect::new(x, y, size, size);
     out.solo = sr;
-    let solo_active_bg = Color::rgb(0x2A, 0x82, 0xBA);
-    let solo_active_fg = Color::rgb(0xFA, 0xFC, 0xFF);
     draw_msr_letter(
         ctx,
         sr,
         "S",
         state.solo,
-        solo_active_bg,
-        solo_active_fg,
+        pal.playhead,
+        pal.on_primary,
         state.hovered == Some(MsrSlot::Solo),
         state.pressed == Some(MsrSlot::Solo),
     );
@@ -283,13 +281,14 @@ pub fn draw_track_msr(ctx: &mut PaintCtx<'_>, rect: Rect, state: TrackMsrState) 
     let ar = Rect::new(x, y, size, size);
     out.arm = ar;
     let arm_pressed = state.pressed == Some(MsrSlot::Arm);
+    let arm_hovered = state.hovered == Some(MsrSlot::Arm);
     let dr = press_rect(ar, arm_pressed);
     let bg = if state.arm {
         pal.record
-    } else if state.hovered == Some(MsrSlot::Arm) || arm_pressed {
+    } else if arm_hovered || arm_pressed {
         pal.raised
     } else {
-        pal.raised.mix(pal.sheet_2, 0.35)
+        pal.sheet_2.with_alpha(0.58)
     };
     emit_e1_box(
         ctx,
@@ -298,12 +297,14 @@ pub fn draw_track_msr(ctx: &mut PaintCtx<'_>, rect: Rect, state: TrackMsrState) 
         bg,
         if state.arm {
             pal.record
+        } else if arm_hovered || arm_pressed {
+            pal.line_strong
         } else {
-            pal.line.with_alpha(0.75)
+            pal.line.with_alpha(0.32)
         },
-        0.75,
+        0.65,
         arm_pressed,
-        !arm_pressed,
+        (state.arm || arm_hovered) && !arm_pressed,
     );
     ctx.cmds.push(Command::Circle {
         center: dr.center(),
@@ -336,7 +337,7 @@ fn draw_msr_letter(
     } else if hovered || pressed {
         (pal.raised, pal.line_strong, pal.ink)
     } else {
-        (pal.raised.mix(pal.sheet_2, 0.35), pal.line.with_alpha(0.75), pal.sub)
+        (pal.sheet_2.with_alpha(0.58), pal.line.with_alpha(0.32), pal.muted)
     };
     emit_e1_box(
         ctx,
@@ -344,9 +345,9 @@ fn draw_msr_letter(
         radius::CONTROL,
         bg,
         bd,
-        0.75,
+        0.65,
         pressed,
-        !pressed,
+        (active || hovered) && !pressed,
     );
     ctx.text.draw_label(
         letter,
