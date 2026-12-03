@@ -149,6 +149,7 @@ pub(crate) fn paint_rows_and_clips(
     layout: &ArrangerLayout,
     vm: &StudioViewModel,
     input: &InputState,
+    dark_scenic_timeline: bool,
 ) {
     let pal = ctx.palette;
     ctx.cmds.push(Command::PushClip(layout.body_rect));
@@ -160,15 +161,18 @@ pub(crate) fn paint_rows_and_clips(
         if bx < layout.timeline_rect.x || bx > layout.timeline_rect.right() {
             continue;
         }
+        let grid_col = if dark_scenic_timeline {
+            Color::rgb(0xCC, 0xF2, 0xF7).with_alpha(if b % 4 == 0 { 0.22 } else { 0.09 })
+        } else if b % 4 == 0 {
+            pal.line
+        } else {
+            pal.line.with_alpha(0.45)
+        };
         ctx.cmds.push(Command::Line {
             from: Point::new(bx, layout.timeline_rect.y),
             to: Point::new(bx, layout.timeline_rect.bottom()),
             width: 1.0,
-            color: if b % 4 == 0 {
-                pal.line
-            } else {
-                pal.line.with_alpha(0.45)
-            },
+            color: grid_col,
         });
     }
 
@@ -182,14 +186,22 @@ pub(crate) fn paint_rows_and_clips(
         };
         let tcol = tr.custom_color.unwrap_or_else(|| tr.hue.color(ctx.theme));
         if row.is_auto_lane {
-            paint_auto_lane(ctx, row, tr, tcol, &layout.viewport, body_vp);
+            paint_auto_lane(
+                ctx,
+                row,
+                tr,
+                tcol,
+                &layout.viewport,
+                body_vp,
+                dark_scenic_timeline,
+            );
             continue;
         }
         let selected = vm.selected_track_id == tr.id;
         let hdr_fill = if tr.kind == TrackKindVm::Group {
             pal.sheet_2
         } else if selected {
-            pal.select.with_alpha(0.10)
+            pal.sheet.mix(pal.select, 0.10)
         } else {
             pal.sheet
         };
@@ -272,10 +284,16 @@ pub(crate) fn paint_rows_and_clips(
                     input.is_pressed(ID_SOLO_BASE.child(tr.id)),
                 );
             }
+            let (group_wash, group_bar) = if dark_scenic_timeline {
+                let lit = tcol.mix(Color::rgb(0xE8, 0xFA, 0xFC), 0.35);
+                (lit.with_alpha(0.10), lit.with_alpha(0.36))
+            } else {
+                (tcol.with_alpha(0.06), tcol.with_alpha(0.24))
+            };
             ctx.cmds.push(Command::Rect {
                 rect: row.lane,
                 radius: 0.0,
-                color: tcol.with_alpha(0.06),
+                color: group_wash,
             });
             ctx.cmds.push(Command::Rect {
                 rect: Rect::new(
@@ -285,7 +303,7 @@ pub(crate) fn paint_rows_and_clips(
                     6.0,
                 ),
                 radius: 2.0,
-                color: tcol.with_alpha(0.24),
+                color: group_bar,
             });
         } else {
             let ic = if tr.kind == TrackKindVm::Midi {
@@ -416,16 +434,35 @@ pub(crate) fn paint_rows_and_clips(
                 ctx.cmds.push(Command::Rect {
                     rect: row.lane,
                     radius: 0.0,
-                    color: pal.select.with_alpha(0.04),
+                    color: if dark_scenic_timeline {
+                        Color::rgb(0x88, 0xE6, 0xF5).with_alpha(0.07)
+                    } else {
+                        pal.select.with_alpha(0.04)
+                    },
                 });
             }
         }
-        ctx.cmds.push(Command::Line {
-            from: Point::new(row.header.x, row.header.bottom() - 0.5),
-            to: Point::new(row.lane.right(), row.lane.bottom() - 0.5),
-            width: 1.0,
-            color: pal.line,
-        });
+        if dark_scenic_timeline {
+            ctx.cmds.push(Command::Line {
+                from: Point::new(row.header.x, row.header.bottom() - 0.5),
+                to: Point::new(row.header.right(), row.header.bottom() - 0.5),
+                width: 1.0,
+                color: pal.line,
+            });
+            ctx.cmds.push(Command::Line {
+                from: Point::new(row.lane.x, row.lane.bottom() - 0.5),
+                to: Point::new(row.lane.right(), row.lane.bottom() - 0.5),
+                width: 1.0,
+                color: Color::rgb(0xCC, 0xF2, 0xF7).with_alpha(0.14),
+            });
+        } else {
+            ctx.cmds.push(Command::Line {
+                from: Point::new(row.header.x, row.header.bottom() - 0.5),
+                to: Point::new(row.lane.right(), row.lane.bottom() - 0.5),
+                width: 1.0,
+                color: pal.line,
+            });
+        }
     }
 
     ctx.cmds.push(Command::Line {
@@ -689,8 +726,14 @@ fn paint_auto_lane(
     tcol: Color,
     vp: &CanvasViewport,
     body_vp: Rect,
+    dark_scenic_timeline: bool,
 ) {
     let pal = ctx.palette;
+    let auto_col = if dark_scenic_timeline {
+        tcol.mix(Color::rgb(0xEC, 0xFC, 0xFE), 0.38)
+    } else {
+        tcol
+    };
     ctx.cmds.push(Command::Rect {
         rect: row.header,
         radius: 0.0,
@@ -744,7 +787,7 @@ fn paint_auto_lane(
     ctx.cmds.push(Command::Rect {
         rect: row.lane,
         radius: 0.0,
-        color: tcol.with_alpha(0.05),
+        color: auto_col.with_alpha(if dark_scenic_timeline { 0.08 } else { 0.05 }),
     });
     if tr.auto_points.len() >= 2 {
         let mut stroke_p = PathData::new();
@@ -773,10 +816,10 @@ fn paint_auto_lane(
         }
         ctx.cmds.push(Command::Path {
             path: Arc::new(fill_p),
-            fill: Some(tcol.with_alpha(0.11)),
+            fill: Some(auto_col.with_alpha(if dark_scenic_timeline { 0.16 } else { 0.11 })),
             stroke: None,
         });
-        let mut st = StrokeStyle::new(1.5, tcol);
+        let mut st = StrokeStyle::new(1.5, auto_col);
         st.cap = LineCapStyle::Round;
         st.join = LineJoinStyle::Round;
         ctx.cmds.push(Command::Path {
@@ -796,16 +839,31 @@ fn paint_auto_lane(
                 start: 0.0,
                 sweep: std::f32::consts::TAU,
                 width: 1.5,
-                color: tcol,
+                color: auto_col,
             });
         }
     }
-    ctx.cmds.push(Command::Line {
-        from: Point::new(row.header.x, row.header.bottom() - 0.5),
-        to: Point::new(row.lane.right(), row.lane.bottom() - 0.5),
-        width: 1.0,
-        color: pal.line,
-    });
+    if dark_scenic_timeline {
+        ctx.cmds.push(Command::Line {
+            from: Point::new(row.header.x, row.header.bottom() - 0.5),
+            to: Point::new(row.header.right(), row.header.bottom() - 0.5),
+            width: 1.0,
+            color: pal.line,
+        });
+        ctx.cmds.push(Command::Line {
+            from: Point::new(row.lane.x, row.lane.bottom() - 0.5),
+            to: Point::new(row.lane.right(), row.lane.bottom() - 0.5),
+            width: 1.0,
+            color: Color::rgb(0xCC, 0xF2, 0xF7).with_alpha(0.14),
+        });
+    } else {
+        ctx.cmds.push(Command::Line {
+            from: Point::new(row.header.x, row.header.bottom() - 0.5),
+            to: Point::new(row.lane.right(), row.lane.bottom() - 0.5),
+            width: 1.0,
+            color: pal.line,
+        });
+    }
 }
 
 pub(crate) fn paint_master_and_minimap(
@@ -1111,7 +1169,7 @@ mod tests {
         let mut te = TextEngine::bundled_only();
         let mut cmds = Vec::new();
         let mut ctx = PaintCtx::with_palette(theme, &pal, &craft, &mut te, &mut cmds);
-        paint_rows_and_clips(&mut ctx, &layout, &vm, &input);
+        paint_rows_and_clips(&mut ctx, &layout, &vm, &input, false);
         assert!(!cmds.is_empty());
     }
 }

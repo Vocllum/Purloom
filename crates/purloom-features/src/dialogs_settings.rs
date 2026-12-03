@@ -2336,7 +2336,27 @@ fn paint_theme_preview_card(ctx: &mut PaintCtx<'_>, cr: Rect, spec: &ThemePrevie
     let arr_r = Rect::new(main_x, workspace_top, main_w, arr_h);
     let dev_r = Rect::new(main_x, arr_r.bottom() + v_gap, main_w, dev_h);
 
-    draw_sheet(arr_r, 4.0, Some(theme_pal.canvas), theme_pal, theme_craft, ctx.cmds);
+    let scenic_card = matches!(theme_craft.backdrop_variant, Some(3 | 4)) || backdrop_img.is_some();
+    if scenic_card {
+        let is_ocean = theme_craft.backdrop_variant == Some(3);
+        ctx.cmds.push(Command::RoundedRect {
+            rect: arr_r,
+            radii: [4.0; 4],
+            fill: if is_ocean {
+                Color::rgba(0x0A, 0x38, 0x46, 0x16)
+            } else {
+                theme_pal.canvas.with_alpha(0.24)
+            },
+            border_width: 0.75,
+            border_color: if is_ocean {
+                Color::rgba(0xD8, 0xF5, 0xF8, 0x52)
+            } else {
+                theme_pal.line.with_alpha(0.65)
+            },
+        });
+    } else {
+        draw_sheet(arr_r, 4.0, Some(theme_pal.canvas), theme_pal, theme_craft, ctx.cmds);
+    }
     let lane_pad = 3.0;
     let lane_h = ((arr_r.height - lane_pad * 3.0) * 0.5).max(8.0);
     let clip1_w = ((arr_r.width - lane_pad * 3.0) * 0.56).max(20.0);
@@ -2366,13 +2386,16 @@ fn paint_theme_preview_card(ctx: &mut PaintCtx<'_>, cr: Rect, spec: &ThemePrevie
         draw_clip(&mut mini_ctx, clip2_r, &midi_spec);
     }
 
-    // Playhead marker
     let ph_x = arr_r.x + arr_r.width * 0.48;
     ctx.cmds.push(Command::Line {
         from: Point::new(ph_x, arr_r.y + 2.0),
         to: Point::new(ph_x, arr_r.bottom() - 2.0),
         width: 1.5,
-        color: theme_pal.playhead,
+        color: if theme_craft.backdrop_variant == Some(3) {
+            Color::rgb(0xF6, 0xD5, 0x6E)
+        } else {
+            theme_pal.playhead
+        },
     });
 
     // Bottom miniature device dock with real craft-rendered knobs & well scope

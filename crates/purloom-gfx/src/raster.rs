@@ -1726,14 +1726,19 @@ impl Painter {
                 let depth_t = ((v * 0.82 + edge_v * 0.35 - 0.18) / (0.96 - 0.18)).clamp(0.0, 1.0);
                 let depth_smooth = depth_t * depth_t * (3.0 - 2.0 * depth_t);
 
-                // pelagic #0D4A59 -> abyss #061E29 -> lagoon #1D7D87
-                let mut r = 0.051 + (0.024 - 0.051) * depth_smooth;
-                let mut g = 0.290 + (0.118 - 0.290) * depth_smooth;
-                let mut b = 0.349 + (0.161 - 0.349) * depth_smooth;
+                let mut r = 0.051 + (0.020 - 0.051) * depth_smooth;
+                let mut g = 0.314 + (0.106 - 0.314) * depth_smooth;
+                let mut b = 0.384 + (0.157 - 0.384) * depth_smooth;
                 let l_mix = sun_cone * 0.85;
-                r += (0.114 - r) * l_mix;
-                g += (0.490 - g) * l_mix;
-                b += (0.529 - b) * l_mix;
+                r += (0.118 - r) * l_mix;
+                g += (0.573 - g) * l_mix;
+                b += (0.612 - b) * l_mix;
+
+                let ray_coord = (u * aspect * 1.15 - v * 0.48) * 9.5 + (v * 3.2 - phase * 0.3).sin() * 0.6;
+                let ray_band = (0.5 + 0.5 * ray_coord.sin()).powi(3) * (-v * 1.55).exp() * (0.35 + 0.65 * sun_cone);
+                r += 0.10 * ray_band * 0.24;
+                g += 0.34 * ray_band * 0.24;
+                b += 0.36 * ray_band * 0.24;
 
                 let wx = u * aspect * 5.8;
                 let wy = v * 5.8;
@@ -1741,9 +1746,9 @@ impl Painter {
                 let w2 = (wx * 1.45 + wy * 0.68 - phase * 0.85 + 1.2).sin();
                 let swell = ((w1 * 0.62 + w2 * 0.38) * 0.5 + 0.5).clamp(0.0, 1.0);
                 let scatter = swell.powf(1.8) * (0.45 + 0.55 * (1.0 - v)) * 0.32;
-                r += (0.157 - r) * scatter;
-                g += (0.651 - g) * scatter;
-                b += (0.659 - b) * scatter;
+                r += (0.173 - r) * scatter;
+                g += (0.725 - g) * scatter;
+                b += (0.722 - b) * scatter;
 
                 let p1x = wx * 1.15 + phase * 0.35;
                 let p1y = wy * 1.15 - phase * 0.22;
@@ -1751,10 +1756,10 @@ impl Painter {
                     + (p1y * 1.44 - (p1x * 1.18 - phase * 0.55).sin()).cos();
                 let f1 = (1.0 - (c1.abs() * 0.55).clamp(0.0, 1.0)).powi(6);
                 let caustic_raw = f1 * (-v * 1.25).exp() * (0.38 + 0.62 * sun_cone);
-                let caustic = (caustic_raw / (1.0 + caustic_raw * 0.9)) * 0.34;
-                r = (r + 0.867 * caustic * (0.94 - r * 0.45)).clamp(0.0, 0.95);
-                g = (g + 0.969 * caustic * (0.94 - g * 0.45)).clamp(0.0, 0.95);
-                b = (b + 0.973 * caustic * (0.94 - b * 0.45)).clamp(0.0, 0.95);
+                let caustic = (caustic_raw / (1.0 + caustic_raw * 0.9)) * 0.44;
+                r = (r + 0.910 * caustic * (0.94 - r * 0.45)).clamp(0.0, 0.95);
+                g = (g + 0.988 * caustic * (0.94 - g * 0.45)).clamp(0.0, 0.95);
+                b = (b + 0.984 * caustic * (0.94 - b * 0.45)).clamp(0.0, 0.95);
 
                 if let Some(c) = PremultipliedColorU8::from_rgba(
                     (r * 255.0).round() as u8,
@@ -1780,7 +1785,7 @@ impl Painter {
         if !positive(rect.width) || !positive(rect.height) || base_sand.a <= 0.001 {
             return;
         }
-        let blended = base_sand.mix(track_color, 0.28).with_alpha(base_sand.a);
+        let blended = base_sand.mix(track_color, 0.17).with_alpha(base_sand.a);
         let top_col = blended.mix(Color::rgb(0xFF, 0xFB, 0xEE), 0.14);
         let bot_col = blended.mix(Color::rgb(0xB8, 0x9F, 0x72), 0.08);
         let path = rounded_rect_per_corner(rect, radii);

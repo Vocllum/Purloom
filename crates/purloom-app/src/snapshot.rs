@@ -527,20 +527,23 @@ fn write_v2_snapshot(
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let tmp = std::env::temp_dir().join(format!(
+        let tmp_root = std::env::temp_dir().join(format!(
             "purloom-ref-snap-{}-{stamp}",
             std::process::id()
         ));
-        let mut studio =
-            crate::studio::Studio::create_reference(tmp.clone(), crate::studio::Services::headless())
-                .map_err(|e| DemoError::Workbench(e.to_string()))?;
-        owned_temp_dir = Some(tmp.clone());
+        let proj_dir = tmp_root.join("Solstice Drift");
+        let mut studio = crate::studio::Studio::create_reference(
+            proj_dir.clone(),
+            crate::studio::Services::headless(),
+        )
+        .map_err(|e| DemoError::Workbench(e.to_string()))?;
+        owned_temp_dir = Some(tmp_root);
         if let Some(tid) = find_track_id(studio.project(), "Keys")
             .or_else(|| find_track_id(studio.project(), "Lead"))
         {
             studio.select_v2_track(tid);
         }
-        prime_real_project_metering(&mut studio, &tmp);
+        prime_real_project_metering(&mut studio, &proj_dir);
         studio.start_waveforms();
         studio.wait_waveforms();
         let _ = studio.poll(0.0);

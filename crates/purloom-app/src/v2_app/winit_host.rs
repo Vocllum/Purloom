@@ -716,15 +716,16 @@ pub(crate) fn run_v2_window(args: &WindowArgs) -> Result<u32, String> {
             None,
         ),
         None => {
-            let dir = create_session_dir("reference")?;
-            let studio = match Studio::create_reference(dir.clone(), services) {
+            let root_dir = create_session_dir("reference")?;
+            let proj_dir = root_dir.join("Solstice Drift");
+            let studio = match Studio::create_reference(proj_dir, services) {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = std::fs::remove_dir_all(&dir);
+                    let _ = std::fs::remove_dir_all(&root_dir);
                     return Err(e.to_string());
                 }
             };
-            (studio, Some(dir))
+            (studio, Some(root_dir))
         }
     };
     let mut app = V2App::new(studio, owned_starter_dir, args, wake);

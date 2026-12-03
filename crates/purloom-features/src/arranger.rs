@@ -5,10 +5,10 @@ mod chrome;
 #[path = "arranger_lanes.rs"]
 mod lanes;
 
-use purloom_gfx::{Command, Rect};
+use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
-    radius, CanvasViewport, CursorIcon, HitRegion, HitStack, InputState, Sense, WidgetId,
-    Workspace, ZLayer, SMALL_TARGET_SLOP,
+    radius, CanvasViewport, CursorIcon, Elevation, HitRegion, HitStack, InputState, Palette, Sense,
+    ShadowKind, ThemeCraft, WidgetId, Workspace, ZLayer, SMALL_TARGET_SLOP,
 };
 use purloom_widgets::{draw_layout_edit_outline, draw_sheet, PaintCtx};
 
@@ -562,6 +562,19 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
     hits.pop_clip();
 }
 
+pub(crate) fn has_scenic_timeline(craft: &ThemeCraft, ws: &Workspace) -> bool {
+    !ws.reduce_transparency
+        && (matches!(craft.backdrop_variant, Some(3 | 4)) || ws.custom_backdrop_image.is_some())
+}
+
+pub(crate) fn is_dark_scenic_timeline(pal: &Palette, craft: &ThemeCraft, ws: &Workspace) -> bool {
+    let dark_desk = 0.2126 * pal.desk.r + 0.7152 * pal.desk.g + 0.0722 * pal.desk.b < 0.35;
+    !ws.reduce_transparency
+        && (craft.backdrop_variant == Some(3)
+            || ((craft.backdrop_variant == Some(4) || ws.custom_backdrop_image.is_some())
+                && dark_desk))
+}
+
 pub fn paint_arranger(
     ctx: &mut PaintCtx<'_>,
     rect: Rect,
@@ -571,25 +584,75 @@ pub fn paint_arranger(
     input: &InputState,
 ) -> Option<Rect> {
     let pal = ctx.palette;
-    draw_sheet(
-        rect,
-        radius::SHEET,
-        Some(pal.canvas),
-        pal,
-        ctx.craft,
-        ctx.cmds,
-    );
-    if ws.layout_edit_mode {
-        draw_layout_edit_outline(rect.inflate(-3.0), radius::SHEET - 2.0, pal, ctx.cmds);
+    let scenic = has_scenic_timeline(ctx.craft, ws);
+    let dark_scenic = is_dark_scenic_timeline(pal, ctx.craft, ws);
+    let r = (radius::SHEET * ctx.craft.sheet_material.corner_radius_scale.clamp(0.0, 2.0)).max(0.0);
+
+    if scenic {
+        let sheet_alpha = ctx.craft.sheet_material.sheet_opacity.clamp(0.78, 1.0);
+        let layers = Elevation::E2Sheet.layers(pal);
+        for l in layers.iter().filter(|l| l.kind == ShadowKind::Drop) {
+            ctx.cmds.push(Command::Shadow {
+                rect,
+                radius: r,
+                blur: l.blur,
+                spread: l.spread,
+                offset: l.offset,
+                color: l.color,
+            });
+        }
+        if ws.layout_edit_mode {
+            draw_layout_edit_outline(rect.inflate(-3.0), (r - 2.0).max(0.0), pal, ctx.cmds);
+        }
+        ctx.cmds.push(Command::PushRoundedClip { rect, radius: r });
+        ctx.cmds.push(Command::Rect {
+            rect: Rect::new(
+                rect.x,
+                layout.body_rect.y,
+                TRACK_HEADER_W.min(rect.width),
+                layout.body_rect.height,
+            ),
+            radius: 0.0,
+            color: pal.sheet.with_alpha(sheet_alpha),
+        });
+        ctx.cmds.push(Command::Rect {
+            rect: layout.timeline_rect,
+            radius: 0.0,
+            color: if dark_scenic {
+                Color::rgba(0x0A, 0x38, 0x46, 0x10)
+            } else {
+                pal.canvas.with_alpha(0.22)
+            },
+        });
+        ctx.cmds.push(Command::InnerShadow {
+            rect: layout.timeline_rect,
+            radius: 0.0,
+            blur: 6.0,
+            spread: 0.0,
+            offset: Point::new(0.0, 2.0),
+            color: Color::rgba(0x04, 0x16, 0x20, if dark_scenic { 0x42 } else { 0x18 }),
+        });
+    } else {
+        draw_sheet(
+            rect,
+            radius::SHEET,
+            Some(pal.canvas),
+            pal,
+            ctx.craft,
+            ctx.cmds,
+        );
+        if ws.layout_edit_mode {
+            draw_layout_edit_outline(rect.inflate(-3.0), radius::SHEET - 2.0, pal, ctx.cmds);
+        }
+        ctx.cmds.push(Command::PushRoundedClip {
+            rect,
+            radius: radius::SHEET,
+        });
     }
-    ctx.cmds.push(Command::PushRoundedClip {
-        rect,
-        radius: radius::SHEET,
-    });
 
     chrome::paint_toolbar(ctx, layout, vm, input);
     chrome::paint_ruler_and_sections(ctx, rect, layout, vm, input);
-    lanes::paint_rows_and_clips(ctx, layout, vm, input);
+    lanes::paint_rows_and_clips(ctx, layout, vm, input, dark_scenic);
     lanes::paint_master_and_minimap(ctx, layout, vm);
 
     let px = layout.viewport.tick_to_x(vm.playhead_tick);
@@ -602,6 +665,28 @@ pub fn paint_arranger(
         )
     });
     ctx.cmds.push(Command::PopClip);
+    if scenic {
+        ctx.cmds.push(Command::Outline {
+            rect,
+            radius: r,
+            width: 1.0,
+            color: pal.line,
+        });
+        for l in Elevation::E2Sheet
+            .layers(pal)
+            .into_iter()
+            .filter(|l| l.kind == ShadowKind::Inner)
+        {
+            ctx.cmds.push(Command::InnerShadow {
+                rect,
+                radius: r,
+                blur: l.blur,
+                spread: l.spread,
+                offset: l.offset,
+                color: l.color,
+            });
+        }
+    }
     ph
 }
 

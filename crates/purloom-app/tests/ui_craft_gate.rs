@@ -1607,7 +1607,7 @@ fn craft_gate_wcag_contrast_all_4_builtin_themes() {
         .unwrap_or(Color::rgb(0xE6, 0xD4, 0xAE));
     let header_a = tide_craft.clip_material.header_opacity;
     for hue in purloom_ui_core::ClipHue::ALL {
-        let blended = sand_base.mix(hue.color(ThemeId::Tide), 0.28);
+        let blended = sand_base.mix(hue.color(ThemeId::Tide), 0.17);
         let fg = purloom_widgets::best_header_text_color(blended, tide_pal.canvas, header_a);
         let composited = tide_pal.canvas.mix(blended, header_a);
         let cr = wcag_contrast_ratio(fg, composited);
@@ -1717,6 +1717,20 @@ fn craft_gate_wave3_themepack_security_large_backdrop_and_tide_ocean_rendering()
         cpu_tide.pixel(1276, 716),
         "Tide CPU ocean backdrop must show depth/caustic variation in desk margin"
     );
+    let cpu_tl_a = cpu_tide.pixel(740, 210).expect("cpu timeline ocean pixel A");
+    let cpu_tl_b = cpu_tide.pixel(880, 290).expect("cpu timeline ocean pixel B");
+    for (label, px) in [("A(740,210)", cpu_tl_a), ("B(880,290)", cpu_tl_b)] {
+        assert!(
+            px[2] > px[0].saturating_add(25)
+                && px[1] > px[0].saturating_add(15)
+                && px[0] < 95,
+            "Tide CPU open Arranger timeline {label} must reveal deep ocean teal, got {px:?}"
+        );
+    }
+    assert_ne!(
+        cpu_tl_a, cpu_tl_b,
+        "Tide CPU open Arranger timeline must show ocean depth/caustic variation"
+    );
 
     if let Ok(ctx) = GpuContext::new(WgpuPowerPreference::HighPerformance)
         .or_else(|_| GpuContext::new(WgpuPowerPreference::LowPower))
@@ -1729,6 +1743,20 @@ fn craft_gate_wave3_themepack_security_large_backdrop_and_tide_ocean_rendering()
             gpu_tide.pixel(2, 2),
             gpu_tide.pixel(1276, 716),
             "Tide GPU ocean backdrop must show depth/caustic variation"
+        );
+        let gpu_tl_a = gpu_tide.pixel(740, 210).expect("gpu timeline ocean pixel A");
+        let gpu_tl_b = gpu_tide.pixel(880, 290).expect("gpu timeline ocean pixel B");
+        for (label, px) in [("A(740,210)", gpu_tl_a), ("B(880,290)", gpu_tl_b)] {
+            assert!(
+                px[2] > px[0].saturating_add(25)
+                    && px[1] > px[0].saturating_add(15)
+                    && px[0] < 95,
+                "Tide GPU open Arranger timeline {label} must reveal deep ocean teal, got {px:?}"
+            );
+        }
+        assert_ne!(
+            gpu_tl_a, gpu_tl_b,
+            "Tide GPU open Arranger timeline must show ocean depth/caustic variation"
         );
 
         let bmp = std::sync::Arc::new(

@@ -171,7 +171,7 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
         ClipHeaderMaterial::SandGrain => {
             let base_sand = clip_mat
                 .sand_tint
-                .unwrap_or_else(|| Color::rgb(0xE6, 0xD4, 0xAE));
+                .unwrap_or_else(|| Color::rgb(0xEA, 0xD7, 0xB0));
             ctx.cmds.push(Command::ClipSandHeader {
                 rect: header_rect,
                 radii: [r, r, 0.0, 0.0],
@@ -180,7 +180,7 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
                 grain_strength: clip_mat.sand_grain,
                 shoreline_foam: clip_mat.shoreline_foam,
             });
-            base_sand.mix(spec.color, 0.28)
+            base_sand.mix(spec.color, 0.17)
         }
         ClipHeaderMaterial::PaperWash => {
             let wash = pal.sheet_2.mix(spec.color, 0.38);
@@ -231,13 +231,31 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
         }
     };
 
+    let sand_pill = clip_mat.header_style == ClipHeaderMaterial::SandGrain && rect.width > 24.0;
+    if sand_pill {
+        ctx.cmds.push(Command::Rect {
+            rect: Rect::new(header_rect.x + 5.0, header_rect.center().y - 3.5, 3.0, 7.0),
+            radius: 1.5,
+            color: spec.color.with_alpha(if spec.muted { 0.55 } else { 0.95 }),
+        });
+    }
+
     if rect.width > 16.0 && !spec.title.is_empty() {
-        let text_rect = Rect::new(
-            header_rect.x + 6.0,
-            header_rect.y,
-            (header_rect.width - 12.0).max(0.0),
-            header_rect.height,
-        );
+        let text_rect = if sand_pill {
+            Rect::new(
+                header_rect.x + 11.0,
+                header_rect.y,
+                (header_rect.width - 16.0).max(0.0),
+                header_rect.height,
+            )
+        } else {
+            Rect::new(
+                header_rect.x + 6.0,
+                header_rect.y,
+                (header_rect.width - 12.0).max(0.0),
+                header_rect.height,
+            )
+        };
         let title_fg = best_header_text_color(effective_header_bg, pal.canvas, header_alpha)
             .with_alpha(if spec.muted { 0.65 } else { 0.96 });
         ctx.text.draw_label(
@@ -250,7 +268,6 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
         );
     }
 
-    // 3. Body content (high-contrast waveform ribbon OR mini MIDI notes)
     let body = Rect::new(
         rect.x + 1.0,
         header_rect.bottom() + 1.0,
@@ -258,19 +275,38 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
         (rect.bottom() - header_rect.bottom() - 2.0).max(0.0),
     );
     if !body.is_empty() {
-        let is_glass = matches!(
-            clip_mat.body_style,
-            ClipBodyMaterial::SeaGlass | ClipBodyMaterial::FrostedGlass
-        );
-        let wave_col = if is_glass {
-            spec.color.mix(pal.ink, 0.24).with_alpha(0.84 * mute_mul)
-        } else {
-            tint.waveform.with_alpha(tint.waveform.a * mute_mul)
-        };
-        let notes_col = if is_glass {
-            spec.color.mix(pal.ink, 0.16).with_alpha(0.92 * mute_mul)
-        } else {
-            tint.notes.with_alpha(tint.notes.a * mute_mul)
+        let (wave_col, notes_col) = match clip_mat.body_style {
+            ClipBodyMaterial::SeaGlass => (
+                spec.color
+                    .mix(Color::rgb(0xEE, 0xFC, 0xFE), 0.46)
+                    .with_alpha(0.92 * mute_mul),
+                spec.color
+                    .mix(Color::rgb(0xF4, 0xFD, 0xFF), 0.50)
+                    .with_alpha(0.95 * mute_mul),
+            ),
+            ClipBodyMaterial::FrostedGlass => {
+                let dark_desk =
+                    0.2126 * pal.desk.r + 0.7152 * pal.desk.g + 0.0722 * pal.desk.b < 0.35;
+                if dark_desk {
+                    (
+                        spec.color
+                            .mix(Color::rgb(0xF0, 0xF8, 0xFF), 0.42)
+                            .with_alpha(0.92 * mute_mul),
+                        spec.color
+                            .mix(Color::rgb(0xF6, 0xFB, 0xFF), 0.48)
+                            .with_alpha(0.95 * mute_mul),
+                    )
+                } else {
+                    (
+                        spec.color.mix(pal.ink, 0.24).with_alpha(0.84 * mute_mul),
+                        spec.color.mix(pal.ink, 0.16).with_alpha(0.92 * mute_mul),
+                    )
+                }
+            }
+            ClipBodyMaterial::TintedFlat | ClipBodyMaterial::InkWash => (
+                tint.waveform.with_alpha(tint.waveform.a * mute_mul),
+                tint.notes.with_alpha(tint.notes.a * mute_mul),
+            ),
         };
         match spec.content {
             ClipContent::AudioWaveform(peaks) => {
@@ -314,8 +350,19 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
 
     ctx.cmds.push(Command::PopClip);
 
-    // 6. 55% D31 border + Lake selection outline
-    let border_color = if spec.selected {
+    let border_color = if clip_mat.body_style == ClipBodyMaterial::SeaGlass {
+        if spec.selected {
+            Color::rgb(0x66, 0xE3, 0xF5)
+        } else if spec.hovered {
+            spec.color
+                .mix(Color::rgb(0xC8, 0xF6, 0xFA), 0.50)
+                .with_alpha(0.85 * mute_mul)
+        } else {
+            spec.color
+                .mix(Color::rgb(0xB8, 0xF2, 0xF6), 0.42)
+                .with_alpha(0.68 * mute_mul)
+        }
+    } else if spec.selected {
         pal.select
     } else if spec.hovered {
         tint.border.with_alpha((tint.border.a + 0.20).min(1.0))

@@ -268,11 +268,11 @@ impl ClipMaterialSpec {
         header_style: ClipHeaderMaterial::SandGrain,
         body_style: ClipBodyMaterial::SeaGlass,
         header_opacity: 0.96,
-        body_opacity: 0.26,
-        sand_tint: Some(Color::rgb(0xE6, 0xD4, 0xAE)),
+        body_opacity: 0.30,
+        sand_tint: Some(Color::rgb(0xEA, 0xD7, 0xB0)),
         sand_grain: 0.85,
         shoreline_foam: 0.85,
-        glass_rim_alpha: 0.85,
+        glass_rim_alpha: 0.92,
     };
 
     pub const LETTERPRESS: Self = Self {
@@ -348,7 +348,7 @@ impl SheetMaterialSpec {
     };
 
     pub const TIDE: Self = Self {
-        sheet_opacity: 0.94,
+        sheet_opacity: 0.91,
         sheet_blur_px: 0.0,
         corner_radius_scale: 1.0,
     };

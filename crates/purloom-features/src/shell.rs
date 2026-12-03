@@ -1531,9 +1531,18 @@ impl V2Workbench {
             }
         };
 
+        let playhead_color = if craft.backdrop_variant == Some(3)
+            && !self.workspace.reduce_transparency
+            && self.vm.view_mode == ViewMode::Arrange
+        {
+            Color::rgb(0xF6, 0xD5, 0x6E)
+        } else {
+            effective_pal.playhead
+        };
+
         V2FrameOutput {
             frame,
-            playhead_color: effective_pal.playhead,
+            playhead_color,
             theme_epoch: self.theme_epoch,
             cursor,
             actions,

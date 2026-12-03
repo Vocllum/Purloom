@@ -413,9 +413,9 @@ fn fs_sdf_quad(in: SdfQuadOut) -> @location(0) vec4<f32> {
         let lp = floor((in.frag_pos - in.shape_rect.xy) / scale);
         let g1 = (hash21(lp) - 0.5) * 2.0;
         let g2 = (hash21(floor(lp * 0.5) + vec2<f32>(37.0, 17.0)) - 0.5) * 2.0;
-        let grain = (g1 * 0.65 + g2 * 0.35) * 0.042 * in.params.y;
-        let dune_sheen = (1.0 - uv.y) * 0.045;
-        var rgb = mix(in.color_a.rgb, in.color_b.rgb, 0.28);
+        let grain = (g1 * 0.65 + g2 * 0.35) * 0.056 * in.params.y;
+        let dune_sheen = (1.0 - uv.y) * 0.058;
+        var rgb = mix(in.color_a.rgb, in.color_b.rgb, 0.17);
         rgb = clamp(rgb + vec3<f32>(dune_sheen + grain), vec3<f32>(0.0), vec3<f32>(1.0));
 
         let rim_px = max(1.0, scale);
@@ -500,16 +500,15 @@ fn fs_sdf_quad(in: SdfQuadOut) -> @location(0) vec4<f32> {
         let weave = (weave_x * weave_y - 0.25) * 0.010;
         rgb = clamp(rgb + vec3<f32>(0.016, 0.018, 0.010) * sun + vec3<f32>(0.008, 0.010, 0.006) * sway + vec3<f32>(weave), vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (variant == 3u) {
-        // Tide Blender-grade ocean water: depth column + dual-layer refractive caustics + 3 wave bands
-        let lagoon = vec3<f32>(0.114, 0.490, 0.529);     // #1D7D87 sunlit shallow lagoon
-        let pelagic = vec3<f32>(0.051, 0.290, 0.349);    // #0D4A59 mid pelagic teal
-        let abyss = vec3<f32>(0.024, 0.118, 0.161);      // #061E29 deep abyss
-        let scatter_col = vec3<f32>(0.157, 0.651, 0.659);// #28A6A8 subsurface turquoise
-        let crest_col = vec3<f32>(0.867, 0.969, 0.973);  // #DDF7F8 soft seafoam crest
+        let lagoon = vec3<f32>(0.118, 0.573, 0.612);
+        let pelagic = vec3<f32>(0.051, 0.314, 0.384);
+        let abyss = vec3<f32>(0.020, 0.106, 0.157);
+        let scatter_col = vec3<f32>(0.173, 0.725, 0.722);
+        let crest_col = vec3<f32>(0.910, 0.988, 0.984);
 
         let aspect = in.shape_rect.z / max(in.shape_rect.w, 1.0);
         let p = vec2<f32>(uv.x * aspect, uv.y) * 5.8;
-        let phase = time * 0.392699; // 2*PI / 16.0s
+        let phase = time * 0.392699;
 
         let sun_dist = uv - vec2<f32>(0.18, 0.08);
         let sun_cone = exp(-dot(sun_dist * vec2<f32>(1.0, 1.35), sun_dist * vec2<f32>(1.0, 1.35)) * 2.8);
@@ -517,7 +516,10 @@ fn fs_sdf_quad(in: SdfQuadOut) -> @location(0) vec4<f32> {
         var ocean = mix(pelagic, abyss, smoothstep(0.18, 0.96, uv.y * 0.82 + edge_vignette * 0.35));
         ocean = mix(ocean, lagoon, sun_cone * 0.85);
 
-        // 3 overlapping directional wave bands with trough shadow & subsurface scatter
+        let ray_coord = (uv.x * aspect * 1.15 - uv.y * 0.48) * 9.5 + sin(uv.y * 3.2 - phase * 0.3) * 0.6;
+        let ray_band = pow(0.5 + 0.5 * sin(ray_coord), 3.0) * exp(-uv.y * 1.55) * (0.35 + 0.65 * sun_cone);
+        ocean = ocean + vec3<f32>(0.10, 0.34, 0.36) * (ray_band * 0.24);
+
         let w1 = sin(p.x * 0.85 - p.y * 0.42 + phase + sin(p.y * 0.7 - phase * 0.4) * 0.55);
         let w2 = sin(p.x * 1.45 + p.y * 0.68 - phase * 0.85 + 1.2);
         let w3 = sin(p.x * 2.20 - p.y * 1.15 + phase * 1.15 + 2.4);
@@ -529,7 +531,6 @@ fn fs_sdf_quad(in: SdfQuadOut) -> @location(0) vec4<f32> {
         ocean = mix(ocean, abyss * 0.78, trough * 0.38);
         ocean = mix(ocean, scatter_col, scatter * 0.34);
 
-        // Dual-layer sharp refractive caustic filaments (non-blob inverted interference webs)
         let p1 = p * 1.15 + vec2<f32>(phase * 0.35, -phase * 0.22);
         let c1_raw = sin(p1.x * 1.32 + sin(p1.y * 1.68 + phase * 0.7))
             + cos(p1.y * 1.44 - sin(p1.x * 1.18 - phase * 0.55));
@@ -544,7 +545,7 @@ fn fs_sdf_quad(in: SdfQuadOut) -> @location(0) vec4<f32> {
         let depth_atten = exp(-uv.y * 1.25) * (0.38 + 0.62 * sun_cone);
         let caustic_raw = (f1 * 0.52 + f2 * 0.44 + (f1 * f2) * 0.65) * depth_atten;
         let caustic_web = caustic_raw / (1.0 + caustic_raw * 0.9);
-        let spec_add = crest_col * (caustic_web * 0.34 + foam_crest * 0.16);
+        let spec_add = crest_col * (caustic_web * 0.44 + foam_crest * 0.18);
         rgb = clamp(ocean + spec_add * (vec3<f32>(0.94) - ocean * 0.45), vec3<f32>(0.0), vec3<f32>(0.95));
     } else {
         // GradientWave (variant 4): FL-style smooth directional gradient + layered atmospheric waves
