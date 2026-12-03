@@ -637,84 +637,184 @@ pub fn layout_settings_modal(
 
     match state.tab {
         SettingsTab::General => {
-            let row_h = 44.0;
-            let gap = 8.0;
-            let mut y = body.y;
-            let toggle_rect = |ry: f32| Rect::new(body.right() - 48.0, ry + 11.0, 38.0, 22.0);
-            let chip_rect = |ry: f32| Rect::new(body.right() - 128.0, ry + 9.0, 118.0, 26.0);
+            let cols = if body.width >= 600.0 { 2usize } else { 1usize };
+            let gap = 10.0;
+            let col_w = ((body.width - gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
+            let top_h = if cols == 2 { 112.0 } else { 88.0 };
+            let bot_h = if cols == 2 { 92.0 } else { 60.0 };
 
-            out.autosave_toggle = Some(toggle_rect(y));
-            y += row_h + gap;
-            out.autosave_interval = Some(chip_rect(y));
-            y += row_h + gap;
-            out.recovery_toggle = Some(toggle_rect(y));
-            y += row_h + gap;
-            out.welcome_toggle = Some(toggle_rect(y));
-            y += row_h + gap;
-            if y + row_h <= body.bottom() + 2.0 {
-                out.clip_fades_toggle = Some(toggle_rect(y));
+            let c0 = Rect::new(body.x, body.y, col_w, top_h);
+            out.autosave_toggle = Some(Rect::new(c0.right() - 50.0, c0.y + 14.0, 38.0, 22.0));
+            out.autosave_interval = Some(Rect::new(
+                c0.right() - 126.0,
+                c0.bottom() - 36.0,
+                114.0,
+                26.0,
+            ));
+
+            let c1 = if cols == 2 {
+                Rect::new(body.x + col_w + gap, body.y, col_w, top_h)
+            } else {
+                Rect::new(body.x, c0.bottom() + gap, col_w, bot_h)
+            };
+            out.recovery_toggle = Some(Rect::new(c1.right() - 50.0, c1.y + 14.0, 38.0, 22.0));
+
+            let row2_y = if cols == 2 {
+                c0.bottom() + gap
+            } else {
+                c1.bottom() + gap
+            };
+            let c2 = Rect::new(body.x, row2_y, col_w, bot_h);
+            out.welcome_toggle = Some(Rect::new(c2.right() - 50.0, c2.y + 14.0, 38.0, 22.0));
+
+            let c3 = if cols == 2 {
+                Rect::new(body.x + col_w + gap, row2_y, col_w, bot_h)
+            } else {
+                Rect::new(body.x, c2.bottom() + gap, col_w, bot_h)
+            };
+            if c3.bottom() <= body.bottom() + 2.0 {
+                out.clip_fades_toggle =
+                    Some(Rect::new(c3.right() - 50.0, c3.y + 14.0, 38.0, 22.0));
             }
         }
         SettingsTab::Audio => {
-            let row_h = 40.0;
-            let gap = 8.0;
-            let mut y = body.y;
-            let right_w = 240.0_f32.min(body.width * 0.48);
+            let compact_h = body.height < 460.0;
+            let two_col = body.width >= 660.0;
+            let gap = if compact_h { 7.0 } else { 10.0 };
+            let hero_h = if compact_h { 52.0 } else { 62.0 };
+            let mut y = body.y + hero_h + gap;
 
-            out.driver_chip = Some(Rect::new(body.right() - right_w - 10.0, y + 7.0, right_w, 26.0));
-            y += row_h + gap;
-            out.device_chip = Some(Rect::new(body.right() - right_w - 10.0, y + 7.0, right_w, 26.0));
-            y += row_h + gap;
+            if two_col {
+                let col_w = ((body.width - gap) * 0.5).floor();
+                let r_col_x = body.x + col_w + gap;
+                let r_col_w = (body.width - col_w - gap).max(160.0);
 
-            // Sample rate buttons
-            let sr_count = SETTINGS_SAMPLE_RATES.len() as f32;
-            let sr_btn_w = ((right_w - (sr_count - 1.0) * 6.0) / sr_count).max(56.0);
-            let sr_total_w = sr_btn_w * sr_count + (sr_count - 1.0) * 6.0;
-            let mut sx = body.right() - 10.0 - sr_total_w;
-            for &sr in SETTINGS_SAMPLE_RATES {
-                out.sr_buttons.push((sr, Rect::new(sx, y + 7.0, sr_btn_w, 26.0)));
-                sx += sr_btn_w + 6.0;
-            }
-            y += row_h + gap;
-
-            // Buffer size buttons
-            let buf_count = SETTINGS_BUFFER_SIZES.len() as f32;
-            let buf_btn_w = ((right_w.max(290.0) - (buf_count - 1.0) * 5.0) / buf_count).max(46.0);
-            let buf_total_w = buf_btn_w * buf_count + (buf_count - 1.0) * 5.0;
-            let mut bx = body.right() - 10.0 - buf_total_w;
-            for &buf in SETTINGS_BUFFER_SIZES {
-                out.buf_buttons.push((buf, Rect::new(bx, y + 7.0, buf_btn_w, 26.0)));
-                bx += buf_btn_w + 5.0;
-            }
-            y += row_h + gap;
-
-            // Metronome volume, mute, routing, count-in
-            let mute_w = 58.0;
-            let step_w = 24.0;
-            let rx = body.right() - 10.0;
-            out.met_mute = Some(Rect::new(rx - mute_w, y + 7.0, mute_w, 26.0));
-            out.met_vol_up = Some(Rect::new(rx - mute_w - 6.0 - step_w, y + 7.0, step_w, 26.0));
-            out.met_vol_down = Some(Rect::new(
-                rx - mute_w - 6.0 - step_w - 68.0 - step_w,
-                y + 7.0,
-                step_w,
-                26.0,
-            ));
-            y += row_h + gap;
-
-            if y + row_h <= body.bottom() + 2.0 {
-                let half_ctrl = 112.0;
-                out.count_in = Some(Rect::new(rx - half_ctrl, y + 7.0, half_ctrl, 26.0));
-                out.met_routing = Some(Rect::new(
-                    rx - half_ctrl * 2.0 - 8.0,
-                    y + 7.0,
-                    half_ctrl,
+                let row1_h = if compact_h { 64.0 } else { 72.0 };
+                out.driver_chip = Some(Rect::new(
+                    body.x + 12.0,
+                    y + row1_h - 34.0,
+                    (col_w - 24.0).max(120.0),
                     26.0,
                 ));
-                y += row_h + gap;
-            }
-            if y + row_h <= body.bottom() + 2.0 {
-                out.dag_workers = Some(Rect::new(rx - 96.0, y + 7.0, 96.0, 26.0));
+                out.device_chip = Some(Rect::new(
+                    r_col_x + 12.0,
+                    y + row1_h - 34.0,
+                    (r_col_w - 24.0).max(120.0),
+                    26.0,
+                ));
+                y += row1_h + gap;
+
+                let row2_h = if compact_h { 68.0 } else { 76.0 };
+                let sr_count = SETTINGS_SAMPLE_RATES.len() as f32;
+                let sr_inner_w = (col_w - 24.0).max(150.0);
+                let sr_btn_w = ((sr_inner_w - (sr_count - 1.0) * 6.0) / sr_count).max(46.0);
+                let mut sx = body.x + 12.0;
+                for &sr in SETTINGS_SAMPLE_RATES {
+                    out.sr_buttons
+                        .push((sr, Rect::new(sx, y + row2_h - 34.0, sr_btn_w, 26.0)));
+                    sx += sr_btn_w + 6.0;
+                }
+
+                let buf_count = SETTINGS_BUFFER_SIZES.len() as f32;
+                let buf_inner_w = (r_col_w - 24.0).max(200.0);
+                let buf_btn_w = ((buf_inner_w - (buf_count - 1.0) * 5.0) / buf_count).max(38.0);
+                let mut bx = r_col_x + 12.0;
+                for &buf in SETTINGS_BUFFER_SIZES {
+                    out.buf_buttons
+                        .push((buf, Rect::new(bx, y + row2_h - 34.0, buf_btn_w, 26.0)));
+                    bx += buf_btn_w + 5.0;
+                }
+                y += row2_h + gap;
+
+                let row3_h = if compact_h { 70.0 } else { 78.0 };
+                if y + row3_h <= body.bottom() + 2.0 {
+                    let ctrl_y = y + row3_h - 34.0;
+                    let step_w = 26.0;
+                    let mute_w = 62.0;
+                    out.met_vol_down = Some(Rect::new(body.x + 12.0, ctrl_y, step_w, 26.0));
+                    out.met_mute = Some(Rect::new(body.x + col_w - 12.0 - mute_w, ctrl_y, mute_w, 26.0));
+                    out.met_vol_up = Some(Rect::new(
+                        body.x + col_w - 12.0 - mute_w - 8.0 - step_w,
+                        ctrl_y,
+                        step_w,
+                        26.0,
+                    ));
+
+                    let half_ctrl = ((r_col_w - 32.0) * 0.5).clamp(96.0, 160.0);
+                    out.met_routing = Some(Rect::new(r_col_x + 12.0, ctrl_y, half_ctrl, 26.0));
+                    out.count_in = Some(Rect::new(
+                        r_col_x + r_col_w - 12.0 - half_ctrl,
+                        ctrl_y,
+                        half_ctrl,
+                        26.0,
+                    ));
+                    y += row3_h + gap;
+                }
+
+                let row4_h = if compact_h { 48.0 } else { 58.0 };
+                if y + row4_h <= body.bottom() + 2.0 {
+                    out.dag_workers = Some(Rect::new(
+                        body.right() - 120.0,
+                        y + (row4_h - 26.0) * 0.5,
+                        108.0,
+                        26.0,
+                    ));
+                }
+            } else {
+                let row_h = 38.0;
+                let right_w = 220.0_f32.min(body.width * 0.48);
+                out.driver_chip = Some(Rect::new(body.right() - right_w - 10.0, y + 6.0, right_w, 26.0));
+                y += row_h + 6.0;
+                out.device_chip = Some(Rect::new(body.right() - right_w - 10.0, y + 6.0, right_w, 26.0));
+                y += row_h + 6.0;
+
+                let sr_count = SETTINGS_SAMPLE_RATES.len() as f32;
+                let sr_btn_w = ((right_w - (sr_count - 1.0) * 6.0) / sr_count).max(54.0);
+                let sr_total_w = sr_btn_w * sr_count + (sr_count - 1.0) * 6.0;
+                let mut sx = body.right() - 10.0 - sr_total_w;
+                for &sr in SETTINGS_SAMPLE_RATES {
+                    out.sr_buttons.push((sr, Rect::new(sx, y + 6.0, sr_btn_w, 26.0)));
+                    sx += sr_btn_w + 6.0;
+                }
+                y += row_h + 6.0;
+
+                let buf_count = SETTINGS_BUFFER_SIZES.len() as f32;
+                let buf_btn_w = ((right_w.max(250.0) - (buf_count - 1.0) * 5.0) / buf_count).max(42.0);
+                let buf_total_w = buf_btn_w * buf_count + (buf_count - 1.0) * 5.0;
+                let mut bx = body.right() - 10.0 - buf_total_w;
+                for &buf in SETTINGS_BUFFER_SIZES {
+                    out.buf_buttons.push((buf, Rect::new(bx, y + 6.0, buf_btn_w, 26.0)));
+                    bx += buf_btn_w + 5.0;
+                }
+                y += row_h + 6.0;
+
+                let mute_w = 56.0;
+                let step_w = 24.0;
+                let rx = body.right() - 10.0;
+                out.met_mute = Some(Rect::new(rx - mute_w, y + 6.0, mute_w, 26.0));
+                out.met_vol_up = Some(Rect::new(rx - mute_w - 6.0 - step_w, y + 6.0, step_w, 26.0));
+                out.met_vol_down = Some(Rect::new(
+                    rx - mute_w - 6.0 - step_w - 64.0 - step_w,
+                    y + 6.0,
+                    step_w,
+                    26.0,
+                ));
+                y += row_h + 6.0;
+
+                if y + row_h <= body.bottom() + 2.0 {
+                    let half_ctrl = 108.0;
+                    out.count_in = Some(Rect::new(rx - half_ctrl, y + 6.0, half_ctrl, 26.0));
+                    out.met_routing = Some(Rect::new(
+                        rx - half_ctrl * 2.0 - 8.0,
+                        y + 6.0,
+                        half_ctrl,
+                        26.0,
+                    ));
+                    y += row_h + 6.0;
+                }
+                if y + row_h <= body.bottom() + 2.0 {
+                    out.dag_workers = Some(Rect::new(rx - 96.0, y + 6.0, 96.0, 26.0));
+                }
             }
         }
         SettingsTab::Shortcuts => {
@@ -745,19 +845,41 @@ pub fn layout_settings_modal(
             }
 
             let list_top = scope_y + 30.0;
-            let row_h = 30.0;
-            let max_rows = ((body.bottom() - list_top) / row_h).floor().max(0.0) as usize;
+            let cols = if body.width >= 760.0 { 2usize } else { 1usize };
+            let col_gap = 8.0;
+            let row_h = if cols == 2 { 44.0 } else { 34.0 };
+            let row_gap = 6.0;
+            let stride_y = row_h + row_gap;
+            let max_vis_rows = ((body.bottom() - list_top + row_gap) / stride_y)
+                .floor()
+                .max(0.0) as usize;
+            let max_items = max_vis_rows * cols;
             let filtered = filtered_shortcuts(vm, state);
-            let scroll_skip = (state.scroll_y.max(0.0) / row_h).floor() as usize;
-            let start = scroll_skip.min(filtered.len().saturating_sub(max_rows));
-            for (vis_idx, row) in filtered.iter().skip(start).take(max_rows).enumerate() {
-                let ry = list_top + vis_idx as f32 * row_h;
-                let row_rect = Rect::new(body.x, ry, body.width, row_h - 2.0);
+            let scroll_skip = ((state.scroll_y.max(0.0) / stride_y).floor() as usize) * cols;
+            let start = scroll_skip.min(filtered.len().saturating_sub(max_items));
+            let card_w = ((body.width - col_gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
+            for (vis_idx, row) in filtered.iter().skip(start).take(max_items).enumerate() {
+                let col = vis_idx % cols;
+                let r_idx = vis_idx / cols;
+                let cx = body.x + col as f32 * (card_w + col_gap);
+                let cy = list_top + r_idx as f32 * stride_y;
+                let row_rect = Rect::new(cx, cy, card_w, row_h);
                 let reset_rect = row.customized.then(|| {
-                    Rect::new(row_rect.right() - 56.0, row_rect.y + 3.0, 52.0, 22.0)
+                    Rect::new(
+                        row_rect.right() - 52.0,
+                        row_rect.center().y - 11.0,
+                        46.0,
+                        22.0,
+                    )
                 });
-                let rebind_right = reset_rect.map_or(row_rect.right() - 4.0, |r| r.x - 6.0);
-                let rebind_rect = Rect::new(rebind_right - 122.0, row_rect.y + 3.0, 122.0, 22.0);
+                let rebind_w = if cols == 2 { 94.0 } else { 118.0 };
+                let rebind_right = reset_rect.map_or(row_rect.right() - 8.0, |r| r.x - 6.0);
+                let rebind_rect = Rect::new(
+                    rebind_right - rebind_w,
+                    row_rect.center().y - 11.0,
+                    rebind_w,
+                    22.0,
+                );
                 out.shortcut_rows.push(ShortcutRowLayout {
                     index: start + vis_idx,
                     action_id: row.action_id.clone(),
@@ -788,23 +910,24 @@ pub fn layout_settings_modal(
 
             let compact_w = body.width < 760.0;
             let compact_h = body.height < 520.0 || (compact_w && body.height < 560.0);
-            let cols = 3usize;
+            let cols = if body.width >= 760.0 { 4usize } else { 3usize };
             let rows = card_kinds.len().div_ceil(cols).max(1);
-            let gap_x = 12.0;
+            let gap_x = 10.0;
             let gap_y = if compact_h { 6.0 } else { 10.0 };
-            let header_h = if compact_h { 24.0 } else { 28.0 };
+            let header_h = if compact_h { 22.0 } else { 26.0 };
             let grid_top = body.y + header_h;
             let grid_to_deck_gap = if compact_h { 8.0 } else { 12.0 };
-            let deck_heading_h = if compact_h { 18.0 } else { 24.0 };
-            let row_h = if compact_h { 34.0 } else { 44.0 };
+            let deck_heading_h = if compact_h { 18.0 } else { 22.0 };
+            let craft_h = if compact_h { 34.0 } else { 52.0 };
+            let row_h = if compact_h { 34.0 } else { 48.0 };
             let row_gap = if compact_h { 5.0 } else { 8.0 };
-            let deck_rows = if compact_w { 4.0 } else { 3.0 };
-            let deck_h = deck_heading_h + deck_rows * row_h + (deck_rows - 1.0) * row_gap;
+            let extra_rows = if compact_w { 3.0 } else { 2.0 };
+            let deck_h = deck_heading_h + craft_h + row_gap + extra_rows * row_h + (extra_rows - 1.0) * row_gap;
             let grid_avail_h = (body.bottom() - deck_h - grid_to_deck_gap - grid_top)
                 .max(rows as f32 * 48.0);
             let card_w = ((body.width - gap_x * (cols as f32 - 1.0)) / cols as f32).max(120.0);
             let card_h = ((grid_avail_h - gap_y * (rows as f32 - 1.0)) / rows as f32)
-                .clamp(48.0, 142.0);
+                .clamp(48.0, 152.0);
 
             for (i, kind) in card_kinds.into_iter().enumerate() {
                 let col = i % cols;
@@ -823,19 +946,29 @@ pub fn layout_settings_modal(
             let btn_y_off = (row_h - 26.0) * 0.5;
             let toggle_y_off = (row_h - 22.0) * 0.5;
 
-            // Row 1: Decoupled Control Craft Switcher (Auto, Glaze, Letterpress, Frost, Anodized)
-            let craft_widths: [f32; 5] = [56.0, 62.0, 88.0, 60.0, 82.0];
-            let craft_gap = 6.0;
-            let mut cx = body.right() - 10.0;
-            let mut craft_rev = Vec::with_capacity(5);
-            for ((craft_opt, _), &cw) in CRAFT_OPTIONS.iter().zip(craft_widths.iter()).rev() {
-                cx -= cw;
-                craft_rev.push((*craft_opt, Rect::new(cx, y + btn_y_off, cw, 26.0)));
-                cx -= craft_gap;
+            if compact_h {
+                let craft_widths: [f32; 5] = [56.0, 62.0, 88.0, 60.0, 82.0];
+                let craft_gap = 6.0;
+                let mut cx = body.right() - 10.0;
+                let mut craft_rev = Vec::with_capacity(5);
+                for ((craft_opt, _), &cw) in CRAFT_OPTIONS.iter().zip(craft_widths.iter()).rev() {
+                    cx -= cw;
+                    craft_rev.push((*craft_opt, Rect::new(cx, y + (craft_h - 26.0) * 0.5, cw, 26.0)));
+                    cx -= craft_gap;
+                }
+                craft_rev.reverse();
+                out.craft_buttons = craft_rev;
+            } else {
+                let craft_gap = 8.0;
+                let n = CRAFT_OPTIONS.len() as f32;
+                let cw = ((body.width - craft_gap * (n - 1.0)) / n).max(80.0);
+                let mut cx = body.x;
+                for &(craft_opt, _) in &CRAFT_OPTIONS {
+                    out.craft_buttons.push((craft_opt, Rect::new(cx, y, cw, craft_h)));
+                    cx += cw + craft_gap;
+                }
             }
-            craft_rev.reverse();
-            out.craft_buttons = craft_rev;
-            y += row_h + row_gap;
+            y += craft_h + row_gap;
 
             let img_btn_w = 68.0;
             let preset_widths: [f32; 4] = [46.0, 54.0, 50.0, 46.0];
@@ -844,15 +977,13 @@ pub fn layout_settings_modal(
             let import_w = 104.0;
 
             if compact_w {
-                // Row 2: Full-width Backdrop Shader + Image...
                 let img_btn_r =
                     Rect::new(body.right() - 10.0 - img_btn_w, y + btn_y_off, img_btn_w, 26.0);
                 out.backdrop_image_btn = Some(img_btn_r);
 
                 let mut bx = img_btn_r.x - 8.0;
                 let mut preset_rev = Vec::with_capacity(4);
-                for (&kind, &pw) in BackdropPresetKind::ALL.iter().zip(preset_widths.iter()).rev()
-                {
+                for (&kind, &pw) in BackdropPresetKind::ALL.iter().zip(preset_widths.iter()).rev() {
                     bx -= pw;
                     preset_rev.push((kind, Rect::new(bx, y + btn_y_off, pw, 26.0)));
                     bx -= preset_gap;
@@ -861,7 +992,6 @@ pub fn layout_settings_modal(
                 out.backdrop_presets = preset_rev;
                 y += row_h + row_gap;
 
-                // Row 3: Full-width Import JSON + Create from Current
                 if y + row_h <= body.bottom() + 2.0 {
                     let create_r =
                         Rect::new(body.right() - 10.0 - create_w, y + btn_y_off, create_w, 26.0);
@@ -872,7 +1002,6 @@ pub fn layout_settings_modal(
                     y += row_h + row_gap;
                 }
 
-                // Row 4: Ambient Backdrop | Reduce Motion | Opaque Floats (3 equal cards)
                 if y + row_h <= body.bottom() + 2.0 {
                     let third_gap = 8.0;
                     let third_w = ((body.width - third_gap * 2.0) / 3.0).floor();
@@ -892,7 +1021,6 @@ pub fn layout_settings_modal(
                         Some(Rect::new(rt_x + last_w - 48.0, y + toggle_y_off, 38.0, 22.0));
                 }
             } else {
-                // Row 2: Left (Backdrop Shader + Image...) | Right (Ambient Mode)
                 let split_gap = 10.0;
                 let left_w = ((body.width - split_gap) * 0.57).floor();
                 let right_x = body.x + left_w + split_gap;
@@ -908,8 +1036,7 @@ pub fn layout_settings_modal(
 
                 let mut bx = img_btn_r.x - 8.0;
                 let mut preset_rev = Vec::with_capacity(4);
-                for (&kind, &pw) in BackdropPresetKind::ALL.iter().zip(preset_widths.iter()).rev()
-                {
+                for (&kind, &pw) in BackdropPresetKind::ALL.iter().zip(preset_widths.iter()).rev() {
                     bx -= pw;
                     preset_rev.push((kind, Rect::new(bx, y + btn_y_off, pw, 26.0)));
                     bx -= preset_gap;
@@ -921,7 +1048,6 @@ pub fn layout_settings_modal(
                     Some(Rect::new(right_x + right_w - 114.0, y + btn_y_off, 104.0, 26.0));
                 y += row_h + row_gap;
 
-                // Row 3: Left (Import JSON + Create from Current) | Right (Reduce Motion + Opaque Floats)
                 if y + row_h <= body.bottom() + 2.0 {
                     let create_r = Rect::new(
                         body.x + left_w - 10.0 - create_w,
@@ -953,45 +1079,57 @@ pub fn layout_settings_modal(
         }
         SettingsTab::Extensions => {
             let mut y = body.y;
-            let header_row_h = 34.0;
+            let hero_h = 66.0;
             out.clap_default_paths_toggle =
-                Some(Rect::new(body.x, y + 6.0, 220.0, 22.0));
+                Some(Rect::new(body.x + 12.0, y + 36.0, 220.0, 22.0));
             out.clap_rescan_btn =
-                Some(Rect::new(body.right() - 154.0, y + 4.0, 154.0, 26.0));
-            y += header_row_h + 6.0;
+                Some(Rect::new(body.right() - 166.0, y + 20.0, 154.0, 26.0));
+            y += hero_h + 10.0;
 
-            // Up to 2 visible custom search path chips
-            let path_h = 24.0;
+            let path_h = 26.0;
             for (idx, _) in vm.clap_search_paths.iter().take(2).enumerate() {
                 out.clap_remove_paths.push((
                     idx,
-                    Rect::new(body.right() - 28.0, y + 2.0, 22.0, path_h - 4.0),
+                    Rect::new(body.right() - 30.0, y + 3.0, 22.0, path_h - 6.0),
                 ));
-                y += path_h + 4.0;
+                y += path_h + 6.0;
             }
 
-            // Summary strip
-            y += 28.0 + 8.0;
-
-            let row_h = 34.0;
-            let max_rows = ((body.bottom() - y) / row_h).floor().max(0.0) as usize;
-            for (idx, plugin) in vm.clap_plugins.iter().take(max_rows).enumerate() {
-                let ry = y + idx as f32 * row_h;
-                let row_rect = Rect::new(body.x, ry, body.width, row_h - 3.0);
+            let cols = if body.width >= 720.0 { 2usize } else { 1usize };
+            let col_gap = 10.0;
+            let card_h = 54.0;
+            let row_gap = 8.0;
+            let stride_y = card_h + row_gap;
+            let max_rows = ((body.bottom() - y + row_gap) / stride_y)
+                .floor()
+                .max(0.0) as usize;
+            let max_items = max_rows * cols;
+            let card_w = ((body.width - col_gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
+            for (idx, plugin) in vm.clap_plugins.iter().take(max_items).enumerate() {
+                let col = idx % cols;
+                let r_idx = idx / cols;
+                let cx = body.x + col as f32 * (card_w + col_gap);
+                let cy = y + r_idx as f32 * stride_y;
+                let row_rect = Rect::new(cx, cy, card_w, card_h);
                 let (action_kind, btn_w) = match &plugin.status {
                     ClapPluginStatusVm::Crashed { slot_id, .. }
                     | ClapPluginStatusVm::Bypassed { slot_id, .. } => {
-                        (ClapRowAction::ReloadWorker(*slot_id), 108.0)
+                        (ClapRowAction::ReloadWorker(*slot_id), 96.0)
                     }
                     ClapPluginStatusVm::Quarantined { .. } => {
-                        (ClapRowAction::Unquarantine(plugin.path.clone()), 108.0)
+                        (ClapRowAction::Unquarantine(plugin.path.clone()), 96.0)
                     }
                     ClapPluginStatusVm::Verified | ClapPluginStatusVm::Ready { .. } => {
                         (ClapRowAction::None, 0.0)
                     }
                 };
                 let action_rect = (btn_w > 0.0).then(|| {
-                    Rect::new(row_rect.right() - btn_w - 6.0, row_rect.y + 4.0, btn_w, 23.0)
+                    Rect::new(
+                        row_rect.right() - btn_w - 10.0,
+                        row_rect.center().y - 12.0,
+                        btn_w,
+                        24.0,
+                    )
                 });
                 out.clap_rows.push(ClapRowLayout {
                     index: idx,
@@ -1650,8 +1788,34 @@ pub fn paint_settings_modal(
     );
 }
 
+fn draw_arc_bento_card(ctx: &mut PaintCtx<'_>, rect: Rect, active: bool) {
+    let pal = ctx.palette;
+    let r = 10.0;
+    ctx.cmds.push(Command::Shadow {
+        rect,
+        radius: r,
+        blur: if active { 10.0 } else { 5.0 },
+        spread: 0.0,
+        offset: Point::new(0.0, 2.0),
+        color: pal.shade.with_alpha(if active { 0.22 } else { 0.12 }),
+    });
+    ctx.cmds.push(Command::RoundedRect {
+        rect,
+        radii: [r; 4],
+        fill: pal.sheet,
+        border_width: if active { 1.5 } else { 1.0 },
+        border_color: if active { pal.select } else { pal.line },
+    });
+    ctx.cmds.push(Command::Line {
+        from: Point::new(rect.x + r, rect.y + 1.0),
+        to: Point::new(rect.right() - r, rect.y + 1.0),
+        width: 1.0,
+        color: pal.light,
+    });
+}
+
 fn paint_setting_row_frame(ctx: &mut PaintCtx<'_>, rect: Rect) {
-    draw_well(rect, radius::CARD, Some(ctx.palette.sheet), ctx.palette, ctx.cmds);
+    draw_arc_bento_card(ctx, rect, false);
 }
 
 fn paint_row_labels(ctx: &mut PaintCtx<'_>, row: Rect, title: &str, subtitle: &str, right_limit: f32) {
@@ -1687,19 +1851,31 @@ fn paint_general_tab(
     input: &InputState,
 ) {
     let pal = ctx.palette;
-    let row_h = 44.0;
-    let gap = 8.0;
-    let mut y = layout.body.y;
+    let body = layout.body;
+    let cols = if body.width >= 600.0 { 2usize } else { 1usize };
+    let gap = 10.0;
+    let col_w = ((body.width - gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
+    let top_h = if cols == 2 { 112.0 } else { 88.0 };
+    let bot_h = if cols == 2 { 92.0 } else { 60.0 };
 
+    let c0 = Rect::new(body.x, body.y, col_w, top_h);
+    draw_arc_bento_card(ctx, c0, vm.autosave_enabled);
     if let Some(tr) = layout.autosave_toggle {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        paint_row_labels(
-            ctx,
-            row,
-            "Auto-Save Recovery Checkpoints",
-            "Periodically stage atomic project snapshots under .purloom-recovery/",
-            tr.x,
+        ctx.text.draw_label(
+            "自动保存与恢复检查点",
+            &type_scale::LABEL_13.with_weight(600),
+            Rect::new(c0.x + 14.0, c0.y + 12.0, (tr.x - c0.x - 22.0).max(40.0), 18.0),
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
+        );
+        ctx.text.draw_label(
+            "定时在 .purloom-recovery/ 原子写入快照",
+            &type_scale::SMALL_10_5,
+            Rect::new(c0.x + 14.0, c0.y + 32.0, (tr.x - c0.x - 22.0).max(40.0), 16.0),
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
         );
         draw_toggle_switch(
             ctx,
@@ -1708,39 +1884,66 @@ fn paint_general_tab(
             Some(pal.run),
             WidgetState::from_input(ID_SETTINGS_AUTOSAVE_TOGGLE, input),
         );
-        y += row_h + gap;
     }
-
     if let Some(cr) = layout.autosave_interval {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        paint_row_labels(
-            ctx,
-            row,
-            "Checkpoint Interval",
-            "Click to cycle between 30s, 60s, 120s, and 300s",
-            cr.x,
+        ctx.cmds.push(Command::Line {
+            from: Point::new(c0.x + 14.0, cr.y - 8.0),
+            to: Point::new(c0.right() - 14.0, cr.y - 8.0),
+            width: 1.0,
+            color: pal.line,
+        });
+        ctx.text.draw_label(
+            "检查点间隔",
+            &type_scale::LABEL_12,
+            Rect::new(c0.x + 14.0, cr.y, (cr.x - c0.x - 22.0).max(40.0), cr.height),
+            TextAlign::Start,
+            pal.sub,
+            ctx.cmds,
         );
-        let lbl = format!("Every {} s", vm.autosave_interval_secs);
+        let lbl = format!("每 {} 秒", vm.autosave_interval_secs);
         draw_select_chip(
             ctx,
             cr,
             &lbl,
             WidgetState::from_input(ID_SETTINGS_AUTOSAVE_INTERVAL, input),
         );
-        y += row_h + gap;
     }
 
+    let c1 = if cols == 2 {
+        Rect::new(body.x + col_w + gap, body.y, col_w, top_h)
+    } else {
+        Rect::new(body.x, c0.bottom() + gap, col_w, bot_h)
+    };
     if let Some(tr) = layout.recovery_toggle {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        paint_row_labels(
-            ctx,
-            row,
-            "Crash Recovery Prompt on Startup",
-            "Verify BLAKE3 journal integrity and offer session recovery after unclean exit",
-            tr.x,
+        draw_arc_bento_card(ctx, c1, vm.auto_recovery_enabled);
+        ctx.text.draw_label(
+            "启动崩溃恢复日志",
+            &type_scale::LABEL_13.with_weight(600),
+            Rect::new(c1.x + 14.0, c1.y + 12.0, (tr.x - c1.x - 22.0).max(40.0), 18.0),
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
         );
+        ctx.text.draw_label(
+            "异常退出后校验 BLAKE3 完整性并提示恢复",
+            &type_scale::SMALL_10_5,
+            Rect::new(c1.x + 14.0, c1.y + 34.0, (c1.width - 28.0).max(40.0), 16.0),
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+        if cols == 2 {
+            let badge = Rect::new(c1.x + 14.0, c1.bottom() - 32.0, 118.0, 20.0);
+            draw_well(badge, 6.0, Some(pal.well), pal, ctx.cmds);
+            ctx.text.draw_label(
+                "BLAKE3 · 原子校验",
+                &type_scale::CAPTION_10,
+                badge,
+                TextAlign::Center,
+                pal.sub,
+                ctx.cmds,
+            );
+        }
         draw_toggle_switch(
             ctx,
             tr,
@@ -1748,18 +1951,31 @@ fn paint_general_tab(
             Some(pal.select),
             WidgetState::from_input(ID_SETTINGS_RECOVERY_TOGGLE, input),
         );
-        y += row_h + gap;
     }
 
+    let row2_y = if cols == 2 {
+        c0.bottom() + gap
+    } else {
+        c1.bottom() + gap
+    };
+    let c2 = Rect::new(body.x, row2_y, col_w, bot_h);
     if let Some(tr) = layout.welcome_toggle {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        paint_row_labels(
-            ctx,
-            row,
-            "Show Starter Workspace on Launch",
-            "Open a clean starter project when launched without a folder argument",
-            tr.x,
+        draw_arc_bento_card(ctx, c2, vm.welcome_on_startup);
+        ctx.text.draw_label(
+            "启动时打开示例工作区",
+            &type_scale::LABEL_13.with_weight(600),
+            Rect::new(c2.x + 14.0, c2.y + 12.0, (tr.x - c2.x - 22.0).max(40.0), 18.0),
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
+        );
+        ctx.text.draw_label(
+            "未指定工程目录时自动载入干净起步工程",
+            &type_scale::SMALL_10_5,
+            Rect::new(c2.x + 14.0, c2.y + 34.0, (c2.width - 28.0).max(40.0), 16.0),
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
         );
         draw_toggle_switch(
             ctx,
@@ -1768,17 +1984,32 @@ fn paint_general_tab(
             Some(pal.select),
             WidgetState::from_input(ID_SETTINGS_WELCOME_TOGGLE, input),
         );
-        y += row_h + gap;
     }
 
+    let c3 = if cols == 2 {
+        Rect::new(body.x + col_w + gap, row2_y, col_w, bot_h)
+    } else {
+        Rect::new(body.x, c2.bottom() + gap, col_w, bot_h)
+    };
     if let Some(tr) = layout.clip_fades_toggle {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        let sub = format!(
-            "Click-free {:.1} ms anti-pop edge fades on new/trimmed audio clips",
-            vm.default_fade_ms
+        draw_arc_bento_card(ctx, c3, vm.default_clip_fades);
+        ctx.text.draw_label(
+            "默认防爆音边缘淡化",
+            &type_scale::LABEL_13.with_weight(600),
+            Rect::new(c3.x + 14.0, c3.y + 12.0, (tr.x - c3.x - 22.0).max(40.0), 18.0),
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
         );
-        paint_row_labels(ctx, row, "Default Audio Clip Edge Fades", &sub, tr.x);
+        let sub = format!("新建或裁切音频片段自动加 {:.1} ms 微淡化", vm.default_fade_ms);
+        ctx.text.draw_label(
+            &sub,
+            &type_scale::SMALL_10_5,
+            Rect::new(c3.x + 14.0, c3.y + 34.0, (c3.width - 28.0).max(40.0), 16.0),
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
         draw_toggle_switch(
             ctx,
             tr,
@@ -1796,199 +2027,432 @@ fn paint_audio_tab(
     input: &InputState,
 ) {
     let pal = ctx.palette;
-    let row_h = 40.0;
-    let gap = 8.0;
-    let mut y = layout.body.y;
+    let body = layout.body;
+    let compact_h = body.height < 460.0;
+    let two_col = body.width >= 660.0;
+    let gap = if compact_h { 7.0 } else { 10.0 };
+    let hero_h = if compact_h { 52.0 } else { 62.0 };
 
-    if let Some(dr) = layout.driver_chip {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        paint_row_labels(
-            ctx,
-            row,
-            "Audio Driver / Backend",
-            "Switch active host audio API",
-            dr.x,
-        );
-        draw_select_chip(
-            ctx,
-            dr,
-            &vm.driver_name,
-            WidgetState::from_input(ID_SETTINGS_AUDIO_DRIVER, input),
-        );
-        y += row_h + gap;
-    }
-
-    if let Some(dev_r) = layout.device_chip {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        paint_row_labels(
-            ctx,
-            row,
-            "Output Device",
-            "Hardware output endpoint",
-            dev_r.x,
-        );
-        draw_select_chip(
-            ctx,
-            dev_r,
-            &vm.output_device,
-            WidgetState::from_input(ID_SETTINGS_AUDIO_DEVICE, input),
-        );
-        y += row_h + gap;
-    }
-
-    if let Some((_, first_sr)) = layout.sr_buttons.first() {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        paint_row_labels(
-            ctx,
-            row,
-            "Sample Rate",
-            "Engine DSP & project preferred rate",
-            first_sr.x,
-        );
-        for (idx, &(sr, br)) in layout.sr_buttons.iter().enumerate() {
-            let lbl = match sr {
-                44_100 => "44.1 kHz".to_owned(),
-                48_000 => "48 kHz".to_owned(),
-                96_000 => "96 kHz".to_owned(),
-                other => format!("{:.1}k", other as f32 / 1000.0),
-            };
-            draw_pill_button(
-                ctx,
-                br,
-                Some(&lbl),
-                None,
-                PillVariant::Neutral,
-                WidgetState::from_input(ID_SETTINGS_AUDIO_SR_BASE.child(idx as u64), input)
-                    .active(vm.sample_rate == sr),
-            );
+    let hero = Rect::new(body.x, body.y, body.width, hero_h);
+    let oled_fill = Color::rgb(0x12, 0x15, 0x1B);
+    let oled_rim = Color::rgba(0xEC, 0xF0, 0xF8, 0x1A);
+    let oled_ink = Color::rgb(0xF2, 0xF5, 0xFA);
+    let oled_sub = Color::rgb(0x8E, 0x98, 0xAA);
+    ctx.cmds.push(Command::Shadow {
+        rect: hero,
+        radius: 10.0,
+        blur: 8.0,
+        spread: 0.0,
+        offset: Point::new(0.0, 2.0),
+        color: Color::rgba(0, 0, 0, 72),
+    });
+    ctx.cmds.push(Command::RoundedRect {
+        rect: hero,
+        radii: [10.0; 4],
+        fill: oled_fill,
+        border_width: 1.0,
+        border_color: oled_rim,
+    });
+    ctx.cmds.push(Command::Circle {
+        center: Point::new(hero.x + 18.0, hero.center().y),
+        radius: 4.0,
+        color: pal.run,
+    });
+    let sr_str = match vm.sample_rate {
+        44_100 => "44.1 kHz".to_owned(),
+        48_000 => "48.0 kHz".to_owned(),
+        96_000 => "96.0 kHz".to_owned(),
+        other => format!("{:.1} kHz", other as f32 / 1000.0),
+    };
+    let lat_str = format!("{} smp · {:.2} ms", vm.buffer_size, vm.latency_ms);
+    let workers_str = format!("{} 核 DAG", vm.dag_workers);
+    let metrics = [
+        ("驱动", vm.driver_name.as_str()),
+        ("采样率", sr_str.as_str()),
+        ("缓冲 / 延迟", lat_str.as_str()),
+        ("并行渲染", workers_str.as_str()),
+    ];
+    let inner_x = hero.x + 32.0;
+    let col_step = ((hero.width - 44.0) / 4.0).max(80.0);
+    for (i, (k, v)) in metrics.iter().enumerate() {
+        let mx = inner_x + i as f32 * col_step;
+        if i > 0 {
+            ctx.cmds.push(Command::Line {
+                from: Point::new(mx - 8.0, hero.y + 12.0),
+                to: Point::new(mx - 8.0, hero.bottom() - 12.0),
+                width: 1.0,
+                color: oled_rim,
+            });
         }
-        y += row_h + gap;
-    }
-
-    if let Some((_, first_buf)) = layout.buf_buttons.first() {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        let lat_sub = format!("Buffer latency: {:.2} ms", vm.latency_ms);
-        paint_row_labels(ctx, row, "Buffer Size (Samples)", &lat_sub, first_buf.x);
-        for (idx, &(buf, br)) in layout.buf_buttons.iter().enumerate() {
-            let lbl = buf.to_string();
-            draw_pill_button(
-                ctx,
-                br,
-                Some(&lbl),
-                None,
-                PillVariant::Neutral,
-                WidgetState::from_input(ID_SETTINGS_AUDIO_BUF_BASE.child(idx as u64), input)
-                    .active(vm.buffer_size == buf),
-            );
-        }
-        y += row_h + gap;
-    }
-
-    if let (Some(down), Some(up), Some(mute)) =
-        (layout.met_vol_down, layout.met_vol_up, layout.met_mute)
-    {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        paint_row_labels(
-            ctx,
-            row,
-            "Metronome Level",
-            "Audio-thread synthesized click level",
-            down.x,
-        );
-        draw_pill_button(
-            ctx,
-            down,
-            None,
-            Some(Icon::Minus),
-            PillVariant::Neutral,
-            WidgetState::from_input(ID_SETTINGS_METRONOME_VOL_DOWN, input),
-        );
-        let readout_r = Rect::new(down.right() + 4.0, row.y + 7.0, (up.x - down.right() - 8.0).max(32.0), 26.0);
-        draw_well(readout_r, radius::CONTROL, None, pal, ctx.cmds);
-        let vol_lbl = if vm.metronome_muted {
-            "Muted".to_owned()
-        } else {
-            format!("{:+.0} dB", vm.metronome_volume_db)
-        };
         ctx.text.draw_label(
-            &vol_lbl,
-            &type_scale::READOUT_11,
-            readout_r,
-            TextAlign::Center,
-            if vm.metronome_muted { pal.muted } else { pal.ink },
+            k,
+            &type_scale::CAPTION_10,
+            Rect::new(mx, hero.y + 8.0, col_step - 12.0, 14.0),
+            TextAlign::Start,
+            oled_sub,
             ctx.cmds,
         );
-        draw_pill_button(
-            ctx,
-            up,
-            None,
-            Some(Icon::Plus),
-            PillVariant::Neutral,
-            WidgetState::from_input(ID_SETTINGS_METRONOME_VOL_UP, input),
+        ctx.text.draw_label(
+            v,
+            &type_scale::READOUT_11.with_size(13.0).with_weight(600),
+            Rect::new(mx, hero.y + 24.0, col_step - 12.0, 22.0),
+            TextAlign::Start,
+            oled_ink,
+            ctx.cmds,
         );
-        draw_pill_button(
-            ctx,
-            mute,
-            Some(if vm.metronome_muted { "Muted" } else { "Mute" }),
-            None,
-            PillVariant::Tinted(pal.record),
-            WidgetState::from_input(ID_SETTINGS_METRONOME_MUTE, input).active(vm.metronome_muted),
-        );
-        y += row_h + gap;
     }
 
-    if let (Some(routing), Some(count_in)) = (layout.met_routing, layout.count_in) {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        paint_row_labels(
-            ctx,
-            row,
-            "Metronome Routing & Count-In",
-            "Pre-roll bars before recording & cue output bus",
-            routing.x,
-        );
-        draw_select_chip(
-            ctx,
-            routing,
-            &vm.metronome_routing,
-            WidgetState::from_input(ID_SETTINGS_METRONOME_ROUTING, input),
-        );
-        let count_lbl = match vm.count_in_bars {
-            0 => "Count-In: Off".to_owned(),
-            1 => "Count-In: 1 Bar".to_owned(),
-            n => format!("Count-In: {n} Bars"),
-        };
-        draw_select_chip(
-            ctx,
-            count_in,
-            &count_lbl,
-            WidgetState::from_input(ID_SETTINGS_COUNT_IN, input),
-        );
-        y += row_h + gap;
-    }
+    let mut y = hero.bottom() + gap;
 
-    if let Some(dag_r) = layout.dag_workers {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        paint_row_labels(
-            ctx,
-            row,
-            "DAG Parallel Workers",
-            "Deterministic track/device worker pool size",
-            dag_r.x,
-        );
-        let lbl = format!("{} workers", vm.dag_workers);
-        draw_select_chip(
-            ctx,
-            dag_r,
-            &lbl,
-            WidgetState::from_input(ID_SETTINGS_DAG_WORKERS, input),
-        );
+    if two_col {
+        let col_w = ((body.width - gap) * 0.5).floor();
+        let r_col_x = body.x + col_w + gap;
+        let r_col_w = (body.width - col_w - gap).max(160.0);
+
+        let row1_h = if compact_h { 64.0 } else { 72.0 };
+        if let Some(dr) = layout.driver_chip {
+            let card = Rect::new(body.x, y, col_w, row1_h);
+            draw_arc_bento_card(ctx, card, false);
+            ctx.text.draw_label(
+                "音频驱动后端",
+                &type_scale::LABEL_12.with_weight(600),
+                Rect::new(card.x + 12.0, card.y + 10.0, card.width - 24.0, 16.0),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+            draw_select_chip(
+                ctx,
+                dr,
+                &vm.driver_name,
+                WidgetState::from_input(ID_SETTINGS_AUDIO_DRIVER, input),
+            );
+        }
+        if let Some(dev_r) = layout.device_chip {
+            let card = Rect::new(r_col_x, y, r_col_w, row1_h);
+            draw_arc_bento_card(ctx, card, false);
+            ctx.text.draw_label(
+                "硬件输出设备",
+                &type_scale::LABEL_12.with_weight(600),
+                Rect::new(card.x + 12.0, card.y + 10.0, card.width - 24.0, 16.0),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+            draw_select_chip(
+                ctx,
+                dev_r,
+                &vm.output_device,
+                WidgetState::from_input(ID_SETTINGS_AUDIO_DEVICE, input),
+            );
+        }
+        y += row1_h + gap;
+
+        let row2_h = if compact_h { 68.0 } else { 76.0 };
+        if !layout.sr_buttons.is_empty() {
+            let card = Rect::new(body.x, y, col_w, row2_h);
+            draw_arc_bento_card(ctx, card, false);
+            ctx.text.draw_label(
+                "引擎采样率",
+                &type_scale::LABEL_12.with_weight(600),
+                Rect::new(card.x + 12.0, card.y + 10.0, card.width - 24.0, 16.0),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+            for (idx, &(sr, br)) in layout.sr_buttons.iter().enumerate() {
+                let lbl = match sr {
+                    44_100 => "44.1 kHz".to_owned(),
+                    48_000 => "48 kHz".to_owned(),
+                    96_000 => "96 kHz".to_owned(),
+                    other => format!("{:.1}k", other as f32 / 1000.0),
+                };
+                draw_pill_button(
+                    ctx,
+                    br,
+                    Some(&lbl),
+                    None,
+                    PillVariant::Neutral,
+                    WidgetState::from_input(ID_SETTINGS_AUDIO_SR_BASE.child(idx as u64), input)
+                        .active(vm.sample_rate == sr),
+                );
+            }
+        }
+        if !layout.buf_buttons.is_empty() {
+            let card = Rect::new(r_col_x, y, r_col_w, row2_h);
+            draw_arc_bento_card(ctx, card, false);
+            let title = format!("缓冲区大小 · {:.2} ms", vm.latency_ms);
+            ctx.text.draw_label(
+                &title,
+                &type_scale::LABEL_12.with_weight(600),
+                Rect::new(card.x + 12.0, card.y + 10.0, card.width - 24.0, 16.0),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+            for (idx, &(buf, br)) in layout.buf_buttons.iter().enumerate() {
+                let lbl = buf.to_string();
+                draw_pill_button(
+                    ctx,
+                    br,
+                    Some(&lbl),
+                    None,
+                    PillVariant::Neutral,
+                    WidgetState::from_input(ID_SETTINGS_AUDIO_BUF_BASE.child(idx as u64), input)
+                        .active(vm.buffer_size == buf),
+                );
+            }
+        }
+        y += row2_h + gap;
+
+        let row3_h = if compact_h { 70.0 } else { 78.0 };
+        if let (Some(down), Some(up), Some(mute)) =
+            (layout.met_vol_down, layout.met_vol_up, layout.met_mute)
+        {
+            let card = Rect::new(body.x, y, col_w, row3_h);
+            draw_arc_bento_card(ctx, card, false);
+            ctx.text.draw_label(
+                "节拍器电平",
+                &type_scale::LABEL_12.with_weight(600),
+                Rect::new(card.x + 12.0, card.y + 10.0, card.width - 24.0, 16.0),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+            draw_pill_button(
+                ctx,
+                down,
+                None,
+                Some(Icon::Minus),
+                PillVariant::Neutral,
+                WidgetState::from_input(ID_SETTINGS_METRONOME_VOL_DOWN, input),
+            );
+            let readout_r = Rect::new(
+                down.right() + 6.0,
+                down.y,
+                (up.x - down.right() - 12.0).max(40.0),
+                down.height,
+            );
+            draw_well(readout_r, radius::CONTROL, Some(pal.well), pal, ctx.cmds);
+            let vol_lbl = if vm.metronome_muted {
+                "Muted".to_owned()
+            } else {
+                format!("{:+.0} dB", vm.metronome_volume_db)
+            };
+            ctx.text.draw_label(
+                &vol_lbl,
+                &type_scale::READOUT_11,
+                readout_r,
+                TextAlign::Center,
+                if vm.metronome_muted { pal.muted } else { pal.ink },
+                ctx.cmds,
+            );
+            draw_pill_button(
+                ctx,
+                up,
+                None,
+                Some(Icon::Plus),
+                PillVariant::Neutral,
+                WidgetState::from_input(ID_SETTINGS_METRONOME_VOL_UP, input),
+            );
+            draw_pill_button(
+                ctx,
+                mute,
+                Some(if vm.metronome_muted { "已静音" } else { "静音" }),
+                None,
+                PillVariant::Tinted(pal.record),
+                WidgetState::from_input(ID_SETTINGS_METRONOME_MUTE, input).active(vm.metronome_muted),
+            );
+        }
+        if let (Some(routing), Some(count_in)) = (layout.met_routing, layout.count_in) {
+            let card = Rect::new(r_col_x, y, r_col_w, row3_h);
+            draw_arc_bento_card(ctx, card, false);
+            ctx.text.draw_label(
+                "节拍器路由与预备拍",
+                &type_scale::LABEL_12.with_weight(600),
+                Rect::new(card.x + 12.0, card.y + 10.0, card.width - 24.0, 16.0),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+            draw_select_chip(
+                ctx,
+                routing,
+                &vm.metronome_routing,
+                WidgetState::from_input(ID_SETTINGS_METRONOME_ROUTING, input),
+            );
+            let count_lbl = match vm.count_in_bars {
+                0 => "预备拍: 关".to_owned(),
+                n => format!("预备拍: {n} 小节"),
+            };
+            draw_select_chip(
+                ctx,
+                count_in,
+                &count_lbl,
+                WidgetState::from_input(ID_SETTINGS_COUNT_IN, input),
+            );
+        }
+        y += row3_h + gap;
+
+        let row4_h = if compact_h { 48.0 } else { 58.0 };
+        if let Some(dag_r) = layout.dag_workers {
+            let card = Rect::new(body.x, y, body.width, row4_h);
+            draw_arc_bento_card(ctx, card, false);
+            paint_row_labels(
+                ctx,
+                card,
+                "多核 DAG 并行渲染池",
+                "确定性音轨与设备并行工作线程数",
+                dag_r.x,
+            );
+            let lbl = format!("{} workers", vm.dag_workers);
+            draw_select_chip(
+                ctx,
+                dag_r,
+                &lbl,
+                WidgetState::from_input(ID_SETTINGS_DAG_WORKERS, input),
+            );
+        }
+    } else {
+        let row_h = 38.0;
+        if let Some(dr) = layout.driver_chip {
+            let row = Rect::new(body.x, y, body.width, row_h);
+            paint_setting_row_frame(ctx, row);
+            paint_row_labels(ctx, row, "Audio Driver", "Active host API", dr.x);
+            draw_select_chip(
+                ctx,
+                dr,
+                &vm.driver_name,
+                WidgetState::from_input(ID_SETTINGS_AUDIO_DRIVER, input),
+            );
+            y += row_h + 6.0;
+        }
+        if let Some(dev_r) = layout.device_chip {
+            let row = Rect::new(body.x, y, body.width, row_h);
+            paint_setting_row_frame(ctx, row);
+            paint_row_labels(ctx, row, "Output Device", "Hardware endpoint", dev_r.x);
+            draw_select_chip(
+                ctx,
+                dev_r,
+                &vm.output_device,
+                WidgetState::from_input(ID_SETTINGS_AUDIO_DEVICE, input),
+            );
+            y += row_h + 6.0;
+        }
+        if let Some((_, first_sr)) = layout.sr_buttons.first() {
+            let row = Rect::new(body.x, y, body.width, row_h);
+            paint_setting_row_frame(ctx, row);
+            paint_row_labels(ctx, row, "Sample Rate", "DSP clock", first_sr.x);
+            for (idx, &(sr, br)) in layout.sr_buttons.iter().enumerate() {
+                let lbl = format!("{:.1}k", sr as f32 / 1000.0);
+                draw_pill_button(
+                    ctx,
+                    br,
+                    Some(&lbl),
+                    None,
+                    PillVariant::Neutral,
+                    WidgetState::from_input(ID_SETTINGS_AUDIO_SR_BASE.child(idx as u64), input)
+                        .active(vm.sample_rate == sr),
+                );
+            }
+            y += row_h + 6.0;
+        }
+        if let Some((_, first_buf)) = layout.buf_buttons.first() {
+            let row = Rect::new(body.x, y, body.width, row_h);
+            paint_setting_row_frame(ctx, row);
+            paint_row_labels(ctx, row, "Buffer Size", &lat_str, first_buf.x);
+            for (idx, &(buf, br)) in layout.buf_buttons.iter().enumerate() {
+                let lbl = buf.to_string();
+                draw_pill_button(
+                    ctx,
+                    br,
+                    Some(&lbl),
+                    None,
+                    PillVariant::Neutral,
+                    WidgetState::from_input(ID_SETTINGS_AUDIO_BUF_BASE.child(idx as u64), input)
+                        .active(vm.buffer_size == buf),
+                );
+            }
+            y += row_h + 6.0;
+        }
+        if let (Some(down), Some(up), Some(mute)) =
+            (layout.met_vol_down, layout.met_vol_up, layout.met_mute)
+        {
+            let row = Rect::new(body.x, y, body.width, row_h);
+            paint_setting_row_frame(ctx, row);
+            paint_row_labels(ctx, row, "Metronome", "Click level", down.x);
+            draw_pill_button(
+                ctx,
+                down,
+                None,
+                Some(Icon::Minus),
+                PillVariant::Neutral,
+                WidgetState::from_input(ID_SETTINGS_METRONOME_VOL_DOWN, input),
+            );
+            let readout_r = Rect::new(down.right() + 4.0, down.y, (up.x - down.right() - 8.0).max(32.0), down.height);
+            draw_well(readout_r, radius::CONTROL, None, pal, ctx.cmds);
+            let vol_lbl = if vm.metronome_muted {
+                "Muted".to_owned()
+            } else {
+                format!("{:+.0} dB", vm.metronome_volume_db)
+            };
+            ctx.text.draw_label(
+                &vol_lbl,
+                &type_scale::READOUT_11,
+                readout_r,
+                TextAlign::Center,
+                if vm.metronome_muted { pal.muted } else { pal.ink },
+                ctx.cmds,
+            );
+            draw_pill_button(
+                ctx,
+                up,
+                None,
+                Some(Icon::Plus),
+                PillVariant::Neutral,
+                WidgetState::from_input(ID_SETTINGS_METRONOME_VOL_UP, input),
+            );
+            draw_pill_button(
+                ctx,
+                mute,
+                Some(if vm.metronome_muted { "Muted" } else { "Mute" }),
+                None,
+                PillVariant::Tinted(pal.record),
+                WidgetState::from_input(ID_SETTINGS_METRONOME_MUTE, input).active(vm.metronome_muted),
+            );
+            y += row_h + 6.0;
+        }
+        if let (Some(routing), Some(count_in)) = (layout.met_routing, layout.count_in) {
+            let row = Rect::new(body.x, y, body.width, row_h);
+            paint_setting_row_frame(ctx, row);
+            paint_row_labels(ctx, row, "Routing & Count-In", "Pre-roll", routing.x);
+            draw_select_chip(
+                ctx,
+                routing,
+                &vm.metronome_routing,
+                WidgetState::from_input(ID_SETTINGS_METRONOME_ROUTING, input),
+            );
+            let count_lbl = format!("{} Bar", vm.count_in_bars);
+            draw_select_chip(
+                ctx,
+                count_in,
+                &count_lbl,
+                WidgetState::from_input(ID_SETTINGS_COUNT_IN, input),
+            );
+            y += row_h + 6.0;
+        }
+        if let Some(dag_r) = layout.dag_workers {
+            let row = Rect::new(body.x, y, body.width, row_h);
+            paint_setting_row_frame(ctx, row);
+            paint_row_labels(ctx, row, "DAG Workers", "Parallel DSP", dag_r.x);
+            let lbl = format!("{} workers", vm.dag_workers);
+            draw_select_chip(
+                ctx,
+                dag_r,
+                &lbl,
+                WidgetState::from_input(ID_SETTINGS_DAG_WORKERS, input),
+            );
+        }
     }
 }
 
@@ -2052,31 +2516,41 @@ fn paint_shortcuts_tab(
             continue;
         };
         let capturing = state.capturing_action_id.as_deref() == Some(entry.action_id.as_str());
-        draw_well(
-            r_lay.row_rect,
-            radius::CONTROL,
-            Some(if capturing {
-                pal.select.with_alpha(0.10)
-            } else {
-                pal.sheet
-            }),
-            pal,
-            ctx.cmds,
-        );
-        let text_w = (r_lay.rebind_rect.x - r_lay.row_rect.x - 16.0).max(40.0);
-        let title = if let Some(conflict) = &entry.conflict {
-            format!("{}  [{}]", entry.label, conflict)
+        draw_arc_bento_card(ctx, r_lay.row_rect, capturing);
+        let text_w = (r_lay.rebind_rect.x - r_lay.row_rect.x - 18.0).max(40.0);
+        if r_lay.row_rect.height >= 40.0 {
+            ctx.text.draw_label(
+                &entry.label,
+                &type_scale::LABEL_12,
+                Rect::new(r_lay.row_rect.x + 12.0, r_lay.row_rect.y + 5.0, text_w, 16.0),
+                TextAlign::Start,
+                if entry.conflict.is_some() { pal.record } else { pal.ink },
+                ctx.cmds,
+            );
+            let sub = entry.conflict.as_deref().unwrap_or(entry.scope.as_str());
+            ctx.text.draw_label(
+                sub,
+                &type_scale::CAPTION_10,
+                Rect::new(r_lay.row_rect.x + 12.0, r_lay.row_rect.y + 22.0, text_w, 14.0),
+                TextAlign::Start,
+                if entry.conflict.is_some() { pal.record } else { pal.muted },
+                ctx.cmds,
+            );
         } else {
-            format!("{}  ·  {}", entry.label, entry.scope)
-        };
-        ctx.text.draw_label(
-            &title,
-            &type_scale::BODY_12,
-            Rect::new(r_lay.row_rect.x + 10.0, r_lay.row_rect.y, text_w, r_lay.row_rect.height),
-            TextAlign::Start,
-            if entry.conflict.is_some() { pal.record } else { pal.ink },
-            ctx.cmds,
-        );
+            let title = if let Some(conflict) = &entry.conflict {
+                format!("{}  [{}]", entry.label, conflict)
+            } else {
+                format!("{}  ·  {}", entry.label, entry.scope)
+            };
+            ctx.text.draw_label(
+                &title,
+                &type_scale::BODY_12,
+                Rect::new(r_lay.row_rect.x + 10.0, r_lay.row_rect.y, text_w, r_lay.row_rect.height),
+                TextAlign::Start,
+                if entry.conflict.is_some() { pal.record } else { pal.ink },
+                ctx.cmds,
+            );
+        }
 
         let bind_label = if capturing {
             "Press key..."
@@ -2645,12 +3119,17 @@ fn paint_theme_tab(
     };
     let compact_w = layout.body.width < 760.0;
     let compact_h = layout.body.height < 520.0 || (compact_w && layout.body.height < 560.0);
-    let deck_heading_h = if compact_h { 18.0 } else { 24.0 };
-    let row_h = if compact_h { 34.0 } else { 44.0 };
+    let deck_heading_h = if compact_h { 18.0 } else { 22.0 };
+    let craft_h = if compact_h { 34.0 } else { 52.0 };
+    let row_h = if compact_h { 34.0 } else { 48.0 };
     let btn_y_off = (row_h - 26.0) * 0.5;
-    let deck_heading_y = first_craft_r.y - btn_y_off - deck_heading_h;
+    let deck_heading_y = if compact_h {
+        first_craft_r.y - (craft_h - 26.0) * 0.5 - deck_heading_h
+    } else {
+        first_craft_r.y - deck_heading_h
+    };
     ctx.text.draw_label(
-        "Craft, Backdrop & Customization",
+        "工艺质感、背景着色器与主题包",
         &type_scale::LABEL_12.with_weight(600),
         Rect::new(layout.body.x, deck_heading_y, layout.body.width, 18.0),
         TextAlign::Start,
@@ -2658,28 +3137,73 @@ fn paint_theme_tab(
         ctx.cmds,
     );
 
-    // Row 1: Control Craft Switcher
-    let row1_y = first_craft_r.y - btn_y_off;
-    let row1 = Rect::new(layout.body.x, row1_y, layout.body.width, row_h);
-    paint_setting_row_frame(ctx, row1);
-    let craft_sub = if compact_w {
-        "Tactile finish for knobs & faders"
-    } else {
-        "Decoupled tactile finish applied across knobs, faders & buttons"
-    };
-    paint_row_labels(ctx, row1, "Control Craft", craft_sub, first_craft_r.x);
     let current_craft_override = ws.craft_override.or(vm.control_craft);
-    for (idx, &(craft_opt, br)) in layout.craft_buttons.iter().enumerate() {
-        let lbl = CRAFT_OPTIONS[idx].1;
-        draw_pill_button(
-            ctx,
-            br,
-            Some(lbl),
-            None,
-            PillVariant::Neutral,
-            WidgetState::from_input(ID_SETTINGS_CRAFT_BASE.child(idx as u64), input)
-                .active(current_craft_override == craft_opt),
-        );
+    if compact_h {
+        let row1_y = first_craft_r.y - (craft_h - 26.0) * 0.5;
+        let row1 = Rect::new(layout.body.x, row1_y, layout.body.width, craft_h);
+        paint_setting_row_frame(ctx, row1);
+        paint_row_labels(ctx, row1, "Control Craft", "Tactile finish for knobs & faders", first_craft_r.x);
+        for (idx, &(craft_opt, br)) in layout.craft_buttons.iter().enumerate() {
+            let lbl = CRAFT_OPTIONS[idx].1;
+            draw_pill_button(
+                ctx,
+                br,
+                Some(lbl),
+                None,
+                PillVariant::Neutral,
+                WidgetState::from_input(ID_SETTINGS_CRAFT_BASE.child(idx as u64), input)
+                    .active(current_craft_override == craft_opt),
+            );
+        }
+    } else {
+        let craft_subs = ["跟随主题", "釉面陶瓷", "活版凹压", "通透磨砂", "阳极拉丝"];
+        let craft_dots = [
+            pal.select,
+            Color::rgb(0xE8, 0xDF, 0xD2),
+            Color::rgb(0x9E, 0x8C, 0x76),
+            Color::rgb(0x74, 0xB8, 0xC8),
+            Color::rgb(0x88, 0x92, 0xA2),
+        ];
+        for (idx, &(craft_opt, br)) in layout.craft_buttons.iter().enumerate() {
+            let wid = ID_SETTINGS_CRAFT_BASE.child(idx as u64);
+            let active = current_craft_override == craft_opt;
+            let hovered = input.hovered() == Some(wid);
+            draw_arc_bento_card(ctx, br, active);
+            if hovered && !active {
+                ctx.cmds.push(Command::RoundedRect {
+                    rect: br,
+                    radii: [10.0; 4],
+                    fill: pal.select.with_alpha(0.06),
+                    border_width: 1.0,
+                    border_color: pal.line_strong,
+                });
+            }
+            let dot_r = Rect::new(br.x + 10.5, br.center().y - 7.5, 15.0, 15.0);
+            ctx.cmds.push(Command::RoundedRect {
+                rect: dot_r,
+                radii: [7.5; 4],
+                fill: craft_dots[idx],
+                border_width: 1.0,
+                border_color: if active { pal.select } else { pal.line_strong },
+            });
+            let lbl = CRAFT_OPTIONS[idx].1;
+            ctx.text.draw_label(
+                lbl,
+                &type_scale::LABEL_12.with_weight(600),
+                Rect::new(br.x + 32.0, br.y + 9.0, (br.width - 40.0).max(24.0), 16.0),
+                TextAlign::Start,
+                if active { pal.select } else { pal.ink },
+                ctx.cmds,
+            );
+            ctx.text.draw_label(
+                craft_subs[idx],
+                &type_scale::CAPTION_10,
+                Rect::new(br.x + 32.0, br.y + 27.0, (br.width - 40.0).max(24.0), 14.0),
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+        }
     }
 
     let ambient_lbl = match vm.ambient_mode {
@@ -2979,6 +3503,29 @@ fn paint_extensions_tab(
 ) {
     let pal = ctx.palette;
     let mut y = layout.body.y;
+    let hero_r = Rect::new(layout.body.x, y, layout.body.width, 66.0);
+    draw_arc_bento_card(ctx, hero_r, false);
+    let summary_text = vm
+        .clap_scan_summary
+        .as_deref()
+        .unwrap_or("独立进程 CLAP 1.2 插件沙箱与代数隔离监控器就绪");
+    let right_limit = layout.clap_rescan_btn.map_or(hero_r.right() - 12.0, |r| r.x - 10.0);
+    ctx.text.draw_label(
+        "CLAP 插件进程隔离沙箱",
+        &type_scale::LABEL_13.with_weight(600),
+        Rect::new(hero_r.x + 14.0, hero_r.y + 8.0, (right_limit - hero_r.x - 16.0).max(80.0), 18.0),
+        TextAlign::Start,
+        pal.ink,
+        ctx.cmds,
+    );
+    ctx.text.draw_label(
+        summary_text,
+        &type_scale::CAPTION_10,
+        Rect::new(hero_r.x + 244.0, hero_r.y + 39.0, (right_limit - hero_r.x - 248.0).max(40.0), 16.0),
+        TextAlign::Start,
+        pal.muted,
+        ctx.cmds,
+    );
 
     if let Some(def_r) = layout.clap_default_paths_toggle {
         pur_draw_default_paths_row(ctx, def_r, vm.include_default_clap_paths, input);
@@ -2993,10 +3540,10 @@ fn paint_extensions_tab(
             WidgetState::from_input(ID_SETTINGS_CLAP_RESCAN, input),
         );
     }
-    y += 40.0;
+    y += 76.0;
 
     for &(idx, rem_r) in &layout.clap_remove_paths {
-        let path_row = Rect::new(layout.body.x, y, layout.body.width, 24.0);
+        let path_row = Rect::new(layout.body.x, y, layout.body.width, 26.0);
         draw_well(path_row, radius::CONTROL, Some(pal.sheet), pal, ctx.cmds);
         let path_txt = vm
             .clap_search_paths
@@ -3005,7 +3552,7 @@ fn paint_extensions_tab(
         ctx.text.draw_label(
             path_txt,
             &type_scale::MONO_10_5,
-            Rect::new(path_row.x + 8.0, path_row.y, (rem_r.x - path_row.x - 14.0).max(40.0), path_row.height),
+            Rect::new(path_row.x + 10.0, path_row.y, (rem_r.x - path_row.x - 16.0).max(40.0), path_row.height),
             TextAlign::Start,
             pal.sub,
             ctx.cmds,
@@ -3018,32 +3565,13 @@ fn paint_extensions_tab(
             PillVariant::Ghost,
             WidgetState::from_input(ID_SETTINGS_CLAP_REMOVE_PATH_BASE.child(idx as u64), input),
         );
-        y += 28.0;
+        y += 32.0;
     }
 
-    let summary_r = Rect::new(layout.body.x, y, layout.body.width, 28.0);
-    draw_well(summary_r, radius::CONTROL, Some(pal.sheet_2), pal, ctx.cmds);
-    let summary_text = vm.clap_scan_summary.as_deref().unwrap_or(
-        "Out-of-process CLAP 1.2 scanner & generation-fenced worker supervisor ready",
-    );
-    ctx.text.draw_label(
-        summary_text,
-        &type_scale::SMALL_10_5,
-        summary_r.inflate_xy(-10.0, 0.0),
-        TextAlign::Start,
-        pal.sub,
-        ctx.cmds,
-    );
-
     if layout.clap_rows.is_empty() {
-        let empty_r = Rect::new(
-            layout.body.x,
-            summary_r.bottom() + 24.0,
-            layout.body.width,
-            32.0,
-        );
+        let empty_r = Rect::new(layout.body.x, y + 18.0, layout.body.width, 32.0);
         ctx.text.draw_label(
-            "No CLAP plugins scanned or quarantined yet. Click 'Rescan CLAP Plugins' to probe.",
+            "尚未扫描或隔离任何 CLAP 插件，点击右上角 Rescan CLAP Plugins 开始探测。",
             &type_scale::BODY_12,
             empty_r,
             TextAlign::Center,
@@ -3057,7 +3585,7 @@ fn paint_extensions_tab(
         let Some(plugin) = vm.clap_plugins.get(r_lay.index) else {
             continue;
         };
-        draw_well(r_lay.row_rect, radius::CONTROL, Some(pal.sheet), pal, ctx.cmds);
+        draw_arc_bento_card(ctx, r_lay.row_rect, false);
         let (badge_col, status_txt) = match &plugin.status {
             ClapPluginStatusVm::Verified => (pal.run, "Verified".to_owned()),
             ClapPluginStatusVm::Ready { generation, .. } => {
@@ -3077,33 +3605,29 @@ fn paint_extensions_tab(
             }
         };
         ctx.cmds.push(Command::Circle {
-            center: Point::new(r_lay.row_rect.x + 12.0, r_lay.row_rect.center().y),
+            center: Point::new(r_lay.row_rect.x + 14.0, r_lay.row_rect.y + 18.0),
             radius: 3.5,
             color: badge_col,
         });
         let right_edge = r_lay
             .action_rect
-            .map_or(r_lay.row_rect.right() - 8.0, |a| a.x - 8.0);
-        let info_w = (right_edge - r_lay.row_rect.x - 24.0).max(40.0);
-        let label = format!("{} ({}) · {}", plugin.name, plugin.vendor, status_txt);
+            .map_or(r_lay.row_rect.right() - 10.0, |a| a.x - 10.0);
+        let info_w = (right_edge - r_lay.row_rect.x - 28.0).max(40.0);
+        let title = format!("{} · {}", plugin.name, plugin.vendor);
         ctx.text.draw_label(
-            &label,
-            &type_scale::BODY_12,
-            Rect::new(
-                r_lay.row_rect.x + 22.0,
-                r_lay.row_rect.y,
-                info_w,
-                r_lay.row_rect.height,
-            ),
+            &title,
+            &type_scale::LABEL_12.with_weight(600),
+            Rect::new(r_lay.row_rect.x + 24.0, r_lay.row_rect.y + 8.0, info_w, 18.0),
             TextAlign::Start,
-            if matches!(
-                plugin.status,
-                ClapPluginStatusVm::Crashed { .. } | ClapPluginStatusVm::Quarantined { .. }
-            ) {
-                pal.record
-            } else {
-                pal.ink
-            },
+            pal.ink,
+            ctx.cmds,
+        );
+        ctx.text.draw_label(
+            &status_txt,
+            &type_scale::CAPTION_10,
+            Rect::new(r_lay.row_rect.x + 24.0, r_lay.row_rect.y + 28.0, info_w, 16.0),
+            TextAlign::Start,
+            badge_col,
             ctx.cmds,
         );
         if let Some(ar) = r_lay.action_rect {
@@ -3111,7 +3635,7 @@ fn paint_extensions_tab(
                 ClapRowAction::ReloadWorker(_) => draw_pill_button(
                     ctx,
                     ar,
-                    Some("Reload Worker"),
+                    Some("Reload"),
                     None,
                     PillVariant::Tinted(pal.record),
                     WidgetState::from_input(
