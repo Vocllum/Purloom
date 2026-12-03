@@ -8,13 +8,16 @@
 
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
-    radius, type_scale, AmbientMode, CursorIcon, Dismiss, HitRegion, HitStack, InputState, Key,
-    Modifiers, OverlayEntry, OverlayId, OverlayStack, Sense, TextAlign, ThemeId, WidgetId,
-    Workspace, ZLayer,
+    radius, type_scale, AmbientMode, BackdropShaderKind, BackdropSpec, ClipHue, ControlCraft,
+    CuratedThemeKind, CursorIcon, Dismiss, HitRegion, HitStack, InputState, Key, Modifiers,
+    OverlayEntry, OverlayId, OverlayStack, Palette, Sense, TextAlign, ThemeCraft, ThemeId,
+    WidgetId, Workspace, ZLayer,
 };
 use purloom_widgets::{
-    draw_float_glass, draw_icon, draw_pill_button, draw_search_field, draw_select_chip,
-    draw_toggle_switch, draw_well, FloatGlassOptions, Icon, PaintCtx, PillVariant, WidgetState,
+    draw_clip, draw_float_glass, draw_icon, draw_knob, draw_pill_button, draw_search_field,
+    draw_seam, draw_select_chip, draw_sheet, draw_toggle_switch, draw_well, draw_well_crafted,
+    ClipContent, ClipSpec, FloatGlassOptions, Icon, KnobSpec, KnobStyle, MiniMidiNote, PaintCtx,
+    PillVariant, WidgetState,
 };
 
 pub const OVL_SETTINGS_MODAL: OverlayId = OverlayId(1_000_020);
@@ -56,7 +59,14 @@ pub const ID_SETTINGS_SHORTCUT_RESET_ALL: WidgetId =
 
 // Theme tab
 pub const ID_SETTINGS_THEME_CARD_BASE: WidgetId = WidgetId::named("settings.theme.card");
+pub const ID_SETTINGS_CRAFT_BASE: WidgetId = WidgetId::named("settings.theme.craft");
+pub const ID_SETTINGS_BACKDROP_PRESET_BASE: WidgetId =
+    WidgetId::named("settings.theme.backdrop_preset");
+pub const ID_SETTINGS_THEME_BACKDROP_IMAGE: WidgetId =
+    WidgetId::named("settings.theme.backdrop_image");
 pub const ID_SETTINGS_THEME_IMPORT_JSON: WidgetId = WidgetId::named("settings.theme.import_json");
+pub const ID_SETTINGS_THEME_CREATE_FROM_CURRENT: WidgetId =
+    WidgetId::named("settings.theme.create_from_current");
 pub const ID_SETTINGS_AMBIENT_MODE: WidgetId = WidgetId::named("settings.theme.ambient");
 pub const ID_SETTINGS_REDUCED_MOTION: WidgetId = WidgetId::named("settings.theme.reduced_motion");
 pub const ID_SETTINGS_REDUCE_TRANSPARENCY: WidgetId =
@@ -97,6 +107,34 @@ pub const SHORTCUT_SCOPES: &[&str] = &[
     "Automation",
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BackdropPresetKind {
+    Auto,
+    TideOcean,
+    GradientWave,
+    Solid,
+}
+
+impl BackdropPresetKind {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::TideOcean, Self::GradientWave, Self::Solid];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::TideOcean => "Ocean",
+            Self::GradientWave => "Wave",
+            Self::Solid => "Solid",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThemeCardKind {
+    BuiltIn(ThemeId),
+    Curated(CuratedThemeKind),
+    CustomActive(String),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SettingsTab {
     #[default]
@@ -121,8 +159,18 @@ impl SettingsTab {
             Self::General => "General",
             Self::Audio => "Audio",
             Self::Shortcuts => "Shortcuts",
-            Self::Theme => "Theme",
+            Self::Theme => "Theme Center",
             Self::Extensions => "Extensions / CLAP",
+        }
+    }
+
+    pub const fn icon(self) -> Icon {
+        match self {
+            Self::General => Icon::LayoutEdit,
+            Self::Audio => Icon::WaveSine,
+            Self::Shortcuts => Icon::Pointer,
+            Self::Theme => Icon::Synth,
+            Self::Extensions => Icon::Link,
         }
     }
 }
@@ -235,6 +283,9 @@ pub struct SettingsDialogVm {
     pub shortcuts: Vec<ShortcutEntryVm>,
     // Theme
     pub active_theme: ThemeId,
+    pub control_craft: Option<ControlCraft>,
+    pub custom_theme_id: Option<String>,
+    pub custom_theme_name: Option<String>,
     pub ambient_mode: AmbientMode,
     pub reduced_motion: bool,
     pub reduce_transparency: bool,
@@ -268,6 +319,9 @@ impl Default for SettingsDialogVm {
             dag_workers: 4,
             shortcuts: Vec::new(),
             active_theme: ThemeId::Day,
+            control_craft: None,
+            custom_theme_id: None,
+            custom_theme_name: None,
             ambient_mode: AmbientMode::Calm,
             reduced_motion: false,
             reduce_transparency: false,
@@ -303,7 +357,12 @@ pub enum SettingsUiAction {
     ResetShortcut(String),
     ResetAllShortcuts,
     SetTheme(ThemeId),
+    ApplyCuratedTheme(CuratedThemeKind),
+    SetControlCraft(Option<ControlCraft>),
+    SetBackdropPreset(BackdropPresetKind),
+    PickCustomBackdropImage,
     ImportCustomTheme,
+    CreateThemeFromCurrent,
     CycleAmbientMode,
     ToggleReducedMotion,
     ToggleReduceTransparency,
@@ -321,12 +380,20 @@ pub enum SettingsUiAction {
 }
 
 #[derive(Clone, Debug)]
+pub struct SettingsNavGroupLayout {
+    pub heading: &'static str,
+    pub heading_rect: Rect,
+    pub items: Vec<(usize, SettingsTab, Rect)>,
+}
+
+#[derive(Clone, Debug)]
 pub struct SettingsModalLayout {
     pub win: Rect,
     pub rect: Rect,
     pub header: Rect,
     pub close_btn: Rect,
-    pub tab_bar: Rect,
+    pub nav_rail: Rect,
+    pub nav_groups: Vec<SettingsNavGroupLayout>,
     pub tab_rects: [Rect; 5],
     pub body: Rect,
     pub footer: Rect,
@@ -355,8 +422,12 @@ pub struct SettingsModalLayout {
     pub shortcut_rows: Vec<ShortcutRowLayout>,
     pub shortcut_reset_all: Option<Rect>,
     // Theme
-    pub theme_cards: Vec<(ThemeId, Rect)>,
+    pub theme_cards: Vec<(ThemeCardKind, Rect)>,
+    pub craft_buttons: Vec<(Option<ControlCraft>, Rect)>,
+    pub backdrop_presets: Vec<(BackdropPresetKind, Rect)>,
+    pub backdrop_image_btn: Option<Rect>,
     pub theme_import_btn: Option<Rect>,
+    pub theme_create_btn: Option<Rect>,
     pub ambient_chip: Option<Rect>,
     pub reduced_motion_toggle: Option<Rect>,
     pub reduce_transparency_toggle: Option<Rect>,
@@ -436,6 +507,14 @@ pub fn filtered_shortcuts<'a>(
         .collect()
 }
 
+pub const CRAFT_OPTIONS: [(Option<ControlCraft>, &str); 5] = [
+    (None, "Auto"),
+    (Some(ControlCraft::Glaze), "Glaze"),
+    (Some(ControlCraft::Letterpress), "Letterpress"),
+    (Some(ControlCraft::Frost), "Frost"),
+    (Some(ControlCraft::Anodized), "Anodized"),
+];
+
 /// Computes non-overlapping, clamped layout for the Settings modal on `ZLayer::Modal`.
 pub fn layout_settings_modal(
     win: Rect,
@@ -453,25 +532,61 @@ pub fn layout_settings_modal(
     let pad = 16.0;
     let header = Rect::new(rect.x + pad, rect.y + 10.0, rect.width - pad * 2.0, 32.0);
     let close_btn = Rect::new(header.right() - 24.0, header.center().y - 12.0, 24.0, 24.0);
-    let tab_bar = Rect::new(rect.x + pad, header.bottom() + 8.0, rect.width - pad * 2.0, 30.0);
-    let inner_tab_w = (tab_bar.width - 4.0).max(0.0);
-    // Proportional tab widths matching label lengths so "Extensions / CLAP" never truncates.
-    const TAB_WEIGHTS: [f32; 5] = [1.0, 0.9, 1.15, 0.9, 1.55];
-    let total_w: f32 = TAB_WEIGHTS.iter().sum();
-    let mut tab_rects = [Rect::ZERO; 5];
-    let mut tx = tab_bar.x + 2.0;
-    for (i, &wt) in TAB_WEIGHTS.iter().enumerate() {
-        let tw = inner_tab_w * (wt / total_w);
-        tab_rects[i] = Rect::new(tx, tab_bar.y + 2.0, tw, 26.0);
-        tx += tw;
-    }
     let footer = Rect::new(rect.x + pad, rect.bottom() - 42.0, rect.width - pad * 2.0, 30.0);
     let done_btn = Rect::new(footer.right() - 88.0, footer.center().y - 13.0, 88.0, 26.0);
+
+    let split_top = header.bottom() + 14.0;
+    let split_h = (footer.y - split_top - 10.0).max(80.0);
+    let nav_w = 216.0_f32
+        .min((rect.width - pad * 3.0) * 0.28)
+        .max(148.0);
+    let nav_rail = Rect::new(rect.x + pad, split_top, nav_w, split_h);
+
+    let mut tab_rects = [Rect::ZERO; 5];
+    let mut nav_groups = Vec::with_capacity(3);
+    let nav_pad = 10.0;
+    let item_w = (nav_rail.width - nav_pad * 2.0).max(80.0);
+    let mut ny = nav_rail.y + 12.0;
+
+    let group_specs: [(&str, &[(usize, SettingsTab)]); 3] = [
+        (
+            "WORKSPACE",
+            &[
+                (0, SettingsTab::General),
+                (1, SettingsTab::Audio),
+                (2, SettingsTab::Shortcuts),
+            ],
+        ),
+        ("APPEARANCE", &[(3, SettingsTab::Theme)]),
+        ("PLUGINS", &[(4, SettingsTab::Extensions)]),
+    ];
+
+    for (g_idx, (heading, tabs)) in group_specs.iter().enumerate() {
+        if g_idx > 0 {
+            ny += 10.0;
+        }
+        let heading_rect = Rect::new(nav_rail.x + nav_pad + 4.0, ny, (item_w - 4.0).max(40.0), 16.0);
+        ny += 18.0;
+        let mut items = Vec::with_capacity(tabs.len());
+        for &(tab_idx, tab) in *tabs {
+            let item_r = Rect::new(nav_rail.x + nav_pad, ny, item_w, 30.0);
+            tab_rects[tab_idx] = item_r;
+            items.push((tab_idx, tab, item_r));
+            ny += 32.0;
+        }
+        nav_groups.push(SettingsNavGroupLayout {
+            heading,
+            heading_rect,
+            items,
+        });
+    }
+
+    let body_x = nav_rail.right() + 16.0;
     let body = Rect::new(
-        rect.x + pad,
-        tab_bar.bottom() + 12.0,
-        rect.width - pad * 2.0,
-        (footer.y - tab_bar.bottom() - 22.0).max(80.0),
+        body_x,
+        split_top,
+        (rect.right() - pad - body_x).max(200.0),
+        split_h,
     );
 
     let mut out = SettingsModalLayout {
@@ -479,7 +594,8 @@ pub fn layout_settings_modal(
         rect,
         header,
         close_btn,
-        tab_bar,
+        nav_rail,
+        nav_groups,
         tab_rects,
         body,
         footer,
@@ -505,7 +621,11 @@ pub fn layout_settings_modal(
         shortcut_rows: Vec::new(),
         shortcut_reset_all: None,
         theme_cards: Vec::new(),
+        craft_buttons: Vec::new(),
+        backdrop_presets: Vec::new(),
+        backdrop_image_btn: None,
         theme_import_btn: None,
+        theme_create_btn: None,
         ambient_chip: None,
         reduced_motion_toggle: None,
         reduce_transparency_toggle: None,
@@ -648,27 +768,187 @@ pub fn layout_settings_modal(
             }
         }
         SettingsTab::Theme => {
-            let gap = 10.0;
-            let count = ThemeId::ALL.len().max(1) as f32;
-            let card_w = (body.width - gap * (count - 1.0)) / count;
-            let card_h = 96.0;
-            for (i, &tid) in ThemeId::ALL.iter().enumerate() {
-                let cx = body.x + i as f32 * (card_w + gap);
-                out.theme_cards
-                    .push((tid, Rect::new(cx, body.y, card_w, card_h)));
+            let mut card_kinds: Vec<ThemeCardKind> = ThemeId::ALL
+                .into_iter()
+                .map(ThemeCardKind::BuiltIn)
+                .collect();
+            for curated in CuratedThemeKind::ALL {
+                card_kinds.push(ThemeCardKind::Curated(curated));
             }
-            let mut y = body.y + card_h + 14.0;
-            let row_h = 40.0;
-            out.theme_import_btn = Some(Rect::new(body.right() - 166.0, y + 7.0, 156.0, 26.0));
-            y += row_h + 8.0;
-            out.ambient_chip = Some(Rect::new(body.right() - 150.0, y + 7.0, 140.0, 26.0));
-            y += row_h + 8.0;
-            out.reduced_motion_toggle =
-                Some(Rect::new(body.right() - 48.0, y + 9.0, 38.0, 22.0));
-            y += row_h + 8.0;
-            if y + row_h <= body.bottom() + 2.0 {
-                out.reduce_transparency_toggle =
-                    Some(Rect::new(body.right() - 48.0, y + 9.0, 38.0, 22.0));
+            if let Some(name) = vm.custom_theme_name.as_deref() {
+                let is_curated = vm
+                    .custom_theme_id
+                    .as_deref()
+                    .and_then(CuratedThemeKind::from_id)
+                    .is_some();
+                if !is_curated && !name.trim().is_empty() {
+                    card_kinds.push(ThemeCardKind::CustomActive(name.to_owned()));
+                }
+            }
+
+            let compact_w = body.width < 760.0;
+            let compact_h = body.height < 520.0 || (compact_w && body.height < 560.0);
+            let cols = 3usize;
+            let rows = card_kinds.len().div_ceil(cols).max(1);
+            let gap_x = 12.0;
+            let gap_y = if compact_h { 6.0 } else { 10.0 };
+            let header_h = if compact_h { 24.0 } else { 28.0 };
+            let grid_top = body.y + header_h;
+            let grid_to_deck_gap = if compact_h { 8.0 } else { 12.0 };
+            let deck_heading_h = if compact_h { 18.0 } else { 24.0 };
+            let row_h = if compact_h { 34.0 } else { 44.0 };
+            let row_gap = if compact_h { 5.0 } else { 8.0 };
+            let deck_rows = if compact_w { 4.0 } else { 3.0 };
+            let deck_h = deck_heading_h + deck_rows * row_h + (deck_rows - 1.0) * row_gap;
+            let grid_avail_h = (body.bottom() - deck_h - grid_to_deck_gap - grid_top)
+                .max(rows as f32 * 48.0);
+            let card_w = ((body.width - gap_x * (cols as f32 - 1.0)) / cols as f32).max(120.0);
+            let card_h = ((grid_avail_h - gap_y * (rows as f32 - 1.0)) / rows as f32)
+                .clamp(48.0, 142.0);
+
+            for (i, kind) in card_kinds.into_iter().enumerate() {
+                let col = i % cols;
+                let row = i / cols;
+                let cx = body.x + col as f32 * (card_w + gap_x);
+                let cy = grid_top + row as f32 * (card_h + gap_y);
+                out.theme_cards
+                    .push((kind, Rect::new(cx, cy, card_w, card_h)));
+            }
+
+            let deck_top = grid_top
+                + rows as f32 * card_h
+                + (rows.saturating_sub(1)) as f32 * gap_y
+                + grid_to_deck_gap;
+            let mut y = deck_top + deck_heading_h;
+            let btn_y_off = (row_h - 26.0) * 0.5;
+            let toggle_y_off = (row_h - 22.0) * 0.5;
+
+            // Row 1: Decoupled Control Craft Switcher (Auto, Glaze, Letterpress, Frost, Anodized)
+            let craft_widths: [f32; 5] = [56.0, 62.0, 88.0, 60.0, 82.0];
+            let craft_gap = 6.0;
+            let mut cx = body.right() - 10.0;
+            let mut craft_rev = Vec::with_capacity(5);
+            for ((craft_opt, _), &cw) in CRAFT_OPTIONS.iter().zip(craft_widths.iter()).rev() {
+                cx -= cw;
+                craft_rev.push((*craft_opt, Rect::new(cx, y + btn_y_off, cw, 26.0)));
+                cx -= craft_gap;
+            }
+            craft_rev.reverse();
+            out.craft_buttons = craft_rev;
+            y += row_h + row_gap;
+
+            let img_btn_w = 68.0;
+            let preset_widths: [f32; 4] = [46.0, 54.0, 50.0, 46.0];
+            let preset_gap = 4.0;
+            let create_w = 154.0;
+            let import_w = 104.0;
+
+            if compact_w {
+                // Row 2: Full-width Backdrop Shader + Image...
+                let img_btn_r =
+                    Rect::new(body.right() - 10.0 - img_btn_w, y + btn_y_off, img_btn_w, 26.0);
+                out.backdrop_image_btn = Some(img_btn_r);
+
+                let mut bx = img_btn_r.x - 8.0;
+                let mut preset_rev = Vec::with_capacity(4);
+                for (&kind, &pw) in BackdropPresetKind::ALL.iter().zip(preset_widths.iter()).rev()
+                {
+                    bx -= pw;
+                    preset_rev.push((kind, Rect::new(bx, y + btn_y_off, pw, 26.0)));
+                    bx -= preset_gap;
+                }
+                preset_rev.reverse();
+                out.backdrop_presets = preset_rev;
+                y += row_h + row_gap;
+
+                // Row 3: Full-width Import JSON + Create from Current
+                if y + row_h <= body.bottom() + 2.0 {
+                    let create_r =
+                        Rect::new(body.right() - 10.0 - create_w, y + btn_y_off, create_w, 26.0);
+                    let import_r =
+                        Rect::new(create_r.x - 6.0 - import_w, y + btn_y_off, import_w, 26.0);
+                    out.theme_create_btn = Some(create_r);
+                    out.theme_import_btn = Some(import_r);
+                    y += row_h + row_gap;
+                }
+
+                // Row 4: Ambient Backdrop | Reduce Motion | Opaque Floats (3 equal cards)
+                if y + row_h <= body.bottom() + 2.0 {
+                    let third_gap = 8.0;
+                    let third_w = ((body.width - third_gap * 2.0) / 3.0).floor();
+                    let last_w = (body.width - 2.0 * (third_w + third_gap)).max(third_w);
+                    let ambient_w = 84.0;
+                    out.ambient_chip = Some(Rect::new(
+                        body.x + third_w - 8.0 - ambient_w,
+                        y + btn_y_off,
+                        ambient_w,
+                        26.0,
+                    ));
+                    let rm_x = body.x + third_w + third_gap;
+                    out.reduced_motion_toggle =
+                        Some(Rect::new(rm_x + third_w - 48.0, y + toggle_y_off, 38.0, 22.0));
+                    let rt_x = rm_x + third_w + third_gap;
+                    out.reduce_transparency_toggle =
+                        Some(Rect::new(rt_x + last_w - 48.0, y + toggle_y_off, 38.0, 22.0));
+                }
+            } else {
+                // Row 2: Left (Backdrop Shader + Image...) | Right (Ambient Mode)
+                let split_gap = 10.0;
+                let left_w = ((body.width - split_gap) * 0.57).floor();
+                let right_x = body.x + left_w + split_gap;
+                let right_w = (body.width - left_w - split_gap).max(160.0);
+
+                let img_btn_r = Rect::new(
+                    body.x + left_w - 10.0 - img_btn_w,
+                    y + btn_y_off,
+                    img_btn_w,
+                    26.0,
+                );
+                out.backdrop_image_btn = Some(img_btn_r);
+
+                let mut bx = img_btn_r.x - 8.0;
+                let mut preset_rev = Vec::with_capacity(4);
+                for (&kind, &pw) in BackdropPresetKind::ALL.iter().zip(preset_widths.iter()).rev()
+                {
+                    bx -= pw;
+                    preset_rev.push((kind, Rect::new(bx, y + btn_y_off, pw, 26.0)));
+                    bx -= preset_gap;
+                }
+                preset_rev.reverse();
+                out.backdrop_presets = preset_rev;
+
+                out.ambient_chip =
+                    Some(Rect::new(right_x + right_w - 114.0, y + btn_y_off, 104.0, 26.0));
+                y += row_h + row_gap;
+
+                // Row 3: Left (Import JSON + Create from Current) | Right (Reduce Motion + Opaque Floats)
+                if y + row_h <= body.bottom() + 2.0 {
+                    let create_r = Rect::new(
+                        body.x + left_w - 10.0 - create_w,
+                        y + btn_y_off,
+                        create_w,
+                        26.0,
+                    );
+                    let import_r =
+                        Rect::new(create_r.x - 6.0 - import_w, y + btn_y_off, import_w, 26.0);
+                    out.theme_create_btn = Some(create_r);
+                    out.theme_import_btn = Some(import_r);
+
+                    let mini_gap = 10.0;
+                    let mini_w = ((right_w - mini_gap) * 0.5).floor();
+                    out.reduced_motion_toggle = Some(Rect::new(
+                        right_x + mini_w - 48.0,
+                        y + toggle_y_off,
+                        38.0,
+                        22.0,
+                    ));
+                    out.reduce_transparency_toggle = Some(Rect::new(
+                        right_x + right_w - 48.0,
+                        y + toggle_y_off,
+                        38.0,
+                        22.0,
+                    ));
+                }
             }
         }
         SettingsTab::Extensions => {
@@ -828,11 +1108,23 @@ pub fn register_settings_modal_hits(layout: &SettingsModalLayout, hits: &mut Hit
         }
     }
 
-    for (idx, &(_, r)) in layout.theme_cards.iter().enumerate() {
-        add_btn(ID_SETTINGS_THEME_CARD_BASE.child(idx as u64), r, hits);
+    for (idx, (_, r)) in layout.theme_cards.iter().enumerate() {
+        add_btn(ID_SETTINGS_THEME_CARD_BASE.child(idx as u64), *r, hits);
+    }
+    for (idx, &(_, r)) in layout.craft_buttons.iter().enumerate() {
+        add_btn(ID_SETTINGS_CRAFT_BASE.child(idx as u64), r, hits);
+    }
+    for (idx, &(_, r)) in layout.backdrop_presets.iter().enumerate() {
+        add_btn(ID_SETTINGS_BACKDROP_PRESET_BASE.child(idx as u64), r, hits);
+    }
+    if let Some(r) = layout.backdrop_image_btn {
+        add_btn(ID_SETTINGS_THEME_BACKDROP_IMAGE, r, hits);
     }
     if let Some(r) = layout.theme_import_btn {
         add_btn(ID_SETTINGS_THEME_IMPORT_JSON, r, hits);
+    }
+    if let Some(r) = layout.theme_create_btn {
+        add_btn(ID_SETTINGS_THEME_CREATE_FROM_CURRENT, r, hits);
     }
     if let Some(r) = layout.ambient_chip {
         add_btn(ID_SETTINGS_AMBIENT_MODE, r, hits);
@@ -970,13 +1262,35 @@ pub fn handle_settings_modal_click(
             return Some(SettingsUiAction::ResetShortcut(row.action_id.clone()));
         }
     }
-    for (idx, &(tid, _)) in layout.theme_cards.iter().enumerate() {
+    for (idx, (kind, _)) in layout.theme_cards.iter().enumerate() {
         if id == ID_SETTINGS_THEME_CARD_BASE.child(idx as u64) {
-            return Some(SettingsUiAction::SetTheme(tid));
+            return match kind {
+                ThemeCardKind::BuiltIn(tid) => Some(SettingsUiAction::SetTheme(*tid)),
+                ThemeCardKind::Curated(curated) => {
+                    Some(SettingsUiAction::ApplyCuratedTheme(*curated))
+                }
+                ThemeCardKind::CustomActive(_) => None,
+            };
         }
+    }
+    for (idx, &(craft_opt, _)) in layout.craft_buttons.iter().enumerate() {
+        if id == ID_SETTINGS_CRAFT_BASE.child(idx as u64) {
+            return Some(SettingsUiAction::SetControlCraft(craft_opt));
+        }
+    }
+    for (idx, &(preset, _)) in layout.backdrop_presets.iter().enumerate() {
+        if id == ID_SETTINGS_BACKDROP_PRESET_BASE.child(idx as u64) {
+            return Some(SettingsUiAction::SetBackdropPreset(preset));
+        }
+    }
+    if id == ID_SETTINGS_THEME_BACKDROP_IMAGE {
+        return Some(SettingsUiAction::PickCustomBackdropImage);
     }
     if id == ID_SETTINGS_THEME_IMPORT_JSON {
         return Some(SettingsUiAction::ImportCustomTheme);
+    }
+    if id == ID_SETTINGS_THEME_CREATE_FROM_CURRENT {
+        return Some(SettingsUiAction::CreateThemeFromCurrent);
     }
     if id == ID_SETTINGS_AMBIENT_MODE {
         return Some(SettingsUiAction::CycleAmbientMode);
@@ -1142,53 +1456,146 @@ pub fn paint_settings_modal(
         WidgetState::from_input(ID_SETTINGS_CLOSE, input),
     );
 
-    // Tabs (painted directly into `layout.tab_rects` for exact hit/paint parity)
-    ctx.cmds.push(Command::RoundedRect {
-        rect: layout.tab_bar,
-        radii: [radius::CONTROL + 1.0; 4],
-        fill: pal.sheet_2,
-        border_width: 1.0,
-        border_color: pal.line.with_alpha(0.75),
+    // Header seam
+    draw_seam(
+        Point::new(layout.header.x, layout.header.bottom() + 6.0),
+        Point::new(layout.header.right(), layout.header.bottom() + 6.0),
+        pal,
+        ctx.cmds,
+    );
+
+    // Left Grouped Navigation Rail
+    draw_well(
+        layout.nav_rail,
+        radius::CARD,
+        Some(pal.sheet_2),
+        pal,
+        ctx.cmds,
+    );
+    ctx.cmds.push(Command::PushRoundedClip {
+        rect: layout.nav_rail,
+        radius: radius::CARD,
     });
-    for (idx, (&tab, &tr)) in SettingsTab::ALL.iter().zip(layout.tab_rects.iter()).enumerate() {
-        let wid = ID_SETTINGS_TAB_BASE.child(idx as u64);
-        let active = tab == state.tab;
-        let hovered = input.hovered() == Some(wid);
-        let pressed = input.is_pressed(wid);
-        if active || pressed || hovered {
-            ctx.cmds.push(Command::RoundedRect {
-                rect: tr,
-                radii: [radius::CONTROL; 4],
-                fill: if active {
-                    pal.raised
-                } else if pressed {
-                    pal.sheet_3
-                } else {
-                    pal.sheet_3.with_alpha(0.75)
-                },
-                border_width: if active { 1.0 } else { 0.0 },
-                border_color: if active { pal.line_strong } else { Color::TRANSPARENT },
-            });
-        }
+    for group in &layout.nav_groups {
         ctx.text.draw_label(
-            tab.label(),
+            group.heading,
+            &type_scale::CAPTION_10.with_weight(600),
+            group.heading_rect,
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+        for &(idx, tab, item_r) in &group.items {
+            let wid = ID_SETTINGS_TAB_BASE.child(idx as u64);
+            let active = tab == state.tab;
+            let hovered = input.hovered() == Some(wid);
+            let pressed = input.is_pressed(wid);
+            if active || pressed || hovered {
+                ctx.cmds.push(Command::RoundedRect {
+                    rect: item_r,
+                    radii: [radius::CONTROL; 4],
+                    fill: if active {
+                        pal.raised
+                    } else if pressed {
+                        pal.sheet_3
+                    } else {
+                        pal.sheet_3.with_alpha(0.75)
+                    },
+                    border_width: if active { 1.0 } else { 0.0 },
+                    border_color: if active {
+                        pal.line_strong
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                });
+            }
             if active {
-                &type_scale::LABEL_12
-            } else {
-                &type_scale::BODY_12
-            },
-            tr.inflate_xy(-4.0, 0.0),
-            TextAlign::Center,
-            if active {
-                pal.ink
-            } else if hovered {
-                pal.sub
-            } else {
-                pal.muted
-            },
+                ctx.cmds.push(Command::RoundedRect {
+                    rect: Rect::new(item_r.x + 2.0, item_r.y + 6.0, 3.0, item_r.height - 12.0),
+                    radii: [1.5; 4],
+                    fill: pal.select,
+                    border_width: 0.0,
+                    border_color: Color::TRANSPARENT,
+                });
+            }
+            let icon_r = Rect::new(item_r.x + 11.0, item_r.center().y - 6.5, 13.0, 13.0);
+            draw_icon(
+                tab.icon(),
+                icon_r,
+                if active {
+                    pal.select
+                } else if hovered {
+                    pal.sub
+                } else {
+                    pal.muted
+                },
+                ctx.cmds,
+            );
+            ctx.text.draw_label(
+                tab.label(),
+                if active {
+                    &type_scale::LABEL_12
+                } else {
+                    &type_scale::BODY_12
+                },
+                Rect::new(
+                    icon_r.right() + 8.0,
+                    item_r.y,
+                    (item_r.right() - icon_r.right() - 14.0).max(20.0),
+                    item_r.height,
+                ),
+                TextAlign::Start,
+                if active {
+                    pal.ink
+                } else if hovered {
+                    pal.sub
+                } else {
+                    pal.muted
+                },
+                ctx.cmds,
+            );
+        }
+    }
+    // Bottom active theme/craft pill inside nav rail if room allows
+    let nav_bottom_y = layout
+        .nav_groups
+        .last()
+        .and_then(|g| g.items.last())
+        .map_or(layout.nav_rail.y + 20.0, |(_, _, r)| r.bottom() + 14.0);
+    if layout.nav_rail.bottom() - nav_bottom_y >= 54.0 {
+        let info_r = Rect::new(
+            layout.nav_rail.x + 10.0,
+            layout.nav_rail.bottom() - 52.0,
+            (layout.nav_rail.width - 20.0).max(40.0),
+            42.0,
+        );
+        draw_well(info_r, radius::CONTROL, Some(pal.sheet), pal, ctx.cmds);
+        let craft_lbl = match ws.craft_override.unwrap_or_else(|| ws.active_craft().control_craft)
+        {
+            ControlCraft::Glaze => "Glaze",
+            ControlCraft::Letterpress => "Letterpress",
+            ControlCraft::Frost => "Frost",
+            ControlCraft::Anodized => "Anodized",
+        };
+        ctx.text.draw_label(
+            ws.active_theme_name(),
+            &type_scale::LABEL_12,
+            Rect::new(info_r.x + 8.0, info_r.y + 4.0, (info_r.width - 16.0).max(20.0), 16.0),
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
+        );
+        let sub_lbl = format!("Craft: {craft_lbl}");
+        ctx.text.draw_label(
+            &sub_lbl,
+            &type_scale::CAPTION_10,
+            Rect::new(info_r.x + 8.0, info_r.y + 21.0, (info_r.width - 16.0).max(20.0), 14.0),
+            TextAlign::Start,
+            pal.muted,
             ctx.cmds,
         );
     }
+    ctx.cmds.push(Command::PopClip);
 
     // Body
     ctx.cmds.push(Command::PushRoundedClip {
@@ -1250,10 +1657,15 @@ fn paint_setting_row_frame(ctx: &mut PaintCtx<'_>, rect: Rect) {
 fn paint_row_labels(ctx: &mut PaintCtx<'_>, row: Rect, title: &str, subtitle: &str, right_limit: f32) {
     let pal = ctx.palette;
     let w = (right_limit - row.x - 18.0).max(40.0);
+    let (title_y, title_h, sub_y, sub_h) = if row.height < 40.0 {
+        (row.y + 2.0, 15.0, row.y + 17.0, 14.0)
+    } else {
+        (row.y + 4.0, 17.0, row.y + 21.0, 15.0)
+    };
     ctx.text.draw_label(
         title,
         &type_scale::LABEL_12,
-        Rect::new(row.x + 12.0, row.y + 4.0, w, 17.0),
+        Rect::new(row.x + 12.0, title_y, w, title_h),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
@@ -1261,7 +1673,7 @@ fn paint_row_labels(ctx: &mut PaintCtx<'_>, row: Rect, title: &str, subtitle: &s
     ctx.text.draw_label(
         subtitle,
         &type_scale::SMALL_10_5,
-        Rect::new(row.x + 12.0, row.y + 21.0, w, 15.0),
+        Rect::new(row.x + 12.0, sub_y, w, sub_h),
         TextAlign::Start,
         pal.muted,
         ctx.cmds,
@@ -1705,6 +2117,399 @@ fn paint_shortcuts_tab(
     }
 }
 
+fn craft_display_label(craft: ControlCraft) -> &'static str {
+    match craft {
+        ControlCraft::Glaze => "Glaze",
+        ControlCraft::Letterpress => "Letterpress",
+        ControlCraft::Frost => "Frost",
+        ControlCraft::Anodized => "Anodized",
+    }
+}
+
+fn theme_builtin_subtitle(tid: ThemeId) -> &'static str {
+    match tid {
+        ThemeId::Day => "Glaze · Cotton Paper",
+        ThemeId::Night => "Glaze · Moonlit Glass",
+        ThemeId::Meadow => "Glaze · Botanical Linen",
+        ThemeId::Tide => "Glaze · Sand & Sea Glass",
+    }
+}
+
+fn active_backdrop_preset(ws: &Workspace) -> Option<BackdropPresetKind> {
+    if ws.custom_backdrop_image.is_some() {
+        return None;
+    }
+    match ws.custom_theme_pack.as_ref().and_then(|p| p.backdrop.as_ref()) {
+        None => Some(BackdropPresetKind::Auto),
+        Some(BackdropSpec::Solid) => Some(BackdropPresetKind::Solid),
+        Some(BackdropSpec::Shader {
+            shader: BackdropShaderKind::TideOcean,
+            ..
+        }) => Some(BackdropPresetKind::TideOcean),
+        Some(BackdropSpec::Shader {
+            shader: BackdropShaderKind::GradientWave,
+            ..
+        }) => Some(BackdropPresetKind::GradientWave),
+        Some(BackdropSpec::Shader { .. }) => Some(BackdropPresetKind::Auto),
+        Some(BackdropSpec::Image { .. }) => None,
+    }
+}
+
+const MINI_WAVE_PEAKS: [(f32, f32); 18] = [
+    (-0.22, 0.25),
+    (-0.88, 0.92),
+    (-0.62, 0.68),
+    (-0.41, 0.44),
+    (-0.24, 0.28),
+    (-0.78, 0.82),
+    (-0.52, 0.55),
+    (-0.30, 0.34),
+    (-0.92, 0.95),
+    (-0.64, 0.66),
+    (-0.38, 0.42),
+    (-0.20, 0.22),
+    (-0.72, 0.76),
+    (-0.48, 0.52),
+    (-0.28, 0.30),
+    (-0.58, 0.62),
+    (-0.32, 0.34),
+    (-0.14, 0.16),
+];
+
+const MINI_MIDI_NOTES: [MiniMidiNote; 7] = [
+    MiniMidiNote {
+        start_norm: 0.04,
+        len_norm: 0.22,
+        pitch_norm: 0.28,
+    },
+    MiniMidiNote {
+        start_norm: 0.04,
+        len_norm: 0.22,
+        pitch_norm: 0.62,
+    },
+    MiniMidiNote {
+        start_norm: 0.28,
+        len_norm: 0.18,
+        pitch_norm: 0.46,
+    },
+    MiniMidiNote {
+        start_norm: 0.48,
+        len_norm: 0.20,
+        pitch_norm: 0.76,
+    },
+    MiniMidiNote {
+        start_norm: 0.50,
+        len_norm: 0.18,
+        pitch_norm: 0.34,
+    },
+    MiniMidiNote {
+        start_norm: 0.72,
+        len_norm: 0.24,
+        pitch_norm: 0.58,
+    },
+    MiniMidiNote {
+        start_norm: 0.72,
+        len_norm: 0.24,
+        pitch_norm: 0.86,
+    },
+];
+
+struct ThemePreviewCardSpec<'a> {
+    active: bool,
+    hovered: bool,
+    title: &'a str,
+    subtitle: &'a str,
+    eff_theme: ThemeId,
+    theme_pal: &'a Palette,
+    theme_craft: &'a ThemeCraft,
+    backdrop_img: Option<&'a purloom_ui_core::LoadedBackdropImage>,
+}
+
+fn paint_theme_preview_card(ctx: &mut PaintCtx<'_>, cr: Rect, spec: &ThemePreviewCardSpec<'_>) {
+    let pal = ctx.palette;
+    let active = spec.active;
+    let hovered = spec.hovered;
+    let title = spec.title;
+    let subtitle = spec.subtitle;
+    let eff_theme = spec.eff_theme;
+    let theme_pal = spec.theme_pal;
+    let theme_craft = spec.theme_craft;
+    let backdrop_img = spec.backdrop_img;
+    if active || hovered {
+        ctx.cmds.push(Command::Shadow {
+            rect: cr,
+            radius: radius::CARD,
+            blur: if active { 14.0 } else { 8.0 },
+            spread: 0.0,
+            offset: Point::new(0.0, 3.0),
+            color: pal.shade_2,
+        });
+    }
+    ctx.cmds.push(Command::RoundedRect {
+        rect: cr,
+        radii: [radius::CARD; 4],
+        fill: theme_pal.sheet,
+        border_width: if active { 2.0 } else { 1.0 },
+        border_color: if active {
+            pal.select
+        } else if hovered {
+            pal.line_strong
+        } else {
+            theme_pal.line
+        },
+    });
+
+    let compact_card = cr.height < 84.0;
+    let footer_h = if compact_card { 32.0 } else { 38.0 };
+    let vp_rect = Rect::new(
+        cr.x + 2.0,
+        cr.y + 2.0,
+        (cr.width - 4.0).max(20.0),
+        (cr.height - footer_h - 2.0).max(32.0),
+    );
+    let vp_r = (radius::CARD - 2.0).max(2.0);
+    ctx.cmds.push(Command::PushRoundedClip {
+        rect: vp_rect,
+        radius: vp_r,
+    });
+
+    // 1. Real live desk backdrop (ocean water / paper / moonlit / gradient wave / brushed metal / image)
+    let img_ref = backdrop_img.map(|b| (&b.bitmap, b.fit, b.tint, b.grain));
+    ctx.cmds.extend(theme_craft.desk_commands_with_image(
+        vp_rect,
+        theme_pal,
+        0.0,
+        AmbientMode::Static,
+        None,
+        img_ref,
+    ));
+
+    // 2. Miniature paper-on-desk DAW geometry (4px gutter, top bar strip, inspector, arranger + clips, device strip)
+    let compact_vp = vp_rect.height < 52.0;
+    let g = if compact_vp { 2.5 } else { 4.0 };
+    let topbar_h = if compact_vp { 6.0 } else { 8.0 };
+    let v_gap = if compact_vp { 2.0 } else { 3.0 };
+    let topbar_r = Rect::new(vp_rect.x + g, vp_rect.y + g, vp_rect.width - g * 2.0, topbar_h);
+    if theme_craft.topbar_needs_backing {
+        ctx.cmds.push(Command::RoundedRect {
+            rect: topbar_r,
+            radii: [3.0; 4],
+            fill: theme_pal.sheet.with_alpha(0.92),
+            border_width: 0.5,
+            border_color: theme_pal.line.with_alpha(0.6),
+        });
+    }
+    for (i, dot_c) in [theme_pal.play, theme_pal.run, theme_pal.record]
+        .into_iter()
+        .enumerate()
+    {
+        ctx.cmds.push(Command::Circle {
+            center: Point::new(topbar_r.center().x - 8.0 + i as f32 * 8.0, topbar_r.center().y),
+            radius: if compact_vp { 1.8 } else { 2.2 },
+            color: dot_c,
+        });
+    }
+
+    let workspace_top = topbar_r.bottom() + v_gap;
+    let workspace_h = (vp_rect.bottom() - g - workspace_top).max(16.0);
+    let insp_w = (vp_rect.width * 0.17).clamp(32.0, 52.0);
+    let insp_r = Rect::new(vp_rect.x + g, workspace_top, insp_w, workspace_h);
+    draw_sheet(insp_r, 4.0, Some(theme_pal.sheet), theme_pal, theme_craft, ctx.cmds);
+    if insp_r.height >= 36.0 {
+        let slot1 = Rect::new(insp_r.x + 5.0, insp_r.y + 6.0, insp_r.width - 10.0, 8.0);
+        draw_well_crafted(slot1, 2.5, Some(theme_pal.well), theme_pal, theme_craft, ctx.cmds);
+        let slot2 = Rect::new(insp_r.x + 5.0, slot1.bottom() + 4.0, insp_r.width - 10.0, 8.0);
+        draw_well_crafted(slot2, 2.5, Some(theme_pal.well), theme_pal, theme_craft, ctx.cmds);
+        ctx.cmds.push(Command::RoundedRect {
+            rect: Rect::new(insp_r.x + 5.0, slot2.bottom() + 5.0, (insp_r.width - 14.0).max(8.0), 5.0),
+            radii: [2.5; 4],
+            fill: theme_pal.primary,
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        });
+    }
+
+    let main_x = insp_r.right() + g;
+    let main_w = (vp_rect.right() - g - main_x).max(40.0);
+    let dev_h = (workspace_h * 0.34).clamp(11.0, 26.0);
+    let arr_h = (workspace_h - dev_h - v_gap).max(12.0);
+    let arr_r = Rect::new(main_x, workspace_top, main_w, arr_h);
+    let dev_r = Rect::new(main_x, arr_r.bottom() + v_gap, main_w, dev_h);
+
+    draw_sheet(arr_r, 4.0, Some(theme_pal.canvas), theme_pal, theme_craft, ctx.cmds);
+    let lane_pad = 3.0;
+    let lane_h = ((arr_r.height - lane_pad * 3.0) * 0.5).max(8.0);
+    let clip1_w = ((arr_r.width - lane_pad * 3.0) * 0.56).max(20.0);
+    let clip2_w = ((arr_r.width - lane_pad * 3.0) * 0.58).max(20.0);
+    let clip1_r = Rect::new(arr_r.x + lane_pad, arr_r.y + lane_pad, clip1_w, lane_h);
+    let clip2_r = Rect::new(
+        (arr_r.x + arr_r.width * 0.36).min(arr_r.right() - lane_pad - clip2_w),
+        clip1_r.bottom() + lane_pad,
+        clip2_w,
+        lane_h,
+    );
+
+    {
+        let mut mini_ctx = PaintCtx::with_palette(
+            eff_theme,
+            theme_pal,
+            theme_craft,
+            ctx.text,
+            ctx.cmds,
+        );
+        let audio_col = ClipHue::Orange.color(eff_theme);
+        let midi_col = ClipHue::Teal.color(eff_theme);
+        let audio_spec = ClipSpec::new("", audio_col, ClipContent::AudioWaveform(&MINI_WAVE_PEAKS));
+        let mut midi_spec = ClipSpec::new("", midi_col, ClipContent::MidiNotes(&MINI_MIDI_NOTES));
+        midi_spec.selected = true;
+        draw_clip(&mut mini_ctx, clip1_r, &audio_spec);
+        draw_clip(&mut mini_ctx, clip2_r, &midi_spec);
+    }
+
+    // Playhead marker
+    let ph_x = arr_r.x + arr_r.width * 0.48;
+    ctx.cmds.push(Command::Line {
+        from: Point::new(ph_x, arr_r.y + 2.0),
+        to: Point::new(ph_x, arr_r.bottom() - 2.0),
+        width: 1.5,
+        color: theme_pal.playhead,
+    });
+
+    // Bottom miniature device dock with real craft-rendered knobs & well scope
+    draw_sheet(dev_r, 4.0, Some(theme_pal.sheet), theme_pal, theme_craft, ctx.cmds);
+    {
+        let mut mini_ctx = PaintCtx::with_palette(
+            eff_theme,
+            theme_pal,
+            theme_craft,
+            ctx.text,
+            ctx.cmds,
+        );
+        let knob_sz = (dev_r.height - 3.0).clamp(8.0, 20.0);
+        let knob_vals = [0.68_f32, 0.38, 0.82];
+        let knob_cols = [
+            ClipHue::Orange.color(eff_theme),
+            ClipHue::Teal.color(eff_theme),
+            theme_pal.select,
+        ];
+        for (k_idx, (&kv, &kc)) in knob_vals.iter().zip(knob_cols.iter()).enumerate() {
+            let kx = dev_r.x + 6.0 + k_idx as f32 * (knob_sz + 5.0);
+            if kx + knob_sz <= dev_r.right() - 28.0 {
+                let kr = Rect::new(kx, dev_r.center().y - knob_sz * 0.5, knob_sz, knob_sz);
+                let spec = KnobSpec::new(kv, kc).style(KnobStyle::Mini);
+                draw_knob(&mut mini_ctx, kr, &spec, WidgetState::NORMAL);
+            }
+        }
+    }
+    let scope_x = dev_r.x + (dev_r.width * 0.58).max(74.0);
+    if dev_r.right() - scope_x >= 26.0 {
+        let scope_pad_y = if dev_r.height < 16.0 { 2.0 } else { 4.0 };
+        let scope_r = Rect::new(
+            scope_x,
+            dev_r.y + scope_pad_y,
+            dev_r.right() - scope_x - 5.0,
+            (dev_r.height - scope_pad_y * 2.0).max(6.0),
+        );
+        draw_well_crafted(scope_r, 3.0, Some(theme_pal.well), theme_pal, theme_craft, ctx.cmds);
+    }
+
+    ctx.cmds.push(Command::PopClip);
+
+    // Subtle hairline between viewport and card footer
+    ctx.cmds.push(Command::Line {
+        from: Point::new(cr.x + 1.0, vp_rect.bottom()),
+        to: Point::new(cr.right() - 1.0, vp_rect.bottom()),
+        width: 1.0,
+        color: theme_pal.line.with_alpha(0.75),
+    });
+
+    // Lower card footer: Title, Craft/Material Subtitle, Active badge or swatches
+    let foot_x = cr.x + 10.0;
+    let right_badge_w = if active { 54.0 } else { 36.0 };
+    let text_w = (cr.width - 24.0 - right_badge_w).max(40.0);
+    let (title_y, title_h, sub_y, sub_h, badge_y, badge_h, swatch_y) = if compact_card {
+        (
+            vp_rect.bottom() + 2.0,
+            15.0,
+            vp_rect.bottom() + 16.0,
+            13.0,
+            vp_rect.bottom() + 6.0,
+            18.0,
+            vp_rect.bottom() + 12.0,
+        )
+    } else {
+        (
+            vp_rect.bottom() + 3.0,
+            16.0,
+            vp_rect.bottom() + 19.0,
+            14.0,
+            vp_rect.bottom() + 9.0,
+            20.0,
+            vp_rect.bottom() + 15.0,
+        )
+    };
+    ctx.text.draw_label(
+        title,
+        &type_scale::LABEL_12,
+        Rect::new(foot_x, title_y, text_w, title_h),
+        TextAlign::Start,
+        theme_pal.ink,
+        ctx.cmds,
+    );
+    ctx.text.draw_label(
+        subtitle,
+        &type_scale::CAPTION_10,
+        Rect::new(foot_x, sub_y, text_w, sub_h),
+        TextAlign::Start,
+        theme_pal.muted,
+        ctx.cmds,
+    );
+    if active {
+        let badge_r = Rect::new(cr.right() - 60.0, badge_y, 50.0, badge_h);
+        ctx.cmds.push(Command::RoundedRect {
+            rect: badge_r,
+            radii: [badge_h * 0.5; 4],
+            fill: theme_pal.select,
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        });
+        let badge_fg = if purloom_widgets::best_header_text_color(theme_pal.select, theme_pal.sheet, 1.0)
+            == Color::rgb(0x14, 0x18, 0x1E)
+        {
+            Color::rgb(0x14, 0x18, 0x1E)
+        } else {
+            Color::rgb(0xFB, 0xFA, 0xF7)
+        };
+        ctx.text.draw_label(
+            "Active",
+            &type_scale::CAPTION_10.with_weight(600),
+            badge_r,
+            TextAlign::Center,
+            badge_fg,
+            ctx.cmds,
+        );
+    } else {
+        for (s_idx, sw) in [theme_pal.desk, theme_pal.primary, theme_pal.select]
+            .into_iter()
+            .enumerate()
+        {
+            let sr = Rect::new(
+                cr.right() - 40.0 + s_idx as f32 * 11.0,
+                swatch_y,
+                8.0,
+                8.0,
+            );
+            ctx.cmds.push(Command::RoundedRect {
+                rect: sr,
+                radii: [2.5; 4],
+                fill: sw,
+                border_width: 0.75,
+                border_color: theme_pal.line_strong,
+            });
+        }
+    }
+}
+
 fn paint_theme_tab(
     ctx: &mut PaintCtx<'_>,
     layout: &SettingsModalLayout,
@@ -1713,150 +2518,433 @@ fn paint_theme_tab(
     input: &InputState,
 ) {
     let pal = ctx.palette;
-    for (idx, &(tid, cr)) in layout.theme_cards.iter().enumerate() {
-        let wid = ID_SETTINGS_THEME_CARD_BASE.child(idx as u64);
-        let active = vm.active_theme == tid || ws.theme == tid;
-        let hovered = input.hovered() == Some(wid);
-        let theme_pal = tid.palette();
+    let active_craft_resolved = ws.craft_override.unwrap_or_else(|| ws.active_craft().control_craft);
+    let active_header_badge = format!(
+        "Active: {} · {}",
+        ws.active_theme_name(),
+        craft_display_label(active_craft_resolved)
+    );
+    ctx.text.draw_label(
+        "Theme Presets & Craft Packs",
+        &type_scale::LABEL_13.with_weight(600),
+        Rect::new(layout.body.x, layout.body.y, (layout.body.width * 0.55).max(120.0), 22.0),
+        TextAlign::Start,
+        pal.ink,
+        ctx.cmds,
+    );
+    ctx.text.draw_label(
+        &active_header_badge,
+        &type_scale::SMALL_10_5,
+        Rect::new(
+            layout.body.x + layout.body.width * 0.55,
+            layout.body.y,
+            (layout.body.width * 0.45).max(80.0),
+            22.0,
+        ),
+        TextAlign::End,
+        pal.muted,
+        ctx.cmds,
+    );
 
-        ctx.cmds.push(Command::RoundedRect {
-            rect: cr,
-            radii: [radius::CARD; 4],
-            fill: theme_pal.sheet,
-            border_width: if active { 2.0 } else { 1.0 },
-            border_color: if active {
-                pal.select
-            } else if hovered {
-                pal.line_strong
-            } else {
-                theme_pal.line
-            },
-        });
-        let swatch_strip = Rect::new(cr.x + 8.0, cr.y + 8.0, cr.width - 16.0, 34.0);
-        ctx.cmds.push(Command::RoundedRect {
-            rect: swatch_strip,
-            radii: [radius::CHIP; 4],
-            fill: theme_pal.desk,
-            border_width: 1.0,
-            border_color: theme_pal.line,
-        });
-        let accent_dot = Rect::new(swatch_strip.x + 6.0, swatch_strip.y + 9.0, 16.0, 16.0);
-        ctx.cmds.push(Command::RoundedRect {
-            rect: accent_dot,
-            radii: [radius::CHIP; 4],
-            fill: theme_pal.primary,
-            border_width: 0.0,
-            border_color: Color::TRANSPARENT,
-        });
-        let sel_dot = Rect::new(accent_dot.right() + 6.0, swatch_strip.y + 9.0, 16.0, 16.0);
-        ctx.cmds.push(Command::RoundedRect {
-            rect: sel_dot,
-            radii: [radius::CHIP; 4],
-            fill: theme_pal.select,
-            border_width: 0.0,
-            border_color: Color::TRANSPARENT,
-        });
-        ctx.text.draw_label(
-            tid.name(),
-            &type_scale::LABEL_12,
-            Rect::new(cr.x + 8.0, swatch_strip.bottom() + 8.0, cr.width - 16.0, 18.0),
-            TextAlign::Start,
-            theme_pal.ink,
-            ctx.cmds,
-        );
-        let sub = if active { "Active" } else { "Select" };
-        ctx.text.draw_label(
-            sub,
-            &type_scale::CAPTION_10,
-            Rect::new(cr.x + 8.0, swatch_strip.bottom() + 26.0, cr.width - 16.0, 14.0),
-            TextAlign::Start,
-            if active { theme_pal.select } else { theme_pal.muted },
-            ctx.cmds,
-        );
+    let active_custom_id = ws
+        .custom_theme_pack
+        .as_ref()
+        .map(|p| p.id.as_str())
+        .or(vm.custom_theme_id.as_deref());
+    let has_custom_override = ws.custom_palette.is_some() || ws.custom_theme_pack.is_some();
+
+    for (idx, (kind, cr)) in layout.theme_cards.iter().enumerate() {
+        let wid = ID_SETTINGS_THEME_CARD_BASE.child(idx as u64);
+        let hovered = input.hovered() == Some(wid);
+        match kind {
+            ThemeCardKind::BuiltIn(tid) => {
+                let is_builtin_active = !has_custom_override && (ws.theme == *tid || vm.active_theme == *tid);
+                let theme_pal = tid.palette();
+                let theme_craft = ThemeCraft::for_theme(*tid);
+                paint_theme_preview_card(
+                    ctx,
+                    *cr,
+                    &ThemePreviewCardSpec {
+                        active: is_builtin_active,
+                        hovered,
+                        title: tid.name(),
+                        subtitle: theme_builtin_subtitle(*tid),
+                        eff_theme: *tid,
+                        theme_pal,
+                        theme_craft: &theme_craft,
+                        backdrop_img: None,
+                    },
+                );
+            }
+            ThemeCardKind::Curated(curated) => {
+                let loaded = curated.load();
+                let active = active_custom_id == Some(curated.id());
+                let eff_theme = loaded.effective_theme_id();
+                paint_theme_preview_card(
+                    ctx,
+                    *cr,
+                    &ThemePreviewCardSpec {
+                        active,
+                        hovered,
+                        title: curated.title(),
+                        subtitle: curated.subtitle(),
+                        eff_theme,
+                        theme_pal: &loaded.palette,
+                        theme_craft: &loaded.craft,
+                        backdrop_img: loaded.backdrop_image.as_ref(),
+                    },
+                );
+            }
+            ThemeCardKind::CustomActive(custom_name) => {
+                let theme_pal = ws.active_palette();
+                let theme_craft = ws.active_craft();
+                let sub = format!("Custom · {}", craft_display_label(theme_craft.control_craft));
+                paint_theme_preview_card(
+                    ctx,
+                    *cr,
+                    &ThemePreviewCardSpec {
+                        active: true,
+                        hovered,
+                        title: custom_name,
+                        subtitle: &sub,
+                        eff_theme: ws.theme,
+                        theme_pal: &theme_pal,
+                        theme_craft: &theme_craft,
+                        backdrop_img: ws.custom_backdrop_image.as_ref(),
+                    },
+                );
+            }
+        }
     }
 
-    let mut y = layout.body.y + 96.0 + 14.0;
-    let row_h = 40.0;
-    if let Some(ir) = layout.theme_import_btn {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        let subtitle = if let Some(custom_name) = ws.custom_theme_name.as_deref() {
-            format!("Active custom JSON palette: {custom_name}")
-        } else {
-            "Load an external Palette JSON theme file (e.g. anodized_aluminum.json)".to_owned()
-        };
-        paint_row_labels(ctx, row, "Custom Theme JSON", &subtitle, ir.x);
+    let Some((_, first_craft_r)) = layout.craft_buttons.first() else {
+        return;
+    };
+    let compact_w = layout.body.width < 760.0;
+    let compact_h = layout.body.height < 520.0 || (compact_w && layout.body.height < 560.0);
+    let deck_heading_h = if compact_h { 18.0 } else { 24.0 };
+    let row_h = if compact_h { 34.0 } else { 44.0 };
+    let btn_y_off = (row_h - 26.0) * 0.5;
+    let deck_heading_y = first_craft_r.y - btn_y_off - deck_heading_h;
+    ctx.text.draw_label(
+        "Craft, Backdrop & Customization",
+        &type_scale::LABEL_12.with_weight(600),
+        Rect::new(layout.body.x, deck_heading_y, layout.body.width, 18.0),
+        TextAlign::Start,
+        pal.sub,
+        ctx.cmds,
+    );
+
+    // Row 1: Control Craft Switcher
+    let row1_y = first_craft_r.y - btn_y_off;
+    let row1 = Rect::new(layout.body.x, row1_y, layout.body.width, row_h);
+    paint_setting_row_frame(ctx, row1);
+    let craft_sub = if compact_w {
+        "Tactile finish for knobs & faders"
+    } else {
+        "Decoupled tactile finish applied across knobs, faders & buttons"
+    };
+    paint_row_labels(ctx, row1, "Control Craft", craft_sub, first_craft_r.x);
+    let current_craft_override = ws.craft_override.or(vm.control_craft);
+    for (idx, &(craft_opt, br)) in layout.craft_buttons.iter().enumerate() {
+        let lbl = CRAFT_OPTIONS[idx].1;
         draw_pill_button(
             ctx,
-            ir,
-            Some("Import JSON Theme"),
+            br,
+            Some(lbl),
             None,
             PillVariant::Neutral,
-            WidgetState::from_input(ID_SETTINGS_THEME_IMPORT_JSON, input),
+            WidgetState::from_input(ID_SETTINGS_CRAFT_BASE.child(idx as u64), input)
+                .active(current_craft_override == craft_opt),
         );
-        y += row_h + 8.0;
-    }
-    if let Some(ar) = layout.ambient_chip {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        paint_row_labels(
-            ctx,
-            row,
-            "Ambient Desk Backdrop",
-            "Calm ocean motion on Tide, static procedural paper/metal on other themes",
-            ar.x,
-        );
-        let lbl = match vm.ambient_mode {
-            AmbientMode::Off => "Off",
-            AmbientMode::Static => "Static",
-            AmbientMode::Calm => "Calm",
-        };
-        draw_select_chip(
-            ctx,
-            ar,
-            lbl,
-            WidgetState::from_input(ID_SETTINGS_AMBIENT_MODE, input),
-        );
-        y += row_h + 8.0;
     }
 
-    if let Some(tr) = layout.reduced_motion_toggle {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        paint_row_labels(
-            ctx,
-            row,
-            "Reduce Motion",
-            "Use instant transitions instead of spring animations",
-            tr.x,
-        );
-        draw_toggle_switch(
-            ctx,
-            tr,
-            if vm.reduced_motion { 1.0 } else { 0.0 },
-            Some(pal.select),
-            WidgetState::from_input(ID_SETTINGS_REDUCED_MOTION, input),
-        );
-        y += row_h + 8.0;
-    }
+    let ambient_lbl = match vm.ambient_mode {
+        AmbientMode::Off => "Off",
+        AmbientMode::Static => "Static",
+        AmbientMode::Calm => "Calm",
+    };
+    let active_bp = active_backdrop_preset(ws);
+    let bp_sub = if ws.custom_backdrop_image.is_some() {
+        "Custom image active"
+    } else {
+        "Shader or custom image"
+    };
+    let custom_sub = if let Some(custom_name) = ws.custom_theme_name.as_deref() {
+        format!("Active: {custom_name}")
+    } else {
+        "Save current recipe or import JSON".to_owned()
+    };
 
-    if let Some(tr) = layout.reduce_transparency_toggle {
-        let row = Rect::new(layout.body.x, y, layout.body.width, row_h);
-        paint_setting_row_frame(ctx, row);
-        paint_row_labels(
-            ctx,
-            row,
-            "Reduce Transparency",
-            "Force solid opaque surfaces on all floating Peeks and popovers",
-            tr.x,
-        );
-        draw_toggle_switch(
-            ctx,
-            tr,
-            if vm.reduce_transparency { 1.0 } else { 0.0 },
-            Some(pal.select),
-            WidgetState::from_input(ID_SETTINGS_REDUCE_TRANSPARENCY, input),
-        );
+    if compact_w {
+        if let (Some((_, first_bp)), Some(img_r)) =
+            (layout.backdrop_presets.first(), layout.backdrop_image_btn)
+        {
+            let row2_y = first_bp.y - btn_y_off;
+            let row2 = Rect::new(layout.body.x, row2_y, layout.body.width, row_h);
+            paint_setting_row_frame(ctx, row2);
+            paint_row_labels(ctx, row2, "Backdrop", bp_sub, first_bp.x);
+            for (idx, &(kind, br)) in layout.backdrop_presets.iter().enumerate() {
+                draw_pill_button(
+                    ctx,
+                    br,
+                    Some(kind.label()),
+                    None,
+                    PillVariant::Neutral,
+                    WidgetState::from_input(
+                        ID_SETTINGS_BACKDROP_PRESET_BASE.child(idx as u64),
+                        input,
+                    )
+                    .active(active_bp == Some(kind)),
+                );
+            }
+            draw_pill_button(
+                ctx,
+                img_r,
+                Some("Image..."),
+                None,
+                PillVariant::Neutral,
+                WidgetState::from_input(ID_SETTINGS_THEME_BACKDROP_IMAGE, input)
+                    .active(ws.custom_backdrop_image.is_some()),
+            );
+        }
+
+        if let (Some(ir), Some(cr)) = (layout.theme_import_btn, layout.theme_create_btn) {
+            let row3_y = ir.y - btn_y_off;
+            let row3 = Rect::new(layout.body.x, row3_y, layout.body.width, row_h);
+            paint_setting_row_frame(ctx, row3);
+            paint_row_labels(ctx, row3, "Custom Theme Pack", &custom_sub, ir.x);
+            draw_pill_button(
+                ctx,
+                ir,
+                Some("Import JSON"),
+                None,
+                PillVariant::Neutral,
+                WidgetState::from_input(ID_SETTINGS_THEME_IMPORT_JSON, input),
+            );
+            draw_pill_button(
+                ctx,
+                cr,
+                Some("Create from Current"),
+                None,
+                PillVariant::Primary,
+                WidgetState::from_input(ID_SETTINGS_THEME_CREATE_FROM_CURRENT, input),
+            );
+        }
+
+        if let (Some(ar), Some(rm_r), Some(rt_r)) = (
+            layout.ambient_chip,
+            layout.reduced_motion_toggle,
+            layout.reduce_transparency_toggle,
+        ) {
+            let row4_y = ar.y - btn_y_off;
+            let third_gap = 8.0;
+            let third_w = ((layout.body.width - third_gap * 2.0) / 3.0).floor();
+            let last_w = (layout.body.width - 2.0 * (third_w + third_gap)).max(third_w);
+
+            let amb_box = Rect::new(layout.body.x, row4_y, third_w, row_h);
+            paint_setting_row_frame(ctx, amb_box);
+            ctx.text.draw_label(
+                "Ambient",
+                &type_scale::LABEL_12,
+                Rect::new(
+                    amb_box.x + 10.0,
+                    amb_box.y,
+                    (ar.x - amb_box.x - 14.0).max(20.0),
+                    amb_box.height,
+                ),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+            draw_select_chip(
+                ctx,
+                ar,
+                ambient_lbl,
+                WidgetState::from_input(ID_SETTINGS_AMBIENT_MODE, input),
+            );
+
+            let rm_box = Rect::new(layout.body.x + third_w + third_gap, row4_y, third_w, row_h);
+            paint_setting_row_frame(ctx, rm_box);
+            ctx.text.draw_label(
+                "Reduce Motion",
+                &type_scale::LABEL_12,
+                Rect::new(
+                    rm_box.x + 10.0,
+                    rm_box.y,
+                    (rm_r.x - rm_box.x - 14.0).max(20.0),
+                    rm_box.height,
+                ),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+            draw_toggle_switch(
+                ctx,
+                rm_r,
+                if vm.reduced_motion { 1.0 } else { 0.0 },
+                Some(pal.select),
+                WidgetState::from_input(ID_SETTINGS_REDUCED_MOTION, input),
+            );
+
+            let rt_box = Rect::new(rm_box.right() + third_gap, row4_y, last_w, row_h);
+            paint_setting_row_frame(ctx, rt_box);
+            ctx.text.draw_label(
+                "Opaque Floats",
+                &type_scale::LABEL_12,
+                Rect::new(
+                    rt_box.x + 10.0,
+                    rt_box.y,
+                    (rt_r.x - rt_box.x - 14.0).max(20.0),
+                    rt_box.height,
+                ),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+            draw_toggle_switch(
+                ctx,
+                rt_r,
+                if vm.reduce_transparency { 1.0 } else { 0.0 },
+                Some(pal.select),
+                WidgetState::from_input(ID_SETTINGS_REDUCE_TRANSPARENCY, input),
+            );
+        }
+    } else {
+        // Row 2: Backdrop (left) + Ambient Mode (right)
+        let split_gap = 10.0;
+        let left_w = ((layout.body.width - split_gap) * 0.57).floor();
+        let right_x = layout.body.x + left_w + split_gap;
+        let right_w = (layout.body.width - left_w - split_gap).max(160.0);
+        if let (Some((_, first_bp)), Some(img_r), Some(ar)) = (
+            layout.backdrop_presets.first(),
+            layout.backdrop_image_btn,
+            layout.ambient_chip,
+        ) {
+            let row2_y = first_bp.y - btn_y_off;
+            let row2_left = Rect::new(layout.body.x, row2_y, left_w, row_h);
+            paint_setting_row_frame(ctx, row2_left);
+            paint_row_labels(ctx, row2_left, "Backdrop", bp_sub, first_bp.x);
+            for (idx, &(kind, br)) in layout.backdrop_presets.iter().enumerate() {
+                draw_pill_button(
+                    ctx,
+                    br,
+                    Some(kind.label()),
+                    None,
+                    PillVariant::Neutral,
+                    WidgetState::from_input(
+                        ID_SETTINGS_BACKDROP_PRESET_BASE.child(idx as u64),
+                        input,
+                    )
+                    .active(active_bp == Some(kind)),
+                );
+            }
+            draw_pill_button(
+                ctx,
+                img_r,
+                Some("Image..."),
+                None,
+                PillVariant::Neutral,
+                WidgetState::from_input(ID_SETTINGS_THEME_BACKDROP_IMAGE, input)
+                    .active(ws.custom_backdrop_image.is_some()),
+            );
+
+            let row2_right = Rect::new(right_x, row2_y, right_w, row_h);
+            paint_setting_row_frame(ctx, row2_right);
+            paint_row_labels(
+                ctx,
+                row2_right,
+                "Ambient Backdrop",
+                "Calm ocean motion / static",
+                ar.x,
+            );
+            draw_select_chip(
+                ctx,
+                ar,
+                ambient_lbl,
+                WidgetState::from_input(ID_SETTINGS_AMBIENT_MODE, input),
+            );
+        }
+
+        // Row 3: Custom Theme Pack Actions (left) + Reduce Motion & Opaque Floats (right)
+        if let (Some(ir), Some(cr)) = (layout.theme_import_btn, layout.theme_create_btn) {
+            let row3_y = ir.y - btn_y_off;
+            let row3_left = Rect::new(layout.body.x, row3_y, left_w, row_h);
+            paint_setting_row_frame(ctx, row3_left);
+            paint_row_labels(ctx, row3_left, "Custom Theme Pack", &custom_sub, ir.x);
+            draw_pill_button(
+                ctx,
+                ir,
+                Some("Import JSON"),
+                None,
+                PillVariant::Neutral,
+                WidgetState::from_input(ID_SETTINGS_THEME_IMPORT_JSON, input),
+            );
+            draw_pill_button(
+                ctx,
+                cr,
+                Some("Create from Current"),
+                None,
+                PillVariant::Primary,
+                WidgetState::from_input(ID_SETTINGS_THEME_CREATE_FROM_CURRENT, input),
+            );
+
+            let mini_gap = 10.0;
+            let mini_w = ((right_w - mini_gap) * 0.5).floor();
+            if let Some(rm_r) = layout.reduced_motion_toggle {
+                let rm_box = Rect::new(right_x, row3_y, mini_w, row_h);
+                paint_setting_row_frame(ctx, rm_box);
+                ctx.text.draw_label(
+                    "Reduce Motion",
+                    &type_scale::LABEL_12,
+                    Rect::new(
+                        rm_box.x + 10.0,
+                        rm_box.y,
+                        (rm_r.x - rm_box.x - 16.0).max(20.0),
+                        rm_box.height,
+                    ),
+                    TextAlign::Start,
+                    pal.ink,
+                    ctx.cmds,
+                );
+                draw_toggle_switch(
+                    ctx,
+                    rm_r,
+                    if vm.reduced_motion { 1.0 } else { 0.0 },
+                    Some(pal.select),
+                    WidgetState::from_input(ID_SETTINGS_REDUCED_MOTION, input),
+                );
+            }
+            if let Some(rt_r) = layout.reduce_transparency_toggle {
+                let rt_box = Rect::new(
+                    right_x + mini_w + mini_gap,
+                    row3_y,
+                    (right_w - mini_w - mini_gap).max(80.0),
+                    row_h,
+                );
+                paint_setting_row_frame(ctx, rt_box);
+                ctx.text.draw_label(
+                    "Opaque Floats",
+                    &type_scale::LABEL_12,
+                    Rect::new(
+                        rt_box.x + 10.0,
+                        rt_box.y,
+                        (rt_r.x - rt_box.x - 16.0).max(20.0),
+                        rt_box.height,
+                    ),
+                    TextAlign::Start,
+                    pal.ink,
+                    ctx.cmds,
+                );
+                draw_toggle_switch(
+                    ctx,
+                    rt_r,
+                    if vm.reduce_transparency { 1.0 } else { 0.0 },
+                    Some(pal.select),
+                    WidgetState::from_input(ID_SETTINGS_REDUCE_TRANSPARENCY, input),
+                );
+            }
+        }
     }
 }
 
@@ -2579,5 +3667,163 @@ mod tests {
             handle_clap_crash_banner_click(ID_CLAP_BANNER_DETAILS, &banner_vm),
             Some(SettingsUiAction::CrashBannerToggleDetails)
         );
+    }
+
+    #[test]
+    fn theme_center_left_nav_craft_backdrop_and_create_actions_stay_disjoint_and_responsive() {
+        let mut vm = sample_vm();
+        vm.custom_theme_name = Some("Studio Custom".to_owned());
+        vm.custom_theme_id = Some("studio_custom".to_owned());
+        let mut state = SettingsModalState::default();
+        state.open_tab(SettingsTab::Theme);
+
+        for (w, h) in [(1280.0_f32, 800.0_f32), (1440.0, 900.0), (1920.0, 1080.0)] {
+            let win = Rect::new(0.0, 0.0, w, h);
+            for tab in SettingsTab::ALL {
+                state.open_tab(tab);
+                let lay = layout_settings_modal(win, &state, &vm);
+                assert!(lay.rect.width <= 1320.0 && lay.rect.height <= 840.0);
+                assert!(lay.nav_rail.right() < lay.body.x);
+
+                let mut hits = HitStack::new();
+                register_settings_modal_hits(&lay, &mut hits);
+                let regions: Vec<&HitRegion> = hits
+                    .regions()
+                    .iter()
+                    .filter(|r| r.id != ID_SETTINGS_BG && !r.rect.is_empty())
+                    .collect();
+                for i in 0..regions.len() {
+                    for b in &regions[(i + 1)..] {
+                        let inter = regions[i].rect.intersect(b.rect);
+                        assert!(
+                            inter.is_empty() || inter.area() < 0.5,
+                            "settings overlap at {w}x{h} {tab:?}: {:?} vs {:?}",
+                            regions[i].id,
+                            b.id
+                        );
+                    }
+                }
+            }
+        }
+
+        state.open_tab(SettingsTab::Theme);
+        let lay = layout_settings_modal(Rect::new(0.0, 0.0, 1920.0, 1080.0), &state, &vm);
+        // 4 built-in + 3 curated + 1 custom active = 8 cards in 3 columns
+        assert_eq!(lay.theme_cards.len(), 8);
+        assert_eq!(
+            handle_settings_modal_click(ID_SETTINGS_THEME_CARD_BASE.child(3), &mut state, &lay, &vm),
+            Some(SettingsUiAction::SetTheme(ThemeId::Tide))
+        );
+        assert_eq!(
+            handle_settings_modal_click(ID_SETTINGS_THEME_CARD_BASE.child(4), &mut state, &lay, &vm),
+            Some(SettingsUiAction::ApplyCuratedTheme(
+                CuratedThemeKind::AnodizedAluminum
+            ))
+        );
+        assert_eq!(
+            handle_settings_modal_click(ID_SETTINGS_CRAFT_BASE.child(2), &mut state, &lay, &vm),
+            Some(SettingsUiAction::SetControlCraft(Some(
+                ControlCraft::Letterpress
+            )))
+        );
+        assert_eq!(
+            handle_settings_modal_click(
+                ID_SETTINGS_BACKDROP_PRESET_BASE.child(2),
+                &mut state,
+                &lay,
+                &vm
+            ),
+            Some(SettingsUiAction::SetBackdropPreset(
+                BackdropPresetKind::GradientWave
+            ))
+        );
+        assert_eq!(
+            handle_settings_modal_click(ID_SETTINGS_THEME_BACKDROP_IMAGE, &mut state, &lay, &vm),
+            Some(SettingsUiAction::PickCustomBackdropImage)
+        );
+        assert_eq!(
+            handle_settings_modal_click(
+                ID_SETTINGS_THEME_CREATE_FROM_CURRENT,
+                &mut state,
+                &lay,
+                &vm
+            ),
+            Some(SettingsUiAction::CreateThemeFromCurrent)
+        );
+    }
+
+    #[test]
+    fn theme_center_960x600_and_all_resolutions_keep_all_controls_visible_disjoint_and_unclipped() {
+        let mut vm = sample_vm();
+        vm.custom_theme_name = Some("Studio Custom".to_owned());
+        vm.custom_theme_id = Some("studio_custom".to_owned());
+        let mut state = SettingsModalState::default();
+        state.open_tab(SettingsTab::Theme);
+        let mut text = TextEngine::bundled_only();
+
+        for (w, h) in [
+            (960.0_f32, 600.0_f32),
+            (1280.0, 800.0),
+            (1440.0, 900.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+        ] {
+            let win = Rect::new(0.0, 0.0, w, h);
+            let lay = layout_settings_modal(win, &state, &vm);
+
+            assert_eq!(lay.theme_cards.len(), 8, "missing cards at {w}x{h}");
+            assert_eq!(lay.craft_buttons.len(), 5, "missing craft buttons at {w}x{h}");
+            assert_eq!(lay.backdrop_presets.len(), 4, "missing backdrop presets at {w}x{h}");
+            assert!(lay.backdrop_image_btn.is_some(), "missing backdrop_image_btn at {w}x{h}");
+            assert!(lay.theme_import_btn.is_some(), "missing theme_import_btn at {w}x{h}");
+            assert!(lay.theme_create_btn.is_some(), "missing theme_create_btn at {w}x{h}");
+            assert!(lay.ambient_chip.is_some(), "missing ambient_chip at {w}x{h}");
+            assert!(lay.reduced_motion_toggle.is_some(), "missing reduced_motion_toggle at {w}x{h}");
+            assert!(
+                lay.reduce_transparency_toggle.is_some(),
+                "missing reduce_transparency_toggle at {w}x{h}"
+            );
+
+            let mut hits = HitStack::new();
+            register_settings_modal_hits(&lay, &mut hits);
+            let regions: Vec<&HitRegion> = hits
+                .regions()
+                .iter()
+                .filter(|r| r.id != ID_SETTINGS_BG && !r.rect.is_empty())
+                .collect();
+            for region in &regions {
+                assert!(
+                    region.rect.y >= lay.rect.y
+                        && region.rect.bottom() <= lay.rect.bottom() + 1.0
+                        && region.rect.x >= lay.rect.x
+                        && region.rect.right() <= lay.rect.right() + 1.0,
+                    "control {:?} out of modal bounds at {w}x{h}: {:?}",
+                    region.id,
+                    region.rect
+                );
+            }
+            for i in 0..regions.len() {
+                for b in &regions[(i + 1)..] {
+                    let inter = regions[i].rect.intersect(b.rect);
+                    assert!(
+                        inter.is_empty() || inter.area() < 0.5,
+                        "overlap at {w}x{h}: {:?} vs {:?}",
+                        regions[i].id,
+                        b.id
+                    );
+                }
+            }
+
+            let first_bp = lay.backdrop_presets[0].1;
+            let bp_avail = first_bp.x - lay.body.x - 18.0;
+            let bp_title = text.shape_line("Backdrop", &type_scale::LABEL_12, None);
+            let bp_sub = text.shape_line("Shader or custom image", &type_scale::SMALL_10_5, None);
+            assert!(
+                bp_avail >= bp_title.width && bp_avail >= bp_sub.width,
+                "Backdrop labels clipped at {w}x{h}: avail={bp_avail}, title={}, sub={}",
+                bp_title.width,
+                bp_sub.width
+            );
+        }
     }
 }

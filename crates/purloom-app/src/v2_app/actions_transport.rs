@@ -277,7 +277,12 @@ impl V2Controller {
 
             // I. View & Theme (2 variants)
             V2Action::SetTheme(theme) => {
+                self.custom_backdrop_source_path = None;
                 self.workbench.set_theme(*theme);
+                self.settings_runtime.profile.theme = *theme;
+                self.settings_runtime.profile.custom_theme_id = None;
+                self.settings_runtime.profile.custom_theme_path = None;
+                let _ = self.settings_runtime.persist_profile();
             }
             V2Action::SetViewMode(mode) => {
                 self.workbench.set_view_mode(*mode);

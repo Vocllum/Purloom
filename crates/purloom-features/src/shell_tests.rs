@@ -2013,3 +2013,63 @@ fn topbar_and_inspector_auto_mode_sync_without_clobbering_auto_source_or_truncat
         .contains(&V2Action::SetAutoWriteMode(topbar::TopBarAutoMode::Touch)));
     assert_eq!(topbar::TopBarAutoMode::from_vm(&wb.vm), topbar::TopBarAutoMode::Touch);
 }
+
+#[test]
+fn wave5_curated_backdrop_auto_and_curated_craft_reset() {
+    use crate::dialogs_settings::{BackdropPresetKind, SettingsUiAction};
+    use purloom_ui_core::{ControlCraft, CuratedThemeKind};
+
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    let mut actions = Vec::new();
+
+    // 1. Applying a curated theme clears any explicit craft_override so the curated craft takes effect.
+    wb.apply_settings_ui_action(
+        SettingsUiAction::SetControlCraft(Some(ControlCraft::Anodized)),
+        &mut actions,
+    );
+    assert_eq!(wb.workspace.craft_override, Some(ControlCraft::Anodized));
+    wb.apply_settings_ui_action(
+        SettingsUiAction::ApplyCuratedTheme(CuratedThemeKind::LetterpressCotton),
+        &mut actions,
+    );
+    assert_eq!(wb.workspace.craft_override, None);
+    assert_eq!(wb.vm.settings.control_craft, None);
+    assert_eq!(
+        wb.workspace.active_craft().control_craft,
+        ControlCraft::Letterpress
+    );
+
+    // 2. BackdropPresetKind::Auto restores a curated theme's declared backdrop (not DayPaper).
+    wb.apply_settings_ui_action(
+        SettingsUiAction::ApplyCuratedTheme(CuratedThemeKind::AnodizedAluminum),
+        &mut actions,
+    );
+    assert_eq!(wb.workspace.active_craft().backdrop_variant, None);
+    wb.apply_settings_ui_action(
+        SettingsUiAction::SetBackdropPreset(BackdropPresetKind::GradientWave),
+        &mut actions,
+    );
+    assert_eq!(wb.workspace.active_craft().backdrop_variant, Some(4));
+    wb.apply_settings_ui_action(
+        SettingsUiAction::SetBackdropPreset(BackdropPresetKind::Auto),
+        &mut actions,
+    );
+    assert_eq!(wb.workspace.active_craft().backdrop_variant, None);
+
+    // 3. Frost Glass restores GradientWave (Some(4)) after switching to Solid and back to Auto.
+    wb.apply_settings_ui_action(
+        SettingsUiAction::ApplyCuratedTheme(CuratedThemeKind::FrostGlass),
+        &mut actions,
+    );
+    assert_eq!(wb.workspace.active_craft().backdrop_variant, Some(4));
+    wb.apply_settings_ui_action(
+        SettingsUiAction::SetBackdropPreset(BackdropPresetKind::Solid),
+        &mut actions,
+    );
+    assert_eq!(wb.workspace.active_craft().backdrop_variant, None);
+    wb.apply_settings_ui_action(
+        SettingsUiAction::SetBackdropPreset(BackdropPresetKind::Auto),
+        &mut actions,
+    );
+    assert_eq!(wb.workspace.active_craft().backdrop_variant, Some(4));
+}

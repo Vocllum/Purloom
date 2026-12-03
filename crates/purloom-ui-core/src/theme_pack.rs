@@ -248,6 +248,41 @@ pub struct PaletteOverrides {
 }
 
 impl PaletteOverrides {
+    pub fn from_palette(p: &Palette) -> Self {
+        Self {
+            desk: Some(p.desk),
+            sheet: Some(p.sheet),
+            sheet_2: Some(p.sheet_2),
+            sheet_3: Some(p.sheet_3),
+            canvas: Some(p.canvas),
+            well: Some(p.well),
+            raised: Some(p.raised),
+            line: Some(p.line),
+            line_strong: Some(p.line_strong),
+            ink: Some(p.ink),
+            sub: Some(p.sub),
+            muted: Some(p.muted),
+            on_primary: Some(p.on_primary),
+            primary: Some(p.primary),
+            primary_soft: Some(p.primary_soft),
+            select: Some(p.select),
+            play: Some(p.play),
+            play_on: Some(p.play_on),
+            run: Some(p.run),
+            playhead: Some(p.playhead),
+            record: Some(p.record),
+            shade: Some(p.shade),
+            shade_2: Some(p.shade_2),
+            shade_3: Some(p.shade_3),
+            light: Some(p.light),
+            footer_bg: Some(p.footer_bg),
+            footer_icon: Some(p.footer_icon),
+            footer_icon_on: Some(p.footer_icon_on),
+            footer_icon_on_bg: Some(p.footer_icon_on_bg),
+            control_track: Some(p.control_track),
+        }
+    }
+
     pub fn resolve(&self, base: &Palette) -> Palette {
         Palette {
             desk: self.desk.unwrap_or(base.desk),
@@ -667,38 +702,7 @@ impl ThemeManifest {
                     id: stem.clone(),
                     name: stem,
                     base_preset: None,
-                    palette: PaletteOverrides {
-                        desk: Some(palette.desk),
-                        sheet: Some(palette.sheet),
-                        sheet_2: Some(palette.sheet_2),
-                        sheet_3: Some(palette.sheet_3),
-                        canvas: Some(palette.canvas),
-                        well: Some(palette.well),
-                        raised: Some(palette.raised),
-                        line: Some(palette.line),
-                        line_strong: Some(palette.line_strong),
-                        ink: Some(palette.ink),
-                        sub: Some(palette.sub),
-                        muted: Some(palette.muted),
-                        on_primary: Some(palette.on_primary),
-                        primary: Some(palette.primary),
-                        primary_soft: Some(palette.primary_soft),
-                        select: Some(palette.select),
-                        play: Some(palette.play),
-                        play_on: Some(palette.play_on),
-                        run: Some(palette.run),
-                        playhead: Some(palette.playhead),
-                        record: Some(palette.record),
-                        shade: Some(palette.shade),
-                        shade_2: Some(palette.shade_2),
-                        shade_3: Some(palette.shade_3),
-                        light: Some(palette.light),
-                        footer_bg: Some(palette.footer_bg),
-                        footer_icon: Some(palette.footer_icon),
-                        footer_icon_on: Some(palette.footer_icon_on),
-                        footer_icon_on_bg: Some(palette.footer_icon_on_bg),
-                        control_track: Some(palette.control_track),
-                    },
+                    palette: PaletteOverrides::from_palette(&palette),
                     control_craft: Some(control_craft),
                     craft_params: Some(craft.craft_params),
                     backdrop: Some(BackdropSpec::Solid),
@@ -812,7 +816,42 @@ fn load_backdrop_image(
     grain: f32,
 ) -> Result<LoadedBackdropImage, ThemePackError> {
     let canon_img = resolve_safe_pack_image_path(pack_dir, rel)?;
-    let file = File::open(&canon_img).map_err(|e| ThemePackError::Io(e.to_string()))?;
+    decode_backdrop_image_path(&canon_img, fit, opacity, tint, grain)
+}
+
+/// Decodes a user-selected standalone PNG/WebP backdrop image file with size and pixel limits.
+pub fn load_backdrop_image_file(
+    path: &Path,
+    fit: BackdropFit,
+    opacity: f32,
+    tint: Option<Color>,
+    grain: f32,
+) -> Result<LoadedBackdropImage, ThemePackError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| ThemePackError::Io(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(ThemePackError::UnsafeImagePath(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_BACKDROP_IMAGE_BYTES {
+        return Err(ThemePackError::ImageTooLarge(format!(
+            "{} bytes exceeds {} byte ceiling",
+            meta.len(),
+            MAX_BACKDROP_IMAGE_BYTES
+        )));
+    }
+    decode_backdrop_image_path(path, fit, opacity, tint, grain)
+}
+
+fn decode_backdrop_image_path(
+    path: &Path,
+    fit: BackdropFit,
+    opacity: f32,
+    tint: Option<Color>,
+    grain: f32,
+) -> Result<LoadedBackdropImage, ThemePackError> {
+    let file = File::open(path).map_err(|e| ThemePackError::Io(e.to_string()))?;
     let mut buf = Vec::new();
     file.take(MAX_BACKDROP_IMAGE_BYTES + 1)
         .read_to_end(&mut buf)
@@ -844,4 +883,80 @@ fn load_backdrop_image(
         tint: eff_tint,
         grain,
     })
+}
+
+/// Curated built-in craft theme packs shipped as declarative `ThemePack` JSON manifests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CuratedThemeKind {
+    AnodizedAluminum,
+    LetterpressCotton,
+    FrostGlass,
+}
+
+impl CuratedThemeKind {
+    pub const ALL: [Self; 3] = [
+        Self::AnodizedAluminum,
+        Self::LetterpressCotton,
+        Self::FrostGlass,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::AnodizedAluminum => "anodized_aluminum",
+            Self::LetterpressCotton => "letterpress_cotton",
+            Self::FrostGlass => "frost_glass",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::AnodizedAluminum => "Anodized Aluminum",
+            Self::LetterpressCotton => "Letterpress Cotton",
+            Self::FrostGlass => "Frost Glass",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::AnodizedAluminum => "Anodized · Brushed Metal",
+            Self::LetterpressCotton => "Letterpress · Cotton Rag",
+            Self::FrostGlass => "Frost · Gradient Wave",
+        }
+    }
+
+    pub const fn json_str(self) -> &'static str {
+        match self {
+            Self::AnodizedAluminum => {
+                include_str!("../../purloom-app/tests/fixtures/themes/anodized_aluminum.json")
+            }
+            Self::LetterpressCotton => {
+                include_str!("../../purloom-app/tests/fixtures/themes/letterpress_cotton.json")
+            }
+            Self::FrostGlass => {
+                include_str!("../../purloom-app/tests/fixtures/themes/frost_glass.json")
+            }
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "anodized_aluminum" | "anodized aluminum" => Some(Self::AnodizedAluminum),
+            "letterpress_cotton" | "letterpress cotton" => Some(Self::LetterpressCotton),
+            "frost_glass" | "frost glass" => Some(Self::FrostGlass),
+            _ => None,
+        }
+    }
+
+    pub fn load(self) -> LoadedThemePack {
+        let pack = ThemePack::from_json_str(self.json_str())
+            .expect("embedded curated ThemePack JSON must be valid");
+        let palette = pack.resolved_palette();
+        let craft = pack.to_theme_craft(&palette);
+        LoadedThemePack {
+            pack,
+            palette,
+            craft,
+            backdrop_image: None,
+        }
+    }
 }

@@ -18,8 +18,9 @@ pub mod snapshot;
 pub mod topbar;
 
 pub use dialogs_settings::{
-    ClapCrashBannerVm, ClapPluginEntryVm, ClapPluginStatusVm, CrashRecoveryPromptVm,
-    SettingsDialogVm, SettingsModalState, SettingsTab, SettingsUiAction, ShortcutEntryVm,
+    BackdropPresetKind, ClapCrashBannerVm, ClapPluginEntryVm, ClapPluginStatusVm,
+    CrashRecoveryPromptVm, SettingsDialogVm, SettingsModalState, SettingsTab, SettingsUiAction,
+    ShortcutEntryVm, ThemeCardKind,
 };
 pub use launcher::{
     LauncherCellLayout, LauncherFollowActionKind, LauncherFollowActionVm, LauncherHit,

@@ -175,6 +175,8 @@ impl V2App {
             ExportWav,
             ExportMidi,
             ExportDawproject,
+            ImportTheme,
+            BackdropImage,
         }
         let kind = match action {
             V2Action::NewProject { folder: None } => DialogKind::NewProject,
@@ -187,6 +189,8 @@ impl V2App {
             V2Action::Export | V2Action::ExportWav { path: None } => DialogKind::ExportWav,
             V2Action::ExportMidi { path: None } => DialogKind::ExportMidi,
             V2Action::ExportDawproject { path: None } => DialogKind::ExportDawproject,
+            V2Action::ImportCustomTheme { path: None } => DialogKind::ImportTheme,
+            V2Action::SetCustomBackdropImage { path: None } => DialogKind::BackdropImage,
             _ => return false,
         };
         if self.dialog_in_flight {
@@ -258,6 +262,20 @@ impl V2App {
                         .map_or(DialogResponse::Cancelled, |p| {
                             DialogResponse::Action(V2Action::ExportDawproject { path: Some(p) })
                         }),
+                    DialogKind::ImportTheme => pick_open_file_dialog(
+                        "导入主题 JSON",
+                        "Theme JSON (*.json)|*.json|All Files (*.*)|*.*",
+                    )
+                    .map_or(DialogResponse::Cancelled, |p| {
+                        DialogResponse::Action(V2Action::ImportCustomTheme { path: Some(p) })
+                    }),
+                    DialogKind::BackdropImage => pick_open_file_dialog(
+                        "选择背景图像",
+                        "Images (*.png;*.webp)|*.png;*.webp|All Files (*.*)|*.*",
+                    )
+                    .map_or(DialogResponse::Cancelled, |p| {
+                        DialogResponse::Action(V2Action::SetCustomBackdropImage { path: Some(p) })
+                    }),
                 };
                 let _ = tx.send(resp);
                 wake();
@@ -780,5 +798,50 @@ fn log_v2_gpu_csv(frame_idx: u32, compose_us: u64, t: GpuFrameTimings, wall_us: 
             t.atlas_uploads,
             u8::from(t.static_cache_hit),
         );
+    }
+}
+
+fn pick_open_file_dialog(title: &str, filter: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let title_esc = title.replace('\'', "''");
+        let filter_esc = filter.replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.OpenFileDialog; \
+             $d.Title = '{title_esc}'; \
+             $d.Filter = '{filter_esc}'; \
+             $d.Multiselect = $false; \
+             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.WriteLine($d.FileName) }}"
+        );
+        let out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, filter);
+        None
     }
 }

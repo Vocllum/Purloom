@@ -41,10 +41,10 @@ pub use overlay::{
 };
 pub use text::{ShapedGlyph, ShapedText, TextAlign, TextEngine, ELLIPSIS};
 pub use theme_pack::{
-    resolve_safe_pack_image_path, BackdropFit, BackdropShaderKind, BackdropShaderParams,
-    BackdropSpec, LoadedBackdropImage, LoadedThemePack, PaletteOverrides, ThemeManifest, ThemePack,
-    ThemePackError, MAX_BACKDROP_IMAGE_BYTES, MAX_BACKDROP_IMAGE_DIM, MAX_BACKDROP_IMAGE_PIXELS,
-    THEME_PACK_SCHEMA_VERSION,
+    load_backdrop_image_file, resolve_safe_pack_image_path, BackdropFit, BackdropShaderKind,
+    BackdropShaderParams, BackdropSpec, CuratedThemeKind, LoadedBackdropImage, LoadedThemePack,
+    PaletteOverrides, ThemeManifest, ThemePack, ThemePackError, MAX_BACKDROP_IMAGE_BYTES,
+    MAX_BACKDROP_IMAGE_DIM, MAX_BACKDROP_IMAGE_PIXELS, THEME_PACK_SCHEMA_VERSION,
 };
 pub use tokens::{
     adapt_custom_clip_color, clip_tint, radius, space, type_scale, wcag_contrast_ratio,

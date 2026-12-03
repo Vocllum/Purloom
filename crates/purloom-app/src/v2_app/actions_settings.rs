@@ -12,7 +12,12 @@ use purloom_plugin_host::{
     OutOfProcessWorkerProbe, PluginProbeBackend, PluginScanCache, PluginScanner, QuarantineReason,
     ScanReport, ScannerConfig,
 };
-use purloom_ui_core::{AmbientMode, ControlCraft, Key as UiKey, Modifiers, ThemeId, WorkspaceMsg};
+use purloom_ui_core::{
+    load_backdrop_image_file, resolve_safe_pack_image_path, AmbientMode, BackdropFit,
+    BackdropShaderKind, BackdropShaderParams, BackdropSpec, ControlCraft, CuratedThemeKind,
+    Key as UiKey, LoadedThemePack, Modifiers, PaletteOverrides, ThemeId, ThemeManifest, ThemePack,
+    WorkspaceMsg, THEME_PACK_SCHEMA_VERSION,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{enumerate_output_devices, DeviceListing};
@@ -58,6 +63,8 @@ pub struct V2SettingsProfile {
     pub dag_workers: usize,
     pub theme: ThemeId,
     pub control_craft: Option<ControlCraft>,
+    pub custom_theme_id: Option<String>,
+    pub custom_theme_path: Option<PathBuf>,
     pub ambient_mode: AmbientMode,
     pub reduced_motion: bool,
     pub reduce_transparency: bool,
@@ -92,6 +99,8 @@ impl Default for V2SettingsProfile {
             dag_workers: 1,
             theme: ThemeId::Day,
             control_craft: None,
+            custom_theme_id: None,
+            custom_theme_path: None,
             ambient_mode: AmbientMode::Calm,
             reduced_motion: false,
             reduce_transparency: false,
@@ -126,6 +135,16 @@ impl V2SettingsProfile {
         }
         if self.metronome_routing.trim().is_empty() {
             self.metronome_routing = "Master".to_owned();
+        }
+        if self.custom_theme_id.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            self.custom_theme_id = None;
+        }
+        if self
+            .custom_theme_path
+            .as_deref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            self.custom_theme_path = None;
         }
         self
     }
@@ -320,6 +339,13 @@ impl V2SettingsRuntime {
         }
     }
 
+    pub fn themes_dir(&self) -> Option<PathBuf> {
+        self.prefs_path
+            .as_deref()
+            .and_then(|p| p.parent().map(|d| d.join("themes")))
+            .or_else(|| preferences_path().and_then(|p| p.parent().map(|d| d.join("themes"))))
+    }
+
     pub fn persist_profile(&self) -> Result<(), String> {
         if let Some(path) = self.v2_settings_path.as_deref() {
             self.profile.save_to_path(path)?;
@@ -420,6 +446,9 @@ impl V2SettingsRuntime {
             dag_workers: self.profile.dag_workers,
             shortcuts,
             active_theme: self.profile.theme,
+            control_craft: self.profile.control_craft,
+            custom_theme_id: self.profile.custom_theme_id.clone(),
+            custom_theme_name: vm.settings.custom_theme_name.clone(),
             ambient_mode: self.profile.ambient_mode,
             reduced_motion: self.profile.reduced_motion,
             reduce_transparency: self.profile.reduce_transparency,
@@ -469,6 +498,9 @@ fn sync_profile_from_preferences(profile: &mut V2SettingsProfile, prefs: &Prefer
         ThemePresetPreference::Tide => ThemeId::Tide,
     };
     profile.control_craft = t.control_style.into_override();
+    if t.custom_theme_id.is_some() {
+        profile.custom_theme_id = t.custom_theme_id.clone();
+    }
     profile.ambient_mode = match t.ambient_backdrop {
         AmbientBackdropModePreference::Off => AmbientMode::Off,
         AmbientBackdropModePreference::Static => AmbientMode::Static,
@@ -505,6 +537,7 @@ fn apply_profile_to_preferences(profile: &V2SettingsProfile, prefs: &mut Prefere
         }
     }
     theme.control_style = ControlStylePreference::from_override(profile.control_craft);
+    theme.custom_theme_id = profile.custom_theme_id.clone();
     theme.ambient_backdrop = match profile.ambient_mode {
         AmbientMode::Off => AmbientBackdropModePreference::Off,
         AmbientMode::Static => AmbientBackdropModePreference::Static,
@@ -632,6 +665,65 @@ pub fn format_quarantine_reason(reason: &QuarantineReason) -> String {
         }
         QuarantineReason::InvalidProbeOutput(msg) => format!("Invalid probe output: {msg}"),
         QuarantineReason::NoDescriptorsFound => "No CLAP descriptors found".to_owned(),
+    }
+}
+
+fn resolved_pack_image_path(pack_json_path: &Path, loaded: &LoadedThemePack) -> Option<PathBuf> {
+    let Some(BackdropSpec::Image { path: rel, .. }) = loaded.pack.backdrop.as_ref() else {
+        return None;
+    };
+    let pack_dir = pack_json_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    resolve_safe_pack_image_path(pack_dir, rel).ok()
+}
+
+fn is_craft_suffix(inner: &str) -> bool {
+    const CRAFTS: [&str; 4] = ["Glaze", "Letterpress", "Frost", "Anodized"];
+    if CRAFTS.iter().any(|c| inner.eq_ignore_ascii_case(c)) {
+        return true;
+    }
+    if let Some((head, num)) = inner.split_once(" #") {
+        return CRAFTS.iter().any(|c| head.eq_ignore_ascii_case(c))
+            && !num.is_empty()
+            && num.chars().all(|ch| ch.is_ascii_digit());
+    }
+    false
+}
+
+fn clean_custom_theme_base(raw: &str, fallback: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        let before = s;
+        if let Some(rest) = s
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("custom "))
+            .and_then(|_| s.get(7..))
+        {
+            s = rest.trim_start();
+        }
+        if let Some((head, num)) = s.rsplit_once(" #") {
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                s = head.trim_end();
+            }
+        }
+        if let Some((head, inner)) = s
+            .strip_suffix(')')
+            .and_then(|no_close| no_close.rsplit_once(" ("))
+        {
+            if is_craft_suffix(inner) {
+                s = head.trim_end();
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    if s.is_empty() {
+        fallback.to_owned()
+    } else {
+        s.to_owned()
     }
 }
 
@@ -902,22 +994,126 @@ impl V2Controller {
                     let _ = self.discard_crash_recovery(&folder);
                 }
             }
+            V2Action::ApplyCuratedTheme(kind) => {
+                let loaded = kind.load();
+                let name = loaded.pack.name.clone();
+                self.custom_backdrop_source_path = None;
+                self.workbench
+                    .workspace
+                    .update(WorkspaceMsg::SetControlCraft(None));
+                self.workbench.set_theme_pack(Some(loaded));
+                self.settings_runtime.profile.theme = self.workbench.workspace.theme;
+                self.settings_runtime.profile.control_craft = None;
+                self.settings_runtime.profile.custom_theme_id = Some(kind.id().to_owned());
+                self.settings_runtime.profile.custom_theme_path = None;
+                let _ = self.settings_runtime.persist_profile();
+                self.record_notice(format!("Applied theme pack: {name}"));
+            }
             V2Action::SetControlCraft(craft) => {
                 self.settings_runtime.profile.control_craft = *craft;
                 self.workbench
                     .workspace
                     .update(WorkspaceMsg::SetControlCraft(*craft));
+                self.workbench.sync_settings_vm_from_workspace();
                 let _ = self.settings_runtime.persist_profile();
+            }
+            V2Action::SetBackdropPreset(preset) => {
+                self.custom_backdrop_source_path = None;
+                self.workbench.apply_backdrop_preset(*preset);
+                if *preset == purloom_features::BackdropPresetKind::Auto
+                    && self.workbench.workspace.custom_theme_pack.is_none()
+                {
+                    self.settings_runtime.profile.theme = self.workbench.workspace.theme;
+                    self.settings_runtime.profile.custom_theme_id = None;
+                    self.settings_runtime.profile.custom_theme_path = None;
+                    let _ = self.settings_runtime.persist_profile();
+                }
+            }
+            V2Action::SetCustomBackdropImage { path } => {
+                let Some(img_path) = path.clone() else {
+                    self.record_notice("Select a PNG or WebP image for the custom backdrop");
+                    return;
+                };
+                match load_backdrop_image_file(&img_path, BackdropFit::Cover, 1.0, None, 0.0) {
+                    Ok(img) => {
+                        let file_name = img_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("backdrop.png")
+                            .to_owned();
+                        let ws = &self.workbench.workspace;
+                        let active_pal = ws.active_palette();
+                        let active_craft = ws.active_craft();
+                        let mut pack = if let Some(existing) = ws.custom_theme_pack.clone() {
+                            existing
+                        } else {
+                            ThemePack {
+                                schema_version: THEME_PACK_SCHEMA_VERSION,
+                                id: "custom_backdrop_image".to_owned(),
+                                name: format!("{} · Custom Image", ws.active_theme_name()),
+                                base_preset: Some(ws.theme),
+                                palette: if ws.custom_palette.is_some() {
+                                    PaletteOverrides::from_palette(&active_pal)
+                                } else {
+                                    PaletteOverrides::default()
+                                },
+                                control_craft: ws.craft_override,
+                                craft_params: Some(active_craft.craft_params),
+                                backdrop: None,
+                                clip_material: Some(active_craft.clip_material),
+                                sheet_material: Some(active_craft.sheet_material),
+                            }
+                        };
+                        pack.backdrop = Some(BackdropSpec::Image {
+                            path: file_name.clone(),
+                            fit: BackdropFit::Cover,
+                            opacity: 1.0,
+                            blur_px: 0.0,
+                            tint: None,
+                            grain: 0.0,
+                        });
+                        let pal = pack.resolved_palette();
+                        let craft = pack.to_theme_craft(&pal);
+                        self.custom_backdrop_source_path = Some(img_path);
+                        self.workbench.set_theme_pack(Some(LoadedThemePack {
+                            pack,
+                            palette: pal,
+                            craft,
+                            backdrop_image: Some(img),
+                        }));
+                        self.record_notice(format!("Applied custom backdrop image: {file_name}"));
+                    }
+                    Err(err) => {
+                        self.record_error(format!(
+                            "invalid backdrop image at {}: {err}",
+                            img_path.display()
+                        ));
+                    }
+                }
             }
             V2Action::ImportCustomTheme { path } => {
                 let Some(p) = path.as_deref().filter(|p| !p.as_os_str().is_empty()) else {
-                    self.record_notice("Provide a JSON theme path to import");
+                    if let Some(dir) = self.settings_runtime.themes_dir() {
+                        self.record_notice(format!(
+                            "Provide a JSON theme path (user themes folder: {})",
+                            dir.display()
+                        ));
+                    } else {
+                        self.record_notice("Provide a JSON theme path to import");
+                    }
                     return;
                 };
-                match purloom_ui_core::ThemeManifest::load_from_path(p) {
+                match ThemeManifest::load_from_path(p) {
                     Ok(loaded) => {
                         let name = loaded.pack.name.clone();
+                        let id = loaded.pack.id.clone();
+                        self.custom_backdrop_source_path = resolved_pack_image_path(p, &loaded);
                         self.workbench.set_theme_pack(Some(loaded));
+                        self.settings_runtime.profile.theme = self.workbench.workspace.theme;
+                        self.settings_runtime.profile.custom_theme_id = Some(id);
+                        self.settings_runtime.profile.custom_theme_path = Some(p.to_path_buf());
+                        let _ = self.settings_runtime.persist_profile();
                         self.record_notice(format!("Imported custom theme: {name}"));
                     }
                     Err(err) => {
@@ -927,6 +1123,9 @@ impl V2Controller {
                         ));
                     }
                 }
+            }
+            V2Action::CreateThemeFromCurrent => {
+                let _ = self.create_theme_from_current();
             }
 
             _ => {}
@@ -1056,7 +1255,18 @@ impl V2Controller {
         self.workbench.vm.audio_summary.latency_ms = lat;
 
         self.studio.set_dag_workers(p.dag_workers);
+        self.custom_backdrop_source_path = None;
         self.workbench.set_theme(p.theme);
+        if let Some(custom_path) = p.custom_theme_path.as_deref() {
+            if let Ok(loaded) = ThemeManifest::load_from_path(custom_path) {
+                self.custom_backdrop_source_path = resolved_pack_image_path(custom_path, &loaded);
+                self.workbench.set_theme_pack(Some(loaded));
+            }
+        } else if let Some(custom_id) = p.custom_theme_id.as_deref() {
+            if let Some(curated) = CuratedThemeKind::from_id(custom_id) {
+                self.workbench.set_theme_pack(Some(curated.load()));
+            }
+        }
         self.workbench
             .workspace
             .update(WorkspaceMsg::SetControlCraft(p.control_craft));
@@ -1069,6 +1279,178 @@ impl V2Controller {
         self.workbench
             .workspace
             .update(WorkspaceMsg::SetReduceTransparency(p.reduce_transparency));
+        self.workbench.sync_settings_vm_from_workspace();
+    }
+
+    pub fn create_theme_from_current(&mut self) -> Result<PathBuf, String> {
+        let Some(themes_dir) = self.settings_runtime.themes_dir() else {
+            let msg = "No user themes configuration directory available".to_owned();
+            self.record_error(msg.clone());
+            return Err(msg);
+        };
+        fs::create_dir_all(&themes_dir)
+            .map_err(|e| format!("cannot create {}: {e}", themes_dir.display()))?;
+
+        let ws = &self.workbench.workspace;
+        let pal = ws.active_palette();
+        let craft = ws.active_craft();
+        let clean_base = clean_custom_theme_base(ws.active_theme_name(), ws.theme.name());
+        let craft_label = match craft.control_craft {
+            ControlCraft::Glaze => "Glaze",
+            ControlCraft::Letterpress => "Letterpress",
+            ControlCraft::Frost => "Frost",
+            ControlCraft::Anodized => "Anodized",
+        };
+        let slug_raw: String = clean_base
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let mut slug_root: String = slug_raw
+            .split('_')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("_");
+        if slug_root.len() > 48 {
+            slug_root.truncate(48);
+            slug_root = slug_root.trim_end_matches('_').to_owned();
+        }
+        if slug_root.is_empty() {
+            slug_root = "custom".to_owned();
+        }
+        let craft_slug = craft_label.to_ascii_lowercase();
+        let mut suffix = 1_u32;
+        let (pack_id, json_path) = loop {
+            let candidate_id = if suffix == 1 {
+                format!("custom_{slug_root}_{craft_slug}")
+            } else {
+                format!("custom_{slug_root}_{craft_slug}_{suffix}")
+            };
+            let candidate_path = themes_dir.join(format!("{candidate_id}.json"));
+            if !candidate_path.exists() {
+                break (candidate_id, candidate_path);
+            }
+            suffix += 1;
+        };
+        let display_name = if suffix == 1 {
+            format!("Custom {clean_base} ({craft_label})")
+        } else {
+            format!("Custom {clean_base} ({craft_label} #{suffix})")
+        };
+
+        let mut backdrop = ws
+            .custom_theme_pack
+            .as_ref()
+            .and_then(|p| p.backdrop.clone())
+            .or_else(|| {
+                let shader = match ws.theme {
+                    ThemeId::Day => BackdropShaderKind::DayPaper,
+                    ThemeId::Night => BackdropShaderKind::NightMoonlit,
+                    ThemeId::Meadow => BackdropShaderKind::MeadowFiber,
+                    ThemeId::Tide => BackdropShaderKind::TideOcean,
+                };
+                Some(BackdropSpec::Shader {
+                    shader,
+                    params: BackdropShaderParams {
+                        primary: craft.backdrop_primary,
+                        secondary: craft.backdrop_secondary,
+                        grain: craft.grain,
+                        ..BackdropShaderParams::default()
+                    },
+                })
+            });
+
+        if let Some(BackdropSpec::Image {
+            path: rel_existing,
+            fit,
+            opacity,
+            blur_px,
+            tint,
+            grain,
+        }) = backdrop.clone()
+        {
+            let resolved_src = self
+                .custom_backdrop_source_path
+                .clone()
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    let pack_json = self.settings_runtime.profile.custom_theme_path.as_deref()?;
+                    let pack_dir = pack_json
+                        .parent()
+                        .filter(|d| !d.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    resolve_safe_pack_image_path(pack_dir, &rel_existing).ok()
+                });
+            if let Some(src_img) = resolved_src {
+                let assets_dir = themes_dir.join("assets");
+                fs::create_dir_all(&assets_dir)
+                    .map_err(|e| format!("cannot create {}: {e}", assets_dir.display()))?;
+                let ext = src_img
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or("png");
+                let rel = format!("assets/{pack_id}_backdrop.{ext}");
+                let dst = themes_dir.join(&rel);
+                let same_dest = dst.exists()
+                    && fs::canonicalize(&src_img).ok() == fs::canonicalize(&dst).ok()
+                    && fs::canonicalize(&dst).is_ok();
+                if !same_dest {
+                    fs::copy(&src_img, &dst)
+                        .map_err(|e| format!("cannot copy backdrop image: {e}"))?;
+                }
+                backdrop = Some(BackdropSpec::Image {
+                    path: rel,
+                    fit,
+                    opacity,
+                    blur_px,
+                    tint,
+                    grain,
+                });
+            } else {
+                backdrop = Some(BackdropSpec::Solid);
+            }
+        }
+
+        let pack = ThemePack {
+            schema_version: THEME_PACK_SCHEMA_VERSION,
+            id: pack_id.clone(),
+            name: display_name,
+            base_preset: Some(ws.theme),
+            palette: PaletteOverrides::from_palette(&pal),
+            control_craft: Some(craft.control_craft),
+            craft_params: Some(craft.craft_params),
+            backdrop,
+            clip_material: Some(craft.clip_material),
+            sheet_material: Some(craft.sheet_material),
+        };
+        let bytes = serde_json::to_vec_pretty(&pack)
+            .map_err(|e| format!("failed to serialize theme pack: {e}"))?;
+        atomic_write_bytes(&json_path, &bytes)
+            .map_err(|e| format!("cannot write {}: {e}", json_path.display()))?;
+
+        let loaded = ThemeManifest::load_from_path(&json_path).map_err(|e| {
+            let msg = format!("created theme failed validation: {e}");
+            self.record_error(msg.clone());
+            msg
+        })?;
+        let final_name = loaded.pack.name.clone();
+        self.custom_backdrop_source_path = resolved_pack_image_path(&json_path, &loaded);
+        self.workbench.set_theme_pack(Some(loaded));
+        self.settings_runtime.profile.theme = self.workbench.workspace.theme;
+        self.settings_runtime.profile.custom_theme_id = Some(pack_id);
+        self.settings_runtime.profile.custom_theme_path = Some(json_path.clone());
+        let _ = self.settings_runtime.persist_profile();
+        self.record_notice(format!(
+            "Created & activated theme '{final_name}' at {}",
+            json_path.display()
+        ));
+        Ok(json_path)
     }
 
     pub fn set_audio_preferences(
@@ -1179,6 +1561,9 @@ impl V2Controller {
         theme: ThemeId,
     ) -> Result<(), String> {
         runtime.profile.theme = theme;
+        runtime.profile.custom_theme_id = None;
+        runtime.profile.custom_theme_path = None;
+        self.custom_backdrop_source_path = None;
         self.workbench.set_theme(theme);
         runtime.persist_profile()
     }
@@ -1776,5 +2161,371 @@ mod tests {
             .reload_clap_plugin_worker(&runtime, 101)
             .unwrap();
         assert_eq!(fence2.worker_generation.0, 2);
+    }
+
+    #[test]
+    fn create_theme_from_current_backdrop_and_profile_restore_persist_cleanly() {
+        let dir = TempSettingsDir::new("theme_center_persist");
+        let studio = Studio::create_starter(dir.0.join("proj"), Services::headless()).unwrap();
+        let mut ctrl = V2Controller::new(
+            studio,
+            None,
+            true,
+            Box::new(crate::lifecycle::QueuedV2Dialogs::default()),
+        );
+        ctrl.settings_runtime = V2SettingsRuntime::in_directory(&dir.0);
+
+        // Apply Tide + Frost craft + GradientWave backdrop, then Create Theme from Current.
+        ctrl.dispatch_actions(&[
+            V2Action::SetTheme(ThemeId::Tide),
+            V2Action::SetControlCraft(Some(ControlCraft::Frost)),
+            V2Action::SetBackdropPreset(purloom_features::BackdropPresetKind::GradientWave),
+            V2Action::CreateThemeFromCurrent,
+        ]);
+        assert!(
+            ctrl.last_error().is_none(),
+            "CreateThemeFromCurrent must succeed: {:?}",
+            ctrl.last_error()
+        );
+        let saved_path = ctrl
+            .settings_runtime
+            .profile
+            .custom_theme_path
+            .clone()
+            .expect("custom_theme_path must be persisted");
+        assert!(saved_path.is_file(), "created theme JSON must exist on disk");
+        assert!(
+            ctrl.workbench().workspace.custom_theme_pack.is_some(),
+            "created theme pack must be active"
+        );
+        assert_eq!(
+            ctrl.workbench().workspace.craft_override,
+            Some(ControlCraft::Frost)
+        );
+
+        // Simulate startup restore in a fresh controller using reloaded runtime.
+        let reloaded_rt = V2SettingsRuntime::in_directory(&dir.0);
+        assert_eq!(reloaded_rt.profile.custom_theme_path.as_ref(), Some(&saved_path));
+        assert_eq!(reloaded_rt.profile.control_craft, Some(ControlCraft::Frost));
+
+        let fresh_studio =
+            Studio::create_starter(dir.0.join("proj_fresh"), Services::headless()).unwrap();
+        let mut fresh_ctrl = V2Controller::new(
+            fresh_studio,
+            None,
+            true,
+            Box::new(crate::lifecycle::QueuedV2Dialogs::default()),
+        );
+        fresh_ctrl.apply_settings_profile_to_runtime(&reloaded_rt);
+        assert_eq!(fresh_ctrl.workbench().workspace.theme, ThemeId::Tide);
+        assert_eq!(
+            fresh_ctrl.workbench().workspace.craft_override,
+            Some(ControlCraft::Frost)
+        );
+        assert!(
+            fresh_ctrl.workbench().workspace.custom_theme_pack.is_some(),
+            "restarted controller must restore custom_theme_pack from custom_theme_path"
+        );
+
+        // Apply curated craft pack & verify persistence restore too.
+        fresh_ctrl.settings_runtime = V2SettingsRuntime::in_directory(&dir.0);
+        fresh_ctrl.dispatch_actions(&[
+            V2Action::SetControlCraft(None),
+            V2Action::ApplyCuratedTheme(CuratedThemeKind::AnodizedAluminum),
+        ]);
+        assert_eq!(
+            fresh_ctrl.workbench().workspace.active_theme_name(),
+            "Anodized Aluminum"
+        );
+        assert_eq!(
+            fresh_ctrl.workbench().workspace.active_craft().control_craft,
+            ControlCraft::Anodized
+        );
+        let curated_rt = V2SettingsRuntime::in_directory(&dir.0);
+        assert_eq!(
+            curated_rt.profile.custom_theme_id.as_deref(),
+            Some("anodized_aluminum")
+        );
+        assert!(curated_rt.profile.custom_theme_path.is_none());
+    }
+
+    #[test]
+    fn restarted_and_imported_image_theme_preserves_backdrop_on_create_theme_from_current() {
+        let dir = TempSettingsDir::new("image_theme_roundtrip");
+        let img_path = dir.0.join("ocean_custom.png");
+        let scene = purloom_gfx::Scene::new(32, 32, purloom_gfx::Color::rgb(0x1E, 0x48, 0x72));
+        let png = purloom_gfx::rasterize(&scene)
+            .expect("rasterize test png")
+            .encode_png()
+            .expect("encode test png");
+        fs::write(&img_path, png).unwrap();
+
+        let studio = Studio::create_starter(dir.0.join("proj"), Services::headless()).unwrap();
+        let mut ctrl = V2Controller::new(
+            studio,
+            None,
+            true,
+            Box::new(crate::lifecycle::QueuedV2Dialogs::default()),
+        );
+        ctrl.settings_runtime = V2SettingsRuntime::in_directory(&dir.0);
+        ctrl.dispatch_actions(&[
+            V2Action::SetTheme(ThemeId::Tide),
+            V2Action::SetControlCraft(Some(ControlCraft::Anodized)),
+            V2Action::SetCustomBackdropImage {
+                path: Some(img_path.clone()),
+            },
+            V2Action::CreateThemeFromCurrent,
+        ]);
+        assert!(ctrl.last_error().is_none(), "{:?}", ctrl.last_error());
+        let saved_json = ctrl
+            .settings_runtime
+            .profile
+            .custom_theme_path
+            .clone()
+            .expect("saved json path");
+
+        // Restart into fresh controller via apply_settings_profile_to_runtime
+        let reloaded_rt = V2SettingsRuntime::in_directory(&dir.0);
+        let fresh_studio =
+            Studio::create_starter(dir.0.join("proj_restart"), Services::headless()).unwrap();
+        let mut restarted = V2Controller::new(
+            fresh_studio,
+            None,
+            true,
+            Box::new(crate::lifecycle::QueuedV2Dialogs::default()),
+        );
+        restarted.apply_settings_profile_to_runtime(&reloaded_rt);
+        restarted.settings_runtime = reloaded_rt;
+        assert!(restarted.workbench().workspace.custom_backdrop_image.is_some());
+        assert!(restarted.custom_backdrop_source_path.is_some());
+
+        restarted.dispatch_actions(&[V2Action::CreateThemeFromCurrent]);
+        assert!(restarted.last_error().is_none(), "{:?}", restarted.last_error());
+        assert!(
+            restarted.workbench().workspace.custom_backdrop_image.is_some(),
+            "CreateThemeFromCurrent after restart must preserve image backdrop"
+        );
+        let pack_after_restart = restarted
+            .workbench()
+            .workspace
+            .custom_theme_pack
+            .as_ref()
+            .expect("active custom pack");
+        assert!(
+            matches!(pack_after_restart.backdrop, Some(BackdropSpec::Image { .. })),
+            "expected BackdropSpec::Image, got {:?}",
+            pack_after_restart.backdrop
+        );
+
+        // ImportCustomTheme into a clean controller and run CreateThemeFromCurrent
+        let import_studio =
+            Studio::create_starter(dir.0.join("proj_import"), Services::headless()).unwrap();
+        let mut importer = V2Controller::new(
+            import_studio,
+            None,
+            true,
+            Box::new(crate::lifecycle::QueuedV2Dialogs::default()),
+        );
+        importer.settings_runtime = V2SettingsRuntime::in_directory(&dir.0);
+        importer.dispatch_actions(&[
+            V2Action::ImportCustomTheme {
+                path: Some(saved_json),
+            },
+            V2Action::CreateThemeFromCurrent,
+        ]);
+        assert!(importer.last_error().is_none(), "{:?}", importer.last_error());
+        assert!(importer.workbench().workspace.custom_backdrop_image.is_some());
+        assert!(matches!(
+            importer
+                .workbench()
+                .workspace
+                .custom_theme_pack
+                .as_ref()
+                .and_then(|p| p.backdrop.as_ref()),
+            Some(BackdropSpec::Image { .. })
+        ));
+
+        // Switching back to a non-image theme clears custom_backdrop_source_path
+        importer.dispatch_actions(&[V2Action::SetTheme(ThemeId::Day)]);
+        assert!(importer.custom_backdrop_source_path.is_none());
+        assert!(importer.workbench().workspace.custom_backdrop_image.is_none());
+    }
+
+    #[test]
+    fn repeated_create_theme_from_current_and_curated_craft_reset_behave_cleanly() {
+        let dir = TempSettingsDir::new("repeat_create_and_curated");
+        let studio = Studio::create_starter(dir.0.join("proj"), Services::headless()).unwrap();
+        let mut ctrl = V2Controller::new(
+            studio,
+            None,
+            true,
+            Box::new(crate::lifecycle::QueuedV2Dialogs::default()),
+        );
+        ctrl.settings_runtime = V2SettingsRuntime::in_directory(&dir.0);
+
+        // Clicking a curated card clears an active craft_override
+        ctrl.dispatch_actions(&[
+            V2Action::SetControlCraft(Some(ControlCraft::Anodized)),
+            V2Action::ApplyCuratedTheme(CuratedThemeKind::LetterpressCotton),
+        ]);
+        assert_eq!(ctrl.workbench().workspace.craft_override, None);
+        assert_eq!(ctrl.settings_runtime.profile.control_craft, None);
+        assert_eq!(
+            ctrl.workbench().workspace.active_craft().control_craft,
+            ControlCraft::Letterpress
+        );
+
+        // Repeated CreateThemeFromCurrent keeps names and IDs clean and bounded
+        ctrl.dispatch_actions(&[
+            V2Action::SetTheme(ThemeId::Tide),
+            V2Action::SetControlCraft(Some(ControlCraft::Anodized)),
+        ]);
+        for n in 1..=6_u32 {
+            ctrl.dispatch_actions(&[V2Action::CreateThemeFromCurrent]);
+            assert!(ctrl.last_error().is_none(), "{:?}", ctrl.last_error());
+            let pack = ctrl
+                .workbench()
+                .workspace
+                .custom_theme_pack
+                .as_ref()
+                .expect("created pack");
+            assert!(
+                !pack.name.contains("Custom Custom"),
+                "compounded name at #{n}: {}",
+                pack.name
+            );
+            assert!(
+                pack.id.len() <= 64,
+                "unbounded pack id at #{n}: {} ({})",
+                pack.id,
+                pack.id.len()
+            );
+            let expected = if n == 1 {
+                "Custom Tide (Anodized)".to_owned()
+            } else {
+                format!("Custom Tide (Anodized #{n})")
+            };
+            assert_eq!(pack.name, expected);
+        }
+    }
+
+    #[test]
+    fn utf8_custom_theme_names_create_from_current_without_panic() {
+        let dir = TempSettingsDir::new("utf8_theme_create");
+        let studio = Studio::create_starter(dir.0.join("proj"), Services::headless()).unwrap();
+        let mut ctrl = V2Controller::new(
+            studio,
+            None,
+            true,
+            Box::new(crate::lifecycle::QueuedV2Dialogs::default()),
+        );
+        ctrl.settings_runtime = V2SettingsRuntime::in_directory(&dir.0);
+
+        let cjk_json_path = dir.0.join("blue_ocean_cjk.json");
+        let cjk_json = r#"{
+  "schema_version": 1,
+  "id": "blue_ocean_cjk",
+  "name": "蓝色海洋",
+  "base_preset": "Tide",
+  "control_craft": "glaze"
+}"#;
+        fs::write(&cjk_json_path, cjk_json).unwrap();
+
+        ctrl.dispatch_actions(&[V2Action::ImportCustomTheme {
+            path: Some(cjk_json_path),
+        }]);
+        assert!(ctrl.last_error().is_none(), "{:?}", ctrl.last_error());
+        assert_eq!(ctrl.workbench().workspace.active_theme_name(), "蓝色海洋");
+
+        for n in 1..=3_u32 {
+            ctrl.dispatch_actions(&[V2Action::CreateThemeFromCurrent]);
+            assert!(ctrl.last_error().is_none(), "{:?}", ctrl.last_error());
+            let pack = ctrl
+                .workbench()
+                .workspace
+                .custom_theme_pack
+                .as_ref()
+                .expect("created pack");
+            let expected = if n == 1 {
+                "Custom 蓝色海洋 (Glaze)".to_owned()
+            } else {
+                format!("Custom 蓝色海洋 (Glaze #{n})")
+            };
+            assert_eq!(pack.name, expected);
+            assert!(!pack.name.contains("Custom Custom"));
+            assert!(
+                pack.id.is_ascii()
+                    && pack.id.starts_with("custom_")
+                    && pack
+                        .id
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "unsafe slug id: {}",
+                pack.id
+            );
+            let saved_path = ctrl
+                .settings_runtime
+                .profile
+                .custom_theme_path
+                .as_deref()
+                .expect("saved custom_theme_path");
+            let reloaded = ThemeManifest::load_from_path(saved_path)
+                .expect("saved UTF-8 theme pack must reload cleanly");
+            assert_eq!(reloaded.pack.name, expected);
+            assert_eq!(reloaded.pack.id, pack.id);
+        }
+
+        let mixed_json_path = dir.0.join("mixed_cjk_emoji.json");
+        let mixed_json = r#"{
+  "schema_version": 1,
+  "id": "mixed_cjk_emoji",
+  "name": "Custom 蓝色海洋 🌊 (Glaze)",
+  "base_preset": "Tide",
+  "control_craft": "frost"
+}"#;
+        fs::write(&mixed_json_path, mixed_json).unwrap();
+
+        ctrl.dispatch_actions(&[V2Action::ImportCustomTheme {
+            path: Some(mixed_json_path),
+        }]);
+        assert!(ctrl.last_error().is_none(), "{:?}", ctrl.last_error());
+
+        for n in 1..=2_u32 {
+            ctrl.dispatch_actions(&[V2Action::CreateThemeFromCurrent]);
+            assert!(ctrl.last_error().is_none(), "{:?}", ctrl.last_error());
+            let pack = ctrl
+                .workbench()
+                .workspace
+                .custom_theme_pack
+                .as_ref()
+                .expect("created mixed pack");
+            let expected = if n == 1 {
+                "Custom 蓝色海洋 🌊 (Frost)".to_owned()
+            } else {
+                format!("Custom 蓝色海洋 🌊 (Frost #{n})")
+            };
+            assert_eq!(pack.name, expected);
+            assert!(!pack.name.contains("Custom Custom"));
+            assert!(
+                pack.id.is_ascii()
+                    && pack.id.starts_with("custom_")
+                    && pack
+                        .id
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "unsafe mixed slug id: {}",
+                pack.id
+            );
+            let saved_path = ctrl
+                .settings_runtime
+                .profile
+                .custom_theme_path
+                .as_deref()
+                .expect("saved mixed custom_theme_path");
+            let reloaded = ThemeManifest::load_from_path(saved_path)
+                .expect("saved mixed UTF-8 theme pack must reload cleanly");
+            assert_eq!(reloaded.pack.name, expected);
+            assert_eq!(reloaded.pack.id, pack.id);
+        }
     }
 }

@@ -533,6 +533,7 @@ impl V2Workbench {
             self.last_palette = *theme.palette();
             self.springs.set(ANIM_THEME_LERP, 1.0);
         }
+        self.sync_settings_vm_from_workspace();
     }
 
     pub fn set_custom_palette(&mut self, custom: Option<(String, Palette)>) {
@@ -542,6 +543,7 @@ impl V2Workbench {
         self.theme_from = None;
         self.last_palette = self.workspace.active_palette();
         self.springs.set(ANIM_THEME_LERP, 1.0);
+        self.sync_settings_vm_from_workspace();
     }
 
     pub fn set_theme_pack(&mut self, pack: Option<purloom_ui_core::LoadedThemePack>) {
@@ -552,6 +554,107 @@ impl V2Workbench {
         self.theme_from = None;
         self.last_palette = self.workspace.active_palette();
         self.springs.set(ANIM_THEME_LERP, 1.0);
+        self.sync_settings_vm_from_workspace();
+    }
+
+    pub fn sync_settings_vm_from_workspace(&mut self) {
+        self.vm.settings.active_theme = self.workspace.theme;
+        self.vm.settings.control_craft = self.workspace.craft_override;
+        self.vm.settings.custom_theme_id = self
+            .workspace
+            .custom_theme_pack
+            .as_ref()
+            .map(|p| p.id.clone());
+        self.vm.settings.custom_theme_name = self.workspace.custom_theme_name.clone();
+        self.vm.settings.ambient_mode = self.workspace.ambient_mode;
+        self.vm.settings.reduced_motion = self.workspace.reduced_motion;
+        self.vm.settings.reduce_transparency = self.workspace.reduce_transparency;
+    }
+
+    pub fn apply_backdrop_preset(&mut self, preset: crate::dialogs_settings::BackdropPresetKind) {
+        use crate::dialogs_settings::BackdropPresetKind;
+        use purloom_ui_core::{
+            BackdropShaderKind, BackdropShaderParams, BackdropSpec, CuratedThemeKind,
+            LoadedThemePack, PaletteOverrides, ThemePack,
+        };
+
+        if preset == BackdropPresetKind::Auto {
+            if let Some(mut pack) = self.workspace.custom_theme_pack.clone() {
+                if pack.id == "custom_backdrop" || pack.id == "custom_backdrop_image" {
+                    let t = self.workspace.theme;
+                    self.set_theme(t);
+                    self.sync_settings_vm_from_workspace();
+                    return;
+                }
+                if let Some(curated) = CuratedThemeKind::from_id(&pack.id) {
+                    pack.backdrop = curated.load().pack.backdrop;
+                } else {
+                    pack.backdrop = None;
+                }
+                let pal = pack.resolved_palette();
+                let craft = pack.to_theme_craft(&pal);
+                self.set_theme_pack(Some(LoadedThemePack {
+                    pack,
+                    palette: pal,
+                    craft,
+                    backdrop_image: None,
+                }));
+            } else {
+                let t = self.workspace.theme;
+                self.set_theme(t);
+                self.sync_settings_vm_from_workspace();
+            }
+            return;
+        }
+
+        let backdrop = match preset {
+            BackdropPresetKind::Auto => unreachable!(),
+            BackdropPresetKind::TideOcean => BackdropSpec::Shader {
+                shader: BackdropShaderKind::TideOcean,
+                params: BackdropShaderParams::default(),
+            },
+            BackdropPresetKind::GradientWave => BackdropSpec::Shader {
+                shader: BackdropShaderKind::GradientWave,
+                params: BackdropShaderParams::default(),
+            },
+            BackdropPresetKind::Solid => BackdropSpec::Solid,
+        };
+
+        let mut pack = if let Some(mut existing) = self.workspace.custom_theme_pack.clone() {
+            if existing.id == "custom_backdrop" || existing.id == "custom_backdrop_image" {
+                existing.id = "custom_backdrop".to_owned();
+                existing.name = format!("{} · {}", self.workspace.theme.name(), preset.label());
+            }
+            existing
+        } else {
+            let active_pal = self.workspace.active_palette();
+            let active_craft = self.workspace.active_craft();
+            ThemePack {
+                schema_version: purloom_ui_core::THEME_PACK_SCHEMA_VERSION,
+                id: "custom_backdrop".to_owned(),
+                name: format!("{} · {}", self.workspace.active_theme_name(), preset.label()),
+                base_preset: Some(self.workspace.theme),
+                palette: if self.workspace.custom_palette.is_some() {
+                    PaletteOverrides::from_palette(&active_pal)
+                } else {
+                    PaletteOverrides::default()
+                },
+                control_craft: self.workspace.craft_override,
+                craft_params: Some(active_craft.craft_params),
+                backdrop: None,
+                clip_material: Some(active_craft.clip_material),
+                sheet_material: Some(active_craft.sheet_material),
+            }
+        };
+        pack.backdrop = Some(backdrop);
+        let pal = pack.resolved_palette();
+        let craft = pack.to_theme_craft(&pal);
+        self.set_theme_pack(Some(LoadedThemePack {
+            pack,
+            palette: pal,
+            craft,
+            backdrop_image: None,
+        }));
     }
 
     pub(crate) fn switch_theme_animated(&mut self, theme: ThemeId) {
@@ -775,6 +878,9 @@ impl V2Workbench {
             .launcher
             .map(|lr| crate::launcher::layout_launcher(lr, &self.vm, &self.vm.launcher));
         let mut mod_banner_rect = layout_mod_map_banner(regions.center, &self.mod_dock);
+        if self.active_dialog.is_some() {
+            self.sync_settings_vm_from_workspace();
+        }
         let mut dialog_l = self
             .active_dialog
             .as_ref()
@@ -1043,6 +1149,9 @@ impl V2Workbench {
                 .launcher
                 .map(|lr| crate::launcher::layout_launcher(lr, &self.vm, &self.vm.launcher));
             mod_banner_rect = layout_mod_map_banner(regions.center, &self.mod_dock);
+            if self.active_dialog.is_some() {
+                self.sync_settings_vm_from_workspace();
+            }
             dialog_l = self
                 .active_dialog
                 .as_ref()
@@ -2732,10 +2841,32 @@ impl V2Workbench {
             SA::SetTheme(tid) => {
                 self.vm.settings.active_theme = tid;
                 self.switch_theme_animated(tid);
+                self.sync_settings_vm_from_workspace();
                 actions.push(V2Action::SetTheme(tid));
+            }
+            SA::ApplyCuratedTheme(kind) => {
+                let loaded = kind.load();
+                self.workspace.update(WorkspaceMsg::SetControlCraft(None));
+                self.set_theme_pack(Some(loaded));
+                actions.push(V2Action::ApplyCuratedTheme(kind));
+            }
+            SA::SetControlCraft(craft) => {
+                self.workspace.update(WorkspaceMsg::SetControlCraft(craft));
+                self.vm.settings.control_craft = craft;
+                actions.push(V2Action::SetControlCraft(craft));
+            }
+            SA::SetBackdropPreset(preset) => {
+                self.apply_backdrop_preset(preset);
+                actions.push(V2Action::SetBackdropPreset(preset));
+            }
+            SA::PickCustomBackdropImage => {
+                actions.push(V2Action::SetCustomBackdropImage { path: None });
             }
             SA::ImportCustomTheme => {
                 actions.push(V2Action::ImportCustomTheme { path: None });
+            }
+            SA::CreateThemeFromCurrent => {
+                actions.push(V2Action::CreateThemeFromCurrent);
             }
             SA::CycleAmbientMode => {
                 let next = match self.workspace.ambient_mode {

@@ -1088,8 +1088,12 @@ pub enum V2Action {
 
     // View, Theme, Audio Settings & Window Controls (R2, M4)
     SetTheme(ThemeId),
+    ApplyCuratedTheme(purloom_ui_core::CuratedThemeKind),
     SetControlCraft(Option<ControlCraft>),
+    SetBackdropPreset(crate::dialogs_settings::BackdropPresetKind),
+    SetCustomBackdropImage { path: Option<PathBuf> },
     ImportCustomTheme { path: Option<PathBuf> },
+    CreateThemeFromCurrent,
     SetViewMode(ViewMode),
     SetAudioSampleRate(u32),
     SetAudioBufferSize(u32),

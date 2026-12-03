@@ -69,6 +69,7 @@ impl V2Controller {
             preferred_buffer_size: None,
             param_mod_overrides: BTreeMap::new(),
             last_audition_hint: None,
+            custom_backdrop_source_path: None,
             minimized: false,
             maximized: false,
             should_close: false,
@@ -893,8 +894,12 @@ impl V2Controller {
             | V2Action::BypassClapSlot(_)
             | V2Action::RecoverLastSession
             | V2Action::DiscardRecovery
+            | V2Action::ApplyCuratedTheme(_)
             | V2Action::SetControlCraft(_)
-            | V2Action::ImportCustomTheme { .. } => self.apply_settings_action(action),
+            | V2Action::SetBackdropPreset(_)
+            | V2Action::SetCustomBackdropImage { .. }
+            | V2Action::ImportCustomTheme { .. }
+            | V2Action::CreateThemeFromCurrent => self.apply_settings_action(action),
         }
     }
 }
