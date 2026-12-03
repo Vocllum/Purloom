@@ -3304,6 +3304,20 @@ impl V2Workbench {
                         actions.push(V2Action::SetDeviceGraphView(None));
                         return true;
                     }
+                    if id == crate::modular_graph::ID_GRAPH_AUTO_LAYOUT {
+                        for (idx, n) in gl.nodes.iter().enumerate() {
+                            let col = (idx % 4) as f32;
+                            let row = (idx / 4) as f32;
+                            actions.push(V2Action::MoveGraphNode {
+                                owner_id,
+                                node_id: n.node_id,
+                                x: 140.0 + col * 170.0,
+                                y: 36.0 + row * 94.0,
+                                phase: ControlPhase::End,
+                            });
+                        }
+                        return true;
+                    }
                     for &(idx, _) in &gl.add_btns {
                         if id == crate::modular_graph::ID_GRAPH_ADD_BASE.child(idx as u64) {
                             let kind = crate::modular_graph::GRAPH_QUICK_MODULES[idx].1.to_owned();
@@ -3346,6 +3360,61 @@ impl V2Workbench {
                         self.vm.open_device_graph_id = target;
                         actions.push(V2Action::SetDeviceGraphView(target));
                         return true;
+                    }
+                    if id == device_dock::ID_DEV_WRAP_CONTAINER_BASE.child(card.device_id) {
+                        actions.push(V2Action::WrapDeviceInContainer {
+                            track_id: self.vm.selected_track_id,
+                            device_id: card.device_id,
+                        });
+                        return true;
+                    }
+                    if let Some(cm) = &card.container_matrix {
+                        for cell in &cm.cells {
+                            if id == device_dock::ID_CONTAINER_CELL_BASE.child((card.device_id << 24) ^ cell.node_id) {
+                                actions.push(V2Action::ToggleContainerCellBypass {
+                                    owner_id: card.device_id,
+                                    node_id: cell.node_id,
+                                });
+                                return true;
+                            }
+                        }
+                        for &(li, _) in &cm.add_stage_btns {
+                            if id == device_dock::ID_CONTAINER_ADD_STAGE_BASE.child((card.device_id << 8) | li as u64) {
+                                let stage_cycle = [
+                                    "purloom.peq",
+                                    "purloom.chorus",
+                                    "purloom.feedback_delay",
+                                    "purloom.lowpass",
+                                ];
+                                let existing_in_layer = cm
+                                    .cells
+                                    .iter()
+                                    .filter(|c| c.layer_index == li)
+                                    .count();
+                                let kind = stage_cycle[existing_in_layer % stage_cycle.len()];
+                                actions.push(V2Action::AppendContainerSerialStage {
+                                    owner_id: card.device_id,
+                                    layer_index: li,
+                                    module_kind: kind.to_owned(),
+                                });
+                                return true;
+                            }
+                        }
+                        if id == device_dock::ID_CONTAINER_ADD_LAYER_BASE.child(card.device_id) {
+                            let layer_cycle = [
+                                "purloom.lowpass",
+                                "purloom.chorus",
+                                "purloom.peq",
+                                "purloom.feedback_delay",
+                            ];
+                            let layer_count = cm.add_stage_btns.len();
+                            let kind = layer_cycle[layer_count % layer_cycle.len()];
+                            actions.push(V2Action::AddContainerParallelLayer {
+                                owner_id: card.device_id,
+                                module_kind: kind.to_owned(),
+                            });
+                            return true;
+                        }
                     }
                     if id == device_dock::ID_DEV_ALL_PARAMS_BASE.child(card.device_id) {
                         if let Some(dev) = self

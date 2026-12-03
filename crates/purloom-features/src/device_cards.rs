@@ -1620,6 +1620,9 @@ pub(crate) fn paint_device_card_with_overlay(
     });
     let accent = if dev.enabled { track_color } else { pal.muted };
 
+    if let (Some(cm), Some(cont)) = (&card.container_matrix, &dev.container) {
+        paint_container_matrix_body(ctx, card.device_id, cm, cont, accent, input);
+    } else {
     match &dev.kind {
         DeviceKindVm::PolySynth => {
             paint_poly_synth_body(ctx, card, dev, clean_subtitle, disp_r, accent, input);
@@ -1659,6 +1662,7 @@ pub(crate) fn paint_device_card_with_overlay(
         DeviceKindVm::Generic { suite_id, category } => {
             paint_generic_body(ctx, r, dev, suite_id, category, accent, input);
         }
+    }
     }
 
     let knob_style = card_knob_style(card, dev);
@@ -2018,6 +2022,165 @@ fn paint_ladder_body(
             );
         }
     }
+}
+
+fn paint_container_matrix_body(
+    ctx: &mut PaintCtx<'_>,
+    owner_device_id: u64,
+    cm: &super::ContainerMatrixLayout,
+    cont: &crate::snapshot::DeviceContainerVm,
+    accent: Color,
+    input: &InputState,
+) {
+    let pal = ctx.palette;
+    draw_well(cm.well_rect, radius::CONTROL + 2.0, Some(pal.well), pal, ctx.cmds);
+    ctx.cmds.push(Command::PushRoundedClip {
+        rect: cm.well_rect,
+        radius: radius::CONTROL + 2.0,
+    });
+
+    for (li, layer) in cont.layers.iter().enumerate() {
+        let layer_cells: Vec<&super::ContainerCellLayout> = cm
+            .cells
+            .iter()
+            .filter(|c| c.layer_index == li)
+            .collect();
+        let Some(first_c) = layer_cells.first() else {
+            continue;
+        };
+        let ry = first_c.rect.y;
+        let rh = first_c.rect.height;
+        let badge_r = Rect::new(cm.well_rect.x + 6.0, ry + (rh - 18.0).max(0.0) * 0.5, 24.0, 18.0_f32.min(rh));
+        ctx.cmds.push(Command::RoundedRect {
+            rect: badge_r,
+            radii: [4.0; 4],
+            fill: pal.sheet_2,
+            border_width: 0.75,
+            border_color: pal.line,
+        });
+        ctx.text.draw_label(
+            &layer.name,
+            &type_scale::CAPTION_10.with_weight(600),
+            badge_r,
+            TextAlign::Center,
+            pal.sub,
+            ctx.cmds,
+        );
+
+        for (ci, cl) in layer_cells.iter().enumerate() {
+            if ci > 0 {
+                let prev = layer_cells[ci - 1];
+                let ay = cl.rect.center().y;
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(prev.rect.right() + 1.0, ay),
+                    to: Point::new(cl.rect.x - 2.0, ay),
+                    width: 1.5,
+                    color: accent.with_alpha(0.75),
+                });
+            }
+            let Some(cell_vm) = layer.cells.get(cl.stage_index) else {
+                continue;
+            };
+            let wid = super::ID_CONTAINER_CELL_BASE.child((owner_device_id << 24) ^ cl.node_id);
+            let hovered = input.hovered() == Some(wid);
+            let fill = if !cell_vm.enabled {
+                pal.sheet_2.with_alpha(0.65)
+            } else if hovered {
+                pal.raised
+            } else {
+                pal.sheet
+            };
+            ctx.cmds.push(Command::RoundedRect {
+                rect: cl.rect,
+                radii: [6.0; 4],
+                fill,
+                border_width: if hovered { 1.25 } else { 1.0 },
+                border_color: if hovered {
+                    pal.select
+                } else if cell_vm.enabled {
+                    pal.line_strong
+                } else {
+                    pal.line
+                },
+            });
+            let led_col = if !cell_vm.enabled {
+                pal.muted.with_alpha(0.45)
+            } else if cell_vm.domain_badge == "INST" {
+                pal.playhead
+            } else if cell_vm.domain_badge == "MOD" {
+                pal.select
+            } else {
+                accent
+            };
+            ctx.cmds.push(Command::Circle {
+                center: Point::new(cl.rect.x + 8.0, cl.rect.y + 10.0),
+                radius: 3.0,
+                color: led_col,
+            });
+            let txt_x = cl.rect.x + 15.0;
+            let txt_w = (cl.rect.right() - txt_x - 4.0).max(10.0);
+            if cl.rect.height >= 30.0 {
+                ctx.text.draw_label(
+                    &cell_vm.label,
+                    &type_scale::CAPTION_10.with_weight(600),
+                    Rect::new(txt_x, cl.rect.y + 2.0, txt_w, 14.0),
+                    TextAlign::Start,
+                    if cell_vm.enabled { pal.ink } else { pal.muted },
+                    ctx.cmds,
+                );
+                ctx.text.draw_label(
+                    &cell_vm.primary_readout,
+                    &type_scale::CAPTION_10,
+                    Rect::new(txt_x, cl.rect.y + 15.0, txt_w, 13.0),
+                    TextAlign::Start,
+                    pal.muted,
+                    ctx.cmds,
+                );
+            } else {
+                ctx.text.draw_label(
+                    &cell_vm.label,
+                    &type_scale::CAPTION_10.with_weight(600),
+                    Rect::new(txt_x, cl.rect.y, txt_w, cl.rect.height),
+                    TextAlign::Start,
+                    if cell_vm.enabled { pal.ink } else { pal.muted },
+                    ctx.cmds,
+                );
+            }
+        }
+        if let Some(&(_, add_r)) = cm.add_stage_btns.iter().find(|&&(idx, _)| idx == li) {
+            if let Some(last_c) = layer_cells.last() {
+                let ay = add_r.center().y;
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(last_c.rect.right() + 1.0, ay),
+                    to: Point::new(add_r.x - 1.0, ay),
+                    width: 1.0,
+                    color: pal.line_strong,
+                });
+            }
+            let wid = super::ID_CONTAINER_ADD_STAGE_BASE.child((owner_device_id << 8) | li as u64);
+            draw_pill_button(
+                ctx,
+                add_r,
+                None,
+                Some(Icon::Plus),
+                PillVariant::Neutral,
+                WidgetState::from_input(wid, input),
+            );
+        }
+    }
+
+    if !cm.add_layer_btn.is_empty() {
+        let wid = super::ID_CONTAINER_ADD_LAYER_BASE.child(owner_device_id);
+        draw_pill_button(
+            ctx,
+            cm.add_layer_btn,
+            Some("+ 扩展并行层"),
+            Some(Icon::Layers),
+            PillVariant::Neutral,
+            WidgetState::from_input(wid, input),
+        );
+    }
+    ctx.cmds.push(Command::PopClip);
 }
 
 fn paint_parallel_body(ctx: &mut PaintCtx<'_>, r: Rect, dev: &DeviceVm) {
@@ -2839,6 +3002,7 @@ mod tests {
             active_param_page: 0,
             surface: None,
             show_all_params: false,
+            container: None,
         };
         let eq_dev = DeviceVm {
             id: 56,
@@ -2867,6 +3031,7 @@ mod tests {
             active_param_page: 0,
             surface: None,
             show_all_params: false,
+            container: None,
         };
 
         let mut vm = StudioViewModel::empty(Some("Comp + EQ"));

@@ -55,6 +55,7 @@ pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
             graph: false,
             clip_dock: false,
             actions_menu: false,
+            container: false,
             settings_tab: None,
             width: SNAPSHOT_WIDTH,
             height: SNAPSHOT_HEIGHT,
@@ -74,6 +75,7 @@ struct V2SnapshotOpts {
     graph: bool,
     clip_dock: bool,
     actions_menu: bool,
+    container: bool,
     settings_tab: Option<purloom_features::SettingsTab>,
     width: u32,
     height: u32,
@@ -643,6 +645,41 @@ fn write_v2_snapshot(
     if opts.actions_menu {
         wb.actions_menu_open = true;
     }
+    if opts.container {
+        let mut ctrl = crate::v2_app::V2Controller::new(
+            studio,
+            owned_temp_dir.take(),
+            false,
+            Box::new(crate::QueuedV2Dialogs::default()),
+        );
+        let tid = ctrl.vm().selected_track_id;
+        ctrl.dispatch_actions(&[purloom_features::V2Action::AddDevice {
+            track_id: tid,
+            kind: "purloom.fx-layer".to_owned(),
+        }]);
+        let cid = ctrl.vm().selected_device_id;
+        ctrl.dispatch_actions(&[
+            purloom_features::V2Action::AppendContainerSerialStage {
+                owner_id: cid,
+                layer_index: 0,
+                module_kind: "purloom.peq".to_owned(),
+            },
+            purloom_features::V2Action::AddContainerParallelLayer {
+                owner_id: cid,
+                module_kind: "purloom.chorus".to_owned(),
+            },
+        ]);
+        let _ = ctrl.poll_and_sync(0.0);
+        wb = purloom_features::V2Workbench::new(ctrl.vm().clone());
+        wb.workspace.reduced_motion = true;
+        wb.set_theme(opts.theme);
+        if let Some(pack) = &opts.custom_theme {
+            wb.set_theme_pack(Some(pack.clone()));
+        }
+        wb.workspace.bottom_open = true;
+        wb.workspace.bottom_tab = purloom_ui_core::BottomTab::Devices;
+        wb.workspace.bottom_height = wb.workspace.bottom_height.max(260.0);
+    }
     wb.workspace.reduced_motion = false;
     let out = wb.frame(opts.width, opts.height, opts.scale, 1.0 / 60.0, &[]);
     if let Some(tmp) = owned_temp_dir {
@@ -733,6 +770,7 @@ pub fn snapshot_command(
     let mut graph = false;
     let mut clip_dock = false;
     let mut actions_menu = false;
+    let mut container = false;
     let mut settings_tab: Option<purloom_features::SettingsTab> = None;
     let mut width = V2_SNAPSHOT_WIDTH;
     let mut height = V2_SNAPSHOT_HEIGHT;
@@ -749,6 +787,7 @@ pub fn snapshot_command(
             Some("--graph") => graph = true,
             Some("--clip-dock") => clip_dock = true,
             Some("--actions-menu") => actions_menu = true,
+            Some("--container") => container = true,
             Some("--settings") => {
                 if let Some(next_str) = args
                     .get(i + 1)
@@ -937,6 +976,7 @@ pub fn snapshot_command(
             graph,
             clip_dock,
             actions_menu,
+            container,
             settings_tab,
             width,
             height,

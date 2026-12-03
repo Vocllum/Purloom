@@ -427,6 +427,10 @@ pub(crate) fn enrich_devices_with_telemetry(
         };
         sync.device_param_pages.insert(dev_id, spec.pages);
 
+        let container = raw_track
+            .and_then(|t| t.devices.iter().find(|d| d.id == spec.id))
+            .and_then(|d| d.inner.as_deref())
+            .and_then(|suite| purloom_features::snapshot::project_suite_container(dev_id, suite));
         devices.push(DeviceVm {
             id: dev_id,
             name: spec.name,
@@ -442,6 +446,7 @@ pub(crate) fn enrich_devices_with_telemetry(
             active_param_page,
             surface,
             show_all_params,
+            container,
         });
     }
 

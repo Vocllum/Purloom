@@ -262,6 +262,7 @@ mod media {
                 active_param_page: 0,
                 surface: None,
                 show_all_params: false,
+                container: None,
             },
             DeviceVm {
                 id: 2,
@@ -286,6 +287,7 @@ mod media {
                 active_param_page: 0,
                 surface: None,
                 show_all_params: false,
+                container: None,
             },
             DeviceVm {
                 id: 3,
@@ -309,6 +311,7 @@ mod media {
                 active_param_page: 0,
                 surface: None,
                 show_all_params: false,
+                container: None,
             },
             DeviceVm {
                 id: 4,
@@ -332,6 +335,7 @@ mod media {
                 active_param_page: 0,
                 surface: None,
                 show_all_params: false,
+                container: None,
             },
         ]
     }

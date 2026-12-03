@@ -393,6 +393,32 @@ pub struct DeviceSurfaceVm {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContainerCellVm {
+    pub node_id: u64,
+    pub kind: String,
+    pub label: String,
+    pub enabled: bool,
+    pub domain_badge: &'static str,
+    pub primary_readout: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContainerLayerVm {
+    pub index: usize,
+    pub name: String,
+    pub cells: Vec<ContainerCellVm>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceContainerVm {
+    pub owner_device_id: u64,
+    pub mode_label: String,
+    pub is_instrument: bool,
+    pub layers: Vec<ContainerLayerVm>,
+    pub selected_node_id: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeviceVm {
     pub id: u64,
     pub name: String,
@@ -408,6 +434,7 @@ pub struct DeviceVm {
     pub active_param_page: usize,
     pub surface: Option<DeviceSurfaceVm>,
     pub show_all_params: bool,
+    pub container: Option<DeviceContainerVm>,
 }
 
 #[derive(Clone, Debug)]
@@ -1201,6 +1228,11 @@ pub enum V2Action {
     LegatoNotes { clip_id: u64 },
     HumanizeNotes { clip_id: u64, timing_ticks: i64, velocity_delta: u8 },
     ScaleNoteTiming { clip_id: u64, factor: f32 },
+    AppendContainerSerialStage { owner_id: u64, layer_index: usize, module_kind: String },
+    AddContainerParallelLayer { owner_id: u64, module_kind: String },
+    ToggleContainerCellBypass { owner_id: u64, node_id: u64 },
+    RemoveContainerCell { owner_id: u64, node_id: u64 },
+    WrapDeviceInContainer { track_id: u64, device_id: u64 },
 }
 
 impl StudioViewModel {

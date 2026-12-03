@@ -42,6 +42,10 @@ pub const ID_DEV_MOD_TOGGLE_BASE: WidgetId = WidgetId::named("dock.dev.mod_toggl
 pub const ID_DEV_GRAPH_TOGGLE_BASE: WidgetId = WidgetId::named("dock.dev.graph_toggle");
 pub const ID_DEV_ALL_PARAMS_BASE: WidgetId = WidgetId::named("dock.dev.all_params");
 pub const ID_DEV_CHAIN_INSERT_BASE: WidgetId = WidgetId::named("dock.dev.chain_insert");
+pub const ID_DEV_WRAP_CONTAINER_BASE: WidgetId = WidgetId::named("dock.dev.wrap_container");
+pub const ID_CONTAINER_CELL_BASE: WidgetId = WidgetId::named("dock.container.cell");
+pub const ID_CONTAINER_ADD_STAGE_BASE: WidgetId = WidgetId::named("dock.container.add_stage");
+pub const ID_CONTAINER_ADD_LAYER_BASE: WidgetId = WidgetId::named("dock.container.add_layer");
 pub const ID_MOD_DOCK_TOGGLE: WidgetId = WidgetId::named("dock.mod.header_toggle");
 pub const ID_MOD_ADD_BTN_BASE: WidgetId = WidgetId::named("dock.mod.add");
 pub const ID_MOD_CHIP_BASE: WidgetId = WidgetId::named("dock.mod.chip");
@@ -428,6 +432,22 @@ pub struct ModStripLayout {
 }
 
 #[derive(Clone, Debug)]
+pub struct ContainerCellLayout {
+    pub node_id: u64,
+    pub rect: Rect,
+    pub layer_index: usize,
+    pub stage_index: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContainerMatrixLayout {
+    pub well_rect: Rect,
+    pub cells: Vec<ContainerCellLayout>,
+    pub add_stage_btns: Vec<(usize, Rect)>,
+    pub add_layer_btn: Rect,
+}
+
+#[derive(Clone, Debug)]
 pub struct DeviceCardLayout {
     pub device_id: u64,
     pub rect: Rect,
@@ -435,9 +455,11 @@ pub struct DeviceCardLayout {
     pub preset_rect: Rect,
     pub all_params_rect: Rect,
     pub mod_toggle_rect: Rect,
+    pub wrap_container_rect: Rect,
     pub graph_toggle_rect: Rect,
     pub mod_strip: Option<ModStripLayout>,
     pub viewport_rect: Option<Rect>,
+    pub container_matrix: Option<ContainerMatrixLayout>,
     pub knob_rects: Vec<(u64, Rect)>,
     pub mode_rects: Vec<(u8, Rect)>,
     pub eq_curve_rect: Option<Rect>,
@@ -888,6 +910,10 @@ pub fn layout_dock_with_state(
         .iter()
         .map(|d| {
             let vis_count = displayed_param_ids(d).len();
+            if let Some(cont) = &d.container {
+                let max_stages = cont.layers.iter().map(|l| l.cells.len()).max().unwrap_or(1);
+                return 6.2 + max_stages.min(4) as f32 * 1.1;
+            }
             let extra = match d.kind {
                 DeviceKindVm::Ladder24 => 0.8,
                 DeviceKindVm::ParallelRack => 2.0,
@@ -909,7 +935,9 @@ pub fn layout_dock_with_state(
     }
     for (idx, dev) in vm.devices.iter().enumerate() {
         let share = avail * (raw_weights[idx] / total_w);
-        let w = if vm.devices.len() <= 2 {
+        let w = if dev.container.is_some() {
+            share.min(480.0)
+        } else if vm.devices.len() <= 2 {
             share.min(340.0)
         } else {
             share
@@ -940,14 +968,35 @@ pub fn layout_dock_with_state(
         } else {
             Rect::ZERO
         };
-        let has_suite_graph = vm.device_graph(dev.id).is_some();
-        let graph_toggle_rect = if has_suite_graph && card_r.width >= 110.0 && card_r.height >= 30.0 {
+        let wrap_container_rect = if dev.container.is_none()
+            && card_r.width >= 240.0
+            && card_r.height >= 30.0
+        {
             let right_edge = if mod_toggle_rect.width > 0.0 {
                 mod_toggle_rect.x - 4.0
             } else {
                 card_r.right() - 6.0
             };
-            let gw = if card_r.width >= 198.0 { 56.0 } else { 26.0 };
+            if right_edge - 18.0 >= card_r.x + 88.0 {
+                Rect::new(right_edge - 18.0, card_r.y + 7.0, 18.0, 18.0)
+            } else {
+                Rect::ZERO
+            }
+        } else {
+            Rect::ZERO
+        };
+        let has_suite_graph = vm.device_graph(dev.id).is_some();
+        let graph_toggle_rect = if has_suite_graph && card_r.width >= 110.0 && card_r.height >= 30.0 {
+            let right_edge = [mod_toggle_rect, wrap_container_rect]
+                .iter()
+                .filter(|r| r.width > 0.0)
+                .map(|r| r.x - 4.0)
+                .fold(card_r.right() - 6.0, f32::min);
+            let gw = if card_r.width >= 198.0 {
+                if dev.container.is_some() { 64.0 } else { 56.0 }
+            } else {
+                26.0
+            };
             if right_edge - gw >= card_r.x + 36.0 {
                 Rect::new(right_edge - gw, card_r.y + 7.0, gw, 18.0)
             } else {
@@ -956,11 +1005,12 @@ pub fn layout_dock_with_state(
         } else {
             Rect::ZERO
         };
-        let all_params_rect = if has_hidden_surface_params(dev)
+        let all_params_rect = if dev.container.is_none()
+            && has_hidden_surface_params(dev)
             && card_r.width >= 135.0
             && card_r.height >= 30.0
         {
-            let right_edge = [mod_toggle_rect, graph_toggle_rect]
+            let right_edge = [mod_toggle_rect, wrap_container_rect, graph_toggle_rect]
                 .iter()
                 .filter(|r| r.width > 0.0)
                 .map(|r| r.x - 4.0)
@@ -975,7 +1025,7 @@ pub fn layout_dock_with_state(
             Rect::ZERO
         };
         let preset_rect = if card_r.width >= 90.0 {
-            let right_lim = [mod_toggle_rect, graph_toggle_rect, all_params_rect]
+            let right_lim = [mod_toggle_rect, wrap_container_rect, graph_toggle_rect, all_params_rect]
                 .iter()
                 .filter(|r| r.width > 0.0)
                 .map(|r| r.x - 4.0)
@@ -1003,12 +1053,89 @@ pub fn layout_dock_with_state(
             Rect::ZERO
         };
 
-        let viewport_rect = cards::device_viewport_rect(card_r, &dev.kind);
+        let viewport_rect = if dev.container.is_some() {
+            None
+        } else {
+            cards::device_viewport_rect(card_r, &dev.kind)
+        };
+        let mut container_matrix = None;
         let mut knob_rects = Vec::new();
         let mut mode_rects = Vec::new();
         let is_poly_synth = dev.kind == DeviceKindVm::PolySynth;
         let display_ids = displayed_param_ids(dev);
 
+        if let Some(cont) = &dev.container {
+            let body_top = card_r.y + 30.0;
+            let body_h = (card_r.bottom() - body_top - 8.0).max(24.0);
+            let has_macros = !display_ids.is_empty() && card_r.width >= 240.0;
+            let macro_w = if has_macros {
+                (card_r.width * 0.25).clamp(68.0, 94.0)
+            } else {
+                0.0
+            };
+            if has_macros {
+                let shown = display_ids.len().min(3);
+                let kh = ((body_h - 4.0 * shown.saturating_sub(1) as f32) / shown as f32)
+                    .clamp(24.0, 68.0);
+                for (pi, &pid) in display_ids.iter().take(shown).enumerate() {
+                    let ky = body_top + pi as f32 * (kh + 4.0);
+                    if ky + kh <= card_r.bottom() - 4.0 {
+                        knob_rects.push((pid, Rect::new(card_r.x + 6.0, ky, macro_w - 6.0, kh)));
+                    }
+                }
+            }
+            let well_x = card_r.x + if has_macros { macro_w + 6.0 } else { 8.0 };
+            let well_w = (card_r.right() - 8.0 - well_x).max(60.0);
+            let well_rect = Rect::new(well_x, body_top, well_w, body_h);
+            let add_layer_h = 20.0_f32.min((body_h * 0.24).max(16.0));
+            let add_layer_btn = Rect::new(
+                well_rect.x + 6.0,
+                well_rect.bottom() - add_layer_h - 5.0,
+                (well_rect.width - 12.0).max(24.0),
+                add_layer_h,
+            );
+            let rows_top = well_rect.y + 6.0;
+            let rows_avail_h = (add_layer_btn.y - rows_top - 6.0).max(16.0);
+            let vis_layers = cont.layers.len().clamp(1, 4);
+            let row_gap = 5.0;
+            let row_h = ((rows_avail_h - row_gap * vis_layers.saturating_sub(1) as f32)
+                / vis_layers as f32)
+                .clamp(22.0, 42.0);
+            let mut cells = Vec::new();
+            let mut add_stage_btns = Vec::new();
+            for (li, layer) in cont.layers.iter().take(vis_layers).enumerate() {
+                let ry = rows_top + li as f32 * (row_h + row_gap);
+                if ry + row_h > add_layer_btn.y - 2.0 {
+                    break;
+                }
+                let badge_w = 24.0;
+                let plus_w = 20.0;
+                let inner_x = well_rect.x + 6.0 + badge_w + 4.0;
+                let plus_x = (well_rect.right() - 6.0 - plus_w).max(inner_x + 24.0);
+                let stage_area_w = (plus_x - 6.0 - inner_x).max(24.0);
+                let stage_count = layer.cells.len().clamp(1, 4);
+                let arrow_gap = 10.0;
+                let cell_w = ((stage_area_w - arrow_gap * stage_count.saturating_sub(1) as f32)
+                    / stage_count as f32)
+                    .max(20.0);
+                for (si, cell) in layer.cells.iter().take(stage_count).enumerate() {
+                    let cx = inner_x + si as f32 * (cell_w + arrow_gap);
+                    cells.push(ContainerCellLayout {
+                        node_id: cell.node_id,
+                        rect: Rect::new(cx, ry, cell_w, row_h),
+                        layer_index: li,
+                        stage_index: si,
+                    });
+                }
+                add_stage_btns.push((li, Rect::new(plus_x, ry + (row_h - 20.0).max(0.0) * 0.5, plus_w, 20.0_f32.min(row_h))));
+            }
+            container_matrix = Some(ContainerMatrixLayout {
+                well_rect,
+                cells,
+                add_stage_btns,
+                add_layer_btn,
+            });
+        } else {
         match &dev.kind {
             DeviceKindVm::PolySynth | DeviceKindVm::Ladder24 => {
                 let mode_y = card_r.y + card_r.height * 0.52;
@@ -1227,7 +1354,12 @@ pub fn layout_dock_with_state(
                 }
             }
         }
-        let eq_curve_rect = cards::eq_display_rect(card_r, &dev.kind);
+        }
+        let eq_curve_rect = if dev.container.is_some() {
+            None
+        } else {
+            cards::eq_display_rect(card_r, &dev.kind)
+        };
         let eq_node_rects = if let Some(eq_r) = eq_curve_rect {
             let c = cards::eq_node_center_for_device(dev, eq_r);
             let half = 8.0_f32.min(eq_r.width * 0.45).min(eq_r.height * 0.45);
@@ -1244,9 +1376,11 @@ pub fn layout_dock_with_state(
             preset_rect,
             all_params_rect,
             mod_toggle_rect,
+            wrap_container_rect,
             graph_toggle_rect,
             mod_strip,
             viewport_rect,
+            container_matrix,
             knob_rects,
             mode_rects,
             eq_curve_rect,
@@ -1578,6 +1712,53 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                 .cursor(CursorIcon::Pointer)
                 .auto_slop(),
             );
+        }
+        if card.wrap_container_rect.width > 0.0 {
+            hits.add(
+                HitRegion::new(
+                    ID_DEV_WRAP_CONTAINER_BASE.child(card.device_id),
+                    card.wrap_container_rect,
+                    Sense::CLICK,
+                )
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer)
+                .auto_slop(),
+            );
+        }
+        if let Some(cm) = &card.container_matrix {
+            for cell in &cm.cells {
+                hits.add(
+                    HitRegion::new(
+                        ID_CONTAINER_CELL_BASE.child((card.device_id << 24) ^ cell.node_id),
+                        cell.rect,
+                        Sense::CLICK,
+                    )
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Pointer),
+                );
+            }
+            for &(li, sr) in &cm.add_stage_btns {
+                hits.add(
+                    HitRegion::new(
+                        ID_CONTAINER_ADD_STAGE_BASE.child((card.device_id << 8) | li as u64),
+                        sr,
+                        Sense::CLICK,
+                    )
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Pointer),
+                );
+            }
+            if !cm.add_layer_btn.is_empty() {
+                hits.add(
+                    HitRegion::new(
+                        ID_CONTAINER_ADD_LAYER_BASE.child(card.device_id),
+                        cm.add_layer_btn,
+                        Sense::CLICK,
+                    )
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Pointer),
+                );
+            }
         }
         if card.graph_toggle_rect.width > 0.0 {
             hits.add(
@@ -1968,13 +2149,34 @@ pub fn paint_dock_full(
                 }
                 if !card.graph_toggle_rect.is_empty() {
                     let wide = card.graph_toggle_rect.width >= 48.0;
+                    let lbl = if dev.container.is_some() {
+                        if wide { "自由模组" } else { "模" }
+                    } else if wide {
+                        "模块图"
+                    } else {
+                        "图"
+                    };
                     draw_pill_button(
                         ctx,
                         card.graph_toggle_rect,
-                        if wide { Some("模块图") } else { Some("图") },
+                        Some(lbl),
                         None,
-                        PillVariant::Neutral,
+                        if dev.container.is_some() {
+                            PillVariant::Tinted(track_color)
+                        } else {
+                            PillVariant::Neutral
+                        },
                         WidgetState::from_input(ID_DEV_GRAPH_TOGGLE_BASE.child(dev.id), input),
+                    );
+                }
+                if !card.wrap_container_rect.is_empty() {
+                    draw_pill_button(
+                        ctx,
+                        card.wrap_container_rect,
+                        None,
+                        Some(Icon::Layers),
+                        PillVariant::Ghost,
+                        WidgetState::from_input(ID_DEV_WRAP_CONTAINER_BASE.child(dev.id), input),
                     );
                 }
                 if !card.mod_toggle_rect.is_empty() {
@@ -2969,6 +3171,7 @@ mod tests {
             active_param_page: 0,
             surface: None,
             show_all_params: false,
+            container: None,
         };
         let mut vm = StudioViewModel::empty(Some("EQ Test"));
         vm.devices.push(dev.clone());
@@ -3269,6 +3472,7 @@ mod tests {
                 viewport: DeviceViewportKind::OscillatorAdsr,
             }),
             show_all_params: false,
+            container: None,
         };
         let eq_dev = DeviceVm {
             id: 91,
@@ -3297,6 +3501,7 @@ mod tests {
             active_param_page: 0,
             surface: None,
             show_all_params: false,
+            container: None,
         };
 
         let mut vm = StudioViewModel::empty(Some("Curated"));
@@ -3410,6 +3615,7 @@ mod tests {
                 viewport: DeviceViewportKind::Summary,
             }),
             show_all_params: false,
+            container: None,
         };
 
         let ws = Workspace::default();

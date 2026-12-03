@@ -866,7 +866,12 @@ impl V2Controller {
             | V2Action::DisconnectGraphPorts { .. }
             | V2Action::AddGraphNode { .. }
             | V2Action::RemoveGraphNode { .. }
-            | V2Action::MoveGraphNode { .. } => self.apply_device_action(action),
+            | V2Action::MoveGraphNode { .. }
+            | V2Action::AppendContainerSerialStage { .. }
+            | V2Action::AddContainerParallelLayer { .. }
+            | V2Action::ToggleContainerCellBypass { .. }
+            | V2Action::RemoveContainerCell { .. }
+            | V2Action::WrapDeviceInContainer { .. } => self.apply_device_action(action),
 
             // I. Audio Settings, Window Controls, Preferences, Recovery & CLAP UX
             V2Action::SetAudioSampleRate(_)

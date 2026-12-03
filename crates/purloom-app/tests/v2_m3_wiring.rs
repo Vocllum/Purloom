@@ -1209,3 +1209,104 @@ fn all_seven_suite_instruments_modular_graph_fit_canvas_with_zero_overlaps_acros
         }
     }
 }
+
+#[test]
+fn expandable_2d_device_container_serial_parallel_bypass_wrap_and_undo() {
+    let mut app = V2HeadlessApp::new_starter(Services::headless()).expect("starter");
+    let tid = app.vm().selected_track_id;
+
+    app.dispatch_actions(&[V2Action::AddDevice {
+        track_id: tid,
+        kind: "purloom.fx-layer".to_owned(),
+    }]);
+    let owner_id = app.vm().selected_device_id;
+    let initial_cont = app
+        .vm()
+        .devices
+        .iter()
+        .find(|d| d.id == owner_id)
+        .and_then(|d| d.container.clone())
+        .expect("FX Layer projects DeviceContainerVm");
+    assert_eq!(initial_cont.layers.len(), 2);
+    let orig_l0_len = initial_cont.layers[0].cells.len();
+    let first_node_id = initial_cont.layers[0].cells[0].node_id;
+
+    app.dispatch_actions(&[V2Action::AppendContainerSerialStage {
+        owner_id,
+        layer_index: 0,
+        module_kind: "purloom.peq".to_owned(),
+    }]);
+    assert!(purloom_core::validate_project(app.studio().project()).is_ok());
+    let after_serial = app
+        .vm()
+        .devices
+        .iter()
+        .find(|d| d.id == owner_id)
+        .and_then(|d| d.container.clone())
+        .expect("container after serial append");
+    assert_eq!(after_serial.layers[0].cells.len(), orig_l0_len + 1);
+
+    app.dispatch_actions(&[V2Action::AddContainerParallelLayer {
+        owner_id,
+        module_kind: "purloom.chorus".to_owned(),
+    }]);
+    assert!(purloom_core::validate_project(app.studio().project()).is_ok());
+    let after_parallel = app
+        .vm()
+        .devices
+        .iter()
+        .find(|d| d.id == owner_id)
+        .and_then(|d| d.container.clone())
+        .expect("container after parallel add");
+    assert_eq!(after_parallel.layers.len(), 3);
+
+    app.dispatch_actions(&[V2Action::ToggleContainerCellBypass {
+        owner_id,
+        node_id: first_node_id,
+    }]);
+    let after_bypass = app
+        .vm()
+        .devices
+        .iter()
+        .find(|d| d.id == owner_id)
+        .and_then(|d| d.container.clone())
+        .expect("container after bypass");
+    assert!(!after_bypass.layers[0].cells[0].enabled);
+
+    let folder = app.studio().folder().expect("starter folder").to_path_buf();
+    let store = purloom_audio_io::AssetStore::new(folder, purloom_audio_io::DEFAULT_BUDGET_BYTES);
+    let registry = purloom_devices::ModuleRegistry::builtin();
+    assert!(
+        purloom_engine::compile(app.studio().project(), &store, &registry, 48_000).is_ok(),
+        "expanded 2D container must compile cleanly in purloom-engine"
+    );
+
+    app.dispatch_actions(&[V2Action::Undo, V2Action::Undo]);
+    let after_undo = app
+        .vm()
+        .devices
+        .iter()
+        .find(|d| d.id == owner_id)
+        .and_then(|d| d.container.clone())
+        .expect("container after undo");
+    assert_eq!(after_undo.layers.len(), 2);
+
+    app.dispatch_actions(&[V2Action::AddDevice {
+        track_id: tid,
+        kind: "purloom.lowpass".to_owned(),
+    }]);
+    let leaf_id = app.vm().selected_device_id;
+    app.dispatch_actions(&[V2Action::WrapDeviceInContainer {
+        track_id: tid,
+        device_id: leaf_id,
+    }]);
+    let wrapped_id = app.vm().selected_device_id;
+    let wrapped = app
+        .vm()
+        .devices
+        .iter()
+        .find(|d| d.id == wrapped_id)
+        .and_then(|d| d.container.clone());
+    assert!(wrapped.is_some(), "wrapped device must become a 2D container");
+    assert!(purloom_core::validate_project(app.studio().project()).is_ok());
+}

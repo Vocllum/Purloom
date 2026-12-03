@@ -6,10 +6,10 @@ use purloom_ui_core::PPQ;
 use purloom_widgets::{FilterMode, OscWave};
 
 use super::types::{
-    device_kind_from_id, BrowserItemVm, ClipWarpVm, CompTakeVm, DeviceGraphVm, DeviceParamVm,
-    DevicePresetVm, DeviceSurfaceVm, DeviceViewportKind, DeviceVm, GraphNodeVm,
-    GraphPortDomainVm, GraphPortVm, GraphWireVm, MidiNoteVm, SendVm, StudioViewModel,
-    SurfaceControlVm, SurfaceWidgetKindVm, TrackKindVm,
+    device_kind_from_id, BrowserItemVm, ClipWarpVm, CompTakeVm, ContainerCellVm, ContainerLayerVm,
+    DeviceContainerVm, DeviceGraphVm, DeviceParamVm, DevicePresetVm, DeviceSurfaceVm,
+    DeviceViewportKind, DeviceVm, GraphNodeVm, GraphPortDomainVm, GraphPortVm, GraphWireVm,
+    MidiNoteVm, SendVm, StudioViewModel, SurfaceControlVm, SurfaceWidgetKindVm, TrackKindVm,
 };
 
 pub fn infer_viewport_kind(kind: &super::types::DeviceKindVm) -> DeviceViewportKind {
@@ -107,6 +107,179 @@ pub fn project_surface_def(
         controls,
         viewport: infer_viewport_kind(kind),
     }
+}
+
+pub fn project_suite_container(
+    owner_device_id: u64,
+    suite: &purloom_core::Suite,
+) -> Option<DeviceContainerVm> {
+    let origin_kind = suite.origin.as_ref().map(|o| o.kind.as_str()).unwrap_or("");
+    let entry_wires: Vec<&purloom_core::Wire> = suite
+        .wires
+        .iter()
+        .filter(|w| {
+            w.from.node.is_none()
+                && matches!(w.from.key.as_str(), "audio_in" | "notes" | "in")
+                && w.to.node.is_some()
+        })
+        .collect();
+    let is_named_container = matches!(
+        origin_kind,
+        "purloom.fx-layer" | "purloom.instrument-layer" | "purloom.fx-selector" | "purloom.note-fx"
+    ) || suite.name.contains("Layer")
+        || suite.name.contains("Selector")
+        || suite.name.contains("Container")
+        || suite.name.contains("Rack");
+
+    let mut distinct_entry_nodes: Vec<purloom_core::DeviceId> = Vec::new();
+    for w in &entry_wires {
+        if let Some(nid) = w.to.node {
+            if !distinct_entry_nodes.contains(&nid) {
+                distinct_entry_nodes.push(nid);
+            }
+        }
+    }
+    if distinct_entry_nodes.len() == 1 {
+        let first_id = distinct_entry_nodes[0];
+        let is_note_splitter = suite
+            .nodes
+            .iter()
+            .any(|n| n.id == first_id && n.kind.as_str() == "purloom.note");
+        if is_note_splitter {
+            let mut fanout: Vec<purloom_core::DeviceId> = Vec::new();
+            for w in &suite.wires {
+                if w.from.node == Some(first_id) && w.from.key.as_str() == "pitch" {
+                    if let Some(tid) = w.to.node {
+                        if !fanout.contains(&tid) {
+                            fanout.push(tid);
+                        }
+                    }
+                }
+            }
+            if !fanout.is_empty() {
+                distinct_entry_nodes = fanout;
+            }
+        }
+    }
+    if !is_named_container && distinct_entry_nodes.len() < 2 {
+        return None;
+    }
+
+    let is_instrument = origin_kind == "purloom.instrument-layer"
+        || suite
+            .ports
+            .iter()
+            .any(|p| p.dir == PortDir::In && p.domain == PortDomain::Event);
+
+    let mut incoming_audio_count: std::collections::BTreeMap<u64, usize> =
+        std::collections::BTreeMap::new();
+    for w in &suite.wires {
+        if let Some(to_id) = w.to.node {
+            if matches!(w.to.key.as_str(), "in" | "a" | "b") {
+                *incoming_audio_count.entry(to_id.0).or_insert(0) += 1;
+            }
+        }
+    }
+    let is_shared_summer = |nid: purloom_core::DeviceId| -> bool {
+        suite.nodes.iter().any(|n| {
+            n.id == nid
+                && n.kind.as_str() == "purloom.audio-math"
+                && incoming_audio_count.get(&nid.0).copied().unwrap_or(0) >= 2
+        })
+    };
+
+    let mut layers = Vec::new();
+    for (idx, &start_id) in distinct_entry_nodes.iter().enumerate() {
+        let mut cells = Vec::new();
+        let mut cur = Some(start_id);
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some(nid) = cur {
+            if !visited.insert(nid.0) || is_shared_summer(nid) {
+                break;
+            }
+            let Some(node) = suite.nodes.iter().find(|n| n.id == nid) else {
+                break;
+            };
+            let kind_str = node.kind.as_str();
+            let domain_badge = if kind_str.contains("synth") || kind_str.contains("osc") || kind_str.contains("drum") {
+                "INST"
+            } else if kind_str.contains("lfo") || kind_str.contains("env") || kind_str.contains("follower") {
+                "MOD"
+            } else {
+                "FX"
+            };
+            let primary_readout = node
+                .params
+                .iter()
+                .next()
+                .map(|(k, v)| format!("{} {:.0}%", short_kind_name(k.as_str()), v.clamp(0.0, 1.0) * 100.0))
+                .unwrap_or_else(|| "Active".to_owned());
+            cells.push(ContainerCellVm {
+                node_id: node.id.0,
+                kind: kind_str.to_owned(),
+                label: short_kind_name(kind_str),
+                enabled: node.enabled,
+                domain_badge,
+                primary_readout,
+            });
+            cur = suite
+                .wires
+                .iter()
+                .find(|w| {
+                    w.from.node == Some(nid)
+                        && matches!(w.from.key.as_str(), "out" | "notes")
+                        && w.to.node.is_some()
+                })
+                .and_then(|w| w.to.node);
+        }
+        if !cells.is_empty() {
+            layers.push(ContainerLayerVm {
+                index: idx,
+                name: format!("L{}", idx + 1),
+                cells,
+            });
+        }
+    }
+
+    if layers.is_empty() {
+        let fallback_cells: Vec<ContainerCellVm> = suite
+            .nodes
+            .iter()
+            .filter(|n| !is_shared_summer(n.id))
+            .map(|node| ContainerCellVm {
+                node_id: node.id.0,
+                kind: node.kind.as_str().to_owned(),
+                label: short_kind_name(node.kind.as_str()),
+                enabled: node.enabled,
+                domain_badge: "FX",
+                primary_readout: "Active".to_owned(),
+            })
+            .collect();
+        if !fallback_cells.is_empty() {
+            layers.push(ContainerLayerVm {
+                index: 0,
+                name: "L1".to_owned(),
+                cells: fallback_cells,
+            });
+        }
+    }
+    if layers.is_empty() {
+        return None;
+    }
+
+    let mode_label = match origin_kind {
+        "purloom.fx-selector" => "Selector 切换层格".to_owned(),
+        "purloom.instrument-layer" => "Instrument 层格".to_owned(),
+        "purloom.note-fx" => "Note FX 层格".to_owned(),
+        _ => "FX Layer 2D 容器".to_owned(),
+    };
+    Some(DeviceContainerVm {
+        owner_device_id,
+        mode_label,
+        is_instrument,
+        layers,
+        selected_node_id: None,
+    })
 }
 
 pub(super) fn gain_to_db(gain: f32) -> f32 {
@@ -257,6 +430,7 @@ pub fn project_devices_for_track(project: &Project, track_id: u64) -> Vec<Device
                     active_param_page: 0,
                     surface,
                     show_all_params: false,
+                    container: project_suite_container(d.id.0, suite),
                 }
             } else {
                 let kind_str = d.kind.as_str().to_owned();
@@ -304,6 +478,7 @@ pub fn project_devices_for_track(project: &Project, track_id: u64) -> Vec<Device
                     active_param_page: 0,
                     surface,
                     show_all_params: false,
+                    container: None,
                 }
             }
         })

@@ -19,6 +19,7 @@ use purloom_widgets::{
 use crate::snapshot::{DeviceGraphVm, GraphPortDomainVm};
 
 pub const ID_GRAPH_BACK_TO_SURFACE: WidgetId = WidgetId::named("graph.back_surface");
+pub const ID_GRAPH_AUTO_LAYOUT: WidgetId = WidgetId::named("graph.auto_layout");
 pub const ID_GRAPH_CANVAS: WidgetId = WidgetId::named("graph.canvas");
 pub const ID_GRAPH_ADD_BASE: WidgetId = WidgetId::named("graph.add_module");
 pub const ID_GRAPH_NODE_BASE: WidgetId = WidgetId::named("graph.node");
@@ -28,9 +29,11 @@ pub const ID_GRAPH_WIRE_BASE: WidgetId = WidgetId::named("graph.wire");
 
 pub const GRAPH_QUICK_MODULES: &[(&str, &str)] = &[
     ("+ 低通", "purloom.lowpass"),
-    ("+ LFO", "purloom.lfo"),
-    ("+ 增益", "purloom.gain"),
+    ("+ 峰值EQ", "purloom.peq"),
+    ("+ 合唱", "purloom.chorus"),
     ("+ 延迟", "purloom.feedback_delay"),
+    ("+ LFO", "purloom.lfo"),
+    ("+ 混音", "purloom.audio-math"),
 ];
 
 pub const fn port_widget_id(node_id: Option<u64>, is_output: bool, idx: usize) -> WidgetId {
@@ -92,6 +95,7 @@ pub struct ModularGraphLayout {
     pub rect: Rect,
     pub toolbar: Rect,
     pub back_btn: Rect,
+    pub auto_layout_btn: Rect,
     pub add_btns: Vec<(usize, Rect)>,
     pub canvas: Rect,
     pub scale: f32,
@@ -134,13 +138,23 @@ fn rail_width(canvas_w: f32) -> f32 {
 
 pub fn layout_modular_graph(rect: Rect, graph: &DeviceGraphVm) -> ModularGraphLayout {
     let toolbar = Rect::new(rect.x, rect.y, rect.width, 28.0);
-    let back_btn = Rect::new(toolbar.x + 6.0, toolbar.y + 3.0, 84.0, 22.0);
+    let back_btn = Rect::new(toolbar.x + 6.0, toolbar.y + 3.0, 92.0, 22.0);
+    let auto_layout_btn = if toolbar.width >= 380.0 {
+        Rect::new(back_btn.right() + 6.0, toolbar.y + 3.0, 68.0, 22.0)
+    } else {
+        Rect::ZERO
+    };
+    let left_anchor = if auto_layout_btn.width > 0.0 {
+        auto_layout_btn.right()
+    } else {
+        back_btn.right()
+    };
 
     let mut add_btns = Vec::new();
     let mut rx = toolbar.right() - 6.0;
     for (idx, (lbl, _)) in GRAPH_QUICK_MODULES.iter().enumerate().rev() {
-        let bw = if lbl.len() > 6 { 64.0 } else { 54.0 };
-        if rx - bw < back_btn.right() + 140.0 {
+        let bw = if lbl.len() > 7 { 66.0 } else { 54.0 };
+        if rx - bw < left_anchor + 140.0 {
             break;
         }
         rx -= bw;
@@ -580,6 +594,7 @@ pub fn layout_modular_graph(rect: Rect, graph: &DeviceGraphVm) -> ModularGraphLa
         rect,
         toolbar,
         back_btn,
+        auto_layout_btn,
         add_btns,
         canvas,
         scale: scale_x,
@@ -601,6 +616,13 @@ pub fn register_modular_graph_hits(layout: &ModularGraphLayout, hits: &mut HitSt
             .layer(ZLayer::Base)
             .cursor(CursorIcon::Pointer),
     );
+    if !layout.auto_layout_btn.is_empty() {
+        hits.add(
+            HitRegion::new(ID_GRAPH_AUTO_LAYOUT, layout.auto_layout_btn, Sense::CLICK)
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer),
+        );
+    }
     for &(idx, r) in &layout.add_btns {
         hits.add(
             HitRegion::new(ID_GRAPH_ADD_BASE.child(idx as u64), r, Sense::CLICK)
@@ -719,13 +741,28 @@ pub fn paint_modular_graph(
     draw_pill_button(
         ctx,
         layout.back_btn,
-        Some("← 返回面板"),
+        Some("← 返回层格"),
         None,
         PillVariant::Neutral,
         WidgetState::from_input(ID_GRAPH_BACK_TO_SURFACE, input),
     );
+    if !layout.auto_layout_btn.is_empty() {
+        draw_pill_button(
+            ctx,
+            layout.auto_layout_btn,
+            Some("自动排布"),
+            None,
+            PillVariant::Neutral,
+            WidgetState::from_input(ID_GRAPH_AUTO_LAYOUT, input),
+        );
+    }
+    let left_title_x = if !layout.auto_layout_btn.is_empty() {
+        layout.auto_layout_btn.right() + 10.0
+    } else {
+        layout.back_btn.right() + 10.0
+    };
     let full_title = format!(
-        "{} · {} 模块 · {} 连线",
+        "高级自由模组 · {} ({} 节点 · {} 连线)",
         graph.name,
         graph.nodes.len(),
         graph.wires.len()
@@ -735,7 +772,7 @@ pub fn paint_modular_graph(
         .first()
         .map_or(layout.toolbar.right() - 8.0, |(_, r)| r.x - 8.0);
     let legend_w = 132.0;
-    let title_w = (add_left - layout.back_btn.right() - 14.0).max(40.0);
+    let title_w = (add_left - left_title_x - 4.0).max(40.0);
     let show_legend = title_w >= 260.0;
     let eff_title_w = if show_legend {
         title_w - legend_w - 8.0
@@ -755,18 +792,29 @@ pub fn paint_modular_graph(
     ctx.text.draw_label(
         &title,
         &type_scale::LABEL_12,
-        Rect::new(
-            layout.back_btn.right() + 10.0,
-            layout.toolbar.y,
-            eff_title_w,
-            layout.toolbar.height,
-        ),
+        Rect::new(left_title_x, layout.toolbar.y, eff_title_w, layout.toolbar.height),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
     );
+
+    let dot_step = 24.0;
+    let dot_col = pal.line.with_alpha(0.35);
+    let mut gy = layout.canvas.y + 12.0;
+    while gy < layout.canvas.bottom() - 6.0 {
+        let mut gx = layout.canvas.x + 14.0;
+        while gx < layout.canvas.right() - 8.0 {
+            ctx.cmds.push(Command::Circle {
+                center: Point::new(gx, gy),
+                radius: 0.9,
+                color: dot_col,
+            });
+            gx += dot_step;
+        }
+        gy += dot_step;
+    }
     if show_legend {
-        let mut lx = layout.back_btn.right() + 10.0 + eff_title_w + 6.0;
+        let mut lx = left_title_x + eff_title_w + 6.0;
         let cy = layout.toolbar.center().y;
         for (domain, name) in [
             (GraphPortDomainVm::Audio, "音频"),
