@@ -527,6 +527,12 @@ impl ApplicationHandler<V2UserEvent> for V2App {
         self.target = target;
     }
 
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.target = None;
+        self.gpu_ctx = None;
+        self.window = None;
+    }
+
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: V2UserEvent) {
         self.drain_dialog_responses();
         let polled = self
