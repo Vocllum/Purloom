@@ -15,9 +15,9 @@ use purloom_app::{QueuedV2Dialogs, V2HeadlessApp};
 use purloom_core::{Addr, ClipId, DeviceId, ParamKey, Tick, TrackId};
 use purloom_devices::factory::TEMPLATES;
 use purloom_features::{
-    arranger, comping, device_dock, footer, inspector, mixer, peek, piano_roll, sidebar, topbar,
-    ClipKindVm, ControlPhase, CrossfadeCurve, DeviceKindVm, ExprLaneKind, TrackKindVm, V2Action,
-    ViewMode,
+    arranger, comping, device_dock, footer, inspector, mixer, peek, piano_roll, selection_bar,
+    sidebar, topbar, ClipKindVm, ControlPhase, CrossfadeCurve, DeviceKindVm, ExprLaneKind,
+    TrackKindVm, V2Action, ViewMode,
 };
 use purloom_gfx::{
     Command as GfxCommand, GpuContext, GpuRenderer, Mask, Point, Rect, WgpuPowerPreference,
@@ -2025,6 +2025,57 @@ fn t1_f14_footer_view_switcher_and_shortcuts_1_2_3_4() {
     assert_eq!(app.vm().view_mode, ViewMode::Comp);
     app.press_key(Key::Char('1'), Modifiers::default());
     assert_eq!(app.vm().view_mode, ViewMode::Arrange);
+}
+
+#[test]
+fn t1_f14_track_header_click_retargets_the_selection_bar_to_its_clip() {
+    let mut app = SilentE2eApp::new();
+    let kick_track = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Kick Audio")
+        .unwrap()
+        .id;
+    assert!(
+        app.hit_rect(arranger::ID_QUANTIZE).is_some(),
+        "the starter project opens on a MIDI clip"
+    );
+
+    app.click_widget(arranger::ID_TRACK_BASE.child(kick_track));
+    app.tick();
+
+    let vm = app.vm();
+    let selected = vm
+        .clips
+        .iter()
+        .find(|c| c.id == vm.selected_clip_id)
+        .expect("a clip of the Kick Audio track is selected");
+    assert_eq!(selected.kind, ClipKindVm::Audio);
+    assert_eq!(vm.effective_selected_clip_ids(), vec![selected.id]);
+    assert!(
+        app.hit_rect(selection_bar::ID_SELBAR_REVERSE).is_some(),
+        "an audio clip's bar offers Reverse"
+    );
+    assert!(
+        app.hit_rect(arranger::ID_QUANTIZE).is_none(),
+        "an audio clip's bar has no Quantize"
+    );
+}
+
+#[test]
+fn t1_f14_selection_bar_hides_when_the_selected_track_has_no_clip() {
+    let mut app = SilentE2eApp::new();
+    app.dispatch(&[V2Action::AddTrack {
+        kind: TrackKindVm::Midi,
+        name: Some("Empty".to_owned()),
+    }]);
+    assert_eq!(app.vm().selected_clip_id, 0);
+    assert!(app.vm().effective_selected_clip_ids().is_empty());
+    assert!(
+        app.hit_rect(arranger::ID_DEL_CLIP).is_none(),
+        "no clip is selected, so the bar has nothing to offer"
+    );
 }
 
 #[test]
