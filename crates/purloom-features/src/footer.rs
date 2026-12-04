@@ -1,6 +1,6 @@
-//! 28px Bitwig/Dia-style Footer bar + `ZLayer::Toast` floating notice stack:
+//! 28px Footer bar + `ZLayer::Toast` floating notice stack:
 //! - Left: `Arrange | Mix | Edit` segmented switcher + panel dock toggles
-//! - Center: Dia-style segmented dynamic contextual hint (`[Target Path] › [Control] · [Value/Mod] · [Modifiers]`)
+//! - Center: segmented dynamic contextual hint (`[Target Path] › [Control] · [Value/Mod] · [Modifiers]`)
 //! - Right: Unified borderless `I1Well` Audio Engine telemetry strip (DSP CPU %, PDC, SampleRate/Buffer)
 //! - Overlay helper: `ToastQueue` + `layout_toast_stack` / `register_toast_stack_hits` / `paint_toast_stack` (`ZLayer::Toast`)
 
@@ -49,9 +49,9 @@ pub struct FooterLayout {
     pub rate_badge: Rect,
 }
 
-/// Structured segments parsed for the Dia-style contextual footer hint bar.
+/// Structured segments parsed for the contextual footer hint bar.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DiaHintSegments {
+pub struct HintSegments {
     pub target_path: String,
     pub control_name: String,
     pub value_mod: String,
@@ -845,11 +845,11 @@ fn is_mod_summary_segment(seg: &str) -> bool {
         || (s.starts_with('[') && s.ends_with(']'))
 }
 
-/// Parses either a Dia-formatted hint string or an active-drag hint string into structured segments.
-pub fn parse_dia_hint(raw: &str) -> DiaHintSegments {
+/// Parses either a formatted hint string or an active-drag hint string into structured segments.
+pub fn parse_hint_line(raw: &str) -> HintSegments {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return DiaHintSegments::default();
+        return HintSegments::default();
     }
 
     let (target_path, rest) = if let Some((left, right)) = trimmed.split_once(" › ") {
@@ -864,9 +864,9 @@ pub fn parse_dia_hint(raw: &str) -> DiaHintSegments {
         .filter(|s| !s.is_empty())
         .collect();
     if parts.is_empty() {
-        return DiaHintSegments {
+        return HintSegments {
             target_path,
-            ..DiaHintSegments::default()
+            ..HintSegments::default()
         };
     }
 
@@ -903,7 +903,7 @@ pub fn parse_dia_hint(raw: &str) -> DiaHintSegments {
         value_parts.push((*part).to_owned());
     }
 
-    DiaHintSegments {
+    HintSegments {
         target_path,
         control_name,
         value_mod: value_parts.join(" · "),
@@ -912,8 +912,8 @@ pub fn parse_dia_hint(raw: &str) -> DiaHintSegments {
     }
 }
 
-/// Builds a fallback Dia contextual hint from the current `StudioViewModel` selection/view state.
-pub fn default_dia_hint_for_vm(vm: &StudioViewModel) -> DiaHintSegments {
+/// Builds a fallback contextual hint from the current `StudioViewModel` selection/view state.
+pub fn default_hint_for_vm(vm: &StudioViewModel) -> HintSegments {
     match vm.view_mode {
         ViewMode::Arrange => {
             if let Some(d) = vm.selected_device() {
@@ -923,7 +923,7 @@ pub fn default_dia_hint_for_vm(vm: &StudioViewModel) -> DiaHintSegments {
                         .mod_range
                         .map(|m| format!(" · Mod {:+.0}%", m * 100.0))
                         .unwrap_or_default();
-                    return DiaHintSegments {
+                    return HintSegments {
                         target_path: format!("{tr_name} / {}", d.name),
                         control_name: p.label.clone(),
                         value_mod: format!("{}{mod_str}", p.readout),
@@ -931,7 +931,7 @@ pub fn default_dia_hint_for_vm(vm: &StudioViewModel) -> DiaHintSegments {
                         modifiers: "Shift Fine · Alt Mod · DblClick Type · Space Play".to_owned(),
                     };
                 }
-                return DiaHintSegments {
+                return HintSegments {
                     target_path: tr_name.to_owned(),
                     control_name: d.name.clone(),
                     value_mod: d.subtitle.clone(),
@@ -940,7 +940,7 @@ pub fn default_dia_hint_for_vm(vm: &StudioViewModel) -> DiaHintSegments {
                 };
             }
             if let Some(t) = vm.selected_track() {
-                return DiaHintSegments {
+                return HintSegments {
                     target_path: "Arranger".to_owned(),
                     control_name: t.name.clone(),
                     value_mod: format!("{:.1} dB", t.gain_db),
@@ -948,7 +948,7 @@ pub fn default_dia_hint_for_vm(vm: &StudioViewModel) -> DiaHintSegments {
                     modifiers: "Space Play · Ctrl+Scroll Zoom · Alt+Drag Dup".to_owned(),
                 };
             }
-            DiaHintSegments {
+            HintSegments {
                 target_path: "Purloom".to_owned(),
                 control_name: "就绪".to_owned(),
                 value_mod: format!("{:.2} BPM", vm.bpm),
@@ -958,7 +958,7 @@ pub fn default_dia_hint_for_vm(vm: &StudioViewModel) -> DiaHintSegments {
         }
         ViewMode::Mix => {
             if let Some(t) = vm.selected_track() {
-                return DiaHintSegments {
+                return HintSegments {
                     target_path: format!("Mixer / {}", t.name),
                     control_name: "Fader".to_owned(),
                     value_mod: format!("{:.1} dB · Pk {:.1}", t.gain_db, t.peak_db),
@@ -966,7 +966,7 @@ pub fn default_dia_hint_for_vm(vm: &StudioViewModel) -> DiaHintSegments {
                     modifiers: "Shift Fine · DblClick Reset · RClick Menu".to_owned(),
                 };
             }
-            DiaHintSegments {
+            HintSegments {
                 target_path: "Mixer".to_owned(),
                 control_name: "Console".to_owned(),
                 value_mod: format!("M {:.1} LUFS", vm.master_lufs),
@@ -993,7 +993,7 @@ pub fn default_dia_hint_for_vm(vm: &StudioViewModel) -> DiaHintSegments {
             } else {
                 format!("{} 音符 · {lane_lbl}", vm.midi_notes.len())
             };
-            DiaHintSegments {
+            HintSegments {
                 target_path: "Piano Roll".to_owned(),
                 control_name: clip_name.to_owned(),
                 value_mod: val,
@@ -1008,7 +1008,7 @@ pub fn default_dia_hint_for_vm(vm: &StudioViewModel) -> DiaHintSegments {
                 .iter()
                 .filter(|t| !t.active_ranges.is_empty())
                 .count();
-            DiaHintSegments {
+            HintSegments {
                 target_path: format!("Comp / {tr_name}"),
                 control_name: "Take Lanes".to_owned(),
                 value_mod: format!(
@@ -1092,7 +1092,7 @@ fn format_sample_rate_khz(sr: u32) -> String {
     }
 }
 
-fn paint_dia_hint_bar(ctx: &mut PaintCtx<'_>, hint_rect: Rect, segs: &DiaHintSegments) {
+fn paint_hint_bar(ctx: &mut PaintCtx<'_>, hint_rect: Rect, segs: &HintSegments) {
     if hint_rect.width < 24.0 || hint_rect.height <= 0.0 {
         return;
     }
@@ -1542,12 +1542,12 @@ pub fn paint_footer(
         WidgetState::from_input(ID_TOGGLE_LAYOUT_EDIT, input).active(ws.layout_edit_mode),
     );
 
-    // Center Dia-style segmented contextual hint
+    // Center segmented contextual hint
     let segs = match ws.hover_hint.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => parse_dia_hint(raw),
-        _ => default_dia_hint_for_vm(vm),
+        Some(raw) if !raw.trim().is_empty() => parse_hint_line(raw),
+        _ => default_hint_for_vm(vm),
     };
-    paint_dia_hint_bar(ctx, layout.hint_rect, &segs);
+    paint_hint_bar(ctx, layout.hint_rect, &segs);
 
     // Right: real-time Audio Engine status badges (CPU %, PDC ms/smp, SampleRate / Buffer)
     paint_engine_badges(ctx, rect, layout, vm, input);
@@ -1559,8 +1559,8 @@ mod tests {
     use purloom_ui_core::{ThemeCraft, ThemeId};
 
     #[test]
-    fn dia_hint_parser_separates_target_control_value_mod_and_modifiers() {
-        let segs = parse_dia_hint(
+    fn hint_parser_separates_target_control_value_mod_and_modifiers() {
+        let segs = parse_hint_line(
             "Keys / Ladder 24 › Cutoff · 2.40 kHz · Mod +25% · Shift Fine · Alt Mod · DblClick Type/Reset",
         );
         assert_eq!(segs.target_path, "Keys / Ladder 24");
@@ -1569,7 +1569,7 @@ mod tests {
         assert!(segs.is_modulated);
         assert_eq!(segs.modifiers, "Shift Fine · Alt Mod · DblClick Type/Reset");
 
-        let drag_segs = parse_dia_hint("Ladder 24 › Cutoff  2.40 kHz · Shift 精调 / Esc 取消");
+        let drag_segs = parse_hint_line("Ladder 24 › Cutoff  2.40 kHz · Shift 精调 / Esc 取消");
         assert_eq!(drag_segs.target_path, "Ladder 24");
         assert_eq!(drag_segs.control_name, "Cutoff");
         assert_eq!(drag_segs.value_mod, "2.40 kHz");

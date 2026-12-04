@@ -17,7 +17,7 @@ use crate::arranger::{
 };
 use crate::snapshot::{ClipKindVm, ClipVm, EditTool, StudioViewModel, TrackKindVm, TrackVm};
 
-/// Interactive Smart Clip pointer zones (Bitwig style) on Arranger clips.
+/// Interactive Smart Clip pointer zones on Arranger clips.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SmartClipZone {
     TrimLeft,

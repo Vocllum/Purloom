@@ -171,7 +171,7 @@ impl ActionScope {
     }
 }
 
-/// R2 Arrangement editing tool set (Bitwig-style 1..5 in `Arrangement` scope).
+/// R2 Arrangement editing tool set (keys 1..5 in `Arrangement` scope).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArrangementTool {

@@ -13,7 +13,7 @@ use crate::{
 
 pub const MAX_LAUNCHER_SLOTS: usize = 16_384;
 
-/// Project-wide 3-state playback arbitration between Arranger and Clip Launcher (Bitwig D24).
+/// Project-wide 3-state playback arbitration between Arranger and Clip Launcher (D24).
 #[allow(dead_code)] // Re-exported at M2 verification seam in `purloom-core/src/lib.rs`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ArbitrationOwner {
@@ -51,7 +51,7 @@ impl ArbitrationOwner {
     }
 }
 
-/// Per-track playback owner for Bitwig-style Launcher vs Arranger arbitration.
+/// Per-track playback owner for Launcher vs Arranger arbitration.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TrackArbitrationOwner {
@@ -108,7 +108,7 @@ impl TrackArbitration {
         }
     }
 
-    /// Bitwig "Back to Arranger" (`return_to_arranger`) transition.
+    /// "Back to Arranger" (`return_to_arranger`) transition.
     #[allow(dead_code)]
     pub fn return_to_arranger(&mut self, immediate: bool) {
         if immediate {
@@ -491,7 +491,7 @@ impl FollowAction {
     }
 }
 
-/// Bitwig-style per-note Occurrence condition evaluated on each loop pass.
+/// Per-note Occurrence condition evaluated on each loop pass.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum OccurrenceCondition {
@@ -505,7 +505,7 @@ pub enum OccurrenceCondition {
     PrevNotTriggered,
 }
 
-/// Bitwig-style Recurrence bitmask over a repeating cycle of `1..=32` loop passes.
+/// Recurrence bitmask over a repeating cycle of `1..=32` loop passes.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RecurrenceRule {
@@ -522,7 +522,7 @@ impl Default for RecurrenceRule {
     }
 }
 
-/// Bitwig-style note Repeats / ratchet operator specification.
+/// Note Repeats / ratchet operator specification.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RepeatsSpec {
@@ -560,7 +560,7 @@ impl Default for CycleOperators {
     }
 }
 
-/// Link mode for Bitwig-style clip automation envelopes.
+/// Link mode for clip automation envelopes.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ClipEnvelopeLinkMode {

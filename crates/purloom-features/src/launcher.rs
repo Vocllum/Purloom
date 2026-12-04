@@ -1,4 +1,4 @@
-//! Bitwig-style Docked Hybrid Clip Launcher (`Scene = Column` beside Arranger headers/timeline).
+//! Docked Hybrid Clip Launcher (`Scene = Column` beside Arranger headers/timeline).
 //!
 //! Shares 1:1 track row geometry, group folding, inline automation lane spacing, and vertical
 //! scroll offset (`vm.arranger_scroll_y`) with [`crate::arranger`] so each Launcher row stays
@@ -129,7 +129,7 @@ impl LauncherQuantizeVm {
     }
 }
 
-/// Bitwig-style Clip Launcher Follow Action target.
+/// Clip Launcher Follow Action target.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LauncherFollowActionKind {
     #[default]
@@ -267,7 +267,7 @@ impl LauncherSlotVm {
     }
 }
 
-/// View-model for a Bitwig `Scene = Column` header.
+/// View-model for a `Scene = Column` header.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LauncherSceneVm {
     pub scene: u32,

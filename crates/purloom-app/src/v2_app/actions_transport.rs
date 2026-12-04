@@ -417,7 +417,7 @@ impl V2Controller {
             }
             self.record_applied_message(applied.message);
         } else {
-            // Bitwig convention: triggering an empty un-armed slot stops playback on that track.
+            // Triggering an empty un-armed slot stops playback on that track.
             let applied = self.studio.stop_launcher(tid);
             self.record_applied_message(applied.message);
         }

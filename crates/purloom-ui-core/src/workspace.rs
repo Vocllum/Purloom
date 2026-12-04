@@ -145,7 +145,7 @@ pub struct Workspace {
     /// Display name for the active custom theme override, if any.
     #[serde(default)]
     pub custom_theme_name: Option<String>,
-    /// Optional declarative FL-style theme pack (backdrop, clip material, sheet material, craft).
+    /// Optional declarative theme pack (backdrop, clip material, sheet material, craft).
     #[serde(default)]
     pub custom_theme_pack: Option<ThemePack>,
     /// Decoded custom backdrop bitmap for `custom_theme_pack`, if `BackdropSpec::Image`.

@@ -319,7 +319,7 @@ impl PaletteOverrides {
     }
 }
 
-/// FL-Studio-inspired declarative custom theme manifest (`schema_version: 1`, D37).
+/// Declarative custom theme manifest (`schema_version: 1`, D37).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThemePack {
     pub schema_version: u32,
