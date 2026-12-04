@@ -1,8 +1,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
 use std::f32::consts::PI;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -22,7 +22,6 @@ use purloom_engine::{
 
 const RATE: u32 = 48_000;
 
-// Lock-free, TLS-free global allocation counter (safe on x86_64-pc-windows-gnu).
 struct AtomicCountingAllocator;
 
 #[cfg(windows)]
@@ -31,27 +30,39 @@ extern "system" {
 }
 
 #[inline]
-fn current_thread_id() -> u32 {
+fn current_thread_id() -> usize {
     #[cfg(windows)]
     {
+        // On x86_64-pc-windows-gnu the first `std::thread_local!` access on a thread allocates,
+        // which would recurse into the allocator, so the id comes from the OS.
         // SAFETY: Win32 GetCurrentThreadId has no preconditions and never allocates or touches Rust TLS.
-        unsafe { GetCurrentThreadId() }
+        unsafe { GetCurrentThreadId() as usize }
     }
     #[cfg(not(windows))]
     {
-        1
+        thread_local! {
+            static ANCHOR: u8 = const { 0 };
+        }
+        ANCHOR.with(|anchor| std::ptr::from_ref(anchor) as usize)
     }
 }
 
 static COUNTING_ENABLED: AtomicBool = AtomicBool::new(false);
 static ALLOC_EVENTS: AtomicUsize = AtomicUsize::new(0);
 static DEALLOC_EVENTS: AtomicUsize = AtomicUsize::new(0);
-static WATCHED_TIDS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+static WATCHED_TIDS: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 
 fn clear_watched_threads() {
     for slot in &WATCHED_TIDS {
         slot.store(0, Ordering::SeqCst);
     }
+}
+
+fn watched_thread_count() -> usize {
+    WATCHED_TIDS
+        .iter()
+        .filter(|slot| slot.load(Ordering::Acquire) != 0)
+        .count()
 }
 
 fn register_watched_thread() {
@@ -101,15 +112,24 @@ impl Drop for CountingGuard {
     }
 }
 
-// Other tests take a shared read lock; the zero-alloc test takes an exclusive write lock.
 static ALLOC_GATE: RwLock<()> = RwLock::new(());
 
-// SAFETY: forwards unchanged to `System` after updating pure atomic counters (no TLS).
+fn gate_shared() -> RwLockReadGuard<'static, ()> {
+    ALLOC_GATE.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn gate_exclusive() -> RwLockWriteGuard<'static, ()> {
+    ALLOC_GATE.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+// SAFETY: forwards unchanged to `System` after counting; counting touches only atomics and a
+// const thread-local, so it never allocates.
 unsafe impl GlobalAlloc for AtomicCountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if COUNTING_ENABLED.load(Ordering::Acquire) && is_watched_thread() {
             ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
         }
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract, which `System` shares.
         unsafe { System.alloc(layout) }
     }
 
@@ -117,12 +137,39 @@ unsafe impl GlobalAlloc for AtomicCountingAllocator {
         if COUNTING_ENABLED.load(Ordering::Acquire) && is_watched_thread() {
             DEALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
         }
+        // SAFETY: every pointer this allocator hands out comes from `System` with this layout.
         unsafe { System.dealloc(ptr, layout) }
     }
 }
 
 #[global_allocator]
 static ALLOCATOR: AtomicCountingAllocator = AtomicCountingAllocator;
+
+fn watch_pool_threads<F>(
+    pool: &DagThreadPool,
+    bufs: &mut StereoSlotBuffers,
+    wave: &[usize],
+    work: F,
+) where
+    F: Fn(usize, &mut [f32], &mut [f32]) + Sync,
+{
+    clear_watched_threads();
+    register_watched_thread();
+    let mut waves = 0_usize;
+    while waves < 4 || watched_thread_count() < pool.worker_count() {
+        assert!(
+            waves < 10_000,
+            "{} of {} pool threads ran a node in {waves} waves",
+            watched_thread_count(),
+            pool.worker_count()
+        );
+        bufs.execute_wave(pool, wave, 128, |node, l, r| {
+            register_watched_thread();
+            work(node, l, r);
+        });
+        waves += 1;
+    }
+}
 
 /// Stateful nonlinear stereo filter effect exercising per-track floating-point state.
 struct StatefulResonantDrive {
@@ -212,7 +259,7 @@ fn build_20_track_flat_plan(frames: usize) -> RenderPlan {
 
 #[test]
 fn dag_levels_decompose_diamond_fanout_fanin_and_multibus_graphs() {
-    let _guard = ALLOC_GATE.read().unwrap();
+    let _guard = gate_shared();
 
     // 1. Diamond: 0 -> {1, 2} -> 3
     let diamond = DagLevels::build(&[10, 40, 20, 30], &[(0, 1), (0, 2), (1, 3), (2, 3)]).unwrap();
@@ -275,7 +322,7 @@ fn dag_levels_decompose_diamond_fanout_fanin_and_multibus_graphs() {
 
 #[test]
 fn flat_20_track_chains_are_bit_exact_between_1_and_4_workers() {
-    let _guard = ALLOC_GATE.read().unwrap();
+    let _guard = gate_shared();
     let block_frames = 256usize;
     let blocks = 16usize;
     let total_frames = block_frames * blocks;
@@ -488,7 +535,7 @@ fn registry_with_dag_modules() -> ModuleRegistry {
 
 #[test]
 fn hierarchical_multibus_pdc_dag_is_bit_exact_between_1_and_4_workers() {
-    let _guard = ALLOC_GATE.read().unwrap();
+    let _guard = gate_shared();
     let block_frames = 128usize;
     let blocks = 12usize;
     let total_frames = block_frames * blocks;
@@ -671,7 +718,7 @@ fn hierarchical_multibus_pdc_dag_is_bit_exact_between_1_and_4_workers() {
 
 #[test]
 fn execute_wave_performs_zero_heap_allocations_and_preserves_bit_exact_reduction() {
-    let _exclusive = ALLOC_GATE.write().unwrap();
+    let _exclusive = gate_exclusive();
 
     let pool_1 = DagThreadPool::new(1);
     let pool_4 = DagThreadPool::new(4);
@@ -691,15 +738,7 @@ fn execute_wave_performs_zero_heap_allocations_and_preserves_bit_exact_reduction
         }
     };
 
-    // Warm up workers and register the test + worker OS thread IDs before measuring.
-    clear_watched_threads();
-    register_watched_thread();
-    for _ in 0..4 {
-        bufs_4.execute_wave(&pool_4, &wave, 128, |node, l, r| {
-            register_watched_thread();
-            synth_node(node, l, r);
-        });
-    }
+    watch_pool_threads(&pool_4, &mut bufs_4, &wave, synth_node);
     bufs_1.execute_wave(&pool_1, &wave, 128, synth_node);
 
     ALLOC_EVENTS.store(0, Ordering::SeqCst);
@@ -735,8 +774,87 @@ fn execute_wave_performs_zero_heap_allocations_and_preserves_bit_exact_reduction
 }
 
 #[test]
+fn the_watch_counts_what_every_thread_of_the_pool_allocates() {
+    const WAVES: usize = 50;
+    let _exclusive = gate_exclusive();
+
+    let pool = DagThreadPool::new(4);
+    let mut bufs = StereoSlotBuffers::new(24, 128);
+    let wave: Vec<usize> = (0..24).collect();
+    let allocate_once = |_node: usize, _l: &mut [f32], _r: &mut [f32]| {
+        drop(std::hint::black_box(Box::new(0_u8)));
+    };
+
+    watch_pool_threads(&pool, &mut bufs, &wave, allocate_once);
+    ALLOC_EVENTS.store(0, Ordering::SeqCst);
+    DEALLOC_EVENTS.store(0, Ordering::SeqCst);
+    COUNTING_ENABLED.store(true, Ordering::SeqCst);
+    let counting_guard = CountingGuard;
+    for _ in 0..WAVES {
+        bufs.execute_wave(&pool, &wave, 128, allocate_once);
+    }
+    drop(counting_guard);
+
+    let expected = WAVES * wave.len();
+    assert_eq!(
+        ALLOC_EVENTS.load(Ordering::SeqCst),
+        expected,
+        "the watch missed allocations made on pool threads"
+    );
+    assert_eq!(
+        DEALLOC_EVENTS.load(Ordering::SeqCst),
+        expected,
+        "the watch missed frees made on pool threads"
+    );
+}
+
+#[test]
+fn the_watch_does_not_count_a_thread_that_is_not_watched() {
+    static GO: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    let _exclusive = gate_exclusive();
+
+    GO.store(false, Ordering::SeqCst);
+    DONE.store(false, Ordering::SeqCst);
+    let bystander = thread::spawn(|| {
+        while !GO.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        for _ in 0..1_000 {
+            drop(std::hint::black_box(vec![0_u8; 256]));
+        }
+        DONE.store(true, Ordering::Release);
+    });
+
+    clear_watched_threads();
+    register_watched_thread();
+    ALLOC_EVENTS.store(0, Ordering::SeqCst);
+    DEALLOC_EVENTS.store(0, Ordering::SeqCst);
+    COUNTING_ENABLED.store(true, Ordering::SeqCst);
+    let counting_guard = CountingGuard;
+    GO.store(true, Ordering::Release);
+    drop(std::hint::black_box(Box::new(0_u8)));
+    while !DONE.load(Ordering::Acquire) {
+        thread::yield_now();
+    }
+    drop(counting_guard);
+    bystander.join().unwrap();
+
+    assert_eq!(
+        ALLOC_EVENTS.load(Ordering::SeqCst),
+        1,
+        "the watch counted the allocation of a thread it does not watch, or missed its own"
+    );
+    assert_eq!(
+        DEALLOC_EVENTS.load(Ordering::SeqCst),
+        1,
+        "the watch counted the free of a thread it does not watch, or missed its own"
+    );
+}
+
+#[test]
 fn repeated_start_stop_and_drop_shutdown_has_zero_hangs_or_panics() {
-    let _guard = ALLOC_GATE.read().unwrap();
+    let _guard = gate_shared();
 
     // Exercise both immediate drop, active-wave drop, and parked-worker drop cycles.
     for cycle in 0..24usize {
