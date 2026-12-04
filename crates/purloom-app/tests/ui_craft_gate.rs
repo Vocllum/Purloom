@@ -2167,6 +2167,17 @@ fn craft_gate_v5_actions_menu_selection_bar_card_settings_and_2d_containers() {
     }
 
     ctrl.workbench_mut().actions_menu_open = false;
+    let clip = ctrl
+        .vm()
+        .clips
+        .iter()
+        .find(|c| c.kind == ClipKindVm::Midi)
+        .cloned()
+        .expect("reference project has a MIDI clip");
+    ctrl.dispatch_actions(&[
+        V2Action::SelectTrack(clip.track_id),
+        V2Action::SelectClip(clip.id),
+    ]);
     check(
         &mut ctrl,
         res_1920,

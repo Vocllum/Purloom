@@ -17,8 +17,9 @@ use purloom_gfx::Point;
 use purloom_ui_core::{type_scale, BottomTab, Modifiers, PeekTarget, Side, ThemeId, WidgetId};
 
 use crate::harness::{
-    backdrop_variant_and_time, cjk_text_engine, compute_color_picker_rects, count_blur_layers,
-    popover_item_center, purloom_exe, run_purloom_cli, write_test_wav, SilentE2eApp, TempDir,
+    assert_selection_bar_complete, backdrop_variant_and_time, cjk_text_engine,
+    compute_color_picker_rects, count_blur_layers, popover_item_center, purloom_exe,
+    run_purloom_cli, write_test_wav, BarSelection, SilentE2eApp, TempDir,
 };
 
 #[test]
@@ -576,23 +577,11 @@ fn t3_p16_1280px_logical_all_4_views_panel_resizes_zero_truncation() {
         );
         match mode {
             ViewMode::Arrange => {
-                let arr_l = arranger::layout_arranger(r.center, app.vm());
-                for (lbl, rect) in [
-                    ("分割", arr_l.split_btn),
-                    ("复制", arr_l.dup_btn),
-                    ("合并", arr_l.consolidate_btn),
-                    ("量化", arr_l.quantize_btn),
-                    ("并轨", arr_l.bounce_btn),
-                    ("删除", arr_l.del_clip),
-                ] {
-                    assert!(
-                        !te.shape_line(
-                            lbl,
-                            &type_scale::CAPTION_10,
-                            Some((rect.width - 14.0).max(1.0))
-                        )
-                        .truncated,
-                        "arranger '{lbl}' truncated at 1280x720 after splitter resize"
+                for selection in BarSelection::ALL {
+                    assert_selection_bar_complete(
+                        &mut app,
+                        selection,
+                        "1280x720@1.5 after splitter resize",
                     );
                 }
             }

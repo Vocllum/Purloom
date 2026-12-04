@@ -1,7 +1,7 @@
 //! Tier 2 — Boundary & Invalid-Input Tests (5 cases x 18 features = 90 tests).
 //!
 //! Tests boundary values, clamped ranges, invalid/NaN inputs, empty/extreme states, and
-//! error exit codes. Only genuinely unimplemented/pending boundaries remain `#[ignore = "..."]`.
+//! error exit codes.
 
 use std::collections::HashSet;
 use std::fs;
@@ -24,9 +24,9 @@ use purloom_ui_core::{
 };
 
 use crate::harness::{
-    assert_bpm_sublabel_no_trailing_space, backdrop_variant_and_time, cjk_text_engine,
-    count_blur_layers, load_aluminum_palette, purloom_exe, repo_root, run_purloom_cli,
-    write_test_wav, SilentE2eApp, TempDir,
+    assert_bpm_sublabel_no_trailing_space, assert_selection_bar_complete,
+    backdrop_variant_and_time, cjk_text_engine, count_blur_layers, load_aluminum_palette,
+    purloom_exe, repo_root, run_purloom_cli, write_test_wav, BarSelection, SilentE2eApp, TempDir,
 };
 
 // ============================================================================
@@ -137,7 +137,7 @@ fn t2_f02_mismatched_mask_coverage_len_rejected() {
 
 #[test]
 fn t2_f02_rapid_view_switch_atlas_uploads_bound() {
-    let mut app = SilentE2eApp::new();
+    let mut app = SilentE2eApp::new_without_playback();
     let ctx = Arc::new(GpuContext::new(WgpuPowerPreference::HighPerformance).expect("gpu ctx"));
     let mut gpu = GpuRenderer::new(ctx);
     for _ in 0..3 {
@@ -1256,7 +1256,6 @@ fn t2_f13_1280x720_all_toolbar_labels_unclipped() {
     app.set_viewport(1280, 720, 1.5);
     let r = app.shell_regions();
     let top_l = topbar::layout_topbar(r.topbar);
-    let arr_l = arranger::layout_arranger(r.center, app.vm());
     let mut te = cjk_text_engine();
     assert!(
         !te.shape_line(
@@ -1266,22 +1265,9 @@ fn t2_f13_1280x720_all_toolbar_labels_unclipped() {
         )
         .truncated
     );
-    assert!(
-        !te.shape_line(
-            "分割",
-            &type_scale::CAPTION_10,
-            Some(arr_l.split_btn.width - 14.0)
-        )
-        .truncated
-    );
-    assert!(
-        !te.shape_line(
-            "并轨",
-            &type_scale::CAPTION_10,
-            Some(arr_l.bounce_btn.width - 14.0)
-        )
-        .truncated
-    );
+    for selection in [BarSelection::AudioClip, BarSelection::MidiClip] {
+        assert_selection_bar_complete(&mut app, selection, "1280x720@1.5");
+    }
 }
 
 // ============================================================================
@@ -1604,6 +1590,10 @@ fn t2_f17_temp_dir_cleans_up_even_on_early_drop() {
 }
 
 #[test]
+#[cfg_attr(
+    not(windows),
+    ignore = "needs Windows PowerShell (the `powershell` command); runs by default on Windows"
+)]
 fn t2_f17_e2e_verify_ps1_rejects_invalid_mode_param() {
     let ps1 = repo_root().join("scripts").join("e2e_v2_verify.ps1");
     let out = ProcessCommand::new("powershell")

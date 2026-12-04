@@ -1,8 +1,6 @@
 //! Tier 1 — Feature Smoke Tests (5 cases x 18 features = 90 tests).
 //!
 //! All tests run silently (`PURLOOM_AUDIO=null` / `Services::null`) and clean up temporary files.
-//! Tests cover implemented requirements through `94dc75e` (and Mega-Wave 2);
-//! only genuinely unimplemented/pending items remain marked `#[ignore = "Pending ..."]`.
 
 use std::collections::HashSet;
 use std::fs;
@@ -15,9 +13,9 @@ use purloom_app::{QueuedV2Dialogs, V2HeadlessApp};
 use purloom_core::{Addr, ClipId, DeviceId, ParamKey, Tick, TrackId};
 use purloom_devices::factory::TEMPLATES;
 use purloom_features::{
-    arranger, comping, device_dock, footer, inspector, mixer, peek, piano_roll, sidebar, topbar,
-    ClipKindVm, ControlPhase, CrossfadeCurve, DeviceKindVm, ExprLaneKind, TrackKindVm, V2Action,
-    ViewMode,
+    arranger, comping, device_dock, footer, inspector, mixer, peek, piano_roll, selection_bar,
+    sidebar, topbar, ClipKindVm, ControlPhase, CrossfadeCurve, DeviceKindVm, ExprLaneKind,
+    TrackKindVm, V2Action, ViewMode,
 };
 use purloom_gfx::{
     Command as GfxCommand, GpuContext, GpuRenderer, Mask, Point, Rect, WgpuPowerPreference,
@@ -25,15 +23,16 @@ use purloom_gfx::{
 use purloom_ui_core::layout::sty::{self, StyleExt};
 use purloom_ui_core::{
     type_scale, InputEvent, Key, LayoutTree, Locale, Modifiers, PeekTarget, PointerButton, Side,
-    TextEngine, ThemeId, ViewPreset, Workspace, WorkspaceMsg,
+    TextEngine, ThemeId, ViewPreset, Workspace, WorkspaceMsg, SMALL_TARGET_SLOP,
 };
 
 use crate::harness::{
-    aluminum_theme_fixture_path, assert_bpm_sublabel_no_trailing_space, backdrop_variant_and_time,
-    body_commands_signature, cjk_text_engine, compute_color_picker_rects,
+    aluminum_theme_fixture_path, assert_bpm_sublabel_no_trailing_space,
+    assert_selection_bar_complete, backdrop_variant_and_time, body_commands_signature,
+    cjk_text_engine, click_arrange_actions_tile, compute_color_picker_rects,
     compute_shell_regions_for_vm, count_blur_layers, ensure_silent_audio_env,
     load_aluminum_palette, parse_frame_csv, popover_item_center, purloom_exe, read_png_dimensions,
-    repo_root, run_purloom_cli, write_test_wav, SilentE2eApp, TempDir,
+    repo_root, run_purloom_cli, write_test_wav, BarSelection, SilentE2eApp, TempDir,
 };
 
 // ============================================================================
@@ -41,6 +40,10 @@ use crate::harness::{
 // ============================================================================
 
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs a display server; in a desktop session run `-- --ignored --exact <path>`"
+)]
 fn t1_f01_cli_window_frames_exit_zero() {
     let tmp = TempDir::new("t1_f01_win");
     let proj = tmp.child("proj");
@@ -64,6 +67,10 @@ fn t1_f01_cli_window_frames_exit_zero() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs a display server; in a desktop session run `-- --ignored --exact <path>`"
+)]
 fn t1_f01_csv_header_and_row_count() {
     let tmp = TempDir::new("t1_f01_csv");
     let proj = tmp.child("proj");
@@ -91,6 +98,10 @@ fn t1_f01_csv_header_and_row_count() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs a display server; in a desktop session run `-- --ignored --exact <path>`"
+)]
 fn t1_f01_steady_state_draw_calls_and_static_hit() {
     let tmp = TempDir::new("t1_f01_steady");
     let proj = tmp.child("proj");
@@ -223,6 +234,10 @@ fn t1_f01_peek_blur_budget_steady_state() {
 // ============================================================================
 
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs a display server; in a desktop session run `-- --ignored --exact <path>`"
+)]
 fn t1_f02_steady_state_zero_atlas_uploads() {
     let tmp = TempDir::new("t1_f02_atlas");
     let proj = tmp.child("proj");
@@ -279,7 +294,7 @@ fn t1_f02_mask_scene_emission_non_empty() {
 
 #[test]
 fn t1_f02_repeated_tick_preserves_scene_hash() {
-    let mut app = SilentE2eApp::new();
+    let mut app = SilentE2eApp::new_without_playback();
     let s1 = app.tick();
     let s2 = app.tick();
     assert_eq!(
@@ -375,7 +390,7 @@ fn t1_f03_tide_snapshot_renders_backdrop_shader() {
 
 #[test]
 fn t1_f03_tide_steady_state_preserves_static_cache() {
-    let mut app = SilentE2eApp::new();
+    let mut app = SilentE2eApp::new_without_playback();
     app.workbench_mut().set_theme(ThemeId::Tide);
     let f0 = app.tick();
     let f1 = app.tick();
@@ -900,11 +915,40 @@ fn t1_f08_fitts_slop_hits_small_msr_buttons() {
     let mut app = SilentE2eApp::new();
     let tid = app.vm().tracks[0].id;
     let mute_r = app.require_hit(arranger::ID_MUTE_BASE.child(tid));
-    let was_muted = app.vm().tracks[0].mute;
-    // 3px outside right edge, well within slop(6.0)
-    let near_miss = Point::new(mute_r.right() + 3.0, mute_r.center().y);
-    app.click_point(near_miss);
-    assert_ne!(app.vm().tracks[0].mute, was_muted);
+    let solo_r = app.require_hit(arranger::ID_SOLO_BASE.child(tid));
+    let gap = solo_r.x - mute_r.right();
+    assert!(
+        gap > 0.0 && gap < SMALL_TARGET_SLOP,
+        "M and S keys sit {gap}px apart"
+    );
+
+    let probes = [
+        (
+            "3px below M",
+            Point::new(mute_r.center().x, mute_r.bottom() + 3.0),
+            (true, false),
+        ),
+        (
+            "gap, M side",
+            Point::new(mute_r.right() + gap * 0.25, mute_r.center().y),
+            (true, false),
+        ),
+        (
+            "gap, S side",
+            Point::new(solo_r.x - gap * 0.25, mute_r.center().y),
+            (false, true),
+        ),
+    ];
+    for (what, pos, (toggles_mute, toggles_solo)) in probes {
+        let before = (app.vm().tracks[0].mute, app.vm().tracks[0].solo);
+        app.click_point(pos);
+        let after = (app.vm().tracks[0].mute, app.vm().tracks[0].solo);
+        assert_eq!(
+            (after.0 != before.0, after.1 != before.1),
+            (toggles_mute, toggles_solo),
+            "{what}: (mute, solo) went from {before:?} to {after:?}"
+        );
+    }
 }
 
 #[test]
@@ -1346,12 +1390,13 @@ fn t1_f10_arranger_consolidate_quantize_bounce_work() {
     );
 
     let edits1 = app.studio().edits();
-    app.click_widget(arranger::ID_CONSOLIDATE);
+    click_arrange_actions_tile(&mut app, "consolidate");
     assert!(
         app.studio().edits() > edits1,
-        "ID_CONSOLIDATE must commit to Studio"
+        "the consolidate action must commit to Studio"
     );
 
+    app.tick();
     let tracks_before = app.vm().tracks.len();
     app.click_widget(arranger::ID_BOUNCE);
     assert!(
@@ -1834,28 +1879,19 @@ fn t1_f13_preset_btn_untruncated_at_1280x720() {
 fn t1_f13_arranger_action_buttons_untruncated_at_1280x720() {
     let mut app = SilentE2eApp::new();
     app.set_viewport(1280, 720, 1.5);
-    let r = app.shell_regions();
-    let arr_l = arranger::layout_arranger(r.center, app.vm());
-    let mut te = cjk_text_engine();
-    for (lbl, rect) in [
-        ("分割", arr_l.split_btn),
-        ("复制", arr_l.dup_btn),
-        ("合并", arr_l.consolidate_btn),
-        ("量化", arr_l.quantize_btn),
-        ("并轨", arr_l.bounce_btn),
-        ("删除", arr_l.del_clip),
-    ] {
-        // Reserve 14px for icon + padding
-        let shaped = te.shape_line(
-            lbl,
-            &type_scale::CAPTION_10,
-            Some((rect.width - 14.0).max(1.0)),
-        );
-        assert!(
-            !shaped.truncated,
-            "arranger action '{lbl}' truncated inside width {} at 1280x720",
-            rect.width
-        );
+    for selection in BarSelection::ALL {
+        assert_selection_bar_complete(&mut app, selection, "1280x720@1.5");
+    }
+}
+
+#[test]
+fn t1_f13_selection_bar_is_complete_at_1440x900_and_1920x1080() {
+    for (w, h) in [(1440, 900), (1920, 1080)] {
+        let mut app = SilentE2eApp::new();
+        app.set_viewport(w, h, 1.0);
+        for selection in BarSelection::ALL {
+            assert_selection_bar_complete(&mut app, selection, &format!("{w}x{h}@1"));
+        }
     }
 }
 
@@ -1977,6 +2013,57 @@ fn t1_f14_footer_view_switcher_and_shortcuts_1_2_3_4() {
     assert_eq!(app.vm().view_mode, ViewMode::Comp);
     app.press_key(Key::Char('1'), Modifiers::default());
     assert_eq!(app.vm().view_mode, ViewMode::Arrange);
+}
+
+#[test]
+fn t1_f14_track_header_click_retargets_the_selection_bar_to_its_clip() {
+    let mut app = SilentE2eApp::new();
+    let kick_track = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Kick Audio")
+        .unwrap()
+        .id;
+    assert!(
+        app.hit_rect(arranger::ID_QUANTIZE).is_some(),
+        "the starter project opens on a MIDI clip"
+    );
+
+    app.click_widget(arranger::ID_TRACK_BASE.child(kick_track));
+    app.tick();
+
+    let vm = app.vm();
+    let selected = vm
+        .clips
+        .iter()
+        .find(|c| c.id == vm.selected_clip_id)
+        .expect("a clip of the Kick Audio track is selected");
+    assert_eq!(selected.kind, ClipKindVm::Audio);
+    assert_eq!(vm.effective_selected_clip_ids(), vec![selected.id]);
+    assert!(
+        app.hit_rect(selection_bar::ID_SELBAR_REVERSE).is_some(),
+        "an audio clip's bar offers Reverse"
+    );
+    assert!(
+        app.hit_rect(arranger::ID_QUANTIZE).is_none(),
+        "an audio clip's bar has no Quantize"
+    );
+}
+
+#[test]
+fn t1_f14_selection_bar_hides_when_the_selected_track_has_no_clip() {
+    let mut app = SilentE2eApp::new();
+    app.dispatch(&[V2Action::AddTrack {
+        kind: TrackKindVm::Midi,
+        name: Some("Empty".to_owned()),
+    }]);
+    assert_eq!(app.vm().selected_clip_id, 0);
+    assert!(app.vm().effective_selected_clip_ids().is_empty());
+    assert!(
+        app.hit_rect(arranger::ID_DEL_CLIP).is_none(),
+        "no clip is selected, so the bar has nothing to offer"
+    );
 }
 
 #[test]
@@ -2334,8 +2421,7 @@ fn t1_f17_services_null_guarantees_muted_audio() {
     assert!(snap.muted, "D25 Services::null must keep audio muted");
 }
 
-#[test]
-fn t1_f17_e2e_verify_ps1_parses_cleanly_and_declares_ccd1() {
+fn e2e_verify_ps1_with_ccd1_and_silent_audio() -> std::path::PathBuf {
     let ps1 = repo_root().join("scripts").join("e2e_v2_verify.ps1");
     assert!(ps1.is_file(), "missing {}", ps1.display());
     let text = fs::read_to_string(&ps1).unwrap();
@@ -2344,6 +2430,21 @@ fn t1_f17_e2e_verify_ps1_parses_cleanly_and_declares_ccd1() {
         text.contains("PURLOOM_AUDIO"),
         "script must enforce PURLOOM_AUDIO=null"
     );
+    ps1
+}
+
+#[test]
+fn t1_f17_e2e_verify_ps1_pins_ccd1_and_silent_audio() {
+    e2e_verify_ps1_with_ccd1_and_silent_audio();
+}
+
+#[test]
+#[cfg_attr(
+    not(windows),
+    ignore = "needs Windows PowerShell (the `powershell` command); runs by default on Windows"
+)]
+fn t1_f17_e2e_verify_ps1_parses_cleanly_and_declares_ccd1() {
+    let ps1 = e2e_verify_ps1_with_ccd1_and_silent_audio();
 
     // Parse PowerShell AST cleanly without executing nested cargo test
     let cmd = format!(

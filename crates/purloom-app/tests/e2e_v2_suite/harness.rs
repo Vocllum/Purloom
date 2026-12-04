@@ -12,14 +12,14 @@ use purloom_app::studio::Services;
 use purloom_app::{QueuedV2Dialogs, V2FrameStep, V2HeadlessApp};
 use purloom_audio_io::{encode_wav, Dither, OutputFormat};
 use purloom_features::{
-    arranger, comping, device_dock, footer, inspector, peek, piano_roll, sidebar, topbar,
-    StudioViewModel, V2Action, V2Workbench, ViewMode,
+    actions_menu, arranger, comping, device_dock, footer, inspector, peek, piano_roll,
+    selection_bar, sidebar, topbar, ClipKindVm, StudioViewModel, V2Action, V2Workbench, ViewMode,
 };
 use purloom_gfx::{Color, Command as GfxCommand, FrameScene, Point, Rect};
 use purloom_ui_core::{
     place_popover, type_scale, CursorIcon, HitRegion, HitStack, InputEvent, InputState, Key,
     Modifiers, Palette, PointerButton, Sense, Side, TextAlign, TextEngine, ThemeCraft, WidgetId,
-    Workspace, ZLayer,
+    Workspace, WorkspaceMsg, ZLayer,
 };
 use purloom_widgets::PaintCtx;
 
@@ -304,6 +304,22 @@ impl SilentE2eApp {
     pub fn new() -> Self {
         ensure_silent_audio_env();
         let app = V2HeadlessApp::new_starter(null_services()).expect("new_starter");
+        let mut s = Self {
+            app,
+            width: DEFAULT_W,
+            height: DEFAULT_H,
+            scale: DEFAULT_SCALE,
+            time_s: 0.0,
+            _owned_dir: None,
+        };
+        s.app.controller_mut().studio_mut().wait_waveforms();
+        s.tick();
+        s
+    }
+
+    pub fn new_without_playback() -> Self {
+        ensure_silent_audio_env();
+        let app = V2HeadlessApp::new_starter(Services::headless()).expect("new_starter");
         let mut s = Self {
             app,
             width: DEFAULT_W,
@@ -903,6 +919,239 @@ pub fn body_commands_signature(frame: &FrameScene, body: Rect, scale: f32) -> Ve
         .collect()
 }
 
+pub fn click_arrange_actions_tile(app: &mut SilentE2eApp, action_id: &str) {
+    let tile = actions_menu::ACTION_TILES
+        .iter()
+        .position(|t| t.id == action_id)
+        .unwrap_or_else(|| panic!("no Actions menu tile '{action_id}'"));
+    app.workbench_mut().actions_menu_open = true;
+    app.workbench_mut().actions_menu_zone = actions_menu::ActionsMenuZone::Arrange;
+    app.tick();
+    app.click_widget(actions_menu::ID_ACTION_TILE_BASE.child(tile as u64));
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum BarSelection {
+    AudioClip,
+    MidiClip,
+    MultiClip,
+    Range,
+}
+
+const BAR_AUDIO_CLIP: [(&str, WidgetId); 8] = [
+    ("采样", selection_bar::ID_SELBAR_OPEN_EDITOR),
+    ("分割", arranger::ID_SPLIT),
+    ("复制", arranger::ID_DUP),
+    ("反转", selection_bar::ID_SELBAR_REVERSE),
+    ("归一", selection_bar::ID_SELBAR_NORMALIZE),
+    ("并轨", arranger::ID_BOUNCE),
+    ("删除", arranger::ID_DEL_CLIP),
+    ("定制", selection_bar::ID_SELBAR_CUSTOMIZE),
+];
+const BAR_MIDI_CLIP: [(&str, WidgetId); 8] = [
+    ("编辑", selection_bar::ID_SELBAR_OPEN_EDITOR),
+    ("分割", arranger::ID_SPLIT),
+    ("复制", arranger::ID_DUP),
+    ("量化", arranger::ID_QUANTIZE),
+    ("+12", selection_bar::ID_SELBAR_OCTAVE_UP),
+    ("并轨", arranger::ID_BOUNCE),
+    ("删除", arranger::ID_DEL_CLIP),
+    ("定制", selection_bar::ID_SELBAR_CUSTOMIZE),
+];
+const BAR_MULTI_CLIP: [(&str, WidgetId); 7] = [
+    ("合并", arranger::ID_CONSOLIDATE),
+    ("复制", arranger::ID_DUP),
+    ("分割", arranger::ID_SPLIT),
+    ("量化", arranger::ID_QUANTIZE),
+    ("并轨", arranger::ID_BOUNCE),
+    ("删除", arranger::ID_DEL_CLIP),
+    ("定制", selection_bar::ID_SELBAR_CUSTOMIZE),
+];
+const BAR_RANGE: [(&str, WidgetId); 8] = [
+    ("循环", selection_bar::ID_SELBAR_LOOP_RANGE),
+    ("切分", arranger::ID_SPLIT),
+    ("合并", arranger::ID_CONSOLIDATE),
+    ("复制", arranger::ID_DUP),
+    ("量化", arranger::ID_QUANTIZE),
+    ("并轨", arranger::ID_BOUNCE),
+    ("删除", arranger::ID_DEL_CLIP),
+    ("定制", selection_bar::ID_SELBAR_CUSTOMIZE),
+];
+
+impl BarSelection {
+    pub const ALL: [Self; 4] = [
+        Self::AudioClip,
+        Self::MidiClip,
+        Self::MultiClip,
+        Self::Range,
+    ];
+
+    fn buttons(self) -> &'static [(&'static str, WidgetId)] {
+        match self {
+            Self::AudioClip => &BAR_AUDIO_CLIP,
+            Self::MidiClip => &BAR_MIDI_CLIP,
+            Self::MultiClip => &BAR_MULTI_CLIP,
+            Self::Range => &BAR_RANGE,
+        }
+    }
+}
+
+pub fn select_for_selection_bar(app: &mut SilentE2eApp, selection: BarSelection) {
+    let consolidate_pinned = app
+        .workbench()
+        .workspace
+        .pinned_actions
+        .iter()
+        .any(|a| a == "consolidate");
+    if !consolidate_pinned {
+        app.workbench_mut()
+            .workspace
+            .update(WorkspaceMsg::TogglePinnedAction("consolidate".to_owned()));
+    }
+    app.workbench_mut().arranger_range = None;
+    let first_clip = |app: &SilentE2eApp, kind: ClipKindVm| {
+        app.vm()
+            .clips
+            .iter()
+            .find(|c| c.kind == kind)
+            .map(|c| (c.id, c.track_id))
+            .expect("starter project has audio and MIDI clips")
+    };
+    let audio = first_clip(app, ClipKindVm::Audio);
+    let midi = first_clip(app, ClipKindVm::Midi);
+    match selection {
+        BarSelection::AudioClip => {
+            app.click_widget(arranger::ID_CLIP_BASE.child(audio.0));
+        }
+        BarSelection::MidiClip => {
+            app.click_widget(arranger::ID_CLIP_BASE.child(midi.0));
+        }
+        BarSelection::MultiClip => {
+            let vm = &mut app.workbench_mut().vm;
+            vm.selected_clip_id = midi.0;
+            vm.selected_clip_ids = vec![midi.0, audio.0];
+        }
+        BarSelection::Range => {
+            app.workbench_mut().arranger_range = Some((midi.1, 0.0, 3840.0));
+        }
+    }
+    app.tick();
+}
+
+fn painted_label_masks(cmds: &[GfxCommand], rect: Rect, scale: f32) -> Vec<(u32, u32)> {
+    let zone = rect.inflate(2.0);
+    let mut masks: Vec<(i32, u32, u32)> = cmds
+        .iter()
+        .filter_map(|c| match c {
+            GfxCommand::Mask { x, y, mask, .. }
+                if zone.contains(Point::new(*x as f32 / scale, *y as f32 / scale)) =>
+            {
+                Some((*x, mask.width(), mask.height()))
+            }
+            _ => None,
+        })
+        .collect();
+    masks.sort_by_key(|m| m.0);
+    masks.into_iter().map(|(_, w, h)| (w, h)).collect()
+}
+
+fn selection_bar_cut_off_labels(app: &SilentE2eApp) -> Vec<String> {
+    let r = app.shell_regions();
+    let arr_l = arranger::layout_arranger(r.center, app.vm());
+    let Some(bar) = selection_bar::layout_selection_bar_with_pins(
+        &arr_l,
+        app.vm(),
+        app.workbench().arranger_range,
+        Some(&app.workbench().workspace.pinned_actions),
+    ) else {
+        return vec!["no selection bar".to_owned()];
+    };
+    let theme = app.workbench().workspace.theme;
+    let craft = ThemeCraft::for_theme(theme);
+    let mut te = cjk_text_engine();
+    te.set_scale(app.scale);
+    let mut painted = Vec::new();
+    {
+        let mut ctx = PaintCtx::new(theme, &craft, &mut te, &mut painted);
+        selection_bar::paint_selection_bar(&mut ctx, &bar, &InputState::default(), false);
+    }
+    let mut cut_off = Vec::new();
+    for b in bar
+        .buttons
+        .iter()
+        .filter(|b| b.id != selection_bar::ID_SELBAR_CUSTOMIZE)
+    {
+        let drawn = painted_label_masks(&painted, b.rect, app.scale);
+        if drawn.is_empty() {
+            continue;
+        }
+        let mut whole = Vec::new();
+        te.draw_label(
+            b.label,
+            &type_scale::LABEL_12,
+            Rect::new(0.0, 0.0, 400.0, b.rect.height),
+            TextAlign::Start,
+            Color::rgb(255, 255, 255),
+            &mut whole,
+        );
+        let whole =
+            painted_label_masks(&whole, Rect::new(0.0, 0.0, 400.0, b.rect.height), app.scale);
+        let same_glyphs = drawn.len() == whole.len()
+            && drawn
+                .iter()
+                .zip(&whole)
+                .all(|(a, b)| a.0.abs_diff(b.0) <= 1 && a.1.abs_diff(b.1) <= 1);
+        if !same_glyphs {
+            cut_off.push(format!("'{}' in its {}px button", b.label, b.rect.width));
+        }
+    }
+    cut_off
+}
+
+pub fn selection_bar_problems(app: &mut SilentE2eApp, selection: BarSelection) -> Vec<String> {
+    select_for_selection_bar(app, selection);
+    let center = app.shell_regions().center;
+    let mut problems = Vec::new();
+    let mut placed = Vec::new();
+    for &(label, id) in selection.buttons() {
+        let Some(rect) = app.hit_rect(id) else {
+            problems.push(format!("'{label}' button is missing"));
+            continue;
+        };
+        if rect.x < center.x
+            || rect.right() > center.right()
+            || rect.y < center.y
+            || rect.bottom() > center.bottom()
+        {
+            problems.push(format!("'{label}' {rect:?} leaves the arranger {center:?}"));
+        }
+        if rect.width < 22.0 - 0.01 || rect.height < 22.0 - 0.01 {
+            problems.push(format!("'{label}' is only {}x{}", rect.width, rect.height));
+        }
+        placed.push((label, rect));
+    }
+    placed.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    for pair in placed.windows(2) {
+        if pair[0].1.right() > pair[1].1.x + 0.01 {
+            problems.push(format!("'{}' overlaps '{}'", pair[0].0, pair[1].0));
+        }
+    }
+    problems.extend(
+        selection_bar_cut_off_labels(app)
+            .into_iter()
+            .map(|l| format!("label {l} is cut off")),
+    );
+    problems
+}
+
+pub fn assert_selection_bar_complete(app: &mut SilentE2eApp, selection: BarSelection, at: &str) {
+    let problems = selection_bar_problems(app, selection);
+    assert!(
+        problems.is_empty(),
+        "{at}: the {selection:?} selection bar has problems: {problems:#?}"
+    );
+}
+
 pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
     app.workbench_mut().vm.key_signature.clear();
     let step = app.tick();
@@ -913,8 +1162,9 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
 
     let mut te = TextEngine::bundled_only();
     te.set_scale(app.scale);
-    let w_clean = te.measure("4/4", &type_scale::MONO_10_5).0;
-    let w_space = te.measure("4/4 ", &type_scale::MONO_10_5).0;
+    let sub_style = type_scale::MONO_10_5.with_size(9.5);
+    let w_clean = te.measure("4/4", &sub_style).0;
+    let w_space = te.measure("4/4 ", &sub_style).0;
     assert!(
         w_space > w_clean,
         "expected '4/4 ' ({w_space}) > '4/4' ({w_clean})"
@@ -941,7 +1191,7 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
 
     let bot = Rect::new(
         top_l.bpm_field.x + 6.0,
-        top_l.bpm_field.y + 16.0,
+        top_l.bpm_field.y + 18.0,
         (top_l.bpm_field.width - 12.0).max(0.0),
         12.0,
     );
@@ -966,7 +1216,7 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
     let mut ref_start_cmds = Vec::new();
     te.draw_label(
         "4/4",
-        &type_scale::MONO_10_5,
+        &sub_style,
         bot,
         TextAlign::Start,
         Color::rgb(255, 255, 255),
@@ -977,7 +1227,7 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
     let mut ref_center_cmds = Vec::new();
     te.draw_label(
         "4/4",
-        &type_scale::MONO_10_5,
+        &sub_style,
         bot,
         TextAlign::Center,
         Color::rgb(255, 255, 255),
