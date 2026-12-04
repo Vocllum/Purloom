@@ -1,12 +1,13 @@
+mod alloc_common;
 mod common;
 mod host_common;
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
+use alloc_common::{heap_events, heap_events_during};
 use host_common::{pump_on, Callback, Run, SimDriver};
 use purloom_audio_io::Pcm;
 use purloom_devices::StereoEffect;
@@ -14,94 +15,6 @@ use purloom_engine::{
     bus_target, Clock, DeviceFormat, DeviceSample, Engine, HostState, ManualClock, MonotonicClock,
     PlanBus, Pump, PumpConfig, RenderPlan, Telemetry,
 };
-
-struct CountingAllocator;
-
-#[cfg(windows)]
-extern "system" {
-    fn GetCurrentThreadId() -> u32;
-}
-
-#[inline]
-fn current_tid() -> u32 {
-    #[cfg(windows)]
-    {
-        // SAFETY: Win32 GetCurrentThreadId reads the TEB directly with zero allocations or TLS init.
-        unsafe { GetCurrentThreadId() }
-    }
-    #[cfg(not(windows))]
-    {
-        1
-    }
-}
-
-const MAX_TRACKED_THREADS: usize = 512;
-static THREAD_TIDS: [std::sync::atomic::AtomicU32; MAX_TRACKED_THREADS] =
-    [const { std::sync::atomic::AtomicU32::new(0) }; MAX_TRACKED_THREADS];
-static THREAD_COUNTS: [std::sync::atomic::AtomicUsize; MAX_TRACKED_THREADS] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; MAX_TRACKED_THREADS];
-
-#[inline]
-fn thread_slot() -> Option<&'static std::sync::atomic::AtomicUsize> {
-    let tid = current_tid();
-    let start = (tid as usize).wrapping_mul(2_654_435_761) & (MAX_TRACKED_THREADS - 1);
-    for step in 0..MAX_TRACKED_THREADS {
-        let idx = (start + step) & (MAX_TRACKED_THREADS - 1);
-        let owner = THREAD_TIDS[idx].load(std::sync::atomic::Ordering::Relaxed);
-        if owner == tid {
-            return Some(&THREAD_COUNTS[idx]);
-        }
-        if owner == 0
-            && THREAD_TIDS[idx]
-                .compare_exchange(
-                    0,
-                    tid,
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                )
-                .is_ok()
-        {
-            return Some(&THREAD_COUNTS[idx]);
-        }
-    }
-    None
-}
-
-#[inline]
-fn record_heap_event() {
-    if let Some(slot) = thread_slot() {
-        slot.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-#[inline]
-fn heap_events() -> usize {
-    thread_slot().map_or(0, |slot| slot.load(std::sync::atomic::Ordering::Relaxed))
-}
-
-// SAFETY: allocation and deallocation forward unchanged to System after counting the call.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_heap_event();
-        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract, which `System` shares.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        record_heap_event();
-        // SAFETY: every pointer this allocator hands out comes from `System` with this layout.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-fn heap_events_during(work: impl FnOnce()) -> usize {
-    let before = heap_events();
-    work();
-    heap_events() - before
-}
 
 struct Shared {
     a: Arc<Pcm>,
