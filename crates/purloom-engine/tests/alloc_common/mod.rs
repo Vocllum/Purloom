@@ -1,12 +1,3 @@
-//! The counting allocator behind the real-time tests of the engine.
-//!
-//! A test file that declares `mod alloc_common;` installs the allocator for its whole binary.
-//! Every thread has its own count, so `heap_events()` read on the thread under test sees only what
-//! that thread allocated or freed. The test thread, a simulated driver thread and the threads of
-//! other tests that run in parallel never add to each other's count.
-//!
-//! The two tests at the end stay in the module on purpose. Every binary that installs the
-//! allocator runs them, so a binary whose guard stopped counting, or counted other threads, fails.
 #![allow(dead_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -30,8 +21,7 @@ mod counter {
 
     thread_local! {
         // A const-initialised cell without a destructor needs no lazy setup, so reaching it
-        // from inside the allocator never allocates. The dsp, devices, core and app tests count
-        // the same way outside Windows.
+        // from inside the allocator never allocates.
         static EVENTS: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -44,9 +34,8 @@ mod counter {
     }
 }
 
-/// On Windows the slot of a thread is found by its Win32 thread id, as it was before the guard
-/// became shared: `std::thread_local!` allocates on first use on x86_64-pc-windows-gnu, which
-/// would recurse into the allocator.
+// On x86_64-pc-windows-gnu the first `std::thread_local!` access on a thread allocates, which
+// would recurse into the allocator, so this counter does not use it.
 #[cfg(windows)]
 mod counter {
     extern "system" {
@@ -131,8 +120,8 @@ fn the_allocation_guard_counts_what_the_measured_thread_allocates() {
     });
     let events = measured.join().unwrap();
     assert!(
-        events >= 1,
-        "the guard did not see an allocation made on the measured thread"
+        events >= 2,
+        "the guard missed the allocation or the free made on the measured thread: {events}"
     );
 }
 
