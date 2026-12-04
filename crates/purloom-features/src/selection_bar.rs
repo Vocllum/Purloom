@@ -21,6 +21,9 @@ pub const ID_SELBAR_NORMALIZE: WidgetId = WidgetId::named("selbar.normalize");
 pub const ID_SELBAR_OCTAVE_UP: WidgetId = WidgetId::named("selbar.octave_up");
 pub const ID_SELBAR_CUSTOMIZE: WidgetId = WidgetId::named("selbar.customize");
 
+const CUSTOMIZE_W: f32 = 24.0;
+const MIN_BUTTON_W: f32 = 22.0;
+
 #[derive(Clone, Copy, Debug)]
 pub struct SelectionBarButton {
     pub id: WidgetId,
@@ -169,13 +172,25 @@ pub fn layout_selection_bar_with_pins(
         + 10.0;
     let inline_right = arr.follow_btn.x - 8.0;
     let inline_avail = inline_right - inline_left;
-    let inline_in_toolbar = inline_avail >= 240.0;
 
     let pad_x = 5.0;
     let gap = 3.0;
     let bh = 22.0;
     let bar_h = 28.0;
     let badge_w = 36.0;
+    let chrome_w = pad_x * 2.0 + badge_w + 6.0 + gap * specs.len().saturating_sub(1) as f32;
+    let min_total_w = chrome_w
+        + specs
+            .iter()
+            .map(|&(id, _, _)| {
+                if id == ID_SELBAR_CUSTOMIZE {
+                    CUSTOMIZE_W
+                } else {
+                    MIN_BUTTON_W
+                }
+            })
+            .sum::<f32>();
+    let inline_in_toolbar = inline_avail >= 240.0 && inline_avail >= min_total_w;
     let max_bar_w = if inline_in_toolbar {
         inline_avail
     } else {
@@ -184,7 +199,7 @@ pub fn layout_selection_bar_with_pins(
 
     let est_w = |id: WidgetId, lbl: &str, with_icon: bool| -> f32 {
         if id == ID_SELBAR_CUSTOMIZE {
-            return 24.0;
+            return CUSTOMIZE_W;
         }
         let tw: f32 = lbl
             .chars()
@@ -217,13 +232,18 @@ pub fn layout_selection_bar_with_pins(
         + widths.iter().sum::<f32>()
         + gap * widths.len().saturating_sub(1) as f32;
     if total_w > max_bar_w {
-        let avail =
-            (max_bar_w - pad_x * 2.0 - badge_w - 6.0 - gap * widths.len().saturating_sub(1) as f32)
-                .max(40.0);
-        let raw_sum: f32 = widths.iter().sum::<f32>().max(1.0);
-        let scale = avail / raw_sum;
-        for w in &mut widths {
-            *w = (*w * scale).max(22.0);
+        let flex: Vec<usize> = specs
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(id, _, _))| id != ID_SELBAR_CUSTOMIZE)
+            .map(|(i, _)| i)
+            .collect();
+        let flex_avail = max_bar_w - chrome_w - CUSTOMIZE_W;
+        let est_sum: f32 = flex.iter().map(|&i| widths[i]).sum();
+        let min_sum = MIN_BUTTON_W * flex.len() as f32;
+        let squeeze = ((flex_avail - min_sum) / (est_sum - min_sum).max(1.0)).clamp(0.0, 1.0);
+        for i in flex {
+            widths[i] = MIN_BUTTON_W + (widths[i] - MIN_BUTTON_W) * squeeze;
         }
         total_w = max_bar_w;
     }
