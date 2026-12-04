@@ -14,10 +14,10 @@ use purloom_ui_core::{
     WidgetId, Workspace, ZLayer,
 };
 use purloom_widgets::{
-    draw_clip, draw_float_glass, draw_icon, draw_knob, draw_pill_button, draw_search_field,
-    draw_seam, draw_select_chip, draw_sheet, draw_toggle_switch, draw_well, draw_well_crafted,
-    ClipContent, ClipSpec, FloatGlassOptions, Icon, KnobSpec, KnobStyle, MiniMidiNote, PaintCtx,
-    PillVariant, WidgetState,
+    draw_clip, draw_float_glass, draw_icon, draw_knob, draw_pill_button, draw_seam,
+    draw_search_field, draw_select_chip, draw_sheet, draw_toggle_switch, draw_well,
+    draw_well_crafted, ClipContent, ClipSpec, FloatGlassOptions, Icon, KnobSpec, KnobStyle,
+    MiniMidiNote, PaintCtx, PillVariant, WidgetState,
 };
 
 pub const OVL_SETTINGS_MODAL: OverlayId = OverlayId(1_000_020);
@@ -73,8 +73,7 @@ pub const ID_SETTINGS_REDUCE_TRANSPARENCY: WidgetId =
     WidgetId::named("settings.theme.reduce_transparency");
 
 // Extensions / CLAP tab
-pub const ID_SETTINGS_CLAP_DEFAULT_PATHS: WidgetId =
-    WidgetId::named("settings.clap.default_paths");
+pub const ID_SETTINGS_CLAP_DEFAULT_PATHS: WidgetId = WidgetId::named("settings.clap.default_paths");
 pub const ID_SETTINGS_CLAP_REMOVE_PATH_BASE: WidgetId =
     WidgetId::named("settings.clap.remove_path");
 pub const ID_SETTINGS_CLAP_RESCAN: WidgetId = WidgetId::named("settings.clap.rescan");
@@ -213,14 +212,22 @@ pub struct ShortcutEntryVm {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClapPluginStatusVm {
     Verified,
-    Ready { slot_id: u64, generation: u64 },
-    Bypassed { slot_id: u64, generation: u64 },
+    Ready {
+        slot_id: u64,
+        generation: u64,
+    },
+    Bypassed {
+        slot_id: u64,
+        generation: u64,
+    },
     Crashed {
         slot_id: u64,
         generation: u64,
         detail: String,
     },
-    Quarantined { reason: String },
+    Quarantined {
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -521,25 +528,27 @@ pub fn layout_settings_modal(
     state: &SettingsModalState,
     vm: &SettingsDialogVm,
 ) -> SettingsModalLayout {
-    let w = (win.width - 48.0).clamp(480.0, 1320.0).min(win.width.max(320.0));
-    let h = (win.height - 48.0).clamp(360.0, 840.0).min(win.height.max(240.0));
-    let rect = Rect::new(
-        win.center().x - w * 0.5,
-        win.center().y - h * 0.5,
-        w,
-        h,
-    );
+    let w = (win.width - 48.0)
+        .clamp(480.0, 1320.0)
+        .min(win.width.max(320.0));
+    let h = (win.height - 48.0)
+        .clamp(360.0, 840.0)
+        .min(win.height.max(240.0));
+    let rect = Rect::new(win.center().x - w * 0.5, win.center().y - h * 0.5, w, h);
     let pad = 16.0;
     let header = Rect::new(rect.x + pad, rect.y + 10.0, rect.width - pad * 2.0, 32.0);
     let close_btn = Rect::new(header.right() - 24.0, header.center().y - 12.0, 24.0, 24.0);
-    let footer = Rect::new(rect.x + pad, rect.bottom() - 42.0, rect.width - pad * 2.0, 30.0);
+    let footer = Rect::new(
+        rect.x + pad,
+        rect.bottom() - 42.0,
+        rect.width - pad * 2.0,
+        30.0,
+    );
     let done_btn = Rect::new(footer.right() - 88.0, footer.center().y - 13.0, 88.0, 26.0);
 
     let split_top = header.bottom() + 14.0;
     let split_h = (footer.y - split_top - 10.0).max(80.0);
-    let nav_w = 216.0_f32
-        .min((rect.width - pad * 3.0) * 0.28)
-        .max(148.0);
+    let nav_w = 216.0_f32.min((rect.width - pad * 3.0) * 0.28).max(148.0);
     let nav_rail = Rect::new(rect.x + pad, split_top, nav_w, split_h);
 
     let mut tab_rects = [Rect::ZERO; 5];
@@ -565,7 +574,12 @@ pub fn layout_settings_modal(
         if g_idx > 0 {
             ny += 10.0;
         }
-        let heading_rect = Rect::new(nav_rail.x + nav_pad + 4.0, ny, (item_w - 4.0).max(40.0), 16.0);
+        let heading_rect = Rect::new(
+            nav_rail.x + nav_pad + 4.0,
+            ny,
+            (item_w - 4.0).max(40.0),
+            16.0,
+        );
         ny += 18.0;
         let mut items = Vec::with_capacity(tabs.len());
         for &(tab_idx, tab) in *tabs {
@@ -673,8 +687,7 @@ pub fn layout_settings_modal(
                 Rect::new(body.x, c2.bottom() + gap, col_w, bot_h)
             };
             if c3.bottom() <= body.bottom() + 2.0 {
-                out.clip_fades_toggle =
-                    Some(Rect::new(c3.right() - 50.0, c3.y + 14.0, 38.0, 22.0));
+                out.clip_fades_toggle = Some(Rect::new(c3.right() - 50.0, c3.y + 14.0, 38.0, 22.0));
             }
         }
         SettingsTab::Audio => {
@@ -732,7 +745,12 @@ pub fn layout_settings_modal(
                     let step_w = 26.0;
                     let mute_w = 62.0;
                     out.met_vol_down = Some(Rect::new(body.x + 12.0, ctrl_y, step_w, 26.0));
-                    out.met_mute = Some(Rect::new(body.x + col_w - 12.0 - mute_w, ctrl_y, mute_w, 26.0));
+                    out.met_mute = Some(Rect::new(
+                        body.x + col_w - 12.0 - mute_w,
+                        ctrl_y,
+                        mute_w,
+                        26.0,
+                    ));
                     out.met_vol_up = Some(Rect::new(
                         body.x + col_w - 12.0 - mute_w - 8.0 - step_w,
                         ctrl_y,
@@ -763,9 +781,19 @@ pub fn layout_settings_modal(
             } else {
                 let row_h = 38.0;
                 let right_w = 220.0_f32.min(body.width * 0.48);
-                out.driver_chip = Some(Rect::new(body.right() - right_w - 10.0, y + 6.0, right_w, 26.0));
+                out.driver_chip = Some(Rect::new(
+                    body.right() - right_w - 10.0,
+                    y + 6.0,
+                    right_w,
+                    26.0,
+                ));
                 y += row_h + 6.0;
-                out.device_chip = Some(Rect::new(body.right() - right_w - 10.0, y + 6.0, right_w, 26.0));
+                out.device_chip = Some(Rect::new(
+                    body.right() - right_w - 10.0,
+                    y + 6.0,
+                    right_w,
+                    26.0,
+                ));
                 y += row_h + 6.0;
 
                 let sr_count = SETTINGS_SAMPLE_RATES.len() as f32;
@@ -773,17 +801,20 @@ pub fn layout_settings_modal(
                 let sr_total_w = sr_btn_w * sr_count + (sr_count - 1.0) * 6.0;
                 let mut sx = body.right() - 10.0 - sr_total_w;
                 for &sr in SETTINGS_SAMPLE_RATES {
-                    out.sr_buttons.push((sr, Rect::new(sx, y + 6.0, sr_btn_w, 26.0)));
+                    out.sr_buttons
+                        .push((sr, Rect::new(sx, y + 6.0, sr_btn_w, 26.0)));
                     sx += sr_btn_w + 6.0;
                 }
                 y += row_h + 6.0;
 
                 let buf_count = SETTINGS_BUFFER_SIZES.len() as f32;
-                let buf_btn_w = ((right_w.max(250.0) - (buf_count - 1.0) * 5.0) / buf_count).max(42.0);
+                let buf_btn_w =
+                    ((right_w.max(250.0) - (buf_count - 1.0) * 5.0) / buf_count).max(42.0);
                 let buf_total_w = buf_btn_w * buf_count + (buf_count - 1.0) * 5.0;
                 let mut bx = body.right() - 10.0 - buf_total_w;
                 for &buf in SETTINGS_BUFFER_SIZES {
-                    out.buf_buttons.push((buf, Rect::new(bx, y + 6.0, buf_btn_w, 26.0)));
+                    out.buf_buttons
+                        .push((buf, Rect::new(bx, y + 6.0, buf_btn_w, 26.0)));
                     bx += buf_btn_w + 5.0;
                 }
                 y += row_h + 6.0;
@@ -828,7 +859,8 @@ pub fn layout_settings_modal(
                     14.0,
                 ));
             }
-            out.shortcut_reset_all = Some(Rect::new(body.right() - 100.0, body.y + 1.0, 100.0, 26.0));
+            out.shortcut_reset_all =
+                Some(Rect::new(body.right() - 100.0, body.y + 1.0, 100.0, 26.0));
 
             let scope_y = search_r.bottom() + 8.0;
             let scope_gap = 5.0;
@@ -922,12 +954,16 @@ pub fn layout_settings_modal(
             let row_h = if compact_h { 34.0 } else { 48.0 };
             let row_gap = if compact_h { 5.0 } else { 8.0 };
             let extra_rows = if compact_w { 3.0 } else { 2.0 };
-            let deck_h = deck_heading_h + craft_h + row_gap + extra_rows * row_h + (extra_rows - 1.0) * row_gap;
-            let grid_avail_h = (body.bottom() - deck_h - grid_to_deck_gap - grid_top)
-                .max(rows as f32 * 48.0);
+            let deck_h = deck_heading_h
+                + craft_h
+                + row_gap
+                + extra_rows * row_h
+                + (extra_rows - 1.0) * row_gap;
+            let grid_avail_h =
+                (body.bottom() - deck_h - grid_to_deck_gap - grid_top).max(rows as f32 * 48.0);
             let card_w = ((body.width - gap_x * (cols as f32 - 1.0)) / cols as f32).max(120.0);
-            let card_h = ((grid_avail_h - gap_y * (rows as f32 - 1.0)) / rows as f32)
-                .clamp(48.0, 152.0);
+            let card_h =
+                ((grid_avail_h - gap_y * (rows as f32 - 1.0)) / rows as f32).clamp(48.0, 152.0);
 
             for (i, kind) in card_kinds.into_iter().enumerate() {
                 let col = i % cols;
@@ -953,7 +989,10 @@ pub fn layout_settings_modal(
                 let mut craft_rev = Vec::with_capacity(5);
                 for ((craft_opt, _), &cw) in CRAFT_OPTIONS.iter().zip(craft_widths.iter()).rev() {
                     cx -= cw;
-                    craft_rev.push((*craft_opt, Rect::new(cx, y + (craft_h - 26.0) * 0.5, cw, 26.0)));
+                    craft_rev.push((
+                        *craft_opt,
+                        Rect::new(cx, y + (craft_h - 26.0) * 0.5, cw, 26.0),
+                    ));
                     cx -= craft_gap;
                 }
                 craft_rev.reverse();
@@ -964,7 +1003,8 @@ pub fn layout_settings_modal(
                 let cw = ((body.width - craft_gap * (n - 1.0)) / n).max(80.0);
                 let mut cx = body.x;
                 for &(craft_opt, _) in &CRAFT_OPTIONS {
-                    out.craft_buttons.push((craft_opt, Rect::new(cx, y, cw, craft_h)));
+                    out.craft_buttons
+                        .push((craft_opt, Rect::new(cx, y, cw, craft_h)));
                     cx += cw + craft_gap;
                 }
             }
@@ -977,13 +1017,21 @@ pub fn layout_settings_modal(
             let import_w = 104.0;
 
             if compact_w {
-                let img_btn_r =
-                    Rect::new(body.right() - 10.0 - img_btn_w, y + btn_y_off, img_btn_w, 26.0);
+                let img_btn_r = Rect::new(
+                    body.right() - 10.0 - img_btn_w,
+                    y + btn_y_off,
+                    img_btn_w,
+                    26.0,
+                );
                 out.backdrop_image_btn = Some(img_btn_r);
 
                 let mut bx = img_btn_r.x - 8.0;
                 let mut preset_rev = Vec::with_capacity(4);
-                for (&kind, &pw) in BackdropPresetKind::ALL.iter().zip(preset_widths.iter()).rev() {
+                for (&kind, &pw) in BackdropPresetKind::ALL
+                    .iter()
+                    .zip(preset_widths.iter())
+                    .rev()
+                {
                     bx -= pw;
                     preset_rev.push((kind, Rect::new(bx, y + btn_y_off, pw, 26.0)));
                     bx -= preset_gap;
@@ -993,8 +1041,12 @@ pub fn layout_settings_modal(
                 y += row_h + row_gap;
 
                 if y + row_h <= body.bottom() + 2.0 {
-                    let create_r =
-                        Rect::new(body.right() - 10.0 - create_w, y + btn_y_off, create_w, 26.0);
+                    let create_r = Rect::new(
+                        body.right() - 10.0 - create_w,
+                        y + btn_y_off,
+                        create_w,
+                        26.0,
+                    );
                     let import_r =
                         Rect::new(create_r.x - 6.0 - import_w, y + btn_y_off, import_w, 26.0);
                     out.theme_create_btn = Some(create_r);
@@ -1014,11 +1066,19 @@ pub fn layout_settings_modal(
                         26.0,
                     ));
                     let rm_x = body.x + third_w + third_gap;
-                    out.reduced_motion_toggle =
-                        Some(Rect::new(rm_x + third_w - 48.0, y + toggle_y_off, 38.0, 22.0));
+                    out.reduced_motion_toggle = Some(Rect::new(
+                        rm_x + third_w - 48.0,
+                        y + toggle_y_off,
+                        38.0,
+                        22.0,
+                    ));
                     let rt_x = rm_x + third_w + third_gap;
-                    out.reduce_transparency_toggle =
-                        Some(Rect::new(rt_x + last_w - 48.0, y + toggle_y_off, 38.0, 22.0));
+                    out.reduce_transparency_toggle = Some(Rect::new(
+                        rt_x + last_w - 48.0,
+                        y + toggle_y_off,
+                        38.0,
+                        22.0,
+                    ));
                 }
             } else {
                 let split_gap = 10.0;
@@ -1036,7 +1096,11 @@ pub fn layout_settings_modal(
 
                 let mut bx = img_btn_r.x - 8.0;
                 let mut preset_rev = Vec::with_capacity(4);
-                for (&kind, &pw) in BackdropPresetKind::ALL.iter().zip(preset_widths.iter()).rev() {
+                for (&kind, &pw) in BackdropPresetKind::ALL
+                    .iter()
+                    .zip(preset_widths.iter())
+                    .rev()
+                {
                     bx -= pw;
                     preset_rev.push((kind, Rect::new(bx, y + btn_y_off, pw, 26.0)));
                     bx -= preset_gap;
@@ -1044,8 +1108,12 @@ pub fn layout_settings_modal(
                 preset_rev.reverse();
                 out.backdrop_presets = preset_rev;
 
-                out.ambient_chip =
-                    Some(Rect::new(right_x + right_w - 114.0, y + btn_y_off, 104.0, 26.0));
+                out.ambient_chip = Some(Rect::new(
+                    right_x + right_w - 114.0,
+                    y + btn_y_off,
+                    104.0,
+                    26.0,
+                ));
                 y += row_h + row_gap;
 
                 if y + row_h <= body.bottom() + 2.0 {
@@ -1080,10 +1148,8 @@ pub fn layout_settings_modal(
         SettingsTab::Extensions => {
             let mut y = body.y;
             let hero_h = 66.0;
-            out.clap_default_paths_toggle =
-                Some(Rect::new(body.x + 12.0, y + 36.0, 220.0, 22.0));
-            out.clap_rescan_btn =
-                Some(Rect::new(body.right() - 166.0, y + 20.0, 154.0, 26.0));
+            out.clap_default_paths_toggle = Some(Rect::new(body.x + 12.0, y + 36.0, 220.0, 22.0));
+            out.clap_rescan_btn = Some(Rect::new(body.right() - 166.0, y + 20.0, 154.0, 26.0));
             y += hero_h + 10.0;
 
             let path_h = 26.0;
@@ -1100,9 +1166,7 @@ pub fn layout_settings_modal(
             let card_h = 54.0;
             let row_gap = 8.0;
             let stride_y = card_h + row_gap;
-            let max_rows = ((body.bottom() - y + row_gap) / stride_y)
-                .floor()
-                .max(0.0) as usize;
+            let max_rows = ((body.bottom() - y + row_gap) / stride_y).floor().max(0.0) as usize;
             let max_items = max_rows * cols;
             let card_w = ((body.width - col_gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
             for (idx, plugin) in vm.clap_plugins.iter().take(max_items).enumerate() {
@@ -1146,7 +1210,8 @@ pub fn layout_settings_modal(
 
 pub fn sync_settings_overlay(overlays: &mut OverlayStack, layout: &SettingsModalLayout) {
     overlays.open(
-        OverlayEntry::new(OVL_SETTINGS_MODAL, ZLayer::Modal, layout.rect).dismiss(Dismiss::ESC_ONLY),
+        OverlayEntry::new(OVL_SETTINGS_MODAL, ZLayer::Modal, layout.rect)
+            .dismiss(Dismiss::ESC_ONLY),
     );
 }
 
@@ -1229,7 +1294,11 @@ pub fn register_settings_modal_hits(layout: &SettingsModalLayout, hits: &mut Hit
         add_btn(ID_SETTINGS_SHORTCUT_RESET_ALL, r, hits);
     }
     for &(scope_idx, r) in &layout.shortcut_scopes {
-        add_btn(ID_SETTINGS_SHORTCUT_SCOPE_BASE.child(scope_idx as u64), r, hits);
+        add_btn(
+            ID_SETTINGS_SHORTCUT_SCOPE_BASE.child(scope_idx as u64),
+            r,
+            hits,
+        );
     }
     for row in &layout.shortcut_rows {
         add_btn(
@@ -1286,7 +1355,9 @@ pub fn register_settings_modal_hits(layout: &SettingsModalLayout, hits: &mut Hit
     for row in &layout.clap_rows {
         if let Some(ar) = row.action_rect {
             let wid = match row.action_kind {
-                ClapRowAction::ReloadWorker(_) => ID_SETTINGS_CLAP_RELOAD_BASE.child(row.index as u64),
+                ClapRowAction::ReloadWorker(_) => {
+                    ID_SETTINGS_CLAP_RELOAD_BASE.child(row.index as u64)
+                }
                 ClapRowAction::Unquarantine(_) => {
                     ID_SETTINGS_CLAP_UNQUARANTINE_BASE.child(row.index as u64)
                 }
@@ -1321,7 +1392,9 @@ pub fn handle_settings_modal_click(
         return Some(SettingsUiAction::CycleAutosaveInterval);
     }
     if id == ID_SETTINGS_RECOVERY_TOGGLE {
-        return Some(SettingsUiAction::ToggleAutoRecovery(!vm.auto_recovery_enabled));
+        return Some(SettingsUiAction::ToggleAutoRecovery(
+            !vm.auto_recovery_enabled,
+        ));
     }
     if id == ID_SETTINGS_WELCOME_TOGGLE {
         return Some(SettingsUiAction::ToggleWelcomeOnStartup(
@@ -1391,7 +1464,9 @@ pub fn handle_settings_modal_click(
     for row in &layout.shortcut_rows {
         if id == ID_SETTINGS_SHORTCUT_REBIND_BASE.child(row.index as u64) {
             state.capturing_action_id = Some(row.action_id.clone());
-            return Some(SettingsUiAction::BeginShortcutCapture(row.action_id.clone()));
+            return Some(SettingsUiAction::BeginShortcutCapture(
+                row.action_id.clone(),
+            ));
         }
         if id == ID_SETTINGS_SHORTCUT_RESET_BASE.child(row.index as u64) {
             if state.capturing_action_id.as_deref() == Some(row.action_id.as_str()) {
@@ -1552,12 +1627,7 @@ pub fn paint_settings_modal(
     draw_float_glass(layout.rect, card_opts, pal, ctx.craft, ctx.cmds);
 
     // Header
-    let gear_r = Rect::new(
-        layout.header.x,
-        layout.header.center().y - 7.0,
-        14.0,
-        14.0,
-    );
+    let gear_r = Rect::new(layout.header.x, layout.header.center().y - 7.0, 14.0, 14.0);
     draw_icon(Icon::Gear, gear_r, pal.sub, ctx.cmds);
     ctx.text.draw_label(
         "Preferences & Settings",
@@ -1708,7 +1778,9 @@ pub fn paint_settings_modal(
             42.0,
         );
         draw_well(info_r, radius::CONTROL, Some(pal.sheet), pal, ctx.cmds);
-        let craft_lbl = match ws.craft_override.unwrap_or_else(|| ws.active_craft().control_craft)
+        let craft_lbl = match ws
+            .craft_override
+            .unwrap_or_else(|| ws.active_craft().control_craft)
         {
             ControlCraft::Glaze => "Glaze",
             ControlCraft::Letterpress => "Letterpress",
@@ -1718,7 +1790,12 @@ pub fn paint_settings_modal(
         ctx.text.draw_label(
             ws.active_theme_name(),
             &type_scale::LABEL_12,
-            Rect::new(info_r.x + 8.0, info_r.y + 4.0, (info_r.width - 16.0).max(20.0), 16.0),
+            Rect::new(
+                info_r.x + 8.0,
+                info_r.y + 4.0,
+                (info_r.width - 16.0).max(20.0),
+                16.0,
+            ),
             TextAlign::Start,
             pal.ink,
             ctx.cmds,
@@ -1727,7 +1804,12 @@ pub fn paint_settings_modal(
         ctx.text.draw_label(
             &sub_lbl,
             &type_scale::CAPTION_10,
-            Rect::new(info_r.x + 8.0, info_r.y + 21.0, (info_r.width - 16.0).max(20.0), 14.0),
+            Rect::new(
+                info_r.x + 8.0,
+                info_r.y + 21.0,
+                (info_r.width - 16.0).max(20.0),
+                14.0,
+            ),
             TextAlign::Start,
             pal.muted,
             ctx.cmds,
@@ -1818,7 +1900,13 @@ fn paint_setting_row_frame(ctx: &mut PaintCtx<'_>, rect: Rect) {
     draw_arc_bento_card(ctx, rect, false);
 }
 
-fn paint_row_labels(ctx: &mut PaintCtx<'_>, row: Rect, title: &str, subtitle: &str, right_limit: f32) {
+fn paint_row_labels(
+    ctx: &mut PaintCtx<'_>,
+    row: Rect,
+    title: &str,
+    subtitle: &str,
+    right_limit: f32,
+) {
     let pal = ctx.palette;
     let w = (right_limit - row.x - 18.0).max(40.0);
     let (title_y, title_h, sub_y, sub_h) = if row.height < 40.0 {
@@ -1864,7 +1952,12 @@ fn paint_general_tab(
         ctx.text.draw_label(
             "自动保存与恢复检查点",
             &type_scale::LABEL_13.with_weight(600),
-            Rect::new(c0.x + 14.0, c0.y + 12.0, (tr.x - c0.x - 22.0).max(40.0), 18.0),
+            Rect::new(
+                c0.x + 14.0,
+                c0.y + 12.0,
+                (tr.x - c0.x - 22.0).max(40.0),
+                18.0,
+            ),
             TextAlign::Start,
             pal.ink,
             ctx.cmds,
@@ -1872,7 +1965,12 @@ fn paint_general_tab(
         ctx.text.draw_label(
             "定时在 .purloom-recovery/ 原子写入快照",
             &type_scale::SMALL_10_5,
-            Rect::new(c0.x + 14.0, c0.y + 32.0, (tr.x - c0.x - 22.0).max(40.0), 16.0),
+            Rect::new(
+                c0.x + 14.0,
+                c0.y + 32.0,
+                (tr.x - c0.x - 22.0).max(40.0),
+                16.0,
+            ),
             TextAlign::Start,
             pal.muted,
             ctx.cmds,
@@ -1919,7 +2017,12 @@ fn paint_general_tab(
         ctx.text.draw_label(
             "启动崩溃恢复日志",
             &type_scale::LABEL_13.with_weight(600),
-            Rect::new(c1.x + 14.0, c1.y + 12.0, (tr.x - c1.x - 22.0).max(40.0), 18.0),
+            Rect::new(
+                c1.x + 14.0,
+                c1.y + 12.0,
+                (tr.x - c1.x - 22.0).max(40.0),
+                18.0,
+            ),
             TextAlign::Start,
             pal.ink,
             ctx.cmds,
@@ -1964,7 +2067,12 @@ fn paint_general_tab(
         ctx.text.draw_label(
             "启动时打开示例工作区",
             &type_scale::LABEL_13.with_weight(600),
-            Rect::new(c2.x + 14.0, c2.y + 12.0, (tr.x - c2.x - 22.0).max(40.0), 18.0),
+            Rect::new(
+                c2.x + 14.0,
+                c2.y + 12.0,
+                (tr.x - c2.x - 22.0).max(40.0),
+                18.0,
+            ),
             TextAlign::Start,
             pal.ink,
             ctx.cmds,
@@ -1996,12 +2104,20 @@ fn paint_general_tab(
         ctx.text.draw_label(
             "默认防爆音边缘淡化",
             &type_scale::LABEL_13.with_weight(600),
-            Rect::new(c3.x + 14.0, c3.y + 12.0, (tr.x - c3.x - 22.0).max(40.0), 18.0),
+            Rect::new(
+                c3.x + 14.0,
+                c3.y + 12.0,
+                (tr.x - c3.x - 22.0).max(40.0),
+                18.0,
+            ),
             TextAlign::Start,
             pal.ink,
             ctx.cmds,
         );
-        let sub = format!("新建或裁切音频片段自动加 {:.1} ms 微淡化", vm.default_fade_ms);
+        let sub = format!(
+            "新建或裁切音频片段自动加 {:.1} ms 微淡化",
+            vm.default_fade_ms
+        );
         ctx.text.draw_label(
             &sub,
             &type_scale::SMALL_10_5,
@@ -2244,7 +2360,11 @@ fn paint_audio_tab(
                 &type_scale::READOUT_11,
                 readout_r,
                 TextAlign::Center,
-                if vm.metronome_muted { pal.muted } else { pal.ink },
+                if vm.metronome_muted {
+                    pal.muted
+                } else {
+                    pal.ink
+                },
                 ctx.cmds,
             );
             draw_pill_button(
@@ -2258,10 +2378,15 @@ fn paint_audio_tab(
             draw_pill_button(
                 ctx,
                 mute,
-                Some(if vm.metronome_muted { "已静音" } else { "静音" }),
+                Some(if vm.metronome_muted {
+                    "已静音"
+                } else {
+                    "静音"
+                }),
                 None,
                 PillVariant::Tinted(pal.record),
-                WidgetState::from_input(ID_SETTINGS_METRONOME_MUTE, input).active(vm.metronome_muted),
+                WidgetState::from_input(ID_SETTINGS_METRONOME_MUTE, input)
+                    .active(vm.metronome_muted),
             );
         }
         if let (Some(routing), Some(count_in)) = (layout.met_routing, layout.count_in) {
@@ -2389,7 +2514,12 @@ fn paint_audio_tab(
                 PillVariant::Neutral,
                 WidgetState::from_input(ID_SETTINGS_METRONOME_VOL_DOWN, input),
             );
-            let readout_r = Rect::new(down.right() + 4.0, down.y, (up.x - down.right() - 8.0).max(32.0), down.height);
+            let readout_r = Rect::new(
+                down.right() + 4.0,
+                down.y,
+                (up.x - down.right() - 8.0).max(32.0),
+                down.height,
+            );
             draw_well(readout_r, radius::CONTROL, None, pal, ctx.cmds);
             let vol_lbl = if vm.metronome_muted {
                 "Muted".to_owned()
@@ -2401,7 +2531,11 @@ fn paint_audio_tab(
                 &type_scale::READOUT_11,
                 readout_r,
                 TextAlign::Center,
-                if vm.metronome_muted { pal.muted } else { pal.ink },
+                if vm.metronome_muted {
+                    pal.muted
+                } else {
+                    pal.ink
+                },
                 ctx.cmds,
             );
             draw_pill_button(
@@ -2418,7 +2552,8 @@ fn paint_audio_tab(
                 Some(if vm.metronome_muted { "Muted" } else { "Mute" }),
                 None,
                 PillVariant::Tinted(pal.record),
-                WidgetState::from_input(ID_SETTINGS_METRONOME_MUTE, input).active(vm.metronome_muted),
+                WidgetState::from_input(ID_SETTINGS_METRONOME_MUTE, input)
+                    .active(vm.metronome_muted),
             );
             y += row_h + 6.0;
         }
@@ -2492,8 +2627,11 @@ fn paint_shortcuts_tab(
             Some(lbl),
             None,
             PillVariant::Neutral,
-            WidgetState::from_input(ID_SETTINGS_SHORTCUT_SCOPE_BASE.child(scope_idx as u64), input)
-                .active(state.shortcut_scope == scope_idx),
+            WidgetState::from_input(
+                ID_SETTINGS_SHORTCUT_SCOPE_BASE.child(scope_idx as u64),
+                input,
+            )
+            .active(state.shortcut_scope == scope_idx),
         );
     }
 
@@ -2522,18 +2660,36 @@ fn paint_shortcuts_tab(
             ctx.text.draw_label(
                 &entry.label,
                 &type_scale::LABEL_12,
-                Rect::new(r_lay.row_rect.x + 12.0, r_lay.row_rect.y + 5.0, text_w, 16.0),
+                Rect::new(
+                    r_lay.row_rect.x + 12.0,
+                    r_lay.row_rect.y + 5.0,
+                    text_w,
+                    16.0,
+                ),
                 TextAlign::Start,
-                if entry.conflict.is_some() { pal.record } else { pal.ink },
+                if entry.conflict.is_some() {
+                    pal.record
+                } else {
+                    pal.ink
+                },
                 ctx.cmds,
             );
             let sub = entry.conflict.as_deref().unwrap_or(entry.scope.as_str());
             ctx.text.draw_label(
                 sub,
                 &type_scale::CAPTION_10,
-                Rect::new(r_lay.row_rect.x + 12.0, r_lay.row_rect.y + 22.0, text_w, 14.0),
+                Rect::new(
+                    r_lay.row_rect.x + 12.0,
+                    r_lay.row_rect.y + 22.0,
+                    text_w,
+                    14.0,
+                ),
                 TextAlign::Start,
-                if entry.conflict.is_some() { pal.record } else { pal.muted },
+                if entry.conflict.is_some() {
+                    pal.record
+                } else {
+                    pal.muted
+                },
                 ctx.cmds,
             );
         } else {
@@ -2545,9 +2701,18 @@ fn paint_shortcuts_tab(
             ctx.text.draw_label(
                 &title,
                 &type_scale::BODY_12,
-                Rect::new(r_lay.row_rect.x + 10.0, r_lay.row_rect.y, text_w, r_lay.row_rect.height),
+                Rect::new(
+                    r_lay.row_rect.x + 10.0,
+                    r_lay.row_rect.y,
+                    text_w,
+                    r_lay.row_rect.height,
+                ),
                 TextAlign::Start,
-                if entry.conflict.is_some() { pal.record } else { pal.ink },
+                if entry.conflict.is_some() {
+                    pal.record
+                } else {
+                    pal.ink
+                },
                 ctx.cmds,
             );
         }
@@ -2613,7 +2778,11 @@ fn active_backdrop_preset(ws: &Workspace) -> Option<BackdropPresetKind> {
     if ws.custom_backdrop_image.is_some() {
         return None;
     }
-    match ws.custom_theme_pack.as_ref().and_then(|p| p.backdrop.as_ref()) {
+    match ws
+        .custom_theme_pack
+        .as_ref()
+        .and_then(|p| p.backdrop.as_ref())
+    {
         None => Some(BackdropPresetKind::Auto),
         Some(BackdropSpec::Solid) => Some(BackdropPresetKind::Solid),
         Some(BackdropSpec::Shader {
@@ -2763,7 +2932,12 @@ fn paint_theme_preview_card(ctx: &mut PaintCtx<'_>, cr: Rect, spec: &ThemePrevie
     let g = if compact_vp { 2.5 } else { 4.0 };
     let topbar_h = if compact_vp { 6.0 } else { 8.0 };
     let v_gap = if compact_vp { 2.0 } else { 3.0 };
-    let topbar_r = Rect::new(vp_rect.x + g, vp_rect.y + g, vp_rect.width - g * 2.0, topbar_h);
+    let topbar_r = Rect::new(
+        vp_rect.x + g,
+        vp_rect.y + g,
+        vp_rect.width - g * 2.0,
+        topbar_h,
+    );
     if theme_craft.topbar_needs_backing {
         ctx.cmds.push(Command::RoundedRect {
             rect: topbar_r,
@@ -2778,7 +2952,10 @@ fn paint_theme_preview_card(ctx: &mut PaintCtx<'_>, cr: Rect, spec: &ThemePrevie
         .enumerate()
     {
         ctx.cmds.push(Command::Circle {
-            center: Point::new(topbar_r.center().x - 8.0 + i as f32 * 8.0, topbar_r.center().y),
+            center: Point::new(
+                topbar_r.center().x - 8.0 + i as f32 * 8.0,
+                topbar_r.center().y,
+            ),
             radius: if compact_vp { 1.8 } else { 2.2 },
             color: dot_c,
         });
@@ -2788,14 +2965,45 @@ fn paint_theme_preview_card(ctx: &mut PaintCtx<'_>, cr: Rect, spec: &ThemePrevie
     let workspace_h = (vp_rect.bottom() - g - workspace_top).max(16.0);
     let insp_w = (vp_rect.width * 0.17).clamp(32.0, 52.0);
     let insp_r = Rect::new(vp_rect.x + g, workspace_top, insp_w, workspace_h);
-    draw_sheet(insp_r, 4.0, Some(theme_pal.sheet), theme_pal, theme_craft, ctx.cmds);
+    draw_sheet(
+        insp_r,
+        4.0,
+        Some(theme_pal.sheet),
+        theme_pal,
+        theme_craft,
+        ctx.cmds,
+    );
     if insp_r.height >= 36.0 {
         let slot1 = Rect::new(insp_r.x + 5.0, insp_r.y + 6.0, insp_r.width - 10.0, 8.0);
-        draw_well_crafted(slot1, 2.5, Some(theme_pal.well), theme_pal, theme_craft, ctx.cmds);
-        let slot2 = Rect::new(insp_r.x + 5.0, slot1.bottom() + 4.0, insp_r.width - 10.0, 8.0);
-        draw_well_crafted(slot2, 2.5, Some(theme_pal.well), theme_pal, theme_craft, ctx.cmds);
+        draw_well_crafted(
+            slot1,
+            2.5,
+            Some(theme_pal.well),
+            theme_pal,
+            theme_craft,
+            ctx.cmds,
+        );
+        let slot2 = Rect::new(
+            insp_r.x + 5.0,
+            slot1.bottom() + 4.0,
+            insp_r.width - 10.0,
+            8.0,
+        );
+        draw_well_crafted(
+            slot2,
+            2.5,
+            Some(theme_pal.well),
+            theme_pal,
+            theme_craft,
+            ctx.cmds,
+        );
         ctx.cmds.push(Command::RoundedRect {
-            rect: Rect::new(insp_r.x + 5.0, slot2.bottom() + 5.0, (insp_r.width - 14.0).max(8.0), 5.0),
+            rect: Rect::new(
+                insp_r.x + 5.0,
+                slot2.bottom() + 5.0,
+                (insp_r.width - 14.0).max(8.0),
+                5.0,
+            ),
             radii: [2.5; 4],
             fill: theme_pal.primary,
             border_width: 0.0,
@@ -2829,7 +3037,14 @@ fn paint_theme_preview_card(ctx: &mut PaintCtx<'_>, cr: Rect, spec: &ThemePrevie
             },
         });
     } else {
-        draw_sheet(arr_r, 4.0, Some(theme_pal.canvas), theme_pal, theme_craft, ctx.cmds);
+        draw_sheet(
+            arr_r,
+            4.0,
+            Some(theme_pal.canvas),
+            theme_pal,
+            theme_craft,
+            ctx.cmds,
+        );
     }
     let lane_pad = 3.0;
     let lane_h = ((arr_r.height - lane_pad * 3.0) * 0.5).max(8.0);
@@ -2844,13 +3059,8 @@ fn paint_theme_preview_card(ctx: &mut PaintCtx<'_>, cr: Rect, spec: &ThemePrevie
     );
 
     {
-        let mut mini_ctx = PaintCtx::with_palette(
-            eff_theme,
-            theme_pal,
-            theme_craft,
-            ctx.text,
-            ctx.cmds,
-        );
+        let mut mini_ctx =
+            PaintCtx::with_palette(eff_theme, theme_pal, theme_craft, ctx.text, ctx.cmds);
         let audio_col = ClipHue::Orange.color(eff_theme);
         let midi_col = ClipHue::Teal.color(eff_theme);
         let audio_spec = ClipSpec::new("", audio_col, ClipContent::AudioWaveform(&MINI_WAVE_PEAKS));
@@ -2873,15 +3083,17 @@ fn paint_theme_preview_card(ctx: &mut PaintCtx<'_>, cr: Rect, spec: &ThemePrevie
     });
 
     // Bottom miniature device dock with real craft-rendered knobs & well scope
-    draw_sheet(dev_r, 4.0, Some(theme_pal.sheet), theme_pal, theme_craft, ctx.cmds);
+    draw_sheet(
+        dev_r,
+        4.0,
+        Some(theme_pal.sheet),
+        theme_pal,
+        theme_craft,
+        ctx.cmds,
+    );
     {
-        let mut mini_ctx = PaintCtx::with_palette(
-            eff_theme,
-            theme_pal,
-            theme_craft,
-            ctx.text,
-            ctx.cmds,
-        );
+        let mut mini_ctx =
+            PaintCtx::with_palette(eff_theme, theme_pal, theme_craft, ctx.text, ctx.cmds);
         let knob_sz = (dev_r.height - 3.0).clamp(8.0, 20.0);
         let knob_vals = [0.68_f32, 0.38, 0.82];
         let knob_cols = [
@@ -2907,7 +3119,14 @@ fn paint_theme_preview_card(ctx: &mut PaintCtx<'_>, cr: Rect, spec: &ThemePrevie
             dev_r.right() - scope_x - 5.0,
             (dev_r.height - scope_pad_y * 2.0).max(6.0),
         );
-        draw_well_crafted(scope_r, 3.0, Some(theme_pal.well), theme_pal, theme_craft, ctx.cmds);
+        draw_well_crafted(
+            scope_r,
+            3.0,
+            Some(theme_pal.well),
+            theme_pal,
+            theme_craft,
+            ctx.cmds,
+        );
     }
 
     ctx.cmds.push(Command::PopClip);
@@ -2970,13 +3189,14 @@ fn paint_theme_preview_card(ctx: &mut PaintCtx<'_>, cr: Rect, spec: &ThemePrevie
             border_width: 0.0,
             border_color: Color::TRANSPARENT,
         });
-        let badge_fg = if purloom_widgets::best_header_text_color(theme_pal.select, theme_pal.sheet, 1.0)
-            == Color::rgb(0x14, 0x18, 0x1E)
-        {
-            Color::rgb(0x14, 0x18, 0x1E)
-        } else {
-            Color::rgb(0xFB, 0xFA, 0xF7)
-        };
+        let badge_fg =
+            if purloom_widgets::best_header_text_color(theme_pal.select, theme_pal.sheet, 1.0)
+                == Color::rgb(0x14, 0x18, 0x1E)
+            {
+                Color::rgb(0x14, 0x18, 0x1E)
+            } else {
+                Color::rgb(0xFB, 0xFA, 0xF7)
+            };
         ctx.text.draw_label(
             "Active",
             &type_scale::CAPTION_10.with_weight(600),
@@ -2990,12 +3210,7 @@ fn paint_theme_preview_card(ctx: &mut PaintCtx<'_>, cr: Rect, spec: &ThemePrevie
             .into_iter()
             .enumerate()
         {
-            let sr = Rect::new(
-                cr.right() - 40.0 + s_idx as f32 * 11.0,
-                swatch_y,
-                8.0,
-                8.0,
-            );
+            let sr = Rect::new(cr.right() - 40.0 + s_idx as f32 * 11.0, swatch_y, 8.0, 8.0);
             ctx.cmds.push(Command::RoundedRect {
                 rect: sr,
                 radii: [2.5; 4],
@@ -3015,7 +3230,9 @@ fn paint_theme_tab(
     input: &InputState,
 ) {
     let pal = ctx.palette;
-    let active_craft_resolved = ws.craft_override.unwrap_or_else(|| ws.active_craft().control_craft);
+    let active_craft_resolved = ws
+        .craft_override
+        .unwrap_or_else(|| ws.active_craft().control_craft);
     let active_header_badge = format!(
         "Active: {} · {}",
         ws.active_theme_name(),
@@ -3024,7 +3241,12 @@ fn paint_theme_tab(
     ctx.text.draw_label(
         "Theme Presets & Craft Packs",
         &type_scale::LABEL_13.with_weight(600),
-        Rect::new(layout.body.x, layout.body.y, (layout.body.width * 0.55).max(120.0), 22.0),
+        Rect::new(
+            layout.body.x,
+            layout.body.y,
+            (layout.body.width * 0.55).max(120.0),
+            22.0,
+        ),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
@@ -3055,7 +3277,8 @@ fn paint_theme_tab(
         let hovered = input.hovered() == Some(wid);
         match kind {
             ThemeCardKind::BuiltIn(tid) => {
-                let is_builtin_active = !has_custom_override && (ws.theme == *tid || vm.active_theme == *tid);
+                let is_builtin_active =
+                    !has_custom_override && (ws.theme == *tid || vm.active_theme == *tid);
                 let theme_pal = tid.palette();
                 let theme_craft = ThemeCraft::for_theme(*tid);
                 paint_theme_preview_card(
@@ -3095,7 +3318,10 @@ fn paint_theme_tab(
             ThemeCardKind::CustomActive(custom_name) => {
                 let theme_pal = ws.active_palette();
                 let theme_craft = ws.active_craft();
-                let sub = format!("Custom · {}", craft_display_label(theme_craft.control_craft));
+                let sub = format!(
+                    "Custom · {}",
+                    craft_display_label(theme_craft.control_craft)
+                );
                 paint_theme_preview_card(
                     ctx,
                     *cr,
@@ -3142,7 +3368,13 @@ fn paint_theme_tab(
         let row1_y = first_craft_r.y - (craft_h - 26.0) * 0.5;
         let row1 = Rect::new(layout.body.x, row1_y, layout.body.width, craft_h);
         paint_setting_row_frame(ctx, row1);
-        paint_row_labels(ctx, row1, "Control Craft", "Tactile finish for knobs & faders", first_craft_r.x);
+        paint_row_labels(
+            ctx,
+            row1,
+            "Control Craft",
+            "Tactile finish for knobs & faders",
+            first_craft_r.x,
+        );
         for (idx, &(craft_opt, br)) in layout.craft_buttons.iter().enumerate() {
             let lbl = CRAFT_OPTIONS[idx].1;
             draw_pill_button(
@@ -3509,11 +3741,18 @@ fn paint_extensions_tab(
         .clap_scan_summary
         .as_deref()
         .unwrap_or("独立进程 CLAP 1.2 插件沙箱与代数隔离监控器就绪");
-    let right_limit = layout.clap_rescan_btn.map_or(hero_r.right() - 12.0, |r| r.x - 10.0);
+    let right_limit = layout
+        .clap_rescan_btn
+        .map_or(hero_r.right() - 12.0, |r| r.x - 10.0);
     ctx.text.draw_label(
         "CLAP 插件进程隔离沙箱",
         &type_scale::LABEL_13.with_weight(600),
-        Rect::new(hero_r.x + 14.0, hero_r.y + 8.0, (right_limit - hero_r.x - 16.0).max(80.0), 18.0),
+        Rect::new(
+            hero_r.x + 14.0,
+            hero_r.y + 8.0,
+            (right_limit - hero_r.x - 16.0).max(80.0),
+            18.0,
+        ),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
@@ -3521,7 +3760,12 @@ fn paint_extensions_tab(
     ctx.text.draw_label(
         summary_text,
         &type_scale::CAPTION_10,
-        Rect::new(hero_r.x + 244.0, hero_r.y + 39.0, (right_limit - hero_r.x - 248.0).max(40.0), 16.0),
+        Rect::new(
+            hero_r.x + 244.0,
+            hero_r.y + 39.0,
+            (right_limit - hero_r.x - 248.0).max(40.0),
+            16.0,
+        ),
         TextAlign::Start,
         pal.muted,
         ctx.cmds,
@@ -3545,14 +3789,16 @@ fn paint_extensions_tab(
     for &(idx, rem_r) in &layout.clap_remove_paths {
         let path_row = Rect::new(layout.body.x, y, layout.body.width, 26.0);
         draw_well(path_row, radius::CONTROL, Some(pal.sheet), pal, ctx.cmds);
-        let path_txt = vm
-            .clap_search_paths
-            .get(idx)
-            .map_or("", String::as_str);
+        let path_txt = vm.clap_search_paths.get(idx).map_or("", String::as_str);
         ctx.text.draw_label(
             path_txt,
             &type_scale::MONO_10_5,
-            Rect::new(path_row.x + 10.0, path_row.y, (rem_r.x - path_row.x - 16.0).max(40.0), path_row.height),
+            Rect::new(
+                path_row.x + 10.0,
+                path_row.y,
+                (rem_r.x - path_row.x - 16.0).max(40.0),
+                path_row.height,
+            ),
             TextAlign::Start,
             pal.sub,
             ctx.cmds,
@@ -3617,7 +3863,12 @@ fn paint_extensions_tab(
         ctx.text.draw_label(
             &title,
             &type_scale::LABEL_12.with_weight(600),
-            Rect::new(r_lay.row_rect.x + 24.0, r_lay.row_rect.y + 8.0, info_w, 18.0),
+            Rect::new(
+                r_lay.row_rect.x + 24.0,
+                r_lay.row_rect.y + 8.0,
+                info_w,
+                18.0,
+            ),
             TextAlign::Start,
             pal.ink,
             ctx.cmds,
@@ -3625,7 +3876,12 @@ fn paint_extensions_tab(
         ctx.text.draw_label(
             &status_txt,
             &type_scale::CAPTION_10,
-            Rect::new(r_lay.row_rect.x + 24.0, r_lay.row_rect.y + 28.0, info_w, 16.0),
+            Rect::new(
+                r_lay.row_rect.x + 24.0,
+                r_lay.row_rect.y + 28.0,
+                info_w,
+                16.0,
+            ),
             TextAlign::Start,
             badge_col,
             ctx.cmds,
@@ -3680,15 +3936,18 @@ pub fn layout_crash_recovery_modal(
     win: Rect,
     vm: &CrashRecoveryPromptVm,
 ) -> CrashRecoveryModalLayout {
-    let w = (win.width - 48.0).clamp(360.0, 500.0).min(win.width.max(300.0));
+    let w = (win.width - 48.0)
+        .clamp(360.0, 500.0)
+        .min(win.width.max(300.0));
     let h = 232.0_f32.min((win.height - 32.0).max(180.0));
     let rect = Rect::new(win.center().x - w * 0.5, win.center().y - h * 0.5, w, h);
     let pad = 18.0;
     let header = Rect::new(rect.x + pad, rect.y + 14.0, rect.width - pad * 2.0, 26.0);
     let btn_y = rect.bottom() - 42.0;
-    let recover_btn = vm.corrupted_reason.is_none().then(|| {
-        Rect::new(rect.right() - pad - 154.0, btn_y, 154.0, 28.0)
-    });
+    let recover_btn = vm
+        .corrupted_reason
+        .is_none()
+        .then(|| Rect::new(rect.right() - pad - 154.0, btn_y, 154.0, 28.0));
     let discard_x = recover_btn.map_or(rect.right() - pad - 132.0, |r| r.x - 140.0);
     let discard_btn = Rect::new(discard_x, btn_y, 132.0, 28.0);
     let body = Rect::new(
@@ -3724,9 +3983,13 @@ pub fn register_crash_recovery_hits(layout: &CrashRecoveryModalLayout, hits: &mu
         );
     }
     hits.add(
-        HitRegion::new(ID_RECOVERY_DISCARD, layout.discard_btn, Sense::CLICK | Sense::FOCUS)
-            .layer(ZLayer::Modal)
-            .cursor(CursorIcon::Pointer),
+        HitRegion::new(
+            ID_RECOVERY_DISCARD,
+            layout.discard_btn,
+            Sense::CLICK | Sense::FOCUS,
+        )
+        .layer(ZLayer::Modal)
+        .cursor(CursorIcon::Pointer),
     );
 }
 
@@ -3796,10 +4059,7 @@ pub fn paint_crash_recovery_modal(
 
     draw_well(layout.body, radius::CARD, Some(pal.sheet), pal, ctx.cmds);
     let inner = layout.body.inflate_xy(-12.0, -10.0);
-    let line1 = format!(
-        "Project: {}  ·  Revision {}",
-        vm.project_title, vm.revision
-    );
+    let line1 = format!("Project: {}  ·  Revision {}", vm.project_title, vm.revision);
     ctx.text.draw_label(
         &line1,
         &type_scale::LABEL_12,
@@ -3860,14 +4120,24 @@ pub fn paint_crash_recovery_modal(
 /// Computes layout for the inline CLAP Plugin Crash Banner (`Plugin X crashed — Reload | Bypass | Details`).
 pub fn layout_clap_crash_banner(area: Rect, vm: &ClapCrashBannerVm) -> ClapCrashBannerLayout {
     let h = if vm.details_open { 74.0 } else { 34.0 };
-    let rect = Rect::new(area.x + 8.0, area.y + 6.0, (area.width - 16.0).max(240.0), h);
+    let rect = Rect::new(
+        area.x + 8.0,
+        area.y + 6.0,
+        (area.width - 16.0).max(240.0),
+        h,
+    );
     let top_row_y = rect.y + 5.0;
     let dismiss_btn = Rect::new(rect.right() - 28.0, top_row_y, 22.0, 24.0);
     let details_btn = Rect::new(dismiss_btn.x - 70.0, top_row_y, 64.0, 24.0);
     let bypass_btn = Rect::new(details_btn.x - 70.0, top_row_y, 64.0, 24.0);
     let reload_btn = Rect::new(bypass_btn.x - 74.0, top_row_y, 68.0, 24.0);
     let details_rect = vm.details_open.then(|| {
-        Rect::new(rect.x + 12.0, rect.y + 34.0, (rect.width - 24.0).max(40.0), 32.0)
+        Rect::new(
+            rect.x + 12.0,
+            rect.y + 34.0,
+            (rect.width - 24.0).max(40.0),
+            32.0,
+        )
     });
     ClapCrashBannerLayout {
         rect,
@@ -4101,11 +4371,21 @@ mod tests {
         let layout = layout_settings_modal(win, &state, &vm);
 
         assert_eq!(
-            handle_settings_modal_click(ID_SETTINGS_AUDIO_SR_BASE.child(2), &mut state, &layout, &vm),
+            handle_settings_modal_click(
+                ID_SETTINGS_AUDIO_SR_BASE.child(2),
+                &mut state,
+                &layout,
+                &vm
+            ),
             Some(SettingsUiAction::SetSampleRate(96_000))
         );
         assert_eq!(
-            handle_settings_modal_click(ID_SETTINGS_AUDIO_BUF_BASE.child(0), &mut state, &layout, &vm),
+            handle_settings_modal_click(
+                ID_SETTINGS_AUDIO_BUF_BASE.child(0),
+                &mut state,
+                &layout,
+                &vm
+            ),
             Some(SettingsUiAction::SetBufferSize(64))
         );
         assert_eq!(
@@ -4126,7 +4406,9 @@ mod tests {
                 &sc_layout,
                 &vm
             ),
-            Some(SettingsUiAction::BeginShortcutCapture("quantize".to_owned()))
+            Some(SettingsUiAction::BeginShortcutCapture(
+                "quantize".to_owned()
+            ))
         );
         assert_eq!(state.capturing_action_id.as_deref(), Some("quantize"));
 
@@ -4258,11 +4540,21 @@ mod tests {
         // 4 built-in + 3 curated + 1 custom active = 8 cards in 3 columns
         assert_eq!(lay.theme_cards.len(), 8);
         assert_eq!(
-            handle_settings_modal_click(ID_SETTINGS_THEME_CARD_BASE.child(3), &mut state, &lay, &vm),
+            handle_settings_modal_click(
+                ID_SETTINGS_THEME_CARD_BASE.child(3),
+                &mut state,
+                &lay,
+                &vm
+            ),
             Some(SettingsUiAction::SetTheme(ThemeId::Tide))
         );
         assert_eq!(
-            handle_settings_modal_click(ID_SETTINGS_THEME_CARD_BASE.child(4), &mut state, &lay, &vm),
+            handle_settings_modal_click(
+                ID_SETTINGS_THEME_CARD_BASE.child(4),
+                &mut state,
+                &lay,
+                &vm
+            ),
             Some(SettingsUiAction::ApplyCuratedTheme(
                 CuratedThemeKind::AnodizedAluminum
             ))
@@ -4319,13 +4611,36 @@ mod tests {
             let lay = layout_settings_modal(win, &state, &vm);
 
             assert_eq!(lay.theme_cards.len(), 8, "missing cards at {w}x{h}");
-            assert_eq!(lay.craft_buttons.len(), 5, "missing craft buttons at {w}x{h}");
-            assert_eq!(lay.backdrop_presets.len(), 4, "missing backdrop presets at {w}x{h}");
-            assert!(lay.backdrop_image_btn.is_some(), "missing backdrop_image_btn at {w}x{h}");
-            assert!(lay.theme_import_btn.is_some(), "missing theme_import_btn at {w}x{h}");
-            assert!(lay.theme_create_btn.is_some(), "missing theme_create_btn at {w}x{h}");
-            assert!(lay.ambient_chip.is_some(), "missing ambient_chip at {w}x{h}");
-            assert!(lay.reduced_motion_toggle.is_some(), "missing reduced_motion_toggle at {w}x{h}");
+            assert_eq!(
+                lay.craft_buttons.len(),
+                5,
+                "missing craft buttons at {w}x{h}"
+            );
+            assert_eq!(
+                lay.backdrop_presets.len(),
+                4,
+                "missing backdrop presets at {w}x{h}"
+            );
+            assert!(
+                lay.backdrop_image_btn.is_some(),
+                "missing backdrop_image_btn at {w}x{h}"
+            );
+            assert!(
+                lay.theme_import_btn.is_some(),
+                "missing theme_import_btn at {w}x{h}"
+            );
+            assert!(
+                lay.theme_create_btn.is_some(),
+                "missing theme_create_btn at {w}x{h}"
+            );
+            assert!(
+                lay.ambient_chip.is_some(),
+                "missing ambient_chip at {w}x{h}"
+            );
+            assert!(
+                lay.reduced_motion_toggle.is_some(),
+                "missing reduced_motion_toggle at {w}x{h}"
+            );
             assert!(
                 lay.reduce_transparency_toggle.is_some(),
                 "missing reduce_transparency_toggle at {w}x{h}"

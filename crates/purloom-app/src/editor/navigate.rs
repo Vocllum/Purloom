@@ -67,9 +67,9 @@ fn best(anchor: Placed, candidates: &[Placed]) -> Option<Placed> {
 
 impl Editor {
     fn anchor_clip(&self, project: &Project) -> Option<Placed> {
-        let id = self
-            .anchor
-            .filter(|id| self.selection.clips.contains(id) || self.selection.note_clips.contains(id))?;
+        let id = self.anchor.filter(|id| {
+            self.selection.clips.contains(id) || self.selection.note_clips.contains(id)
+        })?;
         placed(project, id)
     }
 

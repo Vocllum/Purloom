@@ -26,8 +26,8 @@ pub(crate) mod hex_color {
         let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
         match s.len() {
             6 => {
-                let rgb = u32::from_str_radix(s, 16)
-                    .map_err(|_| format!("invalid hex colour: {raw}"))?;
+                let rgb =
+                    u32::from_str_radix(s, 16).map_err(|_| format!("invalid hex colour: {raw}"))?;
                 Ok(Color::rgb(
                     ((rgb >> 16) & 0xFF) as u8,
                     ((rgb >> 8) & 0xFF) as u8,
@@ -35,8 +35,8 @@ pub(crate) mod hex_color {
                 ))
             }
             8 => {
-                let rgba = u32::from_str_radix(s, 16)
-                    .map_err(|_| format!("invalid hex colour: {raw}"))?;
+                let rgba =
+                    u32::from_str_radix(s, 16).map_err(|_| format!("invalid hex colour: {raw}"))?;
                 Ok(Color::rgba(
                     ((rgba >> 24) & 0xFF) as u8,
                     ((rgba >> 16) & 0xFF) as u8,

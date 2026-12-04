@@ -47,8 +47,8 @@ pub const fn port_widget_id(node_id: Option<u64>, is_output: bool, idx: usize) -
 
 pub fn domain_color(domain: GraphPortDomainVm, _pal: &Palette) -> Color {
     match domain {
-        GraphPortDomainVm::Audio => Color::rgb(0xD9, 0x5F, 0x43),   // Coral
-        GraphPortDomainVm::Event => Color::rgb(0xD4, 0x9B, 0x2A),   // Gold
+        GraphPortDomainVm::Audio => Color::rgb(0xD9, 0x5F, 0x43), // Coral
+        GraphPortDomainVm::Event => Color::rgb(0xD4, 0x9B, 0x2A), // Gold
         GraphPortDomainVm::Control => Color::rgb(0x2A, 0x9D, 0x8F), // Teal
     }
 }
@@ -191,9 +191,8 @@ pub fn layout_modular_graph(rect: Rect, graph: &DeviceGraphVm) -> ModularGraphLa
     } else {
         3.min(graph.nodes.len().max(1))
     };
-    let max_nw_for_cols = ((inner_w - (desired_cols.saturating_sub(1) as f32) * 18.0)
-        / desired_cols as f32)
-        .floor();
+    let max_nw_for_cols =
+        ((inner_w - (desired_cols.saturating_sub(1) as f32) * 18.0) / desired_cols as f32).floor();
     let nw = if desired_cols >= 2 && base_nw > max_nw_for_cols {
         max_nw_for_cols.clamp(56.0, base_nw)
     } else {
@@ -466,8 +465,12 @@ pub fn layout_modular_graph(rect: Rect, graph: &DeviceGraphVm) -> ModularGraphLa
         let param_rows = n.params.len().min(2);
         let eff_header_h = header_h.min((nr.height * 0.45).max(14.0));
         let header_rect = Rect::new(nr.x, nr.y, (nr.width - 20.0).max(24.0), eff_header_h);
-        let delete_btn =
-            Rect::new(nr.right() - 18.0, nr.y + (eff_header_h - 14.0) * 0.5, 14.0, 14.0);
+        let delete_btn = Rect::new(
+            nr.right() - 18.0,
+            nr.y + (eff_header_h - 14.0) * 0.5,
+            14.0,
+            14.0,
+        );
 
         let bar_start_y = nr.bottom() - (param_rows as f32 * param_step) - 3.0;
         let port_area_top = header_rect.bottom();
@@ -537,7 +540,11 @@ pub fn layout_modular_graph(rect: Rect, graph: &DeviceGraphVm) -> ModularGraphLa
         ports
             .iter()
             .find(|p| p.node_id == node_id && p.is_output == is_output && p.port_key == port_key)
-            .or_else(|| ports.iter().find(|p| p.node_id == node_id && p.is_output == is_output))
+            .or_else(|| {
+                ports
+                    .iter()
+                    .find(|p| p.node_id == node_id && p.is_output == is_output)
+            })
             .map(|p| p.center)
     };
 
@@ -633,10 +640,14 @@ pub fn register_modular_graph_hits(layout: &ModularGraphLayout, hits: &mut HitSt
     for w in &layout.wires {
         if !w.mid_rect.is_empty() {
             hits.add(
-                HitRegion::new(ID_GRAPH_WIRE_BASE.child(w.wire_id), w.mid_rect, Sense::CLICK)
-                    .layer(ZLayer::Base)
-                    .cursor(CursorIcon::Pointer)
-                    .slop(SMALL_TARGET_SLOP),
+                HitRegion::new(
+                    ID_GRAPH_WIRE_BASE.child(w.wire_id),
+                    w.mid_rect,
+                    Sense::CLICK,
+                )
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer)
+                .slop(SMALL_TARGET_SLOP),
             );
         }
     }
@@ -651,10 +662,14 @@ pub fn register_modular_graph_hits(layout: &ModularGraphLayout, hits: &mut HitSt
             .cursor(CursorIcon::Grab),
         );
         hits.add(
-            HitRegion::new(ID_GRAPH_NODE_DEL_BASE.child(n.node_id), n.delete_btn, Sense::CLICK)
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::Pointer)
-                .slop(SMALL_TARGET_SLOP),
+            HitRegion::new(
+                ID_GRAPH_NODE_DEL_BASE.child(n.node_id),
+                n.delete_btn,
+                Sense::CLICK,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::Pointer)
+            .slop(SMALL_TARGET_SLOP),
         );
     }
     for p in &layout.ports {
@@ -723,7 +738,14 @@ pub fn paint_modular_graph(
     input: &InputState,
 ) {
     let pal = ctx.palette;
-    draw_well_crafted(layout.rect, radius::CONTROL, Some(pal.well), pal, ctx.craft, ctx.cmds);
+    draw_well_crafted(
+        layout.rect,
+        radius::CONTROL,
+        Some(pal.well),
+        pal,
+        ctx.craft,
+        ctx.cmds,
+    );
     ctx.cmds.push(Command::PushClip(layout.rect));
 
     // Toolbar
@@ -782,7 +804,12 @@ pub fn paint_modular_graph(
     let title = if ctx.text.measure(&full_title, &type_scale::LABEL_12).0 <= eff_title_w {
         full_title
     } else {
-        let compact = format!("{} · {}/{}", graph.name, graph.nodes.len(), graph.wires.len());
+        let compact = format!(
+            "{} · {}/{}",
+            graph.name,
+            graph.nodes.len(),
+            graph.wires.len()
+        );
         if ctx.text.measure(&compact, &type_scale::LABEL_12).0 <= eff_title_w {
             compact
         } else {
@@ -792,7 +819,12 @@ pub fn paint_modular_graph(
     ctx.text.draw_label(
         &title,
         &type_scale::LABEL_12,
-        Rect::new(left_title_x, layout.toolbar.y, eff_title_w, layout.toolbar.height),
+        Rect::new(
+            left_title_x,
+            layout.toolbar.y,
+            eff_title_w,
+            layout.toolbar.height,
+        ),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
@@ -868,7 +900,12 @@ pub fn paint_modular_graph(
 
     // Suite boundary rails (In on left, Out on right)
     let rail_w = rail_width(layout.canvas.width);
-    let left_rail = Rect::new(layout.canvas.x, layout.canvas.y, rail_w, layout.canvas.height);
+    let left_rail = Rect::new(
+        layout.canvas.x,
+        layout.canvas.y,
+        rail_w,
+        layout.canvas.height,
+    );
     let right_rail = Rect::new(
         layout.canvas.right() - rail_w,
         layout.canvas.y,
@@ -942,7 +979,14 @@ pub fn paint_modular_graph(
     // Internal module nodes
     for n in &layout.nodes {
         let hovered = input.hovered() == Some(ID_GRAPH_NODE_BASE.child(n.node_id));
-        draw_sheet(n.rect, radius::CONTROL, Some(pal.sheet), pal, ctx.craft, ctx.cmds);
+        draw_sheet(
+            n.rect,
+            radius::CONTROL,
+            Some(pal.sheet),
+            pal,
+            ctx.craft,
+            ctx.cmds,
+        );
         ctx.cmds.push(Command::Outline {
             rect: n.rect,
             radius: radius::CONTROL,
@@ -954,7 +998,12 @@ pub fn paint_modular_graph(
             radius: radius::CONTROL,
         });
         ctx.cmds.push(Command::Rect {
-            rect: Rect::new(n.rect.x, n.header_rect.y, n.rect.width, n.header_rect.height),
+            rect: Rect::new(
+                n.rect.x,
+                n.header_rect.y,
+                n.rect.width,
+                n.header_rect.height,
+            ),
             radius: 0.0,
             color: pal.raised,
         });

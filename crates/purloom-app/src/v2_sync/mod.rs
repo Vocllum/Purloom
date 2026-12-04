@@ -305,7 +305,8 @@ pub fn sync_from_studio(
         meter::sync_live_state(studio, vm, sync, now_s);
     }
     devices::sync_device_live_telemetry(studio, vm, sync, Some(&sync.dsp_probe_state));
-    let collected = devices::collect_device_live_telemetry(vm, studio, sync, Some(&sync.dsp_probe_state));
+    let collected =
+        devices::collect_device_live_telemetry(vm, studio, sync, Some(&sync.dsp_probe_state));
     vm.device_telemetry = collected
         .into_iter()
         .map(|item| DeviceTelemetryVm {

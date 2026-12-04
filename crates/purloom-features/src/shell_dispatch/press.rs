@@ -138,9 +138,11 @@ impl V2Workbench {
             }
             if button == PointerButton::Primary && self.vm.edit_tool == EditTool::Range {
                 if let Some(al) = arr_l {
-                    if let Some(row) = al.rows.iter().find(|r| {
-                        !r.is_auto_lane && pos.y >= r.lane.y && pos.y <= r.lane.bottom()
-                    }) {
+                    if let Some(row) = al
+                        .rows
+                        .iter()
+                        .find(|r| !r.is_auto_lane && pos.y >= r.lane.y && pos.y <= r.lane.bottom())
+                    {
                         let raw_tick = al.viewport.x_to_tick(pos.x).max(0.0);
                         let anchor_tick = if self.vm.arr_snap_enabled && !mods.shift {
                             let grid = snap_ticks_from_label(&self.vm.snap_label, &self.vm);
@@ -391,7 +393,8 @@ impl V2Workbench {
             for card in &dl.cards {
                 let hit_eq = id == device_dock::ID_EQ_CURVE_BASE.child(card.device_id)
                     || card.eq_node_rects.iter().any(|&(band_idx, _)| {
-                        id == device_dock::ID_EQ_NODE_BASE.child(card.device_id * 16 + band_idx as u64)
+                        id == device_dock::ID_EQ_NODE_BASE
+                            .child(card.device_id * 16 + band_idx as u64)
                     });
                 if hit_eq {
                     if let Some(dev) = self.vm.devices.iter().find(|d| d.id == card.device_id) {
@@ -500,7 +503,10 @@ impl V2Workbench {
                 }
             }
             for &(nid, pt_idx, _) in &pl.expr_points {
-                if id == piano_roll::ID_PR_EXPR_POINT_BASE.child(piano_roll::expr_point_child_id(nid, pt_idx)) {
+                if id
+                    == piano_roll::ID_PR_EXPR_POINT_BASE
+                        .child(piano_roll::expr_point_child_id(nid, pt_idx))
+                {
                     if let Some(note) = self.vm.midi_notes.iter().find(|n| n.id == nid) {
                         let lane = self.vm.expr_lane;
                         let orig_val = note_expr_domain_value(note, lane);
@@ -540,19 +546,15 @@ impl V2Workbench {
                 }
             }
             if id == piano_roll::ID_PR_EXPR_PLOT {
-                let target_note = self
-                    .vm
-                    .midi_notes
-                    .iter()
-                    .find(|n| n.selected)
-                    .or_else(|| {
-                        let beat_w = (pl.expr_plot.width / pl.clip_beats.max(1.0)).max(1.0);
-                        let beat = (pos.x - pl.expr_plot.x) / beat_w;
-                        self.vm
-                            .midi_notes
-                            .iter()
-                            .min_by(|a, b| (a.start_beat - beat).abs().total_cmp(&(b.start_beat - beat).abs()))
-                    });
+                let target_note = self.vm.midi_notes.iter().find(|n| n.selected).or_else(|| {
+                    let beat_w = (pl.expr_plot.width / pl.clip_beats.max(1.0)).max(1.0);
+                    let beat = (pos.x - pl.expr_plot.x) / beat_w;
+                    self.vm.midi_notes.iter().min_by(|a, b| {
+                        (a.start_beat - beat)
+                            .abs()
+                            .total_cmp(&(b.start_beat - beat).abs())
+                    })
+                });
                 if let Some(note) = target_note {
                     let lane = self.vm.expr_lane;
                     let orig_val = note_expr_domain_value(note, lane);
@@ -575,9 +577,9 @@ impl V2Workbench {
                 let ap = pl.auto_plot;
                 let tx = ((pos.x - ap.x) / ap.width.max(1.0)).clamp(0.0, 1.0);
                 let val = ((ap.bottom() - pos.y) / ap.height.max(1.0)).clamp(0.0, 1.0);
-                let tick =
-                    (f64::from(pl.clip_start_beat) + f64::from(tx) * f64::from(pl.clip_beats))
-                        * PPQ;
+                let tick = (f64::from(pl.clip_start_beat)
+                    + f64::from(tx) * f64::from(pl.clip_beats))
+                    * PPQ;
                 self.drag = Some(ActiveDrag::PrAutoPoint {
                     clip_id: self.vm.selected_clip_id,
                     plot: ap,

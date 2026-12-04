@@ -149,16 +149,12 @@ fn infer_category(device: &Device, effective_kind: &str) -> DeviceCategory {
     }
     let reg = device_params::registry();
     if let Some(module) = reg.module(device.kind.as_str(), device.module_version) {
-        let has_event_in = module
-            .description
-            .ports
-            .iter()
-            .any(|p| p.dir == purloom_devices::Dir::In && p.domain == purloom_devices::Domain::Event);
-        let has_audio_in = module
-            .description
-            .ports
-            .iter()
-            .any(|p| p.dir == purloom_devices::Dir::In && p.domain == purloom_devices::Domain::Audio);
+        let has_event_in = module.description.ports.iter().any(|p| {
+            p.dir == purloom_devices::Dir::In && p.domain == purloom_devices::Domain::Event
+        });
+        let has_audio_in = module.description.ports.iter().any(|p| {
+            p.dir == purloom_devices::Dir::In && p.domain == purloom_devices::Domain::Audio
+        });
         let has_control_out = module.description.ports.iter().any(|p| {
             p.dir == purloom_devices::Dir::Out && p.domain == purloom_devices::Domain::Control
         });
@@ -187,11 +183,19 @@ fn is_audio_output_port(node: Option<&Device>, key: &str) -> bool {
     };
     let reg = device_params::registry();
     if let Some(module) = reg.module(dev.kind.as_str(), dev.module_version) {
-        if let Some(port) = module.description.ports.iter().find(|p| p.id.as_str() == key) {
+        if let Some(port) = module
+            .description
+            .ports
+            .iter()
+            .find(|p| p.id.as_str() == key)
+        {
             return port.domain == purloom_devices::Domain::Audio;
         }
     }
-    matches!(key, "in" | "out" | "in_l" | "in_r" | "out_l" | "out_r" | "audio_in" | "audio_out")
+    matches!(
+        key,
+        "in" | "out" | "in_l" | "in_r" | "out_l" | "out_r" | "audio_in" | "audio_out"
+    )
 }
 
 fn collect_mod_routes(suite: &Suite) -> Vec<ModRouteSummary> {
@@ -314,7 +318,9 @@ fn build_device_rich_spec(
             let mut pkeys = Vec::new();
             for binding in &panel.bindings {
                 let k = binding.exposed.as_str().to_owned();
-                key_to_panel.entry(k.clone()).or_insert_with(|| panel.name.clone());
+                key_to_panel
+                    .entry(k.clone())
+                    .or_insert_with(|| panel.name.clone());
                 pkeys.push(k);
             }
             if !pkeys.is_empty() {
@@ -734,10 +740,7 @@ impl Studio {
                     .or_else(|| {
                         let dev = self.project.device(device_id)?;
                         let suite = dev.inner.as_deref()?;
-                        let found = suite
-                            .presets
-                            .iter()
-                            .find(|p| p.name == preset_ref.name)?;
+                        let found = suite.presets.iter().find(|p| p.name == preset_ref.name)?;
                         Some(
                             found
                                 .values

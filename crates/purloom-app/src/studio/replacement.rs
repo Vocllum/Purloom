@@ -481,11 +481,11 @@ fn plan(
 
 #[cfg(test)]
 mod tests {
+    use crate::legacy_domain::views::ControlPhase;
     use purloom_core::{save_to_string, validate_project, LanePoint, Shape, Tick};
     use purloom_engine::{
         compile_lanes, Compiled, DiagnosticKind, GraphDiag, Subject, MAX_PLAN_BYTES,
     };
-    use crate::legacy_domain::views::ControlPhase;
 
     use super::*;
     use crate::studio::{Request, Services};

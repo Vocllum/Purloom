@@ -137,7 +137,12 @@ pub(crate) fn layout_histogram_block(
     let targets = target_kinds
         .iter()
         .enumerate()
-        .map(|(i, &k)| (k, Rect::new(x + i as f32 * (tw + t_gap), targets_y, tw, 18.0)))
+        .map(|(i, &k)| {
+            (
+                k,
+                Rect::new(x + i as f32 * (tw + t_gap), targets_y, tw, 18.0),
+            )
+        })
         .collect();
 
     let canvas_y = targets_y + 21.0;
@@ -278,7 +283,12 @@ pub(crate) fn paint_histogram_section(
         });
     }
 
-    let stats_r = Rect::new(well_r.x + 6.0, well_r.y + 2.0, (well_r.width - 12.0).max(0.0), 12.0);
+    let stats_r = Rect::new(
+        well_r.x + 6.0,
+        well_r.y + 2.0,
+        (well_r.width - 12.0).max(0.0),
+        12.0,
+    );
     let stats_txt = if hist.count > 0 {
         format!(
             "Min {}  Avg {}  Max {}",
@@ -313,8 +323,8 @@ pub(crate) fn paint_histogram_section(
     });
 
     let bin_gap = 2.0;
-    let bin_w = ((plot_r.width - bin_gap * (HISTOGRAM_BINS as f32 - 1.0)) / HISTOGRAM_BINS as f32)
-        .max(2.0);
+    let bin_w =
+        ((plot_r.width - bin_gap * (HISTOGRAM_BINS as f32 - 1.0)) / HISTOGRAM_BINS as f32).max(2.0);
     let bar_alpha = if ctx.is_dark() { 0.78 } else { 0.68 };
     let bar_col = track_color.with_alpha(bar_alpha);
     let cap_col = track_color.with_alpha(0.96);
@@ -363,8 +373,18 @@ pub(crate) fn paint_histogram_section(
     let spr_str = format!("{:.0}%", spread_pct);
     let hum_str = format!("{:.0}%", humanize_pct);
     for (label, val, field_r, wid) in [
-        ("Offset", off_str.as_str(), layout.hist_offset, ID_INSP_HIST_OFFSET),
-        ("Spread", spr_str.as_str(), layout.hist_spread, ID_INSP_HIST_SPREAD),
+        (
+            "Offset",
+            off_str.as_str(),
+            layout.hist_offset,
+            ID_INSP_HIST_OFFSET,
+        ),
+        (
+            "Spread",
+            spr_str.as_str(),
+            layout.hist_spread,
+            ID_INSP_HIST_SPREAD,
+        ),
         (
             "Humanize",
             hum_str.as_str(),

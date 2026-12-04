@@ -170,7 +170,12 @@ pub fn draw_select_chip(ctx: &mut PaintCtx<'_>, rect: Rect, value: &str, state: 
     } else {
         draw_r.center().x - chevron_s * 0.5
     };
-    let cr = Rect::new(cx, draw_r.center().y - chevron_s * 0.5, chevron_s, chevron_s);
+    let cr = Rect::new(
+        cx,
+        draw_r.center().y - chevron_s * 0.5,
+        chevron_s,
+        chevron_s,
+    );
     draw_icon(
         Icon::Collapse,
         cr,
@@ -439,12 +444,7 @@ pub fn draw_color_picker_popover(
     }
 
     // Apply-to-track checkbox
-    let check_r = Rect::new(
-        rect.x + pad,
-        chip_r.bottom() + 8.0,
-        chip_w,
-        18.0,
-    );
+    let check_r = Rect::new(rect.x + pad, chip_r.bottom() + 8.0, chip_w, 18.0);
     draw_checkbox(
         ctx,
         check_r,
@@ -573,22 +573,20 @@ fn parse_midi_note_name(raw: &str) -> Option<u8> {
         _ => return None,
     };
     let mut rest = chars.as_str();
-    let accidental: i32 = if let Some(after) = rest
-        .strip_prefix('#')
-        .or_else(|| rest.strip_prefix('♯'))
-    {
-        rest = after;
-        1
-    } else if let Some(after) = rest
-        .strip_prefix('b')
-        .or_else(|| rest.strip_prefix('B'))
-        .or_else(|| rest.strip_prefix('♭'))
-    {
-        rest = after;
-        -1
-    } else {
-        0
-    };
+    let accidental: i32 =
+        if let Some(after) = rest.strip_prefix('#').or_else(|| rest.strip_prefix('♯')) {
+            rest = after;
+            1
+        } else if let Some(after) = rest
+            .strip_prefix('b')
+            .or_else(|| rest.strip_prefix('B'))
+            .or_else(|| rest.strip_prefix('♭'))
+        {
+            rest = after;
+            -1
+        } else {
+            0
+        };
     if rest.is_empty() {
         return None;
     }
@@ -801,7 +799,11 @@ pub struct InlineNumericEdit {
 }
 
 impl InlineNumericEdit {
-    pub fn new(initial_text: impl Into<String>, original_value: f32, domain: NumericDomain) -> Self {
+    pub fn new(
+        initial_text: impl Into<String>,
+        original_value: f32,
+        domain: NumericDomain,
+    ) -> Self {
         let buffer = initial_text.into();
         let cursor = buffer.len();
         Self {
@@ -970,8 +972,14 @@ pub fn draw_inline_numeric_edit(ctx: &mut PaintCtx<'_>, rect: Rect, edit: &Inlin
     }
 
     if !edit.buffer.is_empty() {
-        ctx.text
-            .draw_label(&edit.buffer, style, inner, TextAlign::Start, pal.ink, ctx.cmds);
+        ctx.text.draw_label(
+            &edit.buffer,
+            style,
+            inner,
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
+        );
     }
 
     if !edit.select_all {
@@ -1003,8 +1011,26 @@ mod tests {
         assert_eq!(parse_numeric_entry("1.2k", hz), Some(1200.0));
         assert_eq!(parse_numeric_entry("1.2 kHz", hz), Some(1200.0));
         assert_eq!(parse_numeric_entry("440 Hz", hz), Some(440.0));
-        assert_eq!(parse_numeric_entry("450m", NumericDomain::Scalar { min: 0.0, max: 10.0 }), Some(0.45));
-        assert_eq!(parse_numeric_entry("2.4K", NumericDomain::Scalar { min: 0.0, max: 10_000.0 }), Some(2400.0));
+        assert_eq!(
+            parse_numeric_entry(
+                "450m",
+                NumericDomain::Scalar {
+                    min: 0.0,
+                    max: 10.0
+                }
+            ),
+            Some(0.45)
+        );
+        assert_eq!(
+            parse_numeric_entry(
+                "2.4K",
+                NumericDomain::Scalar {
+                    min: 0.0,
+                    max: 10_000.0
+                }
+            ),
+            Some(2400.0)
+        );
         // Clamped to audio band in DEFAULT_FREQ
         assert_eq!(parse_numeric_entry("450m", hz), Some(20.0));
         assert_eq!(parse_numeric_entry("40k", hz), Some(20_000.0));
@@ -1024,13 +1050,34 @@ mod tests {
 
     #[test]
     fn parse_midi_note_names_and_pitch_to_hz() {
-        assert_eq!(parse_numeric_entry("A4", NumericDomain::MidiNote), Some(69.0));
-        assert_eq!(parse_numeric_entry("C#3", NumericDomain::MidiNote), Some(49.0));
-        assert_eq!(parse_numeric_entry("Bb2", NumericDomain::MidiNote), Some(46.0));
-        assert_eq!(parse_numeric_entry("C4", NumericDomain::MidiNote), Some(60.0));
-        assert_eq!(parse_numeric_entry("C-1", NumericDomain::MidiNote), Some(0.0));
-        assert_eq!(parse_numeric_entry("G9", NumericDomain::MidiNote), Some(127.0));
-        assert_eq!(parse_numeric_entry("69", NumericDomain::MidiNote), Some(69.0));
+        assert_eq!(
+            parse_numeric_entry("A4", NumericDomain::MidiNote),
+            Some(69.0)
+        );
+        assert_eq!(
+            parse_numeric_entry("C#3", NumericDomain::MidiNote),
+            Some(49.0)
+        );
+        assert_eq!(
+            parse_numeric_entry("Bb2", NumericDomain::MidiNote),
+            Some(46.0)
+        );
+        assert_eq!(
+            parse_numeric_entry("C4", NumericDomain::MidiNote),
+            Some(60.0)
+        );
+        assert_eq!(
+            parse_numeric_entry("C-1", NumericDomain::MidiNote),
+            Some(0.0)
+        );
+        assert_eq!(
+            parse_numeric_entry("G9", NumericDomain::MidiNote),
+            Some(127.0)
+        );
+        assert_eq!(
+            parse_numeric_entry("69", NumericDomain::MidiNote),
+            Some(69.0)
+        );
 
         let a4_hz = parse_numeric_entry("A4", NumericDomain::DEFAULT_FREQ).unwrap();
         assert!((a4_hz - 440.0).abs() < 1e-3);
@@ -1038,21 +1085,90 @@ mod tests {
 
     #[test]
     fn parse_percentages_ms_bpm_ratio_and_reject_invalid() {
-        assert_eq!(parse_numeric_entry("75%", NumericDomain::DEFAULT_PERCENT), Some(75.0));
-        assert_eq!(parse_numeric_entry("75%", NumericDomain::Normalized), Some(0.75));
-        assert_eq!(parse_numeric_entry("120 ms", NumericDomain::Milliseconds { min: 0.0, max: 2000.0 }), Some(120.0));
-        assert_eq!(parse_numeric_entry("1.5 s", NumericDomain::Milliseconds { min: 0.0, max: 2000.0 }), Some(1500.0));
-        assert_eq!(parse_numeric_entry("450 ms", NumericDomain::Seconds { min: 0.0, max: 10.0 }), Some(0.45));
-        assert_eq!(parse_numeric_entry("128.5 bpm", NumericDomain::DEFAULT_BPM), Some(128.5));
-        assert_eq!(parse_numeric_entry("4:1", NumericDomain::Ratio { min: 1.0, max: 20.0 }), Some(4.0));
-        assert_eq!(parse_numeric_entry("+12 st", NumericDomain::Semitones { min: -24.0, max: 24.0 }), Some(12.0));
-        assert_eq!(parse_numeric_entry("-25 ct", NumericDomain::Cents { min: -50.0, max: 50.0 }), Some(-25.0));
+        assert_eq!(
+            parse_numeric_entry("75%", NumericDomain::DEFAULT_PERCENT),
+            Some(75.0)
+        );
+        assert_eq!(
+            parse_numeric_entry("75%", NumericDomain::Normalized),
+            Some(0.75)
+        );
+        assert_eq!(
+            parse_numeric_entry(
+                "120 ms",
+                NumericDomain::Milliseconds {
+                    min: 0.0,
+                    max: 2000.0
+                }
+            ),
+            Some(120.0)
+        );
+        assert_eq!(
+            parse_numeric_entry(
+                "1.5 s",
+                NumericDomain::Milliseconds {
+                    min: 0.0,
+                    max: 2000.0
+                }
+            ),
+            Some(1500.0)
+        );
+        assert_eq!(
+            parse_numeric_entry(
+                "450 ms",
+                NumericDomain::Seconds {
+                    min: 0.0,
+                    max: 10.0
+                }
+            ),
+            Some(0.45)
+        );
+        assert_eq!(
+            parse_numeric_entry("128.5 bpm", NumericDomain::DEFAULT_BPM),
+            Some(128.5)
+        );
+        assert_eq!(
+            parse_numeric_entry(
+                "4:1",
+                NumericDomain::Ratio {
+                    min: 1.0,
+                    max: 20.0
+                }
+            ),
+            Some(4.0)
+        );
+        assert_eq!(
+            parse_numeric_entry(
+                "+12 st",
+                NumericDomain::Semitones {
+                    min: -24.0,
+                    max: 24.0
+                }
+            ),
+            Some(12.0)
+        );
+        assert_eq!(
+            parse_numeric_entry(
+                "-25 ct",
+                NumericDomain::Cents {
+                    min: -50.0,
+                    max: 50.0
+                }
+            ),
+            Some(-25.0)
+        );
 
         assert_eq!(parse_numeric_entry("", NumericDomain::DEFAULT_FREQ), None);
         assert_eq!(parse_numeric_entry("   ", NumericDomain::DEFAULT_DB), None);
         assert_eq!(parse_numeric_entry("abc", NumericDomain::DEFAULT_BPM), None);
-        assert_eq!(parse_numeric_entry("120 bpm", NumericDomain::DEFAULT_FREQ), None);
-        assert_eq!(parse_numeric_entry("1.2.3", NumericDomain::Normalized), None);
+        assert_eq!(
+            parse_numeric_entry("120 bpm", NumericDomain::DEFAULT_FREQ),
+            None
+        );
+        assert_eq!(
+            parse_numeric_entry("1.2.3", NumericDomain::Normalized),
+            None
+        );
         assert_eq!(parse_numeric_entry("Z4", NumericDomain::MidiNote), None);
     }
 

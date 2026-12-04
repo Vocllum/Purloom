@@ -1,15 +1,17 @@
 use std::path::PathBuf;
 
+use purloom_app::legacy_domain::timeline::{GridMode, Viewport};
+use purloom_app::legacy_domain::views::ArrangementAction as Act;
+use purloom_app::legacy_domain::views::{
+    ClipEdge, ContextTarget, ControlPhase, DragPhase, LoopGrab,
+};
+use purloom_app::legacy_domain::Modifiers;
 use purloom_app::lifecycle::Choice;
 use purloom_app::{AppAction as A, ExportRequest, ViewContext};
 use purloom_audio_io::{Dither, OutputFormat};
 use purloom_core::{AssetId, ClipId, Command, LoopRange, Project, Tick, TrackId, TrackMix};
 use purloom_engine::{ExportRange, ExportRate};
 use purloom_gfx::Point;
-use purloom_app::legacy_domain::timeline::{GridMode, Viewport};
-use purloom_app::legacy_domain::views::ArrangementAction as Act;
-use purloom_app::legacy_domain::views::{ClipEdge, ContextTarget, ControlPhase, DragPhase, LoopGrab};
-use purloom_app::legacy_domain::Modifiers;
 
 use super::Dice;
 use crate::studio_e2e_support::gestures::ctx;

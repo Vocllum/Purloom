@@ -9,12 +9,12 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use purloom_app::legacy_domain::timeline::{GridMode, Viewport};
 use purloom_app::lifecycle::{create_project, project_file};
 use purloom_app::studio::{NoticeKind, Services, Studio, StudioEvent};
 use purloom_app::ViewContext;
 use purloom_audio_io::OutputFormat::{Pcm16, Pcm24};
 use purloom_core::{open_project, Asset, AssetId, Clip, ClipId, Project, Track};
-use purloom_app::legacy_domain::timeline::{GridMode, Viewport};
 
 use crate::lifecycle_support::{wav, Temp};
 

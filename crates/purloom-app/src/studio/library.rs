@@ -846,8 +846,8 @@ pub(super) fn read_and_validate_preset_file(path: &Path) -> Result<DevicePreset,
         path: path.to_path_buf(),
         source,
     })?;
-    let preset: DevicePreset = serde_json::from_slice(&raw)
-        .map_err(|err| LibraryError::InvalidPreset(err.to_string()))?;
+    let preset: DevicePreset =
+        serde_json::from_slice(&raw).map_err(|err| LibraryError::InvalidPreset(err.to_string()))?;
     preset.validate()?;
     Ok(preset)
 }

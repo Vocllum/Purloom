@@ -41,7 +41,10 @@ pub(crate) fn paint_device_peek(
         radius: 3.0,
         color: tcol,
     });
-    let left_hdr = if let Some(prev) = dev_idx.and_then(|i| i.checked_sub(1)).and_then(|i| vm.devices.get(i)) {
+    let left_hdr = if let Some(prev) = dev_idx
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| vm.devices.get(i))
+    {
         format!("{tr_name} › {}", prev.name)
     } else {
         format!("{tr_name} ›")

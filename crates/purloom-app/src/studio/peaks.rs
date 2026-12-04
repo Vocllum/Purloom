@@ -345,9 +345,8 @@ impl Studio {
             let clip_start_frame = rate_map.frame_at(clip.start);
             for (col, slot) in out.iter_mut().enumerate() {
                 let col_i128 = col as i128;
-                let c_start = Tick(
-                    (i128::from(start_tick.0) + (span * col_i128) / cols_i128) as i64,
-                );
+                let c_start =
+                    Tick((i128::from(start_tick.0) + (span * col_i128) / cols_i128) as i64);
                 let c_end = Tick(
                     ((i128::from(start_tick.0) + (span * (col_i128 + 1)) / cols_i128) as i64)
                         .max(c_start.0 + 1),

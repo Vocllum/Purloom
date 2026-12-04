@@ -13,9 +13,7 @@ use purloom_engine::{
     WorkerGeneration, WorkerPluginSpec, WorkerSupervisorBackend, MAX_DAG_WORKERS,
 };
 
-use super::{
-    refused, AutomationTarget, HostedPluginRecord, RecordingInputChoices, Studio,
-};
+use super::{refused, AutomationTarget, HostedPluginRecord, RecordingInputChoices, Studio};
 use crate::audio::DeviceListing;
 use crate::editor::Applied;
 use crate::playback::PlaybackState;

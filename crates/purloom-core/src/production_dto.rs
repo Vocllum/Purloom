@@ -707,10 +707,13 @@ pub(crate) fn production_dto(meta: &ProductionMeta) -> Option<ProductionMetaDto>
             metronome_enabled: meta.studio_flags.metronome_enabled,
             automation_write_enabled: meta.studio_flags.automation_write_enabled,
             groove_pct: meta.studio_flags.groove_pct,
-            key_signature: meta.studio_flags.key_signature.map(|ks| KeySignatureSpecDto {
-                root_pitch_class: ks.root_pitch_class,
-                scale_code: ks.scale_code,
-            }),
+            key_signature: meta
+                .studio_flags
+                .key_signature
+                .map(|ks| KeySignatureSpecDto {
+                    root_pitch_class: ks.root_pitch_class,
+                    scale_code: ks.scale_code,
+                }),
             snap_division: meta.studio_flags.snap_division.clone(),
             grid_division: meta.studio_flags.grid_division.clone(),
             comp_settings: CompSettingsDto {
@@ -751,9 +754,9 @@ pub(crate) fn production_dto(meta: &ProductionMeta) -> Option<ProductionMetaDto>
                     TrackInputSource::MonoAudio { channel } => {
                         TrackInputSourceDto::MonoAudio { channel }
                     }
-                    TrackInputSource::TrackOutput { track } => TrackInputSourceDto::TrackOutput {
-                        track: track.0,
-                    },
+                    TrackInputSource::TrackOutput { track } => {
+                        TrackInputSourceDto::TrackOutput { track: track.0 }
+                    }
                 },
                 output: match io.output {
                     TrackOutputDest::ParentOrMaster => TrackOutputDestDto::ParentOrMaster,
@@ -941,12 +944,8 @@ pub(crate) fn build_production(dto: Option<ProductionMetaDto>) -> Result<Product
         let io = TrackIoRoute {
             input: match entry.input {
                 TrackInputSourceDto::None => TrackInputSource::None,
-                TrackInputSourceDto::AllMidi { channel } => {
-                    TrackInputSource::AllMidi { channel }
-                }
-                TrackInputSourceDto::StereoAudio { pair } => {
-                    TrackInputSource::StereoAudio { pair }
-                }
+                TrackInputSourceDto::AllMidi { channel } => TrackInputSource::AllMidi { channel },
+                TrackInputSourceDto::StereoAudio { pair } => TrackInputSource::StereoAudio { pair },
                 TrackInputSourceDto::MonoAudio { channel } => {
                     TrackInputSource::MonoAudio { channel }
                 }
@@ -973,7 +972,10 @@ pub(crate) fn build_production(dto: Option<ProductionMetaDto>) -> Result<Product
 
     let mut clip_colors = BTreeMap::new();
     for entry in dto.clip_colors {
-        if clip_colors.insert(ClipId(entry.clip), entry.color).is_some() {
+        if clip_colors
+            .insert(ClipId(entry.clip), entry.color)
+            .is_some()
+        {
             return Err(Error::InvariantViolation(InvariantViolation::StudioState));
         }
     }

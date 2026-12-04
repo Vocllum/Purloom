@@ -3,11 +3,11 @@ use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::legacy_domain::views::ExtensionContribution;
 use purloom_core::{
     hash_file, ClipId, Command, DeviceId, LoopRange, NewNote, ParamKey, Project, Tempo, TempoMap,
     Tick, TrackId, TrackMix,
 };
-use crate::legacy_domain::views::ExtensionContribution;
 use serde::{Deserialize, Deserializer};
 
 use crate::editor::{ActionScope, Selection};

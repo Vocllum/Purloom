@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use purloom_audio_io::{atomic_write_bytes, encode_wav, import_wav, Dither, ImportedWav, OutputFormat};
+use purloom_audio_io::{
+    atomic_write_bytes, encode_wav, import_wav, Dither, ImportedWav, OutputFormat,
+};
 use purloom_core::{
     AssetId, AssetStatus, ClipId, Command, ExprBreakpoint, LaneId, LanePoint, LauncherSlot,
     LoopRange, Meter, MeterMap, ModuleKind, NewNote, NoteExpression, Project, SegmentCurve,
@@ -56,8 +58,8 @@ fn add_factory_suite(
     position: usize,
     kind: &str,
 ) -> purloom_core::Result<()> {
-    let def = factory_def(kind, 1)
-        .unwrap_or_else(|| panic!("missing built-in suite template {kind}"))?;
+    let def =
+        factory_def(kind, 1).unwrap_or_else(|| panic!("missing built-in suite template {kind}"))?;
     project.apply(Command::AddSuiteDevice {
         track,
         position,
@@ -91,9 +93,7 @@ fn add_note_clip(
     Ok(clip_id)
 }
 
-fn import_starter_assets(
-    dir: &Path,
-) -> Result<Vec<(ImportedWav, AssetId)>, SampleError> {
+fn import_starter_assets(dir: &Path) -> Result<Vec<(ImportedWav, AssetId)>, SampleError> {
     if dir.exists() && !dir.is_dir() {
         return Err(SampleError::NotADirectory(dir.to_path_buf()));
     }
@@ -216,7 +216,13 @@ pub fn build_starter_project(
                 }
             }
         }
-        add_note_clip(&mut project, drums, Tick(0), Tick(4 * BAR_TICKS), drum_notes)?;
+        add_note_clip(
+            &mut project,
+            drums,
+            Tick(0),
+            Tick(4 * BAR_TICKS),
+            drum_notes,
+        )?;
 
         // Track 2: Keys (purloom.basic-synth + peak-eq + feedback-echo + reverb)
         let keys = project.add_track("Keys")?;
@@ -235,25 +241,106 @@ pub fn build_starter_project(
         add_factory_suite(&mut project, keys, 3, "purloom.reverb")?;
 
         let keys_clip_1 = vec![
-            NewNote { start: Tick(0), length: Tick(BEAT_TICKS * 2), key: 60, velocity: 96 },
-            NewNote { start: Tick(0), length: Tick(BEAT_TICKS * 2), key: 64, velocity: 92 },
-            NewNote { start: Tick(0), length: Tick(BEAT_TICKS * 2), key: 67, velocity: 92 },
-            NewNote { start: Tick(BEAT_TICKS * 2), length: Tick(BEAT_TICKS * 2), key: 62, velocity: 96 },
-            NewNote { start: Tick(BEAT_TICKS * 2), length: Tick(BEAT_TICKS * 2), key: 65, velocity: 92 },
-            NewNote { start: Tick(BEAT_TICKS * 2), length: Tick(BEAT_TICKS * 2), key: 69, velocity: 92 },
-            NewNote { start: Tick(BAR_TICKS), length: Tick(BEAT_TICKS * 3), key: 64, velocity: 94 },
-            NewNote { start: Tick(BAR_TICKS), length: Tick(BEAT_TICKS * 3), key: 67, velocity: 90 },
-            NewNote { start: Tick(BAR_TICKS), length: Tick(BEAT_TICKS * 3), key: 71, velocity: 90 },
+            NewNote {
+                start: Tick(0),
+                length: Tick(BEAT_TICKS * 2),
+                key: 60,
+                velocity: 96,
+            },
+            NewNote {
+                start: Tick(0),
+                length: Tick(BEAT_TICKS * 2),
+                key: 64,
+                velocity: 92,
+            },
+            NewNote {
+                start: Tick(0),
+                length: Tick(BEAT_TICKS * 2),
+                key: 67,
+                velocity: 92,
+            },
+            NewNote {
+                start: Tick(BEAT_TICKS * 2),
+                length: Tick(BEAT_TICKS * 2),
+                key: 62,
+                velocity: 96,
+            },
+            NewNote {
+                start: Tick(BEAT_TICKS * 2),
+                length: Tick(BEAT_TICKS * 2),
+                key: 65,
+                velocity: 92,
+            },
+            NewNote {
+                start: Tick(BEAT_TICKS * 2),
+                length: Tick(BEAT_TICKS * 2),
+                key: 69,
+                velocity: 92,
+            },
+            NewNote {
+                start: Tick(BAR_TICKS),
+                length: Tick(BEAT_TICKS * 3),
+                key: 64,
+                velocity: 94,
+            },
+            NewNote {
+                start: Tick(BAR_TICKS),
+                length: Tick(BEAT_TICKS * 3),
+                key: 67,
+                velocity: 90,
+            },
+            NewNote {
+                start: Tick(BAR_TICKS),
+                length: Tick(BEAT_TICKS * 3),
+                key: 71,
+                velocity: 90,
+            },
         ];
-        add_note_clip(&mut project, keys, Tick(0), Tick(2 * BAR_TICKS), keys_clip_1)?;
+        add_note_clip(
+            &mut project,
+            keys,
+            Tick(0),
+            Tick(2 * BAR_TICKS),
+            keys_clip_1,
+        )?;
 
         let keys_clip_2 = vec![
-            NewNote { start: Tick(0), length: Tick(BEAT_TICKS * 2), key: 57, velocity: 95 },
-            NewNote { start: Tick(0), length: Tick(BEAT_TICKS * 2), key: 60, velocity: 90 },
-            NewNote { start: Tick(0), length: Tick(BEAT_TICKS * 2), key: 64, velocity: 90 },
-            NewNote { start: Tick(BAR_TICKS), length: Tick(BEAT_TICKS * 3), key: 59, velocity: 95 },
-            NewNote { start: Tick(BAR_TICKS), length: Tick(BEAT_TICKS * 3), key: 62, velocity: 90 },
-            NewNote { start: Tick(BAR_TICKS), length: Tick(BEAT_TICKS * 3), key: 67, velocity: 90 },
+            NewNote {
+                start: Tick(0),
+                length: Tick(BEAT_TICKS * 2),
+                key: 57,
+                velocity: 95,
+            },
+            NewNote {
+                start: Tick(0),
+                length: Tick(BEAT_TICKS * 2),
+                key: 60,
+                velocity: 90,
+            },
+            NewNote {
+                start: Tick(0),
+                length: Tick(BEAT_TICKS * 2),
+                key: 64,
+                velocity: 90,
+            },
+            NewNote {
+                start: Tick(BAR_TICKS),
+                length: Tick(BEAT_TICKS * 3),
+                key: 59,
+                velocity: 95,
+            },
+            NewNote {
+                start: Tick(BAR_TICKS),
+                length: Tick(BEAT_TICKS * 3),
+                key: 62,
+                velocity: 90,
+            },
+            NewNote {
+                start: Tick(BAR_TICKS),
+                length: Tick(BEAT_TICKS * 3),
+                key: 67,
+                velocity: 90,
+            },
         ];
         add_note_clip(
             &mut project,
@@ -278,11 +365,36 @@ pub fn build_starter_project(
         add_factory_suite(&mut project, bass, 1, "purloom.compressor")?;
 
         let bass_notes = vec![
-            NewNote { start: Tick(0), length: Tick(BEAT_TICKS * 2), key: 36, velocity: 108 },
-            NewNote { start: Tick(BEAT_TICKS * 2), length: Tick(BEAT_TICKS * 2), key: 38, velocity: 104 },
-            NewNote { start: Tick(BAR_TICKS), length: Tick(BAR_TICKS), key: 40, velocity: 106 },
-            NewNote { start: Tick(2 * BAR_TICKS), length: Tick(BAR_TICKS), key: 33, velocity: 108 },
-            NewNote { start: Tick(3 * BAR_TICKS), length: Tick(BAR_TICKS), key: 35, velocity: 104 },
+            NewNote {
+                start: Tick(0),
+                length: Tick(BEAT_TICKS * 2),
+                key: 36,
+                velocity: 108,
+            },
+            NewNote {
+                start: Tick(BEAT_TICKS * 2),
+                length: Tick(BEAT_TICKS * 2),
+                key: 38,
+                velocity: 104,
+            },
+            NewNote {
+                start: Tick(BAR_TICKS),
+                length: Tick(BAR_TICKS),
+                key: 40,
+                velocity: 106,
+            },
+            NewNote {
+                start: Tick(2 * BAR_TICKS),
+                length: Tick(BAR_TICKS),
+                key: 33,
+                velocity: 108,
+            },
+            NewNote {
+                start: Tick(3 * BAR_TICKS),
+                length: Tick(BAR_TICKS),
+                key: 35,
+                velocity: 104,
+            },
         ];
         add_note_clip(&mut project, bass, Tick(0), Tick(4 * BAR_TICKS), bass_notes)?;
 
@@ -331,12 +443,13 @@ fn write_stereo_asset(
     format: OutputFormat,
 ) -> Result<ImportedWav, SampleError> {
     let target = media_dir.join(name);
-    let bytes = encode_wav(samples, channels, STARTER_RATE, format, Dither::None).map_err(
-        |source| SampleError::Audio {
-            path: target.clone(),
-            source,
-        },
-    )?;
+    let bytes =
+        encode_wav(samples, channels, STARTER_RATE, format, Dither::None).map_err(|source| {
+            SampleError::Audio {
+                path: target.clone(),
+                source,
+            }
+        })?;
     atomic_write_bytes(&target, &bytes).map_err(|source| SampleError::Io {
         action: "write",
         path: target.clone(),
@@ -725,7 +838,13 @@ pub fn build_reference_project(
             note_16th(3, 12, 3, 38, 108),
             note_16th(3, 15, 1, 36, 84),
         ];
-        let bass_clip = add_note_clip(&mut project, bass_tr, Tick(0), Tick(4 * BAR_TICKS), bass_notes_1)?;
+        let bass_clip = add_note_clip(
+            &mut project,
+            bass_tr,
+            Tick(0),
+            Tick(4 * BAR_TICKS),
+            bass_notes_1,
+        )?;
         let _ = add_note_clip(
             &mut project,
             bass_tr,
@@ -803,8 +922,13 @@ pub fn build_reference_project(
             note_16th(3, 10, 4, 72, 94),
             note_16th(3, 14, 2, 76, 96),
         ];
-        let keys_clip_1 =
-            add_note_clip(&mut project, keys_tr, Tick(0), Tick(4 * BAR_TICKS), keys_notes_1)?;
+        let keys_clip_1 = add_note_clip(
+            &mut project,
+            keys_tr,
+            Tick(0),
+            Tick(4 * BAR_TICKS),
+            keys_notes_1,
+        )?;
         // Attach real per-note MPE expression on the first 2 Keys notes
         let mpe_note_ids: Vec<_> = project
             .note_clip(keys_clip_1)
@@ -970,8 +1094,13 @@ pub fn build_reference_project(
             note_16th(3, 8, 4, 81, 102),
             note_16th(3, 12, 4, 74, 92),
         ];
-        let lead_clip_1 =
-            add_note_clip(&mut project, lead_tr, Tick(0), Tick(4 * BAR_TICKS), lead_notes_1)?;
+        let lead_clip_1 = add_note_clip(
+            &mut project,
+            lead_tr,
+            Tick(0),
+            Tick(4 * BAR_TICKS),
+            lead_notes_1,
+        )?;
         let lead_clip_2 = add_note_clip(
             &mut project,
             lead_tr,
@@ -1027,11 +1156,31 @@ pub fn build_reference_project(
         project.apply(Command::AddLane {
             target: Target::Gain(keys_tr),
             points: vec![
-                LanePoint { tick: Tick(0), value: 0.72, shape: Shape::Linear },
-                LanePoint { tick: Tick(2 * BAR_TICKS), value: 0.84, shape: Shape::Linear },
-                LanePoint { tick: Tick(4 * BAR_TICKS), value: 0.94, shape: Shape::Linear },
-                LanePoint { tick: Tick(6 * BAR_TICKS), value: 0.80, shape: Shape::Linear },
-                LanePoint { tick: Tick(8 * BAR_TICKS), value: 0.86, shape: Shape::Linear },
+                LanePoint {
+                    tick: Tick(0),
+                    value: 0.72,
+                    shape: Shape::Linear,
+                },
+                LanePoint {
+                    tick: Tick(2 * BAR_TICKS),
+                    value: 0.84,
+                    shape: Shape::Linear,
+                },
+                LanePoint {
+                    tick: Tick(4 * BAR_TICKS),
+                    value: 0.94,
+                    shape: Shape::Linear,
+                },
+                LanePoint {
+                    tick: Tick(6 * BAR_TICKS),
+                    value: 0.80,
+                    shape: Shape::Linear,
+                },
+                LanePoint {
+                    tick: Tick(8 * BAR_TICKS),
+                    value: 0.86,
+                    shape: Shape::Linear,
+                },
             ],
         })?;
 
@@ -1045,7 +1194,10 @@ pub fn build_reference_project(
             if let Some(cid) = clip_opt {
                 project.apply(Command::CopyToLauncher {
                     clip: cid,
-                    slot: LauncherSlot { track: kick_tr, scene },
+                    slot: LauncherSlot {
+                        track: kick_tr,
+                        scene,
+                    },
                 })?;
             }
         }
@@ -1058,37 +1210,61 @@ pub fn build_reference_project(
             if let Some(cid) = clip_opt {
                 project.apply(Command::CopyToLauncher {
                     clip: cid,
-                    slot: LauncherSlot { track: snare_tr, scene },
+                    slot: LauncherSlot {
+                        track: snare_tr,
+                        scene,
+                    },
                 })?;
             }
         }
         project.apply(Command::CopyToLauncher {
             clip: guitar_clip_1,
-            slot: LauncherSlot { track: guitar_tr, scene: 0 },
+            slot: LauncherSlot {
+                track: guitar_tr,
+                scene: 0,
+            },
         })?;
         project.apply(Command::CopyToLauncher {
             clip: bass_clip,
-            slot: LauncherSlot { track: bass_tr, scene: 1 },
+            slot: LauncherSlot {
+                track: bass_tr,
+                scene: 1,
+            },
         })?;
         project.apply(Command::CopyToLauncher {
             clip: keys_clip_1,
-            slot: LauncherSlot { track: keys_tr, scene: 0 },
+            slot: LauncherSlot {
+                track: keys_tr,
+                scene: 0,
+            },
         })?;
         project.apply(Command::CopyToLauncher {
             clip: keys_clip_2,
-            slot: LauncherSlot { track: keys_tr, scene: 2 },
+            slot: LauncherSlot {
+                track: keys_tr,
+                scene: 2,
+            },
         })?;
         project.apply(Command::CopyToLauncher {
             clip: lead_clip_1,
-            slot: LauncherSlot { track: lead_tr, scene: 1 },
+            slot: LauncherSlot {
+                track: lead_tr,
+                scene: 1,
+            },
         })?;
         project.apply(Command::CopyToLauncher {
             clip: lead_clip_2,
-            slot: LauncherSlot { track: lead_tr, scene: 2 },
+            slot: LauncherSlot {
+                track: lead_tr,
+                scene: 2,
+            },
         })?;
         project.apply(Command::CopyToLauncher {
             clip: vc_main,
-            slot: LauncherSlot { track: vocal_tr, scene: 1 },
+            slot: LauncherSlot {
+                track: vocal_tr,
+                scene: 1,
+            },
         })?;
 
         project.save_atomic(&project_path)?;
@@ -1150,9 +1326,8 @@ mod tests {
     #[test]
     fn reference_project_has_transient_stems_guitar_distinct_takes_and_cross_octave_midi() {
         let dir = TempRefDir::new("ref-waveforms");
-        let mut studio =
-            Studio::create_reference(dir.0.clone(), Services::null(Arc::new(|| {})))
-                .expect("create_reference");
+        let mut studio = Studio::create_reference(dir.0.clone(), Services::null(Arc::new(|| {})))
+            .expect("create_reference");
         studio.start_waveforms();
         studio.wait_waveforms();
         let _ = studio.poll(0.0);
@@ -1161,7 +1336,15 @@ mod tests {
         let mut vm = StudioViewModel::empty(None);
         sync_from_studio(&mut studio, &mut vm, &mut sync, 0.0);
 
-        for name in ["Kick", "Snare", "Guitar", "Vocal Chop", "Bass", "Keys", "Lead"] {
+        for name in [
+            "Kick",
+            "Snare",
+            "Guitar",
+            "Vocal Chop",
+            "Bass",
+            "Keys",
+            "Lead",
+        ] {
             assert!(
                 vm.tracks.iter().any(|t| t.name == name),
                 "missing track {name} in reference project"
@@ -1195,7 +1378,12 @@ mod tests {
         }
 
         // Vocal Chop comping takes 1..3 have distinct waveform peaks.
-        let vocal_tid = vm.tracks.iter().find(|t| t.name == "Vocal Chop").unwrap().id;
+        let vocal_tid = vm
+            .tracks
+            .iter()
+            .find(|t| t.name == "Vocal Chop")
+            .unwrap()
+            .id;
         studio.select_v2_track(TrackId(vocal_tid));
         vm.selected_track_id = vocal_tid;
         sync_from_studio(&mut studio, &mut vm, &mut sync, 0.0);

@@ -8,8 +8,8 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
-    clip_tint, radius, type_scale, ClipHue, CursorIcon, Elevation, HitRegion, HitStack,
-    InputState, Sense, TextAlign, WidgetId, ZLayer,
+    clip_tint, radius, type_scale, ClipHue, CursorIcon, Elevation, HitRegion, HitStack, InputState,
+    Sense, TextAlign, WidgetId, ZLayer,
 };
 use purloom_widgets::{
     draw_icon, draw_pill_button, draw_select_chip, draw_sheet, Icon, PaintCtx, PillVariant,
@@ -563,7 +563,11 @@ fn scene_column_width(grid_w: f32, scene_count: usize) -> f32 {
     }
 }
 
-pub fn layout_launcher(rect: Rect, vm: &StudioViewModel, panel: &LauncherPanelVm) -> LauncherLayout {
+pub fn layout_launcher(
+    rect: Rect,
+    vm: &StudioViewModel,
+    panel: &LauncherPanelVm,
+) -> LauncherLayout {
     let toolbar = Rect::new(rect.x, rect.y, rect.width, LAUNCHER_TOOLBAR_H);
     let bh = 22.0;
     let by = toolbar.center().y - bh * 0.5;
@@ -637,7 +641,9 @@ pub fn layout_launcher(rect: Rect, vm: &StudioViewModel, panel: &LauncherPanelVm
         sx += col_w;
     }
 
-    let add_x = sx.min(scene_header_band.right() - 24.0).max(scene_header_band.x);
+    let add_x = sx
+        .min(scene_header_band.right() - 24.0)
+        .max(scene_header_band.x);
     let add_scene_btn = Rect::new(add_x + 2.0, scene_header_band.y + 11.0, 20.0, 20.0);
 
     // 1:1 row layout matching `arranger::layout_arranger` exactly.
@@ -871,10 +877,14 @@ pub fn register_launcher_hits(layout: &LauncherLayout, hits: &mut HitStack) {
     for row in &layout.rows {
         if let Some(sb) = row.stop_btn {
             hits.add(
-                HitRegion::new(ID_LAUNCHER_TRACK_STOP_BASE.child(row.track_id), sb, Sense::CLICK)
-                    .layer(ZLayer::Base)
-                    .cursor(CursorIcon::Pointer)
-                    .auto_slop(),
+                HitRegion::new(
+                    ID_LAUNCHER_TRACK_STOP_BASE.child(row.track_id),
+                    sb,
+                    Sense::CLICK,
+                )
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer)
+                .auto_slop(),
             );
         }
         if let Some(rb) = row.return_btn {
@@ -1027,7 +1037,12 @@ fn paint_scene_headers(
     for (sc_hdr, sc_vm) in layout.scenes.iter().zip(panel.scenes.iter()) {
         if let Some(accent) = sc_vm.color {
             ctx.cmds.push(Command::Rect {
-                rect: Rect::new(sc_hdr.rect.x + 2.0, sc_hdr.rect.y, sc_hdr.rect.width - 4.0, 2.5),
+                rect: Rect::new(
+                    sc_hdr.rect.x + 2.0,
+                    sc_hdr.rect.y,
+                    sc_hdr.rect.width - 4.0,
+                    2.5,
+                ),
                 radius: 1.0,
                 color: accent,
             });
@@ -1090,7 +1105,10 @@ fn paint_scene_headers(
     );
     ctx.cmds.push(Command::Line {
         from: Point::new(layout.stop_col_header.x + 0.5, layout.stop_col_header.y),
-        to: Point::new(layout.stop_col_header.x + 0.5, layout.stop_col_header.bottom()),
+        to: Point::new(
+            layout.stop_col_header.x + 0.5,
+            layout.stop_col_header.bottom(),
+        ),
         width: 1.0,
         color: pal.line,
     });
@@ -1261,24 +1279,9 @@ fn paint_cell_slot(
             if selected { 1.5 } else { 1.0 },
             base_col,
         ),
-        LauncherSlotState::Queued => (
-            base_col.with_alpha(0.26),
-            pal.playhead,
-            1.6,
-            pal.playhead,
-        ),
-        LauncherSlotState::Playing => (
-            base_col.with_alpha(0.32),
-            base_col,
-            1.6,
-            pal.run,
-        ),
-        LauncherSlotState::Recording => (
-            pal.record.with_alpha(0.26),
-            pal.record,
-            1.6,
-            pal.record,
-        ),
+        LauncherSlotState::Queued => (base_col.with_alpha(0.26), pal.playhead, 1.6, pal.playhead),
+        LauncherSlotState::Playing => (base_col.with_alpha(0.32), base_col, 1.6, pal.run),
+        LauncherSlotState::Recording => (pal.record.with_alpha(0.26), pal.record, 1.6, pal.record),
     };
 
     ctx.cmds.push(Command::RoundedRect {
@@ -1340,7 +1343,12 @@ fn paint_cell_slot(
                 } else {
                     Icon::TrackAudio
                 };
-                draw_icon(ic, badge_r.inflate(-3.0), base_col.with_alpha(0.85), ctx.cmds);
+                draw_icon(
+                    ic,
+                    badge_r.inflate(-3.0),
+                    base_col.with_alpha(0.85),
+                    ctx.cmds,
+                );
             }
         }
         LauncherSlotState::Empty => {}
@@ -1349,8 +1357,14 @@ fn paint_cell_slot(
     // Clip title inside remaining horizontal space.
     let title_x = r.x + swatch_w + 5.0;
     let title_w = (badge_r.x - 2.0 - title_x).max(8.0);
-    let title_h = if r.height >= 34.0 { 16.0 } else { r.height - 4.0 };
-    ctx.cmds.push(Command::PushClip(Rect::new(title_x, r.y, title_w, r.height)));
+    let title_h = if r.height >= 34.0 {
+        16.0
+    } else {
+        r.height - 4.0
+    };
+    ctx.cmds.push(Command::PushClip(Rect::new(
+        title_x, r.y, title_w, r.height,
+    )));
     ctx.text.draw_label(
         &slot.title,
         &type_scale::CAPTION_10,
@@ -1363,7 +1377,10 @@ fn paint_cell_slot(
     // Bottom Follow Action / Launch Quantize micro-badge when cell is tall enough (>= 34px).
     if r.height >= 34.0 {
         let mut meta = String::new();
-        if let Some(fa) = slot.follow_action.filter(|f| f.enabled && f.action_a != LauncherFollowActionKind::None) {
+        if let Some(fa) = slot
+            .follow_action
+            .filter(|f| f.enabled && f.action_a != LauncherFollowActionKind::None)
+        {
             meta.push_str(fa.action_a.badge());
             if fa.chance_a_pct < 100 {
                 meta.push_str(&format!("{}%", fa.chance_a_pct));
@@ -1448,7 +1465,11 @@ fn paint_track_arbitration_controls(
         } else if hov || prs {
             (pal.sheet_3, pal.line_strong, pal.sub)
         } else {
-            (pal.sheet_2, pal.line.with_alpha(0.65), pal.muted.with_alpha(0.5))
+            (
+                pal.sheet_2,
+                pal.line.with_alpha(0.65),
+                pal.muted.with_alpha(0.5),
+            )
         };
         Elevation::E1Raised.emit(rb, radius::CHIP, bg, pal, ctx.cmds);
         ctx.cmds.push(Command::Outline {
@@ -1497,7 +1518,11 @@ fn paint_bottom_bars(ctx: &mut PaintCtx<'_>, layout: &LauncherLayout, panel: &La
         &type_scale::CAPTION_10,
         mr.inflate_xy(-8.0, 0.0),
         TextAlign::Start,
-        if overridden > 0 { pal.playhead } else { pal.muted },
+        if overridden > 0 {
+            pal.playhead
+        } else {
+            pal.muted
+        },
         ctx.cmds,
     );
 

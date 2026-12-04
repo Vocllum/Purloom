@@ -463,8 +463,7 @@ impl V2Workbench {
                             BrowserCategory::Samples
                                 | BrowserCategory::Clips
                                 | BrowserCategory::Files
-                        )
-                    {
+                        ) {
                         format!("试听 › {item_name} ({item_sub}) · 双击或拖拽到轨道插入")
                     } else {
                         format!("{item_name} ({item_sub}) · 双击或拖拽插入")

@@ -1049,9 +1049,7 @@ impl GpuRenderer {
             if self.last_overlay_occluders.is_empty() {
                 enc.encode_high_freq_overlay(&frame.overlay, playhead_color);
             } else {
-                let occluded = frame
-                    .overlay
-                    .occluded(&self.last_overlay_occluders, scale);
+                let occluded = frame.overlay.occluded(&self.last_overlay_occluders, scale);
                 if !occluded.is_empty() {
                     enc.encode_high_freq_overlay(&occluded, playhead_color);
                 }
@@ -1306,7 +1304,11 @@ impl GpuRenderer {
                         {
                             (&ov_pipes.sdf, &ov_pipes.atlas, &ov_pipes.path)
                         } else {
-                            (&self.sdf_pipeline, &self.atlas_pipeline, &self.path_pipeline)
+                            (
+                                &self.sdf_pipeline,
+                                &self.atlas_pipeline,
+                                &self.path_pipeline,
+                            )
                         };
                         draw_calls += self.emit_overlay_ops_with_pipelines(
                             &mut rpass, sdf_pipe, atlas_pipe, path_pipe,
@@ -1645,7 +1647,9 @@ mod tests {
         });
 
         let mut frame = FrameScene::new(base);
-        frame.overlay.push_playhead(Rect::new(80.0, 10.0, 2.0, 140.0));
+        frame
+            .overlay
+            .push_playhead(Rect::new(80.0, 10.0, 2.0, 140.0));
         frame
             .overlay
             .push_meter_bar(Rect::new(176.0, 20.0, 8.0, 120.0), meter_col);
@@ -1663,7 +1667,9 @@ mod tests {
 
         // Move playhead on FrameScene with identical static scene & occluders
         frame.overlay.playheads.clear();
-        frame.overlay.push_playhead(Rect::new(100.0, 10.0, 2.0, 140.0));
+        frame
+            .overlay
+            .push_playhead(Rect::new(100.0, 10.0, 2.0, 140.0));
         let (img2, t2) = renderer
             .render_headless(&frame, 1, playhead_col)
             .expect("gpu render 2");

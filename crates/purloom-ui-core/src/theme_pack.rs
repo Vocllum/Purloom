@@ -351,7 +351,9 @@ impl ThemePack {
 
     pub fn validate_and_sanitize(&mut self) -> Result<(), ThemePackError> {
         if self.schema_version != THEME_PACK_SCHEMA_VERSION {
-            return Err(ThemePackError::UnsupportedSchemaVersion(self.schema_version));
+            return Err(ThemePackError::UnsupportedSchemaVersion(
+                self.schema_version,
+            ));
         }
         let id_trim = self.id.trim();
         if id_trim.is_empty()
@@ -371,7 +373,10 @@ impl ThemePack {
 
         if let Some(craft_params) = &mut self.craft_params {
             for (field, val) in [
-                ("craft_params.highlight_strength", craft_params.highlight_strength),
+                (
+                    "craft_params.highlight_strength",
+                    craft_params.highlight_strength,
+                ),
                 ("craft_params.shadow_strength", craft_params.shadow_strength),
                 ("craft_params.gloss_exponent", craft_params.gloss_exponent),
                 ("craft_params.warmth", craft_params.warmth),
@@ -390,7 +395,10 @@ impl ThemePack {
                 ("clip_material.body_opacity", clip_material.body_opacity),
                 ("clip_material.sand_grain", clip_material.sand_grain),
                 ("clip_material.shoreline_foam", clip_material.shoreline_foam),
-                ("clip_material.glass_rim_alpha", clip_material.glass_rim_alpha),
+                (
+                    "clip_material.glass_rim_alpha",
+                    clip_material.glass_rim_alpha,
+                ),
             ] {
                 if !val.is_finite() {
                     return Err(ThemePackError::NonFiniteFloat(field));
@@ -732,12 +740,7 @@ impl ThemeManifest {
                         grain,
                         ..
                     }) => Some(load_backdrop_image(
-                        pack_dir,
-                        rel,
-                        *fit,
-                        *opacity,
-                        *tint,
-                        *grain,
+                        pack_dir, rel, *fit, *opacity, *tint, *grain,
                     )?),
                     _ => None,
                 };
@@ -866,7 +869,10 @@ fn decode_backdrop_image_path(
     let w = img.width();
     let h = img.height();
     let total_px = u64::from(w) * u64::from(h);
-    if w > MAX_BACKDROP_IMAGE_DIM || h > MAX_BACKDROP_IMAGE_DIM || total_px > MAX_BACKDROP_IMAGE_PIXELS {
+    if w > MAX_BACKDROP_IMAGE_DIM
+        || h > MAX_BACKDROP_IMAGE_DIM
+        || total_px > MAX_BACKDROP_IMAGE_PIXELS
+    {
         return Err(ThemePackError::ImageTooLarge(format!(
             "{w}x{h} exceeds 4096x4096 / 16,777,216 pixel ceiling"
         )));

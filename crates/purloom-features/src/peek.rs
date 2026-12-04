@@ -121,7 +121,10 @@ pub(crate) fn layout_peek_scaled(
         let ac_x = peek.anchor[0] + peek.anchor[2] * 0.5;
         let ac_y = peek.anchor[1] + peek.anchor[3] * 0.5;
         let shift = (1.0 - t).clamp(0.0, 1.0) * 0.28;
-        (dst_cx + (ac_x - dst_cx) * shift, dst_cy + (ac_y - dst_cy) * shift)
+        (
+            dst_cx + (ac_x - dst_cx) * shift,
+            dst_cy + (ac_y - dst_cy) * shift,
+        )
     } else {
         (dst_cx, dst_cy)
     };
@@ -156,7 +159,10 @@ pub(crate) fn layout_peek_scaled(
                         let ky = rect.bottom() - 80.0;
                         let kw = (rect.width - 28.0) / count as f32;
                         for (i, p) in dev.params.iter().enumerate() {
-                            knobs.push((p.id, Rect::new(rect.x + 14.0 + i as f32 * kw, ky, kw, 68.0)));
+                            knobs.push((
+                                p.id,
+                                Rect::new(rect.x + 14.0 + i as f32 * kw, ky, kw, 68.0),
+                            ));
                         }
                     } else {
                         let cols = count.div_ceil(2).clamp(4, 8);
@@ -318,11 +324,7 @@ fn paint_clip_peek(
     input: &InputState,
 ) {
     let pal = ctx.palette;
-    let secondary_ink = if ctx.is_dark() {
-        pal.sub
-    } else {
-        pal.muted
-    };
+    let secondary_ink = if ctx.is_dark() { pal.sub } else { pal.muted };
     let r = layout.rect;
     let clip = match layout.target {
         PeekTarget::Clip(cid) => vm.clips.iter().find(|c| c.id == cid),
@@ -487,7 +489,13 @@ fn paint_clip_peek(
         let vmin = stats_notes.iter().map(|n| n.velocity).min().unwrap_or(0);
         let vmax = stats_notes.iter().map(|n| n.velocity).max().unwrap_or(0);
         if sel_cnt > 0 {
-            format!("已选 {} · {} 个音符 · 力度 {}–{}", sel_cnt, vm.midi_notes.len(), vmin, vmax)
+            format!(
+                "已选 {} · {} 个音符 · 力度 {}–{}",
+                sel_cnt,
+                vm.midi_notes.len(),
+                vmin,
+                vmax
+            )
         } else {
             format!("{} 个音符 · 力度 {}–{}", vm.midi_notes.len(), vmin, vmax)
         }
@@ -556,7 +564,10 @@ mod tests {
                     center
                 );
                 if offset == [0.0, 0.0]
-                    && matches!(target, PeekTarget::Clip(_) | PeekTarget::Device(_) | PeekTarget::Track(_))
+                    && matches!(
+                        target,
+                        PeekTarget::Clip(_) | PeekTarget::Device(_) | PeekTarget::Track(_)
+                    )
                 {
                     assert!(
                         pl.rect.x >= center.x + TRACK_HEADER_W + 12.0 - 0.01,
@@ -586,9 +597,7 @@ mod tests {
         paint_peek(&mut ctx, &layout, &peek, &vm, &input);
 
         let glass_fill = cmds.iter().find_map(|c| match c {
-            Command::RoundedRect { rect, fill, .. }
-                if (*rect == layout.rect) && fill.a > 0.5 =>
-            {
+            Command::RoundedRect { rect, fill, .. } if (*rect == layout.rect) && fill.a > 0.5 => {
                 Some(*fill)
             }
             _ => None,

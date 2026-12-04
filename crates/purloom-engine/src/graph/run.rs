@@ -1493,9 +1493,8 @@ impl GraphPlan {
                         tick: Some(Tick::new(1, tick.beats)),
                         grid: step_frame,
                     };
-                    let sc_s = sidechain.and_then(|(sl, sr)| {
-                        Some((sl.get(s..s + 1)?, sr.get(s..s + 1)?))
-                    });
+                    let sc_s =
+                        sidechain.and_then(|(sl, sr)| Some((sl.get(s..s + 1)?, sr.get(s..s + 1)?)));
                     invoke_sample(node, io_frame, s, s == 0, sc_s, &mut self.stats);
                 }
                 for out in &mut node.outputs[..node.ports.len()] {

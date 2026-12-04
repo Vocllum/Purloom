@@ -293,7 +293,9 @@ fn backdrop_time_sec_decouples_tide_animation_and_overlay_fast_path() {
 
     let mut frame = FrameScene::new(scene);
     frame.backdrop_time_sec = Some(0.5);
-    frame.overlay.push_playhead(Rect::new(20.0, 0.0, 2.0, 160.0));
+    frame
+        .overlay
+        .push_playhead(Rect::new(20.0, 0.0, 2.0, 160.0));
 
     let (img1, t1) = renderer
         .render_headless(&frame, 1, Color::rgb(0xC5, 0x9A, 0x3E))
@@ -304,7 +306,9 @@ fn backdrop_time_sec_decouples_tide_animation_and_overlay_fast_path() {
     // Advance backdrop_time_sec & move playhead: MUST keep static_cache_hit == true & atlas_uploads == 0!
     frame.backdrop_time_sec = Some(4.5);
     frame.overlay.clear();
-    frame.overlay.push_playhead(Rect::new(60.0, 0.0, 2.0, 160.0));
+    frame
+        .overlay
+        .push_playhead(Rect::new(60.0, 0.0, 2.0, 160.0));
     let (img2, t2) = renderer
         .render_headless(&frame, 1, Color::rgb(0xC5, 0x9A, 0x3E))
         .expect("tide frame 2");
@@ -333,7 +337,10 @@ fn backdrop_time_sec_decouples_tide_animation_and_overlay_fast_path() {
 
     // Exercise decoupled overlay + backdrop headless fast path
     let mut ov3 = OverlayScene::new();
-    ov3.push_playhead(Rect::new(90.0, 0.0, 2.0, 160.0), Color::rgb(0xC5, 0x9A, 0x3E));
+    ov3.push_playhead(
+        Rect::new(90.0, 0.0, 2.0, 160.0),
+        Color::rgb(0xC5, 0x9A, 0x3E),
+    );
     let (img3, t3) = renderer
         .render_overlay_and_backdrop_headless(&ov3, 1.0, Some(8.25))
         .expect("overlay+backdrop fast path 3");
@@ -355,12 +362,18 @@ fn backdrop_time_sec_decouples_tide_animation_and_overlay_fast_path() {
 
     // Same backdrop_time_sec, new overlay: 0 blur_passes (zero scene_tex redraw)!
     let mut ov4 = OverlayScene::new();
-    ov4.push_playhead(Rect::new(105.0, 0.0, 2.0, 160.0), Color::rgb(0xC5, 0x9A, 0x3E));
+    ov4.push_playhead(
+        Rect::new(105.0, 0.0, 2.0, 160.0),
+        Color::rgb(0xC5, 0x9A, 0x3E),
+    );
     let (img4, t4) = renderer
         .render_overlay_and_backdrop_headless(&ov4, 1.0, Some(8.25))
         .expect("overlay-only fast path 4");
     assert!(t4.static_cache_hit);
-    assert_eq!(t4.blur_passes, 0, "unchanged backdrop_time_sec must skip scene_tex redraw");
+    assert_eq!(
+        t4.blur_passes, 0,
+        "unchanged backdrop_time_sec must skip scene_tex redraw"
+    );
     let p105 = img4.pixel(106, 20).expect("playhead x=106");
     assert!(p105[0] > 160 && p105[2] < 90);
 }
@@ -435,8 +448,14 @@ fn retained_layers_isolation_and_clipped_blur() {
     // Outside layer0_bounds (x=20..24, y=20): stripes must stay crisp (not blurred!)
     let crisp_white = img.pixel(17, 20).expect("crisp white stripe");
     let crisp_dark = img.pixel(21, 20).expect("crisp dark stripe");
-    assert!(crisp_white[0] > 215, "outside layer0 must stay unblurred white");
-    assert!(crisp_dark[0] < 40, "outside layer0 must stay unblurred dark");
+    assert!(
+        crisp_white[0] > 215,
+        "outside layer0 must stay unblurred white"
+    );
+    assert!(
+        crisp_dark[0] < 40,
+        "outside layer0 must stay unblurred dark"
+    );
 
     // Inside layer0_bounds (x=90, y=80): blurred stripes should be mid-grey (~125)
     let blurred = img.pixel(90, 80).expect("blurred interior");
@@ -626,7 +645,10 @@ fn tide_backdrop_shader_non_clipping_and_wave_modulation() {
             }
         }
     }
-    assert!(changed > 5000, "Tide waves should modulate smoothly across time");
+    assert!(
+        changed > 5000,
+        "Tide waves should modulate smoothly across time"
+    );
 }
 
 #[test]
@@ -881,12 +903,9 @@ fn multi_frame_blur_and_overlay_ring_stability() {
     let mut frame = FrameScene::new(scene);
     for f in 0..16u32 {
         frame.overlay.clear();
-        frame.overlay.push_playhead(Rect::new(
-            16.0 + (f * 15) as f32,
-            10.0,
-            2.0,
-            180.0,
-        ));
+        frame
+            .overlay
+            .push_playhead(Rect::new(16.0 + (f * 15) as f32, 10.0, 2.0, 180.0));
         frame.overlay.push_meter_bar(
             Rect::new(300.0, 40.0, 6.0, 10.0 + (f * 6) as f32),
             Color::rgb(0x9C, 0xC0, 0x8A),
@@ -1157,7 +1176,11 @@ fn brushed_metal_alpha_push_layer_and_tiny_rect_parity() {
         });
         let cpu_t = rasterize(&s_tiny).expect("cpu tiny brushed metal");
         let (gpu_t, _) = renderer
-            .render_headless(&FrameScene::new(s_tiny), epoch, Color::rgb(0xFF, 0xFF, 0xFF))
+            .render_headless(
+                &FrameScene::new(s_tiny),
+                epoch,
+                Color::rgb(0xFF, 0xFF, 0xFF),
+            )
             .expect("gpu tiny brushed metal");
 
         let px_1x1_x = (8.5 * scale).floor() as u32;
@@ -1373,7 +1396,9 @@ fn present_pipelines_multi_format_and_overlay_parity() {
         let mut frame = FrameScene::new(scene);
         frame.backdrop_time_sec = Some(1.5);
         if with_overlay {
-            frame.overlay.push_playhead(Rect::new(40.0, 50.0, 2.0, 54.0));
+            frame
+                .overlay
+                .push_playhead(Rect::new(40.0, 50.0, 2.0, 54.0));
             frame.overlay.push_meter_bar(
                 Rect::new(90.0, 56.0, 8.0, 40.0),
                 Color::rgba(0x40, 0xC8, 0x70, 0xB4),
@@ -1390,7 +1415,12 @@ fn present_pipelines_multi_format_and_overlay_parity() {
         .render_headless_with_format(&frame_ov, 1, playhead_col, wgpu::TextureFormat::Rgba8Unorm)
         .expect("baseline Rgba8Unorm with overlay");
     let (base_empty, _) = renderer
-        .render_headless_with_format(&frame_empty, 1, playhead_col, wgpu::TextureFormat::Rgba8Unorm)
+        .render_headless_with_format(
+            &frame_empty,
+            1,
+            playhead_col,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
         .expect("baseline Rgba8Unorm empty overlay");
 
     let mut ov_scene = OverlayScene::new();
@@ -1406,8 +1436,7 @@ fn present_pipelines_multi_format_and_overlay_parity() {
         mask: ov_mask,
         color: Color::rgb(0xD8, 0x48, 0x30),
     });
-    let ov_bmp =
-        Arc::new(Bitmap::new(4, 4, [0x20, 0xB0, 0xE0, 0xFF].repeat(16)).expect("ov bmp"));
+    let ov_bmp = Arc::new(Bitmap::new(4, 4, [0x20, 0xB0, 0xE0, 0xFF].repeat(16)).expect("ov bmp"));
     ov_scene.push_command(Command::Image {
         rect: Rect::new(80.0, 62.0, 10.0, 10.0),
         image: ov_bmp,
@@ -1660,7 +1689,10 @@ fn rounded_rect_per_corner_and_inner_shadow_cpu_parity() {
     let mid_left = cpu.pixel(8, 46).expect("inner shadow left mid edge");
     assert_eq!(mid_left, [0xFF, 0xFF, 0xFF, 0xFF]);
     let top_mid = cpu.pixel(28, 36).expect("inner shadow top edge");
-    assert!(top_mid[0] < 0xF0, "top edge should carry directional inner shadow, got {top_mid:?}");
+    assert!(
+        top_mid[0] < 0xF0,
+        "top edge should carry directional inner shadow, got {top_mid:?}"
+    );
 }
 
 #[test]
@@ -1723,7 +1755,8 @@ fn ceramic_cap_rounded_sub_2px_height_matches_cpu_and_gpu_at_corners() {
     for scale in [1.0_f32, 2.0] {
         for h in [1.5_f32, 1.9] {
             for radii in [[0.75_f32; 4], [4.0_f32; 4]] {
-                let mut scene = Scene::with_scale((48.0 * scale) as u32, (32.0 * scale) as u32, scale, bg);
+                let mut scene =
+                    Scene::with_scale((48.0 * scale) as u32, (32.0 * scale) as u32, scale, bg);
                 scene.push(Command::CeramicCap {
                     rect: Rect::new(10.0, 10.0, 20.0, h),
                     radii,
@@ -1829,8 +1862,15 @@ fn large_backdrop_over_2048px_and_image_styled_fit_tint_tile_render_on_gpu_and_c
     let g_tl = gpu.pixel(20, 20).expect("gpu tl");
     let c_br = cpu.pixel(300, 160).expect("cpu br");
     let g_br = gpu.pixel(300, 160).expect("gpu br");
-    assert_ne!(g_tl, [0x10, 0x10, 0x10, 0xFF], "2560x1440 backdrop must not be dropped");
-    assert_ne!(g_tl, g_br, "2560x1440 gradient backdrop must vary across viewport");
+    assert_ne!(
+        g_tl,
+        [0x10, 0x10, 0x10, 0xFF],
+        "2560x1440 backdrop must not be dropped"
+    );
+    assert_ne!(
+        g_tl, g_br,
+        "2560x1440 gradient backdrop must vary across viewport"
+    );
     for ch in 0..3 {
         assert!(
             (i32::from(c_tl[ch]) - i32::from(g_tl[ch])).abs() <= 16,
@@ -1864,9 +1904,17 @@ fn large_backdrop_over_2048px_and_image_styled_fit_tint_tile_render_on_gpu_and_c
     });
     let tile_cpu = rasterize(&tile_scene).expect("cpu tile");
     let (tile_gpu, _) = renderer
-        .render_headless(&FrameScene::new(tile_scene), 2, Color::rgb(0xC5, 0x9A, 0x3E))
+        .render_headless(
+            &FrameScene::new(tile_scene),
+            2,
+            Color::rgb(0xC5, 0x9A, 0x3E),
+        )
         .expect("gpu tile");
-    assert_eq!(tile_gpu.pixel(10, 10), Some([0x08, 0x18, 0x22, 0xFF]), "rounded corner clipped");
+    assert_eq!(
+        tile_gpu.pixel(10, 10),
+        Some([0x08, 0x18, 0x22, 0xFF]),
+        "rounded corner clipped"
+    );
     let tc = tile_cpu.pixel(50, 50).expect("cpu tile mid");
     let tg = tile_gpu.pixel(50, 50).expect("gpu tile mid");
     for ch in 0..3 {
@@ -1913,6 +1961,12 @@ fn tide_clip_sand_header_and_seaglass_body_render_on_gpu_and_cpu() {
     assert!(head_gpu[0] > 120 && head_gpu[1] > 140);
     assert!(head_cpu[0] > 120 && head_cpu[1] > 140);
     // Sea-glass body is translucent aqua over #F4F9FA
-    assert!(body_gpu[2] > body_gpu[0], "seaglass should lean aqua: {body_gpu:?}");
-    assert!(body_cpu[2] > body_cpu[0], "cpu seaglass should lean aqua: {body_cpu:?}");
+    assert!(
+        body_gpu[2] > body_gpu[0],
+        "seaglass should lean aqua: {body_gpu:?}"
+    );
+    assert!(
+        body_cpu[2] > body_cpu[0],
+        "cpu seaglass should lean aqua: {body_cpu:?}"
+    );
 }

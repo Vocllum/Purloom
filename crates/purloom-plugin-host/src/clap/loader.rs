@@ -1088,7 +1088,11 @@ impl ClapPluginInstance {
 
     pub fn take_state_dirty(&self) -> bool {
         // SAFETY: `host_inner` stays alive until Drop.
-        unsafe { (*self.host_inner).dirty_marked.swap(false, Ordering::AcqRel) }
+        unsafe {
+            (*self.host_inner)
+                .dirty_marked
+                .swap(false, Ordering::AcqRel)
+        }
     }
 
     pub fn pop_ui_param_event(&self) -> Option<ClapUiParamEvent> {
@@ -1118,9 +1122,9 @@ impl ClapPluginInstance {
             return Vec::new();
         };
         // SAFETY: `params_ext` is non-null and valid for the plugin lifetime.
-        let (Some(count_fn), Some(get_info_fn)) =
-            (unsafe { (*params_ext).count }, unsafe { (*params_ext).get_info })
-        else {
+        let (Some(count_fn), Some(get_info_fn)) = (unsafe { (*params_ext).count }, unsafe {
+            (*params_ext).get_info
+        }) else {
             return Vec::new();
         };
         // SAFETY: `self.plugin` is initialized/activated.
@@ -1217,7 +1221,8 @@ impl ClapPluginInstance {
         let c_text = CString::new(text).ok()?;
         let mut out_value = 0.0_f64;
         // SAFETY: `c_text` is NUL-terminated and `out_value` is writable.
-        let ok = unsafe { text_to_value_fn(self.plugin, param_id, c_text.as_ptr(), &mut out_value) };
+        let ok =
+            unsafe { text_to_value_fn(self.plugin, param_id, c_text.as_ptr(), &mut out_value) };
         if ok && out_value.is_finite() {
             Some(out_value)
         } else {
@@ -1306,10 +1311,9 @@ impl ClapPluginInstance {
                     self.event_list.refill_from_host_events(events, param_mods);
                     let in_events = self.event_list.as_input_events();
                     // SAFETY: `host_inner` stays alive until Drop; `ui_events` is lock-free SPSC.
-                    let ui_ring_ptr =
-                        unsafe { std::ptr::addr_of!((*self.host_inner).ui_events) }
-                            .cast_mut()
-                            .cast::<c_void>();
+                    let ui_ring_ptr = unsafe { std::ptr::addr_of!((*self.host_inner).ui_events) }
+                        .cast_mut()
+                        .cast::<c_void>();
                     let out_events = ClapOutputEvents {
                         ctx: ui_ring_ptr,
                         try_push: Some(output_events_try_push),
@@ -2491,7 +2495,8 @@ mod tests {
                         }
                         // SAFETY: `hdr` points to `ClapEventHeader`.
                         let h = unsafe { *hdr };
-                        if h.space_id == CLAP_CORE_EVENT_SPACE_ID && h.r#type == CLAP_EVENT_PARAM_MOD
+                        if h.space_id == CLAP_CORE_EVENT_SPACE_ID
+                            && h.r#type == CLAP_EVENT_PARAM_MOD
                         {
                             // SAFETY: `CLAP_EVENT_PARAM_MOD` precedes `ClapEventParamMod`.
                             let pm = unsafe { *(hdr.cast::<ClapEventParamMod>()) };
@@ -2817,7 +2822,10 @@ mod tests {
         assert!(detailed[1].is_automatable);
         assert!(!detailed[1].is_modulatable);
         assert_eq!(inst.get_param_value(101), Some(1250.0));
-        assert_eq!(inst.format_param_value(101, 1250.0), Some("1250 Hz".to_owned()));
+        assert_eq!(
+            inst.format_param_value(101, 1250.0),
+            Some("1250 Hz".to_owned())
+        );
         assert_eq!(inst.parse_param_value(101, "2400 Hz"), Some(2400.0));
 
         // 2. `CLAP_EVENT_PARAM_MOD` + UI `out_events` edit capture in `process()`.

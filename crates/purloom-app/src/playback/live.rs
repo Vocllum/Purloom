@@ -539,7 +539,9 @@ impl PlaybackPort for LivePlayback {
             .unwrap_or_default();
         let rate = session.as_ref().and_then(|status| status.rate);
         let buffer_frames = session.as_ref().and_then(|status| status.buffer_frames);
-        let pdc_latency_frames = session.as_ref().map_or(0, |status| status.pdc_latency_frames);
+        let pdc_latency_frames = session
+            .as_ref()
+            .map_or(0, |status| status.pdc_latency_frames);
         let max_callback_ns = std::mem::take(&mut self.max_callback_ns);
         let cpu_pct = match (rate, buffer_frames) {
             (Some(r), Some(b)) if r > 0 && b > 0 => {
@@ -550,7 +552,9 @@ impl PlaybackPort for LivePlayback {
         };
         let latency_ms = match rate {
             Some(r) if r > 0 => {
-                let total_frames = buffer_frames.unwrap_or(0).saturating_add(pdc_latency_frames);
+                let total_frames = buffer_frames
+                    .unwrap_or(0)
+                    .saturating_add(pdc_latency_frames);
                 (f64::from(total_frames) / f64::from(r) * 1000.0) as f32
             }
             _ => 0.0,

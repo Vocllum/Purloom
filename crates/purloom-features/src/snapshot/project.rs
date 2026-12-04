@@ -34,13 +34,25 @@ pub fn infer_viewport_kind(kind: &super::types::DeviceKindVm) -> DeviceViewportK
         DeviceKindVm::ParallelRack => DeviceViewportKind::Summary,
         DeviceKindVm::Generic { suite_id, .. } => {
             let sid = suite_id.to_ascii_lowercase();
-            if sid.contains("peak-eq") || sid.contains("lowpass") || sid.contains("eq") || sid.contains("filter") {
+            if sid.contains("peak-eq")
+                || sid.contains("lowpass")
+                || sid.contains("eq")
+                || sid.contains("filter")
+            {
                 DeviceViewportKind::FilterEq
-            } else if sid.contains("synth") || sid.contains("fm") || sid.contains("osc") || sid.contains("sampler") {
+            } else if sid.contains("synth")
+                || sid.contains("fm")
+                || sid.contains("osc")
+                || sid.contains("sampler")
+            {
                 DeviceViewportKind::OscillatorAdsr
             } else if sid.contains("compressor") {
                 DeviceViewportKind::CompressorDynamics
-            } else if sid.contains("delay") || sid.contains("echo") || sid.contains("reverb") || sid.contains("chorus") {
+            } else if sid.contains("delay")
+                || sid.contains("echo")
+                || sid.contains("reverb")
+                || sid.contains("chorus")
+            {
                 DeviceViewportKind::TimeScope
             } else if sid.contains("drum") {
                 DeviceViewportKind::DrumPads
@@ -78,14 +90,11 @@ pub fn project_surface_def(
         .map(|ctrl| {
             let target_param = ctrl.target_param.as_ref().and_then(|pk| {
                 let key_str = pk.as_str();
-                params
-                    .iter()
-                    .find(|p| p.key == key_str)
-                    .or_else(|| {
-                        params
-                            .iter()
-                            .find(|p| p.key.rsplit('.').next() == Some(key_str))
-                    })
+                params.iter().find(|p| p.key == key_str).or_else(|| {
+                    params
+                        .iter()
+                        .find(|p| p.key.rsplit('.').next() == Some(key_str))
+                })
             });
             SurfaceControlVm {
                 kind: map_surface_widget_kind(ctrl.kind),
@@ -201,9 +210,15 @@ pub fn project_suite_container(
                 break;
             };
             let kind_str = node.kind.as_str();
-            let domain_badge = if kind_str.contains("synth") || kind_str.contains("osc") || kind_str.contains("drum") {
+            let domain_badge = if kind_str.contains("synth")
+                || kind_str.contains("osc")
+                || kind_str.contains("drum")
+            {
                 "INST"
-            } else if kind_str.contains("lfo") || kind_str.contains("env") || kind_str.contains("follower") {
+            } else if kind_str.contains("lfo")
+                || kind_str.contains("env")
+                || kind_str.contains("follower")
+            {
                 "MOD"
             } else {
                 "FX"
@@ -212,7 +227,13 @@ pub fn project_suite_container(
                 .params
                 .iter()
                 .next()
-                .map(|(k, v)| format!("{} {:.0}%", short_kind_name(k.as_str()), v.clamp(0.0, 1.0) * 100.0))
+                .map(|(k, v)| {
+                    format!(
+                        "{} {:.0}%",
+                        short_kind_name(k.as_str()),
+                        v.clamp(0.0, 1.0) * 100.0
+                    )
+                })
                 .unwrap_or_else(|| "Active".to_owned());
             cells.push(ContainerCellVm {
                 node_id: node.id.0,
@@ -367,10 +388,10 @@ pub fn project_devices_for_track(project: &Project, track_id: u64) -> Vec<Device
         .map(|d| {
             let category = device_category(d).to_owned();
             if let Some(suite) = d.inner.as_deref() {
-                let suite_id = suite
-                    .origin
-                    .as_ref()
-                    .map_or_else(|| d.kind.as_str().to_owned(), |o| o.kind.as_str().to_owned());
+                let suite_id = suite.origin.as_ref().map_or_else(
+                    || d.kind.as_str().to_owned(),
+                    |o| o.kind.as_str().to_owned(),
+                );
                 let name = if suite.name.is_empty() {
                     short_kind_name(&suite_id)
                 } else {
@@ -532,7 +553,12 @@ pub fn project_notes_for_clip(project: &Project, clip_id: u64) -> Vec<MidiNoteVm
                 .map(|e| {
                     e.timbre_envelope
                         .iter()
-                        .map(|bp| ((bp.offset_ticks.0 as f32 / note_len).clamp(0.0, 1.0), bp.value))
+                        .map(|bp| {
+                            (
+                                (bp.offset_ticks.0 as f32 / note_len).clamp(0.0, 1.0),
+                                bp.value,
+                            )
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -578,7 +604,12 @@ pub fn project_comp_takes_for_track(project: &Project, track_id: u64) -> Vec<Com
                         let seed = c.id.0 ^ lane.id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
                         for i in 0..cols {
                             let t = i as f32 / cols as f32;
-                            let env = (0.35 + 0.45 * (t * std::f32::consts::TAU * 4.0 + (seed % 7) as f32).sin().abs()).clamp(0.1, 0.9);
+                            let env = (0.35
+                                + 0.45
+                                    * (t * std::f32::consts::TAU * 4.0 + (seed % 7) as f32)
+                                        .sin()
+                                        .abs())
+                            .clamp(0.1, 0.9);
                             out.push((-env, env));
                         }
                         out
@@ -630,9 +661,23 @@ pub fn group_browser_items_by_section(items: Vec<BrowserItemVm>) -> Vec<BrowserI
 
 pub(super) fn format_key_signature(spec: KeySignatureSpec) -> String {
     const ROOTS: [&str; 12] = [
-        "C", "C#", "D", "E\u{266D}", "E", "F", "F#", "G", "A\u{266D}", "A", "B\u{266D}", "B",
+        "C",
+        "C#",
+        "D",
+        "E\u{266D}",
+        "E",
+        "F",
+        "F#",
+        "G",
+        "A\u{266D}",
+        "A",
+        "B\u{266D}",
+        "B",
     ];
-    let root = ROOTS.get(usize::from(spec.root_pitch_class)).copied().unwrap_or("C");
+    let root = ROOTS
+        .get(usize::from(spec.root_pitch_class))
+        .copied()
+        .unwrap_or("C");
     let scale = match spec.scale_code {
         0 => "大调",
         1 => "小调",
@@ -646,12 +691,18 @@ pub(super) fn format_key_signature(spec: KeySignatureSpec) -> String {
     format!("{root} {scale}")
 }
 
-pub(super) fn format_track_input_label(input: TrackInputSource, project: &Project, kind: TrackKindVm) -> String {
+pub(super) fn format_track_input_label(
+    input: TrackInputSource,
+    project: &Project,
+    kind: TrackKindVm,
+) -> String {
     match input {
         TrackInputSource::None => match kind {
             TrackKindVm::Midi => "全部 MIDI · 通道 1".to_owned(),
             TrackKindVm::Audio => "立体声输入 1–2".to_owned(),
-            TrackKindVm::AudioOrInstrument => TrackKindVm::AudioOrInstrument.default_input_label().to_owned(),
+            TrackKindVm::AudioOrInstrument => TrackKindVm::AudioOrInstrument
+                .default_input_label()
+                .to_owned(),
             TrackKindVm::Group => "编组总线".to_owned(),
             TrackKindVm::Return => "效果返回".to_owned(),
             TrackKindVm::Master => "内部总线".to_owned(),
@@ -703,7 +754,12 @@ fn infer_port_domain(port_key: &str) -> GraphPortDomainVm {
     let k = port_key.to_ascii_lowercase();
     if k.contains("note") || k.contains("event") || k.contains("midi") {
         GraphPortDomainVm::Event
-    } else if k.contains("in") || k.contains("out") || k.contains("audio") || k.contains("left") || k.contains("right") {
+    } else if k.contains("in")
+        || k.contains("out")
+        || k.contains("audio")
+        || k.contains("left")
+        || k.contains("right")
+    {
         if k == "mod_out" || k == "lfo_out" || k == "env_out" {
             GraphPortDomainVm::Control
         } else {
@@ -939,7 +995,8 @@ pub fn project_clip_warps(project: &Project) -> Vec<ClipWarpVm> {
             .assets()
             .get(&clip.asset)
             .map(|asset| {
-                let seconds = clip.source_frames.max(1) as f64 / f64::from(asset.sample_rate.max(1));
+                let seconds =
+                    clip.source_frames.max(1) as f64 / f64::from(asset.sample_rate.max(1));
                 let bpm = project.tempo_map().tempo_at(clip.start).bpm().max(1.0);
                 (seconds * (bpm / 60.0) * PPQ).max(1.0)
             })

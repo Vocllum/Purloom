@@ -1,15 +1,17 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::legacy_domain::views::ControlPhase as UiControlPhase;
 use purloom_core::{ClipId, Command as CoreCommand, NoteId, Target, TrackId};
 use purloom_features::{
     ControlPhase, CrossfadeCurve, ExprLaneKind, StudioViewModel, V2Action, V2Workbench,
 };
-use crate::legacy_domain::views::ControlPhase as UiControlPhase;
 use purloom_ui_core::InputEvent;
 
 use crate::lifecycle::{Choice, V2FileDialogs};
-use crate::studio::{AutoRecordSession, AutoWriteMode, NoticeKind, Polled, Services, Studio, StudioEvent};
+use crate::studio::{
+    AutoRecordSession, AutoWriteMode, NoticeKind, Polled, Services, Studio, StudioEvent,
+};
 use crate::v2_sync::{self, V2SyncState};
 use crate::Applied;
 

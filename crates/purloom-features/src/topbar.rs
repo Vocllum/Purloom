@@ -210,7 +210,12 @@ pub fn layout_topbar_with_pins(rect: Rect, requested_pins: usize) -> TopBarLayou
     let preset_w = if compact_right { 74.0 } else { 86.0 };
     let theme_menu_w = if compact_right { 20.0 } else { 22.0 };
     let preset_btn = Rect::new(rx - preset_w, y_btn, preset_w, btn_h);
-    let theme_menu_btn = Rect::new(preset_btn.right() - theme_menu_w, y_btn, theme_menu_w, btn_h);
+    let theme_menu_btn = Rect::new(
+        preset_btn.right() - theme_menu_w,
+        y_btn,
+        theme_menu_w,
+        btn_h,
+    );
     rx = preset_btn.x - if compact_right { 5.0 } else { 8.0 };
 
     let master_meter = if w >= 1180.0 {
@@ -487,7 +492,12 @@ pub fn register_topbar_hits(layout: &TopBarLayout, hits: &mut HitStack) {
     add_btn(hits, ID_REDO, layout.redo);
     add_btn(hits, ID_SAVE, layout.save);
     add_btn(hits, ID_EXPORT, layout.export);
-    for (idx, r) in layout.pinned_slots.iter().take(layout.pinned_count).enumerate() {
+    for (idx, r) in layout
+        .pinned_slots
+        .iter()
+        .take(layout.pinned_count)
+        .enumerate()
+    {
         add_btn(hits, ID_TOPBAR_PINNED_BASE.child(idx as u64), *r);
     }
     add_btn(hits, ID_REWIND, layout.rewind);
@@ -579,7 +589,14 @@ pub fn paint_topbar_with_auto_mode(
             (rect.width - 8.0).max(0.0),
             (rect.height - 4.0).max(0.0),
         );
-        draw_sheet(bar_r, radius::FLOAT, Some(pal.sheet), pal, ctx.craft, ctx.cmds);
+        draw_sheet(
+            bar_r,
+            radius::FLOAT,
+            Some(pal.sheet),
+            pal,
+            ctx.craft,
+            ctx.cmds,
+        );
     }
 
     // Left: Menu + Brand + Project title + Save status + Undo/Redo/Save/Export
@@ -669,7 +686,12 @@ pub fn paint_topbar_with_auto_mode(
 
     if layout.pinned_count > 0 {
         let top_pins = topbar_pinned_actions(ws);
-        for (idx, r) in layout.pinned_slots.iter().take(layout.pinned_count).enumerate() {
+        for (idx, r) in layout
+            .pinned_slots
+            .iter()
+            .take(layout.pinned_count)
+            .enumerate()
+        {
             let Some(&action_id) = top_pins.get(idx) else {
                 break;
             };
@@ -772,7 +794,11 @@ pub fn paint_topbar_with_auto_mode(
         });
 
         let pos_text = vm.format_playhead_bar_beat();
-        let pos_pad = if layout.pos_field.width < 90.0 { 4.0 } else { 6.0 };
+        let pos_pad = if layout.pos_field.width < 90.0 {
+            4.0
+        } else {
+            6.0
+        };
         if layout.pos_field.width >= 96.0 && layout.lcd_well.height >= 30.0 {
             let secs = (vm.playhead_tick / vm.beat_ticks().max(1.0)) * (60.0 / vm.bpm.max(20.0));
             let mins = (secs / 60.0).floor() as u32;
@@ -816,13 +842,21 @@ pub fn paint_topbar_with_auto_mode(
         }
         ctx.cmds.push(Command::Line {
             from: Point::new(layout.pos_field.right() + 0.5, layout.lcd_well.y + 6.0),
-            to: Point::new(layout.pos_field.right() + 0.5, layout.lcd_well.bottom() - 6.0),
+            to: Point::new(
+                layout.pos_field.right() + 0.5,
+                layout.lcd_well.bottom() - 6.0,
+            ),
             width: 1.0,
             color: oled_div,
         });
         let bpm_text = format!("{:.2} BPM", vm.bpm);
         let meter_key = if layout.bpm_field.width >= 120.0 && !vm.key_signature.trim().is_empty() {
-            format!("{}/{} · {}", vm.meter_num, vm.meter_den, vm.key_signature.trim())
+            format!(
+                "{}/{} · {}",
+                vm.meter_num,
+                vm.meter_den,
+                vm.key_signature.trim()
+            )
         } else {
             format!("{}/{}", vm.meter_num, vm.meter_den)
         };
@@ -1003,10 +1037,19 @@ fn pinned_action_icon_and_active(
     ws: &Workspace,
 ) -> (Icon, bool) {
     match action_id {
-        "select" => (Icon::Pointer, vm.edit_tool == crate::snapshot::EditTool::Pointer),
-        "range" => (Icon::Range, vm.edit_tool == crate::snapshot::EditTool::Range),
+        "select" => (
+            Icon::Pointer,
+            vm.edit_tool == crate::snapshot::EditTool::Pointer,
+        ),
+        "range" => (
+            Icon::Range,
+            vm.edit_tool == crate::snapshot::EditTool::Range,
+        ),
         "draw" => (Icon::Draw, vm.edit_tool == crate::snapshot::EditTool::Draw),
-        "slice" => (Icon::Slice, vm.edit_tool == crate::snapshot::EditTool::Slice),
+        "slice" => (
+            Icon::Slice,
+            vm.edit_tool == crate::snapshot::EditTool::Slice,
+        ),
         "snap" => (Icon::Link, vm.arr_snap_enabled),
         "undo" => (Icon::Undo, false),
         "redo" => (Icon::Redo, false),
@@ -1019,7 +1062,10 @@ fn pinned_action_icon_and_active(
         "capture_midi" => (Icon::TrackMidi, false),
         "metronome" => (Icon::Metronome, vm.metronome),
         "loop" => (Icon::Loop, vm.loop_enabled),
-        "mixer" => (Icon::PanelBottom, ws.bottom_open && ws.bottom_tab == purloom_ui_core::BottomTab::Mixer),
+        "mixer" => (
+            Icon::PanelBottom,
+            ws.bottom_open && ws.bottom_tab == purloom_ui_core::BottomTab::Mixer,
+        ),
         "launcher" => (Icon::Grid, false),
         "browser" => (Icon::Folder, ws.right_open),
         "theme" => (Icon::Synth, ws.theme.is_dark()),
@@ -1104,7 +1150,16 @@ mod tests {
             assert!(!l.save.is_empty(), "save vanished at {width}");
             assert!(!l.export.is_empty(), "export vanished at {width}");
 
-            let left_items = [l.menu, l.brand, l.title, l.save_text, l.undo, l.redo, l.save, l.export];
+            let left_items = [
+                l.menu,
+                l.brand,
+                l.title,
+                l.save_text,
+                l.undo,
+                l.redo,
+                l.save,
+                l.export,
+            ];
             let center_items = [
                 l.rewind,
                 l.stop,
@@ -1137,8 +1192,14 @@ mod tests {
                 .collect();
 
             for r in &ordered {
-                assert!(r.x >= bar.x && r.right() <= bar.right(), "out of bounds at {width}: {r:?}");
-                assert!(r.y >= bar.y && r.bottom() <= bar.bottom(), "vertical bounds at {width}: {r:?}");
+                assert!(
+                    r.x >= bar.x && r.right() <= bar.right(),
+                    "out of bounds at {width}: {r:?}"
+                );
+                assert!(
+                    r.y >= bar.y && r.bottom() <= bar.bottom(),
+                    "vertical bounds at {width}: {r:?}"
+                );
             }
             for pair in ordered.windows(2) {
                 assert!(
@@ -1168,8 +1229,14 @@ mod tests {
                 .filter(|r| !r.is_empty())
                 .map(|r| r.x)
                 .fold(bar.right(), f32::min);
-            assert!(left_max <= center_min + 0.01, "left overlaps center at {width}: {left_max} > {center_min}");
-            assert!(center_max <= right_min + 0.01, "center overlaps right at {width}: {center_max} > {right_min}");
+            assert!(
+                left_max <= center_min + 0.01,
+                "left overlaps center at {width}: {left_max} > {center_min}"
+            );
+            assert!(
+                center_max <= right_min + 0.01,
+                "center overlaps right at {width}: {center_max} > {right_min}"
+            );
 
             if !l.groove.is_empty() {
                 for groove_lbl in ["律动 25%", "律动 50%", "律动 66%", "律动 100%"] {
@@ -1207,7 +1274,10 @@ mod tests {
                         &type_scale::LABEL_12,
                         Some(l.auto_mode.width - 12.0),
                     );
-                    assert!(!shaped.truncated, "auto_mode truncated '{mode_lbl}' at {width}");
+                    assert!(
+                        !shaped.truncated,
+                        "auto_mode truncated '{mode_lbl}' at {width}"
+                    );
                 }
                 for theme_lbl in ["Day ⌄", "Night ⌄", "Meadow ⌄", "Tide ⌄"] {
                     let shaped = te.shape_line(
@@ -1215,14 +1285,18 @@ mod tests {
                         &type_scale::LABEL_12,
                         Some(l.preset_btn.width - 8.0),
                     );
-                    assert!(!shaped.truncated, "preset_btn truncated '{theme_lbl}' at {width}");
+                    assert!(
+                        !shaped.truncated,
+                        "preset_btn truncated '{theme_lbl}' at {width}"
+                    );
                 }
             }
         }
 
         // Long CJK project title + save_text must not bleed or overlap across compact and wide widths
         let mut cjk_vm = crate::snapshot::test_fixture_vm();
-        cjk_vm.project_title = "这是一个非常长的中文工程名称测试标题用于验证顶部栏不溢出不重叠".to_owned();
+        cjk_vm.project_title =
+            "这是一个非常长的中文工程名称测试标题用于验证顶部栏不溢出不重叠".to_owned();
         cjk_vm.save_status = "已保存 · v14".to_owned();
         let ws = Workspace::default();
         let input = InputState::new();
@@ -1232,14 +1306,34 @@ mod tests {
             let l = layout_topbar(bar);
             let mut cmds = Vec::new();
             let mut ctx = PaintCtx::new(ThemeId::Day, &craft, &mut te, &mut cmds);
-            paint_topbar_with_auto_mode(&mut ctx, bar, &l, &cjk_vm, &ws, &input, TopBarAutoMode::Read);
+            paint_topbar_with_auto_mode(
+                &mut ctx,
+                bar,
+                &l,
+                &cjk_vm,
+                &ws,
+                &input,
+                TopBarAutoMode::Read,
+            );
             assert!(!cmds.is_empty());
             if !l.title.is_empty() {
-                assert!(l.save_dot.x > l.title.right(), "save_dot overlaps title at {width}");
-                assert!(l.save_dot.x + 2.5 < l.undo.x, "save_dot overlaps undo at {width}");
+                assert!(
+                    l.save_dot.x > l.title.right(),
+                    "save_dot overlaps title at {width}"
+                );
+                assert!(
+                    l.save_dot.x + 2.5 < l.undo.x,
+                    "save_dot overlaps undo at {width}"
+                );
                 if !l.save_text.is_empty() {
-                    assert!(l.save_text.x > l.save_dot.x, "save_text overlaps save_dot at {width}");
-                    assert!(l.save_text.right() <= l.undo.x + 0.01, "save_text overlaps undo at {width}");
+                    assert!(
+                        l.save_text.x > l.save_dot.x,
+                        "save_text overlaps save_dot at {width}"
+                    );
+                    assert!(
+                        l.save_text.right() <= l.undo.x + 0.01,
+                        "save_text overlaps undo at {width}"
+                    );
                 }
             }
         }
@@ -1262,7 +1356,10 @@ mod tests {
         ] {
             assert!(hits.get(id).is_some(), "missing hit region for {id:?}");
         }
-        assert!(hits.get(ID_FREEZE_TRACK).is_none(), "freeze evicted from topbar");
+        assert!(
+            hits.get(ID_FREEZE_TRACK).is_none(),
+            "freeze evicted from topbar"
+        );
 
         let mut te = TextEngine::bundled_only();
         let input = InputState::new();
@@ -1302,7 +1399,15 @@ mod tests {
         let tide_pal = ThemeId::Tide.palette();
         let mut cmds = Vec::new();
         let mut ctx = PaintCtx::with_palette(ThemeId::Tide, tide_pal, &craft, &mut te, &mut cmds);
-        paint_topbar_with_auto_mode(&mut ctx, bar, &layout, &vm, &ws, &input, TopBarAutoMode::Read);
+        paint_topbar_with_auto_mode(
+            &mut ctx,
+            bar,
+            &layout,
+            &vm,
+            &ws,
+            &input,
+            TopBarAutoMode::Read,
+        );
         assert!(
             cmds.iter().any(|c| matches!(
                 c,

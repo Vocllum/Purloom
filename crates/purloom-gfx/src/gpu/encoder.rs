@@ -346,7 +346,10 @@ impl<'a> SceneEncoder<'a> {
                     if let Some(Backdrop::Blur { radius }) = backdrop {
                         let r_px = (radius.max(0.0) * self.scale).min(MAX_BLUR_RADIUS_PX);
                         let cmd_scissor = self.current_scissor();
-                        if r_px >= 0.5 && !bounds.is_empty() && cmd_scissor[2] > 0 && cmd_scissor[3] > 0
+                        if r_px >= 0.5
+                            && !bounds.is_empty()
+                            && cmd_scissor[2] > 0
+                            && cmd_scissor[3] > 0
                         {
                             let region = rect_to_dev(*bounds, self.scale);
                             let region_sc = dev_rect_to_scissor(region, self.viewport);
@@ -486,14 +489,7 @@ impl<'a> SceneEncoder<'a> {
                 gloss,
                 warmth,
             } => self.encode_ceramic_cap(
-                *rect,
-                *radii,
-                *base,
-                *highlight,
-                *rim_light,
-                *rim_shade,
-                *gloss,
-                *warmth,
+                *rect, *radii, *base, *highlight, *rim_light, *rim_shade, *gloss, *warmth,
             ),
             Command::ClipSandHeader {
                 rect,
@@ -588,9 +584,9 @@ impl<'a> SceneEncoder<'a> {
                     ImageFilter::Nearest => ATLAS_MODE_RGBA_NEAREST,
                 };
                 if GpuAtlas::should_use_dedicated_backdrop(image, false) {
-                    if let Some(slot) = self
-                        .atlas
-                        .resolve_backdrop_texture(self.device, self.queue, image, false)
+                    if let Some(slot) =
+                        self.atlas
+                            .resolve_backdrop_texture(self.device, self.queue, image, false)
                     {
                         let (clip_rect, clip_radius) = self.current_rounded_clip();
                         self.out.push_atlas(
@@ -1446,7 +1442,13 @@ impl<'a> SceneEncoder<'a> {
 
 #[inline]
 fn pack_color_2x16(c: Color) -> [f32; 2] {
-    let norm = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let norm = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
     let r = (norm(c.r) * 255.0).round() as u32;
     let g = (norm(c.g) * 255.0).round() as u32;
     let b = (norm(c.b) * 255.0).round() as u32;

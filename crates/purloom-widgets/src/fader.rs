@@ -350,14 +350,7 @@ pub fn draw_horizontal_slider(
             warmth: g.warmth,
         });
         if pressed {
-            emit_e1_pressed_inners(
-                thumb,
-                thumb_r,
-                pal,
-                ctx.is_dark(),
-                alpha_mul,
-                ctx.cmds,
-            );
+            emit_e1_pressed_inners(thumb, thumb_r, pal, ctx.is_dark(), alpha_mul, ctx.cmds);
         }
     } else {
         let thumb_border = if pressed || (state.focused && !state.disabled) {
@@ -376,7 +369,13 @@ pub fn draw_horizontal_slider(
             !pressed && !state.disabled,
         );
     }
-    emit_focus_ring(thumb, thumb_r, state.focused && !state.disabled, pal, ctx.cmds);
+    emit_focus_ring(
+        thumb,
+        thumb_r,
+        state.focused && !state.disabled,
+        pal,
+        ctx.cmds,
+    );
     thumb
 }
 

@@ -58,7 +58,10 @@ fn all_14_factory_templates_have_meta_and_at_least_four_valid_presets() {
                 );
             }
             let resolved = resolve_preset_params(tpl.kind, &preset.name).unwrap_or_else(|| {
-                panic!("resolve_preset_params failed for {}:{}", tpl.kind, preset.name)
+                panic!(
+                    "resolve_preset_params failed for {}:{}",
+                    tpl.kind, preset.name
+                )
             });
             assert_eq!(resolved, preset.values);
         }

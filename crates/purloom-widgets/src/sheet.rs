@@ -201,9 +201,7 @@ pub fn draw_well_crafted(
             });
         }
         ControlCraft::Anodized => {
-            let dye = craft
-                .brushed
-                .map_or(Color::TRANSPARENT, |metal| metal.dye);
+            let dye = craft.brushed.map_or(Color::TRANSPARENT, |metal| metal.dye);
             let streak = craft.brushed.map_or(0.4, |metal| metal.streak * 0.7);
             cmds.push(Command::BrushedMetal {
                 rect,
@@ -522,7 +520,14 @@ mod tests {
 
         let mut sheet_cmds = Vec::new();
         let sheet_r = purloom_ui_core::radius::SHEET;
-        draw_sheet(rect, sheet_r, None, tide.palette(), &tide_craft, &mut sheet_cmds);
+        draw_sheet(
+            rect,
+            sheet_r,
+            None,
+            tide.palette(),
+            &tide_craft,
+            &mut sheet_cmds,
+        );
         assert_eq!(
             sheet_cmds
                 .iter()

@@ -1,5 +1,5 @@
-use purloom_core::{Addr, Command, Error, History, InvariantViolation, Project};
 use crate::legacy_domain::views::ControlPhase;
+use purloom_core::{Addr, Command, Error, History, InvariantViolation, Project};
 
 use super::commit::BUSY;
 use super::mix::{Control, ControlTarget};

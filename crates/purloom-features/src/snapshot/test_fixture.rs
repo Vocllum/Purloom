@@ -3,14 +3,14 @@
 
 mod media {
     //! MIDI notes, comp takes, and browser showcase fixtures for `test_fixture`.
-    
+
     use purloom_widgets::{FilterMode, OscWave};
-    
+
     use crate::snapshot::{
         BrowserCategory, BrowserItemVm, CompTakeVm, DeviceKindVm, DeviceParamVm, DevicePresetVm,
         DeviceVm, MidiNoteVm,
     };
-    
+
     #[derive(Clone, Copy, Debug)]
     pub(crate) enum WaveProfile {
         Drums,
@@ -19,7 +19,7 @@ mod media {
         Guitar,
         Master,
     }
-    
+
     /// Generates realistic transient + exponential-decay min/max waveform peaks with a
     /// continuous ~12% noise/body floor so waveforms read as musical audio, never click tracks.
     pub(crate) fn synth_waveform_profile(
@@ -48,11 +48,12 @@ mod media {
             let beat_f = t * beats;
             let beat_idx = beat_f.floor() as u32;
             let phase = beat_f.fract();
-    
+
             // Deterministic per-hit velocity accent so adjacent hits vary musically
-            let accent_hash = ((beat_idx.wrapping_mul(2_654_435_761) ^ (seed as u32)) & 0xFF) as f32;
+            let accent_hash =
+                ((beat_idx.wrapping_mul(2_654_435_761) ^ (seed as u32)) & 0xFF) as f32;
             let accent = 0.58 + 0.42 * (accent_hash / 255.0);
-    
+
             let env = match profile {
                 WaveProfile::Pad => {
                     let swell =
@@ -71,7 +72,7 @@ mod media {
                     decay * attack * accent * (0.55 + density * 0.45)
                 }
             };
-    
+
             let body_tex_top = 0.68 + 0.32 * r1;
             let body_tex_bot = 0.66 + 0.34 * r2;
             let noise_top = floor * (0.78 + 0.44 * r1);
@@ -82,7 +83,7 @@ mod media {
         }
         out
     }
-    
+
     struct TakeSpec {
         index: usize,
         label: &'static str,
@@ -92,7 +93,7 @@ mod media {
         seed: u64,
         density: f32,
     }
-    
+
     pub(crate) fn fixture_midi_notes() -> Vec<MidiNoteVm> {
         #[rustfmt::skip]
         let raw: &[(f32, f32, i32, u8, bool)] = &[
@@ -145,7 +146,7 @@ mod media {
             })
             .collect()
     }
-    
+
     pub(crate) fn fixture_comp_takes() -> Vec<CompTakeVm> {
         const SPECS: &[TakeSpec] = &[
             TakeSpec {
@@ -209,7 +210,7 @@ mod media {
             })
             .collect()
     }
-    
+
     pub(crate) fn fixture_browser_items() -> Vec<BrowserItemVm> {
         const ENTRIES: &[(&str, &str, &str, u8)] = &[
             ("适用于 Keys", "Poly Synth", "内置", 0),
@@ -236,7 +237,7 @@ mod media {
             })
             .collect()
     }
-    
+
     pub(crate) fn fixture_devices() -> Vec<DeviceVm> {
         vec![
             DeviceVm {
@@ -256,8 +257,16 @@ mod media {
                     param(104, "Level", 0.65, 0.75, false, None, "-9.0 dB"),
                 ],
                 presets: vec![
-                    DevicePresetVm { name: "Glass".into(), is_user: false, category: "Factory".into() },
-                    DevicePresetVm { name: "Warm Pad".into(), is_user: false, category: "Factory".into() },
+                    DevicePresetVm {
+                        name: "Glass".into(),
+                        is_user: false,
+                        category: "Factory".into(),
+                    },
+                    DevicePresetVm {
+                        name: "Warm Pad".into(),
+                        is_user: false,
+                        category: "Factory".into(),
+                    },
                 ],
                 active_param_page: 0,
                 surface: None,
@@ -281,8 +290,16 @@ mod media {
                     param(204, "Mix", 1.0, 1.0, false, None, "100%"),
                 ],
                 presets: vec![
-                    DevicePresetVm { name: "Warm LP".into(), is_user: false, category: "Factory".into() },
-                    DevicePresetVm { name: "Resonant Sweep".into(), is_user: false, category: "Factory".into() },
+                    DevicePresetVm {
+                        name: "Warm LP".into(),
+                        is_user: false,
+                        category: "Factory".into(),
+                    },
+                    DevicePresetVm {
+                        name: "Resonant Sweep".into(),
+                        is_user: false,
+                        category: "Factory".into(),
+                    },
                 ],
                 active_param_page: 0,
                 surface: None,
@@ -305,9 +322,11 @@ mod media {
                     param(303, "Decay", 0.54, 0.50, false, None, "2.4 s"),
                     param(304, "Wet", 0.24, 0.30, false, None, "24%"),
                 ],
-                presets: vec![
-                    DevicePresetVm { name: "Space".into(), is_user: false, category: "Factory".into() },
-                ],
+                presets: vec![DevicePresetVm {
+                    name: "Space".into(),
+                    is_user: false,
+                    category: "Factory".into(),
+                }],
                 active_param_page: 0,
                 surface: None,
                 show_all_params: false,
@@ -329,8 +348,16 @@ mod media {
                     param(403, "Output", 0.50, 0.50, true, None, "0.0 dB"),
                 ],
                 presets: vec![
-                    DevicePresetVm { name: "Air".into(), is_user: false, category: "Factory".into() },
-                    DevicePresetVm { name: "Warm Tilt".into(), is_user: false, category: "Factory".into() },
+                    DevicePresetVm {
+                        name: "Air".into(),
+                        is_user: false,
+                        category: "Factory".into(),
+                    },
+                    DevicePresetVm {
+                        name: "Warm Tilt".into(),
+                        is_user: false,
+                        category: "Factory".into(),
+                    },
                 ],
                 active_param_page: 0,
                 surface: None,
@@ -339,7 +366,7 @@ mod media {
             },
         ]
     }
-    
+
     fn param(
         id: u64,
         name: &str,
@@ -366,8 +393,6 @@ mod media {
 }
 
 /// Internal test fixture data for `test_fixture_vm()`.
-
-
 use purloom_ui_core::{ClipHue, PPQ};
 use purloom_widgets::MiniMidiNote;
 
@@ -774,7 +799,9 @@ fn make_track(
     let input_label = match kind {
         TrackKindVm::Midi => "全部 MIDI · 通道 1".to_owned(),
         TrackKindVm::Audio => "立体声输入 1–2".to_owned(),
-        TrackKindVm::AudioOrInstrument => TrackKindVm::AudioOrInstrument.default_input_label().to_owned(),
+        TrackKindVm::AudioOrInstrument => TrackKindVm::AudioOrInstrument
+            .default_input_label()
+            .to_owned(),
         TrackKindVm::Group => "编组总线".to_owned(),
         TrackKindVm::Return => "效果返回".to_owned(),
         TrackKindVm::Master => "内部总线".to_owned(),

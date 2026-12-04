@@ -176,16 +176,13 @@ pub fn layout_mixer(body: Rect, vm: &StudioViewModel) -> MixerLayout {
         } else {
             // Fit an exact integer number of full channel strips inside `strips_clip` so no
             // half-sliced strip dangles on the right edge before scrolling.
-            let vis_count = ((strips_clip_w + gap) / (min_sw + gap))
-                .floor()
-                .max(1.0) as usize;
+            let vis_count = ((strips_clip_w + gap) / (min_sw + gap)).floor().max(1.0) as usize;
             let exact_w =
                 (strips_clip_w - gap * vis_count.saturating_sub(1) as f32) / vis_count as f32;
             exact_w.clamp(min_sw, max_sw)
         }
     };
-    let total_scroll_w =
-        sw * scroll_count as f32 + gap * scroll_count.saturating_sub(1) as f32;
+    let total_scroll_w = sw * scroll_count as f32 + gap * scroll_count.saturating_sub(1) as f32;
     let max_scroll = (total_scroll_w - strips_clip.width).max(0.0);
     let scroll_x = vm.mixer_scroll_x.clamp(0.0, max_scroll);
 
@@ -352,8 +349,7 @@ fn build_strip_layout(tr: &TrackVm, r: Rect, vm: &StudioViewModel) -> ChannelStr
 
 pub fn register_mixer_hits(layout: &MixerLayout, hits: &mut HitStack) {
     hits.add(
-        HitRegion::new(ID_MIX_SCROLL_AREA, layout.strips_clip, Sense::SCROLL)
-            .layer(ZLayer::Base),
+        HitRegion::new(ID_MIX_SCROLL_AREA, layout.strips_clip, Sense::SCROLL).layer(ZLayer::Base),
     );
     let split = layout.scrollable_count.min(layout.strips.len());
     hits.push_clip(layout.strips_clip);
@@ -585,7 +581,12 @@ pub(crate) fn paint_mixer_with_overlay(
         ctx.text.draw_label(
             &lufs_txt,
             &type_scale::MONO_10_5,
-            Rect::new(lr.x + pad_x + 30.0, lr.y + 4.0, (inner_w - 30.0).max(20.0), 14.0),
+            Rect::new(
+                lr.x + pad_x + 30.0,
+                lr.y + 4.0,
+                (inner_w - 30.0).max(20.0),
+                14.0,
+            ),
             TextAlign::End,
             pal.ink,
             ctx.cmds,
@@ -638,7 +639,12 @@ pub(crate) fn paint_mixer_with_overlay(
         ctx.text.draw_label(
             &format!("目标 {:.0}", vm.lufs_target),
             &type_scale::CAPTION_10,
-            Rect::new(lr.x + pad_x + inner_w * 0.54, lr.y + 29.0, inner_w * 0.46, 13.0),
+            Rect::new(
+                lr.x + pad_x + inner_w * 0.54,
+                lr.y + 29.0,
+                inner_w * 0.46,
+                13.0,
+            ),
             TextAlign::End,
             pal.muted,
             ctx.cmds,
@@ -656,7 +662,12 @@ pub(crate) fn paint_mixer_with_overlay(
         ctx.text.draw_label(
             &tp_txt,
             &type_scale::MONO_10_5,
-            Rect::new(lr.x + pad_x + 38.0, lr.y + 44.0, (inner_w - 38.0).max(20.0), 13.0),
+            Rect::new(
+                lr.x + pad_x + 38.0,
+                lr.y + 44.0,
+                (inner_w - 38.0).max(20.0),
+                13.0,
+            ),
             TextAlign::End,
             if vm.master_clip_l || vm.master_clip_r {
                 pal.record
@@ -728,7 +739,9 @@ fn paint_channel_strip(
             let (dev_id, enabled) = tr
                 .insert_states
                 .get(idx)
-                .map_or((tr.id * 100 + idx as u64 + 1, true), |&(did, _, en)| (did, en));
+                .map_or((tr.id * 100 + idx as u64 + 1, true), |&(did, _, en)| {
+                    (did, en)
+                });
             let ir = Rect::new(
                 r.x + 6.0,
                 r.y + 42.0 + idx as f32 * 19.0,
@@ -889,7 +902,11 @@ fn paint_channel_strip(
             &type_scale::MONO_10_5.with_size(10.0),
             st.pk_rect,
             TextAlign::Center,
-            if clip_l || clip_r { pal.record } else { pal.muted },
+            if clip_l || clip_r {
+                pal.record
+            } else {
+                pal.muted
+            },
             ctx.cmds,
         );
     } else {
@@ -918,7 +935,11 @@ fn paint_channel_strip(
             &type_scale::CAPTION_10,
             st.pk_rect,
             TextAlign::End,
-            if clip_l || clip_r { pal.record } else { pal.muted },
+            if clip_l || clip_r {
+                pal.record
+            } else {
+                pal.muted
+            },
             ctx.cmds,
         );
     }
@@ -1027,13 +1048,7 @@ fn emit_stereo_meter_overlay(
     }
 }
 
-fn push_meter_band(
-    bar: Rect,
-    from: f32,
-    to: f32,
-    color: Color,
-    overlay: &mut HighFreqOverlay,
-) {
+fn push_meter_band(bar: Rect, from: f32, to: f32, color: Color, overlay: &mut HighFreqOverlay) {
     if to <= from {
         return;
     }
@@ -1090,10 +1105,7 @@ mod tests {
 
         for st in &layout.strips {
             if let (Some(fr), Some(rr)) = (st.fx_rect, st.room_rect) {
-                assert!(
-                    fr.right() <= rr.x + 0.01,
-                    "FX {fr:?} overlaps Room {rr:?}"
-                );
+                assert!(fr.right() <= rr.x + 0.01, "FX {fr:?} overlaps Room {rr:?}");
                 assert!(
                     fr.bottom() <= st.pan_rect.y + 0.01 || rr.right() <= st.pan_rect.x + 0.01,
                     "FX/Room overlap Pan"
@@ -1108,12 +1120,12 @@ mod tests {
                     assert!(
                         !shaped.truncated,
                         "send label '{lbl}' truncated inside width {}: '{}'",
-                        rr.width,
-                        shaped.text
+                        rr.width, shaped.text
                     );
                 }
             }
-            let pan_shaped = text.shape_line("Pan", &type_scale::READOUT_11, Some(st.pan_rect.width));
+            let pan_shaped =
+                text.shape_line("Pan", &type_scale::READOUT_11, Some(st.pan_rect.width));
             assert!(
                 !pan_shaped.truncated,
                 "Pan truncated inside width {}",

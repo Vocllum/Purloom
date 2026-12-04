@@ -490,8 +490,7 @@ impl Project {
 
     pub(crate) fn clip_referenced_by_take_lane(&self, id: ClipId) -> bool {
         self.take_lanes.values().any(|lane| {
-            lane.source_clip == Some(id)
-                || lane.active_ranges.iter().any(|&(_, _, cid)| cid == id)
+            lane.source_clip == Some(id) || lane.active_ranges.iter().any(|&(_, _, cid)| cid == id)
         })
     }
 
@@ -1243,16 +1242,12 @@ impl Project {
                     .iter()
                     .map(|n| n.id)
                     .collect();
-                let dup_step = self.apply_note_command(Command::DuplicateNoteClip {
-                    id,
-                    track,
-                    start,
-                })?;
+                let dup_step =
+                    self.apply_note_command(Command::DuplicateNoteClip { id, track, start })?;
                 let (new_clip_id, new_note_ids): (ClipId, Vec<NoteId>) = match &dup_step.forward {
-                    Edit::RestoreNoteClip { clip } => (
-                        clip.id,
-                        clip.notes().iter().map(|n| n.id).collect(),
-                    ),
+                    Edit::RestoreNoteClip { clip } => {
+                        (clip.id, clip.notes().iter().map(|n| n.id).collect())
+                    }
                     _ => unreachable!("DuplicateNoteClip produces RestoreNoteClip"),
                 };
                 steps.push(dup_step);
@@ -2133,10 +2128,7 @@ impl Project {
                 Ok(())
             }
             Command::SetTakeLaneSourceClip { id, source_clip } => {
-                let lane = self
-                    .take_lanes
-                    .get(&id)
-                    .ok_or(Error::MissingTakeLane(id))?;
+                let lane = self.take_lanes.get(&id).ok_or(Error::MissingTakeLane(id))?;
                 if let Some(cid) = source_clip {
                     let (ctrack, _, _) = self
                         .arranged_clip_span(cid)

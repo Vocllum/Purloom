@@ -324,7 +324,10 @@ fn p2_live_automation_recording_touch_latch_write_and_wav_proof() {
     dispatch_and_sync(&mut ctrl, &[V2Action::CycleAutoWriteMode]);
     assert_eq!(ctrl.auto_write_mode(), AutoWriteMode::Touch);
 
-    dispatch_and_sync(&mut ctrl, &[V2Action::SetPlayheadTick(0.0), V2Action::TogglePlay]);
+    dispatch_and_sync(
+        &mut ctrl,
+        &[V2Action::SetPlayheadTick(0.0), V2Action::TogglePlay],
+    );
     assert!(
         pump_ctrl_until(&mut ctrl, Duration::from_secs(2), |c| {
             c.studio().audio().is_some_and(|s| s.playing)
@@ -395,7 +398,10 @@ fn p2_live_automation_recording_touch_latch_write_and_wav_proof() {
     dispatch_and_sync(&mut ctrl, &[V2Action::CycleAutoWriteMode]);
     assert_eq!(ctrl.auto_write_mode(), AutoWriteMode::Latch);
 
-    dispatch_and_sync(&mut ctrl, &[V2Action::SetPlayheadTick(0.0), V2Action::TogglePlay]);
+    dispatch_and_sync(
+        &mut ctrl,
+        &[V2Action::SetPlayheadTick(0.0), V2Action::TogglePlay],
+    );
     assert!(
         pump_ctrl_until(&mut ctrl, Duration::from_secs(2), |c| {
             c.studio().audio().is_some_and(|s| s.playing)
@@ -464,7 +470,10 @@ fn p2_live_automation_recording_touch_latch_write_and_wav_proof() {
     // -------------------------------------------------------------------------
     // 3. Re-record a -24.0 dB gain pull-down over beats 2..4 (Latch mode) + offline WAV RMS proof
     // -------------------------------------------------------------------------
-    dispatch_and_sync(&mut ctrl, &[V2Action::SetPlayheadTick(0.0), V2Action::TogglePlay]);
+    dispatch_and_sync(
+        &mut ctrl,
+        &[V2Action::SetPlayheadTick(0.0), V2Action::TogglePlay],
+    );
     assert!(
         pump_ctrl_until(&mut ctrl, Duration::from_secs(2), |c| {
             c.studio().audio().is_some_and(|s| s.playing)
@@ -558,7 +567,10 @@ fn p2_live_automation_recording_touch_latch_write_and_wav_proof() {
     dispatch_and_sync(&mut ctrl, &[V2Action::CycleAutoWriteMode]);
     assert_eq!(ctrl.auto_write_mode(), AutoWriteMode::Write);
 
-    dispatch_and_sync(&mut ctrl, &[V2Action::SetPlayheadTick(0.0), V2Action::TogglePlay]);
+    dispatch_and_sync(
+        &mut ctrl,
+        &[V2Action::SetPlayheadTick(0.0), V2Action::TogglePlay],
+    );
     assert!(
         pump_ctrl_until(&mut ctrl, Duration::from_secs(2), |c| {
             c.studio().audio().is_some_and(|s| s.playing)
@@ -670,10 +682,7 @@ fn p2_sidechain_ducking_wav_rms_and_gr_telemetry() {
     comp_params.insert(ParamKey::new("knee_db").unwrap(), 0.0_f64);
     comp_params.insert(ParamKey::new("attack_ms").unwrap(), 0.15_f64);
     comp_params.insert(ParamKey::new("release_ms").unwrap(), 0.35_f64);
-    comp_params.insert(
-        ParamKey::new("makeup_db").unwrap(),
-        1.0_f64 / 3.0_f64,
-    );
+    comp_params.insert(ParamKey::new("makeup_db").unwrap(), 1.0_f64 / 3.0_f64);
     comp_params.insert(ParamKey::new("mix").unwrap(), 1.0_f64);
 
     let applied = ctrl.studio_mut().commit(CoreCommand::AddDevice {
@@ -688,7 +697,7 @@ fn p2_sidechain_ducking_wav_rms_and_gr_telemetry() {
     let _ = ctrl.poll_and_sync(0.0);
 
     let total_frames = (SAMPLE_RATE * 2) as usize; // 2.0 s = 4 beats at 120 BPM
-    // Measure RMS squarely inside Kick hits (beat 1: 0.05..0.40s, beat 3: 1.05..1.40s).
+                                                   // Measure RMS squarely inside Kick hits (beat 1: 0.05..0.40s, beat 3: 1.05..1.40s).
     let hit1_s = SAMPLE_RATE as usize / 20;
     let hit1_e = (SAMPLE_RATE as usize * 2) / 5;
     let hit3_s = SAMPLE_RATE as usize + hit1_s;
@@ -1232,7 +1241,10 @@ fn p2_wired_launcher_settings_custom_theme_and_docked_editors() {
         "docked PianoRoll must render while in ViewMode::Arrange"
     );
     assert!(
-        ctrl.workbench().hit_stack().get(piano_roll::ID_PR_GRID).is_some(),
+        ctrl.workbench()
+            .hit_stack()
+            .get(piano_roll::ID_PR_GRID)
+            .is_some(),
         "docked PianoRoll must register ID_PR_GRID hit region in BottomTab::Clip"
     );
     assert!(!docked_pr_step.frame.frame.base.commands().is_empty());
@@ -1320,14 +1332,10 @@ fn p2_wired_launcher_settings_custom_theme_and_docked_editors() {
         time: now_s + 0.01,
     }];
     let click_step = step_frame(&mut ctrl, &up_events, &mut now_s);
-    let emitted_seek = click_step
-        .frame
-        .actions
-        .iter()
-        .find_map(|a| match *a {
-            V2Action::SetPlayheadTick(tick) => Some(tick),
-            _ => None,
-        });
+    let emitted_seek = click_step.frame.actions.iter().find_map(|a| match *a {
+        V2Action::SetPlayheadTick(tick) => Some(tick),
+        _ => None,
+    });
     let expected_tick = (audio_clip.start_tick + 0.6 * audio_clip.length_ticks).round();
     let applied_tick = ctrl.studio().playhead_tick().0 as f64;
 

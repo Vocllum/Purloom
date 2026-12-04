@@ -239,8 +239,9 @@ impl Iface {
                 _ => {}
             }
         }
-        iface.is_note_fx =
-            def.description.kind == KEYFILTER_KIND && !iface.event_in.is_empty() && !iface.event_out.is_empty();
+        iface.is_note_fx = def.description.kind == KEYFILTER_KIND
+            && !iface.event_in.is_empty()
+            && !iface.event_out.is_empty();
         iface
     }
 
@@ -405,7 +406,10 @@ impl<'a> Flattener<'a> {
             return self.leaf(device);
         };
         let mut iface = Iface::of_suite(inner);
-        if device.kind.as_str() == NOTE_FX_KIND && !iface.event_in.is_empty() && !iface.event_out.is_empty() {
+        if device.kind.as_str() == NOTE_FX_KIND
+            && !iface.event_in.is_empty()
+            && !iface.event_out.is_empty()
+        {
             iface.is_note_fx = true;
         }
         if !device.enabled && !self.parents.contains(&device.id) {
@@ -528,7 +532,9 @@ impl<'a> Flattener<'a> {
             }
 
             if iface.is_note_fx {
-                if let (Some(note_in), Some(note_out)) = (iface.event_in.first(), iface.event_out.first()) {
+                if let (Some(note_in), Some(note_out)) =
+                    (iface.event_in.first(), iface.event_out.first())
+                {
                     let to = self.point(id, note_in);
                     for from in note_signals.clone() {
                         self.link(from, to.clone());
@@ -573,7 +579,10 @@ impl<'a> Flattener<'a> {
                 if let Some(parsed) = parse_mod_port_target(port_key) {
                     let from = self.point(id, port_key);
                     match parsed {
-                        ParsedModTarget::Device { target_device, param_key } => {
+                        ParsedModTarget::Device {
+                            target_device,
+                            param_key,
+                        } => {
                             if track_device_ids.contains(&target_device) {
                                 self.pending_cross_wires.push(PendingCrossWire {
                                     source_device: id,
@@ -636,7 +645,8 @@ impl<'a> Flattener<'a> {
                 continue;
             }
             if let Some(mixer_target) = cross.mixer_target {
-                let (source_node, source_port) = self.resolve_source_leaf(&cross.from, cross.source_device);
+                let (source_node, source_port) =
+                    self.resolve_source_leaf(&cross.from, cross.source_device);
                 self.mixer_mods.push(CompiledMixerMod {
                     source_node,
                     source_port,
@@ -770,7 +780,9 @@ impl<'a> Flattener<'a> {
         let owner = device.id.0;
         match ContainerKind::detect(device, suite) {
             Some(ContainerKind::FxLayer) => self.expand_fx_layer(device, owner, suite, level),
-            Some(ContainerKind::InstrumentLayer) => self.expand_instrument_layer(owner, suite, level),
+            Some(ContainerKind::InstrumentLayer) => {
+                self.expand_instrument_layer(owner, suite, level)
+            }
             Some(ContainerKind::FxSelector) => self.expand_fx_selector(device, owner, suite, level),
             Some(ContainerKind::NoteFx) => self.expand_note_fx(owner, suite, level),
             None => self.expand_generic(owner, suite, level),
@@ -843,7 +855,10 @@ impl<'a> Flattener<'a> {
     fn child_audio_iface(&self, node: &Device) -> Iface {
         if let Some(inner) = node.inner.as_deref() {
             Iface::of_suite(inner)
-        } else if let Some(def) = self.registry.module(node.kind.as_str(), node.module_version) {
+        } else if let Some(def) = self
+            .registry
+            .module(node.kind.as_str(), node.module_version)
+        {
             Iface::of_module(def)
         } else {
             Iface::default()
@@ -947,12 +962,17 @@ impl<'a> Flattener<'a> {
                 let to = self.end(owner, &present, &wire.to);
                 if let (Some(from), Some(to)) = (from, to) {
                     let mut amount = wire.amount;
-                    let is_audio_out = wire.to.node.is_none() && wire.to.key.as_str() == ROOT_AUDIO_OUT;
+                    let is_audio_out =
+                        wire.to.node.is_none() && wire.to.key.as_str() == ROOT_AUDIO_OUT;
                     if is_audio_out {
                         if let Some(mix) = mix_opt {
                             let wet = mix.clamp(0.0, 1.0);
                             let dry = (1.0 - wet).clamp(0.0, 1.0);
-                            if wire.from.node.is_some_and(|n| dry_gain_nodes.contains(&n.0)) {
+                            if wire
+                                .from
+                                .node
+                                .is_some_and(|n| dry_gain_nodes.contains(&n.0))
+                            {
                                 amount *= dry;
                             } else if wire.from.node.is_some() {
                                 amount *= wet;
@@ -1083,7 +1103,11 @@ impl<'a> Flattener<'a> {
         }
 
         let pos = self
-            .container_param_value(device, suite, &["index", "selector", "active_chain", "chain"])
+            .container_param_value(
+                device,
+                suite,
+                &["index", "selector", "active_chain", "chain"],
+            )
             .unwrap_or(0.0);
         let chain_count = chain_indices.len();
         let weights = selector_weights_for_count(chain_count, pos);
@@ -1134,7 +1158,9 @@ impl<'a> Flattener<'a> {
         let mut emitted_out = false;
         if suite.wires.is_empty() && added.is_none() {
             for (child_id, iface, w) in &active_ifaces {
-                if let (Some(in_key), Some(out_key)) = (iface.audio_in.first(), iface.audio_out.first()) {
+                if let (Some(in_key), Some(out_key)) =
+                    (iface.audio_in.first(), iface.audio_out.first())
+                {
                     self.link(
                         Point::Joint(owner, ROOT_AUDIO_IN.to_owned()),
                         self.point(*child_id, in_key),
@@ -1204,7 +1230,10 @@ impl<'a> Flattener<'a> {
         for node in &suite.nodes {
             present.insert(node.id.0);
             if let Some(mut iface) = self.device(node, level) {
-                if node.kind.as_str() == NOTE_FX_KIND && !iface.event_in.is_empty() && !iface.event_out.is_empty() {
+                if node.kind.as_str() == NOTE_FX_KIND
+                    && !iface.event_in.is_empty()
+                    && !iface.event_out.is_empty()
+                {
                     iface.is_note_fx = true;
                 }
                 if !iface.event_in.is_empty() && !iface.event_out.is_empty() {
@@ -1274,7 +1303,10 @@ impl<'a> Flattener<'a> {
 }
 
 enum ParsedModTarget {
-    Device { target_device: u64, param_key: String },
+    Device {
+        target_device: u64,
+        param_key: String,
+    },
     Mixer(MixerModTarget),
 }
 
@@ -1552,7 +1584,14 @@ pub fn flatten_with_cross_mod(
     diagnostics: &mut Vec<Diagnostic>,
     bypass_policy: BypassPolicy,
 ) -> CrossModFlattenResult {
-    match flatten_core(track, cross_mods, registry, diagnostics, None, bypass_policy) {
+    match flatten_core(
+        track,
+        cross_mods,
+        registry,
+        diagnostics,
+        None,
+        bypass_policy,
+    ) {
         Ok((graph, _, bypass_latencies, mixer_mods)) => CrossModFlattenResult {
             graph,
             mixer_mods,
@@ -1580,7 +1619,15 @@ fn flatten_core(
     diagnostics: &mut Vec<Diagnostic>,
     connection: Option<(DeviceId, &Wire)>,
     bypass_policy: BypassPolicy,
-) -> Result<(FlatGraph, Vec<usize>, BTreeMap<u64, u32>, Vec<CompiledMixerMod>), GraphDiag> {
+) -> Result<
+    (
+        FlatGraph,
+        Vec<usize>,
+        BTreeMap<u64, u32>,
+        Vec<CompiledMixerMod>,
+    ),
+    GraphDiag,
+> {
     let mut parents = Vec::new();
     if let Some((owner, _)) = connection {
         owner_path(&track.devices, owner, &mut parents);
@@ -1717,7 +1764,10 @@ pub fn compute_flat_pdc(
     }
 }
 
-fn classify_sidechain_target(track: &Track, registry: &ModuleRegistry) -> (Option<DeviceId>, SidechainTargetKind, u32) {
+fn classify_sidechain_target(
+    track: &Track,
+    registry: &ModuleRegistry,
+) -> (Option<DeviceId>, SidechainTargetKind, u32) {
     let mut pre_latency = 0u32;
     for device in &track.devices {
         if !device.enabled {
@@ -1739,29 +1789,37 @@ fn classify_sidechain_target(track: &Track, registry: &ModuleRegistry) -> (Optio
             .unwrap_or("");
         if kind_str == COMPRESSOR_KIND
             || origin_str == "purloom.compressor-effect"
-            || device
-                .inner
-                .as_deref()
-                .is_some_and(|s| s.nodes.iter().any(|n| n.enabled && n.kind.as_str() == COMPRESSOR_KIND))
+            || device.inner.as_deref().is_some_and(|s| {
+                s.nodes
+                    .iter()
+                    .any(|n| n.enabled && n.kind.as_str() == COMPRESSOR_KIND)
+            })
         {
-            return (Some(device.id), SidechainTargetKind::Compressor, pre_latency);
+            return (
+                Some(device.id),
+                SidechainTargetKind::Compressor,
+                pre_latency,
+            );
         }
         if kind_str.contains("gate")
             || origin_str.contains("gate")
             || device.inner.as_deref().is_some_and(|s| {
-                s.ports
-                    .iter()
-                    .any(|p| p.domain == PortDomain::Audio && p.dir == PortDir::In && p.key.as_str() == "sidechain")
+                s.ports.iter().any(|p| {
+                    p.domain == PortDomain::Audio
+                        && p.dir == PortDir::In
+                        && p.key.as_str() == "sidechain"
+                })
             })
         {
             return (Some(device.id), SidechainTargetKind::Gate, pre_latency);
         }
         if kind_str == FOLLOWER_KIND
             || origin_str == FOLLOWER_KIND
-            || device
-                .inner
-                .as_deref()
-                .is_some_and(|s| s.nodes.iter().any(|n| n.enabled && n.kind.as_str() == FOLLOWER_KIND))
+            || device.inner.as_deref().is_some_and(|s| {
+                s.nodes
+                    .iter()
+                    .any(|n| n.enabled && n.kind.as_str() == FOLLOWER_KIND)
+            })
         {
             return (Some(device.id), SidechainTargetKind::Modulator, pre_latency);
         }
@@ -1824,7 +1882,10 @@ pub fn compile_sidechain_plan_with_taps(
         let io = project.track_io_route(track.id);
         match io.map(|r| r.output).unwrap_or_default() {
             TrackOutputDest::ParentOrMaster => {
-                if let Some(parent) = track.parent_group.and_then(|id| id_to_idx.get(&id).copied()) {
+                if let Some(parent) = track
+                    .parent_group
+                    .and_then(|id| id_to_idx.get(&id).copied())
+                {
                     push_edge(idx, parent);
                 } else if track.kind != TrackKind::Master {
                     if let Some(m) = master_idx {
@@ -2373,8 +2434,16 @@ mod tests {
         );
         assert!(d_mid.is_empty());
         assert_eq!(g_mid.nodes.len(), 2);
-        let w201 = g_mid.wires.iter().find(|w| w.from.node == Some(201)).unwrap();
-        let w202 = g_mid.wires.iter().find(|w| w.from.node == Some(202)).unwrap();
+        let w201 = g_mid
+            .wires
+            .iter()
+            .find(|w| w.from.node == Some(201))
+            .unwrap();
+        let w202 = g_mid
+            .wires
+            .iter()
+            .find(|w| w.from.node == Some(202))
+            .unwrap();
         let expected = std::f32::consts::FRAC_1_SQRT_2;
         assert!((w201.amount - expected).abs() < 1e-5);
         assert!((w202.amount - expected).abs() < 1e-5);

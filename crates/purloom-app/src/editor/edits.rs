@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use purloom_core::{
-    Clip, ClipId, ClipMixProps, ClipWarpSpec, Command, History, NoteClip, Project, ShareMode,
-    Tick, TrackId, WarpPin, WarpStretchMode, MAX_TIME,
+    Clip, ClipId, ClipMixProps, ClipWarpSpec, Command, History, NoteClip, Project, ShareMode, Tick,
+    TrackId, WarpPin, WarpStretchMode, MAX_TIME,
 };
 
 use super::drag::Drag;
@@ -345,7 +345,11 @@ fn rebase_warp_spec_for_span(
     Some(spec)
 }
 
-fn split_mix_props(props: ClipMixProps, left_len: i64, right_len: i64) -> (ClipMixProps, ClipMixProps) {
+fn split_mix_props(
+    props: ClipMixProps,
+    left_len: i64,
+    right_len: i64,
+) -> (ClipMixProps, ClipMixProps) {
     let left_cap = left_len.max(0);
     let right_cap = right_len.max(0);
     let mut left = props;
@@ -428,13 +432,7 @@ pub(super) fn trim_warped_clip_commands(
                 length: Some(Tick(new_end.0 - new_start.0)),
             });
             if let Some(warp) = rebase_warp_spec_for_span(
-                project,
-                clip,
-                old_end,
-                new_start,
-                new_end,
-                new_offset,
-                new_frames,
+                project, clip, old_end, new_start, new_end, new_offset, new_frames,
             ) {
                 commands.push(Command::SetClipWarpSpec {
                     clip: clip.id,
@@ -455,13 +453,7 @@ pub(super) fn trim_warped_clip_commands(
                 length: Some(Tick(new_end.0 - new_start.0)),
             });
             if let Some(warp) = rebase_warp_spec_for_span(
-                project,
-                clip,
-                old_end,
-                new_start,
-                new_end,
-                new_offset,
-                new_frames,
+                project, clip, old_end, new_start, new_end, new_offset, new_frames,
             ) {
                 commands.push(Command::SetClipWarpSpec {
                     clip: clip.id,
@@ -544,8 +536,7 @@ fn split_commands_with_next_id(
             clip.source_offset,
             first,
         );
-        let right_warp =
-            rebase_warp_spec_for_span(project, clip, end, at, end, split_frame, rest);
+        let right_warp = rebase_warp_spec_for_span(project, clip, end, at, end, split_frame, rest);
         if project.share_mode(clip.id) != ShareMode::Independent {
             commands.push(Command::MakeClipUnique { id: clip.id });
         }
@@ -828,7 +819,11 @@ mod tests {
     use super::{trim_warped_clip_commands, warped_source_frame_at};
     use crate::editor::Editor;
 
-    fn setup_project(rate: u32, asset_frames: i64, tracks: usize) -> (Project, purloom_core::AssetId, Vec<purloom_core::TrackId>) {
+    fn setup_project(
+        rate: u32,
+        asset_frames: i64,
+        tracks: usize,
+    ) -> (Project, purloom_core::AssetId, Vec<purloom_core::TrackId>) {
         let mut project = Project::new();
         let asset = project
             .add_asset("take.wav", "a".repeat(64), 2, rate, asset_frames)
@@ -987,8 +982,14 @@ mod tests {
 
         assert!(editor.undo(&mut project, &mut history).changed);
         assert_eq!(project.clips(), before.clips());
-        assert_eq!(project.clip_warp_spec(clip_id), before.clip_warp_spec(clip_id));
-        assert_eq!(project.clip_mix_props(clip_id), before.clip_mix_props(clip_id));
+        assert_eq!(
+            project.clip_warp_spec(clip_id),
+            before.clip_warp_spec(clip_id)
+        );
+        assert_eq!(
+            project.clip_mix_props(clip_id),
+            before.clip_mix_props(clip_id)
+        );
         assert_eq!(project.clip_color(clip_id), before.clip_color(clip_id));
         assert_eq!(project.clip_warp_spec(next_id), None);
         assert_eq!(project.clip_mix_props(next_id), None);
@@ -1059,9 +1060,7 @@ mod tests {
             trim_warped_clip_commands(&project, &clip_before, Tick(PPQ / 2), Tick(PPQ * 3))
                 .unwrap();
         let mut trimmed_project = project.snapshot();
-        trimmed_project
-            .apply(Command::Batch(trim_cmds))
-            .unwrap();
+        trimmed_project.apply(Command::Batch(trim_cmds)).unwrap();
         let trimmed = trimmed_project.clips()[&clip_id];
         assert_eq!(trimmed.start, Tick(PPQ / 2));
         assert_eq!(trimmed.source_offset, 6_000);
@@ -1237,7 +1236,11 @@ mod tests {
         let right_0 = ClipId(project.next_id());
         let right_1 = ClipId(project.next_id() + 1);
         let mut history = History::new();
-        assert!(editor.split_at_play_start(&mut project, &mut history).changed);
+        assert!(
+            editor
+                .split_at_play_start(&mut project, &mut history)
+                .changed
+        );
 
         assert_eq!(project.clips()[&right_0].source_offset, 10_000);
         assert_eq!(project.clips()[&right_1].source_offset, 30_000);

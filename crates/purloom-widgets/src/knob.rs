@@ -150,8 +150,8 @@ pub fn draw_knob(
     let mut show_label = spec.label;
     let mut show_readout = spec.readout;
     let avail_h = (rect.height - v_pad * 2.0).max(0.0);
-    let mut need_h = show_label.map_or(0.0, |_| label_h + gap)
-        + show_readout.map_or(0.0, |_| readout_h + gap);
+    let mut need_h =
+        show_label.map_or(0.0, |_| label_h + gap) + show_readout.map_or(0.0, |_| readout_h + gap);
     if avail_h - need_h < 12.0 && show_label.is_some() && show_readout.is_some() {
         show_label = None;
         need_h = readout_h + gap;
@@ -242,7 +242,9 @@ pub fn draw_knob(
         start: KNOB_START_ANGLE,
         sweep: KNOB_SWEEP_ANGLE,
         width: arc_w,
-        color: pal.control_track.with_alpha(pal.control_track.a * alpha_mul),
+        color: pal
+            .control_track
+            .with_alpha(pal.control_track.a * alpha_mul),
     });
     match spec.style {
         KnobStyle::Standard if outer_d >= 22.0 => {
@@ -252,11 +254,7 @@ pub fn draw_knob(
                 let (dx, dy) = (a.cos(), a.sin());
                 let is_major = step == 0 || step == 10 || (spec.bipolar && step == 5);
                 let (r1, w, col) = if is_major {
-                    (
-                        tick_major_r1,
-                        1.15,
-                        pal.muted.with_alpha(0.85 * alpha_mul),
-                    )
+                    (tick_major_r1, 1.15, pal.muted.with_alpha(0.85 * alpha_mul))
                 } else {
                     (
                         tick_minor_r1,
@@ -387,7 +385,8 @@ pub fn draw_knob(
         let collar_col = if ctx.is_dark() {
             pal.well.with_alpha(0.92 * alpha_mul)
         } else {
-            pal.shade.with_alpha((pal.shade.a * 1.45).clamp(0.14, 0.36) * alpha_mul)
+            pal.shade
+                .with_alpha((pal.shade.a * 1.45).clamp(0.14, 0.36) * alpha_mul)
         };
         ctx.cmds.push(Command::Circle {
             center: Point::new(center.x, center.y + 0.5),
@@ -491,7 +490,9 @@ pub fn draw_knob(
             from: Point::new(center.x + dx * inner + 0.55, center.y + dy * inner + 0.55),
             to: Point::new(center.x + dx * outer + 0.55, center.y + dy * outer + 0.55),
             width: pointer_w * 0.6,
-            color: pal.light.with_alpha((pal.light.a * 0.45).clamp(0.0, 0.45) * alpha_mul),
+            color: pal
+                .light
+                .with_alpha((pal.light.a * 0.45).clamp(0.0, 0.45) * alpha_mul),
         });
     }
     ctx.cmds.push(Command::Line {
@@ -622,12 +623,16 @@ mod tests {
             assert!(
                 !shaped.truncated,
                 "readout '{ro}' at width {w} truncated to '{}' (style size {})",
-                shaped.text,
-                styled.size
+                shaped.text, styled.size
             );
         }
 
-        for (lbl, w) in [("FX", 34.0_f32), ("Room", 34.0), ("Plate", 34.0), ("Pan", 34.0)] {
+        for (lbl, w) in [
+            ("FX", 34.0_f32),
+            ("Room", 34.0),
+            ("Plate", 34.0),
+            ("Pan", 34.0),
+        ] {
             let base = TypeStyle {
                 size: 10.0,
                 line_height: 12.5,

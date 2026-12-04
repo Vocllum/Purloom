@@ -162,9 +162,8 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
                 blur: 0.0,
                 spread: 0.0,
                 offset: Point::new(0.0, 1.0),
-                color: Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(
-                    (if ctx.is_dark() { 0.14 } else { 0.28 }) * mute_mul,
-                ),
+                color: Color::rgb(0xFF, 0xFF, 0xFF)
+                    .with_alpha((if ctx.is_dark() { 0.14 } else { 0.28 }) * mute_mul),
             });
             spec.color
         }

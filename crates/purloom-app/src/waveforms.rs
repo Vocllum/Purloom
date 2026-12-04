@@ -6,9 +6,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+use crate::legacy_domain::waveform::PeakSource;
 use purloom_audio_io::{build_pyramid, Peak, PyramidError, WaveformPyramid};
 use purloom_core::AssetId;
-use crate::legacy_domain::waveform::PeakSource;
 
 #[derive(Clone, Debug)]
 pub struct AssetPeaks(pub Arc<WaveformPyramid>);

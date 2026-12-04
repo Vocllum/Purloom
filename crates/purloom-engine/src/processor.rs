@@ -5,6 +5,9 @@ use rtrb::{Consumer, Producer, PushError};
 use crate::arm::{all_notes_off, Arm};
 use crate::bus;
 use crate::cue::CuePlan;
+use crate::dsp_probe::{
+    DspProbeConsumer, DspProbePacket, DspProbeProducer, DspProbeRing, DSP_PROBE_SPECTRUM_BANDS,
+};
 use crate::graph::{GraphPlan, GraphStats, LaneTable, RestartKind, RunAt};
 use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::live::{LiveEvent, LiveState};
@@ -14,9 +17,6 @@ use crate::plan::{
 };
 use crate::plugin_node::HostedPluginSlot;
 use crate::scheduler::ParallelMixWorkspace;
-use crate::dsp_probe::{
-    DspProbeConsumer, DspProbePacket, DspProbeProducer, DspProbeRing, DSP_PROBE_SPECTRUM_BANDS,
-};
 use crate::transport::Transport;
 use crate::voice::{NoteOn, Voice};
 use crate::warp_player::{WarpSource, WarpedAudioPlayer};
@@ -364,7 +364,8 @@ impl Processor {
                 probe.push_master_pcm(stereo, self.sample_rate);
                 self.spectrum_probe.process_interleaved(stereo, probe);
                 for bus in self.plan.buses.iter() {
-                    if let (Some(dev_idx), Some(gr_db)) = (bus.compressor_device_idx, bus.last_gr_db)
+                    if let (Some(dev_idx), Some(gr_db)) =
+                        (bus.compressor_device_idx, bus.last_gr_db)
                     {
                         probe.push_compressor_gr(bus.id, dev_idx, gr_db, 0.0);
                     }

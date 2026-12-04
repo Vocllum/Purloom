@@ -340,8 +340,18 @@ impl LoudnessMeter {
         for frame in interleaved.chunks_exact(2) {
             let l_raw = frame[0];
             let r_raw = frame[1];
-            let l = if l_raw.is_finite() { l_raw } else { clip_l = true; 0.0 };
-            let r = if r_raw.is_finite() { r_raw } else { clip_r = true; 0.0 };
+            let l = if l_raw.is_finite() {
+                l_raw
+            } else {
+                clip_l = true;
+                0.0
+            };
+            let r = if r_raw.is_finite() {
+                r_raw
+            } else {
+                clip_r = true;
+                0.0
+            };
             let abs_l = l.abs();
             let abs_r = r.abs();
             if abs_l >= 1.0 {
@@ -390,13 +400,8 @@ impl LoudnessMeter {
 
         // 400 ms Momentary (last 4 x 100ms blocks)
         let m_count = self.recent_100ms.len().min(4);
-        let m_energy: f64 = self
-            .recent_100ms
-            .iter()
-            .rev()
-            .take(m_count)
-            .sum::<f64>()
-            / (m_count as f64);
+        let m_energy: f64 =
+            self.recent_100ms.iter().rev().take(m_count).sum::<f64>() / (m_count as f64);
         self.momentary_lufs = energy_to_lufs(m_energy);
 
         // 3.0 s Short-Term (up to 30 x 100ms blocks)
@@ -447,9 +452,9 @@ impl LoudnessMeter {
         if rel_count == 0 || rel_energy <= 0.0 {
             self.integrated_lufs = MIN_METER_DB;
         } else {
-            self.integrated_lufs =
-                ((-0.691 + 10.0 * (rel_energy / (rel_count as f64)).log10()) as f32)
-                    .clamp(MIN_METER_DB, 20.0);
+            self.integrated_lufs = ((-0.691 + 10.0 * (rel_energy / (rel_count as f64)).log10())
+                as f32)
+                .clamp(MIN_METER_DB, 20.0);
         }
     }
 }
@@ -831,7 +836,8 @@ impl Studio {
                 mirror.processor.process(&mut mirror.scratch);
                 mirror.last_position_frames = next_position_frames;
                 let block = std::mem::take(&mut mirror.scratch);
-                self.meter_bank.analyze_master_block(&block, sample_rate, dt);
+                self.meter_bank
+                    .analyze_master_block(&block, sample_rate, dt);
                 if let Some(m) = self.meter_bank.mirror.as_mut() {
                     m.scratch = block;
                 }
@@ -848,7 +854,9 @@ fn build_mirror_processor(
     start_frame: i64,
     loop_frames: Option<std::ops::Range<i64>>,
 ) -> Option<MirrorPlayback> {
-    let root = folder.unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
+    let root = folder
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
     let mut store = AssetStore::new(root, DEFAULT_BUDGET_BYTES);
     let _ = prepare_assets(project, &mut store, sample_rate);
     let registry = ModuleRegistry::builtin();
@@ -943,8 +951,17 @@ mod tests {
         let loud = [0.75_f32; 24];
         studio.analyze_master_stereo_block(&loud, 96_000);
         let saved_max_l = studio.meter_bank.loudness.tp_left.max_linear;
-        assert!(saved_max_l > 0.7, "expected saved_max_l > 0.7, got {saved_max_l}");
-        assert!(studio.meter_bank.loudness.tp_left.hist.iter().any(|&v| v != 0.0));
+        assert!(
+            saved_max_l > 0.7,
+            "expected saved_max_l > 0.7, got {saved_max_l}"
+        );
+        assert!(studio
+            .meter_bank
+            .loudness
+            .tp_left
+            .hist
+            .iter()
+            .any(|&v| v != 0.0));
 
         // Stop -> poll_meters flushes FIR history while preserving max_linear
         state.0.borrow_mut().playing = false;
@@ -958,7 +975,13 @@ mod tests {
         studio.poll(0.2);
         let mid = [0.6_f32; 24];
         studio.analyze_master_stereo_block(&mid, 96_000);
-        assert!(studio.meter_bank.loudness.tp_left.hist.iter().any(|&v| v != 0.0));
+        assert!(studio
+            .meter_bank
+            .loudness
+            .tp_left
+            .hist
+            .iter()
+            .any(|&v| v != 0.0));
         state.0.borrow_mut().position = Tick(960 * 20);
         studio.poll(0.3);
         assert_eq!(studio.meter_bank.loudness.tp_left.hist, [0.0; 12]);
@@ -1027,7 +1050,15 @@ mod tests {
         studio.attach_playback(Box::new(MockPort(state.clone())));
         studio.poll(0.0);
         assert!(studio.meter_bank.mirror.as_ref().unwrap().was_playing);
-        assert_eq!(studio.meter_bank.mirror.as_ref().unwrap().last_position_frames, 0);
+        assert_eq!(
+            studio
+                .meter_bank
+                .mirror
+                .as_ref()
+                .unwrap()
+                .last_position_frames,
+            0
+        );
 
         // Stop marks mirror.was_playing = false
         state.0.borrow_mut().playing = false;

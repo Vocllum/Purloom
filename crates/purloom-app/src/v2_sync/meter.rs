@@ -616,7 +616,11 @@ fn sync_live_state_inner(
             master_snap
                 .true_peak_dbtp
                 .clamp(METER_FLOOR_DB, METER_MAX_DB)
-        } else if is_audio_running || has_rt_pcm || raw_master[0] > SILENT_PEAK || raw_master[1] > SILENT_PEAK {
+        } else if is_audio_running
+            || has_rt_pcm
+            || raw_master[0] > SILENT_PEAK
+            || raw_master[1] > SILENT_PEAK
+        {
             master_l_db.max(master_r_db)
         } else {
             METER_FLOOR_DB
@@ -727,10 +731,12 @@ mod tests {
         let (mut spec_tx, mut spec_rx) = DspProbeRing::new(4);
         let mut bands = [SPECTRUM_FLOOR_DB; DSP_PROBE_SPECTRUM_BANDS];
         bands[16] = -3.0;
-        assert!(spec_tx.try_push(DspProbePacket::EqSpectrumFrame {
-            track_id: 42,
-            bands_db: bands,
-        }).is_ok());
+        assert!(spec_tx
+            .try_push(DspProbePacket::EqSpectrumFrame {
+                track_id: 42,
+                bands_db: bands,
+            })
+            .is_ok());
         let _ = drain_dsp_probe_consumer(
             &mut probe_state,
             &mut spec_rx,

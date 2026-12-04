@@ -165,9 +165,13 @@ impl<'a> Borrow<dyn ShapeLookup + 'a> for ShapeKey {
 }
 
 fn canonical_width(max_width: Option<f32>) -> Option<u32> {
-    max_width
-        .filter(|w| w.is_finite())
-        .map(|w| if w == 0.0 { 0.0_f32.to_bits() } else { w.to_bits() })
+    max_width.filter(|w| w.is_finite()).map(|w| {
+        if w == 0.0 {
+            0.0_f32.to_bits()
+        } else {
+            w.to_bits()
+        }
+    })
 }
 
 struct LruSlot<K, V> {
@@ -616,7 +620,10 @@ impl TextEngine {
         let cap_height = style.size * 0.72;
         let descent = style.size * 0.22;
         let optical_h = cap_height - descent * 0.25;
-        let baseline_offset = shaped.glyphs.first().map_or(style.size * 0.80, |g| g.line_y);
+        let baseline_offset = shaped
+            .glyphs
+            .first()
+            .map_or(style.size * 0.80, |g| g.line_y);
         let optical_top = rect.y + (rect.height - optical_h) * 0.5;
         let y = (optical_top + cap_height - baseline_offset).max(rect.y);
         // Snap both horizontal and vertical origins to physical device pixels.

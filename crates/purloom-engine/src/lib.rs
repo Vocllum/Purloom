@@ -33,9 +33,8 @@ pub use compile::{
     compile_with_policy, compute_flat_pdc, flatten, flatten_with_cross_mod, place_clip,
     prepare_assets, Budget, CompileError, Compiled, CompiledMixerMod, CompiledSidechainPlan,
     CompiledSidechainRoute, CrossDeviceModRoute, CrossModFlattenResult, Diagnostic, DiagnosticKind,
-    FlatPdcPlan, LanePlan, MixerModTarget, Placement, Severity, SidechainTap,
-    SidechainTapOverride, SidechainTargetKind, Subject, TrackBuild, TrackPdcBreakdown,
-    EDGE_FADE_MS,
+    FlatPdcPlan, LanePlan, MixerModTarget, Placement, Severity, SidechainTap, SidechainTapOverride,
+    SidechainTargetKind, Subject, TrackBuild, TrackPdcBreakdown, EDGE_FADE_MS,
 };
 pub use compile::{
     drum_kit, factory_def, factory_definitions, plan_expand, plan_expand_report, plan_upgrade,
@@ -124,11 +123,11 @@ pub use capture::{
     CapturedMidiEvent, MetronomeConfig, MetronomeSynth, MidiCaptureReceiver, MidiCaptureRing,
     MidiCaptureSender, DEFAULT_MIDI_CAPTURE_CAPACITY,
 };
+pub use clock::{Clock, ManualClock, MonotonicClock};
 pub use dsp_probe::{
     DspProbeConsumer, DspProbePacket, DspProbeProducer, DspProbeRing, DEFAULT_DSP_PROBE_CAPACITY,
     DSP_PROBE_PCM_FRAMES, DSP_PROBE_SPECTRUM_BANDS,
 };
-pub use clock::{Clock, ManualClock, MonotonicClock};
 pub use host::{
     DeviceFormat, DeviceSample, HostError, Pump, PumpConfig, DEFAULT_STAGE_FRAMES, MAX_STAGE_FRAMES,
 };

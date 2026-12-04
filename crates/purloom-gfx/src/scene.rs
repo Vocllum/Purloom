@@ -983,7 +983,10 @@ impl HighFreqOverlay {
             if rect.is_empty() {
                 continue;
             }
-            if !occluders.iter().any(|o| !o.is_empty() && rect.intersects(*o)) {
+            if !occluders
+                .iter()
+                .any(|o| !o.is_empty() && rect.intersects(*o))
+            {
                 playheads.push(rect);
             } else {
                 playheads.extend(subtract_occluders_from_rect(rect, occluders));
@@ -994,7 +997,10 @@ impl HighFreqOverlay {
             if rect.is_empty() {
                 continue;
             }
-            if !occluders.iter().any(|o| !o.is_empty() && rect.intersects(*o)) {
+            if !occluders
+                .iter()
+                .any(|o| !o.is_empty() && rect.intersects(*o))
+            {
                 meter_bars.push((rect, color));
             } else {
                 for piece in subtract_occluders_from_rect(rect, occluders) {
@@ -1217,7 +1223,10 @@ impl OverlayScene {
             if rect.is_empty() {
                 continue;
             }
-            if !occluders.iter().any(|o| !o.is_empty() && rect.intersects(*o)) {
+            if !occluders
+                .iter()
+                .any(|o| !o.is_empty() && rect.intersects(*o))
+            {
                 playheads.push((rect, color));
             } else {
                 for piece in subtract_occluders_from_rect(rect, occluders) {
@@ -1230,7 +1239,10 @@ impl OverlayScene {
             if rect.is_empty() {
                 continue;
             }
-            if !occluders.iter().any(|o| !o.is_empty() && rect.intersects(*o)) {
+            if !occluders
+                .iter()
+                .any(|o| !o.is_empty() && rect.intersects(*o))
+            {
                 meter_bars.push((rect, color));
             } else {
                 for piece in subtract_occluders_from_rect(rect, occluders) {
@@ -2120,7 +2132,10 @@ fn append_occluded_commands(
                 if rect.is_empty() {
                     continue;
                 }
-                if !occluders.iter().any(|o| !o.is_empty() && rect.intersects(*o)) {
+                if !occluders
+                    .iter()
+                    .any(|o| !o.is_empty() && rect.intersects(*o))
+                {
                     out.push(cmd.clone());
                 } else {
                     for piece in subtract_occluders_from_rect(*rect, occluders) {
@@ -2188,7 +2203,9 @@ mod tests {
         });
 
         let mut frame = FrameScene::new(base);
-        frame.overlay.push_playhead(Rect::new(100.0, 10.0, 2.0, 140.0));
+        frame
+            .overlay
+            .push_playhead(Rect::new(100.0, 10.0, 2.0, 140.0));
         frame
             .overlay
             .push_meter_bar(Rect::new(176.0, 20.0, 8.0, 120.0), meter_col);

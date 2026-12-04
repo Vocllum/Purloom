@@ -378,7 +378,8 @@ pub(crate) fn populate_sample_project_devices(studio: &mut crate::studio::Studio
     }
 
     if let Some(tid) = drums_id {
-        let _ = insert_suite_with_preset(studio, tid, "purloom.compressor", Some("Percussion Punch"));
+        let _ =
+            insert_suite_with_preset(studio, tid, "purloom.compressor", Some("Percussion Punch"));
         let _ = insert_suite_with_preset(studio, tid, "purloom.peak-eq", Some("Mud Cut 250 Hz"));
     }
 
@@ -401,10 +402,8 @@ pub(crate) fn populate_sample_project_devices(studio: &mut crate::studio::Studio
     }
 
     if studio.project().launcher_slots().is_empty() {
-        let track_ids: Vec<purloom_core::TrackId> = [drums_id, bass_id, lead_id]
-            .into_iter()
-            .flatten()
-            .collect();
+        let track_ids: Vec<purloom_core::TrackId> =
+            [drums_id, bass_id, lead_id].into_iter().flatten().collect();
         for tid in track_ids {
             let mut clip_ids: Vec<purloom_core::ClipId> = studio
                 .project()
@@ -515,7 +514,9 @@ fn write_v2_snapshot(
                         .project()
                         .tracks()
                         .iter()
-                        .filter(|t| t.kind != purloom_core::TrackKind::Master && !t.devices.is_empty())
+                        .filter(|t| {
+                            t.kind != purloom_core::TrackKind::Master && !t.devices.is_empty()
+                        })
                         .max_by_key(|t| t.devices.len())
                         .map(|t| t.id)
                 });
@@ -535,10 +536,8 @@ fn write_v2_snapshot(
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let tmp_root = std::env::temp_dir().join(format!(
-            "purloom-ref-snap-{}-{stamp}",
-            std::process::id()
-        ));
+        let tmp_root =
+            std::env::temp_dir().join(format!("purloom-ref-snap-{}-{stamp}", std::process::id()));
         let proj_dir = tmp_root.join("Solstice Drift");
         let mut studio = crate::studio::Studio::create_reference(
             proj_dir.clone(),
@@ -1226,7 +1225,12 @@ mod tests {
             &mut out,
             &mut err,
         );
-        assert_eq!(rc_night, 0, "night snapshot stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            rc_night,
+            0,
+            "night snapshot stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
 
         let rc_pack = snapshot_command(
             &[
@@ -1247,7 +1251,12 @@ mod tests {
             &mut out,
             &mut err,
         );
-        assert_eq!(rc_pack, 0, "pack snapshot stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            rc_pack,
+            0,
+            "pack snapshot stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
 
         let bytes_night = std::fs::read(&png_night).expect("read night.png");
         let bytes_pack = std::fs::read(&png_pack).expect("read pack.png");

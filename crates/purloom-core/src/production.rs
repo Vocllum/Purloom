@@ -1281,10 +1281,7 @@ impl Project {
         &self.production.studio_flags
     }
 
-    pub fn set_studio_flags(
-        &mut self,
-        flags: ProjectStudioFlags,
-    ) -> Result<ProjectStudioFlags> {
+    pub fn set_studio_flags(&mut self, flags: ProjectStudioFlags) -> Result<ProjectStudioFlags> {
         flags.validate()?;
         Ok(std::mem::replace(&mut self.production.studio_flags, flags))
     }
@@ -1318,11 +1315,7 @@ impl Project {
         self.production.track_io.get(&track)
     }
 
-    pub fn validate_track_io_route(
-        &self,
-        track: TrackId,
-        io: &TrackIoRoute,
-    ) -> Result<()> {
+    pub fn validate_track_io_route(&self, track: TrackId, io: &TrackIoRoute) -> Result<()> {
         io.validate()?;
         if let TrackInputSource::TrackOutput { track: src } = io.input {
             if src == track {
@@ -1342,7 +1335,9 @@ impl Project {
         }
         if let TrackOutputDest::Track(dst) = io.output {
             if dst == track {
-                return Err(Error::InvariantViolation(InvariantViolation::TrackRoutingCycle));
+                return Err(Error::InvariantViolation(
+                    InvariantViolation::TrackRoutingCycle,
+                ));
             }
             if self.track(dst).is_none() {
                 return Err(Error::MissingTrack(dst));
@@ -1355,12 +1350,14 @@ impl Project {
                         InvariantViolation::TrackRoutingCycle,
                     ));
                 }
-                cursor = self.production.track_io.get(&cur).and_then(|route| {
-                    match route.output {
+                cursor = self
+                    .production
+                    .track_io
+                    .get(&cur)
+                    .and_then(|route| match route.output {
                         TrackOutputDest::Track(next) => Some(next),
                         _ => None,
-                    }
-                });
+                    });
             }
         }
         Ok(())

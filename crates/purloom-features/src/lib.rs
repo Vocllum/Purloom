@@ -37,8 +37,8 @@ pub use shell::{
 pub use snapshot::{
     device_kind_from_id, group_browser_items_by_section, project_comp_takes_for_track,
     project_devices_for_track, project_notes_for_clip, project_sends_for_track,
-    AudioEngineSummaryVm, AutoPointVm, BrowserCategory, BrowserItemVm, ChordVm, ClipKindVm,
-    ClipVm, CompTakeVm, CompToolMode, CompZoomTab, ControlPhase, CrossfadeCurve, DeviceKindVm,
+    AudioEngineSummaryVm, AutoPointVm, BrowserCategory, BrowserItemVm, ChordVm, ClipKindVm, ClipVm,
+    CompTakeVm, CompToolMode, CompZoomTab, ControlPhase, CrossfadeCurve, DeviceKindVm,
     DeviceParamVm, DevicePresetVm, DeviceTelemetryVm, DeviceVm, EditTool, ExprLaneKind,
     HistogramSummaryVm, HistogramTargetKind, MidiNoteVm, MultiSelectSummaryVm, SectionMarkerVm,
     SendVm, StudioViewModel, TrackKindVm, TrackVm, V2Action, ViewMode,

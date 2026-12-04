@@ -171,8 +171,8 @@ impl Image {
                 ));
             }
         }
-        let pixmap = Pixmap::decode_png(bytes)
-            .map_err(|error| RasterError::Decode(error.to_string()))?;
+        let pixmap =
+            Pixmap::decode_png(bytes).map_err(|error| RasterError::Decode(error.to_string()))?;
         if pixmap.width() > MAX_DECODED_DIM || pixmap.height() > MAX_DECODED_DIM {
             return Err(RasterError::Decode(format!(
                 "PNG dimensions {}x{} exceed {}x{} limit",
@@ -752,14 +752,7 @@ impl Painter {
                 gloss,
                 warmth,
             } => self.ceramic_cap(
-                *rect,
-                *radii,
-                *base,
-                *highlight,
-                *rim_light,
-                *rim_shade,
-                *gloss,
-                *warmth,
+                *rect, *radii, *base, *highlight, *rim_light, *rim_shade, *gloss, *warmth,
             ),
             Command::ClipSandHeader {
                 rect,
@@ -949,7 +942,11 @@ impl Painter {
             return;
         };
         let blur = if blur.is_finite() { blur.max(0.0) } else { 0.0 };
-        let spread = if spread.is_finite() { spread.max(0.0) } else { 0.0 };
+        let spread = if spread.is_finite() {
+            spread.max(0.0)
+        } else {
+            0.0
+        };
         let oy = if offset.y.is_finite() { offset.y } else { 0.0 };
         if oy < -0.1 {
             let band_h = if blur <= 0.5 {
@@ -985,10 +982,7 @@ impl Painter {
             } else if blur <= 0.5 {
                 (1.5_f32.min(rect.height * 0.45), color)
             } else {
-                (
-                    (blur + spread + oy).min(rect.height * 0.45).max(1.5),
-                    color,
-                )
+                ((blur + spread + oy).min(rect.height * 0.45).max(1.5), color)
             };
             if let Some(shader) = LinearGradient::new(
                 tiny_skia::Point::from_xy(rect.x, rect.y),
@@ -1405,13 +1399,8 @@ impl Painter {
                     .clip_active
                     .then_some(self.clip_mask_buf.as_ref())
                     .flatten();
-                self.pixmap.stroke_path(
-                    &rim_path,
-                    &rim_paint,
-                    &stroke,
-                    self.transform,
-                    clip_mask,
-                );
+                self.pixmap
+                    .stroke_path(&rim_path, &rim_paint, &stroke, self.transform, clip_mask);
             }
         }
     }
@@ -1575,9 +1564,15 @@ impl Painter {
             let mut out = Vec::with_capacity(bitmap.rgba_premul().len());
             for px in bitmap.rgba_premul().chunks_exact(4) {
                 let a = (f32::from(px[3]) * ta).round().clamp(0.0, 255.0) as u8;
-                let r = (f32::from(px[0]) * tr * ta).round().clamp(0.0, f32::from(a)) as u8;
-                let g = (f32::from(px[1]) * tg * ta).round().clamp(0.0, f32::from(a)) as u8;
-                let b = (f32::from(px[2]) * tb * ta).round().clamp(0.0, f32::from(a)) as u8;
+                let r = (f32::from(px[0]) * tr * ta)
+                    .round()
+                    .clamp(0.0, f32::from(a)) as u8;
+                let g = (f32::from(px[1]) * tg * ta)
+                    .round()
+                    .clamp(0.0, f32::from(a)) as u8;
+                let b = (f32::from(px[2]) * tb * ta)
+                    .round()
+                    .clamp(0.0, f32::from(a)) as u8;
                 out.extend_from_slice(&[r, g, b, a]);
             }
             Some(out)
@@ -1592,7 +1587,14 @@ impl Painter {
         let (spread, transform, clip_path) = match fit {
             ImageFit::Stretch => (
                 SpreadMode::Pad,
-                Transform::from_row(rect.width / img_w, 0.0, 0.0, rect.height / img_h, rect.x, rect.y),
+                Transform::from_row(
+                    rect.width / img_w,
+                    0.0,
+                    0.0,
+                    rect.height / img_h,
+                    rect.x,
+                    rect.y,
+                ),
                 outer_path,
             ),
             ImageFit::Contain => {
@@ -1691,7 +1693,11 @@ impl Painter {
             return;
         }
         let dev = rect.to_device(self.scale);
-        let local = local_device_rect(dev, self.origin, (self.pixmap.width(), self.pixmap.height()));
+        let local = local_device_rect(
+            dev,
+            self.origin,
+            (self.pixmap.width(), self.pixmap.height()),
+        );
         if local.is_empty() {
             return;
         }
@@ -1734,15 +1740,19 @@ impl Painter {
                 g += (0.573 - g) * l_mix;
                 b += (0.612 - b) * l_mix;
 
-                let ray_coord = (u * aspect * 1.15 - v * 0.48) * 9.5 + (v * 3.2 - phase * 0.3).sin() * 0.6;
-                let ray_band = (0.5 + 0.5 * ray_coord.sin()).powi(3) * (-v * 1.55).exp() * (0.35 + 0.65 * sun_cone);
+                let ray_coord =
+                    (u * aspect * 1.15 - v * 0.48) * 9.5 + (v * 3.2 - phase * 0.3).sin() * 0.6;
+                let ray_band = (0.5 + 0.5 * ray_coord.sin()).powi(3)
+                    * (-v * 1.55).exp()
+                    * (0.35 + 0.65 * sun_cone);
                 r += 0.10 * ray_band * 0.24;
                 g += 0.34 * ray_band * 0.24;
                 b += 0.36 * ray_band * 0.24;
 
                 let wx = u * aspect * 5.8;
                 let wy = v * 5.8;
-                let w1 = (wx * 0.85 - wy * 0.42 + phase + (wy * 0.7 - phase * 0.4).sin() * 0.55).sin();
+                let w1 =
+                    (wx * 0.85 - wy * 0.42 + phase + (wy * 0.7 - phase * 0.4).sin() * 0.55).sin();
                 let w2 = (wx * 1.45 + wy * 0.68 - phase * 0.85 + 1.2).sin();
                 let swell = ((w1 * 0.62 + w2 * 0.38) * 0.5 + 0.5).clamp(0.0, 1.0);
                 let scatter = swell.powf(1.8) * (0.45 + 0.55 * (1.0 - v)) * 0.32;
@@ -1821,11 +1831,17 @@ impl Painter {
                     if h > 215 {
                         let dot_col = Color::rgb(0xFF, 0xFA, 0xEC)
                             .with_alpha(0.14 * grain_strength.clamp(0.0, 1.0) * base_sand.a);
-                        self.fill(rounded_rect(Rect::new(x, y, 1.0, 1.0), 0.0), &paint(dot_col));
+                        self.fill(
+                            rounded_rect(Rect::new(x, y, 1.0, 1.0), 0.0),
+                            &paint(dot_col),
+                        );
                     } else if h < 35 {
                         let dot_col = Color::rgb(0x52, 0x42, 0x26)
                             .with_alpha(0.08 * grain_strength.clamp(0.0, 1.0) * base_sand.a);
-                        self.fill(rounded_rect(Rect::new(x, y, 1.0, 1.0), 0.0), &paint(dot_col));
+                        self.fill(
+                            rounded_rect(Rect::new(x, y, 1.0, 1.0), 0.0),
+                            &paint(dot_col),
+                        );
                     }
                     x += step;
                 }
@@ -1855,7 +1871,9 @@ impl Painter {
         }
         let op = body_opacity.clamp(0.04, 0.75) * track_color.a;
         let glass_rgb = track_color.mix(glass_tint, 0.42);
-        let top_col = glass_rgb.mix(Color::rgb(0xE8, 0xFA, 0xFC), 0.24).with_alpha(op);
+        let top_col = glass_rgb
+            .mix(Color::rgb(0xE8, 0xFA, 0xFC), 0.24)
+            .with_alpha(op);
         let bot_col = glass_rgb.with_alpha((op * 0.88).clamp(0.04, 0.75));
         let path = rounded_rect_per_corner(rect, radii);
         let grad_paint = if let Some(shader) = LinearGradient::new(
@@ -2273,8 +2291,8 @@ impl Painter {
             return;
         }
         // Luminance-adaptive stem darkening matching `shaders.wgsl` (`mode == 0u`).
-        let luma = (0.2126 * color.red() + 0.7152 * color.green() + 0.0722 * color.blue())
-            .clamp(0.0, 1.0);
+        let luma =
+            (0.2126 * color.red() + 0.7152 * color.green() + 0.0722 * color.blue()).clamp(0.0, 1.0);
         let gamma = 0.78 + (0.92 - 0.78) * luma;
         let mut cov_lut = [0.0_f32; 256];
         for (i, slot) in cov_lut.iter_mut().enumerate().skip(1) {

@@ -1484,12 +1484,12 @@ fn import_clip_into_track(
                         0
                     };
                     let available = total_frames - source_offset;
-                    let raw_frames = if aud.duration_seconds.is_finite() && aud.duration_seconds > 0.0
-                    {
-                        (aud.duration_seconds * f64::from(rate)).round() as i64
-                    } else {
-                        available
-                    };
+                    let raw_frames =
+                        if aud.duration_seconds.is_finite() && aud.duration_seconds > 0.0 {
+                            (aud.duration_seconds * f64::from(rate)).round() as i64
+                        } else {
+                            available
+                        };
                     let source_frames = raw_frames.clamp(1, available);
                     let start = CoreTick(clip.start.0.clamp(0, purloom_core::MAX_TIME - 1));
                     project.apply(Command::AddClip {

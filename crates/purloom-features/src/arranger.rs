@@ -123,7 +123,14 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         } else {
             Rect::ZERO
         };
-        (snap_btn, grid_btn, launcher_btn, zoom_in, zoom_out, follow_btn)
+        (
+            snap_btn,
+            grid_btn,
+            launcher_btn,
+            zoom_in,
+            zoom_out,
+            follow_btn,
+        )
     } else {
         let sx = tool_rects[3].right() + 10.0;
         let snap_btn = Rect::new(sx + 24.0, by, 48.0, bh);
@@ -139,7 +146,14 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         } else {
             Rect::ZERO
         };
-        (snap_btn, grid_btn, launcher_btn, zoom_in, zoom_out, follow_btn)
+        (
+            snap_btn,
+            grid_btn,
+            launcher_btn,
+            zoom_in,
+            zoom_out,
+            follow_btn,
+        )
     };
     let split_btn = Rect::ZERO;
     let dup_btn = Rect::ZERO;
@@ -181,8 +195,7 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         base_origin = ((vm.playhead_tick - visible_span * 0.75).max(0.0) / bar).floor() * bar;
     }
     viewport.origin_tick = base_origin + vm.arranger_overscroll_tick;
-    viewport.px_per_tick =
-        f64::from(timeline_rect.width.max(100.0)) / visible_span.max(bar);
+    viewport.px_per_tick = f64::from(timeline_rect.width.max(100.0)) / visible_span.max(bar);
 
     let mut rows = Vec::new();
     let mut y = body_top - vm.arranger_scroll_y.max(0.0);
@@ -207,15 +220,33 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         let (fold_btn, gain_slider, meter_rect, auto_btn, mute_btn, solo_btn, arm_btn) =
             if tr.kind == TrackKindVm::Group {
                 let fold = Rect::new(header.x + 8.0, header.center().y - 8.0, 16.0, 16.0);
-                let meter = Rect::new(header.right() - 10.0, header.y + 5.0, 6.0, header.height - 10.0);
+                let meter = Rect::new(
+                    header.right() - 10.0,
+                    header.y + 5.0,
+                    6.0,
+                    header.height - 10.0,
+                );
                 let s = 18.0;
                 let g = 4.0;
                 let rx = meter.x - 6.0;
                 let solo = Rect::new(rx - s, header.center().y - s * 0.5, s, s);
                 let mute = Rect::new(solo.x - g - s, header.center().y - s * 0.5, s, s);
-                (Some(fold), None, Some(meter), None, Some(mute), Some(solo), None)
+                (
+                    Some(fold),
+                    None,
+                    Some(meter),
+                    None,
+                    Some(mute),
+                    Some(solo),
+                    None,
+                )
             } else {
-                let meter = Rect::new(header.right() - 11.0, header.y + 5.0, 7.0, header.height - 10.0);
+                let meter = Rect::new(
+                    header.right() - 11.0,
+                    header.y + 5.0,
+                    7.0,
+                    header.height - 10.0,
+                );
                 let rx = meter.x - 6.0;
                 let gain_pill = Rect::new(rx - 56.0, header.y + 6.0, 56.0, 18.0);
                 let s = 18.0;
@@ -350,13 +381,9 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
             .cursor(CursorIcon::Pointer),
     );
     hits.add(
-        HitRegion::new(
-            ID_MINIMAP,
-            layout.minimap_rect,
-            Sense::CLICK | Sense::DRAG,
-        )
-        .layer(ZLayer::Base)
-        .cursor(CursorIcon::Pointer),
+        HitRegion::new(ID_MINIMAP, layout.minimap_rect, Sense::CLICK | Sense::DRAG)
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::Pointer),
     );
 
     hits.push_clip(layout.body_rect);
@@ -397,16 +424,22 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
             continue;
         }
         let track_id = ID_TRACK_BASE.child(row.track_id);
-        let btn_left = [row.gain_slider, row.auto_btn, row.mute_btn, row.solo_btn, row.arm_btn]
-            .into_iter()
-            .flatten()
-            .map(|r| r.x)
-            .min_by(|a, b| a.total_cmp(b));
+        let btn_left = [
+            row.gain_slider,
+            row.auto_btn,
+            row.mute_btn,
+            row.solo_btn,
+            row.arm_btn,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|r| r.x)
+        .min_by(|a, b| a.total_cmp(b));
         if let Some(bx) = btn_left {
             let safe_right = (bx - SMALL_TARGET_SLOP).max(row.header.x);
-            let left_x = row
-                .fold_btn
-                .map_or(row.header.x, |fb| (fb.right() + SMALL_TARGET_SLOP).min(safe_right));
+            let left_x = row.fold_btn.map_or(row.header.x, |fb| {
+                (fb.right() + SMALL_TARGET_SLOP).min(safe_right)
+            });
             let select_strip = Rect::new(
                 left_x,
                 row.header.y,
@@ -621,8 +654,14 @@ mod tests {
 
         for (label, center_w) in [("1440x900@1.5x", 844.0_f32), ("1280x720@1.5x", 684.0_f32)] {
             let layout = layout_arranger(Rect::new(0.0, 0.0, center_w, 520.0), &vm);
-            assert!(layout.split_btn.is_empty(), "{label}: clip ops moved to contextual selection bar");
-            assert!(!layout.launcher_btn.is_empty(), "{label}: launcher toggle visible");
+            assert!(
+                layout.split_btn.is_empty(),
+                "{label}: clip ops moved to contextual selection bar"
+            );
+            assert!(
+                !layout.launcher_btn.is_empty(),
+                "{label}: launcher toggle visible"
+            );
             let sel_bar = crate::selection_bar::layout_selection_bar(&layout, &vm, None)
                 .expect("selection bar visible for selected fixture clip");
             assert!(!sel_bar.buttons.is_empty());

@@ -101,20 +101,50 @@ pub fn draw_pill_button(
         }
         PillVariant::Ghost => {
             if state.active {
-                (pal.raised, pal.line.with_alpha(0.75), 0.75, pal.ink, !pressed)
+                (
+                    pal.raised,
+                    pal.line.with_alpha(0.75),
+                    0.75,
+                    pal.ink,
+                    !pressed,
+                )
             } else if pressed {
                 (pal.sheet_3, pal.line.with_alpha(0.75), 0.75, pal.ink, false)
             } else if hovered {
-                (pal.sheet_2.mix(pal.raised, 0.45), pal.line.with_alpha(0.55), 0.75, pal.ink, false)
+                (
+                    pal.sheet_2.mix(pal.raised, 0.45),
+                    pal.line.with_alpha(0.55),
+                    0.75,
+                    pal.ink,
+                    false,
+                )
             } else {
-                (Color::TRANSPARENT, Color::TRANSPARENT, 0.0, pal.muted, false)
+                (
+                    Color::TRANSPARENT,
+                    Color::TRANSPARENT,
+                    0.0,
+                    pal.muted,
+                    false,
+                )
             }
         }
         PillVariant::Neutral => {
             if state.active {
-                (pal.raised, pal.line_strong.with_alpha(0.85), 0.85, pal.ink, !pressed)
+                (
+                    pal.raised,
+                    pal.line_strong.with_alpha(0.85),
+                    0.85,
+                    pal.ink,
+                    !pressed,
+                )
             } else if pressed {
-                (pal.sheet_3, pal.line_strong.with_alpha(0.85), 0.85, pal.ink, false)
+                (
+                    pal.sheet_3,
+                    pal.line_strong.with_alpha(0.85),
+                    0.85,
+                    pal.ink,
+                    false,
+                )
             } else if hovered {
                 (
                     pal.raised,

@@ -187,10 +187,7 @@ impl LauncherArbitration {
         immediate: bool,
     ) {
         for track in all_tracks {
-            self.tracks
-                .entry(track)
-                .or_default()
-                .stop_track(immediate);
+            self.tracks.entry(track).or_default().stop_track(immediate);
         }
         for track in populated_tracks {
             self.tracks
@@ -202,10 +199,7 @@ impl LauncherArbitration {
 
     #[allow(dead_code)]
     pub fn stop_track(&mut self, track: TrackId, immediate: bool) {
-        self.tracks
-            .entry(track)
-            .or_default()
-            .stop_track(immediate);
+        self.tracks.entry(track).or_default().stop_track(immediate);
     }
 
     #[allow(dead_code)]
@@ -287,9 +281,8 @@ impl LaunchQuantize {
                 let next_bar = bar_start.saturating_add(bar);
                 let step = self.step_ticks(meter).map_or(bar, |t| t.0).max(1);
                 let rel = tick.0.saturating_sub(bar_start);
-                let next_sub = bar_start.saturating_add(
-                    rel.div_euclid(step).saturating_add(1).saturating_mul(step),
-                );
+                let next_sub = bar_start
+                    .saturating_add(rel.div_euclid(step).saturating_add(1).saturating_mul(step));
                 next_sub.min(next_bar)
             }
             Self::OneBar | Self::TwoBars | Self::FourBars => {
@@ -299,7 +292,11 @@ impl LaunchQuantize {
                     _ => 1_i64,
                 };
                 let span = bar.saturating_mul(mult);
-                let steps = tick.0.saturating_sub(anchor.0).div_euclid(span).saturating_add(1);
+                let steps = tick
+                    .0
+                    .saturating_sub(anchor.0)
+                    .div_euclid(span)
+                    .saturating_add(1);
                 anchor.0.saturating_add(steps.saturating_mul(span))
             }
         };
@@ -362,9 +359,7 @@ impl FollowActionDuration {
     #[allow(dead_code)]
     pub fn validate(self) -> Result<()> {
         match self {
-            Self::ClipLoops(0) => {
-                Err(Error::InvariantViolation(InvariantViolation::LauncherSlot))
-            }
+            Self::ClipLoops(0) => Err(Error::InvariantViolation(InvariantViolation::LauncherSlot)),
             Self::BarsBeats { bars: 0, beats: 0 } => {
                 Err(Error::InvariantViolation(InvariantViolation::LauncherSlot))
             }
@@ -1294,7 +1289,10 @@ mod tests {
             .unwrap();
         project.set_clip_color(audio_clip, Some(color)).unwrap();
 
-        let audio_slot = LauncherSlot { track: t1, scene: 0 };
+        let audio_slot = LauncherSlot {
+            track: t1,
+            scene: 0,
+        };
         let steps = project
             .copy_to_launcher_with_metadata(audio_clip, audio_slot)
             .unwrap();
@@ -1340,12 +1338,7 @@ mod tests {
         };
 
         let copy_cmd = project
-            .arranger_copy_with_envelopes(
-                audio_slot,
-                t2,
-                Tick(3_840),
-                &[linked_env, unlinked_env],
-            )
+            .arranger_copy_with_envelopes(audio_slot, t2, Tick(3_840), &[linked_env, unlinked_env])
             .unwrap();
         let changes = history.do_changes(&mut project, copy_cmd).unwrap();
         let copied_audio_id = ClipId(changes.created[0]);
@@ -1373,7 +1366,10 @@ mod tests {
         assert_eq!(pan_lanes[0].points()[2].tick, Tick(3_840 + 480));
 
         // Note clip + NoteExpression preservation across arranger_copy
-        let note_slot = LauncherSlot { track: t1, scene: 1 };
+        let note_slot = LauncherSlot {
+            track: t1,
+            scene: 1,
+        };
         let midi_clip = ClipId(
             history
                 .do_changes(
@@ -1411,7 +1407,9 @@ mod tests {
         project
             .set_note_expression(src_note_id, Some(expr.clone()))
             .unwrap();
-        project.set_clip_mix_props(midi_clip, Some(mix_props)).unwrap();
+        project
+            .set_clip_mix_props(midi_clip, Some(mix_props))
+            .unwrap();
         project.set_clip_color(midi_clip, Some(color)).unwrap();
         project
             .copy_to_launcher_with_metadata(midi_clip, note_slot)
@@ -1428,13 +1426,12 @@ mod tests {
             )
             .unwrap();
         let copied_note_clip_id = ClipId(copy_notes_changes.created[0]);
-        assert_eq!(project.clip_mix_props(copied_note_clip_id), Some(&mix_props));
+        assert_eq!(
+            project.clip_mix_props(copied_note_clip_id),
+            Some(&mix_props)
+        );
         assert_eq!(project.clip_color(copied_note_clip_id), Some(color));
-        let copied_note_id = project
-            .note_clip(copied_note_clip_id)
-            .unwrap()
-            .notes()[0]
-            .id;
+        let copied_note_id = project.note_clip(copied_note_clip_id).unwrap().notes()[0].id;
         assert_eq!(project.note_expression(copied_note_id), Some(&expr));
         validate_project(&project).unwrap();
     }

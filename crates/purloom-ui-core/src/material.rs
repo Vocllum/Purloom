@@ -310,7 +310,11 @@ impl ClipMaterialSpec {
 
     pub fn sanitized(self) -> Self {
         let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
-            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fb
+            }
         };
         Self {
             header_style: self.header_style,
@@ -355,7 +359,11 @@ impl SheetMaterialSpec {
 
     pub fn sanitized(self) -> Self {
         let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
-            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fb
+            }
         };
         Self {
             sheet_opacity: clamp_f(self.sheet_opacity, 0.78, 1.0, 1.0),

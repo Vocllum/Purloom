@@ -141,13 +141,18 @@ pub fn layout_selection_bar_with_pins(
         let any_edit_pin = pins.iter().any(|p| {
             matches!(
                 p.as_str(),
-                "split" | "duplicate" | "consolidate" | "quantize" | "reverse" | "normalize" | "bounce"
+                "split"
+                    | "duplicate"
+                    | "consolidate"
+                    | "quantize"
+                    | "reverse"
+                    | "normalize"
+                    | "bounce"
             )
         });
         if any_edit_pin {
             specs.retain(|&(id, _, _)| {
-                pin_key_for_button(id)
-                    .is_none_or(|key| pins.iter().any(|p| p == key))
+                pin_key_for_button(id).is_none_or(|key| pins.iter().any(|p| p == key))
             });
         }
     }
@@ -212,12 +217,9 @@ pub fn layout_selection_bar_with_pins(
         + widths.iter().sum::<f32>()
         + gap * widths.len().saturating_sub(1) as f32;
     if total_w > max_bar_w {
-        let avail = (max_bar_w
-            - pad_x * 2.0
-            - badge_w
-            - 6.0
-            - gap * widths.len().saturating_sub(1) as f32)
-            .max(40.0);
+        let avail =
+            (max_bar_w - pad_x * 2.0 - badge_w - 6.0 - gap * widths.len().saturating_sub(1) as f32)
+                .max(40.0);
         let raw_sum: f32 = widths.iter().sum::<f32>().max(1.0);
         let scale = avail / raw_sum;
         for w in &mut widths {
@@ -310,7 +312,9 @@ pub fn paint_selection_bar(
     ctx.cmds.push(Command::RoundedRect {
         rect: badge_r,
         radii: [radius::CHIP; 4],
-        fill: pal.select.with_alpha(if ctx.is_dark() { 0.20 } else { 0.12 }),
+        fill: pal
+            .select
+            .with_alpha(if ctx.is_dark() { 0.20 } else { 0.12 }),
         border_width: 0.0,
         border_color: Color::TRANSPARENT,
     });
@@ -345,7 +349,8 @@ pub fn paint_selection_bar(
         }
         let icon_ideal = pill_ideal_width(ctx.text, Some(b.label), true, b.rect.height);
         let text_ideal = pill_ideal_width(ctx.text, Some(b.label), false, b.rect.height);
-        let show_lbl = (b.rect.width + 0.5 >= text_ideal || b.rect.width >= 30.0).then_some(b.label);
+        let show_lbl =
+            (b.rect.width + 0.5 >= text_ideal || b.rect.width >= 30.0).then_some(b.label);
         let show_icon = (b.rect.width + 0.5 >= icon_ideal || show_lbl.is_none()).then_some(b.icon);
         let variant = if b.id == ID_DEL_CLIP {
             PillVariant::Tinted(Color::rgb(0xC8, 0x43, 0x35))

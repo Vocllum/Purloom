@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use purloom_audio_io::atomic_write_bytes;
-use purloom_core::{AssetStatus, Command as CoreCommand, DeviceId, EdgeFadeMode, EdgeFades, TrackId};
+use purloom_core::{
+    AssetStatus, Command as CoreCommand, DeviceId, EdgeFadeMode, EdgeFades, TrackId,
+};
 use purloom_engine::{PluginDescriptor, PluginStatus, WorkerFence};
 use purloom_features::{
     ClapPluginEntryVm, ClapPluginStatusVm, SettingsDialogVm, ShortcutEntryVm, V2Action,
@@ -29,9 +31,7 @@ use crate::preferences::{
     preferences_path, AmbientBackdropModePreference, ControlStylePreference, Preferences,
     ThemePresetPreference,
 };
-use crate::studio::{
-    resolve_project_dir, RecoveryProbe, RecoverySnapshotInfo, Request, Studio,
-};
+use crate::studio::{resolve_project_dir, RecoveryProbe, RecoverySnapshotInfo, Request, Studio};
 
 use super::V2Controller;
 
@@ -138,7 +138,11 @@ impl V2SettingsProfile {
         if self.metronome_routing.trim().is_empty() {
             self.metronome_routing = "Master".to_owned();
         }
-        if self.custom_theme_id.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        if self
+            .custom_theme_id
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
             self.custom_theme_id = None;
         }
         if self
@@ -360,7 +364,11 @@ impl V2SettingsRuntime {
         Ok(())
     }
 
-    pub fn sync_to_vm(&self, vm: &mut purloom_features::StudioViewModel, hosted_reports: &[HostedClapSlotReport]) {
+    pub fn sync_to_vm(
+        &self,
+        vm: &mut purloom_features::StudioViewModel,
+        hosted_reports: &[HostedClapSlotReport],
+    ) {
         let shortcuts = collect_shortcut_rows(&self.registry, cfg!(target_os = "macos"))
             .into_iter()
             .map(|r| ShortcutEntryVm {
@@ -375,7 +383,9 @@ impl V2SettingsRuntime {
             .collect();
         let mut clap_plugins = Vec::new();
         for desc in self.scan_cache.verified_descriptors() {
-            let slot = hosted_reports.iter().find(|s| s.stable_id == desc.stable_id);
+            let slot = hosted_reports
+                .iter()
+                .find(|s| s.stable_id == desc.stable_id);
             let status = match slot {
                 Some(s) if s.status == PluginStatus::Crashed => ClapPluginStatusVm::Crashed {
                     slot_id: s.slot_id,
@@ -481,7 +491,9 @@ impl V2SettingsRuntime {
         let verified = self.scan_cache.verified_descriptors().len();
         let quarantined = self.scan_cache.quarantined_plugins().len();
         if verified > 0 || quarantined > 0 {
-            Some(format!("CLAP: {verified} verified, {quarantined} quarantined"))
+            Some(format!(
+                "CLAP: {verified} verified, {quarantined} quarantined"
+            ))
         } else {
             None
         }
@@ -797,10 +809,8 @@ impl V2Controller {
                 let _ = self.settings_runtime.persist_profile();
             }
             V2Action::CycleAutosaveInterval => {
-                let mut rt = std::mem::replace(
-                    &mut self.settings_runtime,
-                    V2SettingsRuntime::in_memory(),
-                );
+                let mut rt =
+                    std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
                 let _ = self.cycle_autosave_interval(&mut rt);
                 self.settings_runtime = rt;
             }
@@ -813,10 +823,8 @@ impl V2Controller {
                 let _ = self.settings_runtime.persist_profile();
             }
             V2Action::ToggleDefaultClipFades(enabled) => {
-                let mut rt = std::mem::replace(
-                    &mut self.settings_runtime,
-                    V2SettingsRuntime::in_memory(),
-                );
+                let mut rt =
+                    std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
                 let _ = self.set_default_clip_fades(&mut rt, *enabled);
                 self.settings_runtime = rt;
             }
@@ -853,35 +861,27 @@ impl V2Controller {
                 }
             }
             V2Action::AdjustMetronomeVolumeDb(db) => {
-                let mut rt = std::mem::replace(
-                    &mut self.settings_runtime,
-                    V2SettingsRuntime::in_memory(),
-                );
+                let mut rt =
+                    std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
                 let _ = self.set_metronome_preferences(&mut rt, Some(*db), None, None, None);
                 self.settings_runtime = rt;
             }
             V2Action::ToggleMetronomeMute => {
                 let next = !self.settings_runtime.profile.metronome_muted;
-                let mut rt = std::mem::replace(
-                    &mut self.settings_runtime,
-                    V2SettingsRuntime::in_memory(),
-                );
+                let mut rt =
+                    std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
                 let _ = self.set_metronome_preferences(&mut rt, None, Some(next), None, None);
                 self.settings_runtime = rt;
             }
             V2Action::CycleMetronomeRouting => {
-                let mut rt = std::mem::replace(
-                    &mut self.settings_runtime,
-                    V2SettingsRuntime::in_memory(),
-                );
+                let mut rt =
+                    std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
                 let _ = self.cycle_metronome_routing(&mut rt);
                 self.settings_runtime = rt;
             }
             V2Action::CycleCountInBars => {
-                let mut rt = std::mem::replace(
-                    &mut self.settings_runtime,
-                    V2SettingsRuntime::in_memory(),
-                );
+                let mut rt =
+                    std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
                 let _ = self.cycle_count_in_bars(&mut rt);
                 self.settings_runtime = rt;
             }
@@ -925,26 +925,20 @@ impl V2Controller {
                 key,
                 mods,
             } => {
-                let mut rt = std::mem::replace(
-                    &mut self.settings_runtime,
-                    V2SettingsRuntime::in_memory(),
-                );
+                let mut rt =
+                    std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
                 let _ = self.rebind_shortcut_from_key(&mut rt, action_id, *key, *mods);
                 self.settings_runtime = rt;
             }
             V2Action::ResetShortcut(action_id) => {
-                let mut rt = std::mem::replace(
-                    &mut self.settings_runtime,
-                    V2SettingsRuntime::in_memory(),
-                );
+                let mut rt =
+                    std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
                 let _ = self.reset_shortcut_binding(&mut rt, action_id);
                 self.settings_runtime = rt;
             }
             V2Action::ResetAllShortcuts => {
-                let mut rt = std::mem::replace(
-                    &mut self.settings_runtime,
-                    V2SettingsRuntime::in_memory(),
-                );
+                let mut rt =
+                    std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
                 let _ = self.reset_all_shortcut_bindings(&mut rt);
                 self.settings_runtime = rt;
             }
@@ -954,42 +948,32 @@ impl V2Controller {
                 let _ = self.settings_runtime.persist_profile();
             }
             V2Action::RemoveClapSearchPath(idx) => {
-                let mut rt = std::mem::replace(
-                    &mut self.settings_runtime,
-                    V2SettingsRuntime::in_memory(),
-                );
+                let mut rt =
+                    std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
                 let _ = self.remove_clap_search_path(&mut rt, *idx);
                 self.settings_runtime = rt;
             }
             V2Action::RescanClapPlugins => {
-                let mut rt = std::mem::replace(
-                    &mut self.settings_runtime,
-                    V2SettingsRuntime::in_memory(),
-                );
+                let mut rt =
+                    std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
                 let _ = self.scan_clap_plugins(&mut rt);
                 self.settings_runtime = rt;
             }
             V2Action::ReloadClapWorker(slot_id) => {
-                let rt = std::mem::replace(
-                    &mut self.settings_runtime,
-                    V2SettingsRuntime::in_memory(),
-                );
+                let rt =
+                    std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
                 let _ = self.reload_clap_plugin_worker(&rt, *slot_id);
                 self.settings_runtime = rt;
             }
             V2Action::UnquarantineClapPlugin(path) => {
-                let mut rt = std::mem::replace(
-                    &mut self.settings_runtime,
-                    V2SettingsRuntime::in_memory(),
-                );
+                let mut rt =
+                    std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
                 let _ = self.unquarantine_clap_plugin(&mut rt, Path::new(path));
                 self.settings_runtime = rt;
             }
             V2Action::BypassClapSlot(slot_id) => {
-                let rt = std::mem::replace(
-                    &mut self.settings_runtime,
-                    V2SettingsRuntime::in_memory(),
-                );
+                let rt =
+                    std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
                 let _ = self.bypass_clap_plugin_slot(&rt, *slot_id);
                 self.settings_runtime = rt;
             }
@@ -1126,10 +1110,7 @@ impl V2Controller {
                         self.record_notice(format!("Imported custom theme: {name}"));
                     }
                     Err(err) => {
-                        self.record_error(format!(
-                            "invalid theme JSON at {}: {err}",
-                            p.display()
-                        ));
+                        self.record_error(format!("invalid theme JSON at {}: {err}", p.display()));
                     }
                 }
             }
@@ -1510,8 +1491,7 @@ impl V2Controller {
         if let Some(dev) = output_device {
             if !dev.trim().is_empty() {
                 runtime.profile.output_device = dev.trim().to_owned();
-                self.workbench.vm.audio_summary.device_name =
-                    runtime.profile.output_device.clone();
+                self.workbench.vm.audio_summary.device_name = runtime.profile.output_device.clone();
             }
         }
         if let Some(sr) = sample_rate {
@@ -1556,7 +1536,10 @@ impl V2Controller {
         runtime.persist_profile()
     }
 
-    pub fn cycle_autosave_interval(&mut self, runtime: &mut V2SettingsRuntime) -> Result<u32, String> {
+    pub fn cycle_autosave_interval(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+    ) -> Result<u32, String> {
         let cur = runtime.profile.autosave_interval_secs;
         let idx = AUTOSAVE_INTERVALS_SECS
             .iter()
@@ -1686,14 +1669,11 @@ impl V2Controller {
         action_id: &str,
     ) -> Result<(), String> {
         let id = ActionId::owned(action_id);
-        runtime
-            .registry
-            .try_reset_user_triggers(&id)
-            .map_err(|e| {
-                let msg = e.to_string();
-                self.record_error(msg.clone());
-                msg
-            })?;
+        runtime.registry.try_reset_user_triggers(&id).map_err(|e| {
+            let msg = e.to_string();
+            self.record_error(msg.clone());
+            msg
+        })?;
         if let Some(path) = runtime.shortcuts_path.as_deref() {
             runtime
                 .registry
@@ -1907,11 +1887,7 @@ impl V2Controller {
         }
     }
 
-    pub fn bypass_clap_plugin_slot(
-        &mut self,
-        runtime: &V2SettingsRuntime,
-        slot_id: u64,
-    ) -> bool {
+    pub fn bypass_clap_plugin_slot(&mut self, runtime: &V2SettingsRuntime, slot_id: u64) -> bool {
         self.finish_active_gesture();
         let Some(meta) = runtime.hosted_slots.get(&slot_id) else {
             return false;
@@ -2021,12 +1997,13 @@ mod tests {
         let mut runtime = V2SettingsRuntime::in_directory(&dir.0);
         runtime.profile.autosave_interval_secs = 15;
 
-        assert!(ctrl
-            .studio_mut()
-            .commit(CoreCommand::AddTrack {
-                name: "Recovered Pad".to_owned(),
-            })
-            .changed);
+        assert!(
+            ctrl.studio_mut()
+                .commit(CoreCommand::AddTrack {
+                    name: "Recovered Pad".to_owned(),
+                })
+                .changed
+        );
         assert!(ctrl.autosave_recovery_checkpoint_tick(20.0, &mut runtime));
         assert!(matches!(
             ctrl.probe_crash_recovery(&dir.0),
@@ -2034,7 +2011,8 @@ mod tests {
         ));
 
         // Simulate restart into a fresh controller and recover unsaved session
-        let fresh_studio = Studio::create_starter(dir.0.join("fresh"), Services::headless()).unwrap();
+        let fresh_studio =
+            Studio::create_starter(dir.0.join("fresh"), Services::headless()).unwrap();
         let mut fresh_ctrl = V2Controller::new(
             fresh_studio,
             None,
@@ -2157,9 +2135,8 @@ mod tests {
         runtime.profile.clap_search_paths = vec![clap_dir.clone()];
         runtime.profile.include_default_clap_paths = false;
 
-        let config = ScannerConfig::only_paths(vec![clap_dir]).with_cache_path(
-            runtime.scan_cache_path.as_ref().unwrap(),
-        );
+        let config = ScannerConfig::only_paths(vec![clap_dir])
+            .with_cache_path(runtime.scan_cache_path.as_ref().unwrap());
         let report = app
             .controller_mut()
             .scan_clap_plugins_with_probe(
@@ -2233,7 +2210,10 @@ mod tests {
             .custom_theme_path
             .clone()
             .expect("custom_theme_path must be persisted");
-        assert!(saved_path.is_file(), "created theme JSON must exist on disk");
+        assert!(
+            saved_path.is_file(),
+            "created theme JSON must exist on disk"
+        );
         assert!(
             ctrl.workbench().workspace.custom_theme_pack.is_some(),
             "created theme pack must be active"
@@ -2245,7 +2225,10 @@ mod tests {
 
         // Simulate startup restore in a fresh controller using reloaded runtime.
         let reloaded_rt = V2SettingsRuntime::in_directory(&dir.0);
-        assert_eq!(reloaded_rt.profile.custom_theme_path.as_ref(), Some(&saved_path));
+        assert_eq!(
+            reloaded_rt.profile.custom_theme_path.as_ref(),
+            Some(&saved_path)
+        );
         assert_eq!(reloaded_rt.profile.control_craft, Some(ControlCraft::Frost));
 
         let fresh_studio =
@@ -2278,7 +2261,11 @@ mod tests {
             "Anodized Aluminum"
         );
         assert_eq!(
-            fresh_ctrl.workbench().workspace.active_craft().control_craft,
+            fresh_ctrl
+                .workbench()
+                .workspace
+                .active_craft()
+                .control_craft,
             ControlCraft::Anodized
         );
         let curated_rt = V2SettingsRuntime::in_directory(&dir.0);
@@ -2336,13 +2323,25 @@ mod tests {
         );
         restarted.apply_settings_profile_to_runtime(&reloaded_rt);
         restarted.settings_runtime = reloaded_rt;
-        assert!(restarted.workbench().workspace.custom_backdrop_image.is_some());
+        assert!(restarted
+            .workbench()
+            .workspace
+            .custom_backdrop_image
+            .is_some());
         assert!(restarted.custom_backdrop_source_path.is_some());
 
         restarted.dispatch_actions(&[V2Action::CreateThemeFromCurrent]);
-        assert!(restarted.last_error().is_none(), "{:?}", restarted.last_error());
         assert!(
-            restarted.workbench().workspace.custom_backdrop_image.is_some(),
+            restarted.last_error().is_none(),
+            "{:?}",
+            restarted.last_error()
+        );
+        assert!(
+            restarted
+                .workbench()
+                .workspace
+                .custom_backdrop_image
+                .is_some(),
             "CreateThemeFromCurrent after restart must preserve image backdrop"
         );
         let pack_after_restart = restarted
@@ -2352,7 +2351,10 @@ mod tests {
             .as_ref()
             .expect("active custom pack");
         assert!(
-            matches!(pack_after_restart.backdrop, Some(BackdropSpec::Image { .. })),
+            matches!(
+                pack_after_restart.backdrop,
+                Some(BackdropSpec::Image { .. })
+            ),
             "expected BackdropSpec::Image, got {:?}",
             pack_after_restart.backdrop
         );
@@ -2373,8 +2375,16 @@ mod tests {
             },
             V2Action::CreateThemeFromCurrent,
         ]);
-        assert!(importer.last_error().is_none(), "{:?}", importer.last_error());
-        assert!(importer.workbench().workspace.custom_backdrop_image.is_some());
+        assert!(
+            importer.last_error().is_none(),
+            "{:?}",
+            importer.last_error()
+        );
+        assert!(importer
+            .workbench()
+            .workspace
+            .custom_backdrop_image
+            .is_some());
         assert!(matches!(
             importer
                 .workbench()
@@ -2388,7 +2398,11 @@ mod tests {
         // Switching back to a non-image theme clears custom_backdrop_source_path
         importer.dispatch_actions(&[V2Action::SetTheme(ThemeId::Day)]);
         assert!(importer.custom_backdrop_source_path.is_none());
-        assert!(importer.workbench().workspace.custom_backdrop_image.is_none());
+        assert!(importer
+            .workbench()
+            .workspace
+            .custom_backdrop_image
+            .is_none());
     }
 
     #[test]

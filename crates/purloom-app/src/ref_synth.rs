@@ -126,8 +126,8 @@ pub(crate) fn synth_kick_groove(rate: u32, bars: usize) -> Vec<f32> {
                 let n = rng.bipolar();
                 let hp_noise = n - prev_noise * 0.72;
                 prev_noise = n;
-                let click = (-t / 0.0038).exp()
-                    * (0.28 * (t * 1720.0 * TAU).sin() + 0.24 * hp_noise);
+                let click =
+                    (-t / 0.0038).exp() * (0.28 * (t * 1720.0 * TAU).sin() + 0.24 * hp_noise);
 
                 let sub_env = (-t / 0.145).exp();
                 let body = ((phase.sin() + 0.24 * (2.0 * phase).sin()) * 1.45).tanh() * sub_env;
@@ -252,8 +252,8 @@ fn render_karplus_pluck(
     let frac = period - delay_len as f32;
 
     let mut ring = vec![0.0_f32; delay_len + 1];
-    let comb_offset = ((delay_len as f32 * pick_pos.clamp(0.08, 0.45)).round() as usize)
-        .clamp(1, delay_len - 1);
+    let comb_offset =
+        ((delay_len as f32 * pick_pos.clamp(0.08, 0.45)).round() as usize).clamp(1, delay_len - 1);
 
     let mut raw = vec![0.0_f32; delay_len];
     let mut lp = 0.0_f32;
@@ -314,13 +314,29 @@ pub(crate) fn synth_guitar_riff(rate: u32, bars: usize) -> Vec<f32> {
     let mut events: Vec<GuitarNote> = Vec::new();
     let chords: [(f32, [f32; 5], [f32; 6]); 4] = [
         // Bar 0: Dm9
-        (0.0, [50.0, 57.0, 62.0, 64.0, 69.0], [64.0, 69.0, 62.0, 64.0, 65.0, 69.0]),
+        (
+            0.0,
+            [50.0, 57.0, 62.0, 64.0, 69.0],
+            [64.0, 69.0, 62.0, 64.0, 65.0, 69.0],
+        ),
         // Bar 1: Bbmaj7
-        (4.0, [46.0, 53.0, 58.0, 62.0, 69.0], [62.0, 65.0, 69.0, 65.0, 62.0, 60.0]),
+        (
+            4.0,
+            [46.0, 53.0, 58.0, 62.0, 69.0],
+            [62.0, 65.0, 69.0, 65.0, 62.0, 60.0],
+        ),
         // Bar 2: Fmaj9
-        (8.0, [41.0, 48.0, 53.0, 60.0, 67.0], [60.0, 64.0, 67.0, 69.0, 67.0, 64.0]),
+        (
+            8.0,
+            [41.0, 48.0, 53.0, 60.0, 67.0],
+            [60.0, 64.0, 67.0, 69.0, 67.0, 64.0],
+        ),
         // Bar 3: C6 -> Am7 turnaround
-        (12.0, [48.0, 55.0, 60.0, 64.0, 69.0], [64.0, 67.0, 69.0, 72.0, 69.0, 64.0]),
+        (
+            12.0,
+            [48.0, 55.0, 60.0, 64.0, 69.0],
+            [64.0, 67.0, 69.0, 72.0, 69.0, 64.0],
+        ),
     ];
 
     for &(bar_beat, strum, arp) in &chords {
@@ -394,10 +410,26 @@ struct VowelFormant {
     f3: f32,
 }
 
-const VOWEL_AH: VowelFormant = VowelFormant { f1: 730.0, f2: 1090.0, f3: 2440.0 };
-const VOWEL_EH: VowelFormant = VowelFormant { f1: 530.0, f2: 1840.0, f3: 2480.0 };
-const VOWEL_OH: VowelFormant = VowelFormant { f1: 570.0, f2: 840.0, f3: 2410.0 };
-const VOWEL_OO: VowelFormant = VowelFormant { f1: 310.0, f2: 870.0, f3: 2240.0 };
+const VOWEL_AH: VowelFormant = VowelFormant {
+    f1: 730.0,
+    f2: 1090.0,
+    f3: 2440.0,
+};
+const VOWEL_EH: VowelFormant = VowelFormant {
+    f1: 530.0,
+    f2: 1840.0,
+    f3: 2480.0,
+};
+const VOWEL_OH: VowelFormant = VowelFormant {
+    f1: 570.0,
+    f2: 840.0,
+    f3: 2410.0,
+};
+const VOWEL_OO: VowelFormant = VowelFormant {
+    f1: 310.0,
+    f2: 870.0,
+    f3: 2240.0,
+};
 
 struct VocalPhrase {
     start_beat: f32,
@@ -417,22 +449,118 @@ pub(crate) fn synth_vocal_take(rate: u32, frames: usize, take_idx: usize) -> Vec
 
     let phrases: &[VocalPhrase] = match take_idx {
         0 => &[
-            VocalPhrase { start_beat: 0.0, end_beat: 1.35, midi_start: 62.0, midi_end: 65.0, vowel: VOWEL_AH, vel: 0.86, vib_cents: 12.0 },
-            VocalPhrase { start_beat: 1.85, end_beat: 3.15, midi_start: 69.0, midi_end: 67.0, vowel: VOWEL_EH, vel: 0.80, vib_cents: 14.0 },
-            VocalPhrase { start_beat: 4.0, end_beat: 5.40, midi_start: 65.0, midi_end: 64.0, vowel: VOWEL_OH, vel: 0.88, vib_cents: 13.0 },
-            VocalPhrase { start_beat: 5.90, end_beat: 7.55, midi_start: 62.0, midi_end: 69.0, vowel: VOWEL_AH, vel: 0.84, vib_cents: 16.0 },
+            VocalPhrase {
+                start_beat: 0.0,
+                end_beat: 1.35,
+                midi_start: 62.0,
+                midi_end: 65.0,
+                vowel: VOWEL_AH,
+                vel: 0.86,
+                vib_cents: 12.0,
+            },
+            VocalPhrase {
+                start_beat: 1.85,
+                end_beat: 3.15,
+                midi_start: 69.0,
+                midi_end: 67.0,
+                vowel: VOWEL_EH,
+                vel: 0.80,
+                vib_cents: 14.0,
+            },
+            VocalPhrase {
+                start_beat: 4.0,
+                end_beat: 5.40,
+                midi_start: 65.0,
+                midi_end: 64.0,
+                vowel: VOWEL_OH,
+                vel: 0.88,
+                vib_cents: 13.0,
+            },
+            VocalPhrase {
+                start_beat: 5.90,
+                end_beat: 7.55,
+                midi_start: 62.0,
+                midi_end: 69.0,
+                vowel: VOWEL_AH,
+                vel: 0.84,
+                vib_cents: 16.0,
+            },
         ],
         1 => &[
-            VocalPhrase { start_beat: 0.25, end_beat: 1.25, midi_start: 69.0, midi_end: 72.0, vowel: VOWEL_EH, vel: 0.82, vib_cents: 14.0 },
-            VocalPhrase { start_beat: 1.625, end_beat: 2.55, midi_start: 67.0, midi_end: 65.0, vowel: VOWEL_OO, vel: 0.74, vib_cents: 11.0 },
-            VocalPhrase { start_beat: 3.00, end_beat: 4.30, midi_start: 65.0, midi_end: 69.0, vowel: VOWEL_AH, vel: 0.90, vib_cents: 15.0 },
-            VocalPhrase { start_beat: 4.80, end_beat: 5.95, midi_start: 72.0, midi_end: 70.0, vowel: VOWEL_EH, vel: 0.85, vib_cents: 16.0 },
-            VocalPhrase { start_beat: 6.30, end_beat: 7.65, midi_start: 69.0, midi_end: 65.0, vowel: VOWEL_OH, vel: 0.78, vib_cents: 18.0 },
+            VocalPhrase {
+                start_beat: 0.25,
+                end_beat: 1.25,
+                midi_start: 69.0,
+                midi_end: 72.0,
+                vowel: VOWEL_EH,
+                vel: 0.82,
+                vib_cents: 14.0,
+            },
+            VocalPhrase {
+                start_beat: 1.625,
+                end_beat: 2.55,
+                midi_start: 67.0,
+                midi_end: 65.0,
+                vowel: VOWEL_OO,
+                vel: 0.74,
+                vib_cents: 11.0,
+            },
+            VocalPhrase {
+                start_beat: 3.00,
+                end_beat: 4.30,
+                midi_start: 65.0,
+                midi_end: 69.0,
+                vowel: VOWEL_AH,
+                vel: 0.90,
+                vib_cents: 15.0,
+            },
+            VocalPhrase {
+                start_beat: 4.80,
+                end_beat: 5.95,
+                midi_start: 72.0,
+                midi_end: 70.0,
+                vowel: VOWEL_EH,
+                vel: 0.85,
+                vib_cents: 16.0,
+            },
+            VocalPhrase {
+                start_beat: 6.30,
+                end_beat: 7.65,
+                midi_start: 69.0,
+                midi_end: 65.0,
+                vowel: VOWEL_OH,
+                vel: 0.78,
+                vib_cents: 18.0,
+            },
         ],
         _ => &[
-            VocalPhrase { start_beat: 0.0, end_beat: 2.15, midi_start: 65.0, midi_end: 74.0, vowel: VOWEL_OH, vel: 0.92, vib_cents: 18.0 },
-            VocalPhrase { start_beat: 3.25, end_beat: 4.90, midi_start: 72.0, midi_end: 69.0, vowel: VOWEL_AH, vel: 0.84, vib_cents: 16.0 },
-            VocalPhrase { start_beat: 5.45, end_beat: 7.75, midi_start: 67.0, midi_end: 62.0, vowel: VOWEL_OO, vel: 0.80, vib_cents: 20.0 },
+            VocalPhrase {
+                start_beat: 0.0,
+                end_beat: 2.15,
+                midi_start: 65.0,
+                midi_end: 74.0,
+                vowel: VOWEL_OH,
+                vel: 0.92,
+                vib_cents: 18.0,
+            },
+            VocalPhrase {
+                start_beat: 3.25,
+                end_beat: 4.90,
+                midi_start: 72.0,
+                midi_end: 69.0,
+                vowel: VOWEL_AH,
+                vel: 0.84,
+                vib_cents: 16.0,
+            },
+            VocalPhrase {
+                start_beat: 5.45,
+                end_beat: 7.75,
+                midi_start: 67.0,
+                midi_end: 62.0,
+                vowel: VOWEL_OO,
+                vel: 0.80,
+                vib_cents: 20.0,
+            },
         ],
     };
 
@@ -510,7 +638,8 @@ pub(crate) fn synth_vocal_take(rate: u32, frames: usize, take_idx: usize) -> Vec
             let env = atk * rel * swell * ph.vel;
 
             let sl = ((formant_body + glot_l * 0.22 + consonant) * env * 0.46).clamp(-0.92, 0.92);
-            let sr = ((formant_body + glot_r * 0.22 + consonant * 0.92) * env * 0.46).clamp(-0.92, 0.92);
+            let sr =
+                ((formant_body + glot_r * 0.22 + consonant * 0.92) * env * 0.46).clamp(-0.92, 0.92);
 
             let idx = (s0 + i) * 2;
             out[idx] = sl;
@@ -545,10 +674,22 @@ mod tests {
 
         let (k_peak, k_rms) = peak_and_rms(&kick);
         let (s_peak, s_rms) = peak_and_rms(&snare);
-        assert!(k_peak > 0.65 && k_rms > 0.08, "kick peak={k_peak} rms={k_rms}");
-        assert!(s_peak > 0.55 && s_rms > 0.04, "snare peak={s_peak} rms={s_rms}");
-        assert!(k_peak / k_rms > 2.0, "kick must have transient crest factor");
-        assert!(s_peak / s_rms > 3.0, "snare must have transient crest factor");
+        assert!(
+            k_peak > 0.65 && k_rms > 0.08,
+            "kick peak={k_peak} rms={k_rms}"
+        );
+        assert!(
+            s_peak > 0.55 && s_rms > 0.04,
+            "snare peak={s_peak} rms={s_rms}"
+        );
+        assert!(
+            k_peak / k_rms > 2.0,
+            "kick must have transient crest factor"
+        );
+        assert!(
+            s_peak / s_rms > 3.0,
+            "snare must have transient crest factor"
+        );
     }
 
     #[test]
@@ -556,7 +697,10 @@ mod tests {
         let guitar = synth_guitar_riff(48_000, 4);
         assert_eq!(guitar.len(), 384_000 * 2);
         let (g_peak, g_rms) = peak_and_rms(&guitar);
-        assert!(g_peak > 0.40 && g_rms > 0.06, "guitar peak={g_peak} rms={g_rms}");
+        assert!(
+            g_peak > 0.40 && g_rms > 0.06,
+            "guitar peak={g_peak} rms={g_rms}"
+        );
         let stereo_diff = guitar
             .chunks_exact(2)
             .take(48_000)
@@ -578,7 +722,10 @@ mod tests {
         let breath_peak = t1[36_000 * 2..40_000 * 2]
             .iter()
             .fold(0.0_f32, |m, s| m.max(s.abs()));
-        assert!(breath_peak < 1e-4, "expected clean breath gap, got {breath_peak}");
+        assert!(
+            breath_peak < 1e-4,
+            "expected clean breath gap, got {breath_peak}"
+        );
 
         // Take 3 is active during beat 0.5..1.5 and silent around beat 2.6 (frame 124,000).
         let (p3, r3) = peak_and_rms(&t3);

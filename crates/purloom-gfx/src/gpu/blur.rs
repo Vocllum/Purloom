@@ -170,7 +170,9 @@ impl RenderTargets {
                 present_bg,
             });
         }
-        self.overlay_target.as_ref().expect("overlay_target initialized")
+        self.overlay_target
+            .as_ref()
+            .expect("overlay_target initialized")
     }
 
     pub fn half_size(&self) -> (u32, u32) {

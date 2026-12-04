@@ -1,8 +1,8 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 
-use purloom_core::{Clip, ClipId, Command, Project, RateMap, Tick, TrackId, MAX_TIME};
 use crate::legacy_domain::views::Ghost;
+use purloom_core::{Clip, ClipId, Command, Project, RateMap, Tick, TrackId, MAX_TIME};
 
 use super::geometry::{end_at, snapped, whole};
 use super::{Input, Preview, Scene};

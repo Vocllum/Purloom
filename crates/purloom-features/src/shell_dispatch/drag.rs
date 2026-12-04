@@ -862,7 +862,8 @@ impl V2Workbench {
                 point_idx,
                 ..
             }) => {
-                let target_ids: Vec<u64> = if point_idx.is_none() && *lane != ExprLaneKind::Velocity {
+                let target_ids: Vec<u64> = if point_idx.is_none() && *lane != ExprLaneKind::Velocity
+                {
                     if let Some(primary) = self.vm.midi_notes.iter().find(|n| n.id == *note_id) {
                         if !primary.selected {
                             let sb = primary.start_beat;
@@ -943,9 +944,7 @@ impl V2Workbench {
             self.frame_drag_ghost = None;
             if let Some(s) = clip_session {
                 if let ActiveDrag::Clip {
-                    clip_id,
-                    duplicate,
-                    ..
+                    clip_id, duplicate, ..
                 } = &drag
                 {
                     if s.is_slice || *duplicate {
@@ -966,7 +965,13 @@ impl V2Workbench {
                         c.loop_enabled = s.orig_loop_enabled;
                         c.loop_bars = s.orig_loop_bars;
                     }
-                    emit_clip_zone_action(&self.vm, *clip_id, s.zone, ControlPhase::Cancel, actions);
+                    emit_clip_zone_action(
+                        &self.vm,
+                        *clip_id,
+                        s.zone,
+                        ControlPhase::Cancel,
+                        actions,
+                    );
                     return;
                 }
             }
@@ -1004,16 +1009,19 @@ impl V2Workbench {
                 });
             }
             ActiveDrag::Clip {
-                clip_id,
-                duplicate,
-                ..
+                clip_id, duplicate, ..
             } => {
                 if let Some(s) = clip_session {
                     if s.is_slice {
-                        let valid_cut = self.vm.clips.iter().find(|c| c.id == clip_id).is_some_and(|c| {
-                            s.cur_slice_tick > c.start_tick + 1.0
-                                && s.cur_slice_tick < c.start_tick + c.length_ticks - 1.0
-                        });
+                        let valid_cut =
+                            self.vm
+                                .clips
+                                .iter()
+                                .find(|c| c.id == clip_id)
+                                .is_some_and(|c| {
+                                    s.cur_slice_tick > c.start_tick + 1.0
+                                        && s.cur_slice_tick < c.start_tick + c.length_ticks - 1.0
+                                });
                         if valid_cut {
                             self.vm.playhead_tick = s.cur_slice_tick;
                             actions.push(V2Action::SelectClip(clip_id));
@@ -1030,7 +1038,13 @@ impl V2Workbench {
                         actions.push(V2Action::SelectClip(clip_id));
                         actions.push(V2Action::DuplicateSelectedClip);
                     } else {
-                        emit_clip_zone_action(&self.vm, clip_id, s.zone, ControlPhase::End, actions);
+                        emit_clip_zone_action(
+                            &self.vm,
+                            clip_id,
+                            s.zone,
+                            ControlPhase::End,
+                            actions,
+                        );
                     }
                 } else if duplicate {
                     actions.push(V2Action::SelectClip(clip_id));
@@ -1082,9 +1096,7 @@ impl V2Workbench {
                                 .rows
                                 .iter()
                                 .find(|r| {
-                                    !r.is_auto_lane
-                                        && pos.y >= r.lane.y
-                                        && pos.y <= r.lane.bottom()
+                                    !r.is_auto_lane && pos.y >= r.lane.y && pos.y <= r.lane.bottom()
                                 })
                                 .map_or(self.vm.selected_track_id, |r| r.track_id);
                             let raw_tick = al.viewport.x_to_tick(pos.x).max(0.0);
@@ -1139,7 +1151,8 @@ impl V2Workbench {
                 let next =
                     (cur_bpm + f64::from(scrub_delta(delta.y, 1.0, fine))).clamp(40.0, 260.0);
                 self.vm.bpm = next;
-                self.workspace.hover_hint = Some(format!("速度  {next:.2} BPM · Shift 精调 / Esc 取消"));
+                self.workspace.hover_hint =
+                    Some(format!("速度  {next:.2} BPM · Shift 精调 / Esc 取消"));
                 if let Some(ActiveDrag::Bpm { cur_bpm: c, .. }) = &mut self.drag {
                     *c = next;
                 }
@@ -1244,7 +1257,11 @@ impl V2Workbench {
                                 Some(ppt),
                             )
                         });
-                    let fine_mul = if fine { f64::from(FINE_SLIDER_MUL) } else { 1.0 };
+                    let fine_mul = if fine {
+                        f64::from(FINE_SLIDER_MUL)
+                    } else {
+                        1.0
+                    };
                     let dt_ticks = (f64::from(delta.x) / ppt) * fine_mul;
                     let bar_ticks = self.vm.bar_ticks().max(1.0);
 
@@ -1309,12 +1326,8 @@ impl V2Workbench {
                                         .map_or((clip_rect.y, clip_rect.height), |r| {
                                             (r.lane.y + 3.0, (r.lane.height - 6.0).max(6.0))
                                         });
-                                    self.frame_drag_ghost = Some(Rect::new(
-                                        clip_rect.x + dx,
-                                        gy,
-                                        clip_rect.width,
-                                        gh,
-                                    ));
+                                    self.frame_drag_ghost =
+                                        Some(Rect::new(clip_rect.x + dx, gy, clip_rect.width, gh));
                                     self.workspace.hover_hint = Some(format!(
                                         "复制片段 › 小节 {bar_num:.2} · Shift 精调 / Esc 取消"
                                     ));
@@ -1583,7 +1596,9 @@ impl V2Workbench {
                     let raw_end = al.viewport.x_to_tick(pos.x).max(start_tick + PPQ);
                     let grid = snap_ticks_from_label(&self.vm.snap_label, &self.vm);
                     let end_tick = if self.vm.arr_snap_enabled && !fine {
-                        al.viewport.snap_tick(raw_end, grid, None).max(start_tick + grid)
+                        al.viewport
+                            .snap_tick(raw_end, grid, None)
+                            .max(start_tick + grid)
                     } else {
                         raw_end
                     };
@@ -1605,9 +1620,7 @@ impl V2Workbench {
                     ));
                 }
             }
-            Some(ActiveDrag::AutoPoint {
-                track_id, lane, ..
-            }) => {
+            Some(ActiveDrag::AutoPoint { track_id, lane, .. }) => {
                 if let Some(al) = arr_l {
                     let tick = al.viewport.x_to_tick(pos.x).max(0.0);
                     let pad = 8.0;
@@ -1745,8 +1758,10 @@ impl V2Workbench {
                 let db = fader_norm_to_db(next_norm);
                 if let Some(t) = self.vm.tracks.iter_mut().find(|t| t.id == track_id) {
                     t.gain_db = db;
-                    self.workspace.hover_hint =
-                        Some(format!("{} › 推子  {db:.1} dB · Shift 精调 / Esc 取消", t.name));
+                    self.workspace.hover_hint = Some(format!(
+                        "{} › 推子  {db:.1} dB · Shift 精调 / Esc 取消",
+                        t.name
+                    ));
                 }
                 if let Some(ActiveDrag::Fader {
                     grab_y: gy,
@@ -1778,8 +1793,10 @@ impl V2Workbench {
                 let db = fader_norm_to_db(next_norm);
                 if let Some(t) = self.vm.tracks.iter_mut().find(|t| t.id == track_id) {
                     t.gain_db = db;
-                    self.workspace.hover_hint =
-                        Some(format!("{} › 音量  {db:.1} dB · Shift 精调 / Esc 取消", t.name));
+                    self.workspace.hover_hint = Some(format!(
+                        "{} › 音量  {db:.1} dB · Shift 精调 / Esc 取消",
+                        t.name
+                    ));
                 }
                 if let Some(ActiveDrag::TrackGain {
                     grab_x: gx,
@@ -1804,8 +1821,10 @@ impl V2Workbench {
                 let pan = (cur_pan + knob_drag_delta(delta.y, fine) * 2.0).clamp(-1.0, 1.0);
                 if let Some(t) = self.vm.tracks.iter_mut().find(|t| t.id == track_id) {
                     t.pan = pan;
-                    self.workspace.hover_hint =
-                        Some(format!("{} › 声像  {pan:+.2} · Shift 精调 / Esc 取消", t.name));
+                    self.workspace.hover_hint = Some(format!(
+                        "{} › 声像  {pan:+.2} · Shift 精调 / Esc 取消",
+                        t.name
+                    ));
                 }
                 if let Some(ActiveDrag::TrackPan { cur_pan: cp, .. }) = &mut self.drag {
                     *cp = pan;
@@ -1838,8 +1857,10 @@ impl V2Workbench {
                         t.room_send = next;
                     }
                 }
-                self.workspace.hover_hint =
-                    Some(format!("发送 {}  {db:.1} dB · Shift 精调 / Esc 取消", send_idx + 1));
+                self.workspace.hover_hint = Some(format!(
+                    "发送 {}  {db:.1} dB · Shift 精调 / Esc 取消",
+                    send_idx + 1
+                ));
                 if let Some(ActiveDrag::SendKnob {
                     cur_norm: cn,
                     cur_db: cd,
@@ -1907,8 +1928,7 @@ impl V2Workbench {
                 if let Some(c) = self.vm.clips.iter_mut().find(|c| c.id == clip_id) {
                     c.transpose = next;
                 }
-                self.workspace.hover_hint =
-                    Some(format!("片段移调  {next:+} st · Esc 取消"));
+                self.workspace.hover_hint = Some(format!("片段移调  {next:+} st · Esc 取消"));
                 if let Some(ActiveDrag::ClipTranspose {
                     cur_st_f: cf,
                     cur_st: cs,
@@ -1994,9 +2014,7 @@ impl V2Workbench {
                 self.emit_comp_settings(actions);
             }
             Some(ActiveDrag::CompSwipe {
-                lane_rect,
-                start_x,
-                ..
+                lane_rect, start_x, ..
             }) => {
                 let cx = pos.x.clamp(lane_rect.x, lane_rect.right());
                 if let Some(ActiveDrag::CompSwipe { cur_x, .. }) = &mut self.drag {
@@ -2031,10 +2049,8 @@ impl V2Workbench {
                     if let Some(ActiveDrag::NoteDraw { cur_len_ticks, .. }) = &mut self.drag {
                         *cur_len_ticks = len;
                     }
-                    self.workspace.hover_hint = Some(format!(
-                        "绘制音符  {:.2} 拍 · Esc 取消",
-                        len as f64 / PPQ
-                    ));
+                    self.workspace.hover_hint =
+                        Some(format!("绘制音符  {:.2} 拍 · Esc 取消", len as f64 / PPQ));
                 }
             }
             Some(ActiveDrag::NoteEdit {
@@ -2124,7 +2140,8 @@ impl V2Workbench {
                 } else {
                     0.5
                 };
-                let target_ids: Vec<u64> = if point_idx.is_none() && lane != ExprLaneKind::Velocity {
+                let target_ids: Vec<u64> = if point_idx.is_none() && lane != ExprLaneKind::Velocity
+                {
                     if let Some(primary) = self.vm.midi_notes.iter().find(|n| n.id == note_id) {
                         if !primary.selected {
                             let sb = primary.start_beat;
@@ -2205,7 +2222,8 @@ impl V2Workbench {
             }
             Some(ActiveDrag::SplitBottom { start_h }) => {
                 let raw_h = start_h - total.y;
-                let snapped_h = if self.workspace.bottom_tab == purloom_ui_core::BottomTab::Devices {
+                let snapped_h = if self.workspace.bottom_tab == purloom_ui_core::BottomTab::Devices
+                {
                     let mut h = raw_h;
                     for detent in [264.0_f32, 412.0, 548.0] {
                         if (raw_h - detent).abs() <= 9.0 {
@@ -2217,8 +2235,7 @@ impl V2Workbench {
                 } else {
                     raw_h
                 };
-                self.workspace
-                    .update(WorkspaceMsg::ResizeBottom(snapped_h));
+                self.workspace.update(WorkspaceMsg::ResizeBottom(snapped_h));
             }
             None => {}
         }
@@ -2338,7 +2355,11 @@ mod tests {
             900,
             1.0,
             1.0 / 60.0,
-            &drag_seq(fi_pt, Point::new(fi_pt.x + 36.0, fi_pt.y), Modifiers::default()),
+            &drag_seq(
+                fi_pt,
+                Point::new(fi_pt.x + 36.0, fi_pt.y),
+                Modifiers::default(),
+            ),
         );
         assert!(wb.vm.clips[0].fade_in_ticks > 0.0);
         assert!(out_fade.actions.iter().any(|a| matches!(

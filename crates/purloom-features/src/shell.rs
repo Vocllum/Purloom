@@ -13,11 +13,11 @@ use purloom_gfx::{
 };
 use purloom_ui_core::layout::sty::{self, StyleExt};
 use purloom_ui_core::{
-    paper_grain_mask, place_popover, radius, space, springs, type_scale, AmbientClock,
-    AmbientMode, AnimKey, ClayBudget, ClipHue, CursorIcon, Dismiss, HitRegion, HitStack,
-    InputEvent, InputState, Key, LayoutTree, OverlayEntry, OverlayId, OverlayStack, Palette,
-    PeekState, PeekTarget, Sense, Side, SpringClock, TextAlign, TextEngine, ThemeId, TransportMood,
-    UiEvent, WidgetId, Workspace, WorkspaceMsg, ZLayer,
+    paper_grain_mask, place_popover, radius, space, springs, type_scale, AmbientClock, AmbientMode,
+    AnimKey, ClayBudget, ClipHue, CursorIcon, Dismiss, HitRegion, HitStack, InputEvent, InputState,
+    Key, LayoutTree, OverlayEntry, OverlayId, OverlayStack, Palette, PeekState, PeekTarget, Sense,
+    Side, SpringClock, TextAlign, TextEngine, ThemeId, TransportMood, UiEvent, WidgetId, Workspace,
+    WorkspaceMsg, ZLayer,
 };
 use purloom_widgets::{
     clip_picker_palette, draw_color_picker_popover, draw_float_glass, draw_icon, draw_pill_button,
@@ -58,8 +58,7 @@ pub(crate) const ID_DIALOG_SECONDARY: WidgetId = WidgetId::named("shell.dialog.s
 pub(crate) const ID_COMMAND_BAR_BG: WidgetId = WidgetId::named("shell.command_bar.bg");
 pub(crate) const ID_COMMAND_BAR_INPUT: WidgetId = WidgetId::named("shell.command_bar.input");
 pub(crate) const ID_COMMAND_BAR_SEND: WidgetId = WidgetId::named("shell.command_bar.send");
-pub(crate) const ID_COMMAND_BAR_ACTION_BASE: WidgetId =
-    WidgetId::named("shell.command_bar.action");
+pub(crate) const ID_COMMAND_BAR_ACTION_BASE: WidgetId = WidgetId::named("shell.command_bar.action");
 pub(crate) const ID_COMMAND_BAR_CLOSE: WidgetId = WidgetId::named("shell.command_bar.close");
 
 pub(crate) const ANIM_THEME_LERP: AnimKey = AnimKey(0x5448_454D_4501);
@@ -137,12 +136,29 @@ pub struct LauncherSlotLayout {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub(crate) enum DockInteractiveDrag {
-    ClipStretchRatio { clip_id: u64, start_ratio: f32 },
-    ClipFinePitch { clip_id: u64, start_cents: i32 },
-    ClipLoopStart { clip_id: u64, start_bars: f32 },
-    ClipLoopLen { clip_id: u64, start_bars: f32 },
-    ClipPreviewPlayhead { start_tick: f64 },
-    ModSlotDepth { slot_id: u64, start_depth: f32 },
+    ClipStretchRatio {
+        clip_id: u64,
+        start_ratio: f32,
+    },
+    ClipFinePitch {
+        clip_id: u64,
+        start_cents: i32,
+    },
+    ClipLoopStart {
+        clip_id: u64,
+        start_bars: f32,
+    },
+    ClipLoopLen {
+        clip_id: u64,
+        start_bars: f32,
+    },
+    ClipPreviewPlayhead {
+        start_tick: f64,
+    },
+    ModSlotDepth {
+        slot_id: u64,
+        start_depth: f32,
+    },
     ModMapTargetDepth {
         slot_id: u64,
         device_id: u64,
@@ -194,24 +210,14 @@ pub(crate) const INPUT_OPTIONS: &[&str] = &[
     "无输入",
 ];
 
-pub(crate) const HYBRID_MIDI_OPTIONS: &[&str] = &[
-    "全部 MIDI · 通道 1",
-    "全部 MIDI",
-    "MIDI 通道 2",
-    "无输入",
-];
+pub(crate) const HYBRID_MIDI_OPTIONS: &[&str] =
+    &["全部 MIDI · 通道 1", "全部 MIDI", "MIDI 通道 2", "无输入"];
 
-pub(crate) const HYBRID_AUDIO_OPTIONS: &[&str] = &[
-    "立体声输入 1–2",
-    "立体声输入 3–4",
-    "单声道输入 1",
-    "无输入",
-];
+pub(crate) const HYBRID_AUDIO_OPTIONS: &[&str] =
+    &["立体声输入 1–2", "立体声输入 3–4", "单声道输入 1", "无输入"];
 
-pub(crate) const INSP_AUTO_MODE_OPTIONS: &[(&str, &str, bool)] = &[
-    ("只读", "Read only", false),
-    ("锁存", "Write armed", true),
-];
+pub(crate) const INSP_AUTO_MODE_OPTIONS: &[(&str, &str, bool)] =
+    &[("只读", "Read only", false), ("锁存", "Write armed", true)];
 
 pub(crate) const TOPBAR_AUTO_MODE_OPTIONS: &[(TopBarAutoMode, &str, &str)] = &[
     (TopBarAutoMode::Read, "Read", "仅读取自动化"),
@@ -561,7 +567,8 @@ impl V2Workbench {
     }
 
     pub fn set_custom_palette(&mut self, custom: Option<(String, Palette)>) {
-        self.workspace.update(WorkspaceMsg::SetCustomPalette(custom));
+        self.workspace
+            .update(WorkspaceMsg::SetCustomPalette(custom));
         self.last_theme = self.workspace.theme;
         self.theme_epoch = self.theme_epoch.wrapping_add(1);
         self.theme_from = None;
@@ -656,7 +663,11 @@ impl V2Workbench {
             ThemePack {
                 schema_version: purloom_ui_core::THEME_PACK_SCHEMA_VERSION,
                 id: "custom_backdrop".to_owned(),
-                name: format!("{} · {}", self.workspace.active_theme_name(), preset.label()),
+                name: format!(
+                    "{} · {}",
+                    self.workspace.active_theme_name(),
+                    preset.label()
+                ),
                 base_preset: Some(self.workspace.theme),
                 palette: if self.workspace.custom_palette.is_some() {
                     PaletteOverrides::from_palette(&active_pal)
@@ -709,8 +720,9 @@ impl V2Workbench {
         let pid = self.next_peek_id;
         self.next_peek_id += 1;
         let anchor_arr = [anchor.x, anchor.y, anchor.width, anchor.height];
-        self.workspace
-            .update(WorkspaceMsg::OpenPeek(PeekState::new(pid, target, anchor_arr)));
+        self.workspace.update(WorkspaceMsg::OpenPeek(PeekState::new(
+            pid, target, anchor_arr,
+        )));
         self.known_peeks.push(pid);
         let key = AnimKey(ANIM_PEEK_BASE ^ pid);
         if self.workspace.reduced_motion {
@@ -927,7 +939,10 @@ impl V2Workbench {
             .peeks
             .iter()
             .map(|p| {
-                let st = self.springs.get(AnimKey(ANIM_PEEK_BASE ^ p.id)).unwrap_or(1.0);
+                let st = self
+                    .springs
+                    .get(AnimKey(ANIM_PEEK_BASE ^ p.id))
+                    .unwrap_or(1.0);
                 let bounds = peek_safe_bounds(&regions, p.target, &self.workspace);
                 peek::layout_peek_scaled(p, bounds, &self.vm, st)
             })
@@ -944,7 +959,8 @@ impl V2Workbench {
             &self.workspace,
         );
         let mut actions_menu_l = self.actions_menu_open.then(|| {
-            let anchor = if self.actions_menu_zone == crate::actions_menu::ActionsMenuZone::Arrange {
+            let anchor = if self.actions_menu_zone == crate::actions_menu::ActionsMenuZone::Arrange
+            {
                 sel_bar_l
                     .as_ref()
                     .and_then(|sb| {
@@ -970,7 +986,11 @@ impl V2Workbench {
         let mut color_l = self
             .vm
             .color_picker_open
-            .then(|| insp_l.as_ref().map(|il| layout_color_picker(il.swatch_rect, win)))
+            .then(|| {
+                insp_l
+                    .as_ref()
+                    .map(|il| layout_color_picker(il.swatch_rect, win))
+            })
             .flatten();
         let mut ctx_l = self
             .context_menu
@@ -1022,8 +1042,10 @@ impl V2Workbench {
         let mut ui_events = Vec::new();
         for &ev in events {
             if let InputEvent::Key { key, mods } = ev {
-                if matches!(self.active_dialog, Some(ShellDialogSlot::Preferences { .. }))
-                    && self.settings_state.open
+                if matches!(
+                    self.active_dialog,
+                    Some(ShellDialogSlot::Preferences { .. })
+                ) && self.settings_state.open
                 {
                     let (handled, captured) = crate::dialogs_settings::handle_settings_key(
                         &mut self.settings_state,
@@ -1113,10 +1135,7 @@ impl V2Workbench {
                         self.context_menu = None;
                     } else if closed == OVL_COLOR_PICKER {
                         self.vm.color_picker_open = false;
-                    } else if !matches!(
-                        closed,
-                        OVL_TOAST | OVL_MOD_MAP_BANNER | OVL_MODAL_DIALOG
-                    ) {
+                    } else if !matches!(closed, OVL_TOAST | OVL_MOD_MAP_BANNER | OVL_MODAL_DIALOG) {
                         self.workspace.update(WorkspaceMsg::ClosePeek(closed.0));
                     }
                 }
@@ -1124,13 +1143,8 @@ impl V2Workbench {
             ui_events.extend(self.input.handle(ev, &self.hits));
         }
         self.input.refresh_hover(&self.hits, &mut ui_events);
-        let remaining_events = self.handle_w2_4_ui_events(
-            &ui_events,
-            &dock_l,
-            &launcher_l,
-            &dialog_l,
-            &mut actions,
-        );
+        let remaining_events =
+            self.handle_w2_4_ui_events(&ui_events, &dock_l, &launcher_l, &dialog_l, &mut actions);
         let docked_pr_l = dock_l
             .as_ref()
             .and_then(|d| d.clip_editor.as_ref())
@@ -1244,7 +1258,10 @@ impl V2Workbench {
                 .peeks
                 .iter()
                 .map(|p| {
-                    let st = self.springs.get(AnimKey(ANIM_PEEK_BASE ^ p.id)).unwrap_or(1.0);
+                    let st = self
+                        .springs
+                        .get(AnimKey(ANIM_PEEK_BASE ^ p.id))
+                        .unwrap_or(1.0);
                     let bounds = peek_safe_bounds(&regions, p.target, &self.workspace);
                     peek::layout_peek_scaled(p, bounds, &self.vm, st)
                 })
@@ -1261,27 +1278,28 @@ impl V2Workbench {
                 &self.workspace,
             );
             actions_menu_l = self.actions_menu_open.then(|| {
-                let anchor = if self.actions_menu_zone == crate::actions_menu::ActionsMenuZone::Arrange {
-                    sel_bar_l
-                        .as_ref()
-                        .and_then(|sb| {
-                            sb.buttons
-                                .iter()
-                                .find(|b| b.id == crate::selection_bar::ID_SELBAR_CUSTOMIZE)
-                                .map(|b| b.rect)
-                        })
-                        .unwrap_or_else(|| {
-                            if !top_l.actions_btn.is_empty() {
-                                top_l.actions_btn
-                            } else {
-                                top_l.settings
-                            }
-                        })
-                } else if !top_l.actions_btn.is_empty() {
-                    top_l.actions_btn
-                } else {
-                    top_l.settings
-                };
+                let anchor =
+                    if self.actions_menu_zone == crate::actions_menu::ActionsMenuZone::Arrange {
+                        sel_bar_l
+                            .as_ref()
+                            .and_then(|sb| {
+                                sb.buttons
+                                    .iter()
+                                    .find(|b| b.id == crate::selection_bar::ID_SELBAR_CUSTOMIZE)
+                                    .map(|b| b.rect)
+                            })
+                            .unwrap_or_else(|| {
+                                if !top_l.actions_btn.is_empty() {
+                                    top_l.actions_btn
+                                } else {
+                                    top_l.settings
+                                }
+                            })
+                    } else if !top_l.actions_btn.is_empty() {
+                        top_l.actions_btn
+                    } else {
+                        top_l.settings
+                    };
                 crate::actions_menu::layout_actions_menu_for_zone(
                     anchor,
                     win,
@@ -1291,17 +1309,20 @@ impl V2Workbench {
             color_l = self
                 .vm
                 .color_picker_open
-                .then(|| insp_l.as_ref().map(|il| layout_color_picker(il.swatch_rect, win)))
+                .then(|| {
+                    insp_l
+                        .as_ref()
+                        .map(|il| layout_color_picker(il.swatch_rect, win))
+                })
                 .flatten();
             ctx_l = self
                 .context_menu
                 .as_ref()
                 .map(|cm| clicks::popover::layout_context_menu(cm, win));
             let toast_t = self.springs.get(ANIM_TOAST).unwrap_or(1.0);
-            toast_rect = self
-                .toast
-                .as_ref()
-                .map(|t| layout_toast_rect(win, regions.footer, &t.message, &mut self.text, toast_t));
+            toast_rect = self.toast.as_ref().map(|t| {
+                layout_toast_rect(win, regions.footer, &t.message, &mut self.text, toast_t)
+            });
             command_bar_l = self
                 .command_bar_open
                 .then(|| layout_command_bar(win, &self.vm, &mut self.text));
@@ -1398,14 +1419,9 @@ impl V2Workbench {
         let draw_preview = self.active_note_draw_preview();
 
         {
-            let mut ctx = PaintCtx::with_palette(
-                theme,
-                &effective_pal,
-                &craft,
-                &mut self.text,
-                &mut cmds,
-            )
-            .with_reduce_transparency(self.workspace.reduce_transparency);
+            let mut ctx =
+                PaintCtx::with_palette(theme, &effective_pal, &craft, &mut self.text, &mut cmds)
+                    .with_reduce_transparency(self.workspace.reduce_transparency);
 
             topbar::paint_topbar(
                 &mut ctx,
@@ -1429,11 +1445,21 @@ impl V2Workbench {
                 ) {
                     overlay.push_playhead(ph);
                 }
-                if let Some((_tid, t0, t1)) = self.arranger_range.filter(|(_, a, b)| (*b - *a).abs() > 1.0) {
-                    let x0 = l.viewport.tick_to_x(t0.min(t1)).clamp(l.timeline_rect.x, l.timeline_rect.right());
-                    let x1 = l.viewport.tick_to_x(t0.max(t1)).clamp(l.timeline_rect.x, l.timeline_rect.right());
+                if let Some((_tid, t0, t1)) = self
+                    .arranger_range
+                    .filter(|(_, a, b)| (*b - *a).abs() > 1.0)
+                {
+                    let x0 = l
+                        .viewport
+                        .tick_to_x(t0.min(t1))
+                        .clamp(l.timeline_rect.x, l.timeline_rect.right());
+                    let x1 = l
+                        .viewport
+                        .tick_to_x(t0.max(t1))
+                        .clamp(l.timeline_rect.x, l.timeline_rect.right());
                     if x1 > x0 + 1.0 {
-                        let range_r = Rect::new(x0, l.timeline_rect.y, x1 - x0, l.timeline_rect.height);
+                        let range_r =
+                            Rect::new(x0, l.timeline_rect.y, x1 - x0, l.timeline_rect.height);
                         ctx.cmds.push(Command::Rect {
                             rect: range_r,
                             radius: 0.0,
@@ -1505,7 +1531,13 @@ impl V2Workbench {
                 &self.workspace,
                 &self.input,
             );
-            paint_splitters(&regions, &self.workspace, &self.input, &effective_pal, ctx.cmds);
+            paint_splitters(
+                &regions,
+                &self.workspace,
+                &self.input,
+                &effective_pal,
+                ctx.cmds,
+            );
             if let Some(sbl) = &sel_bar_l {
                 crate::selection_bar::paint_selection_bar(&mut ctx, sbl, &self.input, false);
             }
@@ -1519,9 +1551,8 @@ impl V2Workbench {
                     .selected_clip()
                     .map(|c| c.color(theme))
                     .unwrap_or_else(|| self.vm.track_color(self.vm.selected_track_id, theme));
-                let hovered_sw = (0..16).find(|&i| {
-                    self.input.hovered() == Some(ID_COLOR_SWATCH_BASE.child(i as u64))
-                });
+                let hovered_sw = (0..16)
+                    .find(|&i| self.input.hovered() == Some(ID_COLOR_SWATCH_BASE.child(i as u64)));
                 let _ = draw_color_picker_popover(
                     &mut ctx,
                     cl.rect,
@@ -1561,7 +1592,13 @@ impl V2Workbench {
             }
             if let Some(mr) = mod_banner_rect {
                 if let Some(slot) = self.mod_dock.active_mapping_slot() {
-                    paint_mod_map_banner(&mut ctx, mr, slot, &self.input, popover_opaque_over_glass);
+                    paint_mod_map_banner(
+                        &mut ctx,
+                        mr,
+                        slot,
+                        &self.input,
+                        popover_opaque_over_glass,
+                    );
                 }
             }
             if let Some(cb) = &command_bar_l {
@@ -1605,7 +1642,11 @@ impl V2Workbench {
             overlay.push_ring(ring_r, frac, 2.0, track_color);
         }
         if let Some(ghost_r) = self.frame_drag_ghost {
-            overlay.push_highlight(ghost_r, radius::CONTROL, effective_pal.select.with_alpha(0.24));
+            overlay.push_highlight(
+                ghost_r,
+                radius::CONTROL,
+                effective_pal.select.with_alpha(0.24),
+            );
         }
 
         let mut overlay_occluders = Vec::with_capacity(peek_ls.len() + 5);
@@ -1815,9 +1856,13 @@ impl V2Workbench {
         }
         if let Some(aml) = actions_menu {
             self.overlays.open(
-                OverlayEntry::new(crate::actions_menu::OVL_ACTIONS_MENU, ZLayer::Popover, aml.rect)
-                    .anchored(aml.anchor)
-                    .dismiss(Dismiss::TRANSIENT),
+                OverlayEntry::new(
+                    crate::actions_menu::OVL_ACTIONS_MENU,
+                    ZLayer::Popover,
+                    aml.rect,
+                )
+                .anchored(aml.anchor)
+                .dismiss(Dismiss::TRANSIENT),
             );
         }
         if let Some(cl) = context_menu {
@@ -1829,8 +1874,7 @@ impl V2Workbench {
         }
         if let Some(mr) = mod_banner_rect {
             self.overlays.open(
-                OverlayEntry::new(OVL_MOD_MAP_BANNER, ZLayer::Popover, mr)
-                    .dismiss(Dismiss::PINNED),
+                OverlayEntry::new(OVL_MOD_MAP_BANNER, ZLayer::Popover, mr).dismiss(Dismiss::PINNED),
             );
         }
         if let Some(cbr) = command_bar_rect {
@@ -1845,9 +1889,8 @@ impl V2Workbench {
             );
         }
         if let Some(tr) = toast_rect {
-            self.overlays.open(
-                OverlayEntry::new(OVL_TOAST, ZLayer::Toast, tr).dismiss(Dismiss::PINNED),
-            );
+            self.overlays
+                .open(OverlayEntry::new(OVL_TOAST, ZLayer::Toast, tr).dismiss(Dismiss::PINNED));
         }
     }
 }
@@ -1925,14 +1968,12 @@ fn layout_active_popover(
         ActivePopover::AddDeviceMenu | ActivePopover::AddDeviceAtSlot(_) => {
             let (anchor, side) = match popover {
                 ActivePopover::AddDeviceAtSlot(slot_pos) => {
-                    let slot_anchor = dock_l
-                        .as_ref()
-                        .and_then(|dl| {
-                            dl.chain_insert_slots
-                                .iter()
-                                .find(|&&(pos, _)| pos == slot_pos)
-                                .map(|&(_, r)| r)
-                        })?;
+                    let slot_anchor = dock_l.as_ref().and_then(|dl| {
+                        dl.chain_insert_slots
+                            .iter()
+                            .find(|&&(pos, _)| pos == slot_pos)
+                            .map(|&(_, r)| r)
+                    })?;
                     (slot_anchor, Side::Above)
                 }
                 _ => (insp_l.as_ref().map(|i| i.add_device)?, Side::Right),
@@ -1986,7 +2027,13 @@ fn layout_active_popover(
                 .iter()
                 .map(|k| (k.label().to_owned(), k.suite_kind().to_owned(), false))
                 .collect();
-            (OVL_ADD_MODULATOR_MENU, anchor, items, 192.0_f32, Side::Above)
+            (
+                OVL_ADD_MODULATOR_MENU,
+                anchor,
+                items,
+                192.0_f32,
+                Side::Above,
+            )
         }
         ActivePopover::ThemeMenu => (
             OVL_THEME_MENU,
@@ -2005,12 +2052,28 @@ fn layout_active_popover(
             for sr in ENGINE_SAMPLE_RATES {
                 let lbl = format!("采样率 {:.1} kHz", sr as f32 / 1000.0);
                 let active = cur_sr == sr;
-                items.push((lbl, if active { "当前".to_owned() } else { String::new() }, active));
+                items.push((
+                    lbl,
+                    if active {
+                        "当前".to_owned()
+                    } else {
+                        String::new()
+                    },
+                    active,
+                ));
             }
             for buf in ENGINE_BUFFER_SIZES {
                 let lbl = format!("缓冲区 {buf} smp");
                 let active = cur_buf == buf;
-                items.push((lbl, if active { "当前".to_owned() } else { String::new() }, active));
+                items.push((
+                    lbl,
+                    if active {
+                        "当前".to_owned()
+                    } else {
+                        String::new()
+                    },
+                    active,
+                ));
             }
             let amb_sub = match ws.ambient_mode {
                 AmbientMode::Off => "关闭",
@@ -2205,7 +2268,8 @@ fn layout_toast_rect(
     let h = 30.0;
     let x = win.center().x - w * 0.5;
     let slide = (1.0 - anim_t.clamp(0.0, 1.0)) * 12.0;
-    let y = (footer.y - h - 10.0 + slide).clamp(win.y + 8.0, (win.bottom() - h - 8.0).max(win.y + 8.0));
+    let y =
+        (footer.y - h - 10.0 + slide).clamp(win.y + 8.0, (win.bottom() - h - 8.0).max(win.y + 8.0));
     Rect::new(x, y, w, h)
 }
 
@@ -2283,7 +2347,12 @@ fn register_color_picker_hits(layout: &ColorPickerLayout, hits: &mut HitStack) {
 
 fn register_peek_extra_hits(layout: &PeekLayout, hits: &mut HitStack) {
     if matches!(layout.target, PeekTarget::Crossfade(_)) {
-        let len_r = Rect::new(layout.rect.right() - 68.0, layout.rect.y + 100.0, 56.0, 20.0);
+        let len_r = Rect::new(
+            layout.rect.right() - 68.0,
+            layout.rect.y + 100.0,
+            56.0,
+            20.0,
+        );
         hits.add(
             HitRegion::new(ID_PEEK_XFADE_LEN, len_r, Sense::CLICK | Sense::DRAG)
                 .layer(ZLayer::FloatPeek)
@@ -2384,7 +2453,12 @@ fn paint_toast_pill(
         radius: 3.5,
         color: accent,
     });
-    let text_r = Rect::new(rect.x + 24.0, rect.y, (rect.width - 48.0).max(20.0), rect.height);
+    let text_r = Rect::new(
+        rect.x + 24.0,
+        rect.y,
+        (rect.width - 48.0).max(20.0),
+        rect.height,
+    );
     ctx.text.draw_label(
         &toast.message,
         &type_scale::BODY_12,
@@ -2405,7 +2479,10 @@ fn paint_toast_pill(
 
 pub(crate) fn color_picker_swatch_color(theme: ThemeId, idx: usize) -> (Color, ClipHue) {
     let palette = clip_picker_palette(theme);
-    let col = palette.get(idx).copied().unwrap_or(ClipHue::Ochre.color(theme));
+    let col = palette
+        .get(idx)
+        .copied()
+        .unwrap_or(ClipHue::Ochre.color(theme));
     let hue = ClipHue::ALL
         .get(idx % ClipHue::ALL.len())
         .copied()
@@ -2748,7 +2825,12 @@ fn paint_mod_map_banner(
     ctx.text.draw_label(
         &label,
         &type_scale::BODY_12,
-        Rect::new(mr.x + 22.0, mr.y, (done_r.x - mr.x - 28.0).max(20.0), mr.height),
+        Rect::new(
+            mr.x + 22.0,
+            mr.y,
+            (done_r.x - mr.x - 28.0).max(20.0),
+            mr.height,
+        ),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
@@ -2845,12 +2927,7 @@ fn paint_active_dialog(
             );
         }
         ActiveDialogLayout::CrashRecovery(l) => {
-            crate::dialogs_settings::paint_crash_recovery_modal(
-                ctx,
-                l,
-                &vm.crash_recovery,
-                input,
-            );
+            crate::dialogs_settings::paint_crash_recovery_modal(ctx, l, &vm.crash_recovery, input);
         }
         ActiveDialogLayout::PluginScan(dl) => {
             let pal = ctx.palette;
@@ -2859,11 +2936,23 @@ fn paint_active_dialog(
                 radius: 0.0,
                 color: pal.shade_2.with_alpha(0.38),
             });
-            draw_sheet(dl.rect, radius::FLOAT, Some(pal.sheet), pal, ctx.craft, ctx.cmds);
+            draw_sheet(
+                dl.rect,
+                radius::FLOAT,
+                Some(pal.sheet),
+                pal,
+                ctx.craft,
+                ctx.cmds,
+            );
             ctx.text.draw_label(
                 "CLAP 插件扫描",
                 &type_scale::TITLE_15,
-                Rect::new(dl.rect.x + 16.0, dl.rect.y + 10.0, dl.rect.width - 56.0, 24.0),
+                Rect::new(
+                    dl.rect.x + 16.0,
+                    dl.rect.y + 10.0,
+                    dl.rect.width - 56.0,
+                    24.0,
+                ),
                 TextAlign::Start,
                 pal.ink,
                 ctx.cmds,
@@ -3170,13 +3259,16 @@ impl V2Workbench {
                     }
                     if id == crate::launcher::ID_LAUNCHER_ADD_SCENE {
                         let next_scene = self.vm.launcher.scenes.len() as u32;
-                        self.vm.launcher.scenes.push(crate::launcher::LauncherSceneVm {
-                            scene: next_scene,
-                            name: format!("S{}", next_scene + 1),
-                            color: None,
-                            playing: false,
-                            queued: false,
-                        });
+                        self.vm
+                            .launcher
+                            .scenes
+                            .push(crate::launcher::LauncherSceneVm {
+                                scene: next_scene,
+                                name: format!("S{}", next_scene + 1),
+                                color: None,
+                                playing: false,
+                                queued: false,
+                            });
                         return true;
                     }
                     for sc in &ll.scenes {
@@ -3229,7 +3321,9 @@ impl V2Workbench {
         actions: &mut Vec<V2Action>,
     ) -> bool {
         match ev {
-            UiEvent::Click { id, click_count, .. } => {
+            UiEvent::Click {
+                id, click_count, ..
+            } => {
                 if id == device_dock::ID_MOD_DOCK_TOGGLE {
                     let dev_id = self.vm.selected_device_id;
                     if dev_id != 0 {
@@ -3262,7 +3356,8 @@ impl V2Workbench {
                             if let Some(dev) =
                                 self.vm.devices.iter_mut().find(|d| d.id == t.device_id)
                             {
-                                if let Some(p) = dev.params.iter_mut().find(|p| p.id == t.param_id) {
+                                if let Some(p) = dev.params.iter_mut().find(|p| p.id == t.param_id)
+                                {
                                     p.mod_range = None;
                                 }
                             }
@@ -3277,7 +3372,9 @@ impl V2Workbench {
                         if click_count >= 2 {
                             self.mod_dock.assign_target(
                                 slot.slot_id,
-                                slot.targets.first().map_or(slot.source_device_id, |t| t.device_id),
+                                slot.targets
+                                    .first()
+                                    .map_or(slot.source_device_id, |t| t.device_id),
                                 slot.targets.first().map_or(0, |t| t.param_id),
                                 slot.targets
                                     .first()
@@ -3303,7 +3400,12 @@ impl V2Workbench {
                                     .find(|d| d.id == card.device_id)
                                     .and_then(|d| d.params.iter().find(|dp| dp.id == param_id))
                                     .map_or_else(
-                                        || (format!("param.{param_id}"), format!("Param {param_id}")),
+                                        || {
+                                            (
+                                                format!("param.{param_id}"),
+                                                format!("Param {param_id}"),
+                                            )
+                                        },
                                         |dp| (dp.key.clone(), dp.label.clone()),
                                     );
                                 self.mod_dock.assign_target(
@@ -3329,18 +3431,18 @@ impl V2Workbench {
                     }
                     if let Some(mixer) = &dock.mixer {
                         for st in &mixer.strips {
-                            let mixer_target = if id == crate::mixer::ID_MIX_PAN_BASE.child(st.track_id)
-                            {
-                                Some((1_u64, "mix.pan", "声像"))
-                            } else if id == crate::mixer::ID_MIX_FX_BASE.child(st.track_id) {
-                                Some((2_u64, "mix.fx", "发送 FX"))
-                            } else if id == crate::mixer::ID_MIX_ROOM_BASE.child(st.track_id) {
-                                Some((3_u64, "mix.room", "发送 Room"))
-                            } else if id == crate::mixer::ID_MIX_FADER_BASE.child(st.track_id) {
-                                Some((4_u64, "mix.gain", "推子电平"))
-                            } else {
-                                None
-                            };
+                            let mixer_target =
+                                if id == crate::mixer::ID_MIX_PAN_BASE.child(st.track_id) {
+                                    Some((1_u64, "mix.pan", "声像"))
+                                } else if id == crate::mixer::ID_MIX_FX_BASE.child(st.track_id) {
+                                    Some((2_u64, "mix.fx", "发送 FX"))
+                                } else if id == crate::mixer::ID_MIX_ROOM_BASE.child(st.track_id) {
+                                    Some((3_u64, "mix.room", "发送 Room"))
+                                } else if id == crate::mixer::ID_MIX_FADER_BASE.child(st.track_id) {
+                                    Some((4_u64, "mix.gain", "推子电平"))
+                                } else {
+                                    None
+                                };
                             if let Some((pid, pkey, plbl)) = mixer_target {
                                 self.mod_dock.assign_target(
                                     slot_id,
@@ -3429,7 +3531,10 @@ impl V2Workbench {
                     }
                     if let Some(cm) = &card.container_matrix {
                         for cell in &cm.cells {
-                            if id == device_dock::ID_CONTAINER_CELL_BASE.child((card.device_id << 24) ^ cell.node_id) {
+                            if id
+                                == device_dock::ID_CONTAINER_CELL_BASE
+                                    .child((card.device_id << 24) ^ cell.node_id)
+                            {
                                 actions.push(V2Action::ToggleContainerCellBypass {
                                     owner_id: card.device_id,
                                     node_id: cell.node_id,
@@ -3438,18 +3543,18 @@ impl V2Workbench {
                             }
                         }
                         for &(li, _) in &cm.add_stage_btns {
-                            if id == device_dock::ID_CONTAINER_ADD_STAGE_BASE.child((card.device_id << 8) | li as u64) {
+                            if id
+                                == device_dock::ID_CONTAINER_ADD_STAGE_BASE
+                                    .child((card.device_id << 8) | li as u64)
+                            {
                                 let stage_cycle = [
                                     "purloom.peq",
                                     "purloom.chorus",
                                     "purloom.feedback_delay",
                                     "purloom.lowpass",
                                 ];
-                                let existing_in_layer = cm
-                                    .cells
-                                    .iter()
-                                    .filter(|c| c.layer_index == li)
-                                    .count();
+                                let existing_in_layer =
+                                    cm.cells.iter().filter(|c| c.layer_index == li).count();
                                 let kind = stage_cycle[existing_in_layer % stage_cycle.len()];
                                 actions.push(V2Action::AppendContainerSerialStage {
                                     owner_id: card.device_id,
@@ -3476,11 +3581,8 @@ impl V2Workbench {
                         }
                     }
                     if id == device_dock::ID_DEV_ALL_PARAMS_BASE.child(card.device_id) {
-                        if let Some(dev) = self
-                            .vm
-                            .devices
-                            .iter_mut()
-                            .find(|d| d.id == card.device_id)
+                        if let Some(dev) =
+                            self.vm.devices.iter_mut().find(|d| d.id == card.device_id)
                         {
                             dev.show_all_params = !dev.show_all_params;
                         }
@@ -3606,7 +3708,9 @@ impl V2Workbench {
                 }
                 false
             }
-            UiEvent::DragStart { id, origin: pos, .. } => {
+            UiEvent::DragStart {
+                id, origin: pos, ..
+            } => {
                 if let Some(gl) = &dock.modular_graph {
                     for p in &gl.ports {
                         if id == p.widget_id && p.is_output {
@@ -3792,7 +3896,9 @@ impl V2Workbench {
                         start_cents,
                     } => {
                         self.clip_dock.extras_mut(clip_id).fine_pitch_cents =
-                            (start_cents as f32 - total.y * 0.6).round().clamp(-50.0, 50.0) as i32;
+                            (start_cents as f32 - total.y * 0.6)
+                                .round()
+                                .clamp(-50.0, 50.0) as i32;
                     }
                     DockInteractiveDrag::ClipLoopStart {
                         clip_id,
@@ -3830,8 +3936,11 @@ impl V2Workbench {
                         start_depth,
                     } => {
                         let next_depth = (start_depth - total.y * 0.006).clamp(-1.0, 1.0);
-                        if let Some(slot) =
-                            self.mod_dock.slots.iter_mut().find(|s| s.slot_id == slot_id)
+                        if let Some(slot) = self
+                            .mod_dock
+                            .slots
+                            .iter_mut()
+                            .find(|s| s.slot_id == slot_id)
                         {
                             if let Some(t) = slot.targets.first_mut() {
                                 t.depth = next_depth;
@@ -3946,16 +4055,24 @@ fn register_splitter_hits(r: &ShellRegions, hits: &mut HitStack) {
     }
     if let Some(sr) = r.split_right {
         hits.add(
-            HitRegion::new(ID_SPLIT_RIGHT, sr, Sense::CLICK | Sense::DRAG | Sense::HOVER)
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::ResizeEw),
+            HitRegion::new(
+                ID_SPLIT_RIGHT,
+                sr,
+                Sense::CLICK | Sense::DRAG | Sense::HOVER,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::ResizeEw),
         );
     }
     if let Some(sr) = r.split_bottom {
         hits.add(
-            HitRegion::new(ID_SPLIT_BOTTOM, sr, Sense::CLICK | Sense::DRAG | Sense::HOVER)
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::ResizeNs),
+            HitRegion::new(
+                ID_SPLIT_BOTTOM,
+                sr,
+                Sense::CLICK | Sense::DRAG | Sense::HOVER,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::ResizeNs),
         );
     }
 }
@@ -4039,11 +4156,7 @@ struct CommandBarLayout {
     response_rect: Option<Rect>,
 }
 
-fn layout_command_bar(
-    win: Rect,
-    vm: &StudioViewModel,
-    text: &mut TextEngine,
-) -> CommandBarLayout {
+fn layout_command_bar(win: Rect, vm: &StudioViewModel, text: &mut TextEngine) -> CommandBarLayout {
     let has_resp = !vm.assistant_response.trim().is_empty();
     let w = 540.0_f32.min((win.width - 32.0).max(280.0));
     let pad = 14.0;
@@ -4108,14 +4221,22 @@ fn register_command_bar_hits(layout: &CommandBarLayout, hits: &mut HitStack) {
             .cursor(CursorIcon::Pointer),
     );
     hits.add(
-        HitRegion::new(ID_COMMAND_BAR_INPUT, layout.input_rect, Sense::CLICK | Sense::FOCUS)
-            .layer(ZLayer::Popover)
-            .cursor(CursorIcon::Text),
+        HitRegion::new(
+            ID_COMMAND_BAR_INPUT,
+            layout.input_rect,
+            Sense::CLICK | Sense::FOCUS,
+        )
+        .layer(ZLayer::Popover)
+        .cursor(CursorIcon::Text),
     );
     hits.add(
-        HitRegion::new(ID_COMMAND_BAR_SEND, layout.send_btn, Sense::CLICK | Sense::FOCUS)
-            .layer(ZLayer::Popover)
-            .cursor(CursorIcon::Pointer),
+        HitRegion::new(
+            ID_COMMAND_BAR_SEND,
+            layout.send_btn,
+            Sense::CLICK | Sense::FOCUS,
+        )
+        .layer(ZLayer::Popover)
+        .cursor(CursorIcon::Pointer),
     );
     for (idx, &r) in layout.quick_actions.iter().enumerate() {
         hits.add(
@@ -4176,7 +4297,13 @@ fn paint_command_bar(
         ctx.cmds,
     );
 
-    draw_well(layout.input_rect, radius::CONTROL, Some(pal.well), pal, ctx.cmds);
+    draw_well(
+        layout.input_rect,
+        radius::CONTROL,
+        Some(pal.well),
+        pal,
+        ctx.cmds,
+    );
     let input_focused = input.focus() == Some(ID_COMMAND_BAR_INPUT);
     if input_focused {
         ctx.cmds.push(Command::Outline {
@@ -4327,27 +4454,49 @@ mod w2_4_tests {
 
     #[test]
     fn add_device_menu_two_columns_preserves_reverb_click_and_includes_mods_and_containers() {
-        assert!(ADD_DEVICE_MENU_ITEMS.iter().any(|&(_, k)| k == "purloom.lfo"));
-        assert!(ADD_DEVICE_MENU_ITEMS.iter().any(|&(_, k)| k == "purloom.follower"));
-        assert!(ADD_DEVICE_MENU_ITEMS.iter().any(|&(_, k)| k == "purloom.macro"));
-        assert!(ADD_DEVICE_MENU_ITEMS.iter().any(|&(_, k)| k == "purloom.random"));
-        assert!(ADD_DEVICE_MENU_ITEMS.iter().any(|&(_, k)| k == "purloom.fx-layer"));
+        assert!(ADD_DEVICE_MENU_ITEMS
+            .iter()
+            .any(|&(_, k)| k == "purloom.lfo"));
+        assert!(ADD_DEVICE_MENU_ITEMS
+            .iter()
+            .any(|&(_, k)| k == "purloom.follower"));
+        assert!(ADD_DEVICE_MENU_ITEMS
+            .iter()
+            .any(|&(_, k)| k == "purloom.macro"));
+        assert!(ADD_DEVICE_MENU_ITEMS
+            .iter()
+            .any(|&(_, k)| k == "purloom.random"));
+        assert!(ADD_DEVICE_MENU_ITEMS
+            .iter()
+            .any(|&(_, k)| k == "purloom.fx-layer"));
         assert!(ADD_DEVICE_MENU_ITEMS
             .iter()
             .any(|&(_, k)| k == "purloom.instrument-layer"));
         assert!(ADD_DEVICE_MENU_ITEMS
             .iter()
             .any(|&(_, k)| k == "purloom.fx-selector"));
-        assert!(ADD_DEVICE_MENU_ITEMS.iter().any(|&(_, k)| k == "purloom.note-fx"));
+        assert!(ADD_DEVICE_MENU_ITEMS
+            .iter()
+            .any(|&(_, k)| k == "purloom.note-fx"));
 
         let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
         wb.workspace.reduced_motion = true;
         wb.set_view_mode(ViewMode::Arrange);
         let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
-        let regions = compute_shell_regions(&mut wb.layout_tree, Rect::new(0.0, 0.0, 1440.0, 900.0), &wb.workspace);
+        let regions = compute_shell_regions(
+            &mut wb.layout_tree,
+            Rect::new(0.0, 0.0, 1440.0, 900.0),
+            &wb.workspace,
+        );
         let insp_l = inspector::layout_inspector_for(regions.left.unwrap(), &wb.vm, &wb.workspace);
-        let out_open = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(insp_l.add_device.center()));
+        let out_open = wb.frame(
+            1440,
+            900,
+            1.0,
+            1.0 / 60.0,
+            &click_at(insp_l.add_device.center()),
+        );
         assert!(out_open.actions.is_empty());
         assert_eq!(wb.popover, ActivePopover::AddDeviceMenu);
 
@@ -4455,11 +4604,7 @@ mod w2_4_tests {
             .unwrap();
         assert!(slot.targets.iter().any(|t| t.param_id == target_param));
 
-        let done_r = wb
-            .hits
-            .get(ID_MOD_MAP_DONE)
-            .expect("done button")
-            .rect;
+        let done_r = wb.hits.get(ID_MOD_MAP_DONE).expect("done button").rect;
         let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(done_r.center()));
         assert_eq!(wb.mod_dock.mapping_slot, None);
     }
@@ -4487,9 +4632,15 @@ mod w2_4_tests {
             .get(device_dock::ID_CLIP_DOCK_FOLLOW_ACTION)
             .expect("follow action")
             .rect;
-        assert_eq!(wb.clip_dock.extras(cid).follow_action, ClipFollowAction::None);
+        assert_eq!(
+            wb.clip_dock.extras(cid).follow_action,
+            ClipFollowAction::None
+        );
         let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(follow_r.center()));
-        assert_eq!(wb.clip_dock.extras(cid).follow_action, ClipFollowAction::Next);
+        assert_eq!(
+            wb.clip_dock.extras(cid).follow_action,
+            ClipFollowAction::Next
+        );
 
         let link_r = wb
             .hits

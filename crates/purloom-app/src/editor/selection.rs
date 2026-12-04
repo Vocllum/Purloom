@@ -103,9 +103,7 @@ pub(super) fn inside_marquee_all(
     let note_clips = tracks[first..=last]
         .iter()
         .flat_map(|track| project.track_note_clips(track.id))
-        .filter(|clip| {
-            (clip.start.0 as f64) < high && (clip.start.0 + clip.length.0) as f64 > low
-        })
+        .filter(|clip| (clip.start.0 as f64) < high && (clip.start.0 + clip.length.0) as f64 > low)
         .map(|clip| clip.id)
         .collect();
     (audio, note_clips)

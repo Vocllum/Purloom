@@ -47,8 +47,8 @@ pub use theme_pack::{
     MAX_BACKDROP_IMAGE_DIM, MAX_BACKDROP_IMAGE_PIXELS, THEME_PACK_SCHEMA_VERSION,
 };
 pub use tokens::{
-    adapt_custom_clip_color, clip_tint, radius, space, type_scale, wcag_contrast_ratio,
-    ClayBudget, ClipHue, ClipTint, ColorRole, FontRole, Palette, ThemeId, TypeStyle,
+    adapt_custom_clip_color, clip_tint, radius, space, type_scale, wcag_contrast_ratio, ClayBudget,
+    ClipHue, ClipTint, ColorRole, FontRole, Palette, ThemeId, TypeStyle,
 };
 pub use workspace::{
     AmbientMode, BottomTab, LeftTab, PanelSnapshot, PeekState, PeekTarget, RightTab, ViewPreset,

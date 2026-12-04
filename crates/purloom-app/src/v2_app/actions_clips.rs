@@ -943,9 +943,8 @@ impl V2Controller {
                 if spec.mode == WarpStretchMode::Off {
                     spec.mode = WarpStretchMode::Beats;
                 }
-                spec.pins.retain(|p| {
-                    p.source_frame != clamped_frame && p.song_tick != song_tick
-                });
+                spec.pins
+                    .retain(|p| p.source_frame != clamped_frame && p.song_tick != song_tick);
                 spec.pins.push(WarpPin {
                     source_frame: clamped_frame,
                     song_tick,
@@ -1051,7 +1050,8 @@ impl V2Controller {
                             {
                                 let ch = usize::from(reader.spec().channels).max(1);
                                 let start_f = clip.source_offset.max(0) as usize;
-                                let end_f = start_f.saturating_add(clip.source_frames.max(0) as usize);
+                                let end_f =
+                                    start_f.saturating_add(clip.source_frames.max(0) as usize);
                                 let mut buf = vec![0.0_f32; 4096 * ch];
                                 let mut frame_idx = 0usize;
                                 while let Ok(n) = reader.read_frames(&mut buf) {
@@ -1080,8 +1080,7 @@ impl V2Controller {
                     return;
                 }
                 let peak_db = 20.0 * peak.log10();
-                let next_gain =
-                    (target_db - peak_db).clamp(CLIP_GAIN_MIN_DB, CLIP_GAIN_MAX_DB);
+                let next_gain = (target_db - peak_db).clamp(CLIP_GAIN_MIN_DB, CLIP_GAIN_MAX_DB);
                 let mut mix = self.studio.clip_mix_props(cid);
                 mix.gain_db = next_gain;
                 let applied = self.studio.commit(CoreCommand::SetClipMixProps {
@@ -1094,16 +1093,20 @@ impl V2Controller {
                         &mut self.workbench.vm,
                         &mut self.sync,
                     );
-                    self.record_notice(format!("已标准化至 {target_db:.1} dBFS ({next_gain:+.1} dB)"));
+                    self.record_notice(format!(
+                        "已标准化至 {target_db:.1} dBFS ({next_gain:+.1} dB)"
+                    ));
                 }
                 self.record_applied_message(applied.message);
             }
             V2Action::TransposeSelectedNotes { clip_id, semitones } => {
                 let st = (*semitones).clamp(-127, 127) as i8;
-                let _ = self.apply_midi_transform(*clip_id, MidiTransformOp::Transpose { semitones: st });
+                let _ = self
+                    .apply_midi_transform(*clip_id, MidiTransformOp::Transpose { semitones: st });
             }
             V2Action::LegatoNotes { clip_id } => {
-                let _ = self.apply_midi_transform(*clip_id, MidiTransformOp::Legato { gap_ticks: 0 });
+                let _ =
+                    self.apply_midi_transform(*clip_id, MidiTransformOp::Legato { gap_ticks: 0 });
             }
             V2Action::HumanizeNotes {
                 clip_id,
@@ -1207,7 +1210,9 @@ impl V2Controller {
         mode: AutoWriteMode,
     ) -> purloom_features::topbar::TopBarAutoMode {
         match mode {
-            AutoWriteMode::Off | AutoWriteMode::Read => purloom_features::topbar::TopBarAutoMode::Read,
+            AutoWriteMode::Off | AutoWriteMode::Read => {
+                purloom_features::topbar::TopBarAutoMode::Read
+            }
             AutoWriteMode::Touch => purloom_features::topbar::TopBarAutoMode::Touch,
             AutoWriteMode::Latch => purloom_features::topbar::TopBarAutoMode::Latch,
             AutoWriteMode::Write => purloom_features::topbar::TopBarAutoMode::Write,
@@ -1245,15 +1250,13 @@ impl V2Controller {
                 }
             }
             if write_enabled && self.studio.audio().is_some_and(|s| s.playing) {
-                self.auto_record.start_transport(self.studio.playhead_tick());
+                self.auto_record
+                    .start_transport(self.studio.playhead_tick());
             }
         }
         self.workbench.vm.automation_arm = write_enabled;
         self.workbench.vm.auto_write_mode = Self::topbar_auto_mode_from(mode);
-        self.record_notice(format!(
-            "Automation mode: {}",
-            format_auto_write_mode(mode)
-        ));
+        self.record_notice(format!("Automation mode: {}", format_auto_write_mode(mode)));
     }
 
     pub fn cycle_auto_write_mode(&mut self) -> AutoWriteMode {
@@ -1444,9 +1447,7 @@ impl V2Controller {
     }
 
     pub fn toggle_freeze_selected_track(&mut self) -> bool {
-        let tid = self
-            .resolve_target_audio_or_inst_track()
-            .map_or(0, |t| t.0);
+        let tid = self.resolve_target_audio_or_inst_track().map_or(0, |t| t.0);
         if tid == 0 {
             self.record_error("no freezeable track selected");
             return false;
@@ -1491,13 +1492,10 @@ impl V2Controller {
         } else {
             BounceTarget::NewAudioTrack { name: None }
         };
-        match self.studio.bounce_range_in_place(
-            tid,
-            start,
-            end,
-            target,
-            FreezeOptions::default(),
-        ) {
+        match self
+            .studio
+            .bounce_range_in_place(tid, start, end, target, FreezeOptions::default())
+        {
             Ok(report) => {
                 self.select_clip_in_app(report.clip_id.0);
                 self.record_notice(format!("Bounced to {}", report.rel_path));
@@ -1616,9 +1614,7 @@ impl V2Controller {
                 timing_jitter_ticks,
                 velocity_jitter,
             } => {
-                let seed = cid
-                    .0
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                let seed = cid.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
                     ^ self.studio.revision().wrapping_add(1);
                 self.studio.humanize_notes_selected(
                     cid,
@@ -1681,17 +1677,13 @@ impl V2Controller {
                     (min_k + max_k) / 2
                 });
                 self.commit_note_transform_edit(cid, &target_notes, |mut note| {
-                    note.key = (2 * pivot - i16::from(note.key))
-                        .clamp(0, i16::from(MAX_NOTE_KEY)) as u8;
+                    note.key =
+                        (2 * pivot - i16::from(note.key)).clamp(0, i16::from(MAX_NOTE_KEY)) as u8;
                     note
                 })
             }
             MidiTransformOp::Retrograde => {
-                let span_start = target_notes
-                    .iter()
-                    .map(|n| n.start.0)
-                    .min()
-                    .unwrap_or(0);
+                let span_start = target_notes.iter().map(|n| n.start.0).min().unwrap_or(0);
                 let span_end = target_notes
                     .iter()
                     .map(|n| n.start.0.saturating_add(n.length.0))
@@ -1708,11 +1700,7 @@ impl V2Controller {
                 })
             }
             MidiTransformOp::DoubleSpeed => {
-                let anchor = target_notes
-                    .iter()
-                    .map(|n| n.start.0)
-                    .min()
-                    .unwrap_or(0);
+                let anchor = target_notes.iter().map(|n| n.start.0).min().unwrap_or(0);
                 self.commit_note_transform_edit(cid, &target_notes, |mut note| {
                     let rel = note.start.0.saturating_sub(anchor);
                     let next_start = anchor.saturating_add(rel / 2).clamp(0, MAX_TIME - 1);
@@ -1725,11 +1713,7 @@ impl V2Controller {
                 })
             }
             MidiTransformOp::HalfSpeed => {
-                let anchor = target_notes
-                    .iter()
-                    .map(|n| n.start.0)
-                    .min()
-                    .unwrap_or(0);
+                let anchor = target_notes.iter().map(|n| n.start.0).min().unwrap_or(0);
                 let mut edited = Vec::with_capacity(target_notes.len());
                 let mut changed = false;
                 let mut max_end = nc_length;
@@ -1912,11 +1896,7 @@ impl V2Controller {
                 .project()
                 .track(*tid)
                 .map_or(1.0, |t| t.mix.gain),
-            Target::Pan(tid) => self
-                .studio
-                .project()
-                .track(*tid)
-                .map_or(0.0, |t| t.mix.pan),
+            Target::Pan(tid) => self.studio.project().track(*tid).map_or(0.0, |t| t.mix.pan),
             Target::Param(addr) => self
                 .studio
                 .device_param_value(addr)
@@ -2252,7 +2232,8 @@ mod tests {
         let target = Target::Gain(tid);
 
         // Read mode never writes automation lanes
-        app.controller_mut().set_auto_write_mode(AutoWriteMode::Read);
+        app.controller_mut()
+            .set_auto_write_mode(AutoWriteMode::Read);
         assert_eq!(app.controller().auto_write_mode(), AutoWriteMode::Read);
         assert!(!app.vm().automation_arm);
         app.controller_mut().record_automation_gesture(
@@ -2270,7 +2251,8 @@ mod tests {
         assert!(app.studio().project().lanes().is_empty());
 
         // Touch mode thins collinear points via rdp_thin and commits 1 undo step
-        app.controller_mut().set_auto_write_mode(AutoWriteMode::Touch);
+        app.controller_mut()
+            .set_auto_write_mode(AutoWriteMode::Touch);
         assert!(app.vm().automation_arm);
         app.controller_mut().record_automation_gesture(
             target.clone(),
@@ -2295,7 +2277,10 @@ mod tests {
         assert!(app.studio().project().lanes().is_empty());
 
         // Latch & Write modes hold and flush cleanly in 1 undoable batch
-        assert_eq!(app.controller_mut().cycle_auto_write_mode(), AutoWriteMode::Latch);
+        assert_eq!(
+            app.controller_mut().cycle_auto_write_mode(),
+            AutoWriteMode::Latch
+        );
         app.controller_mut().record_automation_gesture(
             target.clone(),
             Tick(0),
@@ -2311,8 +2296,14 @@ mod tests {
         app.controller_mut().flush_auto_record_session();
         assert_eq!(app.studio().project().lanes().len(), 1);
 
-        assert_eq!(app.controller_mut().cycle_auto_write_mode(), AutoWriteMode::Write);
-        assert_eq!(app.controller_mut().cycle_auto_write_mode(), AutoWriteMode::Read);
+        assert_eq!(
+            app.controller_mut().cycle_auto_write_mode(),
+            AutoWriteMode::Write
+        );
+        assert_eq!(
+            app.controller_mut().cycle_auto_write_mode(),
+            AutoWriteMode::Read
+        );
         assert!(!app.vm().automation_arm);
     }
 

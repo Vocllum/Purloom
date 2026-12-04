@@ -590,12 +590,14 @@ mod tests {
         };
         let night_pal = night_pack.resolved_palette();
         let night_craft = night_pack.to_theme_craft(&night_pal);
-        ws.update(WorkspaceMsg::SetThemePack(Some(Box::new(LoadedThemePack {
-            pack: night_pack,
-            palette: night_pal,
-            craft: night_craft,
-            backdrop_image: None,
-        }))));
+        ws.update(WorkspaceMsg::SetThemePack(Some(Box::new(
+            LoadedThemePack {
+                pack: night_pack,
+                palette: night_pal,
+                craft: night_craft,
+                backdrop_image: None,
+            },
+        ))));
         assert_eq!(ws.theme, ThemeId::Night);
         assert!(ws.theme.is_dark());
         assert_eq!(ws.active_theme_name(), "Dark Night");
@@ -605,12 +607,14 @@ mod tests {
         let frost_pack = ThemePack::from_json_str(frost_json).expect("parse frost_glass.json");
         let frost_pal = frost_pack.resolved_palette();
         let frost_craft = frost_pack.to_theme_craft(&frost_pal);
-        ws.update(WorkspaceMsg::SetThemePack(Some(Box::new(LoadedThemePack {
-            pack: frost_pack,
-            palette: frost_pal,
-            craft: frost_craft,
-            backdrop_image: None,
-        }))));
+        ws.update(WorkspaceMsg::SetThemePack(Some(Box::new(
+            LoadedThemePack {
+                pack: frost_pack,
+                palette: frost_pal,
+                craft: frost_craft,
+                backdrop_image: None,
+            },
+        ))));
         assert_eq!(ws.theme, ThemeId::Day);
         assert!(!ws.theme.is_dark());
         assert_eq!(ws.active_theme_name(), "Frost Glass");
@@ -634,12 +638,14 @@ mod tests {
         };
         let od_pal = override_dark_pack.resolved_palette();
         let od_craft = override_dark_pack.to_theme_craft(&od_pal);
-        ws.update(WorkspaceMsg::SetThemePack(Some(Box::new(LoadedThemePack {
-            pack: override_dark_pack,
-            palette: od_pal,
-            craft: od_craft,
-            backdrop_image: None,
-        }))));
+        ws.update(WorkspaceMsg::SetThemePack(Some(Box::new(
+            LoadedThemePack {
+                pack: override_dark_pack,
+                palette: od_pal,
+                craft: od_craft,
+                backdrop_image: None,
+            },
+        ))));
         assert_eq!(ws.theme, ThemeId::Night);
         assert!(ws.theme.is_dark());
 
@@ -658,12 +664,14 @@ mod tests {
         };
         let tide_pal = tide_pack.resolved_palette();
         let tide_craft = tide_pack.to_theme_craft(&tide_pal);
-        ws.update(WorkspaceMsg::SetThemePack(Some(Box::new(LoadedThemePack {
-            pack: tide_pack,
-            palette: tide_pal,
-            craft: tide_craft,
-            backdrop_image: None,
-        }))));
+        ws.update(WorkspaceMsg::SetThemePack(Some(Box::new(
+            LoadedThemePack {
+                pack: tide_pack,
+                palette: tide_pal,
+                craft: tide_craft,
+                backdrop_image: None,
+            },
+        ))));
         assert_eq!(ws.theme, ThemeId::Tide);
         assert!(!ws.theme.is_dark());
 

@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
-use purloom_core::{ClipId, Command, History, Project, Track, TrackId, TrackMix};
-use purloom_gfx::Point;
 use crate::legacy_domain::views::ContextTarget;
 use crate::legacy_domain::Modifiers;
+use purloom_core::{ClipId, Command, History, Project, Track, TrackId, TrackMix};
+use purloom_gfx::Point;
 
 use super::{Applied, Editor};
 use crate::legacy_domain::display_text;

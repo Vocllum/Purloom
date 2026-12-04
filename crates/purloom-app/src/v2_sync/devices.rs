@@ -415,7 +415,12 @@ pub(crate) fn enrich_devices_with_telemetry(
                 .and_then(|t| t.devices.iter().find(|d| d.id == spec.id))
                 .and_then(|d| d.inner.as_deref())
                 .and_then(|s| s.panels.first())
-                .map(|p| p.bindings.iter().map(|b| b.exposed.as_str().to_owned()).collect())
+                .map(|p| {
+                    p.bindings
+                        .iter()
+                        .map(|b| b.exposed.as_str().to_owned())
+                        .collect()
+                })
                 .unwrap_or_default();
             Some(synthesize_curated_surface(
                 &spec.pages,
@@ -494,11 +499,7 @@ fn synthesize_curated_surface(
     }
 
     let count = curated_params.len();
-    let cols: u16 = if count <= 4 {
-        count.max(1) as u16
-    } else {
-        3
-    };
+    let cols: u16 = if count <= 4 { count.max(1) as u16 } else { 3 };
     let rows: u16 = count.div_ceil(usize::from(cols)).max(1) as u16;
 
     let controls = curated_params
@@ -892,9 +893,11 @@ mod tests {
                 .changes
                 .created[0],
         );
-        assert!(studio
-            .insert_factory_device("purloom.wavetable-synth", tid, None)
-            .changed);
+        assert!(
+            studio
+                .insert_factory_device("purloom.wavetable-synth", tid, None)
+                .changed
+        );
 
         let mut vm = StudioViewModel::empty(None);
         vm.selected_track_id = tid.0;
@@ -935,7 +938,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(studio.set_device_surface(DeviceId(wt.id), Some(custom)).changed);
+        assert!(
+            studio
+                .set_device_surface(DeviceId(wt.id), Some(custom))
+                .changed
+        );
         enrich_devices_with_telemetry(&studio, &mut vm, &mut sync, None);
 
         let explicit = vm.devices[0]
@@ -945,6 +952,9 @@ mod tests {
         assert_eq!(explicit.columns, 2);
         assert_eq!(explicit.controls.len(), 2);
         assert_eq!(explicit.controls[0].label, "Tone");
-        assert_eq!(explicit.controls[0].target_param_key.as_deref(), Some("morph"));
+        assert_eq!(
+            explicit.controls[0].target_param_key.as_deref(),
+            Some("morph")
+        );
     }
 }

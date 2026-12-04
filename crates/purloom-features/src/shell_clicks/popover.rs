@@ -21,6 +21,7 @@ use crate::inspector;
 use crate::mixer;
 use crate::peek::{self, PeekLayout};
 use crate::piano_roll::{self, PianoRollLayout};
+use crate::shell::dispatch::format_param_readout;
 use crate::shell::{
     color_picker_swatch_color, inspector_auto_targets, inspector_output_options, ActivePopover,
     V2Workbench, ADD_DEVICE_MENU_ITEMS, ENGINE_BUFFER_SIZES, ENGINE_SAMPLE_RATES,
@@ -28,7 +29,6 @@ use crate::shell::{
     ID_COLOR_SWATCH_BASE, ID_MENU_ITEM_BASE, ID_PEEK_XFADE_LEN, ID_POPOVER_BG, INPUT_OPTIONS,
     INSP_AUTO_MODE_OPTIONS, THEME_MENU_ITEMS, TOPBAR_AUTO_MODE_OPTIONS,
 };
-use crate::shell::dispatch::format_param_readout;
 use crate::snapshot::{
     format_hybrid_input_label, split_hybrid_input_labels, ControlPhase, CrossfadeCurve,
     DeviceParamVm, TrackKindVm, V2Action, ViewMode,
@@ -649,10 +649,7 @@ pub(crate) fn register_inline_numeric_hits(session: &InlineNumericSession, hits:
 
 /// Paints an active inline numeric edit box over its target parameter rect.
 #[allow(dead_code)]
-pub(crate) fn paint_inline_numeric_session(
-    ctx: &mut PaintCtx<'_>,
-    session: &InlineNumericSession,
-) {
+pub(crate) fn paint_inline_numeric_session(ctx: &mut PaintCtx<'_>, session: &InlineNumericSession) {
     draw_inline_numeric_edit(ctx, session.rect, &session.edit);
 }
 
@@ -841,10 +838,7 @@ impl V2Workbench {
                 ));
             }
             if id == arranger::ID_GAIN_BASE.child(tr.id) {
-                return Some((
-                    ContextTarget::TrackGain { track_id: tr.id },
-                    hit_rect(id),
-                ));
+                return Some((ContextTarget::TrackGain { track_id: tr.id }, hit_rect(id)));
             }
         }
 
@@ -1092,7 +1086,9 @@ impl V2Workbench {
     ) -> bool {
         match action {
             ContextMenuActionId::Automate => match target {
-                ContextTarget::DeviceParam { param_key, label, .. } => {
+                ContextTarget::DeviceParam {
+                    param_key, label, ..
+                } => {
                     let tid = self.vm.selected_track_id;
                     let target_name = if label.is_empty() {
                         param_key.clone()
@@ -1355,8 +1351,12 @@ impl V2Workbench {
                             })
                         }
                     }
-                    ContextTarget::Bpm => Some(((self.vm.bpm as f32 - 40.0) / 220.0).clamp(0.0, 1.0)),
-                    ContextTarget::Groove => Some((self.vm.groove_pct as f32 / 100.0).clamp(0.0, 1.0)),
+                    ContextTarget::Bpm => {
+                        Some(((self.vm.bpm as f32 - 40.0) / 220.0).clamp(0.0, 1.0))
+                    }
+                    ContextTarget::Groove => {
+                        Some((self.vm.groove_pct as f32 / 100.0).clamp(0.0, 1.0))
+                    }
                     ContextTarget::ClipGain { clip_id, .. } => self
                         .vm
                         .clips
@@ -2506,18 +2506,15 @@ impl V2Workbench {
                             {
                                 self.vm.automation_arm = false;
                                 self.vm.auto_write_mode = topbar::TopBarAutoMode::Read;
-                                actions.push(V2Action::SetAutoWriteMode(
-                                    topbar::TopBarAutoMode::Read,
-                                ));
+                                actions
+                                    .push(V2Action::SetAutoWriteMode(topbar::TopBarAutoMode::Read));
                             }
                         } else if !self.vm.automation_arm
                             || self.vm.auto_write_mode == topbar::TopBarAutoMode::Read
                         {
                             self.vm.automation_arm = true;
                             self.vm.auto_write_mode = topbar::TopBarAutoMode::Touch;
-                            actions.push(V2Action::SetAutoWriteMode(
-                                topbar::TopBarAutoMode::Touch,
-                            ));
+                            actions.push(V2Action::SetAutoWriteMode(topbar::TopBarAutoMode::Touch));
                         }
                         return true;
                     }
@@ -2626,7 +2623,10 @@ mod tests {
                 "Paste Value"
             ]
         );
-        assert!(!menu.items[4].enabled, "Paste Value disabled until Copy Value");
+        assert!(
+            !menu.items[4].enabled,
+            "Paste Value disabled until Copy Value"
+        );
 
         // Layout + paint + ZLayer::Popover hit stack + click-outside dismissal.
         let win = Rect::new(0.0, 0.0, 1440.0, 900.0);
@@ -2703,9 +2703,13 @@ mod tests {
                 &mut mod_act
             ));
         }
-        assert!(mod_act
-            .iter()
-            .any(|a| matches!(a, V2Action::SetDeviceParamModRange { mod_range: Some(_), .. })));
+        assert!(mod_act.iter().any(|a| matches!(
+            a,
+            V2Action::SetDeviceParamModRange {
+                mod_range: Some(_),
+                ..
+            }
+        )));
 
         assert!(wb.execute_context_menu_action(
             &target,
@@ -2736,7 +2740,8 @@ mod tests {
             clip_id: clip.id,
             track_id: clip.track_id,
         };
-        let menu = wb.build_context_menu(target.clone(), Rect::new(200.0, 200.0, 80.0, 40.0), false);
+        let menu =
+            wb.build_context_menu(target.clone(), Rect::new(200.0, 200.0, 80.0, 40.0), false);
         let labels: Vec<&str> = menu.items.iter().map(|i| i.label).collect();
         assert_eq!(
             labels,
@@ -2800,7 +2805,8 @@ mod tests {
         let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
         let cutoff_id = device_dock::ID_DEV_PARAM_BASE.child(201);
         let orig_val = wb.vm.devices[1].params[0].value;
-        let mut session = wb.begin_inline_numeric_edit(cutoff_id, Rect::new(10.0, 10.0, 64.0, 22.0));
+        let mut session =
+            wb.begin_inline_numeric_edit(cutoff_id, Rect::new(10.0, 10.0, 64.0, 22.0));
         assert!(session.is_some());
 
         let mut actions = Vec::new();
@@ -2834,7 +2840,8 @@ mod tests {
         let tid = wb.vm.tracks[0].id;
         let fader_id = mixer::ID_MIX_FADER_BASE.child(tid);
         let orig_db = wb.vm.tracks[0].gain_db;
-        let mut fader_sess = wb.begin_inline_numeric_edit(fader_id, Rect::new(20.0, 20.0, 56.0, 22.0));
+        let mut fader_sess =
+            wb.begin_inline_numeric_edit(fader_id, Rect::new(20.0, 20.0, 56.0, 22.0));
         let mut cancel_actions = Vec::new();
         assert!(wb.handle_inline_numeric_key(
             &mut fader_sess,

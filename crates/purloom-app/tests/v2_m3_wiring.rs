@@ -5,14 +5,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use purloom_audio_io::{encode_wav, Dither, OutputFormat};
 use purloom_app::lifecycle::Choice;
 use purloom_app::studio::Services;
 use purloom_app::{QueuedV2Dialogs, V2HeadlessApp};
+use purloom_audio_io::{encode_wav, Dither, OutputFormat};
 use purloom_core::{Addr, ClipId, DeviceId, ParamKey, Tick, TrackId};
-use purloom_features::{
-    BrowserCategory, ControlPhase, TrackKindVm, V2Action, ViewMode,
-};
+use purloom_features::{BrowserCategory, ControlPhase, TrackKindVm, V2Action, ViewMode};
 use purloom_ui_core::{BottomTab, PeekTarget, ThemeId};
 
 struct TempDir(PathBuf);
@@ -45,7 +43,11 @@ fn null_services() -> Services {
     Services::null(Arc::new(|| {}))
 }
 
-fn pump_until(app: &mut V2HeadlessApp, timeout: Duration, mut pred: impl FnMut(&mut V2HeadlessApp) -> bool) -> bool {
+fn pump_until(
+    app: &mut V2HeadlessApp,
+    timeout: Duration,
+    mut pred: impl FnMut(&mut V2HeadlessApp) -> bool,
+) -> bool {
     let start = Instant::now();
     let deadline = start + timeout;
     while Instant::now() < deadline {
@@ -89,10 +91,19 @@ fn starter_launch_is_open_editable_dynamic() {
             .filter(|c| c.kind == purloom_features::ClipKindVm::Audio)
             .all(|c| !c.peaks.is_empty())
     });
-    assert!(peaks_ready, "expected starter audio clips to receive waveform peaks");
+    assert!(
+        peaks_ready,
+        "expected starter audio clips to receive waveform peaks"
+    );
 
     // Select Keys (MIDI track with 4 devices) vs Kick Audio (Audio track with 0 devices)
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     let kick_audio_id = app
         .vm()
         .tracks
@@ -114,7 +125,10 @@ fn starter_launch_is_open_editable_dynamic() {
         .find(|d| d.name.contains("Peak"))
         .expect("Keys has Peak EQ");
     assert!(!eq_dev.params.is_empty());
-    assert!(eq_dev.params.iter().any(|p| p.unit == "Hz" || p.unit == "dB"));
+    assert!(eq_dev
+        .params
+        .iter()
+        .any(|p| p.unit == "Hz" || p.unit == "dB"));
     assert!(eq_dev.params.iter().any(|p| p.max > 1.0 || p.min < 0.0));
 
     // Switch to Kick Audio -> Devices and MIDI notes clear immediately!
@@ -185,7 +199,11 @@ fn track_clip_note_device_browser_and_window_actions_all_mutate_and_sync() {
         .id;
 
     // Split MIDI NoteClip at midpoint
-    let nc = app.studio().project().note_clip(ClipId(midi_clip_id)).unwrap();
+    let nc = app
+        .studio()
+        .project()
+        .note_clip(ClipId(midi_clip_id))
+        .unwrap();
     let mid_tick = (nc.start.0 + nc.length.0 / 2) as f64;
     let nc_count_before = app.studio().project().note_clips().len();
     app.dispatch_actions(&[
@@ -193,11 +211,23 @@ fn track_clip_note_device_browser_and_window_actions_all_mutate_and_sync() {
         V2Action::SetPlayheadTick(mid_tick),
         V2Action::SplitSelectedClip,
     ]);
-    assert_eq!(app.studio().project().note_clips().len(), nc_count_before + 1);
+    assert_eq!(
+        app.studio().project().note_clips().len(),
+        nc_count_before + 1
+    );
 
     // Split Audio Clip at midpoint
-    let ac = *app.studio().project().clips().get(&ClipId(audio_clip_id)).unwrap();
-    let ac_end = app.studio().project().clip_end(ClipId(audio_clip_id)).unwrap();
+    let ac = *app
+        .studio()
+        .project()
+        .clips()
+        .get(&ClipId(audio_clip_id))
+        .unwrap();
+    let ac_end = app
+        .studio()
+        .project()
+        .clip_end(ClipId(audio_clip_id))
+        .unwrap();
     let ac_mid = (ac.start.0 + (ac_end.0 - ac.start.0) / 2) as f64;
     let ac_count_before = app.studio().project().clips().len();
     app.dispatch_actions(&[
@@ -308,7 +338,13 @@ fn track_clip_note_device_browser_and_window_actions_all_mutate_and_sync() {
     assert_eq!(app.vm().midi_notes.len(), notes_before);
 
     // 4. Device Add, Select, Bypass, Peek & DSP Parameter Sync
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch_actions(&[V2Action::SelectTrack(keys_id)]);
     let devs_before = app.vm().devices.len();
     app.dispatch_actions(&[V2Action::AddDevice {
@@ -354,7 +390,8 @@ fn track_clip_note_device_browser_and_window_actions_all_mutate_and_sync() {
         .vm()
         .browser_items
         .iter()
-        .all(|i| i.name.to_lowercase().contains("chorus") || i.subtitle.to_lowercase().contains("chorus")));
+        .all(|i| i.name.to_lowercase().contains("chorus")
+            || i.subtitle.to_lowercase().contains("chorus")));
     let item_id = app.vm().browser_items[0].id;
     let devs_before_browser = app.vm().devices.len();
     app.dispatch_actions(&[V2Action::TriggerBrowserItem(item_id)]);
@@ -386,7 +423,13 @@ fn track_clip_note_device_browser_and_window_actions_all_mutate_and_sync() {
 #[test]
 fn control_phase_drags_coalesce_to_single_undo_and_standalone_end_commits_atomically() {
     let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch_actions(&[V2Action::SelectTrack(keys_id)]);
 
     let dev_id = app.vm().devices[0].id;
@@ -435,7 +478,9 @@ fn control_phase_drags_coalesce_to_single_undo_and_standalone_end_commits_atomic
         value: param.default,
         phase: ControlPhase::End,
     }]);
-    assert!((app.studio().device_param_value(&addr).unwrap() - f64::from(param.default)).abs() < 1e-4);
+    assert!(
+        (app.studio().device_param_value(&addr).unwrap() - f64::from(param.default)).abs() < 1e-4
+    );
 
     // Standalone ControlPhase::End on SetTrackPan
     app.dispatch_actions(&[V2Action::SetTrackPan {
@@ -443,7 +488,17 @@ fn control_phase_drags_coalesce_to_single_undo_and_standalone_end_commits_atomic
         pan: -0.75,
         phase: ControlPhase::End,
     }]);
-    assert!((app.studio().project().track(TrackId(keys_id)).unwrap().mix.pan - -0.75).abs() < 1e-4);
+    assert!(
+        (app.studio()
+            .project()
+            .track(TrackId(keys_id))
+            .unwrap()
+            .mix
+            .pan
+            - -0.75)
+            .abs()
+            < 1e-4
+    );
 
     // Grouped BPM drag: Begin -> Update* -> End = 1 Undo step
     let orig_bpm = app.vm().bpm;
@@ -467,7 +522,12 @@ fn control_phase_drags_coalesce_to_single_undo_and_standalone_end_commits_atomic
 
     // Grouped MoveClip + EditNote + SetNoteVelocity
     let clip_id = app.vm().selected_clip_id;
-    let orig_start = app.studio().project().note_clip(ClipId(clip_id)).unwrap().start;
+    let orig_start = app
+        .studio()
+        .project()
+        .note_clip(ClipId(clip_id))
+        .unwrap()
+        .start;
     app.dispatch_actions(&[
         V2Action::MoveClip {
             clip_id,
@@ -486,17 +546,31 @@ fn control_phase_drags_coalesce_to_single_undo_and_standalone_end_commits_atomic
         },
     ]);
     assert_eq!(
-        app.studio().project().note_clip(ClipId(clip_id)).unwrap().start,
+        app.studio()
+            .project()
+            .note_clip(ClipId(clip_id))
+            .unwrap()
+            .start,
         Tick(1920)
     );
     app.dispatch_actions(&[V2Action::Undo]);
     assert_eq!(
-        app.studio().project().note_clip(ClipId(clip_id)).unwrap().start,
+        app.studio()
+            .project()
+            .note_clip(ClipId(clip_id))
+            .unwrap()
+            .start,
         orig_start
     );
 
     // Grouped SetTrackGainDb, SetTrackPan, EditNote, SetNoteVelocity: Begin -> Update -> End = 1 Undo step each
-    let orig_gain = app.studio().project().track(TrackId(keys_id)).unwrap().mix.gain;
+    let orig_gain = app
+        .studio()
+        .project()
+        .track(TrackId(keys_id))
+        .unwrap()
+        .mix
+        .gain;
     app.dispatch_actions(&[
         V2Action::SetTrackGainDb {
             track_id: keys_id,
@@ -515,14 +589,36 @@ fn control_phase_drags_coalesce_to_single_undo_and_standalone_end_commits_atomic
         },
     ]);
     assert!(
-        (app.studio().project().track(TrackId(keys_id)).unwrap().mix.gain - orig_gain).abs() > 0.1
+        (app.studio()
+            .project()
+            .track(TrackId(keys_id))
+            .unwrap()
+            .mix
+            .gain
+            - orig_gain)
+            .abs()
+            > 0.1
     );
     app.dispatch_actions(&[V2Action::Undo]);
     assert!(
-        (app.studio().project().track(TrackId(keys_id)).unwrap().mix.gain - orig_gain).abs() < 1e-4
+        (app.studio()
+            .project()
+            .track(TrackId(keys_id))
+            .unwrap()
+            .mix
+            .gain
+            - orig_gain)
+            .abs()
+            < 1e-4
     );
 
-    let orig_pan = app.studio().project().track(TrackId(keys_id)).unwrap().mix.pan;
+    let orig_pan = app
+        .studio()
+        .project()
+        .track(TrackId(keys_id))
+        .unwrap()
+        .mix
+        .pan;
     app.dispatch_actions(&[
         V2Action::SetTrackPan {
             track_id: keys_id,
@@ -540,11 +636,36 @@ fn control_phase_drags_coalesce_to_single_undo_and_standalone_end_commits_atomic
             phase: ControlPhase::End,
         },
     ]);
-    assert!((app.studio().project().track(TrackId(keys_id)).unwrap().mix.pan - 0.8).abs() < 1e-4);
+    assert!(
+        (app.studio()
+            .project()
+            .track(TrackId(keys_id))
+            .unwrap()
+            .mix
+            .pan
+            - 0.8)
+            .abs()
+            < 1e-4
+    );
     app.dispatch_actions(&[V2Action::Undo]);
-    assert!((app.studio().project().track(TrackId(keys_id)).unwrap().mix.pan - orig_pan).abs() < 1e-4);
+    assert!(
+        (app.studio()
+            .project()
+            .track(TrackId(keys_id))
+            .unwrap()
+            .mix
+            .pan
+            - orig_pan)
+            .abs()
+            < 1e-4
+    );
 
-    let note_before = app.studio().project().note_clip(ClipId(clip_id)).unwrap().notes()[0];
+    let note_before = app
+        .studio()
+        .project()
+        .note_clip(ClipId(clip_id))
+        .unwrap()
+        .notes()[0];
     app.dispatch_actions(&[
         V2Action::EditNote {
             clip_id,
@@ -564,12 +685,22 @@ fn control_phase_drags_coalesce_to_single_undo_and_standalone_end_commits_atomic
         },
     ]);
     assert_eq!(
-        app.studio().project().note_clip(ClipId(clip_id)).unwrap().notes()[0].key,
+        app.studio()
+            .project()
+            .note_clip(ClipId(clip_id))
+            .unwrap()
+            .notes()[0]
+            .key,
         note_before.key + 4
     );
     app.dispatch_actions(&[V2Action::Undo]);
     assert_eq!(
-        app.studio().project().note_clip(ClipId(clip_id)).unwrap().notes()[0].key,
+        app.studio()
+            .project()
+            .note_clip(ClipId(clip_id))
+            .unwrap()
+            .notes()[0]
+            .key,
         note_before.key
     );
 
@@ -588,12 +719,22 @@ fn control_phase_drags_coalesce_to_single_undo_and_standalone_end_commits_atomic
         },
     ]);
     assert_eq!(
-        app.studio().project().note_clip(ClipId(clip_id)).unwrap().notes()[0].velocity,
+        app.studio()
+            .project()
+            .note_clip(ClipId(clip_id))
+            .unwrap()
+            .notes()[0]
+            .velocity,
         120
     );
     app.dispatch_actions(&[V2Action::Undo]);
     assert_eq!(
-        app.studio().project().note_clip(ClipId(clip_id)).unwrap().notes()[0].velocity,
+        app.studio()
+            .project()
+            .note_clip(ClipId(clip_id))
+            .unwrap()
+            .notes()[0]
+            .velocity,
         note_before.velocity
     );
 }
@@ -741,7 +882,9 @@ fn error_paths_and_invalid_inputs_do_not_panic_or_corrupt_state() {
     app.dispatch_actions(&[V2Action::OpenProject {
         folder: Some(missing_dir),
     }]);
-    let err_surfaced = pump_until(&mut app, Duration::from_secs(2), |a| !a.notices().is_empty());
+    let err_surfaced = pump_until(&mut app, Duration::from_secs(2), |a| {
+        !a.notices().is_empty()
+    });
     assert!(err_surfaced);
     assert!(app.studio().is_open());
 
@@ -799,7 +942,13 @@ fn error_paths_and_invalid_inputs_do_not_panic_or_corrupt_state() {
 #[test]
 fn reselecting_already_selected_track_or_clip_preserves_enriched_device_params() {
     let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     let keys_clip_id = app
         .vm()
         .clips
@@ -877,7 +1026,13 @@ fn open_peek_with_u64_max_or_missing_ids_does_not_panic_or_create_bogus_peeks() 
 #[test]
 fn set_playhead_tick_mid_device_drag_finishes_gesture_cleanly() {
     let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch_actions(&[V2Action::SelectTrack(keys_id)]);
 
     let dev_id = app.vm().devices[0].id;
@@ -950,7 +1105,10 @@ fn dirty_close_window_with_choice_save_waits_for_async_save_and_persists() {
 
     app.dispatch_actions(&[V2Action::CloseWindow]);
     let closed = pump_until(&mut app, Duration::from_secs(3), |a| a.window_state().2);
-    assert!(closed, "CloseWindow with Choice::Save should close after async save finishes");
+    assert!(
+        closed,
+        "CloseWindow with Choice::Save should close after async save finishes"
+    );
     assert!(!app.studio().is_dirty());
     drop(app);
 
@@ -1005,7 +1163,10 @@ fn device_graph_toggle_and_show_all_params_persist_across_controller_steps() {
     };
 
     // 1. Clicking "模块图" opens the graph view; clicking "← 返回面板" closes it (no double-flip).
-    click_widget(&mut app, device_dock::ID_DEV_GRAPH_TOGGLE_BASE.child(dev_id));
+    click_widget(
+        &mut app,
+        device_dock::ID_DEV_GRAPH_TOGGLE_BASE.child(dev_id),
+    );
     assert_eq!(
         app.vm().open_device_graph_id,
         Some(dev_id),
@@ -1042,8 +1203,11 @@ fn device_graph_toggle_and_show_all_params_persist_across_controller_steps() {
         &app.workbench().workspace,
         app.vm(),
     );
-    let dock_l =
-        device_dock::layout_dock(regions.bottom.unwrap(), app.vm(), &app.workbench().workspace);
+    let dock_l = device_dock::layout_dock(
+        regions.bottom.unwrap(),
+        app.vm(),
+        &app.workbench().workspace,
+    );
     assert_eq!(
         dock_l.cards.last().unwrap().knob_rects.len(),
         total_params,
@@ -1109,8 +1273,7 @@ fn all_seven_suite_instruments_modular_graph_fit_canvas_with_zero_overlaps_acros
             let bottom = regions
                 .bottom
                 .unwrap_or_else(|| panic!("missing bottom dock at {w}x{h} for {kind}"));
-            let dock_l =
-                device_dock::layout_dock(bottom, app.vm(), &app.workbench().workspace);
+            let dock_l = device_dock::layout_dock(bottom, app.vm(), &app.workbench().workspace);
             let gl = dock_l
                 .modular_graph
                 .as_ref()
@@ -1307,7 +1470,10 @@ fn expandable_2d_device_container_serial_parallel_bypass_wrap_and_undo() {
         .iter()
         .find(|d| d.id == wrapped_id)
         .and_then(|d| d.container.clone());
-    assert!(wrapped.is_some(), "wrapped device must become a 2D container");
+    assert!(
+        wrapped.is_some(),
+        "wrapped device must become a 2D container"
+    );
     assert!(purloom_core::validate_project(app.studio().project()).is_ok());
 }
 
@@ -1318,10 +1484,9 @@ fn commercial_daw_workflows_pins_range_loop_reverse_normalize_and_midi_ops() {
     fs::create_dir_all(&prefs_dir).unwrap();
 
     let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
-    app.controller_mut()
-        .set_settings_runtime(purloom_app::v2_app::V2SettingsRuntime::in_directory(
-            &prefs_dir,
-        ));
+    app.controller_mut().set_settings_runtime(
+        purloom_app::v2_app::V2SettingsRuntime::in_directory(&prefs_dir),
+    );
     assert!(
         !app.workbench()
             .workspace
@@ -1339,11 +1504,9 @@ fn commercial_daw_workflows_pins_range_loop_reverse_normalize_and_midi_ops() {
         .any(|k| k == "freeze"));
 
     let mut app_reloaded = V2HeadlessApp::new_starter(null_services()).unwrap();
-    app_reloaded
-        .controller_mut()
-        .set_settings_runtime(purloom_app::v2_app::V2SettingsRuntime::in_directory(
-            &prefs_dir,
-        ));
+    app_reloaded.controller_mut().set_settings_runtime(
+        purloom_app::v2_app::V2SettingsRuntime::in_directory(&prefs_dir),
+    );
     assert!(
         app_reloaded
             .workbench()
@@ -1409,8 +1572,12 @@ fn commercial_daw_workflows_pins_range_loop_reverse_normalize_and_midi_ops() {
         .0;
     let peaks_fwd = app.studio().clip_peaks(ClipId(ramp_cid), 64);
     assert!(peaks_fwd.len() >= 4);
-    let fwd_first = peaks_fwd.first().map_or(0.0, |(lo, hi)| lo.abs().max(hi.abs()));
-    let fwd_last = peaks_fwd.last().map_or(0.0, |(lo, hi)| lo.abs().max(hi.abs()));
+    let fwd_first = peaks_fwd
+        .first()
+        .map_or(0.0, |(lo, hi)| lo.abs().max(hi.abs()));
+    let fwd_last = peaks_fwd
+        .last()
+        .map_or(0.0, |(lo, hi)| lo.abs().max(hi.abs()));
     assert!(
         fwd_last > fwd_first * 2.0,
         "forward ramp peaks should grow toward tail ({fwd_first} -> {fwd_last})"
@@ -1419,8 +1586,12 @@ fn commercial_daw_workflows_pins_range_loop_reverse_normalize_and_midi_ops() {
     app.dispatch_actions(&[V2Action::ReverseAudioClip(ramp_cid)]);
     assert!(app.studio().clip_mix_props(ClipId(ramp_cid)).reverse);
     let peaks_rev = app.studio().clip_peaks(ClipId(ramp_cid), 64);
-    let rev_first = peaks_rev.first().map_or(0.0, |(lo, hi)| lo.abs().max(hi.abs()));
-    let rev_last = peaks_rev.last().map_or(0.0, |(lo, hi)| lo.abs().max(hi.abs()));
+    let rev_first = peaks_rev
+        .first()
+        .map_or(0.0, |(lo, hi)| lo.abs().max(hi.abs()));
+    let rev_last = peaks_rev
+        .last()
+        .map_or(0.0, |(lo, hi)| lo.abs().max(hi.abs()));
     assert!(
         rev_first > rev_last * 2.0,
         "reversed ramp peaks should flip ({rev_first} -> {rev_last})"
@@ -1587,8 +1758,11 @@ fn fixed_grid_beam_toggle_and_one_click_parallel_branch_build_real_suite_and_und
             &app.workbench().workspace,
             app.vm(),
         );
-        let dock_l =
-            device_dock::layout_dock(regions.bottom.unwrap(), app.vm(), &app.workbench().workspace);
+        let dock_l = device_dock::layout_dock(
+            regions.bottom.unwrap(),
+            app.vm(),
+            &app.workbench().workspace,
+        );
         assert_eq!(dock_l.cards.len(), 3);
         assert!((dock_l.cards[0].rect.width - 324.0).abs() < 0.5);
         assert!((dock_l.cards[1].rect.width - 216.0).abs() < 0.5);
@@ -1635,8 +1809,11 @@ fn fixed_grid_beam_toggle_and_one_click_parallel_branch_build_real_suite_and_und
         &app.workbench().workspace,
         app.vm(),
     );
-    let dock_2x =
-        device_dock::layout_dock(regions_2x.bottom.unwrap(), app.vm(), &app.workbench().workspace);
+    let dock_2x = device_dock::layout_dock(
+        regions_2x.bottom.unwrap(),
+        app.vm(),
+        &app.workbench().workspace,
+    );
     assert!(dock_2x.parallel_beam_lane.is_some());
     assert!(
         (dock_2x.cards[0].rect.height - device_dock::GRID_LANE_H).abs() < 1.0,
@@ -1654,8 +1831,11 @@ fn fixed_grid_beam_toggle_and_one_click_parallel_branch_build_real_suite_and_und
     assert_eq!(cont_dev.container.as_ref().unwrap().layers.len(), 2);
     assert!(purloom_core::validate_project(app.studio().project()).is_ok());
 
-    let dock_cont =
-        device_dock::layout_dock(regions_2x.bottom.unwrap(), app.vm(), &app.workbench().workspace);
+    let dock_cont = device_dock::layout_dock(
+        regions_2x.bottom.unwrap(),
+        app.vm(),
+        &app.workbench().workspace,
+    );
     let cont_card = dock_cont
         .cards
         .iter()

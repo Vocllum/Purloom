@@ -118,14 +118,21 @@ fn t1_f01_steady_state_draw_calls_and_static_hit() {
     let (_, rows) = parse_frame_csv(&csv);
     assert_eq!(rows.len(), 48);
     let warm: Vec<_> = rows.iter().skip(16).collect();
-    let hits = warm.iter().filter(|r| r.static_hit == 1 && r.draw_calls <= 4).count();
+    let hits = warm
+        .iter()
+        .filter(|r| r.static_hit == 1 && r.draw_calls <= 4)
+        .count();
     assert!(
         hits * 10 >= warm.len() * 9,
         "expected >=90% settled static_hit=1 & draw_calls<=4, got {hits}/{}",
         warm.len()
     );
     for r in rows.iter().rev().take(8) {
-        assert_eq!(r.static_hit, 1, "settled frame {} missed static cache", r.frame);
+        assert_eq!(
+            r.static_hit, 1,
+            "settled frame {} missed static cache",
+            r.frame
+        );
         assert!(
             r.draw_calls <= 4,
             "settled frame {} draw_calls={} exceeded 4",
@@ -200,7 +207,10 @@ fn t1_f01_peek_blur_budget_steady_state() {
         );
     }
     let last = timings.last().unwrap();
-    assert!(last.static_cache_hit, "steady-state Peek must hit static cache");
+    assert!(
+        last.static_cache_hit,
+        "steady-state Peek must hit static cache"
+    );
     assert!(
         last.encode_us < 1000 && last.blur_passes <= 8,
         "Peek GPU steady-state exceeded budget: {:?}",
@@ -261,7 +271,10 @@ fn t1_f02_mask_scene_emission_non_empty() {
         .iter()
         .filter(|c| matches!(c, GfxCommand::Mask { .. }))
         .count();
-    assert!(mask_count > 20, "expected glyph Mask commands, got {mask_count}");
+    assert!(
+        mask_count > 20,
+        "expected glyph Mask commands, got {mask_count}"
+    );
 }
 
 #[test]
@@ -344,7 +357,10 @@ fn t1_f03_playhead_moves_in_overlay_on_tick() {
     let x0 = app.tick().frame.frame.overlay.playheads[0].x;
     app.dispatch(&[V2Action::SetPlayheadTick(3840.0)]);
     let x1 = app.tick().frame.frame.overlay.playheads[0].x;
-    assert!(x1 > x0 + 10.0, "expected playhead x to advance: {x0} -> {x1}");
+    assert!(
+        x1 > x0 + 10.0,
+        "expected playhead x to advance: {x0} -> {x1}"
+    );
 }
 
 #[test]
@@ -369,18 +385,25 @@ fn t1_f03_tide_steady_state_preserves_static_cache() {
         "Tide must emit BackdropShader variant 3"
     );
     assert_ne!(
-        f0.frame.frame.backdrop_time_sec,
-        f1.frame.frame.backdrop_time_sec,
+        f0.frame.frame.backdrop_time_sec, f1.frame.frame.backdrop_time_sec,
         "Tide decoupled backdrop_time_sec must advance on ticks"
     );
 
     let ctx = Arc::new(GpuContext::new(WgpuPowerPreference::HighPerformance).expect("gpu ctx"));
     let mut gpu = GpuRenderer::new(ctx);
     let _ = gpu
-        .render_headless_no_readback(&f0.frame.frame, f0.frame.theme_epoch, f0.frame.playhead_color)
+        .render_headless_no_readback(
+            &f0.frame.frame,
+            f0.frame.theme_epoch,
+            f0.frame.playhead_color,
+        )
         .unwrap();
     let t1 = gpu
-        .render_headless_no_readback(&f1.frame.frame, f1.frame.theme_epoch, f1.frame.playhead_color)
+        .render_headless_no_readback(
+            &f1.frame.frame,
+            f1.frame.theme_epoch,
+            f1.frame.playhead_color,
+        )
         .unwrap();
     assert!(
         t1.static_cache_hit,
@@ -413,8 +436,8 @@ fn t1_f04_day_night_meadow_tide_backdrop_variants() {
     {
         app.workbench_mut().set_theme(theme);
         let step = app.tick();
-        let (variant, _) = backdrop_variant_and_time(&step.frame.frame)
-            .expect("each theme emits BackdropShader");
+        let (variant, _) =
+            backdrop_variant_and_time(&step.frame.frame).expect("each theme emits BackdropShader");
         assert_eq!(variant, idx as u32);
     }
 }
@@ -653,7 +676,14 @@ fn t1_f05_shape_cache_stable_across_100_ticks() {
     let _ = app.tick(1440, 900, 1.0, 1.0 / 60.0, &[], 10.0);
     let mut hashes = Vec::with_capacity(100);
     for i in 0..100 {
-        let step = app.tick(1440, 900, 1.0, 1.0 / 60.0, &[], 10.0 + (i + 1) as f64 / 60.0);
+        let step = app.tick(
+            1440,
+            900,
+            1.0,
+            1.0 / 60.0,
+            &[],
+            10.0 + (i + 1) as f64 / 60.0,
+        );
         hashes.push(step.frame.frame.base.content_hash());
     }
     for i in 1..hashes.len() {
@@ -745,7 +775,10 @@ fn t1_f06_theme_switch_animates_palette_lerp() {
         "theme switch must keep wants_redraw true during cross-fade"
     );
     let mid = app.tick_dt(0.08).frame.frame.base.background();
-    assert_ne!(mid, day_bg, "background should start interpolating away from Day");
+    assert_ne!(
+        mid, day_bg,
+        "background should start interpolating away from Day"
+    );
     assert_ne!(
         mid, night_bg,
         "background at 80ms should be intermediate, not instant snap to Night"
@@ -781,8 +814,14 @@ fn t1_f07_workspace_defaults_zh_cn_and_arrange() {
 fn t1_f07_ambient_mode_and_a11y_fields_exist() {
     let val = serde_json::to_value(Workspace::default()).expect("serialize workspace");
     let obj = val.as_object().expect("workspace json object");
-    assert!(obj.contains_key("ambient_mode"), "missing ambient_mode: {obj:?}");
-    assert!(obj.contains_key("reduced_motion"), "missing reduced_motion: {obj:?}");
+    assert!(
+        obj.contains_key("ambient_mode"),
+        "missing ambient_mode: {obj:?}"
+    );
+    assert!(
+        obj.contains_key("reduced_motion"),
+        "missing reduced_motion: {obj:?}"
+    );
     assert!(
         obj.contains_key("reduce_transparency"),
         "missing reduce_transparency: {obj:?}"
@@ -890,7 +929,10 @@ fn t1_f08_popover_over_night_peek_is_opaque() {
     assert!(app.workbench().workspace.peeks[0].pinned);
 
     let with_peek_only = count_blur_layers(&app.tick().frame.frame);
-    assert_eq!(with_peek_only, 1, "Pinned Night Peek must emit 1 Backdrop::Blur");
+    assert_eq!(
+        with_peek_only, 1,
+        "Pinned Night Peek must emit 1 Backdrop::Blur"
+    );
 
     app.click_widget(topbar::ID_MENU);
     let step = app.tick();
@@ -933,17 +975,42 @@ fn t1_f09_track_mute_solo_arm_persist_on_save_reopen() {
     let drums_id;
     {
         let mut app = SilentE2eApp::new_in(proj_dir.clone(), None);
-        drums_id = app.vm().tracks.iter().find(|t| t.name == "Drums").unwrap().id;
+        drums_id = app
+            .vm()
+            .tracks
+            .iter()
+            .find(|t| t.name == "Drums")
+            .unwrap()
+            .id;
         app.click_widget(arranger::ID_MUTE_BASE.child(drums_id));
         app.click_widget(arranger::ID_SOLO_BASE.child(drums_id));
         app.click_widget(arranger::ID_ARM_BASE.child(drums_id));
-        assert!(app.vm().tracks.iter().find(|t| t.id == drums_id).unwrap().mute);
-        assert!(app.vm().tracks.iter().find(|t| t.id == drums_id).unwrap().solo);
+        assert!(
+            app.vm()
+                .tracks
+                .iter()
+                .find(|t| t.id == drums_id)
+                .unwrap()
+                .mute
+        );
+        assert!(
+            app.vm()
+                .tracks
+                .iter()
+                .find(|t| t.id == drums_id)
+                .unwrap()
+                .solo
+        );
         app.dispatch(&[V2Action::Save]);
         assert!(app.pump_until(Duration::from_secs(3), |a| !a.vm().is_dirty));
     }
     let reopened = SilentE2eApp::open_folder(&proj_dir).expect("reopen");
-    let drums = reopened.vm().tracks.iter().find(|t| t.id == drums_id).unwrap();
+    let drums = reopened
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.id == drums_id)
+        .unwrap();
     assert!(drums.mute);
     assert!(drums.solo);
 }
@@ -962,7 +1029,10 @@ fn t1_f09_metronome_persists_in_studio_across_reopen() {
         assert!(app.pump_until(Duration::from_secs(3), |a| !a.vm().is_dirty));
     }
     let reopened = SilentE2eApp::open_folder(&proj_dir).expect("reopen");
-    assert!(reopened.vm().metronome, "metronome must persist in project.purloom");
+    assert!(
+        reopened.vm().metronome,
+        "metronome must persist in project.purloom"
+    );
 }
 
 #[test]
@@ -997,7 +1067,10 @@ fn t1_f09_track_color_swatch_persists_and_undoes() {
         app.click_point(apply_track.center());
     }
     app.click_point(swatches[5].center()); // Rose
-    assert!(app.studio().is_dirty(), "color picker must commit to Studio");
+    assert!(
+        app.studio().is_dirty(),
+        "color picker must commit to Studio"
+    );
     assert_ne!(app.vm().tracks[0].hue, init_hue);
 
     app.click_widget(topbar::ID_UNDO);
@@ -1018,14 +1091,33 @@ fn t1_f09_groove_pct_and_group_fold_persist_in_studio() {
         grp_id = app.vm().selected_track_id;
         let groove_before = app.vm().groove_pct;
         app.drag_widget(topbar::ID_GROOVE, 0.0, -30.0);
-        assert_ne!(app.vm().groove_pct, groove_before, "ID_GROOVE must mutate groove_pct");
+        assert_ne!(
+            app.vm().groove_pct,
+            groove_before,
+            "ID_GROOVE must mutate groove_pct"
+        );
         app.click_widget(arranger::ID_FOLD_BASE.child(grp_id));
-        assert!(app.vm().tracks.iter().find(|t| t.id == grp_id).unwrap().folded);
+        assert!(
+            app.vm()
+                .tracks
+                .iter()
+                .find(|t| t.id == grp_id)
+                .unwrap()
+                .folded
+        );
         app.dispatch(&[V2Action::Save]);
         assert!(app.pump_until(Duration::from_secs(3), |a| !a.vm().is_dirty));
     }
     let reopened = SilentE2eApp::open_folder(&proj_dir).expect("reopen");
-    assert!(reopened.vm().tracks.iter().find(|t| t.id == grp_id).unwrap().folded);
+    assert!(
+        reopened
+            .vm()
+            .tracks
+            .iter()
+            .find(|t| t.id == grp_id)
+            .unwrap()
+            .folded
+    );
 }
 
 // ============================================================================
@@ -1042,11 +1134,19 @@ fn t1_f10_arranger_split_duplicate_delete_clip_via_ui() {
         .find(|c| c.kind == ClipKindVm::Audio && c.length_ticks >= 1920.0)
         .unwrap()
         .id;
-    let ac = app.vm().clips.iter().find(|c| c.id == clip_id).unwrap().clone();
+    let ac = app
+        .vm()
+        .clips
+        .iter()
+        .find(|c| c.id == clip_id)
+        .unwrap()
+        .clone();
     let before = app.studio().project().clips().len();
 
     app.click_widget(arranger::ID_CLIP_BASE.child(clip_id));
-    app.dispatch(&[V2Action::SetPlayheadTick(ac.start_tick + ac.length_ticks * 0.5)]);
+    app.dispatch(&[V2Action::SetPlayheadTick(
+        ac.start_tick + ac.length_ticks * 0.5,
+    )]);
     app.click_widget(arranger::ID_SPLIT);
     assert_eq!(app.studio().project().clips().len(), before + 1);
 
@@ -1060,7 +1160,13 @@ fn t1_f10_arranger_split_duplicate_delete_clip_via_ui() {
 #[test]
 fn t1_f10_piano_roll_draw_edit_velocity_remove_note() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[
         V2Action::SelectTrack(keys_id),
         V2Action::SetViewMode(ViewMode::Edit),
@@ -1073,14 +1179,22 @@ fn t1_f10_piano_roll_draw_edit_velocity_remove_note() {
 
     app.click_widget(piano_roll::ID_PR_DRAW);
     let grid_r = app.require_hit(piano_roll::ID_PR_GRID);
-    let draw_pt = Point::new(grid_r.x + grid_r.width * 0.75, grid_r.y + grid_r.height * 0.25);
+    let draw_pt = Point::new(
+        grid_r.x + grid_r.width * 0.75,
+        grid_r.y + grid_r.height * 0.25,
+    );
     app.drag_from_to(
         draw_pt,
         Point::new(draw_pt.x + 28.0, draw_pt.y),
         Modifiers::default(),
     );
     assert_eq!(
-        app.studio().project().note_clip(ClipId(clip_id)).unwrap().notes().len(),
+        app.studio()
+            .project()
+            .note_clip(ClipId(clip_id))
+            .unwrap()
+            .notes()
+            .len(),
         notes_before + 1
     );
 
@@ -1107,7 +1221,12 @@ fn t1_f10_piano_roll_draw_edit_velocity_remove_note() {
     app.click_widget(piano_roll::ID_PR_NOTE_BASE.child(new_note_id));
     app.press_key(Key::Delete, Modifiers::default());
     assert_eq!(
-        app.studio().project().note_clip(ClipId(clip_id)).unwrap().notes().len(),
+        app.studio()
+            .project()
+            .note_clip(ClipId(clip_id))
+            .unwrap()
+            .notes()
+            .len(),
         notes_before
     );
 }
@@ -1121,9 +1240,18 @@ fn t1_f10_comp_take_swipe_and_xfade_badge_wire_to_studio() {
     let mut dialogs = QueuedV2Dialogs::default();
     dialogs.queue_audio_files(vec![wav]);
     let mut app = SilentE2eApp::new_with_dialogs(dialogs);
-    let kick_id = app.vm().tracks.iter().find(|t| t.name == "Kick Audio").unwrap().id;
+    let kick_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Kick Audio")
+        .unwrap()
+        .id;
     let before_assets: HashSet<_> = app.studio().project().assets().keys().copied().collect();
-    app.dispatch(&[V2Action::SelectTrack(kick_id), V2Action::ImportAudio { files: vec![] }]);
+    app.dispatch(&[
+        V2Action::SelectTrack(kick_id),
+        V2Action::ImportAudio { files: vec![] },
+    ]);
     assert!(app.pump_until(Duration::from_secs(3), |a| {
         a.studio()
             .project()
@@ -1141,7 +1269,13 @@ fn t1_f10_comp_take_swipe_and_xfade_badge_wire_to_studio() {
         .expect("newly imported asset");
     let bar = app.studio().bar_ticks();
     app.studio_mut()
-        .split_recording_into_take_lanes(TrackId(kick_id), asset_id, Tick(0), Tick(bar * 2), bar * 6)
+        .split_recording_into_take_lanes(
+            TrackId(kick_id),
+            asset_id,
+            Tick(0),
+            Tick(bar * 2),
+            bar * 6,
+        )
         .expect("create 3 take lanes");
     app.app_mut().poll_and_sync(0.0);
     app.workbench_mut().set_view_mode(ViewMode::Comp);
@@ -1180,8 +1314,20 @@ fn t1_f10_comp_take_swipe_and_xfade_badge_wire_to_studio() {
 #[test]
 fn t1_f10_arranger_consolidate_quantize_bounce_work() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
-    let keys_clip = app.vm().clips.iter().find(|c| c.track_id == keys_id).unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
+    let keys_clip = app
+        .vm()
+        .clips
+        .iter()
+        .find(|c| c.track_id == keys_id)
+        .unwrap()
+        .id;
     // Add an off-grid note so Quantize produces a real Studio edit
     app.dispatch(&[V2Action::AddNote {
         clip_id: keys_clip,
@@ -1194,7 +1340,10 @@ fn t1_f10_arranger_consolidate_quantize_bounce_work() {
 
     let edits0 = app.studio().edits();
     app.click_widget(arranger::ID_QUANTIZE);
-    assert!(app.studio().edits() > edits0, "ID_QUANTIZE must commit to Studio");
+    assert!(
+        app.studio().edits() > edits0,
+        "ID_QUANTIZE must commit to Studio"
+    );
 
     let edits1 = app.studio().edits();
     app.click_widget(arranger::ID_CONSOLIDATE);
@@ -1214,7 +1363,13 @@ fn t1_f10_arranger_consolidate_quantize_bounce_work() {
 #[test]
 fn t1_f10_mpe_expression_lanes_mutate_distinct_params() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[
         V2Action::SelectTrack(keys_id),
         V2Action::SetViewMode(ViewMode::Edit),
@@ -1232,7 +1387,12 @@ fn t1_f10_mpe_expression_lanes_mutate_distinct_params() {
         Point::new(stem_r.center().x, stem_r.y + 8.0),
         Modifiers::default(),
     );
-    let note_after = app.vm().midi_notes.iter().find(|n| n.id == note.id).unwrap();
+    let note_after = app
+        .vm()
+        .midi_notes
+        .iter()
+        .find(|n| n.id == note.id)
+        .unwrap();
     assert_eq!(
         note_after.velocity, note.velocity,
         "dragging Timbre stem must NOT overwrite note velocity"
@@ -1283,7 +1443,10 @@ fn t1_f11_silent_playback_drives_track_and_master_meters() {
             && a.vm().true_peak_db > -60.0
             && a.vm().buffer_frames.is_some()
     });
-    assert!(ok, "silent NullAudioBackend must drive meters and telemetry");
+    assert!(
+        ok,
+        "silent NullAudioBackend must drive meters and telemetry"
+    );
     app.dispatch(&[V2Action::Stop]);
 }
 
@@ -1329,9 +1492,16 @@ fn t1_f11_device_kind_rich_and_no_8_param_cap() {
         dev.kind
     );
     let regions = app.shell_regions();
-    let dock_l = device_dock::layout_dock(regions.bottom.unwrap(), app.vm(), &app.workbench().workspace);
+    let dock_l = device_dock::layout_dock(
+        regions.bottom.unwrap(),
+        app.vm(),
+        &app.workbench().workspace,
+    );
     let card = dock_l.cards.last().unwrap();
-    let surface_len = dev.surface.as_ref().map_or(dev.params.len(), |s| s.controls.len());
+    let surface_len = dev
+        .surface
+        .as_ref()
+        .map_or(dev.params.len(), |s| s.controls.len());
     assert_eq!(
         card.knob_rects.len(),
         surface_len,
@@ -1340,8 +1510,11 @@ fn t1_f11_device_kind_rich_and_no_8_param_cap() {
     if dev.params.len() > 8 {
         let dev_id = dev.id;
         app.click_widget(device_dock::ID_DEV_ALL_PARAMS_BASE.child(dev_id));
-        let all_dock =
-            device_dock::layout_dock(regions.bottom.unwrap(), app.vm(), &app.workbench().workspace);
+        let all_dock = device_dock::layout_dock(
+            regions.bottom.unwrap(),
+            app.vm(),
+            &app.workbench().workspace,
+        );
         let all_card = all_dock.cards.last().unwrap();
         assert_eq!(
             all_card.knob_rects.len(),
@@ -1373,14 +1546,26 @@ fn t1_f11_bs1770_lufs_and_stereo_clip_flags() {
     dialogs.queue_audio_files(vec![wav]);
     let mut app = SilentE2eApp::new_with_dialogs(dialogs);
 
-    let kick_id = app.vm().tracks.iter().find(|t| t.name == "Kick Audio").unwrap().id;
+    let kick_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Kick Audio")
+        .unwrap()
+        .id;
     for tr in app.vm().tracks.clone() {
         if tr.id != kick_id && tr.kind != TrackKindVm::Master && !tr.mute {
             app.dispatch(&[V2Action::ToggleTrackMute(tr.id)]);
         }
     }
     app.dispatch(&[V2Action::SelectTrack(kick_id)]);
-    while let Some(c) = app.vm().clips.iter().find(|c| c.track_id == kick_id).map(|c| c.id) {
+    while let Some(c) = app
+        .vm()
+        .clips
+        .iter()
+        .find(|c| c.track_id == kick_id)
+        .map(|c| c.id)
+    {
         app.dispatch(&[V2Action::SelectClip(c), V2Action::DeleteSelectedClip]);
     }
     let before_assets: HashSet<_> = app.studio().project().assets().keys().copied().collect();
@@ -1407,7 +1592,10 @@ fn t1_f11_bs1770_lufs_and_stereo_clip_flags() {
         TrackId(kick_id),
         Tick(0),
     );
-    assert!(ins.changed, "insert_browser_entry must place tone clip on Kick Audio");
+    assert!(
+        ins.changed,
+        "insert_browser_entry must place tone clip on Kick Audio"
+    );
     app.app_mut().poll_and_sync(0.0);
     assert!(app.vm().clips.iter().any(|c| c.track_id == kick_id));
 
@@ -1481,7 +1669,10 @@ fn t1_f11_bs1770_lufs_and_stereo_clip_flags() {
             .iter()
             .any(|&(rect, color)| is_clip_rect(st.meter_rect, rect, color))
     });
-    assert!(has_clip_flag, "Mix view must render 3px pal.record stereo clip flags when >0 dBFS");
+    assert!(
+        has_clip_flag,
+        "Mix view must render 3px pal.record stereo clip flags when >0 dBFS"
+    );
     app.dispatch(&[V2Action::Stop]);
 }
 
@@ -1509,9 +1700,21 @@ fn t1_f12_splitter_drag_resizes_left_right_bottom_panels() {
     let r0 = app.workbench().workspace.right_width;
     let b0 = app.workbench().workspace.bottom_height;
 
-    app.drag_widget(purloom_ui_core::WidgetId::named("shell.split.left"), 40.0, 0.0);
-    app.drag_widget(purloom_ui_core::WidgetId::named("shell.split.right"), -30.0, 0.0);
-    app.drag_widget(purloom_ui_core::WidgetId::named("shell.split.bottom"), 0.0, -35.0);
+    app.drag_widget(
+        purloom_ui_core::WidgetId::named("shell.split.left"),
+        40.0,
+        0.0,
+    );
+    app.drag_widget(
+        purloom_ui_core::WidgetId::named("shell.split.right"),
+        -30.0,
+        0.0,
+    );
+    app.drag_widget(
+        purloom_ui_core::WidgetId::named("shell.split.bottom"),
+        0.0,
+        -35.0,
+    );
 
     assert!(app.workbench().workspace.left_width > l0 + 10.0);
     assert!(app.workbench().workspace.right_width > r0 + 10.0);
@@ -1521,7 +1724,13 @@ fn t1_f12_splitter_drag_resizes_left_right_bottom_panels() {
 #[test]
 fn t1_f12_hover_hint_updates_on_pointer_move() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
     let param_id = app.vm().devices[0].params[0].id;
     app.hover_widget(device_dock::ID_DEV_PARAM_BASE.child(param_id));
@@ -1564,7 +1773,10 @@ fn t1_f12_peek_anchor_and_spring_motion() {
         peek.anchor[2] > 0.0 && peek.anchor[3] > 0.0,
         "opening Peek from clip click must record non-zero anchor rect"
     );
-    assert!(step.frame.wants_redraw, "Peek open spring must request redraw");
+    assert!(
+        step.frame.wants_redraw,
+        "Peek open spring must request redraw"
+    );
 }
 
 // ============================================================================
@@ -1575,7 +1787,13 @@ fn t1_f12_peek_anchor_and_spring_motion() {
 fn t1_f13_parallel_rack_bounds_1280_1440_1920() {
     for (w, h) in [(1280_u32, 720_u32), (1440, 900), (1920, 1080)] {
         let mut app = SilentE2eApp::new();
-        let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+        let keys_id = app
+            .vm()
+            .tracks
+            .iter()
+            .find(|t| t.name == "Keys")
+            .unwrap()
+            .id;
         app.dispatch(&[V2Action::SelectTrack(keys_id)]);
         let step = app.tick_physical(w, h, 1.5, 1.0 / 60.0);
         assert!(!step.frame.frame.base.commands().is_empty());
@@ -1584,7 +1802,11 @@ fn t1_f13_parallel_rack_bounds_1280_1440_1920() {
             &app.workbench().workspace,
             app.vm(),
         );
-        let dock_l = device_dock::layout_dock(regions.bottom.unwrap(), app.vm(), &app.workbench().workspace);
+        let dock_l = device_dock::layout_dock(
+            regions.bottom.unwrap(),
+            app.vm(),
+            &app.workbench().workspace,
+        );
         assert_eq!(dock_l.cards.len(), 4);
         assert!(dock_l.cards.last().unwrap().rect.right() <= dock_l.body.right() + 0.01);
     }
@@ -1595,7 +1817,11 @@ fn t1_f13_preset_btn_untruncated_at_1280x720() {
     let mut te = cjk_text_engine();
     let top_l = topbar::layout_topbar(Rect::new(0.0, 0.0, 1280.0, topbar::TOPBAR_H));
     for label in ["Day ⌄", "Night ⌄", "Meadow ⌄", "Tide ⌄", "Aluminum ⌄"] {
-        let shaped = te.shape_line(label, &type_scale::LABEL_12, Some(top_l.preset_btn.width - 8.0));
+        let shaped = te.shape_line(
+            label,
+            &type_scale::LABEL_12,
+            Some(top_l.preset_btn.width - 8.0),
+        );
         assert!(
             !shaped.truncated,
             "preset_btn width {} truncated '{label}'",
@@ -1620,7 +1846,11 @@ fn t1_f13_arranger_action_buttons_untruncated_at_1280x720() {
         ("删除", arr_l.del_clip),
     ] {
         // Reserve 14px for icon + padding
-        let shaped = te.shape_line(lbl, &type_scale::CAPTION_10, Some((rect.width - 14.0).max(1.0)));
+        let shaped = te.shape_line(
+            lbl,
+            &type_scale::CAPTION_10,
+            Some((rect.width - 14.0).max(1.0)),
+        );
         assert!(
             !shaped.truncated,
             "arranger action '{lbl}' truncated inside width {} at 1280x720",
@@ -1784,7 +2014,13 @@ fn t1_f14_mixer_fader_grab_offset_preserved() {
 #[test]
 fn t1_f14_edit_view_auto_selects_midi_clip_from_audio_track() {
     let mut app = SilentE2eApp::new();
-    let kick_id = app.vm().tracks.iter().find(|t| t.name == "Kick Audio").unwrap().id;
+    let kick_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Kick Audio")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(kick_id)]);
     assert!(app.vm().midi_notes.is_empty());
 
@@ -1806,7 +2042,8 @@ fn t1_f14_arranger_edit_vscroll_minimap_and_comp_toolbar() {
         arr_l.minimap_rect.center().y,
     ));
     assert_ne!(
-        app.vm().playhead_tick, init_tick,
+        app.vm().playhead_tick,
+        init_tick,
         "clicking Minimap must scrub playhead_tick"
     );
 }
@@ -1839,7 +2076,13 @@ fn t1_f15_topbar_file_export_popovers_and_undo_redo() {
 #[test]
 fn t1_f15_sidebar_search_filter_clear_and_insert() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
     let dev_before = app.vm().devices.len();
 
@@ -1889,7 +2132,13 @@ fn t1_f15_inspector_tab_switch_changes_rendered_panel() {
 #[test]
 fn t1_f15_bottom_tab_clip_renders_clip_editor_not_devices() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
     let hash_devices = app.tick().frame.frame.base.content_hash();
     app.click_widget(device_dock::ID_TAB_CLIP);
@@ -1897,13 +2146,15 @@ fn t1_f15_bottom_tab_clip_renders_clip_editor_not_devices() {
     // On 6ff0b0c, paint_dock renders layout.cards regardless of BottomTab::Clip; clip editor must differ beyond just tab highlight
     let hit = app.hit_stack();
     assert!(
-        hit.get(device_dock::ID_DEV_PARAM_BASE.child(app.vm().devices[0].params[0].id)).is_none()
+        hit.get(device_dock::ID_DEV_PARAM_BASE.child(app.vm().devices[0].params[0].id))
+            .is_none()
             || step_clip.frame.frame.base.content_hash() != hash_devices,
         "BottomTab::Clip must render Clip editor instead of device knob cards"
     );
     // Specifically verify device card knobs are NOT registered when Clip tab is active
     assert!(
-        hit.get(device_dock::ID_DEV_CARD_BASE.child(app.vm().devices[0].id)).is_none(),
+        hit.get(device_dock::ID_DEV_CARD_BASE.child(app.vm().devices[0].id))
+            .is_none(),
         "BottomTab::Clip must not render Device cards"
     );
 }
@@ -1941,7 +2192,8 @@ fn t1_f15_browser_grouped_sections_and_engine_gear_settings() {
     let theme_before = app.workbench().workspace.theme;
     app.click_widget(footer::ID_ENGINE_GEAR);
     assert_eq!(
-        app.workbench().workspace.theme, theme_before,
+        app.workbench().workspace.theme,
+        theme_before,
         "ID_ENGINE_GEAR must open engine/audio settings, not cycle theme"
     );
 }
@@ -1984,7 +2236,13 @@ fn t1_f16_grouped_control_phase_single_undo_step() {
 #[test]
 fn t1_f16_standalone_end_double_click_reset_commits() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
     let dev_id = app.vm().devices[0].id;
     let param = app.vm().devices[0].params[0].clone();
@@ -2002,15 +2260,19 @@ fn t1_f16_standalone_end_double_click_reset_commits() {
     assert!((app.studio().device_param_value(&addr).unwrap() - 0.9).abs() < 1e-4);
 
     app.dblclick_widget(device_dock::ID_DEV_PARAM_BASE.child(param.id));
-    assert!(
-        (app.studio().device_param_value(&addr).unwrap() as f32 - param.default).abs() < 0.05
-    );
+    assert!((app.studio().device_param_value(&addr).unwrap() as f32 - param.default).abs() < 0.05);
 }
 
 #[test]
 fn t1_f16_reselecting_track_preserves_enriched_params() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
     let eq = app
@@ -2046,7 +2308,12 @@ fn t1_f16_single_tick_syncs_action_immediately() {
 fn t1_f17_hit_stack_discovers_all_active_regions() {
     let mut app = SilentE2eApp::new();
     let mut count_total = 0usize;
-    for mode in [ViewMode::Arrange, ViewMode::Mix, ViewMode::Edit, ViewMode::Comp] {
+    for mode in [
+        ViewMode::Arrange,
+        ViewMode::Mix,
+        ViewMode::Edit,
+        ViewMode::Comp,
+    ] {
         app.workbench_mut().set_view_mode(mode);
         app.tick();
         count_total += app.hit_stack().regions().len();
@@ -2073,7 +2340,10 @@ fn t1_f17_e2e_verify_ps1_parses_cleanly_and_declares_ccd1() {
     assert!(ps1.is_file(), "missing {}", ps1.display());
     let text = fs::read_to_string(&ps1).unwrap();
     assert!(text.contains("0xFFFF0000"), "script must pin CCD1 affinity");
-    assert!(text.contains("PURLOOM_AUDIO"), "script must enforce PURLOOM_AUDIO=null");
+    assert!(
+        text.contains("PURLOOM_AUDIO"),
+        "script must enforce PURLOOM_AUDIO=null"
+    );
 
     // Parse PowerShell AST cleanly without executing nested cargo test
     let cmd = format!(
@@ -2184,7 +2454,11 @@ fn t1_f18_export_wav_midi_dawproject_cli() {
     assert_eq!(
         run_purloom_cli(
             &exe,
-            &["export-midi", pfile.to_str().unwrap(), mid.to_str().unwrap()],
+            &[
+                "export-midi",
+                pfile.to_str().unwrap(),
+                mid.to_str().unwrap()
+            ],
             &[],
         )
         .status

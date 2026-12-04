@@ -13,12 +13,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use purloom_app::legacy_domain::Modifiers;
 use purloom_app::studio::{
     InputFactory, PlaybackFactory, Polled, RecordingActivity, Services, Studio, StudioEvent,
 };
 use purloom_app::{
-    Applied, Backend, BackendError, DeviceListing, DeviceReport, DeviceSelector,
-    EventSink, InputBackend, LiveConfig, LivePlayback, PlaybackPort, PlaybackState, PlaybackStatus,
+    Applied, Backend, BackendError, DeviceListing, DeviceReport, DeviceSelector, EventSink,
+    InputBackend, LiveConfig, LivePlayback, PlaybackPort, PlaybackState, PlaybackStatus,
     RunningStream,
 };
 use purloom_audio_io::{encode_wav, Dither, OutputFormat, WavReader, WavSpec};
@@ -28,7 +29,6 @@ use purloom_engine::{
     Telemetry,
 };
 use purloom_gfx::{rasterize, Point, Rect, Scene};
-use purloom_app::legacy_domain::Modifiers;
 
 pub const WATCHDOG: Duration = Duration::from_secs(90);
 pub const MS: u64 = 1_000_000;

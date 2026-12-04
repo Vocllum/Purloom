@@ -1,5 +1,5 @@
-use purloom_core::{Command, History, LoopRange, Project, Tick, MAX_TIME};
 use crate::legacy_domain::views::{DragPhase, LoopGrab};
+use purloom_core::{Command, History, LoopRange, Project, Tick, MAX_TIME};
 
 use super::geometry::{snapped, step_at, whole};
 use super::{Applied, Editor, Scene, ViewContext};

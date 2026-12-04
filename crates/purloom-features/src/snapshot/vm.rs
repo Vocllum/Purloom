@@ -140,7 +140,6 @@ impl StudioViewModel {
         }
     }
 
-
     pub fn reproject_selection(&mut self, project: &Project) {
         self.devices = project_devices_for_track(project, self.selected_track_id);
         self.device_graphs = project_device_graphs_for_track(project, self.selected_track_id);
@@ -248,7 +247,9 @@ impl StudioViewModel {
             let ui_meta = project.track_ui_meta(tr.id);
             let hue = ui_meta
                 .and_then(|m| m.hue_index)
-                .map_or(hues[idx % hues.len()], |hi| hues[usize::from(hi) % hues.len()]);
+                .map_or(hues[idx % hues.len()], |hi| {
+                    hues[usize::from(hi) % hues.len()]
+                });
             let custom_color = ui_meta
                 .and_then(|m| m.custom_color)
                 .map(|[r, g, b, a]| Color::rgba(r, g, b, a));

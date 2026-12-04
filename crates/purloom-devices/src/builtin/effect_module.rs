@@ -61,9 +61,9 @@ impl<E: StereoEffect + Clone + 'static> ModuleRuntime for EffectModule<E> {
                 }
             }
             let [left, right] = &mut self.scratch;
-            let sc_chunk = io.sidechain_in().and_then(|(sl, sr)| {
-                Some((sl.get(start..end)?, sr.get(start..end)?))
-            });
+            let sc_chunk = io
+                .sidechain_in()
+                .and_then(|(sl, sr)| Some((sl.get(start..end)?, sr.get(start..end)?)));
             self.effect
                 .process_with_sidechain(&mut left[..len], &mut right[..len], sc_chunk);
             for (ch, buffer) in self.scratch.iter().enumerate() {

@@ -20,7 +20,9 @@ use crate::footer::{self, FOOTER_H};
 use crate::inspector;
 use crate::mixer;
 use crate::piano_roll;
-use crate::shell::{ActivePopover, V2Workbench, ADD_DEVICE_MENU_ITEMS, ID_MENU_ITEM_BASE, ID_TOAST_DISMISS};
+use crate::shell::{
+    ActivePopover, V2Workbench, ADD_DEVICE_MENU_ITEMS, ID_MENU_ITEM_BASE, ID_TOAST_DISMISS,
+};
 use crate::sidebar::{self, filtered_browser_items};
 use crate::snapshot::{
     BrowserCategory, ControlPhase, DeviceKindVm, DeviceParamVm, DeviceVm, EditTool, ExprLaneKind,
@@ -390,7 +392,12 @@ fn dynamic_project_renders_tracks_devices_and_7_param_compressor() {
     }
 
     // Switching ViewMode never overwrites selected_track_id to hardcoded track IDs
-    for mode in [ViewMode::Mix, ViewMode::Edit, ViewMode::Comp, ViewMode::Arrange] {
+    for mode in [
+        ViewMode::Mix,
+        ViewMode::Edit,
+        ViewMode::Comp,
+        ViewMode::Arrange,
+    ] {
         wb.set_view_mode(mode);
         assert_eq!(wb.vm.selected_track_id, t_lead.0);
         let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
@@ -408,7 +415,12 @@ fn dynamic_project_renders_tracks_devices_and_7_param_compressor() {
     wb.vm.reproject_selection(&project);
     assert!(wb.vm.devices.is_empty());
     assert!(wb.vm.midi_notes.is_empty());
-    for mode in [ViewMode::Arrange, ViewMode::Mix, ViewMode::Edit, ViewMode::Comp] {
+    for mode in [
+        ViewMode::Arrange,
+        ViewMode::Mix,
+        ViewMode::Edit,
+        ViewMode::Comp,
+    ] {
         wb.set_view_mode(mode);
         let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
         assert!(!out.frame.base.commands().is_empty());
@@ -423,10 +435,22 @@ fn menus_and_shortcuts_emit_project_and_export_actions() {
 
     // Open File Menu -> Escape closes
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(top_l.menu.center()));
-    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(Key::Escape, Modifiers::default()));
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &key_ev(Key::Escape, Modifiers::default()),
+    );
     // Open File Menu -> click outside closes
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(top_l.menu.center()));
-    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(Point::new(720.0, 500.0)));
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &click_at(Point::new(720.0, 500.0)),
+    );
 
     // Open File Menu and click every item
     let expected_file = [
@@ -442,9 +466,16 @@ fn menus_and_shortcuts_emit_project_and_export_actions() {
     ];
     for (idx, exp) in expected_file.into_iter().enumerate() {
         let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(top_l.menu.center()));
-        let item_pt = Point::new(top_l.menu.x + 60.0, top_l.menu.bottom() + 6.0 + 6.0 + idx as f32 * 26.0 + 13.0);
+        let item_pt = Point::new(
+            top_l.menu.x + 60.0,
+            top_l.menu.bottom() + 6.0 + 6.0 + idx as f32 * 26.0 + 13.0,
+        );
         let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(item_pt));
-        assert!(out.actions.contains(&exp), "missing file menu item {idx}: {:?}", out.actions);
+        assert!(
+            out.actions.contains(&exp),
+            "missing file menu item {idx}: {:?}",
+            out.actions
+        );
     }
 
     // Export Menu items
@@ -455,19 +486,33 @@ fn menus_and_shortcuts_emit_project_and_export_actions() {
     ];
     for (idx, exp) in expected_export.into_iter().enumerate() {
         let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(top_l.export.center()));
-        let item_pt = Point::new(top_l.export.x + 60.0, top_l.export.bottom() + 6.0 + 6.0 + idx as f32 * 26.0 + 13.0);
+        let item_pt = Point::new(
+            top_l.export.x + 60.0,
+            top_l.export.bottom() + 6.0 + 6.0 + idx as f32 * 26.0 + 13.0,
+        );
         let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(item_pt));
         assert!(out.actions.contains(&exp), "missing export item {idx}");
     }
 
     // Global Ctrl shortcuts
-    let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
-    let ctrl_shift = Modifiers { ctrl: true, shift: true, ..Modifiers::default() };
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    let ctrl_shift = Modifiers {
+        ctrl: true,
+        shift: true,
+        ..Modifiers::default()
+    };
     for (k, m, exp) in [
         (Key::Char('n'), ctrl, V2Action::NewProject { folder: None }),
         (Key::Char('o'), ctrl, V2Action::OpenProject { folder: None }),
         (Key::Char('s'), ctrl, V2Action::Save),
-        (Key::Char('s'), ctrl_shift, V2Action::SaveAs { folder: None }),
+        (
+            Key::Char('s'),
+            ctrl_shift,
+            V2Action::SaveAs { folder: None },
+        ),
         (Key::Char('z'), ctrl, V2Action::Undo),
         (Key::Char('z'), ctrl_shift, V2Action::Redo),
         (Key::Char('y'), ctrl, V2Action::Redo),
@@ -491,7 +536,13 @@ fn track_clip_mixer_and_window_controls_emit_all_actions() {
     let arr_l = arranger::layout_arranger(center_r, &wb.vm);
 
     // AddTrack popover -> MIDI track
-    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(arr_l.add_track.center()));
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &click_at(arr_l.add_track.center()),
+    );
     let midi_pt = Point::new(arr_l.add_track.x + 40.0, arr_l.add_track.bottom() + 18.0);
     let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(midi_pt));
     assert!(out.actions.contains(&V2Action::AddTrack {
@@ -499,14 +550,26 @@ fn track_clip_mixer_and_window_controls_emit_all_actions() {
         name: None,
     }));
 
-    let out_dt = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(arr_l.del_track.center()));
+    let out_dt = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &click_at(arr_l.del_track.center()),
+    );
     assert!(out_dt.actions.contains(&V2Action::DeleteSelectedTrack));
     let del_clip_rect = wb
         .hits
         .get(arranger::ID_DEL_CLIP)
         .expect("selection bar del clip hit")
         .rect;
-    let out_dc = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(del_clip_rect.center()));
+    let out_dc = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &click_at(del_clip_rect.center()),
+    );
     assert!(out_dc.actions.contains(&V2Action::DeleteSelectedClip));
 
     // Drag Clip -> MoveClip Begin, Update, End
@@ -539,19 +602,46 @@ fn track_clip_mixer_and_window_controls_emit_all_actions() {
         900,
         1.0,
         1.0 / 60.0,
-        &drag_events(top_l.bpm_field.center(), Point::new(top_l.bpm_field.center().x, top_l.bpm_field.center().y - 24.0)),
+        &drag_events(
+            top_l.bpm_field.center(),
+            Point::new(
+                top_l.bpm_field.center().x,
+                top_l.bpm_field.center().y - 24.0,
+            ),
+        ),
     );
-    assert!(out_bpm.actions.iter().any(|a| matches!(a, V2Action::SetBpm { phase: ControlPhase::Begin, .. })));
-    assert!(out_bpm.actions.iter().any(|a| matches!(a, V2Action::SetBpm { phase: ControlPhase::End, .. })));
+    assert!(out_bpm.actions.iter().any(|a| matches!(
+        a,
+        V2Action::SetBpm {
+            phase: ControlPhase::Begin,
+            ..
+        }
+    )));
+    assert!(out_bpm.actions.iter().any(|a| matches!(
+        a,
+        V2Action::SetBpm {
+            phase: ControlPhase::End,
+            ..
+        }
+    )));
 
     let out_pos = wb.frame(
         1440,
         900,
         1.0,
         1.0 / 60.0,
-        &drag_events(top_l.pos_field.center(), Point::new(top_l.pos_field.center().x, top_l.pos_field.center().y - 18.0)),
+        &drag_events(
+            top_l.pos_field.center(),
+            Point::new(
+                top_l.pos_field.center().x,
+                top_l.pos_field.center().y - 18.0,
+            ),
+        ),
     );
-    assert!(out_pos.actions.iter().any(|a| matches!(a, V2Action::SetPlayheadTick(_))));
+    assert!(out_pos
+        .actions
+        .iter()
+        .any(|a| matches!(a, V2Action::SetPlayheadTick(_))));
 
     // Mixer Pan, FX Send, Fader drags + Pan dbl-click reset
     wb.workspace.bottom_tab = BottomTab::Mixer;
@@ -565,18 +655,43 @@ fn track_clip_mixer_and_window_controls_emit_all_actions() {
     .expect("bottom dock");
     let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
     let mx = dock_l.mixer.expect("mixer layout");
-    let st = mx.strips.iter().find(|s| s.fx_rect.is_some()).expect("strip with sends");
+    let st = mx
+        .strips
+        .iter()
+        .find(|s| s.fx_rect.is_some())
+        .expect("strip with sends");
     let out_pan = wb.frame(
         1440,
         900,
         1.0,
         1.0 / 60.0,
-        &drag_events(st.pan_rect.center(), Point::new(st.pan_rect.center().x, st.pan_rect.center().y - 24.0)),
+        &drag_events(
+            st.pan_rect.center(),
+            Point::new(st.pan_rect.center().x, st.pan_rect.center().y - 24.0),
+        ),
     );
-    assert!(out_pan.actions.iter().any(|a| matches!(a, V2Action::SetTrackPan { phase: ControlPhase::Begin, .. })));
-    assert!(out_pan.actions.iter().any(|a| matches!(a, V2Action::SetTrackPan { phase: ControlPhase::End, .. })));
+    assert!(out_pan.actions.iter().any(|a| matches!(
+        a,
+        V2Action::SetTrackPan {
+            phase: ControlPhase::Begin,
+            ..
+        }
+    )));
+    assert!(out_pan.actions.iter().any(|a| matches!(
+        a,
+        V2Action::SetTrackPan {
+            phase: ControlPhase::End,
+            ..
+        }
+    )));
 
-    let out_pan_rst = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &dbl_click_at(st.pan_rect.center()));
+    let out_pan_rst = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &dbl_click_at(st.pan_rect.center()),
+    );
     assert!(out_pan_rst.actions.contains(&V2Action::SetTrackPan {
         track_id: st.track_id,
         pan: 0.0,
@@ -589,10 +704,27 @@ fn track_clip_mixer_and_window_controls_emit_all_actions() {
         900,
         1.0,
         1.0 / 60.0,
-        &drag_events(fx_r.center(), Point::new(fx_r.center().x, fx_r.center().y - 24.0)),
+        &drag_events(
+            fx_r.center(),
+            Point::new(fx_r.center().x, fx_r.center().y - 24.0),
+        ),
     );
-    assert!(out_fx.actions.iter().any(|a| matches!(a, V2Action::SetSendGainDb { send_idx: 0, phase: ControlPhase::Begin, .. })));
-    assert!(out_fx.actions.iter().any(|a| matches!(a, V2Action::SetSendGainDb { send_idx: 0, phase: ControlPhase::End, .. })));
+    assert!(out_fx.actions.iter().any(|a| matches!(
+        a,
+        V2Action::SetSendGainDb {
+            send_idx: 0,
+            phase: ControlPhase::Begin,
+            ..
+        }
+    )));
+    assert!(out_fx.actions.iter().any(|a| matches!(
+        a,
+        V2Action::SetSendGainDb {
+            send_idx: 0,
+            phase: ControlPhase::End,
+            ..
+        }
+    )));
 }
 
 #[test]
@@ -601,30 +733,47 @@ fn piano_roll_notes_and_velocity_emit_actions() {
     wb.set_view_mode(ViewMode::Edit);
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
-    let center_r =
-        crate::shell::compute_shell_regions_for_vm(
-            Rect::new(0.0, 0.0, 1440.0, 900.0),
-            &wb.workspace,
-            &wb.vm,
-        )
-        .center;
+    let center_r = crate::shell::compute_shell_regions_for_vm(
+        Rect::new(0.0, 0.0, 1440.0, 900.0),
+        &wb.workspace,
+        &wb.vm,
+    )
+    .center;
     let pr_l = piano_roll::layout_piano_roll(center_r, &wb.vm);
 
     // Select Draw tool and click grid -> AddNote
-    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(pr_l.tool_rects[0].center()));
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &click_at(pr_l.tool_rects[0].center()),
+    );
     let add_pt = Point::new(pr_l.grid_rect.x + 20.0, pr_l.grid_rect.center().y);
     let out_add = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(add_pt));
-    assert!(out_add.actions.iter().any(|a| matches!(a, V2Action::AddNote { .. })));
+    assert!(out_add
+        .actions
+        .iter()
+        .any(|a| matches!(a, V2Action::AddNote { .. })));
 
     // Switch to Pointer and drag a note -> EditNote Begin/Update/End
-    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(pr_l.tool_rects[1].center()));
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &click_at(pr_l.tool_rects[1].center()),
+    );
     let &(nid, nr) = pr_l.note_rects.first().expect("note rect");
     let out_edit = wb.frame(
         1440,
         900,
         1.0,
         1.0 / 60.0,
-        &drag_events(nr.center(), Point::new(nr.center().x + 30.0, nr.center().y - 12.0)),
+        &drag_events(
+            nr.center(),
+            Point::new(nr.center().x + 30.0, nr.center().y - 12.0),
+        ),
     );
     assert!(out_edit.actions.iter().any(|a| matches!(a, V2Action::EditNote { note_id, phase: ControlPhase::Begin, .. } if *note_id == nid)));
     assert!(out_edit.actions.iter().any(|a| matches!(a, V2Action::EditNote { note_id, phase: ControlPhase::End, .. } if *note_id == nid)));
@@ -643,7 +792,13 @@ fn piano_roll_notes_and_velocity_emit_actions() {
 
     // Key::Delete on selected note -> RemoveNote
     let sel_id = wb.vm.midi_notes.iter().find(|n| n.selected).unwrap().id;
-    let out_del = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(Key::Delete, Modifiers::default()));
+    let out_del = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &key_ev(Key::Delete, Modifiers::default()),
+    );
     assert!(out_del.actions.contains(&V2Action::RemoveNote {
         clip_id: wb.vm.selected_clip_id,
         note_id: sel_id,
@@ -688,14 +843,28 @@ fn device_rack_and_browser_search_emit_actions() {
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
     // AddDevice popover -> pick purloom.reverb
-    let insp_r = Rect::new(8.0, TOPBAR_H + 8.0, wb.workspace.left_width, 900.0 - TOPBAR_H - FOOTER_H - 16.0);
+    let insp_r = Rect::new(
+        8.0,
+        TOPBAR_H + 8.0,
+        wb.workspace.left_width,
+        900.0 - TOPBAR_H - FOOTER_H - 16.0,
+    );
     let insp_l = inspector::layout_inspector(insp_r, &wb.vm);
-    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(insp_l.add_device.center()));
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &click_at(insp_l.add_device.center()),
+    );
     let rev_idx = ADD_DEVICE_MENU_ITEMS
         .iter()
         .position(|&(_, k)| k == "purloom.reverb")
         .unwrap();
-    let rev_pt = Point::new(insp_l.add_device.right() + 40.0, insp_l.add_device.y + 6.0 + rev_idx as f32 * 26.0 + 13.0);
+    let rev_pt = Point::new(
+        insp_l.add_device.right() + 40.0,
+        insp_l.add_device.y + 6.0 + rev_idx as f32 * 26.0 + 13.0,
+    );
     let out_add_dev = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(rev_pt));
     assert!(out_add_dev.actions.contains(&V2Action::AddDevice {
         track_id: wb.vm.selected_track_id,
@@ -713,18 +882,46 @@ fn device_rack_and_browser_search_emit_actions() {
     );
     let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
     let card2 = dock_l.cards.iter().find(|c| c.device_id == 2).unwrap();
-    let out_peek = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &dbl_click_at(Point::new(card2.rect.center().x, card2.rect.y + 12.0)));
+    let out_peek = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &dbl_click_at(Point::new(card2.rect.center().x, card2.rect.y + 12.0)),
+    );
     assert!(out_peek.actions.contains(&V2Action::OpenDevicePeek(2)));
-    assert!(wb.workspace.peeks.iter().any(|p| p.target == PeekTarget::Device(2)));
-    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(Key::Escape, Modifiers::default()));
+    assert!(wb
+        .workspace
+        .peeks
+        .iter()
+        .any(|p| p.target == PeekTarget::Device(2)));
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &key_ev(Key::Escape, Modifiers::default()),
+    );
 
     // Non-1 PolySynth wave button & TiltEq mode button
     let poly42 = dock_l.cards.iter().find(|c| c.device_id == 42).unwrap();
-    let out_wave = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(poly42.mode_rects[1].1.center()));
+    let out_wave = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &click_at(poly42.mode_rects[1].1.center()),
+    );
     assert!(out_wave.actions.iter().any(|a| matches!(a, V2Action::SetDeviceParam { device_id: 42, param_key, .. } if param_key == "waveform")));
 
     let tilt = dock_l.cards.iter().find(|c| c.device_id == 4).unwrap();
-    let out_tilt = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(tilt.mode_rects[1].1.center()));
+    let out_tilt = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &click_at(tilt.mode_rects[1].1.center()),
+    );
     assert!(out_tilt.actions.iter().any(|a| matches!(a, V2Action::SetDeviceParam { device_id: 4, param_key, .. } if param_key == "tilt_mode")));
 
     // Wheel scroll on knob
@@ -751,18 +948,46 @@ fn device_rack_and_browser_search_emit_actions() {
     .right
     .expect("right sidebar");
     let side_l = sidebar::layout_sidebar(side_r, &wb.vm);
-    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(side_l.search_rect.center()));
-    for k in [Key::Char('r'), Key::Char('e'), Key::Char('v'), Key::Space, Key::Char('1')] {
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &click_at(side_l.search_rect.center()),
+    );
+    for k in [
+        Key::Char('r'),
+        Key::Char('e'),
+        Key::Char('v'),
+        Key::Space,
+        Key::Char('1'),
+    ] {
         let o = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(k, Modifiers::default()));
         assert!(!o.actions.contains(&V2Action::TogglePlay));
-        assert!(!o.actions.contains(&V2Action::SetViewMode(ViewMode::Arrange)));
+        assert!(!o
+            .actions
+            .contains(&V2Action::SetViewMode(ViewMode::Arrange)));
     }
     assert_eq!(wb.vm.browser_query, "rev 1");
-    let o_bs = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(Key::Delete, Modifiers::default()));
+    let o_bs = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &key_ev(Key::Delete, Modifiers::default()),
+    );
     assert_eq!(wb.vm.browser_query, "rev ");
-    assert!(o_bs.actions.contains(&V2Action::SetBrowserQuery("rev ".into())));
+    assert!(o_bs
+        .actions
+        .contains(&V2Action::SetBrowserQuery("rev ".into())));
     // Filter for "Reverb"
-    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(Key::Delete, Modifiers::default()));
+    let _ = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &key_ev(Key::Delete, Modifiers::default()),
+    );
     assert_eq!(filtered_browser_items(&wb.vm).len(), 1);
 
     // Search clear button
@@ -770,17 +995,29 @@ fn device_rack_and_browser_search_emit_actions() {
     let clear_pt = side_l2.search_clear.expect("search clear").center();
     let o_clr = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(clear_pt));
     assert_eq!(wb.vm.browser_query, "");
-    assert!(o_clr.actions.contains(&V2Action::SetBrowserQuery(String::new())));
+    assert!(o_clr
+        .actions
+        .contains(&V2Action::SetBrowserQuery(String::new())));
 
     // Category click
-    let o_cat = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(side_l.cat_rects[2].center()));
-    assert!(o_cat.actions.contains(&V2Action::SetBrowserCategory(BrowserCategory::Samples)));
+    let o_cat = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &click_at(side_l.cat_rects[2].center()),
+    );
+    assert!(o_cat
+        .actions
+        .contains(&V2Action::SetBrowserCategory(BrowserCategory::Samples)));
 
     // Item double-click -> TriggerBrowserItem
     let side_l3 = sidebar::layout_sidebar(side_r, &wb.vm);
     let &(item_id, item_r) = side_l3.item_rects.first().unwrap();
     let o_trig = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &dbl_click_at(item_r.center()));
-    assert!(o_trig.actions.contains(&V2Action::TriggerBrowserItem(item_id)));
+    assert!(o_trig
+        .actions
+        .contains(&V2Action::TriggerBrowserItem(item_id)));
     let _ = PPQ;
 }
 
@@ -839,7 +1076,11 @@ fn device_dock_eight_generic_devices_never_overflow_at_1280() {
     let mut vm = StudioViewModel::empty(Some("Eight Devices"));
     for d in 0..8_u64 {
         let param_count = (d as usize) + 1; // 1..=8 (and test 9..=10 on last two below)
-        let actual_count = if d >= 6 { (d as usize) + 3 } else { param_count }; // 1..=6, 9, 10
+        let actual_count = if d >= 6 {
+            (d as usize) + 3
+        } else {
+            param_count
+        }; // 1..=6, 9, 10
         let params = (0..actual_count)
             .map(|p| DeviceParamVm {
                 id: (d + 16) * 1024 + p as u64,
@@ -886,7 +1127,12 @@ fn device_dock_eight_generic_devices_never_overflow_at_1280() {
         let left_w = wb.workspace.left_width.min(1280.0 * 0.28);
         let right_w = wb.workspace.right_width.min(1280.0 * 0.28);
         let mid_w = 1280.0 - 16.0 - 16.0 - left_w - right_w;
-        let dock_r = Rect::new(8.0 + left_w + 8.0, 720.0 - FOOTER_H - 8.0 - bottom_h, mid_w, bottom_h);
+        let dock_r = Rect::new(
+            8.0 + left_w + 8.0,
+            720.0 - FOOTER_H - 8.0 - bottom_h,
+            mid_w,
+            bottom_h,
+        );
         let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
         assert_eq!(dock_l.cards.len(), 8);
 
@@ -973,7 +1219,13 @@ fn set_view_mode_clears_add_track_popover_and_arranger_toolbar_disjoint_at_1280(
     }
 
     // Open AddTrackMenu -> set_view_mode(Edit) -> return to Arrange -> popover must stay cleared
-    let _ = wb.frame(1280, 720, 1.0, 1.0 / 60.0, &click_at(arr_l.add_track.center()));
+    let _ = wb.frame(
+        1280,
+        720,
+        1.0,
+        1.0 / 60.0,
+        &click_at(arr_l.add_track.center()),
+    );
     assert_eq!(wb.popover, ActivePopover::AddTrackMenu);
     wb.set_view_mode(ViewMode::Edit);
     assert_eq!(wb.popover, ActivePopover::None);
@@ -1062,7 +1314,12 @@ fn parallel_rack_narrow_chains_5_6_8_never_panic_or_overflow_at_1280() {
             let left_w = wb.workspace.left_width.min(w as f32 * 0.28);
             let right_w = wb.workspace.right_width.min(w as f32 * 0.28);
             let mid_w = w as f32 - 16.0 - 16.0 - left_w - right_w;
-            let dock_r = Rect::new(8.0 + left_w + 8.0, h as f32 - FOOTER_H - 8.0 - bottom_h, mid_w, bottom_h);
+            let dock_r = Rect::new(
+                8.0 + left_w + 8.0,
+                h as f32 - FOOTER_H - 8.0 - bottom_h,
+                mid_w,
+                bottom_h,
+            );
             let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
             assert_eq!(dock_l.cards.len(), dev_count);
 
@@ -1151,13 +1408,12 @@ fn stale_drag_not_replayed_after_click_delete_and_empty_grid_drag() {
     wb.set_view_mode(ViewMode::Edit);
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
 
-    let center_r =
-        crate::shell::compute_shell_regions_for_vm(
-            Rect::new(0.0, 0.0, 1440.0, 900.0),
-            &wb.workspace,
-            &wb.vm,
-        )
-        .center;
+    let center_r = crate::shell::compute_shell_regions_for_vm(
+        Rect::new(0.0, 0.0, 1440.0, 900.0),
+        &wb.workspace,
+        &wb.vm,
+    )
+    .center;
     let pr_l = piano_roll::layout_piano_roll(center_r, &wb.vm);
     let r101 = pr_l
         .note_rects
@@ -1169,14 +1425,23 @@ fn stale_drag_not_replayed_after_click_delete_and_empty_grid_drag() {
     // 1. Click note 101 (Press sets drag, PointerUp emits Click without DragStart/DragEnd)
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(r101.center()));
     // 2. Delete note 101
-    let out_del = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(Key::Delete, Modifiers::default()));
+    let out_del = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &key_ev(Key::Delete, Modifiers::default()),
+    );
     assert!(out_del.actions.contains(&V2Action::RemoveNote {
         clip_id: 55,
         note_id: 101,
     }));
 
     // 3. Drag on empty area of ID_PR_GRID in Pointer mode
-    let empty_pt = Point::new(pr_l.grid_rect.x + pr_l.grid_rect.width * 0.75, pr_l.grid_rect.center().y);
+    let empty_pt = Point::new(
+        pr_l.grid_rect.x + pr_l.grid_rect.width * 0.75,
+        pr_l.grid_rect.center().y,
+    );
     let out_drag = wb.frame(
         1440,
         900,
@@ -1257,7 +1522,9 @@ fn theme_cycles_all_four_loads_external_aluminum_json_and_engine_gear_opens_popo
     for _ in 0..4 {
         let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(preset_pt));
         visited.push(wb.workspace.theme);
-        assert!(out.actions.contains(&V2Action::SetTheme(wb.workspace.theme)));
+        assert!(out
+            .actions
+            .contains(&V2Action::SetTheme(wb.workspace.theme)));
     }
     assert_eq!(
         visited,
@@ -1305,8 +1572,10 @@ fn theme_cycles_all_four_loads_external_aluminum_json_and_engine_gear_opens_popo
         "../../purloom-app/tests/fixtures/themes/anodized_aluminum.json"
     ))
     .expect("load anodized_aluminum.json");
-    wb.workspace
-        .update(WorkspaceMsg::SetCustomPalette(Some(("Aluminum".into(), alu_pal))));
+    wb.workspace.update(WorkspaceMsg::SetCustomPalette(Some((
+        "Aluminum".into(),
+        alu_pal,
+    ))));
     let out_alu = wb.frame(1440, 900, 1.0, 0.02, &[]);
     assert_eq!(out_alu.frame.base.background(), alu_pal.desk);
     assert_eq!(wb.workspace.active_theme_name(), "Aluminum");
@@ -1321,7 +1590,10 @@ fn theme_cycles_all_four_loads_external_aluminum_json_and_engine_gear_opens_popo
     wb.workspace.reduced_motion = true;
     wb.set_theme(ThemeId::Night);
     let instant = wb.frame(1440, 900, 1.0, 0.016, &[]);
-    assert_eq!(instant.frame.base.background(), ThemeId::Night.palette().desk);
+    assert_eq!(
+        instant.frame.base.background(),
+        ThemeId::Night.palette().desk
+    );
     assert!(!instant.wants_redraw);
 
     // ID_ENGINE_GEAR opens Audio/Engine popover without changing theme.
@@ -1342,7 +1614,9 @@ fn theme_cycles_all_four_loads_external_aluminum_json_and_engine_gear_opens_popo
         .rect
         .center();
     let out_sr = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(sr_pt));
-    assert!(out_sr.actions.contains(&V2Action::SetAudioSampleRate(96_000)));
+    assert!(out_sr
+        .actions
+        .contains(&V2Action::SetAudioSampleRate(96_000)));
     assert_eq!(wb.popover, ActivePopover::None);
 }
 
@@ -1489,10 +1763,13 @@ fn escape_drag_cancel_reverts_value_without_control_phase_end() {
     assert!((wb.vm.devices[1].params[0].value - orig_val).abs() < 1e-6);
     assert_eq!(wb.vm.devices[1].params[0].readout, orig_readout);
     assert!(
-        !out_cancel
-            .actions
-            .iter()
-            .any(|a| matches!(a, V2Action::SetDeviceParam { phase: ControlPhase::End, .. })),
+        !out_cancel.actions.iter().any(|a| matches!(
+            a,
+            V2Action::SetDeviceParam {
+                phase: ControlPhase::End,
+                ..
+            }
+        )),
         "Esc cancel must NOT emit ControlPhase::End: {:?}",
         out_cancel.actions
     );
@@ -1539,10 +1816,13 @@ fn escape_drag_cancel_reverts_value_without_control_phase_end() {
     );
     assert!((wb.vm.clips[0].start_tick - orig_tick).abs() < 1e-6);
     assert!(
-        !out_clip
-            .actions
-            .iter()
-            .any(|a| matches!(a, V2Action::MoveClip { phase: ControlPhase::End, .. })),
+        !out_clip.actions.iter().any(|a| matches!(
+            a,
+            V2Action::MoveClip {
+                phase: ControlPhase::End,
+                ..
+            }
+        )),
         "Esc clip cancel must NOT emit ControlPhase::End"
     );
 
@@ -1581,10 +1861,13 @@ fn escape_drag_cancel_reverts_value_without_control_phase_end() {
     );
     assert!((wb.vm.tracks[0].gain_db - orig_db).abs() < 1e-5);
     assert!(
-        !out_fader
-            .actions
-            .iter()
-            .any(|a| matches!(a, V2Action::SetTrackGainDb { phase: ControlPhase::End, .. })),
+        !out_fader.actions.iter().any(|a| matches!(
+            a,
+            V2Action::SetTrackGainDb {
+                phase: ControlPhase::End,
+                ..
+            }
+        )),
         "Esc fader cancel must NOT emit ControlPhase::End"
     );
 }
@@ -1616,7 +1899,10 @@ fn hover_hint_sets_on_hover_enter_and_clears_on_hover_leave_and_drag_end() {
         .hover_hint
         .as_deref()
         .expect("hover_hint must populate on HoverEnter");
-    assert!(hint.contains("Cutoff") && hint.contains("Shift"), "unexpected hint: {hint}");
+    assert!(
+        hint.contains("Cutoff") && hint.contains("Shift"),
+        "unexpected hint: {hint}"
+    );
 
     // PointerLeave clears hover_hint cleanly.
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[InputEvent::PointerLeave]);
@@ -1815,20 +2101,38 @@ fn wave1_desk_gutter_explicit_popovers_and_transient_command_bar() {
     assert!((bottom.bottom() - (1080.0 - 28.0 - 8.0)).abs() < 0.01);
 
     // 2. Explicit Inspector Quantize popover (no blind cycling)
-    let q_r = wb.hits.get(inspector::ID_INSP_QUANTIZE).expect("quantize hit").rect;
+    let q_r = wb
+        .hits
+        .get(inspector::ID_INSP_QUANTIZE)
+        .expect("quantize hit")
+        .rect;
     let _ = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &click_at(q_r.center()));
     assert_eq!(wb.popover, ActivePopover::QuantizeMenu);
-    let item1 = wb.hits.get(ID_MENU_ITEM_BASE.child(1)).expect("1/8 item").rect;
+    let item1 = wb
+        .hits
+        .get(ID_MENU_ITEM_BASE.child(1))
+        .expect("1/8 item")
+        .rect;
     let out_q = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &click_at(item1.center()));
     assert_eq!(wb.popover, ActivePopover::None);
     assert_eq!(wb.vm.snap_label, "1/8");
-    assert!(out_q.actions.contains(&V2Action::SetSnapDivision("1/8".into())));
+    assert!(out_q
+        .actions
+        .contains(&V2Action::SetSnapDivision("1/8".into())));
 
     // 3. Explicit Topbar AutoMode popover
-    let am_r = wb.hits.get(topbar::ID_AUTO_MODE).expect("auto_mode hit").rect;
+    let am_r = wb
+        .hits
+        .get(topbar::ID_AUTO_MODE)
+        .expect("auto_mode hit")
+        .rect;
     let _ = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &click_at(am_r.center()));
     assert_eq!(wb.popover, ActivePopover::TopBarAutoModeMenu);
-    let latch_r = wb.hits.get(ID_MENU_ITEM_BASE.child(2)).expect("Latch item").rect;
+    let latch_r = wb
+        .hits
+        .get(ID_MENU_ITEM_BASE.child(2))
+        .expect("Latch item")
+        .rect;
     let out_am = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &click_at(latch_r.center()));
     assert_eq!(wb.popover, ActivePopover::None);
     assert!(out_am
@@ -1855,7 +2159,13 @@ fn wave1_desk_gutter_explicit_popovers_and_transient_command_bar() {
         .actions
         .iter()
         .any(|a| matches!(a, V2Action::RunAssistantPrompt(_))));
-    let _ = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &key_ev(Key::Escape, Modifiers::default()));
+    let _ = wb.frame(
+        1920,
+        1080,
+        1.0,
+        1.0 / 60.0,
+        &key_ev(Key::Escape, Modifiers::default()),
+    );
     assert!(!wb.command_bar_open);
 
     let _ = wb.frame(
@@ -1866,7 +2176,13 @@ fn wave1_desk_gutter_explicit_popovers_and_transient_command_bar() {
         &key_ev(Key::F1, Modifiers::default()),
     );
     assert!(wb.command_bar_open);
-    let _ = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &click_at(Point::new(12.0, 12.0)));
+    let _ = wb.frame(
+        1920,
+        1080,
+        1.0,
+        1.0 / 60.0,
+        &click_at(Point::new(12.0, 12.0)),
+    );
     assert!(!wb.command_bar_open);
 }
 
@@ -1876,7 +2192,9 @@ fn command_bar_multiline_response_resizes_and_clips_inside_response_rect() {
     wb.workspace.reduced_motion = true;
     wb.command_bar_open = true;
     wb.vm.assistant_response = (1..=8)
-        .map(|i| format!("Line {i}: 混音动态与频率检查结果，主总线峰值 -1.2 dBTP，响度 -14.0 LUFS。"))
+        .map(|i| {
+            format!("Line {i}: 混音动态与频率检查结果，主总线峰值 -1.2 dBTP，响度 -14.0 LUFS。")
+        })
         .collect::<Vec<_>>()
         .join("\n");
 
@@ -1930,7 +2248,10 @@ fn command_bar_multiline_response_resizes_and_clips_inside_response_rect() {
             _ => {}
         }
     }
-    assert!(saw_resp_clip && push_clip_count >= 1, "response_rect must be wrapped in PushClip(rr)");
+    assert!(
+        saw_resp_clip && push_clip_count >= 1,
+        "response_rect must be wrapped in PushClip(rr)"
+    );
 }
 
 #[test]
@@ -1942,7 +2263,11 @@ fn topbar_and_inspector_auto_mode_sync_without_clobbering_auto_source_or_truncat
     let orig_sources: Vec<String> = wb.vm.tracks.iter().map(|t| t.auto_source.clone()).collect();
 
     // Open TopBarAutoModeMenu and check no CJK subtitle is truncated
-    let am_r = wb.hits.get(topbar::ID_AUTO_MODE).expect("auto_mode hit").rect;
+    let am_r = wb
+        .hits
+        .get(topbar::ID_AUTO_MODE)
+        .expect("auto_mode hit")
+        .rect;
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(am_r.center()));
     assert_eq!(wb.popover, ActivePopover::TopBarAutoModeMenu);
     let top_l = topbar::layout_topbar(Rect::new(0.0, 0.0, 1440.0, TOPBAR_H));
@@ -1963,11 +2288,19 @@ fn topbar_and_inspector_auto_mode_sync_without_clobbering_auto_source_or_truncat
         let sub_w = wb.text.measure(sub, &type_scale::CAPTION_10).0.ceil() + 8.0;
         let text_w = (avail - sub_w.min(avail * 0.65)).max(avail * 0.32);
         let lbl_shaped = wb.text.shape_line(lbl, &type_scale::LABEL_12, Some(text_w));
-        assert!(!lbl_shaped.truncated, "TopBarAutoModeMenu label '{lbl}' truncated");
-        let sub_shaped = wb
-            .text
-            .shape_line(sub, &type_scale::CAPTION_10, Some((avail - text_w).max(0.0)));
-        assert!(!sub_shaped.truncated, "TopBarAutoModeMenu subtitle '{sub}' truncated");
+        assert!(
+            !lbl_shaped.truncated,
+            "TopBarAutoModeMenu label '{lbl}' truncated"
+        );
+        let sub_shaped = wb.text.shape_line(
+            sub,
+            &type_scale::CAPTION_10,
+            Some((avail - text_w).max(0.0)),
+        );
+        assert!(
+            !sub_shaped.truncated,
+            "TopBarAutoModeMenu subtitle '{sub}' truncated"
+        );
     }
 
     // Hover hint for topbar.auto_mode reflects menu interaction
@@ -1986,36 +2319,67 @@ fn topbar_and_inspector_auto_mode_sync_without_clobbering_auto_source_or_truncat
         .hover_hint
         .as_deref()
         .expect("auto_mode hover hint");
-    assert!(hint.contains("Click Open Menu"), "expected menu hint, got {hint}");
+    assert!(
+        hint.contains("Click Open Menu"),
+        "expected menu hint, got {hint}"
+    );
 
     // Selecting Latch does NOT overwrite tr.auto_source
-    let latch_r = wb.hits.get(ID_MENU_ITEM_BASE.child(2)).expect("Latch item").rect;
+    let latch_r = wb
+        .hits
+        .get(ID_MENU_ITEM_BASE.child(2))
+        .expect("Latch item")
+        .rect;
     let out_latch = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(latch_r.center()));
     assert!(out_latch
         .actions
         .contains(&V2Action::SetAutoWriteMode(topbar::TopBarAutoMode::Latch)));
     let after_sources: Vec<String> = wb.vm.tracks.iter().map(|t| t.auto_source.clone()).collect();
-    assert_eq!(after_sources, orig_sources, "TopBarAutoModeMenu must not clobber track auto_source");
-    assert_eq!(topbar::TopBarAutoMode::from_vm(&wb.vm), topbar::TopBarAutoMode::Latch);
+    assert_eq!(
+        after_sources, orig_sources,
+        "TopBarAutoModeMenu must not clobber track auto_source"
+    );
+    assert_eq!(
+        topbar::TopBarAutoMode::from_vm(&wb.vm),
+        topbar::TopBarAutoMode::Latch
+    );
 
     // Inspector AutoModeMenu "只读" syncs SetAutoWriteMode(Read), "锁存" when Read syncs SetAutoWriteMode(Touch)
-    let insp_am = wb.hits.get(inspector::ID_INSP_AUTO_MODE).expect("insp auto_mode").rect;
+    let insp_am = wb
+        .hits
+        .get(inspector::ID_INSP_AUTO_MODE)
+        .expect("insp auto_mode")
+        .rect;
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(insp_am.center()));
     assert_eq!(wb.popover, ActivePopover::AutoModeMenu);
-    let read_r = wb.hits.get(ID_MENU_ITEM_BASE.child(0)).expect("Read only item").rect;
+    let read_r = wb
+        .hits
+        .get(ID_MENU_ITEM_BASE.child(0))
+        .expect("Read only item")
+        .rect;
     let out_read = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(read_r.center()));
     assert!(out_read
         .actions
         .contains(&V2Action::SetAutoWriteMode(topbar::TopBarAutoMode::Read)));
-    assert_eq!(topbar::TopBarAutoMode::from_vm(&wb.vm), topbar::TopBarAutoMode::Read);
+    assert_eq!(
+        topbar::TopBarAutoMode::from_vm(&wb.vm),
+        topbar::TopBarAutoMode::Read
+    );
 
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(insp_am.center()));
-    let arm_r = wb.hits.get(ID_MENU_ITEM_BASE.child(1)).expect("Write armed item").rect;
+    let arm_r = wb
+        .hits
+        .get(ID_MENU_ITEM_BASE.child(1))
+        .expect("Write armed item")
+        .rect;
     let out_arm = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(arm_r.center()));
     assert!(out_arm
         .actions
         .contains(&V2Action::SetAutoWriteMode(topbar::TopBarAutoMode::Touch)));
-    assert_eq!(topbar::TopBarAutoMode::from_vm(&wb.vm), topbar::TopBarAutoMode::Touch);
+    assert_eq!(
+        topbar::TopBarAutoMode::from_vm(&wb.vm),
+        topbar::TopBarAutoMode::Touch
+    );
 }
 
 #[test]
