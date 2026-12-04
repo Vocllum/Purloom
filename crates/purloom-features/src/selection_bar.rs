@@ -368,9 +368,9 @@ pub fn paint_selection_bar(
             continue;
         }
         let icon_ideal = pill_ideal_width(ctx.text, Some(b.label), true, b.rect.height);
-        let text_ideal = pill_ideal_width(ctx.text, Some(b.label), false, b.rect.height);
-        let show_lbl =
-            (b.rect.width + 0.5 >= text_ideal || b.rect.width >= 30.0).then_some(b.label);
+        let (label_w, _) = ctx.text.measure(b.label, &type_scale::LABEL_12);
+        let label_pad = 6.0_f32.min(b.rect.width * 0.15);
+        let show_lbl = (b.rect.width - label_pad * 2.0 >= label_w + 1.0).then_some(b.label);
         let show_icon = (b.rect.width + 0.5 >= icon_ideal || show_lbl.is_none()).then_some(b.icon);
         let variant = if b.id == ID_DEL_CLIP {
             PillVariant::Tinted(Color::rgb(0xC8, 0x43, 0x35))
