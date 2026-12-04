@@ -15,6 +15,8 @@ mod live {
     use crate::fixtures::{support::Directory, verify_sha256};
     use crate::{session, sha256};
 
+    use super::*;
+
     static INPUT_CALLS: AtomicUsize = AtomicUsize::new(0);
     static PREVIEW_READS: AtomicUsize = AtomicUsize::new(0);
 
