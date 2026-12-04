@@ -44,8 +44,8 @@ pub const ID_DEV_WRAP_CONTAINER_BASE: WidgetId = WidgetId::named("dock.dev.wrap_
 pub const ID_CONTAINER_CELL_BASE: WidgetId = WidgetId::named("dock.container.cell");
 pub const ID_CONTAINER_ADD_STAGE_BASE: WidgetId = WidgetId::named("dock.container.add_stage");
 pub const ID_CONTAINER_ADD_LAYER_BASE: WidgetId = WidgetId::named("dock.container.add_layer");
-pub const ID_DOCK_BEAM_TOGGLE: WidgetId = WidgetId::named("dock.beam_toggle");
-pub const ID_DOCK_ADD_PARALLEL_BEAM: WidgetId = WidgetId::named("dock.beam.add_parallel");
+pub const ID_DOCK_LANES_TOGGLE: WidgetId = WidgetId::named("dock.lanes_toggle");
+pub const ID_DOCK_ADD_PARALLEL_LANE: WidgetId = WidgetId::named("dock.lanes.add_parallel");
 pub const ID_MOD_DOCK_TOGGLE: WidgetId = WidgetId::named("dock.mod.header_toggle");
 
 pub const GRID_CELL_W: f32 = 108.0;
@@ -571,12 +571,12 @@ pub struct DockLayout {
     pub header: Rect,
     pub tab_bar: Rect,
     pub tab_rects: [Rect; 3],
-    pub beam_toggle_btn: Rect,
+    pub lanes_toggle_btn: Rect,
     pub mod_header_btn: Rect,
     pub collapsed_add_btn: Rect,
     pub body: Rect,
-    pub parallel_beam_lane: Option<Rect>,
-    pub parallel_beam_add_btn: Rect,
+    pub parallel_lane: Option<Rect>,
+    pub parallel_add_btn: Rect,
     pub cards: Vec<DeviceCardLayout>,
     pub chain_insert_slots: Vec<(usize, Rect)>,
     pub modular_graph: Option<crate::modular_graph::ModularGraphLayout>,
@@ -933,7 +933,7 @@ pub fn layout_dock_with_state(
     } else {
         Rect::ZERO
     };
-    let beam_toggle_btn = if header.width >= 500.0 {
+    let lanes_toggle_btn = if header.width >= 500.0 {
         let right_x = if !mod_header_btn.is_empty() {
             mod_header_btn.x - 6.0
         } else {
@@ -1464,7 +1464,7 @@ pub fn layout_dock_with_state(
     }
 
     let has_container_card = vm.devices.iter().any(|d| d.container.is_some());
-    let (parallel_beam_lane, parallel_beam_add_btn) =
+    let (parallel_lane, parallel_add_btn) =
         if multi_lane && !has_container_card && body.width >= 240.0 {
             let lane2_y = body.y + lane1_h + 10.0;
             let lane2_h = (body.bottom() - lane2_y).max(60.0);
@@ -1480,12 +1480,12 @@ pub fn layout_dock_with_state(
         header,
         tab_bar,
         tab_rects,
-        beam_toggle_btn,
+        lanes_toggle_btn,
         mod_header_btn,
         collapsed_add_btn: Rect::ZERO,
         body,
-        parallel_beam_lane,
-        parallel_beam_add_btn,
+        parallel_lane,
+        parallel_add_btn,
         cards: cards_out,
         chain_insert_slots,
         modular_graph: None,
@@ -1522,9 +1522,9 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                 .cursor(CursorIcon::Pointer),
         );
     }
-    if !layout.beam_toggle_btn.is_empty() {
+    if !layout.lanes_toggle_btn.is_empty() {
         hits.add(
-            HitRegion::new(ID_DOCK_BEAM_TOGGLE, layout.beam_toggle_btn, Sense::CLICK)
+            HitRegion::new(ID_DOCK_LANES_TOGGLE, layout.lanes_toggle_btn, Sense::CLICK)
                 .layer(ZLayer::Base)
                 .cursor(CursorIcon::Pointer),
         );
@@ -1536,11 +1536,11 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                 .cursor(CursorIcon::Pointer),
         );
     }
-    if !layout.parallel_beam_add_btn.is_empty() {
+    if !layout.parallel_add_btn.is_empty() {
         hits.add(
             HitRegion::new(
-                ID_DOCK_ADD_PARALLEL_BEAM,
-                layout.parallel_beam_add_btn,
+                ID_DOCK_ADD_PARALLEL_LANE,
+                layout.parallel_add_btn,
                 Sense::CLICK,
             )
             .layer(ZLayer::Base)
@@ -2133,24 +2133,24 @@ pub fn paint_dock_full(
             pal.muted,
             ctx.cmds,
         );
-        if !layout.beam_toggle_btn.is_empty() {
+        if !layout.lanes_toggle_btn.is_empty() {
             let multi_active = layout.body.height >= MULTI_LANE_BODY_MIN_H;
-            let beam_lbl = if multi_active {
+            let lanes_lbl = if multi_active {
                 "⇕ 2× 并行流"
             } else {
                 "⇕ 展开并行"
             };
             draw_pill_button(
                 ctx,
-                layout.beam_toggle_btn,
-                Some(beam_lbl),
+                layout.lanes_toggle_btn,
+                Some(lanes_lbl),
                 None,
                 if multi_active {
                     PillVariant::Tinted(track_color)
                 } else {
                     PillVariant::Ghost
                 },
-                WidgetState::from_input(ID_DOCK_BEAM_TOGGLE, input).active(multi_active),
+                WidgetState::from_input(ID_DOCK_LANES_TOGGLE, input).active(multi_active),
             );
         }
         if !layout.mod_header_btn.is_empty() {
@@ -2409,7 +2409,7 @@ fn paint_grid_rack_chassis(
         }
     }
 
-    let Some(lane2_r) = layout.parallel_beam_lane else {
+    let Some(lane2_r) = layout.parallel_lane else {
         return;
     };
 
@@ -2486,7 +2486,7 @@ fn paint_grid_rack_chassis(
     });
 
     let badge_r = Rect::new(lane2_r.x + 16.0, lane2_cy - 10.0, 40.0, 20.0);
-    if badge_r.right() + 4.0 <= layout.parallel_beam_add_btn.x {
+    if badge_r.right() + 4.0 <= layout.parallel_add_btn.x {
         ctx.cmds.push(Command::RoundedRect {
             rect: badge_r,
             radii: [radius::CHIP; 4],
@@ -2504,31 +2504,31 @@ fn paint_grid_rack_chassis(
         );
     }
 
-    if !layout.parallel_beam_add_btn.is_empty() {
-        let lbl = if layout.parallel_beam_add_btn.width >= 196.0 {
+    if !layout.parallel_add_btn.is_empty() {
+        let lbl = if layout.parallel_add_btn.width >= 196.0 {
             "并行插入模块 · 建立并行流"
         } else {
             "并行插入模块"
         };
         draw_pill_button(
             ctx,
-            layout.parallel_beam_add_btn,
+            layout.parallel_add_btn,
             Some(lbl),
             Some(Icon::Plus),
             PillVariant::Tinted(track_color),
-            WidgetState::from_input(ID_DOCK_ADD_PARALLEL_BEAM, input),
+            WidgetState::from_input(ID_DOCK_ADD_PARALLEL_LANE, input),
         );
 
-        let beam_x0 = layout.parallel_beam_add_btn.right() + 8.0;
-        if sum_x > beam_x0 + 6.0 {
+        let lane_x0 = layout.parallel_add_btn.right() + 8.0;
+        if sum_x > lane_x0 + 6.0 {
             ctx.cmds.push(Command::Line {
-                from: Point::new(beam_x0, lane2_cy),
+                from: Point::new(lane_x0, lane2_cy),
                 to: Point::new(sum_x, lane2_cy),
                 width: 1.5,
                 color: track_color.with_alpha(0.32),
             });
         }
-        let hint_x = layout.parallel_beam_add_btn.right() + 16.0;
+        let hint_x = layout.parallel_add_btn.right() + 16.0;
         let hint_w = sum_x - 14.0 - hint_x;
         if hint_w >= 210.0 && lane2_r.height >= 64.0 {
             let hint_r = Rect::new(hint_x, lane2_cy - 20.0, hint_w, 16.0);

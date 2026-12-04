@@ -266,7 +266,7 @@ impl V2Workbench {
         } else if id == device_dock::ID_TAB_DEVICES {
             self.workspace
                 .update(WorkspaceMsg::SetBottomTab(BottomTab::Devices));
-        } else if id == device_dock::ID_DOCK_BEAM_TOGGLE {
+        } else if id == device_dock::ID_DOCK_LANES_TOGGLE {
             self.workspace.bottom_open = true;
             self.workspace.bottom_tab = BottomTab::Devices;
             let next_h = if self.workspace.bottom_height >= 352.0 {
@@ -275,7 +275,7 @@ impl V2Workbench {
                 412.0
             };
             self.workspace.update(WorkspaceMsg::ResizeBottom(next_h));
-        } else if id == device_dock::ID_DOCK_ADD_PARALLEL_BEAM {
+        } else if id == device_dock::ID_DOCK_ADD_PARALLEL_LANE {
             let tid = self.vm.selected_track_id;
             if let Some(cont_dev) = self.vm.devices.iter().find(|d| d.container.is_some()) {
                 actions.push(V2Action::AddContainerParallelLayer {
