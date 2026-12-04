@@ -553,7 +553,7 @@ impl ThemeCraft {
         self.desk_commands_with_image(rect, p, time, mode, grain, None)
     }
 
-    /// Desk underlay honoring [`AmbientMode`] and an optional FL-style custom image backdrop.
+    /// Desk underlay honoring [`AmbientMode`] and an optional custom image backdrop.
     pub fn desk_commands_with_image(
         &self,
         rect: Rect,

@@ -360,7 +360,7 @@ pub fn draw_knob(
         });
     }
 
-    // 3. Optional Bitwig-style modulation range halo arc
+    // 3. Optional modulation range halo arc
     if let Some(depth) = spec.mod_range.filter(|d| d.abs() > 0.005) {
         let mod_target = (val + depth).clamp(0.0, 1.0);
         let a0 = knob_angle(val.min(mod_target));

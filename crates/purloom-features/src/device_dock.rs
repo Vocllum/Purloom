@@ -192,7 +192,7 @@ pub struct ModulatorSlotVm {
 pub struct ModulatorDockState {
     pub expanded_devices: Vec<u64>,
     pub slots: Vec<ModulatorSlotVm>,
-    /// Active `(source_device_id, slot_id)` when in Bitwig-style Modulate-Map mode.
+    /// Active `(source_device_id, slot_id)` when in Modulate-Map mode.
     pub mapping_slot: Option<(u64, u64)>,
     pub selected_slot: Option<(u64, u64)>,
     pub next_slot_id: u64,

@@ -1,6 +1,6 @@
 //! Left 240px Context Inspector Sheet (`检查器 | 轨道`): selected clip/note/track card + colour swatch,
 //! Edit-mode MPE note parameters, Hybrid `AudioOrInstrument` badge & dual MIDI/Audio routing,
-//! multi-selection mixed-state striping & Bitwig-style statistical Histograms, devices, sends, automation.
+//! multi-selection mixed-state striping & statistical Histograms, devices, sends, automation.
 
 #[path = "inspector_sections.rs"]
 mod sections;

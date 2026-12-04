@@ -86,7 +86,7 @@ pub enum TrackKindVm {
     #[default]
     Audio,
     Midi,
-    /// Bitwig-style hybrid track capable of simultaneous MIDI/Instrument and Audio routing.
+    /// Hybrid track capable of simultaneous MIDI/Instrument and Audio routing.
     AudioOrInstrument,
     Return,
     Master,

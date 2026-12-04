@@ -61,7 +61,7 @@ pub struct LauncherState {
     pub queued: Option<LauncherSource>,
 }
 
-/// 3-state playback arbitration owner (Bitwig D24).
+/// 3-state playback arbitration owner (D24).
 #[allow(dead_code)] // Re-exported at M2 verification seam in `purloom-engine/src/lib.rs`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ArbitrationOwner {
@@ -372,7 +372,7 @@ pub(crate) struct SlotFollowState {
     pub(crate) duration_frames: i64,
 }
 
-/// Bitwig-style Occurrence condition evaluated per loop cycle on the RT path.
+/// Occurrence condition evaluated per loop cycle on the RT path.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum OccurrenceCondition {
@@ -386,7 +386,7 @@ pub enum OccurrenceCondition {
     PrevNotTriggered,
 }
 
-/// Bitwig-style Recurrence bitmask over a cycle of `1..=32` passes.
+/// Recurrence bitmask over a cycle of `1..=32` passes.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RecurrenceRule {
@@ -403,7 +403,7 @@ impl Default for RecurrenceRule {
     }
 }
 
-/// Bitwig-style note Repeats / ratchet operator specification.
+/// Note Repeats / ratchet operator specification.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RepeatsSpec {

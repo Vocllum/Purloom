@@ -1,4 +1,4 @@
-//! Lower sections of the Left Inspector Sheet: Mixed-state widgets, Bitwig-style
+//! Lower sections of the Left Inspector Sheet: Mixed-state widgets,
 //! multi-selection statistical Histograms, Devices, Sends, and Automation.
 
 use purloom_gfx::{Color, Command, Point, Rect};
@@ -44,7 +44,7 @@ pub(crate) fn draw_badge_pill(ctx: &mut PaintCtx<'_>, rect: Rect, label: &str, t
 }
 
 /// Paints diagonal hatch lines and a top dashed accent inside `rect` to signify a mixed
-/// scalar property across multi-selected items (Bitwig-style mixed-state striping).
+/// scalar property across multi-selected items (mixed-state striping).
 pub(crate) fn draw_mixed_striping(ctx: &mut PaintCtx<'_>, rect: Rect, r: f32) {
     if rect.width < 4.0 || rect.height < 4.0 {
         return;

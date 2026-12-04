@@ -335,7 +335,7 @@ impl CanvasViewport {
         self.top_pitch = (self.top_pitch - dy / self.px_per_semitone).clamp(0.0, 128.0);
     }
 
-    /// Bitwig-style adaptive grid: the finest power-of-two subdivision of a bar whose lines
+    /// Adaptive grid: the finest power-of-two subdivision of a bar whose lines
     /// are at least `min_px` apart.
     pub fn adaptive_grid_ticks(&self, min_px: f32) -> f64 {
         let mut grid = PPQ * 4.0 * 64.0;
