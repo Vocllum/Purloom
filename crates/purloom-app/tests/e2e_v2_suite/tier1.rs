@@ -1,8 +1,6 @@
 //! Tier 1 — Feature Smoke Tests (5 cases x 18 features = 90 tests).
 //!
 //! All tests run silently (`PURLOOM_AUDIO=null` / `Services::null`) and clean up temporary files.
-//! Tests cover implemented requirements through `94dc75e` (and Mega-Wave 2);
-//! only genuinely unimplemented/pending items remain marked `#[ignore = "Pending ..."]`.
 
 use std::collections::HashSet;
 use std::fs;
@@ -44,7 +42,7 @@ use crate::harness::{
 #[test]
 #[cfg_attr(
     target_os = "linux",
-    ignore = "needs a display server: on a desktop session run `-- --ignored --exact <path>` (lotus-cargo: LOTUS_ALLOW_WINDOW=1)"
+    ignore = "needs a display server; in a desktop session run `-- --ignored --exact <path>`"
 )]
 fn t1_f01_cli_window_frames_exit_zero() {
     let tmp = TempDir::new("t1_f01_win");
@@ -71,7 +69,7 @@ fn t1_f01_cli_window_frames_exit_zero() {
 #[test]
 #[cfg_attr(
     target_os = "linux",
-    ignore = "needs a display server: on a desktop session run `-- --ignored --exact <path>` (lotus-cargo: LOTUS_ALLOW_WINDOW=1)"
+    ignore = "needs a display server; in a desktop session run `-- --ignored --exact <path>`"
 )]
 fn t1_f01_csv_header_and_row_count() {
     let tmp = TempDir::new("t1_f01_csv");
@@ -102,7 +100,7 @@ fn t1_f01_csv_header_and_row_count() {
 #[test]
 #[cfg_attr(
     target_os = "linux",
-    ignore = "needs a display server: on a desktop session run `-- --ignored --exact <path>` (lotus-cargo: LOTUS_ALLOW_WINDOW=1)"
+    ignore = "needs a display server; in a desktop session run `-- --ignored --exact <path>`"
 )]
 fn t1_f01_steady_state_draw_calls_and_static_hit() {
     let tmp = TempDir::new("t1_f01_steady");
@@ -238,7 +236,7 @@ fn t1_f01_peek_blur_budget_steady_state() {
 #[test]
 #[cfg_attr(
     target_os = "linux",
-    ignore = "needs a display server: on a desktop session run `-- --ignored --exact <path>` (lotus-cargo: LOTUS_ALLOW_WINDOW=1)"
+    ignore = "needs a display server; in a desktop session run `-- --ignored --exact <path>`"
 )]
 fn t1_f02_steady_state_zero_atlas_uploads() {
     let tmp = TempDir::new("t1_f02_atlas");
@@ -924,7 +922,6 @@ fn t1_f08_fitts_slop_hits_small_msr_buttons() {
         "M and S keys sit {gap}px apart"
     );
 
-    // The M/S gap lies inside both slops, so the nearer key wins on either side of its middle.
     let probes = [
         (
             "3px below M",

@@ -1,7 +1,7 @@
 //! Tier 2 — Boundary & Invalid-Input Tests (5 cases x 18 features = 90 tests).
 //!
 //! Tests boundary values, clamped ranges, invalid/NaN inputs, empty/extreme states, and
-//! error exit codes. Only genuinely unimplemented/pending boundaries remain `#[ignore = "..."]`.
+//! error exit codes.
 
 use std::collections::HashSet;
 use std::fs;

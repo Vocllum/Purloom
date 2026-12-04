@@ -322,7 +322,7 @@ fn assert_every_card_shows_its_curated_knobs(app: &SilentE2eApp, dock_l: &device
 }
 
 #[test]
-#[ignore = "Known limitation: the dock squeezes every column to fit 14 devices (device_dock.rs unit_w, floor 8px), so Gain, Drum Kit and Audio-Rate FM lose their knobs; needs horizontal scrolling, planned for N1"]
+#[ignore = "Known limitation: the device dock does not scroll horizontally, so with 14 devices the cards are squeezed until Gain, Drum Kit and Audio-Rate FM draw no knobs"]
 fn t4_s04_sound_design_14_factory_devices_and_mod_halos() {
     let app = app_with_every_factory_device_on_one_track();
     let regions = app.shell_regions();
@@ -532,7 +532,7 @@ fn t4_s09_host_truth_persistence_crash_free_reopen() {
 #[test]
 #[cfg_attr(
     target_os = "linux",
-    ignore = "needs a display server: on a desktop session run `-- --ignored --exact <path>` (lotus-cargo: LOTUS_ALLOW_WINDOW=1)"
+    ignore = "needs a display server; in a desktop session run `-- --ignored --exact <path>`"
 )]
 fn t4_s10_dist_win64_window_frames_exit_zero() {
     let tmp = TempDir::new("t4_s10_window");

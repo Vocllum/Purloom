@@ -1522,9 +1522,7 @@ impl StudioViewModel {
         }
     }
 
-    /// Returns all currently selected clip IDs. `selected_clip_ids` counts only while it
-    /// contains `selected_clip_id`: code that moves the selection by clip id alone (track
-    /// select, add track, delete) leaves the list behind.
+    /// Selected clip IDs; `selected_clip_ids` counts only while it holds `selected_clip_id`.
     pub fn effective_selected_clip_ids(&self) -> Vec<u64> {
         if self.selected_clip_id == 0 {
             Vec::new()
