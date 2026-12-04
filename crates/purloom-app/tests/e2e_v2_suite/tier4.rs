@@ -504,6 +504,34 @@ fn t4_s09_host_truth_persistence_crash_free_reopen() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs a display server: on a desktop session run `-- --ignored --exact <path>` (lotus-cargo: LOTUS_ALLOW_WINDOW=1)"
+)]
+fn t4_s10_dist_win64_window_frames_exit_zero() {
+    let tmp = TempDir::new("t4_s10_window");
+    let proj = tmp.child("proj");
+    let exe = dist_exe_path().unwrap_or_else(purloom_exe);
+
+    assert_eq!(
+        run_purloom_cli(&exe, &["sample-project", proj.to_str().unwrap()], &[])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_purloom_cli(
+            &exe,
+            &["window", proj.to_str().unwrap(), "--frames", "10", "--exit"],
+            &[],
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+}
+
+#[test]
 fn t4_s10_dist_win64_release_smoke_and_interchange_roundtrip() {
     let tmp = TempDir::new("t4_s10");
     let proj = tmp.child("proj");
@@ -522,16 +550,6 @@ fn t4_s10_dist_win64_release_smoke_and_interchange_roundtrip() {
         Some(0)
     );
     let pfile = proj.join("project.purloom");
-    assert_eq!(
-        run_purloom_cli(
-            &exe,
-            &["window", proj.to_str().unwrap(), "--frames", "10", "--exit"],
-            &[],
-        )
-        .status
-        .code(),
-        Some(0)
-    );
     assert_eq!(
         run_purloom_cli(
             &exe,

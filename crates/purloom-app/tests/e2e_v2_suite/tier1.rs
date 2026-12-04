@@ -41,6 +41,10 @@ use crate::harness::{
 // ============================================================================
 
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs a display server: on a desktop session run `-- --ignored --exact <path>` (lotus-cargo: LOTUS_ALLOW_WINDOW=1)"
+)]
 fn t1_f01_cli_window_frames_exit_zero() {
     let tmp = TempDir::new("t1_f01_win");
     let proj = tmp.child("proj");
@@ -64,6 +68,10 @@ fn t1_f01_cli_window_frames_exit_zero() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs a display server: on a desktop session run `-- --ignored --exact <path>` (lotus-cargo: LOTUS_ALLOW_WINDOW=1)"
+)]
 fn t1_f01_csv_header_and_row_count() {
     let tmp = TempDir::new("t1_f01_csv");
     let proj = tmp.child("proj");
@@ -91,6 +99,10 @@ fn t1_f01_csv_header_and_row_count() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs a display server: on a desktop session run `-- --ignored --exact <path>` (lotus-cargo: LOTUS_ALLOW_WINDOW=1)"
+)]
 fn t1_f01_steady_state_draw_calls_and_static_hit() {
     let tmp = TempDir::new("t1_f01_steady");
     let proj = tmp.child("proj");
@@ -223,6 +235,10 @@ fn t1_f01_peek_blur_budget_steady_state() {
 // ============================================================================
 
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs a display server: on a desktop session run `-- --ignored --exact <path>` (lotus-cargo: LOTUS_ALLOW_WINDOW=1)"
+)]
 fn t1_f02_steady_state_zero_atlas_uploads() {
     let tmp = TempDir::new("t1_f02_atlas");
     let proj = tmp.child("proj");
@@ -2334,8 +2350,7 @@ fn t1_f17_services_null_guarantees_muted_audio() {
     assert!(snap.muted, "D25 Services::null must keep audio muted");
 }
 
-#[test]
-fn t1_f17_e2e_verify_ps1_parses_cleanly_and_declares_ccd1() {
+fn e2e_verify_ps1_with_ccd1_and_silent_audio() -> std::path::PathBuf {
     let ps1 = repo_root().join("scripts").join("e2e_v2_verify.ps1");
     assert!(ps1.is_file(), "missing {}", ps1.display());
     let text = fs::read_to_string(&ps1).unwrap();
@@ -2344,6 +2359,21 @@ fn t1_f17_e2e_verify_ps1_parses_cleanly_and_declares_ccd1() {
         text.contains("PURLOOM_AUDIO"),
         "script must enforce PURLOOM_AUDIO=null"
     );
+    ps1
+}
+
+#[test]
+fn t1_f17_e2e_verify_ps1_pins_ccd1_and_silent_audio() {
+    e2e_verify_ps1_with_ccd1_and_silent_audio();
+}
+
+#[test]
+#[cfg_attr(
+    not(windows),
+    ignore = "needs Windows PowerShell (the `powershell` command); runs by default on Windows"
+)]
+fn t1_f17_e2e_verify_ps1_parses_cleanly_and_declares_ccd1() {
+    let ps1 = e2e_verify_ps1_with_ccd1_and_silent_audio();
 
     // Parse PowerShell AST cleanly without executing nested cargo test
     let cmd = format!(

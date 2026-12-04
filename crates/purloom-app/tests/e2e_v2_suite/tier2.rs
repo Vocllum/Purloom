@@ -1604,6 +1604,10 @@ fn t2_f17_temp_dir_cleans_up_even_on_early_drop() {
 }
 
 #[test]
+#[cfg_attr(
+    not(windows),
+    ignore = "needs Windows PowerShell (the `powershell` command); runs by default on Windows"
+)]
 fn t2_f17_e2e_verify_ps1_rejects_invalid_mode_param() {
     let ps1 = repo_root().join("scripts").join("e2e_v2_verify.ps1");
     let out = ProcessCommand::new("powershell")
