@@ -161,14 +161,14 @@ pub(crate) fn verify_sha256(directory: &Path, name: &str, bytes: &[u8], expected
         .output()
     {
         Ok(output) => Ok((output, false)),
-        Err(err) if cfg!(windows) && err.kind() == std::io::ErrorKind::NotFound => {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             match ProcessCommand::new("sha256sum")
                 .arg(name)
                 .current_dir(directory)
                 .output()
             {
                 Ok(output) => Ok((output, false)),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Err(err) if cfg!(windows) && err.kind() == std::io::ErrorKind::NotFound => {
                     ProcessCommand::new("certutil")
                         .args(["-hashfile", name, "SHA256"])
                         .current_dir(directory)

@@ -13,6 +13,7 @@ mod studio_fuzz_support;
 mod studio_support;
 mod table_support;
 
+#[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
 #[path = "app_cases/audio_cpal.rs"]
 mod audio_cpal;
 #[path = "app_cases/audio_selector.rs"]
@@ -57,6 +58,7 @@ mod lifecycle_worker;
 mod m3_studio_ops;
 #[path = "app_cases/midi_inputs.rs"]
 mod midi_inputs;
+#[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
 #[path = "app_cases/midir_backend.rs"]
 mod midir_backend;
 #[path = "app_cases/play_device.rs"]
