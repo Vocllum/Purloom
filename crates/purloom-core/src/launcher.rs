@@ -560,7 +560,7 @@ impl Default for CycleOperators {
     }
 }
 
-/// Link mode for Ableton/Bitwig-style clip automation envelopes.
+/// Link mode for Bitwig-style clip automation envelopes.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ClipEnvelopeLinkMode {

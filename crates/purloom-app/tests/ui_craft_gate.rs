@@ -2095,7 +2095,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn craft_gate_v5_actions_menu_selection_bar_arc_settings_and_2d_containers() {
+fn craft_gate_v5_actions_menu_selection_bar_card_settings_and_2d_containers() {
     ensure_silent_audio_env();
     let tmp = TempDir::new("v5_craft");
     let studio =
@@ -2220,7 +2220,7 @@ fn craft_gate_v5_actions_menu_selection_bar_arc_settings_and_2d_containers() {
     ctrl.workbench_mut().workspace.bottom_height = 264.0;
     ctrl.workbench_mut().set_theme(ThemeId::Day);
 
-    // 3. All 5 Arc Bento Mini-Card Settings Tabs at 1920x1080 and 960x600
+    // 3. All 5 mini-card Settings tabs at 1920x1080 and 960x600
     for tab in [
         SettingsTab::General,
         SettingsTab::Audio,
@@ -2233,7 +2233,7 @@ fn craft_gate_v5_actions_menu_selection_bar_arc_settings_and_2d_containers() {
             check(
                 &mut ctrl,
                 res,
-                &format!("V5 ArcSettings {tab:?} @ {}", res.label()),
+                &format!("V5 CardSettings {tab:?} @ {}", res.label()),
             );
         }
     }
