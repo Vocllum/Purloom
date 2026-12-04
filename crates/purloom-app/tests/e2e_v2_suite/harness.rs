@@ -317,6 +317,22 @@ impl SilentE2eApp {
         s
     }
 
+    pub fn new_without_playback() -> Self {
+        ensure_silent_audio_env();
+        let app = V2HeadlessApp::new_starter(Services::headless()).expect("new_starter");
+        let mut s = Self {
+            app,
+            width: DEFAULT_W,
+            height: DEFAULT_H,
+            scale: DEFAULT_SCALE,
+            time_s: 0.0,
+            _owned_dir: None,
+        };
+        s.app.controller_mut().studio_mut().wait_waveforms();
+        s.tick();
+        s
+    }
+
     pub fn new_with_dialogs(dialogs: QueuedV2Dialogs) -> Self {
         ensure_silent_audio_env();
         let app = V2HeadlessApp::new_starter(null_services())

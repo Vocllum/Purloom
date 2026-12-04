@@ -137,7 +137,7 @@ fn t2_f02_mismatched_mask_coverage_len_rejected() {
 
 #[test]
 fn t2_f02_rapid_view_switch_atlas_uploads_bound() {
-    let mut app = SilentE2eApp::new();
+    let mut app = SilentE2eApp::new_without_playback();
     let ctx = Arc::new(GpuContext::new(WgpuPowerPreference::HighPerformance).expect("gpu ctx"));
     let mut gpu = GpuRenderer::new(ctx);
     for _ in 0..3 {

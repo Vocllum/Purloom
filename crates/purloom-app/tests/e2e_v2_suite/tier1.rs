@@ -294,7 +294,7 @@ fn t1_f02_mask_scene_emission_non_empty() {
 
 #[test]
 fn t1_f02_repeated_tick_preserves_scene_hash() {
-    let mut app = SilentE2eApp::new();
+    let mut app = SilentE2eApp::new_without_playback();
     let s1 = app.tick();
     let s2 = app.tick();
     assert_eq!(
@@ -390,7 +390,7 @@ fn t1_f03_tide_snapshot_renders_backdrop_shader() {
 
 #[test]
 fn t1_f03_tide_steady_state_preserves_static_cache() {
-    let mut app = SilentE2eApp::new();
+    let mut app = SilentE2eApp::new_without_playback();
     app.workbench_mut().set_theme(ThemeId::Tide);
     let f0 = app.tick();
     let f1 = app.tick();
