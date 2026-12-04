@@ -29,12 +29,12 @@ use purloom_ui_core::{
 };
 
 use crate::harness::{
-    aluminum_theme_fixture_path, assert_bpm_sublabel_no_trailing_space, backdrop_variant_and_time,
-    body_commands_signature, cjk_text_engine, click_arrange_actions_tile,
-    compute_color_picker_rects, compute_shell_regions_for_vm, count_blur_layers,
-    ensure_silent_audio_env, load_aluminum_palette, parse_frame_csv, popover_item_center,
-    purloom_exe, read_png_dimensions, repo_root, run_purloom_cli, write_test_wav, SilentE2eApp,
-    TempDir,
+    aluminum_theme_fixture_path, assert_bpm_sublabel_no_trailing_space,
+    assert_selection_bar_complete, backdrop_variant_and_time, body_commands_signature,
+    cjk_text_engine, click_arrange_actions_tile, compute_color_picker_rects,
+    compute_shell_regions_for_vm, count_blur_layers, ensure_silent_audio_env,
+    load_aluminum_palette, parse_frame_csv, popover_item_center, purloom_exe, read_png_dimensions,
+    repo_root, run_purloom_cli, write_test_wav, BarSelection, SilentE2eApp, TempDir,
 };
 
 // ============================================================================
@@ -1882,28 +1882,19 @@ fn t1_f13_preset_btn_untruncated_at_1280x720() {
 fn t1_f13_arranger_action_buttons_untruncated_at_1280x720() {
     let mut app = SilentE2eApp::new();
     app.set_viewport(1280, 720, 1.5);
-    let r = app.shell_regions();
-    let arr_l = arranger::layout_arranger(r.center, app.vm());
-    let mut te = cjk_text_engine();
-    for (lbl, rect) in [
-        ("分割", arr_l.split_btn),
-        ("复制", arr_l.dup_btn),
-        ("合并", arr_l.consolidate_btn),
-        ("量化", arr_l.quantize_btn),
-        ("并轨", arr_l.bounce_btn),
-        ("删除", arr_l.del_clip),
-    ] {
-        // Reserve 14px for icon + padding
-        let shaped = te.shape_line(
-            lbl,
-            &type_scale::CAPTION_10,
-            Some((rect.width - 14.0).max(1.0)),
-        );
-        assert!(
-            !shaped.truncated,
-            "arranger action '{lbl}' truncated inside width {} at 1280x720",
-            rect.width
-        );
+    for selection in BarSelection::ALL {
+        assert_selection_bar_complete(&mut app, selection, "1280x720@1.5");
+    }
+}
+
+#[test]
+fn t1_f13_selection_bar_is_complete_at_1440x900_and_1920x1080() {
+    for (w, h) in [(1440, 900), (1920, 1080)] {
+        let mut app = SilentE2eApp::new();
+        app.set_viewport(w, h, 1.0);
+        for selection in BarSelection::ALL {
+            assert_selection_bar_complete(&mut app, selection, &format!("{w}x{h}@1"));
+        }
     }
 }
 

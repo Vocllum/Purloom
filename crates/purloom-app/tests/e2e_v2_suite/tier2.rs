@@ -24,9 +24,9 @@ use purloom_ui_core::{
 };
 
 use crate::harness::{
-    assert_bpm_sublabel_no_trailing_space, backdrop_variant_and_time, cjk_text_engine,
-    count_blur_layers, load_aluminum_palette, purloom_exe, repo_root, run_purloom_cli,
-    write_test_wav, SilentE2eApp, TempDir,
+    assert_bpm_sublabel_no_trailing_space, assert_selection_bar_complete,
+    backdrop_variant_and_time, cjk_text_engine, count_blur_layers, load_aluminum_palette,
+    purloom_exe, repo_root, run_purloom_cli, write_test_wav, BarSelection, SilentE2eApp, TempDir,
 };
 
 // ============================================================================
@@ -1256,7 +1256,6 @@ fn t2_f13_1280x720_all_toolbar_labels_unclipped() {
     app.set_viewport(1280, 720, 1.5);
     let r = app.shell_regions();
     let top_l = topbar::layout_topbar(r.topbar);
-    let arr_l = arranger::layout_arranger(r.center, app.vm());
     let mut te = cjk_text_engine();
     assert!(
         !te.shape_line(
@@ -1266,22 +1265,9 @@ fn t2_f13_1280x720_all_toolbar_labels_unclipped() {
         )
         .truncated
     );
-    assert!(
-        !te.shape_line(
-            "分割",
-            &type_scale::CAPTION_10,
-            Some(arr_l.split_btn.width - 14.0)
-        )
-        .truncated
-    );
-    assert!(
-        !te.shape_line(
-            "并轨",
-            &type_scale::CAPTION_10,
-            Some(arr_l.bounce_btn.width - 14.0)
-        )
-        .truncated
-    );
+    for selection in [BarSelection::AudioClip, BarSelection::MidiClip] {
+        assert_selection_bar_complete(&mut app, selection, "1280x720@1.5");
+    }
 }
 
 // ============================================================================

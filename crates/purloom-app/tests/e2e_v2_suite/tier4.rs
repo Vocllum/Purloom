@@ -18,9 +18,9 @@ use purloom_gfx::{Point, Rect};
 use purloom_ui_core::{type_scale, Modifiers, ThemeId};
 
 use crate::harness::{
-    aluminum_theme_fixture_path, backdrop_variant_and_time, cjk_text_engine, count_blur_layers,
-    dist_exe_path, parse_frame_csv, purloom_exe, read_png_dimensions, run_purloom_cli,
-    write_test_wav, SilentE2eApp, TempDir,
+    aluminum_theme_fixture_path, assert_selection_bar_complete, backdrop_variant_and_time,
+    cjk_text_engine, count_blur_layers, dist_exe_path, parse_frame_csv, purloom_exe,
+    read_png_dimensions, run_purloom_cli, write_test_wav, BarSelection, SilentE2eApp, TempDir,
 };
 
 #[test]
@@ -421,7 +421,6 @@ fn t4_s06_1280x720_laptop_150pct_hidpi_zero_clipping_audit() {
     let mut te = cjk_text_engine();
     let r = app.shell_regions();
     let top_l = topbar::layout_topbar(r.topbar);
-    let arr_l = arranger::layout_arranger(r.center, app.vm());
     assert!(
         !te.shape_line(
             "Meadow ⌄",
@@ -430,22 +429,9 @@ fn t4_s06_1280x720_laptop_150pct_hidpi_zero_clipping_audit() {
         )
         .truncated
     );
-    assert!(
-        !te.shape_line(
-            "分割",
-            &type_scale::CAPTION_10,
-            Some(arr_l.split_btn.width - 14.0)
-        )
-        .truncated
-    );
-    assert!(
-        !te.shape_line(
-            "并轨",
-            &type_scale::CAPTION_10,
-            Some(arr_l.bounce_btn.width - 14.0)
-        )
-        .truncated
-    );
+    for selection in [BarSelection::AudioClip, BarSelection::MidiClip] {
+        assert_selection_bar_complete(&mut app, selection, "1280x720@1.5");
+    }
     app.click_widget(footer::ID_VIEW_MIX);
     let r_mix = app.shell_regions();
     let dock_l =
