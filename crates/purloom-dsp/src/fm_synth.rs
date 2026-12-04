@@ -356,7 +356,7 @@ impl FmVoice {
         // Velocity modulates timbre slightly stronger than unity floor so soft notes stay clean.
         let mod_scale = MAX_MOD_RADIANS * (0.35 + 0.65 * vel);
 
-        // DX-style 2-sample average anti-hunting filter places a zero at Nyquist.
+        // 2-sample average anti-hunting filter places a zero at Nyquist.
         let fb_smoothed = 0.5 * (self.fb_prev1 + self.fb_prev2);
         let fb_mod = fb_smoothed * f64::from(self.feedback) * MAX_FEEDBACK_RADIANS;
         let y3 = self.ops[3].step(base_hz, inv_sr, fb_mod);
