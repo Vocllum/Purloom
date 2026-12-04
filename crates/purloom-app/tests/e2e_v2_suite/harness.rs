@@ -12,8 +12,8 @@ use purloom_app::studio::Services;
 use purloom_app::{QueuedV2Dialogs, V2FrameStep, V2HeadlessApp};
 use purloom_audio_io::{encode_wav, Dither, OutputFormat};
 use purloom_features::{
-    arranger, comping, device_dock, footer, inspector, peek, piano_roll, sidebar, topbar,
-    StudioViewModel, V2Action, V2Workbench, ViewMode,
+    actions_menu, arranger, comping, device_dock, footer, inspector, peek, piano_roll, sidebar,
+    topbar, StudioViewModel, V2Action, V2Workbench, ViewMode,
 };
 use purloom_gfx::{Color, Command as GfxCommand, FrameScene, Point, Rect};
 use purloom_ui_core::{
@@ -903,6 +903,17 @@ pub fn body_commands_signature(frame: &FrameScene, body: Rect, scale: f32) -> Ve
         .collect()
 }
 
+pub fn click_arrange_actions_tile(app: &mut SilentE2eApp, action_id: &str) {
+    let tile = actions_menu::ACTION_TILES
+        .iter()
+        .position(|t| t.id == action_id)
+        .unwrap_or_else(|| panic!("no Actions menu tile '{action_id}'"));
+    app.workbench_mut().actions_menu_open = true;
+    app.workbench_mut().actions_menu_zone = actions_menu::ActionsMenuZone::Arrange;
+    app.tick();
+    app.click_widget(actions_menu::ID_ACTION_TILE_BASE.child(tile as u64));
+}
+
 pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
     app.workbench_mut().vm.key_signature.clear();
     let step = app.tick();
@@ -913,8 +924,9 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
 
     let mut te = TextEngine::bundled_only();
     te.set_scale(app.scale);
-    let w_clean = te.measure("4/4", &type_scale::MONO_10_5).0;
-    let w_space = te.measure("4/4 ", &type_scale::MONO_10_5).0;
+    let sub_style = type_scale::MONO_10_5.with_size(9.5);
+    let w_clean = te.measure("4/4", &sub_style).0;
+    let w_space = te.measure("4/4 ", &sub_style).0;
     assert!(
         w_space > w_clean,
         "expected '4/4 ' ({w_space}) > '4/4' ({w_clean})"
@@ -941,7 +953,7 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
 
     let bot = Rect::new(
         top_l.bpm_field.x + 6.0,
-        top_l.bpm_field.y + 16.0,
+        top_l.bpm_field.y + 18.0,
         (top_l.bpm_field.width - 12.0).max(0.0),
         12.0,
     );
@@ -966,7 +978,7 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
     let mut ref_start_cmds = Vec::new();
     te.draw_label(
         "4/4",
-        &type_scale::MONO_10_5,
+        &sub_style,
         bot,
         TextAlign::Start,
         Color::rgb(255, 255, 255),
@@ -977,7 +989,7 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
     let mut ref_center_cmds = Vec::new();
     te.draw_label(
         "4/4",
-        &type_scale::MONO_10_5,
+        &sub_style,
         bot,
         TextAlign::Center,
         Color::rgb(255, 255, 255),

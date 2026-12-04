@@ -25,15 +25,16 @@ use purloom_gfx::{
 use purloom_ui_core::layout::sty::{self, StyleExt};
 use purloom_ui_core::{
     type_scale, InputEvent, Key, LayoutTree, Locale, Modifiers, PeekTarget, PointerButton, Side,
-    TextEngine, ThemeId, ViewPreset, Workspace, WorkspaceMsg,
+    TextEngine, ThemeId, ViewPreset, Workspace, WorkspaceMsg, SMALL_TARGET_SLOP,
 };
 
 use crate::harness::{
     aluminum_theme_fixture_path, assert_bpm_sublabel_no_trailing_space, backdrop_variant_and_time,
-    body_commands_signature, cjk_text_engine, compute_color_picker_rects,
-    compute_shell_regions_for_vm, count_blur_layers, ensure_silent_audio_env,
-    load_aluminum_palette, parse_frame_csv, popover_item_center, purloom_exe, read_png_dimensions,
-    repo_root, run_purloom_cli, write_test_wav, SilentE2eApp, TempDir,
+    body_commands_signature, cjk_text_engine, click_arrange_actions_tile,
+    compute_color_picker_rects, compute_shell_regions_for_vm, count_blur_layers,
+    ensure_silent_audio_env, load_aluminum_palette, parse_frame_csv, popover_item_center,
+    purloom_exe, read_png_dimensions, repo_root, run_purloom_cli, write_test_wav, SilentE2eApp,
+    TempDir,
 };
 
 // ============================================================================
@@ -916,11 +917,41 @@ fn t1_f08_fitts_slop_hits_small_msr_buttons() {
     let mut app = SilentE2eApp::new();
     let tid = app.vm().tracks[0].id;
     let mute_r = app.require_hit(arranger::ID_MUTE_BASE.child(tid));
-    let was_muted = app.vm().tracks[0].mute;
-    // 3px outside right edge, well within slop(6.0)
-    let near_miss = Point::new(mute_r.right() + 3.0, mute_r.center().y);
-    app.click_point(near_miss);
-    assert_ne!(app.vm().tracks[0].mute, was_muted);
+    let solo_r = app.require_hit(arranger::ID_SOLO_BASE.child(tid));
+    let gap = solo_r.x - mute_r.right();
+    assert!(
+        gap > 0.0 && gap < SMALL_TARGET_SLOP,
+        "M and S keys sit {gap}px apart"
+    );
+
+    // The M/S gap lies inside both slops, so the nearer key wins on either side of its middle.
+    let probes = [
+        (
+            "3px below M",
+            Point::new(mute_r.center().x, mute_r.bottom() + 3.0),
+            (true, false),
+        ),
+        (
+            "gap, M side",
+            Point::new(mute_r.right() + gap * 0.25, mute_r.center().y),
+            (true, false),
+        ),
+        (
+            "gap, S side",
+            Point::new(solo_r.x - gap * 0.25, mute_r.center().y),
+            (false, true),
+        ),
+    ];
+    for (what, pos, (toggles_mute, toggles_solo)) in probes {
+        let before = (app.vm().tracks[0].mute, app.vm().tracks[0].solo);
+        app.click_point(pos);
+        let after = (app.vm().tracks[0].mute, app.vm().tracks[0].solo);
+        assert_eq!(
+            (after.0 != before.0, after.1 != before.1),
+            (toggles_mute, toggles_solo),
+            "{what}: (mute, solo) went from {before:?} to {after:?}"
+        );
+    }
 }
 
 #[test]
@@ -1362,12 +1393,13 @@ fn t1_f10_arranger_consolidate_quantize_bounce_work() {
     );
 
     let edits1 = app.studio().edits();
-    app.click_widget(arranger::ID_CONSOLIDATE);
+    click_arrange_actions_tile(&mut app, "consolidate");
     assert!(
         app.studio().edits() > edits1,
-        "ID_CONSOLIDATE must commit to Studio"
+        "the consolidate action must commit to Studio"
     );
 
+    app.tick();
     let tracks_before = app.vm().tracks.len();
     app.click_widget(arranger::ID_BOUNCE);
     assert!(
