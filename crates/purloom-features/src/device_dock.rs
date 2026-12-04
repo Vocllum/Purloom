@@ -7,8 +7,8 @@ pub use cards::{
     apply_eq_band_double_click, apply_eq_band_drag, apply_eq_band_wheel, clamp_eq_freq_hz,
     clamp_eq_gain_db, clamp_eq_q, eq_display_rect, eq_freq_hz_to_x, eq_gain_db_to_y,
     eq_node_center_for_device, eq_plot_rect, eq_x_to_freq_hz, eq_y_to_gain_db,
-    parallel_chain_row_rects, EqBandTarget, EqCurveInteractiveState, EqDragSession,
-    EQ_FREQ_MAX_HZ, EQ_FREQ_MIN_HZ, EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EQ_Q_MAX, EQ_Q_MIN,
+    parallel_chain_row_rects, EqBandTarget, EqCurveInteractiveState, EqDragSession, EQ_FREQ_MAX_HZ,
+    EQ_FREQ_MIN_HZ, EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EQ_Q_MAX, EQ_Q_MIN,
 };
 
 use std::sync::Arc;
@@ -26,9 +26,7 @@ use purloom_widgets::{
     KnobSpec, KnobStyle, PaintCtx, PillVariant, SegmentItem, WidgetState,
 };
 
-use crate::mixer::{
-    layout_mixer, paint_mixer_with_overlay, register_mixer_hits, MixerLayout,
-};
+use crate::mixer::{layout_mixer, paint_mixer_with_overlay, register_mixer_hits, MixerLayout};
 use crate::snapshot::{ClipKindVm, DeviceKindVm, DeviceVm, StudioViewModel};
 
 pub const ID_TAB_DEVICES: WidgetId = WidgetId::named("dock.tab.devices");
@@ -643,9 +641,7 @@ pub(crate) fn card_header_right_bound(card: &DeviceCardLayout) -> f32 {
 }
 
 fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> {
-    let clip = vm
-        .selected_clip()
-        .or_else(|| vm.clips.first())?;
+    let clip = vm.selected_clip().or_else(|| vm.clips.first())?;
     let pad = 8.0;
     let header_rect = Rect::new(
         body.x + pad,
@@ -748,7 +744,11 @@ fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> 
         };
 
     let row3_y = row2_y + row_h + 5.0;
-    let mut warp_ratio_chips = [(0.5_f32, Rect::ZERO), (1.0_f32, Rect::ZERO), (2.0_f32, Rect::ZERO)];
+    let mut warp_ratio_chips = [
+        (0.5_f32, Rect::ZERO),
+        (1.0_f32, Rect::ZERO),
+        (2.0_f32, Rect::ZERO),
+    ];
     let mut comp_lane_chips = Vec::new();
     if !is_midi && row3_y + 20.0 <= content.bottom() + 0.01 && left_w >= 180.0 {
         let chip_w = 42.0;
@@ -768,7 +768,8 @@ fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> 
         }
     }
 
-    let docked_piano_roll = if is_midi && preview_rect.width >= 260.0 && preview_rect.height >= 84.0 {
+    let docked_piano_roll = if is_midi && preview_rect.width >= 260.0 && preview_rect.height >= 84.0
+    {
         Some(crate::piano_roll::layout_piano_roll(preview_rect, vm))
     } else {
         None
@@ -968,10 +969,7 @@ pub fn layout_dock_with_state(
     let mut cards_out = Vec::with_capacity(vm.devices.len());
     let mut chain_insert_slots = Vec::new();
     if vm.devices.is_empty() && show_chain_slots {
-        chain_insert_slots.push((
-            0usize,
-            Rect::new(body.x + 8.0, lane1_cy - 13.0, 26.0, 26.0),
-        ));
+        chain_insert_slots.push((0usize, Rect::new(body.x + 8.0, lane1_cy - 13.0, 26.0, 26.0)));
     }
     for (idx, dev) in vm.devices.iter().enumerate() {
         let w = raw_cols[idx] as f32 * unit_w;
@@ -1006,32 +1004,35 @@ pub fn layout_dock_with_state(
         } else {
             Rect::ZERO
         };
-        let wrap_container_rect = if dev.container.is_none()
-            && card_r.width >= 240.0
-            && card_r.height >= 30.0
-        {
-            let right_edge = if mod_toggle_rect.width > 0.0 {
-                mod_toggle_rect.x - 4.0
-            } else {
-                card_r.right() - 6.0
-            };
-            if right_edge - 18.0 >= card_r.x + 88.0 {
-                Rect::new(right_edge - 18.0, card_r.y + 7.0, 18.0, 18.0)
+        let wrap_container_rect =
+            if dev.container.is_none() && card_r.width >= 240.0 && card_r.height >= 30.0 {
+                let right_edge = if mod_toggle_rect.width > 0.0 {
+                    mod_toggle_rect.x - 4.0
+                } else {
+                    card_r.right() - 6.0
+                };
+                if right_edge - 18.0 >= card_r.x + 88.0 {
+                    Rect::new(right_edge - 18.0, card_r.y + 7.0, 18.0, 18.0)
+                } else {
+                    Rect::ZERO
+                }
             } else {
                 Rect::ZERO
-            }
-        } else {
-            Rect::ZERO
-        };
+            };
         let has_suite_graph = vm.device_graph(dev.id).is_some();
-        let graph_toggle_rect = if has_suite_graph && card_r.width >= 110.0 && card_r.height >= 30.0 {
+        let graph_toggle_rect = if has_suite_graph && card_r.width >= 110.0 && card_r.height >= 30.0
+        {
             let right_edge = [mod_toggle_rect, wrap_container_rect]
                 .iter()
                 .filter(|r| r.width > 0.0)
                 .map(|r| r.x - 4.0)
                 .fold(card_r.right() - 6.0, f32::min);
             let gw = if card_r.width >= 198.0 {
-                if dev.container.is_some() { 64.0 } else { 56.0 }
+                if dev.container.is_some() {
+                    64.0
+                } else {
+                    56.0
+                }
             } else {
                 26.0
             };
@@ -1063,11 +1064,16 @@ pub fn layout_dock_with_state(
             Rect::ZERO
         };
         let preset_rect = if card_r.width >= 90.0 {
-            let right_lim = [mod_toggle_rect, wrap_container_rect, graph_toggle_rect, all_params_rect]
-                .iter()
-                .filter(|r| r.width > 0.0)
-                .map(|r| r.x - 4.0)
-                .fold(card_r.right() - 6.0, f32::min);
+            let right_lim = [
+                mod_toggle_rect,
+                wrap_container_rect,
+                graph_toggle_rect,
+                all_params_rect,
+            ]
+            .iter()
+            .filter(|r| r.width > 0.0)
+            .map(|r| r.x - 4.0)
+            .fold(card_r.right() - 6.0, f32::min);
             let has_extra_btns = graph_toggle_rect.width > 0.0 || all_params_rect.width > 0.0;
             let min_px = if all_params_rect.width > 0.0 {
                 (card_r.x + card_r.width * 0.44).max(card_r.x + 114.0)
@@ -1167,7 +1173,15 @@ pub fn layout_dock_with_state(
                         stage_index: si,
                     });
                 }
-                add_stage_btns.push((li, Rect::new(plus_x, ry + (row_h - 20.0).max(0.0) * 0.5, plus_w, 20.0_f32.min(row_h))));
+                add_stage_btns.push((
+                    li,
+                    Rect::new(
+                        plus_x,
+                        ry + (row_h - 20.0).max(0.0) * 0.5,
+                        plus_w,
+                        20.0_f32.min(row_h),
+                    ),
+                ));
             }
             container_matrix = Some(ContainerMatrixLayout {
                 well_rect,
@@ -1176,60 +1190,101 @@ pub fn layout_dock_with_state(
                 add_layer_btn,
             });
         } else {
-        match &dev.kind {
-            DeviceKindVm::PolySynth | DeviceKindVm::Ladder24 => {
-                let mode_y = card_r.y + card_r.height * 0.52;
-                let (mode_pad, mode_gap, max_mw) = if dev.kind == DeviceKindVm::Ladder24 {
-                    (6.0, 3.0, 54.0)
-                } else {
-                    (8.0, 3.0, 26.0)
-                };
-                let mw =
-                    ((card_r.width - mode_pad * 2.0 - mode_gap * 3.0).max(0.0) / 4.0).min(max_mw);
-                if mw >= 4.0 && mode_y + 20.0 <= card_r.bottom() {
-                    for m in 0..4u8 {
-                        mode_rects.push((
-                            m,
-                            Rect::new(
-                                card_r.x + mode_pad + m as f32 * (mw + mode_gap),
-                                mode_y,
-                                mw,
-                                20.0,
-                            ),
-                        ));
+            match &dev.kind {
+                DeviceKindVm::PolySynth | DeviceKindVm::Ladder24 => {
+                    let mode_y = card_r.y + card_r.height * 0.52;
+                    let (mode_pad, mode_gap, max_mw) = if dev.kind == DeviceKindVm::Ladder24 {
+                        (6.0, 3.0, 54.0)
+                    } else {
+                        (8.0, 3.0, 26.0)
+                    };
+                    let mw = ((card_r.width - mode_pad * 2.0 - mode_gap * 3.0).max(0.0) / 4.0)
+                        .min(max_mw);
+                    if mw >= 4.0 && mode_y + 20.0 <= card_r.bottom() {
+                        for m in 0..4u8 {
+                            mode_rects.push((
+                                m,
+                                Rect::new(
+                                    card_r.x + mode_pad + m as f32 * (mw + mode_gap),
+                                    mode_y,
+                                    mw,
+                                    20.0,
+                                ),
+                            ));
+                        }
+                    }
+                    let knob_y = mode_y + 24.0;
+                    let knob_h = (card_r.bottom() - knob_y - 4.0).clamp(0.0, 76.0);
+                    let pad_x = if card_r.width < 48.0 { 2.0 } else { 4.0 };
+                    let inner_w = (card_r.width - pad_x * 2.0).max(0.0);
+                    let kw = inner_w / display_ids.len().max(1) as f32;
+                    if inner_w >= 8.0 && knob_h >= 12.0 && kw >= 2.0 {
+                        for (pi, &pid) in display_ids.iter().enumerate() {
+                            knob_rects.push((
+                                pid,
+                                Rect::new(card_r.x + pad_x + pi as f32 * kw, knob_y, kw, knob_h),
+                            ));
+                        }
                     }
                 }
-                let knob_y = mode_y + 24.0;
-                let knob_h = (card_r.bottom() - knob_y - 4.0).clamp(0.0, 76.0);
-                let pad_x = if card_r.width < 48.0 { 2.0 } else { 4.0 };
-                let inner_w = (card_r.width - pad_x * 2.0).max(0.0);
-                let kw = inner_w / display_ids.len().max(1) as f32;
-                if inner_w >= 8.0 && knob_h >= 12.0 && kw >= 2.0 {
-                    for (pi, &pid) in display_ids.iter().enumerate() {
-                        knob_rects.push((
-                            pid,
-                            Rect::new(card_r.x + pad_x + pi as f32 * kw, knob_y, kw, knob_h),
-                        ));
-                    }
-                }
-            }
-            DeviceKindVm::ParallelRack => {
-                let (macro_x, macro_w, _, _) = parallel_columns(card_r);
-                if !dev.show_all_params {
-                    let cell_w = macro_w * 0.5;
-                    let row_gap = 10.0;
-                    let avail_h = (card_r.height - 52.0 - row_gap).max(0.0);
-                    let cell_h = (avail_h * 0.5).min(66.0);
-                    if cell_h >= 12.0 && cell_w >= 8.0 {
-                        for (pi, &pid) in display_ids.iter().take(4).enumerate() {
-                            let row = (pi / 2) as f32;
-                            let ky = card_r.y + 44.0 + row * (cell_h + row_gap);
-                            if ky + cell_h <= card_r.bottom() + 0.01 {
+                DeviceKindVm::ParallelRack => {
+                    let (macro_x, macro_w, _, _) = parallel_columns(card_r);
+                    if !dev.show_all_params {
+                        let cell_w = macro_w * 0.5;
+                        let row_gap = 10.0;
+                        let avail_h = (card_r.height - 52.0 - row_gap).max(0.0);
+                        let cell_h = (avail_h * 0.5).min(66.0);
+                        if cell_h >= 12.0 && cell_w >= 8.0 {
+                            for (pi, &pid) in display_ids.iter().take(4).enumerate() {
+                                let row = (pi / 2) as f32;
+                                let ky = card_r.y + 44.0 + row * (cell_h + row_gap);
+                                if ky + cell_h <= card_r.bottom() + 0.01 {
+                                    knob_rects.push((
+                                        pid,
+                                        Rect::new(
+                                            macro_x + (pi % 2) as f32 * cell_w,
+                                            ky,
+                                            cell_w,
+                                            cell_h,
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    } else if !display_ids.is_empty() && macro_w >= 8.0 {
+                        let count = display_ids.len();
+                        let top_y = card_r.y + 44.0;
+                        let inner_h = (card_r.bottom() - top_y - 4.0).max(0.0);
+                        let max_cols = if count > 12 {
+                            ((macro_w / 18.0).floor() as usize).clamp(2, 6)
+                        } else {
+                            ((macro_w / 24.0).floor() as usize).clamp(2, 4)
+                        };
+                        let cols = if count <= 4 {
+                            2.min(count)
+                        } else {
+                            max_cols.min(count)
+                        };
+                        let rows = count.div_ceil(cols).max(1);
+                        let row_gap = if rows > 4 {
+                            0.0
+                        } else if inner_h < 40.0 || rows > 2 {
+                            2.0
+                        } else {
+                            8.0
+                        };
+                        let avail_h = (inner_h - row_gap * rows.saturating_sub(1) as f32).max(0.0);
+                        let cell_h = (avail_h / rows as f32).min(66.0);
+                        let cell_w = macro_w / cols as f32;
+                        if cell_h >= 1.0 && cell_w >= 2.0 {
+                            for (pi, &pid) in display_ids.iter().enumerate() {
+                                let row = (pi / cols) as f32;
+                                let col = (pi % cols) as f32;
                                 knob_rects.push((
                                     pid,
                                     Rect::new(
-                                        macro_x + (pi % 2) as f32 * cell_w,
-                                        ky,
+                                        macro_x + col * cell_w,
+                                        top_y + row * (cell_h + row_gap),
                                         cell_w,
                                         cell_h,
                                     ),
@@ -1237,163 +1292,123 @@ pub fn layout_dock_with_state(
                             }
                         }
                     }
-                } else if !display_ids.is_empty() && macro_w >= 8.0 {
-                    let count = display_ids.len();
-                    let top_y = card_r.y + 44.0;
-                    let inner_h = (card_r.bottom() - top_y - 4.0).max(0.0);
-                    let max_cols = if count > 12 {
-                        ((macro_w / 18.0).floor() as usize).clamp(2, 6)
-                    } else {
-                        ((macro_w / 24.0).floor() as usize).clamp(2, 4)
-                    };
-                    let cols = if count <= 4 {
-                        2.min(count)
-                    } else {
-                        max_cols.min(count)
-                    };
-                    let rows = count.div_ceil(cols).max(1);
-                    let row_gap = if rows > 4 {
-                        0.0
-                    } else if inner_h < 40.0 || rows > 2 {
-                        2.0
-                    } else {
-                        8.0
-                    };
-                    let avail_h = (inner_h - row_gap * rows.saturating_sub(1) as f32).max(0.0);
-                    let cell_h = (avail_h / rows as f32).min(66.0);
-                    let cell_w = macro_w / cols as f32;
-                    if cell_h >= 1.0 && cell_w >= 2.0 {
+                }
+                DeviceKindVm::TiltEq => {
+                    let mode_y = card_r.y + card_r.height * 0.52;
+                    let mode_pad = 6.0;
+                    let mode_gap = 4.0;
+                    let bw = ((card_r.width - mode_pad * 2.0 - mode_gap).max(0.0) / 2.0).min(64.0);
+                    if bw >= 4.0 && mode_y + 20.0 <= card_r.bottom() {
+                        mode_rects.push((0, Rect::new(card_r.x + mode_pad, mode_y, bw, 20.0)));
+                        mode_rects.push((
+                            1,
+                            Rect::new(card_r.x + mode_pad + bw + mode_gap, mode_y, bw, 20.0),
+                        ));
+                    }
+                    let knob_y = mode_y + 24.0;
+                    let knob_h = (card_r.bottom() - knob_y - 4.0).clamp(0.0, 76.0);
+                    let pad_x = if card_r.width < 48.0 { 2.0 } else { 4.0 };
+                    let inner_w = (card_r.width - pad_x * 2.0).max(0.0);
+                    let kw = inner_w / display_ids.len().max(1) as f32;
+                    if inner_w >= 8.0 && knob_h >= 12.0 && kw >= 2.0 {
                         for (pi, &pid) in display_ids.iter().enumerate() {
-                            let row = (pi / cols) as f32;
-                            let col = (pi % cols) as f32;
                             knob_rects.push((
                                 pid,
-                                Rect::new(
-                                    macro_x + col * cell_w,
-                                    top_y + row * (cell_h + row_gap),
-                                    cell_w,
-                                    cell_h,
-                                ),
+                                Rect::new(card_r.x + pad_x + pi as f32 * kw, knob_y, kw, knob_h),
                             ));
                         }
                     }
                 }
-            }
-            DeviceKindVm::TiltEq => {
-                let mode_y = card_r.y + card_r.height * 0.52;
-                let mode_pad = 6.0;
-                let mode_gap = 4.0;
-                let bw = ((card_r.width - mode_pad * 2.0 - mode_gap).max(0.0) / 2.0).min(64.0);
-                if bw >= 4.0 && mode_y + 20.0 <= card_r.bottom() {
-                    mode_rects.push((0, Rect::new(card_r.x + mode_pad, mode_y, bw, 20.0)));
-                    mode_rects.push((
-                        1,
-                        Rect::new(card_r.x + mode_pad + bw + mode_gap, mode_y, bw, 20.0),
-                    ));
-                }
-                let knob_y = mode_y + 24.0;
-                let knob_h = (card_r.bottom() - knob_y - 4.0).clamp(0.0, 76.0);
-                let pad_x = if card_r.width < 48.0 { 2.0 } else { 4.0 };
-                let inner_w = (card_r.width - pad_x * 2.0).max(0.0);
-                let kw = inner_w / display_ids.len().max(1) as f32;
-                if inner_w >= 8.0 && knob_h >= 12.0 && kw >= 2.0 {
-                    for (pi, &pid) in display_ids.iter().enumerate() {
-                        knob_rects.push((
-                            pid,
-                            Rect::new(card_r.x + pad_x + pi as f32 * kw, knob_y, kw, knob_h),
-                        ));
-                    }
-                }
-            }
-            DeviceKindVm::BasicSynth
-            | DeviceKindVm::FmSynth
-            | DeviceKindVm::WavetableSynth
-            | DeviceKindVm::AudioRateFm
-            | DeviceKindVm::ModMatrixVoice
-            | DeviceKindVm::DrumKit
-            | DeviceKindVm::DrumMachine
-            | DeviceKindVm::PeakEq
-            | DeviceKindVm::Compressor
-            | DeviceKindVm::Chorus
-            | DeviceKindVm::Delay
-            | DeviceKindVm::FeedbackEcho
-            | DeviceKindVm::Reverb
-            | DeviceKindVm::Gain
-            | DeviceKindVm::Generic { .. } => {
-                let count = display_ids.len();
-                if count > 0 {
-                    let pad_x = if card_r.width < 64.0 { 4.0 } else { 8.0 };
-                    let inner_w = (card_r.width - pad_x * 2.0).max(0.0);
-                    let knob_top = if let Some(vr) = viewport_rect {
-                        vr.bottom() + 6.0
-                    } else {
-                        card_r.y + 30.0
-                    };
-                    let inner_h = (card_r.bottom() - knob_top - 4.0).max(0.0);
-                    let single_row = count == 1
-                        || (count <= 4 && inner_w >= count as f32 * 40.0)
-                        || (count <= 6 && inner_w >= count as f32 * 58.0 && inner_h < 108.0);
-                    if inner_w >= 8.0 && inner_h >= 14.0 {
-                        if single_row {
-                            let kw = inner_w / count as f32;
-                            let knob_h = inner_h.min(88.0);
-                            if kw >= 2.0 {
-                                for (pi, &pid) in display_ids.iter().enumerate() {
-                                    knob_rects.push((
-                                        pid,
-                                        Rect::new(
-                                            card_r.x + pad_x + pi as f32 * kw,
-                                            knob_top,
-                                            kw,
-                                            knob_h,
-                                        ),
-                                    ));
-                                }
-                            }
+                DeviceKindVm::BasicSynth
+                | DeviceKindVm::FmSynth
+                | DeviceKindVm::WavetableSynth
+                | DeviceKindVm::AudioRateFm
+                | DeviceKindVm::ModMatrixVoice
+                | DeviceKindVm::DrumKit
+                | DeviceKindVm::DrumMachine
+                | DeviceKindVm::PeakEq
+                | DeviceKindVm::Compressor
+                | DeviceKindVm::Chorus
+                | DeviceKindVm::Delay
+                | DeviceKindVm::FeedbackEcho
+                | DeviceKindVm::Reverb
+                | DeviceKindVm::Gain
+                | DeviceKindVm::Generic { .. } => {
+                    let count = display_ids.len();
+                    if count > 0 {
+                        let pad_x = if card_r.width < 64.0 { 4.0 } else { 8.0 };
+                        let inner_w = (card_r.width - pad_x * 2.0).max(0.0);
+                        let knob_top = if let Some(vr) = viewport_rect {
+                            vr.bottom() + 6.0
                         } else {
-                            let max_cols = if count > 16 {
-                                ((inner_w / 18.0).floor() as usize).clamp(4, 10)
+                            card_r.y + 30.0
+                        };
+                        let inner_h = (card_r.bottom() - knob_top - 4.0).max(0.0);
+                        let single_row = count == 1
+                            || (count <= 4 && inner_w >= count as f32 * 40.0)
+                            || (count <= 6 && inner_w >= count as f32 * 58.0 && inner_h < 108.0);
+                        if inner_w >= 8.0 && inner_h >= 14.0 {
+                            if single_row {
+                                let kw = inner_w / count as f32;
+                                let knob_h = inner_h.min(88.0);
+                                if kw >= 2.0 {
+                                    for (pi, &pid) in display_ids.iter().enumerate() {
+                                        knob_rects.push((
+                                            pid,
+                                            Rect::new(
+                                                card_r.x + pad_x + pi as f32 * kw,
+                                                knob_top,
+                                                kw,
+                                                knob_h,
+                                            ),
+                                        ));
+                                    }
+                                }
                             } else {
-                                ((inner_w / 32.0).floor() as usize).clamp(2, 6)
-                            };
-                            let cols = if count <= 6 {
-                                count.div_ceil(2).max(2)
-                            } else if count <= 8 {
-                                count.div_ceil(2).max(1)
-                            } else {
-                                max_cols.min(count)
-                            };
-                            let rows = count.div_ceil(cols).max(1);
-                            let row_gap = if rows > 4 {
-                                0.0
-                            } else if inner_h < 40.0 || rows > 2 {
-                                2.0
-                            } else {
-                                6.0
-                            };
-                            let avail_h = (inner_h - row_gap * rows.saturating_sub(1) as f32).max(0.0);
-                            let row_h = (avail_h / rows as f32).min(72.0);
-                            let kw = inner_w / cols as f32;
-                            if row_h >= 1.0 && kw >= 2.0 {
-                                for (pi, &pid) in display_ids.iter().enumerate() {
-                                    let row = (pi / cols) as f32;
-                                    let col = (pi % cols) as f32;
-                                    knob_rects.push((
-                                        pid,
-                                        Rect::new(
-                                            card_r.x + pad_x + col * kw,
-                                            knob_top + row * (row_h + row_gap),
-                                            kw,
-                                            row_h,
-                                        ),
-                                    ));
+                                let max_cols = if count > 16 {
+                                    ((inner_w / 18.0).floor() as usize).clamp(4, 10)
+                                } else {
+                                    ((inner_w / 32.0).floor() as usize).clamp(2, 6)
+                                };
+                                let cols = if count <= 6 {
+                                    count.div_ceil(2).max(2)
+                                } else if count <= 8 {
+                                    count.div_ceil(2).max(1)
+                                } else {
+                                    max_cols.min(count)
+                                };
+                                let rows = count.div_ceil(cols).max(1);
+                                let row_gap = if rows > 4 {
+                                    0.0
+                                } else if inner_h < 40.0 || rows > 2 {
+                                    2.0
+                                } else {
+                                    6.0
+                                };
+                                let avail_h =
+                                    (inner_h - row_gap * rows.saturating_sub(1) as f32).max(0.0);
+                                let row_h = (avail_h / rows as f32).min(72.0);
+                                let kw = inner_w / cols as f32;
+                                if row_h >= 1.0 && kw >= 2.0 {
+                                    for (pi, &pid) in display_ids.iter().enumerate() {
+                                        let row = (pi / cols) as f32;
+                                        let col = (pi % cols) as f32;
+                                        knob_rects.push((
+                                            pid,
+                                            Rect::new(
+                                                card_r.x + pad_x + col * kw,
+                                                knob_top + row * (row_h + row_gap),
+                                                kw,
+                                                row_h,
+                                            ),
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
         }
         let eq_curve_rect = if dev.container.is_some() {
             None
@@ -1431,10 +1446,8 @@ pub fn layout_dock_with_state(
             if idx + 1 < vm.devices.len() {
                 let slot_x = card_r.right() + 2.0;
                 if slot_x + 14.0 <= body.right() + 0.01 {
-                    chain_insert_slots.push((
-                        idx + 1,
-                        Rect::new(slot_x, lane1_cy - 13.0, 14.0, 26.0),
-                    ));
+                    chain_insert_slots
+                        .push((idx + 1, Rect::new(slot_x, lane1_cy - 13.0, 14.0, 26.0)));
                 }
             } else {
                 let slot_x = card_r.right() + 3.0;
@@ -1457,12 +1470,7 @@ pub fn layout_dock_with_state(
             let lane2_h = (body.bottom() - lane2_y).max(60.0);
             let lane2_r = Rect::new(body.x, lane2_y, body.width, lane2_h);
             let add_w = 248.0_f32.min((lane2_r.width - 80.0).max(110.0));
-            let add_btn = Rect::new(
-                lane2_r.x + 62.0,
-                lane2_r.center().y - 15.0,
-                add_w,
-                30.0,
-            );
+            let add_btn = Rect::new(lane2_r.x + 62.0, lane2_r.center().y - 15.0, add_w, 30.0);
             (Some(lane2_r), add_btn)
         } else {
             (None, Rect::ZERO)
@@ -1571,10 +1579,14 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
         ] {
             if !r.is_empty() {
                 hits.add(
-                    HitRegion::new(id, r, Sense::CLICK | Sense::DRAG | Sense::SCROLL | Sense::FOCUS)
-                        .layer(ZLayer::Base)
-                        .cursor(CursorIcon::ResizeNs)
-                        .auto_slop(),
+                    HitRegion::new(
+                        id,
+                        r,
+                        Sense::CLICK | Sense::DRAG | Sense::SCROLL | Sense::FOCUS,
+                    )
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::ResizeNs)
+                    .auto_slop(),
                 );
             }
         }
@@ -2086,7 +2098,9 @@ pub fn paint_dock_full(
             radius: 3.0,
             color: track_color,
         });
-        let tr_name = vm.selected_track().map_or("未选择轨道", |t| t.name.as_str());
+        let tr_name = vm
+            .selected_track()
+            .map_or("未选择轨道", |t| t.name.as_str());
         let name_w = ctx
             .text
             .measure(tr_name, &type_scale::LABEL_12)
@@ -2145,8 +2159,8 @@ pub fn paint_dock_full(
                 .map(|d| d.id)
                 .or_else(|| vm.devices.first().map(|d| d.id))
                 .unwrap_or(0);
-            let any_expanded = mod_state.is_expanded(sel_dev_id)
-                || !mod_state.expanded_devices.is_empty();
+            let any_expanded =
+                mod_state.is_expanded(sel_dev_id) || !mod_state.expanded_devices.is_empty();
             let mod_count = mod_state.slots.len();
             let lbl = if mod_state.mapping_slot.is_some() {
                 "映射中...".to_owned()
@@ -2172,14 +2186,7 @@ pub fn paint_dock_full(
     }
 
     if let Some(mixer) = &layout.mixer {
-        paint_mixer_with_overlay(
-            ctx,
-            layout.body,
-            mixer,
-            vm,
-            input,
-            overlay.as_deref_mut(),
-        );
+        paint_mixer_with_overlay(ctx, layout.body, mixer, vm, input, overlay.as_deref_mut());
         if mod_state.mapping_slot.is_some() {
             paint_mixer_mod_map_targets(ctx, mixer, input);
         }
@@ -2213,12 +2220,17 @@ pub fn paint_dock_full(
                     paint_mod_strip(ctx, strip, mod_state, track_color, input);
                 }
                 let ov_ref = overlay.as_deref_mut();
-                cards::paint_device_card_with_overlay(ctx, card, dev, vm, track_color, input, ov_ref);
+                cards::paint_device_card_with_overlay(
+                    ctx,
+                    card,
+                    dev,
+                    vm,
+                    track_color,
+                    input,
+                    ov_ref,
+                );
                 if let Some(ov) = overlay.as_deref_mut() {
-                    let telem = vm
-                        .device_telemetry
-                        .iter()
-                        .find(|t| t.device_id == dev.id);
+                    let telem = vm.device_telemetry.iter().find(|t| t.device_id == dev.id);
                     let spec = telem
                         .filter(|t| !t.spectrum_db.is_empty())
                         .map(|t| t.spectrum_db.as_slice());
@@ -2236,7 +2248,11 @@ pub fn paint_dock_full(
                     );
                 }
                 if !card.all_params_rect.is_empty() {
-                    let lbl = if dev.show_all_params { "精选" } else { "全部" };
+                    let lbl = if dev.show_all_params {
+                        "精选"
+                    } else {
+                        "全部"
+                    };
                     draw_pill_button(
                         ctx,
                         card.all_params_rect,
@@ -2254,7 +2270,11 @@ pub fn paint_dock_full(
                 if !card.graph_toggle_rect.is_empty() {
                     let wide = card.graph_toggle_rect.width >= 48.0;
                     let lbl = if dev.container.is_some() {
-                        if wide { "自由模组" } else { "模" }
+                        if wide {
+                            "自由模组"
+                        } else {
+                            "模"
+                        }
                     } else if wide {
                         "模块图"
                     } else {
@@ -2314,7 +2334,11 @@ pub fn paint_dock_full(
                 draw_well(
                     slot_r,
                     radius::CHIP,
-                    Some(if state.hovered { pal.raised } else { pal.sheet_2 }),
+                    Some(if state.hovered {
+                        pal.raised
+                    } else {
+                        pal.sheet_2
+                    }),
                     pal,
                     ctx.cmds,
                 );
@@ -2656,7 +2680,11 @@ fn paint_mod_strip(
         ctx.cmds.push(Command::Circle {
             center: Point::new(dot_x, dot_y),
             radius: dot_r,
-            color: if is_mapping { pal.playhead } else { track_color },
+            color: if is_mapping {
+                pal.playhead
+            } else {
+                track_color
+            },
         });
 
         // Slot name
@@ -2810,18 +2838,23 @@ fn paint_card_mod_map_targets(
     }
 }
 
-fn paint_mixer_mod_map_targets(
-    ctx: &mut PaintCtx<'_>,
-    mixer: &MixerLayout,
-    input: &InputState,
-) {
+fn paint_mixer_mod_map_targets(ctx: &mut PaintCtx<'_>, mixer: &MixerLayout, input: &InputState) {
     let pal = ctx.palette;
     for st in &mixer.strips {
         for (wid, r) in [
-            (crate::mixer::ID_MIX_PAN_BASE.child(st.track_id), Some(st.pan_rect)),
+            (
+                crate::mixer::ID_MIX_PAN_BASE.child(st.track_id),
+                Some(st.pan_rect),
+            ),
             (crate::mixer::ID_MIX_FX_BASE.child(st.track_id), st.fx_rect),
-            (crate::mixer::ID_MIX_ROOM_BASE.child(st.track_id), st.room_rect),
-            (crate::mixer::ID_MIX_FADER_BASE.child(st.track_id), Some(st.fader_rect)),
+            (
+                crate::mixer::ID_MIX_ROOM_BASE.child(st.track_id),
+                st.room_rect,
+            ),
+            (
+                crate::mixer::ID_MIX_FADER_BASE.child(st.track_id),
+                Some(st.fader_rect),
+            ),
         ] {
             if let Some(target_r) = r.filter(|rect| !rect.is_empty()) {
                 let hovered = input.hovered() == Some(wid);
@@ -2851,11 +2884,7 @@ fn paint_clip_dock_editor(
 ) {
     let pal = ctx.palette;
     draw_well(body, radius::CARD, Some(pal.raised), pal, ctx.cmds);
-    let Some(clip) = vm
-        .clips
-        .iter()
-        .find(|c| c.id == clip_ed.clip_id)
-    else {
+    let Some(clip) = vm.clips.iter().find(|c| c.id == clip_ed.clip_id) else {
         ctx.text.draw_label(
             "未选择片段 — 请在编排视图点击音频或 MIDI 片段",
             &type_scale::BODY_12,
@@ -2893,7 +2922,11 @@ fn paint_clip_dock_editor(
         let title = format!(
             "{} · {}  起 {:.1} 小节  长 {:.1} 小节  播放头 +{:.1} 拍",
             clip.title,
-            if is_midi { "MIDI 片段" } else { "音频片段" },
+            if is_midi {
+                "MIDI 片段"
+            } else {
+                "音频片段"
+            },
             start_bar,
             length_bars,
             ph_rel_beats
@@ -2926,7 +2959,11 @@ fn paint_clip_dock_editor(
         draw_pill_button(
             ctx,
             clip_ed.loop_btn,
-            Some(if clip.loop_enabled { "循环 开" } else { "循环 关" }),
+            Some(if clip.loop_enabled {
+                "循环 开"
+            } else {
+                "循环 关"
+            }),
             None,
             if clip.loop_enabled {
                 PillVariant::Tinted(pal.playhead)
@@ -2939,7 +2976,11 @@ fn paint_clip_dock_editor(
     draw_pill_button(
         ctx,
         clip_ed.open_edit_btn,
-        Some(if is_midi { "钢琴卷帘" } else { "拼接视图" }),
+        Some(if is_midi {
+            "钢琴卷帘"
+        } else {
+            "拼接视图"
+        }),
         None,
         PillVariant::Primary,
         WidgetState::from_input(ID_CLIP_DOCK_OPEN_EDIT, input),
@@ -2963,11 +3004,51 @@ fn paint_clip_dock_editor(
         KnobStyle::Standard
     };
     for (wid, rect, val, def, bip, lbl, ro) in [
-        (ID_CLIP_DOCK_GAIN, clip_ed.gain_knob, gain_n, 24.0 / 36.0, true, "增益", gain_txt.as_str()),
-        (ID_CLIP_DOCK_TRANSPOSE, clip_ed.transpose_knob, trans_n, 0.5, true, "移调", trans_txt.as_str()),
-        (ID_CLIP_DOCK_PITCH_FINE, clip_ed.pitch_fine_knob, fine_n, 0.5, true, "微调", fine_txt.as_str()),
-        (ID_CLIP_DOCK_FADE_IN, clip_ed.fade_in_knob, fi_n, 0.0, false, "淡入", fi_txt.as_str()),
-        (ID_CLIP_DOCK_FADE_OUT, clip_ed.fade_out_knob, fo_n, 0.0, false, "淡出", fo_txt.as_str()),
+        (
+            ID_CLIP_DOCK_GAIN,
+            clip_ed.gain_knob,
+            gain_n,
+            24.0 / 36.0,
+            true,
+            "增益",
+            gain_txt.as_str(),
+        ),
+        (
+            ID_CLIP_DOCK_TRANSPOSE,
+            clip_ed.transpose_knob,
+            trans_n,
+            0.5,
+            true,
+            "移调",
+            trans_txt.as_str(),
+        ),
+        (
+            ID_CLIP_DOCK_PITCH_FINE,
+            clip_ed.pitch_fine_knob,
+            fine_n,
+            0.5,
+            true,
+            "微调",
+            fine_txt.as_str(),
+        ),
+        (
+            ID_CLIP_DOCK_FADE_IN,
+            clip_ed.fade_in_knob,
+            fi_n,
+            0.0,
+            false,
+            "淡入",
+            fi_txt.as_str(),
+        ),
+        (
+            ID_CLIP_DOCK_FADE_OUT,
+            clip_ed.fade_out_knob,
+            fo_n,
+            0.0,
+            false,
+            "淡出",
+            fo_txt.as_str(),
+        ),
     ] {
         if !rect.is_empty() {
             let _ = draw_knob(
@@ -3010,7 +3091,11 @@ fn paint_clip_dock_editor(
         draw_pill_button(
             ctx,
             clip_ed.env_link_btn,
-            Some(if extras.envelope_linked { "包络 关联" } else { "包络 独立" }),
+            Some(if extras.envelope_linked {
+                "包络 关联"
+            } else {
+                "包络 独立"
+            }),
             Some(Icon::Link),
             PillVariant::Neutral,
             WidgetState::from_input(ID_CLIP_DOCK_ENV_LINK, input).active(extras.envelope_linked),
@@ -3143,7 +3228,8 @@ fn paint_clip_dock_editor(
 
         if clip.loop_enabled && length_bars > 0.0 {
             let ls_frac = (extras.loop_start_bars / length_bars as f32).clamp(0.0, 0.95);
-            let ll_frac = (clip.loop_bars.max(0.25) / length_bars as f32).clamp(0.05, 1.0 - ls_frac);
+            let ll_frac =
+                (clip.loop_bars.max(0.25) / length_bars as f32).clamp(0.05, 1.0 - ls_frac);
             let lx = pr.x + ls_frac * pr.width;
             let lw = (ll_frac * pr.width).max(6.0);
             ctx.cmds.push(Command::Rect {
@@ -3180,13 +3266,20 @@ fn paint_clip_dock_editor(
         if is_midi {
             if clip.id == vm.selected_clip_id && !vm.midi_notes.is_empty() {
                 let p_lo = vm.midi_notes.iter().map(|n| n.pitch).min().unwrap_or(48);
-                let p_hi = vm.midi_notes.iter().map(|n| n.pitch).max().unwrap_or(72).max(p_lo + 1);
+                let p_hi = vm
+                    .midi_notes
+                    .iter()
+                    .map(|n| n.pitch)
+                    .max()
+                    .unwrap_or(72)
+                    .max(p_lo + 1);
                 let span_b = (clip.length_ticks / PPQ).max(1.0) as f32;
                 let span_p = (p_hi - p_lo + 1).max(1) as f32;
                 let note_h = (wave_r.height / span_p).clamp(2.5, 6.0);
                 for n in &vm.midi_notes {
                     let nx = wave_r.x + (n.start_beat / span_b).clamp(0.0, 1.0) * wave_r.width;
-                    let nw = ((n.len_beats / span_b) * wave_r.width).clamp(2.0, wave_r.right() - nx);
+                    let nw =
+                        ((n.len_beats / span_b) * wave_r.width).clamp(2.0, wave_r.right() - nx);
                     let ny = wave_r.y
                         + ((p_hi - n.pitch) as f32 / span_p) * (wave_r.height - note_h).max(0.0);
                     ctx.cmds.push(Command::Rect {
@@ -3199,7 +3292,8 @@ fn paint_clip_dock_editor(
                 for n in &clip.mini_notes {
                     let nx = wave_r.x + n.start_norm.clamp(0.0, 1.0) * wave_r.width;
                     let nw = (n.len_norm * wave_r.width).clamp(2.0, wave_r.right() - nx);
-                    let ny = wave_r.y + (1.0 - n.pitch_norm.clamp(0.0, 1.0)) * (wave_r.height - 4.0).max(0.0);
+                    let ny = wave_r.y
+                        + (1.0 - n.pitch_norm.clamp(0.0, 1.0)) * (wave_r.height - 4.0).max(0.0);
                     ctx.cmds.push(Command::Rect {
                         rect: Rect::new(nx, ny, nw, 3.5),
                         radius: 1.5,
@@ -3220,8 +3314,10 @@ fn paint_clip_dock_editor(
             draw_waveform_columns(wave_r, &clip.peaks, track_color.with_alpha(0.80), ctx.cmds);
             // Fade-in / Fade-out envelope shading
             let len_t = clip.length_ticks.max(1.0);
-            let fi_w = ((clip.fade_in_ticks / len_t) as f32 * wave_r.width).clamp(0.0, wave_r.width * 0.45);
-            let fo_w = ((clip.fade_out_ticks / len_t) as f32 * wave_r.width).clamp(0.0, wave_r.width * 0.45);
+            let fi_w = ((clip.fade_in_ticks / len_t) as f32 * wave_r.width)
+                .clamp(0.0, wave_r.width * 0.45);
+            let fo_w = ((clip.fade_out_ticks / len_t) as f32 * wave_r.width)
+                .clamp(0.0, wave_r.width * 0.45);
             if fi_w > 1.0 {
                 ctx.cmds.push(Command::Line {
                     from: Point::new(wave_r.x, wave_r.bottom()),
@@ -3377,8 +3473,7 @@ mod tests {
                     assert!(
                         !shaped.truncated,
                         "Knob readout {:?} on {} truncated at {win_w}x{win_h}@1.5x (kr={kr:?})",
-                        p.readout,
-                        dev.name
+                        p.readout, dev.name
                     );
                 }
                 if let Some(eq_r) = card.eq_curve_rect {
@@ -3579,7 +3674,10 @@ mod tests {
         let dock_l = layout_dock_with_state(dock_r, &vm, &ws, &mod_state);
         assert_eq!(dock_l.cards.len(), track_devs.len());
         let card1 = dock_l.cards.iter().find(|c| c.device_id == dev1).unwrap();
-        let strip = card1.mod_strip.as_ref().expect("expanded mod strip on dev1");
+        let strip = card1
+            .mod_strip
+            .as_ref()
+            .expect("expanded mod strip on dev1");
         assert!(strip.rect.y >= dock_l.body.y - 0.01);
         assert!(strip.rect.bottom() <= card1.rect.y + 0.01);
         assert_eq!(strip.slots.len(), 2);
@@ -3587,8 +3685,12 @@ mod tests {
         let mut hits = HitStack::new();
         register_dock_hits(&dock_l, &mut hits);
         assert!(hits.hit(strip.add_btn.center(), Sense::CLICK).is_some());
-        assert!(hits.hit(strip.slots[0].map_btn.center(), Sense::CLICK).is_some());
-        assert!(hits.hit(strip.slots[0].remove_btn.center(), Sense::CLICK).is_some());
+        assert!(hits
+            .hit(strip.slots[0].map_btn.center(), Sense::CLICK)
+            .is_some());
+        assert!(hits
+            .hit(strip.slots[0].remove_btn.center(), Sense::CLICK)
+            .is_some());
 
         let mut text = TextEngine::bundled_only();
         let craft = ThemeCraft::for_theme(ThemeId::Night);
@@ -3673,9 +3775,15 @@ mod tests {
 
             let mut hits = HitStack::new();
             register_dock_hits(&dock_l, &mut hits);
-            assert!(hits.hit(clip_ed.warp_mode_btn.center(), Sense::CLICK).is_some());
-            assert!(hits.hit(clip_ed.env_link_btn.center(), Sense::CLICK).is_some());
-            assert!(hits.hit(clip_ed.preview_rect.center(), Sense::CLICK).is_some());
+            assert!(hits
+                .hit(clip_ed.warp_mode_btn.center(), Sense::CLICK)
+                .is_some());
+            assert!(hits
+                .hit(clip_ed.env_link_btn.center(), Sense::CLICK)
+                .is_some());
+            assert!(hits
+                .hit(clip_ed.preview_rect.center(), Sense::CLICK)
+                .is_some());
 
             for theme in ThemeId::ALL {
                 let craft = ThemeCraft::for_theme(theme);

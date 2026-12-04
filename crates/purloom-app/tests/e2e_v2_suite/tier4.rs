@@ -38,7 +38,13 @@ fn t4_s01_starter_to_full_song_edit_mix_export_roundtrip() {
     dialogs.queue_export_dawproject(Some(daw_out.clone()));
 
     let mut app = SilentE2eApp::new_with_dialogs(dialogs);
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
 
     // 1. Insert Wavetable Synth from Browser
@@ -62,11 +68,19 @@ fn t4_s01_starter_to_full_song_edit_mix_export_roundtrip() {
     let grid = app.require_hit(piano_roll::ID_PR_GRID);
     app.drag_from_to(
         Point::new(grid.x + grid.width * 0.72, grid.y + grid.height * 0.4),
-        Point::new(grid.x + grid.width * 0.72 + 28.0, grid.y + grid.height * 0.4),
+        Point::new(
+            grid.x + grid.width * 0.72 + 28.0,
+            grid.y + grid.height * 0.4,
+        ),
         Modifiers::default(),
     );
     assert_eq!(
-        app.studio().project().note_clip(ClipId(cid)).unwrap().notes().len(),
+        app.studio()
+            .project()
+            .note_clip(ClipId(cid))
+            .unwrap()
+            .notes()
+            .len(),
         n0 + 1
     );
 
@@ -108,9 +122,18 @@ fn t4_s02_multi_track_comping_to_bounce_production_flow() {
     let mut dialogs = QueuedV2Dialogs::default();
     dialogs.queue_audio_files(vec![wav]);
     let mut app = SilentE2eApp::new_with_dialogs(dialogs);
-    let kick_id = app.vm().tracks.iter().find(|t| t.name == "Kick Audio").unwrap().id;
+    let kick_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Kick Audio")
+        .unwrap()
+        .id;
     let before_assets: HashSet<_> = app.studio().project().assets().keys().copied().collect();
-    app.dispatch(&[V2Action::SelectTrack(kick_id), V2Action::ImportAudio { files: vec![] }]);
+    app.dispatch(&[
+        V2Action::SelectTrack(kick_id),
+        V2Action::ImportAudio { files: vec![] },
+    ]);
     assert!(app.pump_until(Duration::from_secs(3), |a| {
         a.studio()
             .project()
@@ -127,13 +150,23 @@ fn t4_s02_multi_track_comping_to_bounce_production_flow() {
         .expect("newly imported asset");
     let bar = app.studio().bar_ticks();
     app.studio_mut()
-        .split_recording_into_take_lanes(TrackId(kick_id), asset_id, Tick(0), Tick(bar * 2), bar * 6)
+        .split_recording_into_take_lanes(
+            TrackId(kick_id),
+            asset_id,
+            Tick(0),
+            Tick(bar * 2),
+            bar * 6,
+        )
         .unwrap();
     app.app_mut().poll_and_sync(0.0);
     app.click_widget(footer::ID_TOGGLE_COMP);
 
-    let ranges_before: Vec<Vec<(f32, f32)>> =
-        app.vm().comp_takes.iter().map(|t| t.active_ranges.clone()).collect();
+    let ranges_before: Vec<Vec<(f32, f32)>> = app
+        .vm()
+        .comp_takes
+        .iter()
+        .map(|t| t.active_ranges.clone())
+        .collect();
     for (idx, frac) in [(0usize, 0.15_f32), (1, 0.45), (2, 0.75)] {
         let tid = app.vm().comp_takes[idx].id;
         let lr = app.require_hit(comping::ID_COMP_TAKE_BASE.child(tid));
@@ -143,8 +176,12 @@ fn t4_s02_multi_track_comping_to_bounce_production_flow() {
             Modifiers::default(),
         );
     }
-    let ranges_after: Vec<Vec<(f32, f32)>> =
-        app.vm().comp_takes.iter().map(|t| t.active_ranges.clone()).collect();
+    let ranges_after: Vec<Vec<(f32, f32)>> = app
+        .vm()
+        .comp_takes
+        .iter()
+        .map(|t| t.active_ranges.clone())
+        .collect();
     assert_ne!(
         ranges_after, ranges_before,
         "swiping comp_takes[0..3] must update active_ranges before ID_COMP_FLATTEN"
@@ -163,7 +200,13 @@ fn t4_s02_multi_track_comping_to_bounce_production_flow() {
 #[test]
 fn t4_s03_mpe_expressive_midi_composition_and_quantize() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
     app.click_widget(footer::ID_VIEW_EDIT);
     let cid = app.vm().selected_clip_id;
@@ -260,8 +303,11 @@ fn t4_s04_sound_design_14_factory_devices_and_mod_halos() {
         );
     }
     let regions = app.shell_regions();
-    let dock_l =
-        device_dock::layout_dock(regions.bottom.unwrap(), app.vm(), &app.workbench().workspace);
+    let dock_l = device_dock::layout_dock(
+        regions.bottom.unwrap(),
+        app.vm(),
+        &app.workbench().workspace,
+    );
     for (dev, card) in app.vm().devices.iter().zip(dock_l.cards.iter()) {
         let expected_curated = dev
             .surface
@@ -336,12 +382,34 @@ fn t4_s06_1280x720_laptop_150pct_hidpi_zero_clipping_audit() {
     let r = app.shell_regions();
     let top_l = topbar::layout_topbar(r.topbar);
     let arr_l = arranger::layout_arranger(r.center, app.vm());
-    assert!(!te.shape_line("Meadow ⌄", &type_scale::LABEL_12, Some(top_l.preset_btn.width - 8.0)).truncated);
-    assert!(!te.shape_line("分割", &type_scale::CAPTION_10, Some(arr_l.split_btn.width - 14.0)).truncated);
-    assert!(!te.shape_line("并轨", &type_scale::CAPTION_10, Some(arr_l.bounce_btn.width - 14.0)).truncated);
+    assert!(
+        !te.shape_line(
+            "Meadow ⌄",
+            &type_scale::LABEL_12,
+            Some(top_l.preset_btn.width - 8.0)
+        )
+        .truncated
+    );
+    assert!(
+        !te.shape_line(
+            "分割",
+            &type_scale::CAPTION_10,
+            Some(arr_l.split_btn.width - 14.0)
+        )
+        .truncated
+    );
+    assert!(
+        !te.shape_line(
+            "并轨",
+            &type_scale::CAPTION_10,
+            Some(arr_l.bounce_btn.width - 14.0)
+        )
+        .truncated
+    );
     app.click_widget(footer::ID_VIEW_MIX);
     let r_mix = app.shell_regions();
-    let dock_l = device_dock::layout_dock(r_mix.bottom.unwrap(), app.vm(), &app.workbench().workspace);
+    let dock_l =
+        device_dock::layout_dock(r_mix.bottom.unwrap(), app.vm(), &app.workbench().workspace);
     let lr = dock_l.mixer.unwrap().loudness_rect;
     let target_w = te.measure("目标 -14", &type_scale::CAPTION_10).0;
     assert!(lr.width - 31.0 >= target_w + 6.0);
@@ -403,7 +471,13 @@ fn t4_s09_host_truth_persistence_crash_free_reopen() {
     let drums_id;
     {
         let mut app = SilentE2eApp::new_in(proj_dir.clone(), None);
-        drums_id = app.vm().tracks.iter().find(|t| t.name == "Drums").unwrap().id;
+        drums_id = app
+            .vm()
+            .tracks
+            .iter()
+            .find(|t| t.name == "Drums")
+            .unwrap()
+            .id;
         app.click_widget(topbar::ID_METRONOME);
         app.click_widget(topbar::ID_AUTOMATION);
         app.click_widget(arranger::ID_MUTE_BASE.child(drums_id));
@@ -418,7 +492,15 @@ fn t4_s09_host_truth_persistence_crash_free_reopen() {
     assert!((reopened.vm().bpm - 132.0).abs() < 0.1);
     assert!(reopened.vm().metronome);
     assert!(reopened.vm().automation_arm);
-    assert!(reopened.vm().tracks.iter().find(|t| t.id == drums_id).unwrap().mute);
+    assert!(
+        reopened
+            .vm()
+            .tracks
+            .iter()
+            .find(|t| t.id == drums_id)
+            .unwrap()
+            .mute
+    );
 }
 
 #[test]
@@ -485,7 +567,11 @@ fn t4_s10_dist_win64_release_smoke_and_interchange_roundtrip() {
     assert_eq!(
         run_purloom_cli(
             &exe,
-            &["export-midi", pfile.to_str().unwrap(), mid.to_str().unwrap()],
+            &[
+                "export-midi",
+                pfile.to_str().unwrap(),
+                mid.to_str().unwrap()
+            ],
             &[],
         )
         .status
@@ -495,7 +581,11 @@ fn t4_s10_dist_win64_release_smoke_and_interchange_roundtrip() {
     assert_eq!(
         run_purloom_cli(
             &exe,
-            &["import-midi", mid.to_str().unwrap(), re_mid_proj.to_str().unwrap()],
+            &[
+                "import-midi",
+                mid.to_str().unwrap(),
+                re_mid_proj.to_str().unwrap()
+            ],
             &[],
         )
         .status

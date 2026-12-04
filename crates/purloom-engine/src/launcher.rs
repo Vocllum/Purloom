@@ -184,9 +184,8 @@ impl LaunchGrid {
                 let next_bar = bar_start.saturating_add(bar);
                 let step = timing.step_ticks(meter).map_or(bar, |t| t.0).max(1);
                 let rel = tick.0.saturating_sub(bar_start);
-                let next_sub = bar_start.saturating_add(
-                    rel.div_euclid(step).saturating_add(1).saturating_mul(step),
-                );
+                let next_sub = bar_start
+                    .saturating_add(rel.div_euclid(step).saturating_add(1).saturating_mul(step));
                 next_sub.min(next_bar)
             }
             LaunchTiming::NextBar | LaunchTiming::TwoBars | LaunchTiming::FourBars => {
@@ -750,7 +749,11 @@ impl Launcher {
         self.publish();
     }
 
-    fn resolve_follow_target(&mut self, current_idx: usize, kind: FollowActionKind) -> Option<Source> {
+    fn resolve_follow_target(
+        &mut self,
+        current_idx: usize,
+        kind: FollowActionKind,
+    ) -> Option<Source> {
         let len = self.slots.len();
         if len == 0 {
             return None;
@@ -1158,7 +1161,12 @@ mod tests {
         let mut replay = make_launcher();
         assert!(replay.set_slot_follow_action(
             0,
-            FollowAction::new(FollowActionKind::PlayAgain, 1.0, FollowActionKind::None, 0.0),
+            FollowAction::new(
+                FollowActionKind::PlayAgain,
+                1.0,
+                FollowActionKind::None,
+                0.0
+            ),
             300,
         ));
         assert!(replay.launch_clip(0, ClipId(1), 0));

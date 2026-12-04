@@ -143,24 +143,59 @@ fn ambient_clock_calms_while_playing_and_freezes_when_recording() {
     assert!(c.advance_for(&tide, 0.1, 120.0, TransportMood::Idle, false) > t);
     let alu = ThemeCraft::anodized_aluminum(ThemeId::Day.palette().select.with_alpha(0.28));
     assert_eq!(
-        c.advance_with_mode(&alu, AmbientMode::Calm, 0.1, 120.0, TransportMood::Idle, false),
+        c.advance_with_mode(
+            &alu,
+            AmbientMode::Calm,
+            0.1,
+            120.0,
+            TransportMood::Idle,
+            false
+        ),
         None
     );
     assert_eq!(
-        c.advance_with_mode(&tide, AmbientMode::Off, 0.1, 120.0, TransportMood::Idle, false),
+        c.advance_with_mode(
+            &tide,
+            AmbientMode::Off,
+            0.1,
+            120.0,
+            TransportMood::Idle,
+            false
+        ),
         None
     );
     assert_eq!(
-        c.advance_with_mode(&tide, AmbientMode::Static, 0.1, 120.0, TransportMood::Idle, false),
+        c.advance_with_mode(
+            &tide,
+            AmbientMode::Static,
+            0.1,
+            120.0,
+            TransportMood::Idle,
+            false
+        ),
         Some(0.0)
     );
     let t_before = c.time();
     let t_calm = c
-        .advance_with_mode(&tide, AmbientMode::Calm, 0.1, 120.0, TransportMood::Idle, false)
+        .advance_with_mode(
+            &tide,
+            AmbientMode::Calm,
+            0.1,
+            120.0,
+            TransportMood::Idle,
+            false,
+        )
         .unwrap();
     assert!(t_calm > t_before);
     assert_eq!(
-        c.advance_with_mode(&tide, AmbientMode::Calm, 0.1, 120.0, TransportMood::Idle, true),
+        c.advance_with_mode(
+            &tide,
+            AmbientMode::Calm,
+            0.1,
+            120.0,
+            TransportMood::Idle,
+            true
+        ),
         Some(t_calm)
     );
     assert_eq!(c.backdrop_time_for(&tide, AmbientMode::Calm), Some(t_calm));
@@ -199,9 +234,11 @@ fn same_frame_hit_testing_uses_current_geometry() {
         knob,
         "slop"
     );
-    let auto_small = HitRegion::new(knob, Rect::new(0.0, 0.0, 15.0, 15.0), Sense::CLICK).auto_slop();
+    let auto_small =
+        HitRegion::new(knob, Rect::new(0.0, 0.0, 15.0, 15.0), Sense::CLICK).auto_slop();
     assert_eq!(auto_small.slop, SMALL_TARGET_SLOP);
-    let auto_large = HitRegion::new(knob, Rect::new(0.0, 0.0, 60.0, 24.0), Sense::CLICK).auto_slop();
+    let auto_large =
+        HitRegion::new(knob, Rect::new(0.0, 0.0, 60.0, 24.0), Sense::CLICK).auto_slop();
     assert_eq!(auto_large.slop, 0.0);
     assert_eq!(
         HitRegion::small_target(knob, Rect::new(0.0, 0.0, 12.0, 12.0), Sense::CLICK).slop,
@@ -435,9 +472,15 @@ fn control_craft_defaults_to_glaze_and_isolates_overrides() {
     .sanitized();
     assert_eq!(params.highlight_strength, 1.5);
     assert_eq!(params.shadow_strength, 0.0);
-    assert_eq!(params.gloss_exponent, ControlCraftParams::DEFAULT.gloss_exponent);
+    assert_eq!(
+        params.gloss_exponent,
+        ControlCraftParams::DEFAULT.gloss_exponent
+    );
     assert_eq!(params.warmth, 1.0);
-    assert_eq!(params.groove_depth, ControlCraftParams::DEFAULT.groove_depth);
+    assert_eq!(
+        params.groove_depth,
+        ControlCraftParams::DEFAULT.groove_depth
+    );
 
     let mut ws = Workspace::default();
     assert_eq!(ws.craft_override, None);
@@ -456,7 +499,8 @@ fn theme_pack_validates_schema_floats_clamping_and_path_traversal() {
     };
 
     // 1. Legacy flat 30-token JSON remains 100% compatible via both Palette and ThemeManifest
-    let legacy_json = include_str!("../../purloom-app/tests/fixtures/themes/anodized_aluminum.json");
+    let legacy_json =
+        include_str!("../../purloom-app/tests/fixtures/themes/anodized_aluminum.json");
     let pal = Palette::from_json_str(legacy_json).expect("Palette::from_json_str parses fixture");
     let manifest = ThemeManifest::from_json_str(legacy_json).expect("ThemeManifest parses fixture");
     assert_eq!(manifest.resolved_palette(), pal);
@@ -534,10 +578,8 @@ fn theme_pack_validates_schema_floats_clamping_and_path_traversal() {
     ));
 
     // 6. Verify symlink escape rejection on disk
-    let tmp_root = std::env::temp_dir().join(format!(
-        "purloom-themepack-test-{}",
-        std::process::id()
-    ));
+    let tmp_root =
+        std::env::temp_dir().join(format!("purloom-themepack-test-{}", std::process::id()));
     let pack_dir = tmp_root.join("pack");
     let outside_dir = tmp_root.join("outside");
     let _ = std::fs::remove_dir_all(&tmp_root);
@@ -565,21 +607,34 @@ fn theme_pack_inherits_omitted_layers_from_base_preset_and_enforces_topbar_contr
     };
 
     // 1. Minimal Tide ThemePack preserves TideOcean, SandGrain/SeaGlass, sheet_opacity 0.94, and topbar backing.
-    let tide_min_json = r#"{"schema_version": 1, "id": "tide_min", "name": "Tide Minimal", "base_preset": "Tide"}"#;
+    let tide_min_json =
+        r#"{"schema_version": 1, "id": "tide_min", "name": "Tide Minimal", "base_preset": "Tide"}"#;
     let tide_min = ThemePack::from_json_str(tide_min_json).expect("parse tide_min");
     let tide_pal = tide_min.resolved_palette();
     let tide_craft = tide_min.to_theme_craft(&tide_pal);
     let tide_builtin = ThemeCraft::for_theme(ThemeId::Tide);
     assert_eq!(tide_min.effective_theme_id(&tide_pal), ThemeId::Tide);
     assert_eq!(tide_craft, tide_builtin);
-    assert_eq!(tide_craft.backdrop_variant, Some(BackdropShaderKind::TideOcean.variant_id()));
-    assert_eq!(tide_craft.clip_material.header_style, ClipHeaderMaterial::SandGrain);
-    assert_eq!(tide_craft.clip_material.body_style, ClipBodyMaterial::SeaGlass);
+    assert_eq!(
+        tide_craft.backdrop_variant,
+        Some(BackdropShaderKind::TideOcean.variant_id())
+    );
+    assert_eq!(
+        tide_craft.clip_material.header_style,
+        ClipHeaderMaterial::SandGrain
+    );
+    assert_eq!(
+        tide_craft.clip_material.body_style,
+        ClipBodyMaterial::SeaGlass
+    );
     assert!(tide_craft.sheet_material.sheet_opacity < 0.99);
     assert!(tide_craft.topbar_needs_backing);
     assert!(matches!(
         tide_min.resolved_backdrop(&tide_pal),
-        BackdropSpec::Shader { shader: BackdropShaderKind::TideOcean, .. }
+        BackdropSpec::Shader {
+            shader: BackdropShaderKind::TideOcean,
+            ..
+        }
     ));
 
     // Serialization round-trip preserves omitted fields as None without flattening to Solid/TintedFlat.
@@ -595,7 +650,10 @@ fn theme_pack_inherits_omitted_layers_from_base_preset_and_enforces_topbar_contr
     .expect("parse tide_pal");
     let tp_pal = tide_pal_override.resolved_palette();
     let tp_craft = tide_pal_override.to_theme_craft(&tp_pal);
-    assert_eq!(tp_craft.backdrop_variant, Some(BackdropShaderKind::TideOcean.variant_id()));
+    assert_eq!(
+        tp_craft.backdrop_variant,
+        Some(BackdropShaderKind::TideOcean.variant_id())
+    );
     assert_eq!(tp_craft.clip_material, tide_builtin.clip_material);
     assert_eq!(tp_craft.sheet_material, tide_builtin.sheet_material);
     assert!(tp_craft.topbar_needs_backing);

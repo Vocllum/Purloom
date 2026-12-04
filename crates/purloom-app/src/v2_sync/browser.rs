@@ -110,9 +110,9 @@ pub(super) fn sync_browser_items(
 
     let project_folder = studio.folder();
     let push_device_entries = |entries: Vec<CatalogEntry>,
-                                   items: &mut Vec<BrowserItemVm>,
-                                   next_id: &mut u64,
-                                   sync: &mut V2SyncState| {
+                               items: &mut Vec<BrowserItemVm>,
+                               next_id: &mut u64,
+                               sync: &mut V2SyncState| {
         for entry in entries {
             let CatalogEntryId::FactoryDevice { ref kind, version } = entry.id else {
                 continue;

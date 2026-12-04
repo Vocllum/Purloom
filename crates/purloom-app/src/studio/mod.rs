@@ -35,6 +35,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::legacy_domain::views::{ArrangementAction, ContextTarget, ControlPhase};
 use purloom_core::{
     open_project, Addr, AssetId, AssetStatus, ClipId, Command, DeviceId, History, NodePosition,
     Project, Target, TrackId,
@@ -44,15 +45,14 @@ use purloom_engine::{
     WorkerSupervisorBackend,
 };
 use purloom_gfx::Point;
-use crate::legacy_domain::views::{ArrangementAction, ContextTarget, ControlPhase};
 
 use crate::device_params;
 use crate::editor::{AppAction, Applied, Editor, ViewContext};
 use crate::export_job::ExportJob;
+use crate::legacy_domain::{locate, WorkbenchError};
 use crate::lifecycle::Generation;
 use crate::playback::{null_playback, real_playback};
 use crate::waveforms::PyramidWorker;
-use crate::legacy_domain::{locate, WorkbenchError};
 
 pub use crate::lifecycle::DeviceAssetImport;
 pub use auto_record::{
@@ -117,9 +117,7 @@ pub use preview::{
     PreviewVolumeAction,
 };
 pub use production::{AudioEngineSummary, NoteExprEnvelopeKind, NoteExprField};
-pub use purloom_core::{
-    CompSettings, KeySignatureSpec, ProjectStudioFlags, TrackUiMeta,
-};
+pub use purloom_core::{CompSettings, KeySignatureSpec, ProjectStudioFlags, TrackUiMeta};
 pub use purloom_devices::ModuleDescription;
 pub use recording::{
     InputChannels, InputFactory, InputRoute, RecordedClip, RecordingActivity, RecordingError,
@@ -638,7 +636,8 @@ impl Studio {
                 .retain(|dev_id, _| self.project.device(*dev_id).is_some());
             for (target, _) in &applied.changes.params {
                 if let Target::Param(addr) = target {
-                    if let Some(top_id) = devices::top_level_device_for(&self.project, addr.device) {
+                    if let Some(top_id) = devices::top_level_device_for(&self.project, addr.device)
+                    {
                         self.active_device_presets.remove(&top_id);
                     }
                 }

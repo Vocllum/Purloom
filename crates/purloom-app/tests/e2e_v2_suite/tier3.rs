@@ -24,7 +24,13 @@ use crate::harness::{
 #[test]
 fn t3_p01_search_insert_device_select_dock_adjust_knob_verify_studio() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
 
     app.click_widget(sidebar::ID_SEARCH);
@@ -57,7 +63,10 @@ fn t3_p01_search_insert_device_select_dock_adjust_knob_verify_studio() {
     let dy = if p0.value > 0.5 { 45.0 } else { -45.0 };
     app.drag_widget(device_dock::ID_DEV_PARAM_BASE.child(p0.id), 0.0, dy);
     let after = app.studio().device_param_value(&addr).unwrap();
-    assert!((after - before).abs() > 1e-3, "knob drag must mutate Studio param");
+    assert!(
+        (after - before).abs() > 1e-3,
+        "knob drag must mutate Studio param"
+    );
 }
 
 #[test]
@@ -72,7 +81,13 @@ fn t3_p02_add_track_add_clip_split_undo_redo_verify_studio() {
     assert_eq!(app.vm().tracks.len(), tracks0 + 1);
 
     // Select an existing MIDI clip on Keys and split -> undo -> redo
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     let keys_clip = app
         .vm()
         .clips
@@ -97,7 +112,13 @@ fn t3_p02_add_track_add_clip_split_undo_redo_verify_studio() {
 #[test]
 fn t3_p03_arrange_dblclick_clip_opens_dock_clip_tab_and_renders_editor() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
     let clip_id = app.vm().selected_clip_id;
     let dev0 = app.vm().devices[0].id;
@@ -105,7 +126,9 @@ fn t3_p03_arrange_dblclick_clip_opens_dock_clip_tab_and_renders_editor() {
     assert!(app.workbench().workspace.bottom_open);
     assert_eq!(app.workbench().workspace.bottom_tab, BottomTab::Clip);
     assert!(
-        app.hit_stack().get(device_dock::ID_DEV_CARD_BASE.child(dev0)).is_none(),
+        app.hit_stack()
+            .get(device_dock::ID_DEV_CARD_BASE.child(dev0))
+            .is_none(),
         "Clip dock tab must paint Clip editor rather than Device cards"
     );
 }
@@ -137,7 +160,13 @@ fn t3_p04_arrange_shift_click_clip_opens_peek_promote_to_edit() {
 #[test]
 fn t3_p05_edit_draw_note_move_velocity_undo_switch_to_arrange() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
     app.click_widget(footer::ID_VIEW_EDIT);
     let cid = app.vm().selected_clip_id;
@@ -168,7 +197,12 @@ fn t3_p05_edit_draw_note_move_velocity_undo_switch_to_arrange() {
     app.click_widget(topbar::ID_UNDO); // undo velocity
     app.click_widget(topbar::ID_UNDO); // undo add note
     assert_eq!(
-        app.studio().project().note_clip(ClipId(cid)).unwrap().notes().len(),
+        app.studio()
+            .project()
+            .note_clip(ClipId(cid))
+            .unwrap()
+            .notes()
+            .len(),
         notes0
     );
 
@@ -179,7 +213,13 @@ fn t3_p05_edit_draw_note_move_velocity_undo_switch_to_arrange() {
 #[test]
 fn t3_p06_edit_switch_mpe_lane_drag_stem_verify_inspector_readout() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
     app.click_widget(footer::ID_VIEW_EDIT);
     let note0 = app.vm().midi_notes[0].clone();
@@ -193,7 +233,12 @@ fn t3_p06_edit_switch_mpe_lane_drag_stem_verify_inspector_readout() {
         Point::new(stem.center().x, stem.y + 6.0),
         Modifiers::default(),
     );
-    let note1 = app.vm().midi_notes.iter().find(|n| n.id == note0.id).unwrap();
+    let note1 = app
+        .vm()
+        .midi_notes
+        .iter()
+        .find(|n| n.id == note0.id)
+        .unwrap();
     assert_eq!(note1.velocity, note0.velocity);
     assert!(!note1.mpe_curve.is_empty());
 }
@@ -202,10 +247,28 @@ fn t3_p06_edit_switch_mpe_lane_drag_stem_verify_inspector_readout() {
 fn t3_p07_mix_fader_drag_plus_playback_meters_update() {
     let mut app = SilentE2eApp::new();
     app.click_widget(footer::ID_VIEW_MIX);
-    let drums_id = app.vm().tracks.iter().find(|t| t.name == "Drums").unwrap().id;
-    let init_db = app.vm().tracks.iter().find(|t| t.id == drums_id).unwrap().gain_db;
+    let drums_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Drums")
+        .unwrap()
+        .id;
+    let init_db = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.id == drums_id)
+        .unwrap()
+        .gain_db;
     app.drag_widget(mixer::ID_MIX_FADER_BASE.child(drums_id), 0.0, 24.0);
-    let new_db = app.vm().tracks.iter().find(|t| t.id == drums_id).unwrap().gain_db;
+    let new_db = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.id == drums_id)
+        .unwrap()
+        .gain_db;
     assert!((new_db - init_db).abs() > 0.5);
 
     app.dispatch(&[V2Action::ToggleLoop, V2Action::TogglePlay]);
@@ -224,9 +287,18 @@ fn t3_p08_comp_swipe_range_commit_flatten_verify_arrange_clip() {
     let mut dialogs = QueuedV2Dialogs::default();
     dialogs.queue_audio_files(vec![wav]);
     let mut app = SilentE2eApp::new_with_dialogs(dialogs);
-    let kick_id = app.vm().tracks.iter().find(|t| t.name == "Kick Audio").unwrap().id;
+    let kick_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Kick Audio")
+        .unwrap()
+        .id;
     let before_assets: HashSet<_> = app.studio().project().assets().keys().copied().collect();
-    app.dispatch(&[V2Action::SelectTrack(kick_id), V2Action::ImportAudio { files: vec![] }]);
+    app.dispatch(&[
+        V2Action::SelectTrack(kick_id),
+        V2Action::ImportAudio { files: vec![] },
+    ]);
     assert!(app.pump_until(Duration::from_secs(3), |a| {
         a.studio()
             .project()
@@ -243,7 +315,13 @@ fn t3_p08_comp_swipe_range_commit_flatten_verify_arrange_clip() {
         .expect("newly imported asset");
     let bar = app.studio().bar_ticks();
     app.studio_mut()
-        .split_recording_into_take_lanes(TrackId(kick_id), asset_id, Tick(0), Tick(bar * 2), bar * 6)
+        .split_recording_into_take_lanes(
+            TrackId(kick_id),
+            asset_id,
+            Tick(0),
+            Tick(bar * 2),
+            bar * 6,
+        )
         .unwrap();
     app.app_mut().poll_and_sync(0.0);
     app.click_widget(footer::ID_TOGGLE_COMP);
@@ -366,7 +444,13 @@ fn t3_p13_inspector_track_tab_plus_add_send_plus_mixer_send_knob() {
 #[test]
 fn t3_p14_browser_presets_vs_samples_vs_files_insert_and_inspect() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
 
     app.click_widget(sidebar::ID_CAT_BASE.child(0)); // Devices
@@ -398,7 +482,13 @@ fn t3_p14_browser_presets_vs_samples_vs_files_insert_and_inspect() {
         "double-clicking a Preset item must insert/load preset in Studio"
     );
 
-    let kick_id = app.vm().tracks.iter().find(|t| t.name == "Kick Audio").unwrap().id;
+    let kick_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Kick Audio")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(kick_id)]);
     app.click_widget(sidebar::ID_CAT_BASE.child(2)); // Samples
     assert_eq!(app.vm().browser_category, BrowserCategory::Samples);
@@ -464,15 +554,24 @@ fn t3_p16_1280px_logical_all_4_views_panel_resizes_zero_truncation() {
     assert!(app.workbench().workspace.bottom_height > b0);
 
     let mut te = cjk_text_engine();
-    for mode in [ViewMode::Arrange, ViewMode::Mix, ViewMode::Edit, ViewMode::Comp] {
+    for mode in [
+        ViewMode::Arrange,
+        ViewMode::Mix,
+        ViewMode::Edit,
+        ViewMode::Comp,
+    ] {
         app.workbench_mut().set_view_mode(mode);
         let step = app.tick();
         assert!(!step.frame.frame.base.commands().is_empty());
         let r = app.shell_regions();
         let top_l = topbar::layout_topbar(r.topbar);
         assert!(
-            !te.shape_line("Meadow ⌄", &type_scale::LABEL_12, Some(top_l.preset_btn.width - 8.0))
-                .truncated,
+            !te.shape_line(
+                "Meadow ⌄",
+                &type_scale::LABEL_12,
+                Some(top_l.preset_btn.width - 8.0)
+            )
+            .truncated,
             "preset_btn truncated in {mode:?}"
         );
         match mode {
@@ -487,8 +586,12 @@ fn t3_p16_1280px_logical_all_4_views_panel_resizes_zero_truncation() {
                     ("删除", arr_l.del_clip),
                 ] {
                     assert!(
-                        !te.shape_line(lbl, &type_scale::CAPTION_10, Some((rect.width - 14.0).max(1.0)))
-                            .truncated,
+                        !te.shape_line(
+                            lbl,
+                            &type_scale::CAPTION_10,
+                            Some((rect.width - 14.0).max(1.0))
+                        )
+                        .truncated,
                         "arranger '{lbl}' truncated at 1280x720 after splitter resize"
                     );
                 }
@@ -592,7 +695,11 @@ fn t3_p18_starter_edit_mix_save_close_reopen_cli_export_all() {
     assert_eq!(
         run_purloom_cli(
             &exe,
-            &["export-midi", pfile.to_str().unwrap(), mid_out.to_str().unwrap()],
+            &[
+                "export-midi",
+                pfile.to_str().unwrap(),
+                mid_out.to_str().unwrap()
+            ],
             &[],
         )
         .status

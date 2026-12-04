@@ -9,8 +9,7 @@ use crate::snapshot::{BrowserCategory, BrowserItemVm, StudioViewModel};
 
 use super::{
     clamp_browser_scroll, filtered_browser_items, is_auditionable_item, SidebarHits, ID_CAT_BASE,
-    ID_ITEM_AUDITION_BASE, ID_ITEM_BASE, ID_SUBCAT_ALL, ID_SUBCAT_EFFECTS,
-    ID_SUBCAT_INSTRUMENTS,
+    ID_ITEM_AUDITION_BASE, ID_ITEM_BASE, ID_SUBCAT_ALL, ID_SUBCAT_EFFECTS, ID_SUBCAT_INSTRUMENTS,
 };
 
 const CUE_FOOTER_H: f32 = 54.0;
@@ -55,7 +54,12 @@ pub(super) fn paint_browser(
                 ));
         if active {
             ctx.cmds.push(Command::Rect {
-                rect: Rect::new(cr.x + 8.0, cr.bottom() - 2.0, (cr.width - 16.0).max(0.0), 2.0),
+                rect: Rect::new(
+                    cr.x + 8.0,
+                    cr.bottom() - 2.0,
+                    (cr.width - 16.0).max(0.0),
+                    2.0,
+                ),
                 radius: 1.0,
                 color: pal.ink,
             });
@@ -310,8 +314,8 @@ pub(super) fn paint_browser(
         let text_x = row.x + 26.0;
         let full_text_w = (row.right() - right_reserve - text_x).max(0.0);
         let title_w = if let Some((badge_txt, tone)) = pres.badge.filter(|_| row.width >= 170.0) {
-            let bw = (ctx.text.measure(badge_txt, &type_scale::CAPTION_10).0 + 10.0)
-                .clamp(28.0, 44.0);
+            let bw =
+                (ctx.text.measure(badge_txt, &type_scale::CAPTION_10).0 + 10.0).clamp(28.0, 44.0);
             if full_text_w > bw + 36.0 {
                 let badge_r = Rect::new(row.right() - right_reserve - bw, row.y + 4.0, bw, 14.0);
                 if badge_r.y >= items_vp.y && badge_r.bottom() <= items_vp.bottom() {
@@ -580,7 +584,12 @@ fn draw_item_badge(ctx: &mut PaintCtx<'_>, rect: Rect, label: &str, tone: BadgeT
 
 fn draw_clap_plugin_glyph(rect: Rect, color: Color, cmds: &mut Vec<Command>) {
     let c = rect.center();
-    let box_r = Rect::new(rect.x + 2.0, rect.y + 3.0, rect.width - 4.0, rect.height - 6.0);
+    let box_r = Rect::new(
+        rect.x + 2.0,
+        rect.y + 3.0,
+        rect.width - 4.0,
+        rect.height - 6.0,
+    );
     cmds.push(Command::Outline {
         rect: box_r,
         radius: 2.5,
@@ -621,7 +630,12 @@ fn paint_cue_footer(
         input.is_pressed(wid) || input.hovered() == Some(wid)
     });
 
-    let top_row = Rect::new(footer_r.x + 8.0, footer_r.y + 6.0, (footer_r.width - 16.0).max(0.0), 20.0);
+    let top_row = Rect::new(
+        footer_r.x + 8.0,
+        footer_r.y + 6.0,
+        (footer_r.width - 16.0).max(0.0),
+        20.0,
+    );
     let cue_txt = if auditionable {
         "Cue 0.0 dB · 自动"
     } else {
@@ -698,7 +712,12 @@ fn paint_cue_footer(
     );
 
     // Bottom row: drag/insert guidance + item count
-    let bot_row = Rect::new(footer_r.x + 8.0, footer_r.y + 29.0, (footer_r.width - 16.0).max(0.0), 18.0);
+    let bot_row = Rect::new(
+        footer_r.x + 8.0,
+        footer_r.y + 29.0,
+        (footer_r.width - 16.0).max(0.0),
+        18.0,
+    );
     let cnt_lbl = format!("{} 项", items.len());
     let cnt_w = ctx.text.measure(&cnt_lbl, &type_scale::MONO_10_5).0 + 4.0;
     let (hint_r, count_r) = split_inline_pair(bot_row, 0.0, 6.0, cnt_w, 28.0);

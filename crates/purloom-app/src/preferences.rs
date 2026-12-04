@@ -1681,7 +1681,10 @@ mod tests {
         .unwrap();
         assert!(!legacy.theme_fallback);
         assert_eq!(legacy.preferences.theme.preset, ThemePresetPreference::Tide);
-        assert_eq!(legacy.preferences.theme.control_style, ControlStylePreference::Frost);
+        assert_eq!(
+            legacy.preferences.theme.control_style,
+            ControlStylePreference::Frost
+        );
         assert_eq!(
             legacy.preferences.theme.ambient_backdrop,
             AmbientBackdropModePreference::Auto

@@ -513,12 +513,7 @@ fn color_approx_eq(a: Color, b: Color) -> bool {
 /// noticeable as a dark `\` arc at the right edge of `03_comp_tide.png`) with a subtle
 /// theme-matched translucent fade wedge + bright rounded-cap accent curve stroke matching left
 /// `淡入` and right `淡出`.
-fn polish_zoom_fade_curves(
-    cmds: &mut Vec<Command>,
-    start_idx: usize,
-    zw: Rect,
-    pal: &Palette,
-) {
+fn polish_zoom_fade_curves(cmds: &mut Vec<Command>, start_idx: usize, zw: Rect, pal: &Palette) {
     if start_idx >= cmds.len() {
         return;
     }
@@ -1263,13 +1258,20 @@ mod tests {
                 )
             })
             .count();
-        assert_eq!(wedge_count, 2, "expected subtle fade wedges on both fade-in and fade-out");
-        assert_eq!(accent_count, 2, "expected bright accent curve strokes on both fade-in and fade-out");
+        assert_eq!(
+            wedge_count, 2,
+            "expected subtle fade wedges on both fade-in and fade-out"
+        );
+        assert_eq!(
+            accent_count, 2,
+            "expected bright accent curve strokes on both fade-in and fade-out"
+        );
     }
 
     #[test]
     fn comp_ruler_aligns_beat_subticks_with_time_signature() {
-        for (meter_num, meter_den, expected_beat_lines) in [(3_u8, 4_u8, 2_usize), (7_u8, 8_u8, 6_usize)]
+        for (meter_num, meter_den, expected_beat_lines) in
+            [(3_u8, 4_u8, 2_usize), (7_u8, 8_u8, 6_usize)]
         {
             let mut vm = crate::snapshot::test_fixture_vm();
             vm.meter_num = meter_num;
@@ -1279,10 +1281,7 @@ mod tests {
             wb.set_theme(ThemeId::Tide);
             wb.set_view_mode(ViewMode::Comp);
             let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
-            let layout = layout_comping(
-                purloom_gfx::Rect::new(220.0, 48.0, 1000.0, 760.0),
-                &vm,
-            );
+            let layout = layout_comping(purloom_gfx::Rect::new(220.0, 48.0, 1000.0, 760.0), &vm);
             let rr = layout.ruler_rect;
             let beat_ticks_in_bar = out
                 .frame

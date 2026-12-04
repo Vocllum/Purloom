@@ -112,7 +112,10 @@ pub fn logical_win_size(width: u32, height: u32, scale: f32) -> (f32, f32) {
     };
     let phys_w = (width.max(1) as f32 * s).round().max(1.0) as u32;
     let phys_h = (height.max(1) as f32 * s).round().max(1.0) as u32;
-    ((phys_w as f32 / s).max(320.0), (phys_h as f32 / s).max(240.0))
+    (
+        (phys_w as f32 / s).max(320.0),
+        (phys_h as f32 / s).max(240.0),
+    )
 }
 
 pub fn probe_hit_stack(wb: &V2Workbench, width: u32, height: u32) -> HitStack {
@@ -134,8 +137,8 @@ pub fn probe_hit_stack_scaled(wb: &V2Workbench, width: u32, height: u32, scale: 
         .then(|| arranger::layout_arranger(r.center, &wb.vm));
     let pr_l = (wb.vm.view_mode == ViewMode::Edit)
         .then(|| piano_roll::layout_piano_roll(r.center, &wb.vm));
-    let comp_l = (wb.vm.view_mode == ViewMode::Comp)
-        .then(|| comping::layout_comping(r.center, &wb.vm));
+    let comp_l =
+        (wb.vm.view_mode == ViewMode::Comp).then(|| comping::layout_comping(r.center, &wb.vm));
     let peek_ls: Vec<peek::PeekLayout> = wb
         .workspace
         .peeks
@@ -455,8 +458,14 @@ impl SilentE2eApp {
             },
         ];
         self.time_s = t0 + 0.04;
-        self.app
-            .tick(self.width, self.height, self.scale, DEFAULT_DT, &evs, self.time_s)
+        self.app.tick(
+            self.width,
+            self.height,
+            self.scale,
+            DEFAULT_DT,
+            &evs,
+            self.time_s,
+        )
     }
 
     pub fn dblclick_point(&mut self, pos: Point) -> V2FrameStep {
@@ -487,8 +496,14 @@ impl SilentE2eApp {
             },
         ];
         self.time_s = t0 + 0.11;
-        self.app
-            .tick(self.width, self.height, self.scale, DEFAULT_DT, &evs, self.time_s)
+        self.app.tick(
+            self.width,
+            self.height,
+            self.scale,
+            DEFAULT_DT,
+            &evs,
+            self.time_s,
+        )
     }
 
     pub fn click_widget(&mut self, id: WidgetId) -> V2FrameStep {
@@ -510,8 +525,14 @@ impl SilentE2eApp {
         let t0 = self.time_s + 0.01;
         let evs = [InputEvent::PointerMove { pos, time: t0 }];
         self.time_s = t0 + 0.02;
-        self.app
-            .tick(self.width, self.height, self.scale, DEFAULT_DT, &evs, self.time_s)
+        self.app.tick(
+            self.width,
+            self.height,
+            self.scale,
+            DEFAULT_DT,
+            &evs,
+            self.time_s,
+        )
     }
 
     pub fn hover_widget(&mut self, id: WidgetId) -> V2FrameStep {
@@ -523,7 +544,10 @@ impl SilentE2eApp {
         let mid = Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5);
         let t0 = self.time_s + 0.01;
         let evs = [
-            InputEvent::PointerMove { pos: from, time: t0 },
+            InputEvent::PointerMove {
+                pos: from,
+                time: t0,
+            },
             InputEvent::PointerDown {
                 pos: from,
                 button: PointerButton::Primary,
@@ -545,8 +569,14 @@ impl SilentE2eApp {
             },
         ];
         self.time_s = t0 + 0.08;
-        self.app
-            .tick(self.width, self.height, self.scale, DEFAULT_DT, &evs, self.time_s)
+        self.app.tick(
+            self.width,
+            self.height,
+            self.scale,
+            DEFAULT_DT,
+            &evs,
+            self.time_s,
+        )
     }
 
     pub fn drag_widget(&mut self, id: WidgetId, dx: f32, dy: f32) -> V2FrameStep {
@@ -641,9 +671,11 @@ pub fn repo_root() -> PathBuf {
 
 pub fn dist_exe_path() -> Option<PathBuf> {
     let root = repo_root();
-    let parent_dist = root
-        .parent()
-        .map(|p| p.join("dist").join("purloom-studio-win64").join("purloom.exe"));
+    let parent_dist = root.parent().map(|p| {
+        p.join("dist")
+            .join("purloom-studio-win64")
+            .join("purloom.exe")
+    });
     parent_dist.filter(|p| p.is_file())
 }
 
@@ -755,9 +787,8 @@ pub fn read_png_dimensions(path: &Path) -> Option<(u32, u32)> {
     let mut saw_idat = false;
     let mut saw_iend = false;
     while pos + 12 <= bytes.len() {
-        let len =
-            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-                as usize;
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
         let kind = &bytes[pos + 4..pos + 8];
         let next = pos.checked_add(12)?.checked_add(len)?;
         if next > bytes.len() {
@@ -795,7 +826,15 @@ pub fn count_blur_layers(frame: &FrameScene) -> usize {
         .base
         .commands()
         .iter()
-        .filter(|c| matches!(c, GfxCommand::PushLayer { backdrop: Some(_), .. }))
+        .filter(|c| {
+            matches!(
+                c,
+                GfxCommand::PushLayer {
+                    backdrop: Some(_),
+                    ..
+                }
+            )
+        })
         .count()
 }
 
@@ -836,9 +875,7 @@ pub fn body_commands_signature(frame: &FrameScene, body: Rect, scale: f32) -> Ve
                         && rect.y >= body.y
                         && rect.bottom() <= body.bottom() + 0.5
                 }
-                GfxCommand::Line { from, to, .. } => {
-                    body.contains(*from) && body.contains(*to)
-                }
+                GfxCommand::Line { from, to, .. } => body.contains(*from) && body.contains(*to),
                 GfxCommand::Circle { center, .. } | GfxCommand::Arc { center, .. } => {
                     body.contains(*center)
                 }
@@ -878,7 +915,10 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
     te.set_scale(app.scale);
     let w_clean = te.measure("4/4", &type_scale::MONO_10_5).0;
     let w_space = te.measure("4/4 ", &type_scale::MONO_10_5).0;
-    assert!(w_space > w_clean, "expected '4/4 ' ({w_space}) > '4/4' ({w_clean})");
+    assert!(
+        w_space > w_clean,
+        "expected '4/4 ' ({w_space}) > '4/4' ({w_clean})"
+    );
 
     // Set bpm_field width strictly between "4/4" and "4/4 " inner width (+12px padding in unified LCD)
     // so any trailing space triggers shape_truncated ("4/...") while exact "4/4" renders untruncated.

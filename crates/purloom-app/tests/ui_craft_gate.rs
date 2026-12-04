@@ -21,8 +21,8 @@ use purloom_app::studio::{Services, Studio};
 use purloom_app::{QueuedV2Dialogs, V2Controller};
 use purloom_features::shell::ShellDialogSlot;
 use purloom_features::{
-    actions_menu, device_dock, piano_roll, selection_bar, ClipKindVm, SettingsTab,
-    StudioViewModel, V2Action, V2Workbench, ViewMode,
+    actions_menu, device_dock, piano_roll, selection_bar, ClipKindVm, SettingsTab, StudioViewModel,
+    V2Action, V2Workbench, ViewMode,
 };
 use purloom_gfx::{Color, Command, PathVerb, Point, Rect, Scene};
 use purloom_ui_core::{
@@ -550,8 +550,16 @@ impl CanonicalView {
 
 #[derive(Clone, Copy, Debug)]
 enum ResolutionSpec {
-    Logical { width: u32, height: u32, scale: f32 },
-    Physical { phys_w: u32, phys_h: u32, scale: f32 },
+    Logical {
+        width: u32,
+        height: u32,
+        scale: f32,
+    },
+    Physical {
+        phys_w: u32,
+        phys_h: u32,
+        scale: f32,
+    },
 }
 
 impl ResolutionSpec {
@@ -1014,10 +1022,7 @@ fn verify_scene_finite_and_non_empty(scene: &Scene, context: &str, failures: &mu
 /// Builds a set of exact `(width, height, coverage)` signatures for `.notdef` tofu glyphs
 /// produced by `TextEngine::new()` at `scale`, excluding any signature that also matches a
 /// legitimate character so there are zero false positives.
-fn collect_notdef_signatures(
-    te: &mut TextEngine,
-    scale: f32,
-) -> HashSet<(u32, u32, Vec<u8>)> {
+fn collect_notdef_signatures(te: &mut TextEngine, scale: f32) -> HashSet<(u32, u32, Vec<u8>)> {
     te.set_scale(scale);
     let styles: &[TypeStyle] = &[
         type_scale::TITLE_15,
@@ -1038,7 +1043,12 @@ fn collect_notdef_signatures(
         let shaped = te.shape_line("\u{E000}", style, None);
         if shaped.missing_glyphs > 0 {
             cmds.clear();
-            te.draw(&shaped, Point::new(0.0, 0.0), Color::rgb(255, 255, 255), &mut cmds);
+            te.draw(
+                &shaped,
+                Point::new(0.0, 0.0),
+                Color::rgb(255, 255, 255),
+                &mut cmds,
+            );
             for cmd in &cmds {
                 if let Command::Mask { mask, .. } = cmd {
                     notdef_sigs.insert((mask.width(), mask.height(), mask.coverage().to_vec()));
@@ -1052,7 +1062,12 @@ fn collect_notdef_signatures(
             let shaped = te.shape_line(valid_ch, style, None);
             if shaped.missing_glyphs == 0 {
                 cmds.clear();
-                te.draw(&shaped, Point::new(0.0, 0.0), Color::rgb(255, 255, 255), &mut cmds);
+                te.draw(
+                    &shaped,
+                    Point::new(0.0, 0.0),
+                    Color::rgb(255, 255, 255),
+                    &mut cmds,
+                );
                 for cmd in &cmds {
                     if let Command::Mask { mask, .. } = cmd {
                         notdef_sigs.remove(&(
@@ -1122,7 +1137,10 @@ fn verify_zero_missing_glyphs_for_vm(
         }
         let shaped = te.shape_line(text, &style, None);
         if shaped.missing_glyphs > 0 {
-            missing_samples.push(format!("{src}='{text}' (missing={})", shaped.missing_glyphs));
+            missing_samples.push(format!(
+                "{src}='{text}' (missing={})",
+                shaped.missing_glyphs
+            ));
             if missing_samples.len() >= 10 {
                 break;
             }
@@ -1177,9 +1195,12 @@ fn verify_masks_clip_containment_and_notdef(
                 let m_right = m_left + mask.width() as f32;
                 let m_bottom = m_top + mask.height() as f32;
 
-                let (bound_left, bound_top, bound_right, bound_bottom, clip_desc) =
-                    if let Some(&clip) = clip_stack.last() {
-                        (
+                let (bound_left, bound_top, bound_right, bound_bottom, clip_desc) = if let Some(
+                    &clip,
+                ) =
+                    clip_stack.last()
+                {
+                    (
                             clip.x * scale,
                             clip.y * scale,
                             clip.right() * scale,
@@ -1196,15 +1217,15 @@ fn verify_masks_clip_containment_and_notdef(
                                 clip.bottom() * scale,
                             ),
                         )
-                    } else {
-                        (
-                            viewport_phys.x,
-                            viewport_phys.y,
-                            viewport_phys.right(),
-                            viewport_phys.bottom(),
-                            format!("viewport_phys=(0,0..{},{})", scene.width(), scene.height()),
-                        )
-                    };
+                } else {
+                    (
+                        viewport_phys.x,
+                        viewport_phys.y,
+                        viewport_phys.right(),
+                        viewport_phys.bottom(),
+                        format!("viewport_phys=(0,0..{},{})", scene.width(), scene.height()),
+                    )
+                };
 
                 let tol = CLIP_TOLERANCE_PX;
                 if (m_left < bound_left - tol
@@ -1537,7 +1558,10 @@ fn craft_gate_all_7_themes_craft_closure() {
         }
     }
 
-    assert_eq!(checked, 63, "7 themes x 3 views x 3 resolutions = 63 checks");
+    assert_eq!(
+        checked, 63,
+        "7 themes x 3 views x 3 resolutions = 63 checks"
+    );
     assert!(
         failures.is_empty(),
         "7-theme craft gate detected {} defect(s):\n\n{}",
@@ -1656,7 +1680,10 @@ fn craft_gate_wcag_contrast_all_4_builtin_themes() {
 
 #[test]
 fn craft_gate_wave3_themepack_security_large_backdrop_and_tide_ocean_rendering() {
-    use purloom_gfx::{rasterize, Bitmap, FrameScene, GpuContext, GpuRenderer, ImageFit, Scene, WgpuPowerPreference};
+    use purloom_gfx::{
+        rasterize, Bitmap, FrameScene, GpuContext, GpuRenderer, ImageFit, Scene,
+        WgpuPowerPreference,
+    };
     use purloom_ui_core::{
         AmbientClock, AmbientMode, ThemeManifest, ThemePack, ThemePackError, TransportMood,
     };
@@ -1705,14 +1732,49 @@ fn craft_gate_wave3_themepack_security_large_backdrop_and_tide_ocean_rendering()
     let tide_craft = purloom_ui_core::ThemeCraft::for_theme(ThemeId::Tide);
     let mut clock = AmbientClock::default();
     assert_eq!(
-        clock.advance_with_mode(&tide_craft, AmbientMode::Static, 0.016, 120.0, TransportMood::Idle, false),
+        clock.advance_with_mode(
+            &tide_craft,
+            AmbientMode::Static,
+            0.016,
+            120.0,
+            TransportMood::Idle,
+            false
+        ),
         Some(0.0)
     );
-    let t0 = clock.advance_with_mode(&tide_craft, AmbientMode::Calm, 0.016, 120.0, TransportMood::Recording, false);
-    let t1 = clock.advance_with_mode(&tide_craft, AmbientMode::Calm, 0.016, 120.0, TransportMood::Recording, false);
+    let t0 = clock.advance_with_mode(
+        &tide_craft,
+        AmbientMode::Calm,
+        0.016,
+        120.0,
+        TransportMood::Recording,
+        false,
+    );
+    let t1 = clock.advance_with_mode(
+        &tide_craft,
+        AmbientMode::Calm,
+        0.016,
+        120.0,
+        TransportMood::Recording,
+        false,
+    );
     assert_eq!(t0, t1, "Recording must freeze backdrop_time_sec");
-    let r0 = clock.advance_with_mode(&tide_craft, AmbientMode::Calm, 0.016, 120.0, TransportMood::Idle, true);
-    let r1 = clock.advance_with_mode(&tide_craft, AmbientMode::Calm, 0.016, 120.0, TransportMood::Idle, true);
+    let r0 = clock.advance_with_mode(
+        &tide_craft,
+        AmbientMode::Calm,
+        0.016,
+        120.0,
+        TransportMood::Idle,
+        true,
+    );
+    let r1 = clock.advance_with_mode(
+        &tide_craft,
+        AmbientMode::Calm,
+        0.016,
+        120.0,
+        TransportMood::Idle,
+        true,
+    );
     assert_eq!(r0, r1, "reduced_motion must freeze backdrop_time_sec");
 
     // 3. Tide ocean + sand header + sea-glass body + >2048px custom image backdrop on GPU & CPU
@@ -1746,13 +1808,15 @@ fn craft_gate_wave3_themepack_security_large_backdrop_and_tide_ocean_rendering()
         cpu_tide.pixel(1276, 716),
         "Tide CPU ocean backdrop must show depth/caustic variation in desk margin"
     );
-    let cpu_tl_a = cpu_tide.pixel(740, 210).expect("cpu timeline ocean pixel A");
-    let cpu_tl_b = cpu_tide.pixel(880, 290).expect("cpu timeline ocean pixel B");
+    let cpu_tl_a = cpu_tide
+        .pixel(740, 210)
+        .expect("cpu timeline ocean pixel A");
+    let cpu_tl_b = cpu_tide
+        .pixel(880, 290)
+        .expect("cpu timeline ocean pixel B");
     for (label, px) in [("A(740,210)", cpu_tl_a), ("B(880,290)", cpu_tl_b)] {
         assert!(
-            px[2] > px[0].saturating_add(25)
-                && px[1] > px[0].saturating_add(15)
-                && px[0] < 95,
+            px[2] > px[0].saturating_add(25) && px[1] > px[0].saturating_add(15) && px[0] < 95,
             "Tide CPU open Arranger timeline {label} must reveal deep ocean teal, got {px:?}"
         );
     }
@@ -1766,20 +1830,26 @@ fn craft_gate_wave3_themepack_security_large_backdrop_and_tide_ocean_rendering()
     {
         let mut gpu = GpuRenderer::new(std::sync::Arc::new(ctx));
         let (gpu_tide, _) = gpu
-            .render_headless(&out_tide.frame, out_tide.theme_epoch, out_tide.playhead_color)
+            .render_headless(
+                &out_tide.frame,
+                out_tide.theme_epoch,
+                out_tide.playhead_color,
+            )
             .expect("gpu tide frame");
         assert_ne!(
             gpu_tide.pixel(2, 2),
             gpu_tide.pixel(1276, 716),
             "Tide GPU ocean backdrop must show depth/caustic variation"
         );
-        let gpu_tl_a = gpu_tide.pixel(740, 210).expect("gpu timeline ocean pixel A");
-        let gpu_tl_b = gpu_tide.pixel(880, 290).expect("gpu timeline ocean pixel B");
+        let gpu_tl_a = gpu_tide
+            .pixel(740, 210)
+            .expect("gpu timeline ocean pixel A");
+        let gpu_tl_b = gpu_tide
+            .pixel(880, 290)
+            .expect("gpu timeline ocean pixel B");
         for (label, px) in [("A(740,210)", gpu_tl_a), ("B(880,290)", gpu_tl_b)] {
             assert!(
-                px[2] > px[0].saturating_add(25)
-                    && px[1] > px[0].saturating_add(15)
-                    && px[0] < 95,
+                px[2] > px[0].saturating_add(25) && px[1] > px[0].saturating_add(15) && px[0] < 95,
                 "Tide GPU open Arranger timeline {label} must reveal deep ocean teal, got {px:?}"
             );
         }
@@ -1801,7 +1871,11 @@ fn craft_gate_wave3_themepack_security_large_backdrop_and_tide_ocean_rendering()
             tint: Color::rgb(0xFF, 0xFF, 0xFF),
         });
         let (gpu_big, _) = gpu
-            .render_headless(&FrameScene::new(img_scene), 99, Color::rgb(0xFF, 0xFF, 0xFF))
+            .render_headless(
+                &FrameScene::new(img_scene),
+                99,
+                Color::rgb(0xFF, 0xFF, 0xFF),
+            )
             .expect("gpu >2048px backdrop");
         assert_eq!(gpu_big.pixel(100, 90), Some([0x38, 0x38, 0x38, 0xFF]));
     }
@@ -1810,8 +1884,8 @@ fn craft_gate_wave3_themepack_security_large_backdrop_and_tide_ocean_rendering()
 #[test]
 fn craft_gate_dark_themepack_matches_builtin_night_polarity() {
     let tmp = TempDir::new("w3_dark_pack_polarity");
-    let studio = Studio::create_reference(tmp.child("ref_proj"), null_services())
-        .expect("create reference");
+    let studio =
+        Studio::create_reference(tmp.child("ref_proj"), null_services()).expect("create reference");
     let mut ctrl = V2Controller::new(studio, None, false, Box::new(QueuedV2Dialogs::default()));
     ctrl.studio_mut().wait_waveforms();
     let _ = ctrl.poll_and_sync(0.0);
@@ -1924,8 +1998,8 @@ fn craft_gate_dark_themepack_matches_builtin_night_polarity() {
 #[test]
 fn craft_gate_minimal_tide_themepack_preserves_ocean_clips_and_topbar_contrast() {
     let tmp = TempDir::new("w3_tide_min_pack");
-    let studio = Studio::create_reference(tmp.child("ref_proj"), null_services())
-        .expect("create reference");
+    let studio =
+        Studio::create_reference(tmp.child("ref_proj"), null_services()).expect("create reference");
     let mut ctrl = V2Controller::new(studio, None, false, Box::new(QueuedV2Dialogs::default()));
     ctrl.studio_mut().wait_waveforms();
     let _ = ctrl.poll_and_sync(0.0);
@@ -2024,8 +2098,8 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn craft_gate_v5_actions_menu_selection_bar_arc_settings_and_2d_containers() {
     ensure_silent_audio_env();
     let tmp = TempDir::new("v5_craft");
-    let studio = Studio::create_reference(tmp.child("ref_proj"), null_services())
-        .expect("create reference");
+    let studio =
+        Studio::create_reference(tmp.child("ref_proj"), null_services()).expect("create reference");
     let mut ctrl = V2Controller::new(studio, None, false, Box::new(QueuedV2Dialogs::default()));
     ctrl.studio_mut().wait_waveforms();
     let _ = ctrl.poll_and_sync(0.0);
@@ -2093,7 +2167,11 @@ fn craft_gate_v5_actions_menu_selection_bar_arc_settings_and_2d_containers() {
     }
 
     ctrl.workbench_mut().actions_menu_open = false;
-    check(&mut ctrl, res_1920, "V6 SelectionBar Clip Inline @ 1920x1080");
+    check(
+        &mut ctrl,
+        res_1920,
+        "V6 SelectionBar Clip Inline @ 1920x1080",
+    );
     let sel_customize = ctrl
         .workbench()
         .hit_stack()

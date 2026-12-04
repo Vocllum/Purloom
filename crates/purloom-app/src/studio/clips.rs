@@ -225,11 +225,7 @@ impl Studio {
         }
     }
 
-    pub fn set_clip_properties(
-        &mut self,
-        clips: &[ClipId],
-        patch: ClipPropertyPatch,
-    ) -> Applied {
+    pub fn set_clip_properties(&mut self, clips: &[ClipId], patch: ClipPropertyPatch) -> Applied {
         if !self.is_open() {
             return refused();
         }
@@ -305,10 +301,7 @@ impl Studio {
             } else if let Some(note_clip) = self.project.note_clip(clip_id) {
                 if let Some(start) = patch.start {
                     if start != note_clip.start {
-                        commands.push(Command::MoveNoteClip {
-                            id: clip_id,
-                            start,
-                        });
+                        commands.push(Command::MoveNoteClip { id: clip_id, start });
                     }
                 }
                 if let Some(len) = patch.length {
@@ -392,7 +385,8 @@ impl Studio {
         if clips.is_empty() {
             return Applied::default();
         }
-        let swing_ratio = f64::from(swing_pct.unwrap_or_else(|| self.groove_pct()).min(100)) / 100.0;
+        let swing_ratio =
+            f64::from(swing_pct.unwrap_or_else(|| self.groove_pct()).min(100)) / 100.0;
         let mut commands = Vec::new();
         for &clip_id in clips {
             if let Some(note_clip) = self.project.note_clip(clip_id) {

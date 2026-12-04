@@ -353,7 +353,10 @@ fn splitting_linked_and_contained_note_clip_unlinks_and_updates_container() {
 
     // Primary unlinked, sibling intact, container contains both clip and right
     assert_eq!(w.project.share_mode(clip), ShareMode::Independent);
-    assert_eq!(w.project.note_clip(linked_sibling).unwrap().notes().len(), 2);
+    assert_eq!(
+        w.project.note_clip(linked_sibling).unwrap().notes().len(),
+        2
+    );
     let container = &w.project.containers()[&container_id];
     assert!(container.children.contains(&clip));
     assert!(container.children.contains(&right));
@@ -362,7 +365,9 @@ fn splitting_linked_and_contained_note_clip_unlinks_and_updates_container() {
     let saved = save_to_string(&w.project);
     w.history.undo(&mut w.project).unwrap();
     validate_project(&w.project).unwrap();
-    assert!(!w.project.containers()[&container_id].children.contains(&right));
+    assert!(!w.project.containers()[&container_id]
+        .children
+        .contains(&right));
     w.history.redo(&mut w.project).unwrap();
     validate_project(&w.project).unwrap();
     assert_eq!(save_to_string(&w.project), saved);

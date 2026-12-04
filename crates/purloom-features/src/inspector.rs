@@ -222,7 +222,8 @@ pub(crate) fn layout_inspector_for(
         if vm.view_mode == ViewMode::Edit {
             y += 18.0 + 36.0 * 2.0 + 10.0; // Note section
             if hist_ctx == HistContext::Notes {
-                let hb = layout_histogram_block(rect.x + pad, y, inner_w, targets_for_context(hist_ctx));
+                let hb =
+                    layout_histogram_block(rect.x + pad, y, inner_w, targets_for_context(hist_ctx));
                 hist_targets = hb.targets;
                 hist_canvas = hb.canvas;
                 hist_offset = hb.offset;
@@ -389,14 +390,10 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
     for (idx, &(_, r)) in layout.hist_targets.iter().enumerate() {
         if r.width > 1.0 && r.height > 1.0 {
             hits.add(
-                HitRegion::new(
-                    ID_INSP_HIST_TARGET_BASE.child(idx as u64),
-                    r,
-                    Sense::CLICK,
-                )
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::Pointer)
-                .auto_slop(),
+                HitRegion::new(ID_INSP_HIST_TARGET_BASE.child(idx as u64), r, Sense::CLICK)
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Pointer)
+                    .auto_slop(),
             );
         }
     }
@@ -407,7 +404,12 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
         layout.io_in
     };
     for (id, r, sense, cur) in [
-        (ID_INSP_CLIP_LOOP, layout.clip_loop, Sense::CLICK, CursorIcon::Pointer),
+        (
+            ID_INSP_CLIP_LOOP,
+            layout.clip_loop,
+            Sense::CLICK,
+            CursorIcon::Pointer,
+        ),
         (
             ID_INSP_CLIP_GAIN,
             layout.clip_gain,
@@ -420,14 +422,24 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
             Sense::CLICK | Sense::DRAG | Sense::SCROLL,
             CursorIcon::ResizeNs,
         ),
-        (ID_INSP_QUANTIZE, layout.quantize_chip, Sense::CLICK, CursorIcon::Pointer),
+        (
+            ID_INSP_QUANTIZE,
+            layout.quantize_chip,
+            Sense::CLICK,
+            CursorIcon::Pointer,
+        ),
         (
             ID_INSP_GROOVE,
             layout.groove_field,
             Sense::CLICK | Sense::DRAG | Sense::SCROLL,
             CursorIcon::ResizeNs,
         ),
-        (ID_INSP_IO_IN, io_in_region, Sense::CLICK, CursorIcon::Pointer),
+        (
+            ID_INSP_IO_IN,
+            io_in_region,
+            Sense::CLICK,
+            CursorIcon::Pointer,
+        ),
         (
             ID_INSP_IO_MIDI_IN,
             layout.io_midi_in,
@@ -440,9 +452,24 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
             Sense::CLICK,
             CursorIcon::Pointer,
         ),
-        (ID_INSP_IO_OUT, layout.io_out, Sense::CLICK, CursorIcon::Pointer),
-        (ID_INSP_AUTO_TARGET, layout.auto_target, Sense::CLICK, CursorIcon::Pointer),
-        (ID_INSP_AUTO_MODE, layout.auto_mode, Sense::CLICK, CursorIcon::Pointer),
+        (
+            ID_INSP_IO_OUT,
+            layout.io_out,
+            Sense::CLICK,
+            CursorIcon::Pointer,
+        ),
+        (
+            ID_INSP_AUTO_TARGET,
+            layout.auto_target,
+            Sense::CLICK,
+            CursorIcon::Pointer,
+        ),
+        (
+            ID_INSP_AUTO_MODE,
+            layout.auto_mode,
+            Sense::CLICK,
+            CursorIcon::Pointer,
+        ),
         (
             ID_INSP_HIST_CANVAS,
             layout.hist_canvas,
@@ -543,8 +570,8 @@ pub fn paint_inspector(
 
     let tr = vm.selected_track();
     let tr_name = tr.map_or("未选择轨道", |t| t.name.as_str());
-    let is_hybrid = summary.tracks.count <= 1
-        && tr.is_some_and(|t| t.kind == TrackKindVm::AudioOrInstrument);
+    let is_hybrid =
+        summary.tracks.count <= 1 && tr.is_some_and(|t| t.kind == TrackKindVm::AudioOrInstrument);
     let multi_badge = if summary.tracks.count > 1 {
         Some(format!("{} tracks", summary.tracks.count))
     } else if summary.clips.count > 1 {
@@ -697,7 +724,10 @@ pub fn paint_inspector(
             } else if summary.notes.pressure.is_mixed {
                 ("Mixed".to_owned(), true)
             } else {
-                (format!("{:.0}%", summary.notes.pressure.mean.round()), false)
+                (
+                    format!("{:.0}%", summary.notes.pressure.mean.round()),
+                    false,
+                )
             };
             let (slide_str, slide_mix) = if note_count == 0 {
                 ("—".to_owned(), false)
@@ -782,48 +812,61 @@ pub fn paint_inspector(
         let meter = vm.meter_num.max(1);
         let beat_ticks = vm.beat_ticks();
         let multi_clip = clip_count > 1;
-        let (start_str, start_mix, len_str, len_mix, off_str, off_mix, loop_str, loop_mix, gain_str, gain_mix, trans_str, trans_mix) =
-            if let Some(c) = vm.selected_clip() {
-                let loop_whole = c.loop_bars.floor() as u32;
-                let loop_beats = ((c.loop_bars.fract() * f32::from(meter)).round() as u32) % u32::from(meter);
-                let loop_dot = if c.loop_enabled { "•" } else { "○" };
-                let s_mix = multi_clip && summary.clips.start_mixed;
-                let l_mix = multi_clip && summary.clips.length_mixed;
-                let o_mix = multi_clip && summary.clips.offset_mixed;
-                let lp_mix = multi_clip
-                    && (summary.clips.loop_enabled_mixed || summary.clips.loop_bars_mixed);
-                let g_mix = multi_clip && summary.clips.gain_db.is_mixed;
-                let t_mix = multi_clip && summary.clips.transpose.is_mixed;
-                (
-                    format_ticks_pos(c.start_tick, meter, beat_ticks),
-                    s_mix,
-                    format_ticks_dur(c.length_ticks, meter, beat_ticks),
-                    l_mix,
-                    format_ticks_dur(c.source_offset_ticks.max(0) as f64, meter, beat_ticks),
-                    o_mix,
-                    format!("{loop_dot} {loop_whole}.{loop_beats}.0"),
-                    lp_mix,
-                    format!("{:.1} dB", c.gain_db),
-                    g_mix,
-                    format!("{} 半音", c.transpose),
-                    t_mix,
-                )
-            } else {
-                (
-                    "—".to_owned(),
-                    false,
-                    "—".to_owned(),
-                    false,
-                    "—".to_owned(),
-                    false,
-                    "—".to_owned(),
-                    false,
-                    "—".to_owned(),
-                    false,
-                    "—".to_owned(),
-                    false,
-                )
-            };
+        let (
+            start_str,
+            start_mix,
+            len_str,
+            len_mix,
+            off_str,
+            off_mix,
+            loop_str,
+            loop_mix,
+            gain_str,
+            gain_mix,
+            trans_str,
+            trans_mix,
+        ) = if let Some(c) = vm.selected_clip() {
+            let loop_whole = c.loop_bars.floor() as u32;
+            let loop_beats =
+                ((c.loop_bars.fract() * f32::from(meter)).round() as u32) % u32::from(meter);
+            let loop_dot = if c.loop_enabled { "•" } else { "○" };
+            let s_mix = multi_clip && summary.clips.start_mixed;
+            let l_mix = multi_clip && summary.clips.length_mixed;
+            let o_mix = multi_clip && summary.clips.offset_mixed;
+            let lp_mix =
+                multi_clip && (summary.clips.loop_enabled_mixed || summary.clips.loop_bars_mixed);
+            let g_mix = multi_clip && summary.clips.gain_db.is_mixed;
+            let t_mix = multi_clip && summary.clips.transpose.is_mixed;
+            (
+                format_ticks_pos(c.start_tick, meter, beat_ticks),
+                s_mix,
+                format_ticks_dur(c.length_ticks, meter, beat_ticks),
+                l_mix,
+                format_ticks_dur(c.source_offset_ticks.max(0) as f64, meter, beat_ticks),
+                o_mix,
+                format!("{loop_dot} {loop_whole}.{loop_beats}.0"),
+                lp_mix,
+                format!("{:.1} dB", c.gain_db),
+                g_mix,
+                format!("{} 半音", c.transpose),
+                t_mix,
+            )
+        } else {
+            (
+                "—".to_owned(),
+                false,
+                "—".to_owned(),
+                false,
+                "—".to_owned(),
+                false,
+                "—".to_owned(),
+                false,
+                "—".to_owned(),
+                false,
+                "—".to_owned(),
+                false,
+            )
+        };
 
         draw_3col_mixed_fields(
             ctx,

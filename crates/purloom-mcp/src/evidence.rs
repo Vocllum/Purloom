@@ -204,7 +204,8 @@ pub(crate) fn snapshot(
     let (img_w, img_h, bytes) =
         render_v2_snapshot_png(project, services, width, height).map_err(|_| failure)?;
     check_cancel(cancel)?;
-    let fields = json!({"width": img_w, "height": img_h, "bytes": bytes.len(), "sha256": digest(&bytes)});
+    let fields =
+        json!({"width": img_w, "height": img_h, "bytes": bytes.len(), "sha256": digest(&bytes)});
     check_cancel(cancel)?;
     Ok(Artifact {
         bytes,

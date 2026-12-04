@@ -199,7 +199,12 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
     let inline_tabs = inner_w >= 196.0;
     let (search_rect, tab_r) = if inline_tabs {
         let tab_w = 78.0;
-        let sr = Rect::new(rect.x + pad, rect.y + 10.0, (inner_w - tab_w - 6.0).max(60.0), 26.0);
+        let sr = Rect::new(
+            rect.x + pad,
+            rect.y + 10.0,
+            (inner_w - tab_w - 6.0).max(60.0),
+            26.0,
+        );
         let tr = Rect::new(sr.right() + 6.0, rect.y + 11.0, tab_w, 24.0);
         (sr, tr)
     } else {

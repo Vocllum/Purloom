@@ -294,10 +294,12 @@ fn compile_limited(
     let has_hierarchy = project.tracks().iter().any(|t| {
         t.kind != TrackKind::AudioOrInstrument || t.parent_group.is_some() || !t.sends.is_empty()
     });
-    let has_sidechains = project
-        .tracks()
-        .iter()
-        .any(|t| project.track_io_route(t.id).and_then(|io| io.sidechain_source).is_some());
+    let has_sidechains = project.tracks().iter().any(|t| {
+        project
+            .track_io_route(t.id)
+            .and_then(|io| io.sidechain_source)
+            .is_some()
+    });
     let needs_mix_plan = has_hierarchy
         || has_sidechains
         || mixer_pdc.delay_plan.has_delays()

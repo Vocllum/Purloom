@@ -50,7 +50,6 @@ mod tests {
         assert!(vm.clips.is_empty());
         assert!(vm.devices.is_empty());
         assert!(!vm.loop_enabled);
-
     }
 
     #[test]
@@ -61,7 +60,9 @@ mod tests {
         let asset = project
             .add_asset("media/kick.wav", "a".repeat(64), 2, 48_000, 24_000)
             .unwrap();
-        let audio_clip = project.add_clip(t_audio, asset, Tick(0), 0, 24_000).unwrap();
+        let audio_clip = project
+            .add_clip(t_audio, asset, Tick(0), 0, 24_000)
+            .unwrap();
 
         let nc = ClipId(project.next_id());
         project

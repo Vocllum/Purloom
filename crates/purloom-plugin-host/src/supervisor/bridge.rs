@@ -293,11 +293,7 @@ impl BridgeWorker {
     }
 }
 
-fn sanitize_interleaved_fallback(
-    policy: BypassOnFaultPolicy,
-    input: &[f32],
-    output: &mut [f32],
-) {
+fn sanitize_interleaved_fallback(policy: BypassOnFaultPolicy, input: &[f32], output: &mut [f32]) {
     match policy {
         BypassOnFaultPolicy::Silence => output.fill(0.0),
         BypassOnFaultPolicy::CleanBypass => {
@@ -338,7 +334,9 @@ fn run_bridge_thread(
             match req {
                 BridgeControlReq::SaveState { generation, reply } => {
                     if generation != current_gen {
-                        shared.stale_requests_dropped.fetch_add(1, Ordering::Relaxed);
+                        shared
+                            .stale_requests_dropped
+                            .fetch_add(1, Ordering::Relaxed);
                         let _ = reply.send(Err(PluginError::StaleGeneration {
                             expected: current_gen,
                             got: generation,
@@ -353,7 +351,9 @@ fn run_bridge_thread(
                     reply,
                 } => {
                     if generation != current_gen {
-                        shared.stale_requests_dropped.fetch_add(1, Ordering::Relaxed);
+                        shared
+                            .stale_requests_dropped
+                            .fetch_add(1, Ordering::Relaxed);
                         let _ = reply.send(Err(PluginError::StaleGeneration {
                             expected: current_gen,
                             got: generation,
@@ -371,7 +371,9 @@ fn run_bridge_thread(
                     reply,
                 } => {
                     if expected_generation != current_gen {
-                        shared.stale_requests_dropped.fetch_add(1, Ordering::Relaxed);
+                        shared
+                            .stale_requests_dropped
+                            .fetch_add(1, Ordering::Relaxed);
                         let _ = reply.send(Err(PluginError::StaleGeneration {
                             expected: current_gen,
                             got: expected_generation,
@@ -413,7 +415,9 @@ fn run_bridge_thread(
             did_work = true;
             let current_gen = worker.generation();
             if req_gen != current_gen {
-                shared.stale_requests_dropped.fetch_add(1, Ordering::Relaxed);
+                shared
+                    .stale_requests_dropped
+                    .fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             let sample_count = frames * 2;

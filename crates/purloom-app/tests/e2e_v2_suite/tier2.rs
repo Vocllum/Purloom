@@ -56,7 +56,9 @@ fn t2_f01_odd_physical_pixels_2161x1351_at_1_5x() {
 fn t2_f01_zero_and_nan_scale_fallback_to_1_0() {
     let mut app = SilentE2eApp::new();
     for bad_scale in [0.0_f32, -2.0, f32::NAN, f32::INFINITY] {
-        let out = app.workbench_mut().frame(1280, 720, bad_scale, 1.0 / 60.0, &[]);
+        let out = app
+            .workbench_mut()
+            .frame(1280, 720, bad_scale, 1.0 / 60.0, &[]);
         assert!((out.frame.scale() - 1.0).abs() < 1e-4);
         assert_eq!(out.frame.width(), 1280);
         assert_eq!(out.frame.height(), 720);
@@ -69,7 +71,10 @@ fn t2_f01_gpu_renderer_zero_size_frame_returns_err() {
     let mut gpu = GpuRenderer::new(ctx);
     let empty = FrameScene::new(Scene::with_scale(0, 0, 1.0, Color::rgb(0, 0, 0)));
     let res = gpu.render_headless_no_readback(&empty, 1, Color::rgb(255, 255, 255));
-    assert!(res.is_err(), "zero-sized FrameScene must return RasterError::Size");
+    assert!(
+        res.is_err(),
+        "zero-sized FrameScene must return RasterError::Size"
+    );
 }
 
 #[test]
@@ -92,13 +97,25 @@ fn t2_f01_three_stacked_peeks_blur_budget() {
     let ctx = Arc::new(GpuContext::new(WgpuPowerPreference::HighPerformance).expect("gpu ctx"));
     let mut gpu = GpuRenderer::new(ctx);
     let _ = gpu
-        .render_headless_no_readback(&step.frame.frame, step.frame.theme_epoch, step.frame.playhead_color)
+        .render_headless_no_readback(
+            &step.frame.frame,
+            step.frame.theme_epoch,
+            step.frame.playhead_color,
+        )
         .unwrap();
     let t1 = gpu
-        .render_headless_no_readback(&step.frame.frame, step.frame.theme_epoch, step.frame.playhead_color)
+        .render_headless_no_readback(
+            &step.frame.frame,
+            step.frame.theme_epoch,
+            step.frame.playhead_color,
+        )
         .unwrap();
     assert!(t1.static_cache_hit);
-    assert!(t1.encode_us < 1000, "3 stacked Peeks encode_us={} >= 1000", t1.encode_us);
+    assert!(
+        t1.encode_us < 1000,
+        "3 stacked Peeks encode_us={} >= 1000",
+        t1.encode_us
+    );
 }
 
 // ============================================================================
@@ -124,7 +141,12 @@ fn t2_f02_rapid_view_switch_atlas_uploads_bound() {
     let ctx = Arc::new(GpuContext::new(WgpuPowerPreference::HighPerformance).expect("gpu ctx"));
     let mut gpu = GpuRenderer::new(ctx);
     for _ in 0..3 {
-        for mode in [ViewMode::Arrange, ViewMode::Mix, ViewMode::Edit, ViewMode::Comp] {
+        for mode in [
+            ViewMode::Arrange,
+            ViewMode::Mix,
+            ViewMode::Edit,
+            ViewMode::Comp,
+        ] {
             app.workbench_mut().set_view_mode(mode);
             let step = app.tick();
             let _ = gpu
@@ -240,7 +262,11 @@ fn t2_f03_tide_pause_resume_overlay_keeps_static_hit() {
     let ctx = Arc::new(GpuContext::new(WgpuPowerPreference::HighPerformance).expect("gpu ctx"));
     let mut gpu = GpuRenderer::new(ctx);
     let _ = gpu
-        .render_headless_no_readback(&f0.frame.frame, f0.frame.theme_epoch, f0.frame.playhead_color)
+        .render_headless_no_readback(
+            &f0.frame.frame,
+            f0.frame.theme_epoch,
+            f0.frame.playhead_color,
+        )
         .unwrap();
     let mut f1_scene = f0.frame.frame.clone();
     f1_scene.backdrop_time_sec = Some(f1_scene.backdrop_time_sec.unwrap_or(0.0) + 1.0 / 60.0);
@@ -265,7 +291,13 @@ fn t2_f04_cli_unknown_theme_exits_2() {
     let exe = purloom_exe();
     let out = run_purloom_cli(
         &exe,
-        &["ui-snapshot", png.to_str().unwrap(), "--v2", "--theme", "obsidian"],
+        &[
+            "ui-snapshot",
+            png.to_str().unwrap(),
+            "--v2",
+            "--theme",
+            "obsidian",
+        ],
         &[],
     );
     assert_eq!(out.status.code(), Some(2));
@@ -444,7 +476,10 @@ fn t2_f06_theme_switch_completes_within_300ms_and_stops_redraw() {
         let _ = app.tick_dt(0.02);
     }
     let settled = app.tick_dt(0.02);
-    assert_eq!(settled.frame.frame.base.background(), ThemeId::Day.palette().desk);
+    assert_eq!(
+        settled.frame.frame.base.background(),
+        ThemeId::Day.palette().desk
+    );
     assert!(!settled.frame.wants_redraw);
 }
 
@@ -461,8 +496,7 @@ fn t2_f07_workspace_empty_json_object_uses_defaults() {
 
 #[test]
 fn t2_f07_workspace_unknown_fields_ignored_on_deserialize() {
-    let ws: Workspace =
-        serde_json::from_str(r#"{"theme":"Night","future_field_xyz":42}"#).unwrap();
+    let ws: Workspace = serde_json::from_str(r#"{"theme":"Night","future_field_xyz":42}"#).unwrap();
     assert_eq!(ws.theme, ThemeId::Night);
 }
 
@@ -536,7 +570,13 @@ fn t2_f08_max_3_peeks_evicts_oldest_unpinned() {
                 [0.0; 4],
             )));
     }
-    let ids: Vec<u64> = app.workbench().workspace.peeks.iter().map(|p| p.id).collect();
+    let ids: Vec<u64> = app
+        .workbench()
+        .workspace
+        .peeks
+        .iter()
+        .map(|p| p.id)
+        .collect();
     assert_eq!(ids.len(), 3);
     assert!(!ids.contains(&1));
     assert_eq!(ids, vec![2, 3, 4]);
@@ -585,7 +625,13 @@ fn t2_f08_press_and_release_outside_never_sticks_pressed() {
 #[test]
 fn t2_f08_small_send_and_bypass_controls_have_slop_4() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
     let hits = app.hit_stack();
     let dev_id = app.vm().devices[0].id;
@@ -702,7 +748,13 @@ fn t2_f09_track_color_persists_through_save_and_reopen() {
     }
     let reopened = SilentE2eApp::open_folder(&proj_dir).expect("reopen");
     assert_ne!(
-        reopened.vm().tracks.iter().find(|t| t.id == tid).unwrap().hue,
+        reopened
+            .vm()
+            .tracks
+            .iter()
+            .find(|t| t.id == tid)
+            .unwrap()
+            .hue,
         purloom_ui_core::ClipHue::Blue
     );
 }
@@ -721,7 +773,13 @@ fn t2_f10_flatten_comp_on_track_without_takes_errors_cleanly() {
 #[test]
 fn t2_f10_zero_length_or_negative_note_clamped() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
     let cid = app.vm().selected_clip_id;
     let before = app.vm().midi_notes.len();
@@ -733,7 +791,12 @@ fn t2_f10_zero_length_or_negative_note_clamped() {
         velocity: 0,
     }]);
     assert_eq!(app.vm().midi_notes.len(), before + 1);
-    let n = app.vm().midi_notes.iter().find(|n| n.pitch == 60 && n.start_beat == 0.0).unwrap();
+    let n = app
+        .vm()
+        .midi_notes
+        .iter()
+        .find(|n| n.pitch == 60 && n.start_beat == 0.0)
+        .unwrap();
     assert!(n.len_beats > 0.0);
     assert!(n.velocity >= 1);
 }
@@ -741,7 +804,13 @@ fn t2_f10_zero_length_or_negative_note_clamped() {
 #[test]
 fn t2_f10_note_pitch_above_127_clamped() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
     let cid = app.vm().selected_clip_id;
     app.dispatch(&[V2Action::AddNote {
@@ -770,9 +839,18 @@ fn t2_f10_comp_swipe_out_of_bounds_clamped_no_overlap() {
     let mut dialogs = QueuedV2Dialogs::default();
     dialogs.queue_audio_files(vec![wav]);
     let mut app = SilentE2eApp::new_with_dialogs(dialogs);
-    let kick_id = app.vm().tracks.iter().find(|t| t.name == "Kick Audio").unwrap().id;
+    let kick_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Kick Audio")
+        .unwrap()
+        .id;
     let before_assets: HashSet<_> = app.studio().project().assets().keys().copied().collect();
-    app.dispatch(&[V2Action::SelectTrack(kick_id), V2Action::ImportAudio { files: vec![] }]);
+    app.dispatch(&[
+        V2Action::SelectTrack(kick_id),
+        V2Action::ImportAudio { files: vec![] },
+    ]);
     assert!(app.pump_until(Duration::from_secs(3), |a| {
         a.studio()
             .project()
@@ -789,7 +867,13 @@ fn t2_f10_comp_swipe_out_of_bounds_clamped_no_overlap() {
         .expect("newly imported asset");
     let bar = app.studio().bar_ticks();
     app.studio_mut()
-        .split_recording_into_take_lanes(purloom_core::TrackId(kick_id), asset_id, purloom_core::Tick(0), purloom_core::Tick(bar * 2), bar * 6)
+        .split_recording_into_take_lanes(
+            purloom_core::TrackId(kick_id),
+            asset_id,
+            purloom_core::Tick(0),
+            purloom_core::Tick(bar * 2),
+            bar * 6,
+        )
         .unwrap();
     app.app_mut().poll_and_sync(0.0);
     app.workbench_mut().set_view_mode(ViewMode::Comp);
@@ -806,7 +890,9 @@ fn t2_f10_comp_swipe_out_of_bounds_clamped_no_overlap() {
         Point::new(lane_r.right() + 40.0, lane_r.center().y),
         Modifiers::default(),
     );
-    let segs = app.studio().active_comp_segments(purloom_core::TrackId(kick_id));
+    let segs = app
+        .studio()
+        .active_comp_segments(purloom_core::TrackId(kick_id));
     assert!(!segs.is_empty(), "swiping lane must activate comp segments");
     assert!(
         segs.iter().any(|s| {
@@ -898,7 +984,13 @@ fn t2_f11_over_0dbfs_signal_sets_mixer_stereo_clip_flags() {
     dialogs.queue_audio_files(vec![wav]);
 
     let mut app = SilentE2eApp::new_with_dialogs(dialogs);
-    let kick_id = app.vm().tracks.iter().find(|t| t.name == "Kick Audio").unwrap().id;
+    let kick_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Kick Audio")
+        .unwrap()
+        .id;
     let before_assets: HashSet<_> = app.studio().project().assets().keys().copied().collect();
     app.dispatch(&[
         V2Action::SelectTrack(kick_id),
@@ -924,7 +1016,10 @@ fn t2_f11_over_0dbfs_signal_sets_mixer_stereo_clip_flags() {
         purloom_core::TrackId(kick_id),
         purloom_core::Tick(0),
     );
-    assert!(ins.changed, "insert_browser_entry must place hot clip on Kick Audio");
+    assert!(
+        ins.changed,
+        "insert_browser_entry must place hot clip on Kick Audio"
+    );
     app.app_mut().poll_and_sync(0.0);
 
     // Boost track gain and insert purloom.gain-effect (+24 dB) so master true_peak_db > 0.0
@@ -1005,11 +1100,17 @@ fn t2_f11_over_0dbfs_signal_sets_mixer_stereo_clip_flags() {
 #[test]
 fn t2_f12_resize_splitters_beyond_min_max_clamped() {
     let mut app = SilentE2eApp::new();
-    app.workbench_mut().workspace.update(WorkspaceMsg::ResizeLeft(10.0));
+    app.workbench_mut()
+        .workspace
+        .update(WorkspaceMsg::ResizeLeft(10.0));
     assert!(app.workbench().workspace.left_width >= 200.0);
-    app.workbench_mut().workspace.update(WorkspaceMsg::ResizeLeft(9000.0));
+    app.workbench_mut()
+        .workspace
+        .update(WorkspaceMsg::ResizeLeft(9000.0));
     assert!(app.workbench().workspace.left_width <= 500.0);
-    app.workbench_mut().workspace.update(WorkspaceMsg::ResizeBottom(5.0));
+    app.workbench_mut()
+        .workspace
+        .update(WorkspaceMsg::ResizeBottom(5.0));
     assert!(app.workbench().workspace.bottom_height >= 140.0);
 }
 
@@ -1061,7 +1162,13 @@ fn t2_f12_rubber_band_clamp_overscroll_recovers() {
 #[test]
 fn t2_f12_alt_drag_knob_emits_mod_ring_overlay() {
     let mut app = SilentE2eApp::new();
-    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(keys_id)]);
     let pid = app.vm().devices[0].params[0].id;
     let kr = app.require_hit(device_dock::ID_DEV_PARAM_BASE.child(pid));
@@ -1101,7 +1208,12 @@ fn t2_f12_escape_closes_search_focus_before_peeks() {
 fn t2_f13_min_width_960x600_all_views_no_panic() {
     let mut app = SilentE2eApp::new();
     app.set_viewport(960, 600, 1.0);
-    for mode in [ViewMode::Arrange, ViewMode::Mix, ViewMode::Edit, ViewMode::Comp] {
+    for mode in [
+        ViewMode::Arrange,
+        ViewMode::Mix,
+        ViewMode::Edit,
+        ViewMode::Comp,
+    ] {
         app.workbench_mut().set_view_mode(mode);
         let step = app.tick();
         assert!(!step.frame.frame.base.commands().is_empty());
@@ -1146,9 +1258,30 @@ fn t2_f13_1280x720_all_toolbar_labels_unclipped() {
     let top_l = topbar::layout_topbar(r.topbar);
     let arr_l = arranger::layout_arranger(r.center, app.vm());
     let mut te = cjk_text_engine();
-    assert!(!te.shape_line("Meadow ⌄", &type_scale::LABEL_12, Some(top_l.preset_btn.width - 8.0)).truncated);
-    assert!(!te.shape_line("分割", &type_scale::CAPTION_10, Some(arr_l.split_btn.width - 14.0)).truncated);
-    assert!(!te.shape_line("并轨", &type_scale::CAPTION_10, Some(arr_l.bounce_btn.width - 14.0)).truncated);
+    assert!(
+        !te.shape_line(
+            "Meadow ⌄",
+            &type_scale::LABEL_12,
+            Some(top_l.preset_btn.width - 8.0)
+        )
+        .truncated
+    );
+    assert!(
+        !te.shape_line(
+            "分割",
+            &type_scale::CAPTION_10,
+            Some(arr_l.split_btn.width - 14.0)
+        )
+        .truncated
+    );
+    assert!(
+        !te.shape_line(
+            "并轨",
+            &type_scale::CAPTION_10,
+            Some(arr_l.bounce_btn.width - 14.0)
+        )
+        .truncated
+    );
 }
 
 // ============================================================================
@@ -1164,7 +1297,12 @@ fn t2_f14_switch_all_views_on_empty_0_track_project() {
     app.dispatch(&[V2Action::NewProject { folder: None }]);
     assert!(app.vm().tracks.is_empty());
 
-    for mode in [ViewMode::Arrange, ViewMode::Mix, ViewMode::Edit, ViewMode::Comp] {
+    for mode in [
+        ViewMode::Arrange,
+        ViewMode::Mix,
+        ViewMode::Edit,
+        ViewMode::Comp,
+    ] {
         app.workbench_mut().set_view_mode(mode);
         let step = app.tick();
         assert!(!step.frame.frame.base.commands().is_empty());
@@ -1176,7 +1314,10 @@ fn t2_f14_click_empty_timeline_and_piano_roll_no_crash() {
     let mut app = SilentE2eApp::new();
     let r = app.shell_regions();
     let arr_l = arranger::layout_arranger(r.center, app.vm());
-    app.click_point(Point::new(arr_l.timeline_rect.right() - 10.0, arr_l.timeline_rect.bottom() - 10.0));
+    app.click_point(Point::new(
+        arr_l.timeline_rect.right() - 10.0,
+        arr_l.timeline_rect.bottom() - 10.0,
+    ));
     app.click_widget(footer::ID_VIEW_EDIT);
     let pr_r = app.require_hit(piano_roll::ID_PR_GRID);
     app.click_point(pr_r.center());
@@ -1204,7 +1345,10 @@ fn t2_f14_arranger_draw_tool_empty_lane_creates_clip() {
     let clips_before = app.vm().clips.len();
     let r = app.shell_regions();
     let arr_l = arranger::layout_arranger(r.center, app.vm());
-    let pt = Point::new(arr_l.timeline_rect.x + arr_l.timeline_rect.width * 0.75, arr_l.rows[0].lane.center().y);
+    let pt = Point::new(
+        arr_l.timeline_rect.x + arr_l.timeline_rect.width * 0.75,
+        arr_l.rows[0].lane.center().y,
+    );
     app.drag_from_to(pt, Point::new(pt.x + 80.0, pt.y), Modifiers::default());
     assert!(app.vm().clips.len() > clips_before);
 }
@@ -1254,7 +1398,13 @@ fn t2_f15_browser_search_cjk_and_regex_metachars_safe() {
 #[test]
 fn t2_f15_click_empty_inspector_sends_add_device_no_crash() {
     let mut app = SilentE2eApp::new();
-    let kick_id = app.vm().tracks.iter().find(|t| t.name == "Kick Audio").unwrap().id;
+    let kick_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Kick Audio")
+        .unwrap()
+        .id;
     app.dispatch(&[V2Action::SelectTrack(kick_id)]);
     app.click_widget(inspector::ID_ADD_DEVICE);
     app.click_widget(WidgetId::named("shell.popover.item").child(4));
@@ -1269,7 +1419,14 @@ fn t2_f15_add_send_button_wires_to_studio() {
     app.click_widget(inspector::ID_ADD_SEND);
     assert!(
         app.vm().sends.len() > sends_before
-            || app.studio().project().track(purloom_core::TrackId(tid)).unwrap().sends.len() > sends_before,
+            || app
+                .studio()
+                .project()
+                .track(purloom_core::TrackId(tid))
+                .unwrap()
+                .sends
+                .len()
+                > sends_before,
         "ID_ADD_SEND must create a new send in Studio"
     );
 }
@@ -1278,14 +1435,34 @@ fn t2_f15_add_send_button_wires_to_studio() {
 fn t2_f15_browser_presets_samples_files_distinct_lists() {
     let mut app = SilentE2eApp::new();
     app.click_widget(sidebar::ID_CAT_BASE.child(0)); // Devices
-    let devs: Vec<String> = app.vm().browser_items.iter().map(|i| i.name.clone()).collect();
+    let devs: Vec<String> = app
+        .vm()
+        .browser_items
+        .iter()
+        .map(|i| i.name.clone())
+        .collect();
     app.click_widget(sidebar::ID_CAT_BASE.child(1)); // Presets
     assert_eq!(app.vm().browser_category, BrowserCategory::Presets);
-    let presets: Vec<String> = app.vm().browser_items.iter().map(|i| i.name.clone()).collect();
+    let presets: Vec<String> = app
+        .vm()
+        .browser_items
+        .iter()
+        .map(|i| i.name.clone())
+        .collect();
     app.click_widget(sidebar::ID_CAT_BASE.child(2)); // Samples
-    let samples: Vec<String> = app.vm().browser_items.iter().map(|i| i.name.clone()).collect();
+    let samples: Vec<String> = app
+        .vm()
+        .browser_items
+        .iter()
+        .map(|i| i.name.clone())
+        .collect();
     app.click_widget(sidebar::ID_CAT_BASE.child(4)); // Files
-    let files: Vec<String> = app.vm().browser_items.iter().map(|i| i.name.clone()).collect();
+    let files: Vec<String> = app
+        .vm()
+        .browser_items
+        .iter()
+        .map(|i| i.name.clone())
+        .collect();
 
     assert_ne!(presets, devs, "Presets must not mirror Devices");
     assert_ne!(files, samples, "Files must not duplicate Samples");
@@ -1298,7 +1475,9 @@ fn t2_f15_browser_presets_samples_files_distinct_lists() {
 #[test]
 fn t2_f16_dirty_close_window_choice_cancel_keeps_open() {
     let mut app = SilentE2eApp::new();
-    app.app_mut().controller_mut().set_unsaved_choice(Choice::Cancel);
+    app.app_mut()
+        .controller_mut()
+        .set_unsaved_choice(Choice::Cancel);
     app.dispatch(&[V2Action::SetBpm {
         bpm: 145.0,
         phase: ControlPhase::End,
@@ -1314,7 +1493,9 @@ fn t2_f16_dirty_close_window_choice_discard_closes_without_save() {
     let init_bpm = {
         let mut app = SilentE2eApp::new_in(proj_dir.clone(), None);
         let init_bpm = app.vm().bpm;
-        app.app_mut().controller_mut().set_unsaved_choice(Choice::Discard);
+        app.app_mut()
+            .controller_mut()
+            .set_unsaved_choice(Choice::Discard);
         app.dispatch(&[V2Action::SetBpm {
             bpm: 145.0,
             phase: ControlPhase::End,
@@ -1335,7 +1516,9 @@ fn t2_f16_dirty_close_window_choice_save_persists_then_closes() {
     let proj_dir = tmp.child("proj");
     {
         let mut app = SilentE2eApp::new_in(proj_dir.clone(), None);
-        app.app_mut().controller_mut().set_unsaved_choice(Choice::Save);
+        app.app_mut()
+            .controller_mut()
+            .set_unsaved_choice(Choice::Save);
         app.dispatch(&[V2Action::SetBpm {
             bpm: 158.0,
             phase: ControlPhase::End,

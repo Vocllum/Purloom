@@ -138,8 +138,16 @@ pub fn split_hybrid_input_labels(input_label: &str) -> (String, String) {
         let l = left.trim();
         let r = right.trim();
         return (
-            if l.is_empty() { "全部 MIDI · 通道 1".to_owned() } else { l.to_owned() },
-            if r.is_empty() { "立体声输入 1–2".to_owned() } else { r.to_owned() },
+            if l.is_empty() {
+                "全部 MIDI · 通道 1".to_owned()
+            } else {
+                l.to_owned()
+            },
+            if r.is_empty() {
+                "立体声输入 1–2".to_owned()
+            } else {
+                r.to_owned()
+            },
         );
     }
     if trimmed.contains("MIDI") || trimmed.contains("midi") {
@@ -182,10 +190,7 @@ pub enum DeviceKindVm {
     Delay,
     Chorus,
     Gain,
-    Generic {
-        suite_id: String,
-        category: String,
-    },
+    Generic { suite_id: String, category: String },
 }
 
 impl Default for DeviceKindVm {
@@ -736,7 +741,10 @@ pub fn histogram_apply_humanize(
             if !v.is_finite() {
                 return v;
             }
-            let mut x = seed ^ ((idx as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut x = seed
+                ^ ((idx as u64)
+                    .wrapping_add(1)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15));
             x ^= x >> 30;
             x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
             x ^= x >> 27;
@@ -985,17 +993,35 @@ pub enum ControlPhase {
 #[derive(Clone, Debug, PartialEq)]
 pub enum V2Action {
     // Project Lifecycle & Interchange (R1)
-    NewProject { folder: Option<PathBuf> },
-    OpenProject { folder: Option<PathBuf> },
+    NewProject {
+        folder: Option<PathBuf>,
+    },
+    OpenProject {
+        folder: Option<PathBuf>,
+    },
     Save,
-    SaveAs { folder: Option<PathBuf> },
-    ImportAudio { files: Vec<PathBuf> },
-    ImportMidi { path: Option<PathBuf> },
-    ImportDawproject { path: Option<PathBuf> },
+    SaveAs {
+        folder: Option<PathBuf>,
+    },
+    ImportAudio {
+        files: Vec<PathBuf>,
+    },
+    ImportMidi {
+        path: Option<PathBuf>,
+    },
+    ImportDawproject {
+        path: Option<PathBuf>,
+    },
     Export,
-    ExportWav { path: Option<PathBuf> },
-    ExportMidi { path: Option<PathBuf> },
-    ExportDawproject { path: Option<PathBuf> },
+    ExportWav {
+        path: Option<PathBuf>,
+    },
+    ExportMidi {
+        path: Option<PathBuf>,
+    },
+    ExportDawproject {
+        path: Option<PathBuf>,
+    },
 
     // Transport & Global Timing (R2, R3, M4)
     TogglePlay,
@@ -1005,9 +1031,18 @@ pub enum V2Action {
     ToggleMetronome,
     ToggleAutomationArm,
     SetPlayheadTick(f64),
-    SetBpm { bpm: f64, phase: ControlPhase },
-    SetGroovePct { pct: u32, phase: ControlPhase },
-    SetTimeSignature { num: u8, den: u8 },
+    SetBpm {
+        bpm: f64,
+        phase: ControlPhase,
+    },
+    SetGroovePct {
+        pct: u32,
+        phase: ControlPhase,
+    },
+    SetTimeSignature {
+        num: u8,
+        den: u8,
+    },
     SetKeySignature(Option<String>),
     SetSnapDivision(String),
     SetGridDivision(String),
@@ -1017,32 +1052,83 @@ pub enum V2Action {
     Redo,
 
     // Tracks, Routing & Mixer (R2, M4)
-    AddTrack { kind: TrackKindVm, name: Option<String> },
+    AddTrack {
+        kind: TrackKindVm,
+        name: Option<String>,
+    },
     DeleteSelectedTrack,
     SelectTrack(u64),
     ToggleTrackMute(u64),
     ToggleTrackSolo(u64),
     ToggleTrackArm(u64),
-    SetTrackGainDb { track_id: u64, db: f32, phase: ControlPhase },
-    SetTrackPan { track_id: u64, pan: f32, phase: ControlPhase },
-    SetSendGainDb { track_id: u64, send_idx: usize, db: f32, phase: ControlPhase },
-    AddSend { track_id: u64, target_track_id: Option<u64> },
-    SetTrackInput { track_id: u64, input_label: String },
-    SetTrackOutput { track_id: u64, output_label: String },
-    SetTrackColor { track_id: u64, hue_index: Option<u8>, custom_color: Option<[u8; 4]> },
+    SetTrackGainDb {
+        track_id: u64,
+        db: f32,
+        phase: ControlPhase,
+    },
+    SetTrackPan {
+        track_id: u64,
+        pan: f32,
+        phase: ControlPhase,
+    },
+    SetSendGainDb {
+        track_id: u64,
+        send_idx: usize,
+        db: f32,
+        phase: ControlPhase,
+    },
+    AddSend {
+        track_id: u64,
+        target_track_id: Option<u64>,
+    },
+    SetTrackInput {
+        track_id: u64,
+        input_label: String,
+    },
+    SetTrackOutput {
+        track_id: u64,
+        output_label: String,
+    },
+    SetTrackColor {
+        track_id: u64,
+        hue_index: Option<u8>,
+        custom_color: Option<[u8; 4]>,
+    },
     ToggleGroupFold(u64),
     ToggleTrackAutomation(u64),
-    SelectTrackAutomationTarget { track_id: u64, param: String },
-    SetTrackAutoPoint { track_id: u64, tick: f64, value: f32, phase: ControlPhase },
+    SelectTrackAutomationTarget {
+        track_id: u64,
+        param: String,
+    },
+    SetTrackAutoPoint {
+        track_id: u64,
+        tick: f64,
+        value: f32,
+        phase: ControlPhase,
+    },
     ClearTrackClip(u64),
     ClearMasterClip,
-    ToggleTrackDeviceBypass { track_id: u64, device_id: u64 },
+    ToggleTrackDeviceBypass {
+        track_id: u64,
+        device_id: u64,
+    },
 
     // Clips, Arranger Ops & Comping (R2, M4)
     SelectClip(u64),
-    MoveClip { clip_id: u64, start_tick: f64, phase: ControlPhase },
-    CreateClip { track_id: u64, start_tick: f64, length_ticks: f64 },
-    SetClipColor { clip_id: u64, custom_color: Option<[u8; 4]> },
+    MoveClip {
+        clip_id: u64,
+        start_tick: f64,
+        phase: ControlPhase,
+    },
+    CreateClip {
+        track_id: u64,
+        start_tick: f64,
+        length_ticks: f64,
+    },
+    SetClipColor {
+        clip_id: u64,
+        custom_color: Option<[u8; 4]>,
+    },
     SetClipProperties {
         clip_id: u64,
         start_tick: Option<f64>,
@@ -1064,8 +1150,16 @@ pub enum V2Action {
     OpenClipPeek(u64),
     FlattenComp,
     BounceCompNewClip,
-    SwipeCompRange { track_id: u64, lane_index: usize, start_tick: f64, end_tick: f64 },
-    AuditionTakeLane { track_id: u64, lane_index: Option<usize> },
+    SwipeCompRange {
+        track_id: u64,
+        lane_index: usize,
+        start_tick: f64,
+        end_tick: f64,
+    },
+    AuditionTakeLane {
+        track_id: u64,
+        lane_index: Option<usize>,
+    },
     SetCompSettings {
         crossfade_ms: f32,
         curve: CrossfadeCurve,
@@ -1082,22 +1176,69 @@ pub enum V2Action {
     },
 
     // Piano Roll Notes & Expression (R2, M4)
-    AddNote { clip_id: u64, start_tick: i64, length_ticks: i64, key: u8, velocity: u8 },
-    EditNote { clip_id: u64, note_id: u64, start_tick: i64, length_ticks: i64, key: u8, phase: ControlPhase },
-    RemoveNote { clip_id: u64, note_id: u64 },
-    SetNoteVelocity { clip_id: u64, note_id: u64, velocity: u8, phase: ControlPhase },
-    SetNoteExpression { clip_id: u64, note_id: u64, lane: ExprLaneKind, value: f32, phase: ControlPhase },
-    SetPianoRollAutoPoint { clip_id: u64, tick: f64, value: f32, phase: ControlPhase },
-    QuantizeNotes { clip_id: u64 },
+    AddNote {
+        clip_id: u64,
+        start_tick: i64,
+        length_ticks: i64,
+        key: u8,
+        velocity: u8,
+    },
+    EditNote {
+        clip_id: u64,
+        note_id: u64,
+        start_tick: i64,
+        length_ticks: i64,
+        key: u8,
+        phase: ControlPhase,
+    },
+    RemoveNote {
+        clip_id: u64,
+        note_id: u64,
+    },
+    SetNoteVelocity {
+        clip_id: u64,
+        note_id: u64,
+        velocity: u8,
+        phase: ControlPhase,
+    },
+    SetNoteExpression {
+        clip_id: u64,
+        note_id: u64,
+        lane: ExprLaneKind,
+        value: f32,
+        phase: ControlPhase,
+    },
+    SetPianoRollAutoPoint {
+        clip_id: u64,
+        tick: f64,
+        value: f32,
+        phase: ControlPhase,
+    },
+    QuantizeNotes {
+        clip_id: u64,
+    },
     ToggleScaleLock(bool),
 
     // Devices, Presets & Parameters (R2, M4)
-    AddDevice { track_id: u64, kind: String },
-    InsertDeviceAt { track_id: u64, kind: String, position: usize },
+    AddDevice {
+        track_id: u64,
+        kind: String,
+    },
+    InsertDeviceAt {
+        track_id: u64,
+        kind: String,
+        position: usize,
+    },
     SelectDevice(u64),
     ToggleDeviceBypass(u64),
     OpenDevicePeek(u64),
-    SetDeviceParam { device_id: u64, param_id: u64, param_key: String, value: f32, phase: ControlPhase },
+    SetDeviceParam {
+        device_id: u64,
+        param_id: u64,
+        param_key: String,
+        value: f32,
+        phase: ControlPhase,
+    },
     SetDeviceParamModRange {
         device_id: u64,
         param_id: u64,
@@ -1105,13 +1246,21 @@ pub enum V2Action {
         mod_range: Option<f32>,
         phase: ControlPhase,
     },
-    LoadDevicePreset { track_id: u64, device_id: u64, preset_name: String },
+    LoadDevicePreset {
+        track_id: u64,
+        device_id: u64,
+        preset_name: String,
+    },
 
     // Browser, Search & Assistant (R2, M4)
     SetBrowserQuery(String),
     SetBrowserCategory(BrowserCategory),
     TriggerBrowserItem(u64),
-    InsertBrowserItemAt { item_id: u64, track_id: u64, tick: f64 },
+    InsertBrowserItemAt {
+        item_id: u64,
+        track_id: u64,
+        tick: f64,
+    },
     RunAssistantPrompt(String),
 
     // View, Theme, Audio Settings & Window Controls (R2, M4)
@@ -1119,8 +1268,12 @@ pub enum V2Action {
     ApplyCuratedTheme(purloom_ui_core::CuratedThemeKind),
     SetControlCraft(Option<ControlCraft>),
     SetBackdropPreset(crate::dialogs_settings::BackdropPresetKind),
-    SetCustomBackdropImage { path: Option<PathBuf> },
-    ImportCustomTheme { path: Option<PathBuf> },
+    SetCustomBackdropImage {
+        path: Option<PathBuf>,
+    },
+    ImportCustomTheme {
+        path: Option<PathBuf>,
+    },
     CreateThemeFromCurrent,
     SetViewMode(ViewMode),
     SetAudioSampleRate(u32),
@@ -1130,15 +1283,30 @@ pub enum V2Action {
     CloseWindow,
 
     // Mega-Wave 2: Clip Launcher, Arbitration & Transport (A1, C6, C4)
-    LaunchLauncherSlot { track_id: u64, scene: u32 },
+    LaunchLauncherSlot {
+        track_id: u64,
+        scene: u32,
+    },
     StopLauncherTrack(u64),
     LaunchLauncherScene(u32),
     StopAllLauncherClips,
     ReturnTrackToArranger(u64),
     ReturnAllToArranger,
-    CopyClipToLauncher { clip_id: u64, track_id: u64, scene: u32 },
-    CopyLauncherSlotToArranger { slot_track_id: u64, scene: u32, dest_track_id: u64, start_tick: f64 },
-    ClearLauncherSlot { track_id: u64, scene: u32 },
+    CopyClipToLauncher {
+        clip_id: u64,
+        track_id: u64,
+        scene: u32,
+    },
+    CopyLauncherSlotToArranger {
+        slot_track_id: u64,
+        scene: u32,
+        dest_track_id: u64,
+        start_tick: f64,
+    },
+    ClearLauncherSlot {
+        track_id: u64,
+        scene: u32,
+    },
     SetLaunchQuantize(String),
     SetSlotFollowAction {
         track_id: u64,
@@ -1150,16 +1318,42 @@ pub enum V2Action {
         after_bars: f32,
     },
     SetMetronomeEnabled(bool),
-    TriggerCountInRecord { bars: u8 },
+    TriggerCountInRecord {
+        bars: u8,
+    },
     CaptureMidi,
 
     // Mega-Wave 2: Modulators, Sidechain, CLAP & Audition (A3, C7, A6)
-    AssignModulator { device_id: u64, mod_kind: String, param_key: String, depth: f32 },
-    RemoveModulatorSlot { device_id: u64, mod_node_id: u64 },
-    ClearModulatorRoute { device_id: u64, wire_id: Option<u64>, param_key: String },
-    SetModulatorDepth { device_id: u64, wire_id: Option<u64>, param_key: String, depth: f32, phase: ControlPhase },
-    SetSidechainSource { track_id: u64, source_label: String },
-    InsertClapPlugin { track_id: u64, uid_or_path: String },
+    AssignModulator {
+        device_id: u64,
+        mod_kind: String,
+        param_key: String,
+        depth: f32,
+    },
+    RemoveModulatorSlot {
+        device_id: u64,
+        mod_node_id: u64,
+    },
+    ClearModulatorRoute {
+        device_id: u64,
+        wire_id: Option<u64>,
+        param_key: String,
+    },
+    SetModulatorDepth {
+        device_id: u64,
+        wire_id: Option<u64>,
+        param_key: String,
+        depth: f32,
+        phase: ControlPhase,
+    },
+    SetSidechainSource {
+        track_id: u64,
+        source_label: String,
+    },
+    InsertClapPlugin {
+        track_id: u64,
+        uid_or_path: String,
+    },
     StartBrowserAudition(u64),
     StopBrowserAudition,
 
@@ -1167,7 +1361,9 @@ pub enum V2Action {
     CycleAutoWriteMode,
     SetAutoWriteMode(crate::topbar::TopBarAutoMode),
     ToggleFreezeSelectedTrack,
-    BounceTrackInPlace { replace_on_track: bool },
+    BounceTrackInPlace {
+        replace_on_track: bool,
+    },
     ApplyGroove(Option<u32>),
     DetectClipChords(u64),
 
@@ -1188,7 +1384,11 @@ pub enum V2Action {
     CycleAmbientMode,
     ToggleReducedMotion,
     ToggleReduceTransparency,
-    RebindShortcut { action_id: String, key: Key, mods: Modifiers },
+    RebindShortcut {
+        action_id: String,
+        key: Key,
+        mods: Modifiers,
+    },
     ResetShortcut(String),
     ResetAllShortcuts,
     ToggleDefaultClapPaths,
@@ -1201,10 +1401,24 @@ pub enum V2Action {
     DiscardRecovery,
 
     // Phase 2: Audio Warp & D04/D17 Inline Modular Graph
-    SetClipWarpMode { clip_id: u64, mode: String },
-    SetClipWarpRatio { clip_id: u64, ratio: f32, phase: ControlPhase },
-    UpsertWarpMarker { clip_id: u64, beat: f64, source_frame: i64 },
-    RemoveWarpMarker { clip_id: u64, index: usize },
+    SetClipWarpMode {
+        clip_id: u64,
+        mode: String,
+    },
+    SetClipWarpRatio {
+        clip_id: u64,
+        ratio: f32,
+        phase: ControlPhase,
+    },
+    UpsertWarpMarker {
+        clip_id: u64,
+        beat: f64,
+        source_frame: i64,
+    },
+    RemoveWarpMarker {
+        clip_id: u64,
+        index: usize,
+    },
     ToggleDeviceGraphView(u64),
     SetDeviceGraphView(Option<u64>),
     ConnectGraphPorts {
@@ -1215,24 +1429,75 @@ pub enum V2Action {
         to_port: String,
         amount: f32,
     },
-    DisconnectGraphPorts { owner_id: u64, wire_id: u64 },
-    AddGraphNode { owner_id: u64, kind: String, x: f32, y: f32 },
-    RemoveGraphNode { owner_id: u64, node_id: u64 },
-    MoveGraphNode { owner_id: u64, node_id: u64, x: f32, y: f32, phase: ControlPhase },
+    DisconnectGraphPorts {
+        owner_id: u64,
+        wire_id: u64,
+    },
+    AddGraphNode {
+        owner_id: u64,
+        kind: String,
+        x: f32,
+        y: f32,
+    },
+    RemoveGraphNode {
+        owner_id: u64,
+        node_id: u64,
+    },
+    MoveGraphNode {
+        owner_id: u64,
+        node_id: u64,
+        x: f32,
+        y: f32,
+        phase: ControlPhase,
+    },
 
     TogglePinnedAction(String),
-    LoopSelectedRange { start_tick: f64, end_tick: f64 },
+    LoopSelectedRange {
+        start_tick: f64,
+        end_tick: f64,
+    },
     ReverseAudioClip(u64),
-    NormalizeAudioClip { clip_id: u64, target_db: f32 },
-    TransposeSelectedNotes { clip_id: u64, semitones: i32 },
-    LegatoNotes { clip_id: u64 },
-    HumanizeNotes { clip_id: u64, timing_ticks: i64, velocity_delta: u8 },
-    ScaleNoteTiming { clip_id: u64, factor: f32 },
-    AppendContainerSerialStage { owner_id: u64, layer_index: usize, module_kind: String },
-    AddContainerParallelLayer { owner_id: u64, module_kind: String },
-    ToggleContainerCellBypass { owner_id: u64, node_id: u64 },
-    RemoveContainerCell { owner_id: u64, node_id: u64 },
-    WrapDeviceInContainer { track_id: u64, device_id: u64 },
+    NormalizeAudioClip {
+        clip_id: u64,
+        target_db: f32,
+    },
+    TransposeSelectedNotes {
+        clip_id: u64,
+        semitones: i32,
+    },
+    LegatoNotes {
+        clip_id: u64,
+    },
+    HumanizeNotes {
+        clip_id: u64,
+        timing_ticks: i64,
+        velocity_delta: u8,
+    },
+    ScaleNoteTiming {
+        clip_id: u64,
+        factor: f32,
+    },
+    AppendContainerSerialStage {
+        owner_id: u64,
+        layer_index: usize,
+        module_kind: String,
+    },
+    AddContainerParallelLayer {
+        owner_id: u64,
+        module_kind: String,
+    },
+    ToggleContainerCellBypass {
+        owner_id: u64,
+        node_id: u64,
+    },
+    RemoveContainerCell {
+        owner_id: u64,
+        node_id: u64,
+    },
+    WrapDeviceInContainer {
+        track_id: u64,
+        device_id: u64,
+    },
 }
 
 impl StudioViewModel {
@@ -1416,8 +1681,11 @@ impl StudioViewModel {
             arm_mixed: first_tr.is_some_and(|f| sel_tracks.iter().any(|t| t.arm != f.arm)),
             input_mixed: first_tr
                 .is_some_and(|f| sel_tracks.iter().any(|t| t.input_label != f.input_label)),
-            output_mixed: first_tr
-                .is_some_and(|f| sel_tracks.iter().any(|t| t.routing_label != f.routing_label)),
+            output_mixed: first_tr.is_some_and(|f| {
+                sel_tracks
+                    .iter()
+                    .any(|t| t.routing_label != f.routing_label)
+            }),
         };
 
         MultiSelectSummaryVm {

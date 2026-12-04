@@ -242,13 +242,12 @@ pub(crate) fn glaze_cap_colors(
             };
         }
         return GlazeCapColors {
-            highlight: Color::rgb(0xFF, 0xFD, 0xF8)
-                .with_alpha((0.92 * hi_s).clamp(0.0, 1.0) * a),
+            highlight: Color::rgb(0xFF, 0xFD, 0xF8).with_alpha((0.92 * hi_s).clamp(0.0, 1.0) * a),
             rim_light: Color::rgb(0xFF, 0xFF, 0xFE)
                 .with_alpha((if pressed { 0.35 } else { 0.90 } * hi_s).clamp(0.0, 1.0) * a),
-            rim_shade: pal
-                .shade
-                .with_alpha((pal.shade.a * if pressed { 0.95 } else { 0.72 } * sh_s).clamp(0.0, 0.35) * a),
+            rim_shade: pal.shade.with_alpha(
+                (pal.shade.a * if pressed { 0.95 } else { 0.72 } * sh_s).clamp(0.0, 0.35) * a,
+            ),
             gloss,
             warmth: params.warmth.max(0.18),
         };
@@ -260,8 +259,7 @@ pub(crate) fn glaze_cap_colors(
             highlight: hi_rgb.with_alpha((0.88 * hi_s).clamp(0.0, 1.0) * a),
             rim_light: Color::rgb(0xDF, 0xE8, 0xFF)
                 .with_alpha((if pressed { 0.14 } else { 0.28 } * hi_s).clamp(0.0, 1.0) * a),
-            rim_shade: Color::rgb(0x03, 0x06, 0x0C)
-                .with_alpha((0.58 * sh_s).clamp(0.0, 0.85) * a),
+            rim_shade: Color::rgb(0x03, 0x06, 0x0C).with_alpha((0.58 * sh_s).clamp(0.0, 0.85) * a),
             gloss,
             warmth: params.warmth.min(-0.15),
         };
@@ -498,10 +496,7 @@ pub(crate) fn emit_e1_box(
             }
         }
         ControlCraft::Anodized => {
-            let metal_dye = ctx
-                .craft
-                .brushed
-                .map_or(Color::TRANSPARENT, |m| m.dye);
+            let metal_dye = ctx.craft.brushed.map_or(Color::TRANSPARENT, |m| m.dye);
             let metal_streak = ctx.craft.brushed.map_or(0.45, |m| m.streak);
             let metal_chamfer = ctx.craft.brushed.map_or(0.50, |m| m.chamfer);
             let is_neutral = fill == pal.raised

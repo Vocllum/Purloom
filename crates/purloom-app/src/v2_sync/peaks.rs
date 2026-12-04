@@ -178,7 +178,11 @@ fn compute_lod_query(
     })
 }
 
-fn clip_lod_query(studio: &Studio, vm: &StudioViewModel, clip_vm: &ClipVm) -> Option<ViewportLodQuery> {
+fn clip_lod_query(
+    studio: &Studio,
+    vm: &StudioViewModel,
+    clip_vm: &ClipVm,
+) -> Option<ViewportLodQuery> {
     let clip = studio.project().clips().get(&ClipId(clip_vm.id))?;
     let px_per_tick = timeline_px_per_tick(vm, DEFAULT_ARRANGER_TIMELINE_PX);
     compute_lod_query(

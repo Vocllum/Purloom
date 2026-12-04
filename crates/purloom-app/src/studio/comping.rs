@@ -717,12 +717,10 @@ impl Studio {
         let e_meter = self.comp_bar_beat_to_tick(e_idx, 0.0);
         let s_bar_ticks = self.comp_bar_ticks_at(s_meter) as f64;
         let e_bar_ticks = self.comp_bar_ticks_at(e_meter) as f64;
-        let start_tick = Tick(
-            (s_meter.0 + (s_frac * s_bar_ticks).round() as i64).clamp(0, MAX_TIME),
-        );
-        let end_tick = Tick(
-            (e_meter.0 + (e_frac * e_bar_ticks).round() as i64).clamp(start_tick.0, MAX_TIME),
-        );
+        let start_tick =
+            Tick((s_meter.0 + (s_frac * s_bar_ticks).round() as i64).clamp(0, MAX_TIME));
+        let end_tick =
+            Tick((e_meter.0 + (e_frac * e_bar_ticks).round() as i64).clamp(start_tick.0, MAX_TIME));
         (start_tick, end_tick)
     }
 
@@ -1343,7 +1341,8 @@ fn comp_bar_beat_to_tick_with_map(meter_map: &MeterMap, bar_index: u32, beat_in_
         let bars_in_seg = ((seg_span + bar_len - 1) / bar_len) as u32;
 
         if idx + 1 == entries.len() || remaining_bars < bars_in_seg {
-            let bar_start = cur_tick.saturating_add(i64::from(remaining_bars).saturating_mul(bar_len));
+            let bar_start =
+                cur_tick.saturating_add(i64::from(remaining_bars).saturating_mul(bar_len));
             let beat_ticks = (beat_clamped * beat_len as f64).round() as i64;
             return Tick(bar_start.saturating_add(beat_ticks).clamp(0, MAX_TIME));
         }
@@ -1390,13 +1389,15 @@ fn build_comp_ruler_marks(
                 max_local_bar.min(bars_in_seg.saturating_sub(1))
             };
             for local_bar in first_local_bar..=limit_bar {
-                let bar_tick = cur_tick.saturating_add(i64::from(local_bar).saturating_mul(bar_len));
+                let bar_tick =
+                    cur_tick.saturating_add(i64::from(local_bar).saturating_mul(bar_len));
                 if bar_tick >= seg_end && idx + 1 < entries.len() {
                     break;
                 }
                 let abs_bar = bar_offset.saturating_add(local_bar);
                 for beat_idx in 0..u32::from(meter.numerator().max(1)) {
-                    let tick = bar_tick.saturating_add(i64::from(beat_idx).saturating_mul(beat_len));
+                    let tick =
+                        bar_tick.saturating_add(i64::from(beat_idx).saturating_mul(beat_len));
                     if tick > max_t || (tick >= seg_end && idx + 1 < entries.len()) {
                         break;
                     }
@@ -1561,8 +1562,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use purloom_core::{
-        validate_project, AssetId, ClipId, Command, CompSettings, LaneId, Meter, MeterMap,
-        Project, Tick, TrackId, PPQ,
+        validate_project, AssetId, ClipId, Command, CompSettings, LaneId, Meter, MeterMap, Project,
+        Tick, TrackId, PPQ,
     };
 
     use super::{CompCrossfadeCurve, Studio};
@@ -1884,7 +1885,8 @@ mod tests {
     }
 
     #[test]
-    fn flatten_comp_normalizes_overlapping_and_nested_regions_without_dropping_or_double_counting() {
+    fn flatten_comp_normalizes_overlapping_and_nested_regions_without_dropping_or_double_counting()
+    {
         let dir = ScratchDir::new("overlap-regions");
         let (mut studio, track) = studio_with_track(&dir);
         let asset_a = add_asset(&mut studio, "audio/ov_a.wav", 'e', BAR_FRAMES);
@@ -2063,7 +2065,10 @@ mod tests {
         });
         assert_eq!(studio.comp_bar_ticks_at(Tick(0)), PPQ * 3);
         assert_eq!(studio.comp_beat_ticks_at(Tick(0)), PPQ);
-        assert_eq!(studio.comp_bar_beat_to_tick(2, 1.0), Tick(PPQ * 3 * 2 + PPQ));
+        assert_eq!(
+            studio.comp_bar_beat_to_tick(2, 1.0),
+            Tick(PPQ * 3 * 2 + PPQ)
+        );
         let bb_3_4 = studio.comp_tick_to_bar_beat(Tick(PPQ * 3 * 2 + PPQ));
         assert_eq!(bb_3_4.bar_index, 2);
         assert!((bb_3_4.beat_in_bar - 1.0).abs() < 1e-6);

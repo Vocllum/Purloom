@@ -17,13 +17,13 @@ mod trim;
 use std::collections::BTreeSet;
 use std::fmt::Display;
 
-use purloom_core::{ChangeSet, ClipId, Command, History, Project, Tick, TrackId, MAX_TIME};
-use purloom_gfx::Point;
 use crate::legacy_domain::timeline::{GridMode, SnapSettings, Viewport};
 use crate::legacy_domain::views::{
     ArrangementAction as Action, ClipEdge, ContextTarget, DragPhase, Ghost,
 };
 use crate::legacy_domain::Modifiers;
+use purloom_core::{ChangeSet, ClipId, Command, History, Project, Tick, TrackId, MAX_TIME};
+use purloom_gfx::Point;
 
 use crate::legacy_domain::display_text;
 pub use actions::AppAction;
@@ -130,7 +130,8 @@ impl Gesture {
                     }
                     *anchor = Some(clip);
                 }
-                Drag::begin(project, (&selection.clips, &selection.note_clips), clip).map(Self::Move)
+                Drag::begin(project, (&selection.clips, &selection.note_clips), clip)
+                    .map(Self::Move)
             }
             Key::Trim(clip, edge) => Trim::begin(project, clip, edge).map(Self::Trim),
         }
@@ -571,6 +572,7 @@ impl Editor {
         self.anchor = made.last().copied();
         self.selection.clear();
         self.selection.add(made.iter().copied().filter(audio));
-        self.selection.add_note_clips(made.into_iter().filter(phrase));
+        self.selection
+            .add_note_clips(made.into_iter().filter(phrase));
     }
 }

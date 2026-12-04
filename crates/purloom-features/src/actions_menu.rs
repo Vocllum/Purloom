@@ -29,40 +29,149 @@ pub struct ActionTileDef {
 }
 
 pub const ACTION_TILES: &[ActionTileDef] = &[
-    ActionTileDef { id: "select", section: "TOOLS", label: "选择", icon: Icon::Pointer },
-    ActionTileDef { id: "range", section: "TOOLS", label: "框选区间", icon: Icon::Range },
-    ActionTileDef { id: "draw", section: "TOOLS", label: "绘制", icon: Icon::Draw },
-    ActionTileDef { id: "slice", section: "TOOLS", label: "切分", icon: Icon::Slice },
-    ActionTileDef { id: "snap", section: "TOOLS", label: "吸附开关", icon: Icon::Link },
-    ActionTileDef { id: "undo", section: "EDIT", label: "撤销", icon: Icon::Undo },
-    ActionTileDef { id: "redo", section: "EDIT", label: "重做", icon: Icon::Redo },
-    ActionTileDef { id: "split", section: "EDIT", label: "分割", icon: Icon::Split },
-    ActionTileDef { id: "duplicate", section: "EDIT", label: "复制", icon: Icon::Duplicate },
-    ActionTileDef { id: "consolidate", section: "EDIT", label: "合并", icon: Icon::Consolidate },
-    ActionTileDef { id: "quantize", section: "EDIT", label: "量化", icon: Icon::Quantize },
-    ActionTileDef { id: "reverse", section: "EDIT", label: "反转", icon: Icon::Reverse },
-    ActionTileDef { id: "normalize", section: "EDIT", label: "归一化", icon: Icon::Bounce },
-    ActionTileDef { id: "bounce", section: "EDIT", label: "并轨", icon: Icon::Export },
-    ActionTileDef { id: "freeze", section: "PRODUCTION", label: "冻结轨道", icon: Icon::Layers },
-    ActionTileDef { id: "capture_midi", section: "PRODUCTION", label: "捕获 MIDI", icon: Icon::TrackMidi },
-    ActionTileDef { id: "metronome", section: "PRODUCTION", label: "节拍器", icon: Icon::Metronome },
-    ActionTileDef { id: "loop", section: "PRODUCTION", label: "循环开关", icon: Icon::Loop },
-    ActionTileDef { id: "mixer", section: "VIEW", label: "混音台", icon: Icon::PanelBottom },
-    ActionTileDef { id: "launcher", section: "VIEW", label: "启动台", icon: Icon::Grid },
-    ActionTileDef { id: "browser", section: "VIEW", label: "浏览器", icon: Icon::Folder },
-    ActionTileDef { id: "theme", section: "VIEW", label: "亮/暗切换", icon: Icon::Synth },
-    ActionTileDef { id: "settings", section: "VIEW", label: "设置中心", icon: Icon::Gear },
+    ActionTileDef {
+        id: "select",
+        section: "TOOLS",
+        label: "选择",
+        icon: Icon::Pointer,
+    },
+    ActionTileDef {
+        id: "range",
+        section: "TOOLS",
+        label: "框选区间",
+        icon: Icon::Range,
+    },
+    ActionTileDef {
+        id: "draw",
+        section: "TOOLS",
+        label: "绘制",
+        icon: Icon::Draw,
+    },
+    ActionTileDef {
+        id: "slice",
+        section: "TOOLS",
+        label: "切分",
+        icon: Icon::Slice,
+    },
+    ActionTileDef {
+        id: "snap",
+        section: "TOOLS",
+        label: "吸附开关",
+        icon: Icon::Link,
+    },
+    ActionTileDef {
+        id: "undo",
+        section: "EDIT",
+        label: "撤销",
+        icon: Icon::Undo,
+    },
+    ActionTileDef {
+        id: "redo",
+        section: "EDIT",
+        label: "重做",
+        icon: Icon::Redo,
+    },
+    ActionTileDef {
+        id: "split",
+        section: "EDIT",
+        label: "分割",
+        icon: Icon::Split,
+    },
+    ActionTileDef {
+        id: "duplicate",
+        section: "EDIT",
+        label: "复制",
+        icon: Icon::Duplicate,
+    },
+    ActionTileDef {
+        id: "consolidate",
+        section: "EDIT",
+        label: "合并",
+        icon: Icon::Consolidate,
+    },
+    ActionTileDef {
+        id: "quantize",
+        section: "EDIT",
+        label: "量化",
+        icon: Icon::Quantize,
+    },
+    ActionTileDef {
+        id: "reverse",
+        section: "EDIT",
+        label: "反转",
+        icon: Icon::Reverse,
+    },
+    ActionTileDef {
+        id: "normalize",
+        section: "EDIT",
+        label: "归一化",
+        icon: Icon::Bounce,
+    },
+    ActionTileDef {
+        id: "bounce",
+        section: "EDIT",
+        label: "并轨",
+        icon: Icon::Export,
+    },
+    ActionTileDef {
+        id: "freeze",
+        section: "PRODUCTION",
+        label: "冻结轨道",
+        icon: Icon::Layers,
+    },
+    ActionTileDef {
+        id: "capture_midi",
+        section: "PRODUCTION",
+        label: "捕获 MIDI",
+        icon: Icon::TrackMidi,
+    },
+    ActionTileDef {
+        id: "metronome",
+        section: "PRODUCTION",
+        label: "节拍器",
+        icon: Icon::Metronome,
+    },
+    ActionTileDef {
+        id: "loop",
+        section: "PRODUCTION",
+        label: "循环开关",
+        icon: Icon::Loop,
+    },
+    ActionTileDef {
+        id: "mixer",
+        section: "VIEW",
+        label: "混音台",
+        icon: Icon::PanelBottom,
+    },
+    ActionTileDef {
+        id: "launcher",
+        section: "VIEW",
+        label: "启动台",
+        icon: Icon::Grid,
+    },
+    ActionTileDef {
+        id: "browser",
+        section: "VIEW",
+        label: "浏览器",
+        icon: Icon::Folder,
+    },
+    ActionTileDef {
+        id: "theme",
+        section: "VIEW",
+        label: "亮/暗切换",
+        icon: Icon::Synth,
+    },
+    ActionTileDef {
+        id: "settings",
+        section: "VIEW",
+        label: "设置中心",
+        icon: Icon::Gear,
+    },
 ];
 
-const TRANSPORT_SECTIONS: &[(&str, &str)] = &[
-    ("PRODUCTION", "全局与制作"),
-    ("VIEW", "工作区面板"),
-];
+const TRANSPORT_SECTIONS: &[(&str, &str)] = &[("PRODUCTION", "全局与制作"), ("VIEW", "工作区面板")];
 
-const ARRANGE_SECTIONS: &[(&str, &str)] = &[
-    ("TOOLS", "编排工具"),
-    ("EDIT", "片段与区间快捷动作"),
-];
+const ARRANGE_SECTIONS: &[(&str, &str)] = &[("TOOLS", "编排工具"), ("EDIT", "片段与区间快捷动作")];
 
 #[derive(Clone, Copy, Debug)]
 pub struct ActionTileLayout {
@@ -116,7 +225,12 @@ pub fn layout_actions_menu_for_zone(
     let menu_h = content_h.min((viewport.height - 24.0).max(180.0));
     let placed = place_popover(anchor, (menu_w, menu_h), viewport, Side::Below, 6.0, 8.0);
     let rect = placed.rect;
-    let header_rect = Rect::new(rect.x + pad, rect.y + 8.0, (rect.width - pad * 2.0).max(0.0), header_h);
+    let header_rect = Rect::new(
+        rect.x + pad,
+        rect.y + 8.0,
+        (rect.width - pad * 2.0).max(0.0),
+        header_h,
+    );
 
     let eff_tile_w = ((rect.width - pad * 2.0 - (cols - 1) as f32 * gap) / cols as f32).max(52.0);
     let mut y = header_rect.bottom() + 6.0;
@@ -127,7 +241,10 @@ pub fn layout_actions_menu_for_zone(
         if y + sec_h > rect.bottom() - 8.0 {
             break;
         }
-        sections.push((sec_title, Rect::new(rect.x + pad, y, rect.width - pad * 2.0, sec_h)));
+        sections.push((
+            sec_title,
+            Rect::new(rect.x + pad, y, rect.width - pad * 2.0, sec_h),
+        ));
         y += sec_h + 4.0;
         let mut col = 0usize;
         for (idx, def) in ACTION_TILES.iter().enumerate() {
@@ -140,7 +257,12 @@ pub fn layout_actions_menu_for_zone(
             let tx = rect.x + pad + col as f32 * (eff_tile_w + gap);
             let card_rect = Rect::new(tx, y, eff_tile_w, tile_h);
             let pin_w = 22.0;
-            let click_rect = Rect::new(card_rect.x, card_rect.y, (card_rect.width - pin_w - 1.0).max(16.0), card_rect.height);
+            let click_rect = Rect::new(
+                card_rect.x,
+                card_rect.y,
+                (card_rect.width - pin_w - 1.0).max(16.0),
+                card_rect.height,
+            );
             let pin_rect = Rect::new(card_rect.right() - pin_w, card_rect.y, pin_w, 22.0);
             tiles.push(ActionTileLayout {
                 index: idx,
@@ -174,14 +296,22 @@ pub fn register_actions_menu_hits(layout: &ActionsMenuLayout, hits: &mut HitStac
     hits.add(HitRegion::new(ID_ACTIONS_MENU_BG, layout.rect, Sense::CLICK).layer(ZLayer::Popover));
     for tile in &layout.tiles {
         hits.add(
-            HitRegion::new(ID_ACTION_TILE_BASE.child(tile.index as u64), tile.click_rect, Sense::CLICK)
-                .layer(ZLayer::Popover)
-                .cursor(CursorIcon::Pointer),
+            HitRegion::new(
+                ID_ACTION_TILE_BASE.child(tile.index as u64),
+                tile.click_rect,
+                Sense::CLICK,
+            )
+            .layer(ZLayer::Popover)
+            .cursor(CursorIcon::Pointer),
         );
         hits.add(
-            HitRegion::new(ID_ACTION_PIN_BASE.child(tile.index as u64), tile.pin_rect, Sense::CLICK)
-                .layer(ZLayer::Popover)
-                .cursor(CursorIcon::Pointer),
+            HitRegion::new(
+                ID_ACTION_PIN_BASE.child(tile.index as u64),
+                tile.pin_rect,
+                Sense::CLICK,
+            )
+            .layer(ZLayer::Popover)
+            .cursor(CursorIcon::Pointer),
         );
     }
 }
@@ -239,7 +369,12 @@ pub fn paint_actions_menu(
     ctx.text.draw_label(
         hdr_title,
         &type_scale::LABEL_13.with_weight(600).with_size(14.0),
-        Rect::new(layout.header_rect.x, layout.header_rect.y, 110.0, layout.header_rect.height),
+        Rect::new(
+            layout.header_rect.x,
+            layout.header_rect.y,
+            110.0,
+            layout.header_rect.height,
+        ),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
@@ -286,7 +421,8 @@ pub fn paint_actions_menu(
 
         let r = 8.0;
         let fill = if active {
-            pal.sheet.mix(pal.select, if ctx.is_dark() { 0.28 } else { 0.14 })
+            pal.sheet
+                .mix(pal.select, if ctx.is_dark() { 0.28 } else { 0.14 })
         } else if hovered {
             pal.raised
         } else {

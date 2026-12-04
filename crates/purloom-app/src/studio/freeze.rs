@@ -2000,9 +2000,7 @@ impl Studio {
             for &id in &unique_ids {
                 let nc = self.project.note_clip(id).expect("checked");
                 if nc.track != track {
-                    return Applied::failed(
-                        &"cannot consolidate clips across different tracks",
-                    );
+                    return Applied::failed(&"cannot consolidate clips across different tracks");
                 }
                 min_start = min_start.min(nc.start.0);
                 max_end = max_end.max(nc.start.0.saturating_add(nc.length.0));
@@ -2049,8 +2047,7 @@ impl Studio {
             commands.push(add_clip);
 
             if !merged_notes.is_empty() {
-                let new_notes: Vec<NewNote> =
-                    merged_notes.iter().map(|(n, _)| *n).collect();
+                let new_notes: Vec<NewNote> = merged_notes.iter().map(|(n, _)| *n).collect();
                 let first_new_note_id = sim.next_id();
                 let add_notes = Command::AddNotes {
                     clip: new_clip_id,
@@ -2159,7 +2156,8 @@ impl Studio {
         for id in drop_notes {
             let _ = isolated.apply(Command::RemoveNoteClip { id });
         }
-        if let Err(err) = mask_isolated_track_to_range(&mut isolated, track_id, start_tick, end_tick)
+        if let Err(err) =
+            mask_isolated_track_to_range(&mut isolated, track_id, start_tick, end_tick)
         {
             return Applied::failed(&err);
         }

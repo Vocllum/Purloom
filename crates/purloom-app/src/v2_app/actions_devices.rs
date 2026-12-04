@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::legacy_domain::views::ArrangementAction;
 use purloom_core::{
     Addr, AssetId, Binding, ClipId, Command as CoreCommand, Device, DeviceId, End, Exposed,
     ModuleKind, NodePosition, Panel, PanelId, ParamKey, PortDir, PortDomain, Project, Suite,
@@ -10,7 +11,6 @@ use purloom_core::{
 use purloom_devices::{SAMPLER_KIND, SAMPLE_SLOT};
 use purloom_engine::PluginDescriptor;
 use purloom_features::{ControlPhase, TrackKindVm, V2Action};
-use crate::legacy_domain::views::ArrangementAction;
 use purloom_ui_core::{PeekState, PeekTarget, WorkspaceMsg};
 
 use crate::studio::{BrowserId, CatalogEntryId};
@@ -526,11 +526,7 @@ impl V2Controller {
                 param_key,
             } => {
                 let target_key = (!param_key.is_empty()).then_some(param_key.as_str());
-                let _ = self.clear_modulator_route(
-                    DeviceId(*device_id),
-                    *wire_id,
-                    target_key,
-                );
+                let _ = self.clear_modulator_route(DeviceId(*device_id), *wire_id, target_key);
             }
             V2Action::SetModulatorDepth {
                 device_id,
@@ -557,10 +553,8 @@ impl V2Controller {
                 track_id,
                 uid_or_path,
             } => {
-                let _ = self.insert_clap_plugin_by_id(
-                    uid_or_path,
-                    (*track_id != 0).then_some(*track_id),
-                );
+                let _ = self
+                    .insert_clap_plugin_by_id(uid_or_path, (*track_id != 0).then_some(*track_id));
             }
             V2Action::StartBrowserAudition(item_id) => {
                 let _ = self.audition_start(*item_id);
@@ -1118,9 +1112,7 @@ impl V2Controller {
         let Ok(_) = self.studio.begin_edit_group() else {
             return false;
         };
-        let rem = self
-            .studio
-            .commit(CoreCommand::RemoveNode { id: target });
+        let rem = self.studio.commit(CoreCommand::RemoveNode { id: target });
         if rem.changed {
             if let (Some(iw), Some(ow)) = (in_wire, out_wire) {
                 if iw.from.node != ow.to.node || iw.from.node.is_some() {
@@ -1623,9 +1615,10 @@ impl V2Controller {
 
         let at = tick_override.unwrap_or_else(|| self.studio.playhead_tick());
         let applied = match catalog_target {
-            Some(CatalogEntryId::ProjectAsset(aid)) => self
-                .studio
-                .insert_catalog_entry(&CatalogEntryId::ProjectAsset(aid), track, at),
+            Some(CatalogEntryId::ProjectAsset(aid)) => {
+                self.studio
+                    .insert_catalog_entry(&CatalogEntryId::ProjectAsset(aid), track, at)
+            }
             Some(CatalogEntryId::SampleFile(path)) => {
                 if let Some(aid) =
                     asset_id_for_sample_path(self.studio.project(), self.studio.folder(), &path)
@@ -1637,9 +1630,10 @@ impl V2Controller {
                         .insert_catalog_entry(&CatalogEntryId::SampleFile(path), track, at)
                 }
             }
-            Some(CatalogEntryId::MidiFile(path)) => self
-                .studio
-                .insert_catalog_entry(&CatalogEntryId::MidiFile(path), track, at),
+            Some(CatalogEntryId::MidiFile(path)) => {
+                self.studio
+                    .insert_catalog_entry(&CatalogEntryId::MidiFile(path), track, at)
+            }
             Some(other) => self.studio.insert_catalog_entry(&other, track, at),
             None => match browser_target {
                 Some(bid) => self.studio.insert_browser_entry(&bid, track, at),
@@ -1778,9 +1772,12 @@ impl V2Controller {
         let clamped = depth.clamp(-1.0, 1.0);
         let (canonical_mod, default_port) = normalize_modulator_kind(mod_kind);
 
-        if let Some((src_node, src_key)) =
-            find_suite_modulator_of_kind(self.studio.project(), device_id, target.device, canonical_mod)
-        {
+        if let Some((src_node, src_key)) = find_suite_modulator_of_kind(
+            self.studio.project(),
+            device_id,
+            target.device,
+            canonical_mod,
+        ) {
             if let Some(existing) = self
                 .studio
                 .device_mod_routes(device_id)
@@ -1957,11 +1954,7 @@ impl V2Controller {
     }
 
     /// Configures a track's sidechain source (`None` clears sidechain; rejects self-sidechain).
-    pub(crate) fn set_sidechain_source(
-        &mut self,
-        track_id: u64,
-        source: Option<TrackId>,
-    ) -> bool {
+    pub(crate) fn set_sidechain_source(&mut self, track_id: u64, source: Option<TrackId>) -> bool {
         self.finish_active_gesture();
         if !self.studio.is_open() {
             return false;
@@ -2134,9 +2127,8 @@ impl V2Controller {
             )
         ) || matches!(self.sync.browser_target(item_id), Some(BrowserId::Asset(_)));
         if is_media {
-            let create_new = !allow_clip_select
-                && track_override.is_none()
-                && tick_override.is_none();
+            let create_new =
+                !allow_clip_select && track_override.is_none() && tick_override.is_none();
             let _ = self.insert_sample_as_track_or_clip(
                 item_id,
                 track_override,
@@ -2417,10 +2409,7 @@ fn resolve_device_param_target(
         })
 }
 
-fn default_modulatable_target(
-    studio: &crate::studio::Studio,
-    device_id: DeviceId,
-) -> Option<Addr> {
+fn default_modulatable_target(studio: &crate::studio::Studio, device_id: DeviceId) -> Option<Addr> {
     let spec = studio.device_rich_spec(device_id)?;
     let chosen = spec
         .params
@@ -3249,7 +3238,9 @@ mod tests {
             purloom_audio_io::DEFAULT_BUDGET_BYTES,
         );
         let registry = purloom_devices::ModuleRegistry::builtin();
-        assert!(purloom_engine::compile(ctrl.studio().project(), &store, &registry, 48_000).is_ok());
+        assert!(
+            purloom_engine::compile(ctrl.studio().project(), &store, &registry, 48_000).is_ok()
+        );
     }
 
     #[test]
@@ -3269,13 +3260,7 @@ mod tests {
         assert_eq!(routes[0].target_key, "freq");
         assert!((routes[0].amount - 0.42).abs() < 1.0e-4);
 
-        assert!(ctrl.set_modulator_depth(
-            eq_id,
-            Some(wire_id.0),
-            "freq",
-            -0.25,
-            ControlPhase::End
-        ));
+        assert!(ctrl.set_modulator_depth(eq_id, Some(wire_id.0), "freq", -0.25, ControlPhase::End));
         let updated = ctrl.studio().device_mod_routes(eq_id);
         assert_eq!(updated.len(), 1);
         assert!((updated[0].amount + 0.25).abs() < 1.0e-4);
@@ -3372,13 +3357,7 @@ mod tests {
             .insert(item_id, CatalogEntryId::ProjectAsset(first_asset));
 
         let tracks_before = ctrl.studio().project().tracks().len();
-        assert!(ctrl.insert_sample_as_track_or_clip(
-            item_id,
-            None,
-            Some(Tick(960)),
-            false,
-            true
-        ));
+        assert!(ctrl.insert_sample_as_track_or_clip(item_id, None, Some(Tick(960)), false, true));
         assert_eq!(ctrl.studio().project().tracks().len(), tracks_before + 1);
         let new_track = TrackId(ctrl.vm().selected_track_id);
         assert!(ctrl
@@ -3388,13 +3367,7 @@ mod tests {
             .values()
             .any(|c| c.track == new_track && c.asset == first_asset && c.start == Tick(960)));
 
-        assert!(ctrl.insert_sample_as_track_or_clip(
-            item_id,
-            Some(new_track),
-            None,
-            true,
-            false
-        ));
+        assert!(ctrl.insert_sample_as_track_or_clip(item_id, Some(new_track), None, true, false));
         let sampler_id = DeviceId(ctrl.vm().selected_device_id);
         let sampler = ctrl
             .studio()
@@ -3419,7 +3392,9 @@ mod tests {
         let mut app = V2HeadlessApp::new_starter(Services::headless()).expect("starter app");
         let ctrl = app.controller_mut();
 
-        assert!(ctrl.insert_clap_plugin_by_id("nonexistent.clap.id", None).is_none());
+        assert!(ctrl
+            .insert_clap_plugin_by_id("nonexistent.clap.id", None)
+            .is_none());
         assert!(ctrl.last_error().is_some());
 
         let desc = make_mock_descriptor(1, "test.clap.eq", PluginFormat::Clap, 0);

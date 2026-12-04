@@ -182,9 +182,12 @@ impl V2Workbench {
                 }
             }
             Key::Enter => {
-                if let Some(item) = self.vm.browser_items.iter().find(|i| {
-                    focus == Some(sidebar::ID_ITEM_BASE.child(i.id)) || i.selected
-                }) {
+                if let Some(item) = self
+                    .vm
+                    .browser_items
+                    .iter()
+                    .find(|i| focus == Some(sidebar::ID_ITEM_BASE.child(i.id)) || i.selected)
+                {
                     actions.push(V2Action::TriggerBrowserItem(item.id));
                 }
             }
@@ -243,16 +246,20 @@ impl V2Workbench {
                         -delta.y * 48.0
                     };
                     let delta_ticks = f64::from(wheel_px) / al.viewport.px_per_tick.max(1e-6);
-                    let raw_origin =
-                        self.vm.arranger_origin_tick + self.vm.arranger_overscroll_tick + delta_ticks;
+                    let raw_origin = self.vm.arranger_origin_tick
+                        + self.vm.arranger_overscroll_tick
+                        + delta_ticks;
                     let span = (f64::from(self.vm.visible_bars.max(4)) * bar) as f32;
                     if raw_origin < 0.0 {
                         self.vm.arranger_origin_tick = 0.0;
                         let clamped = rubber_band_clamp(raw_origin as f32, 0.0, f32::MAX, span);
                         self.vm.arranger_overscroll_tick = f64::from(clamped);
                         self.springs.set(ANIM_ARR_OVERSCROLL, clamped);
-                        self.springs
-                            .animate_to(ANIM_ARR_OVERSCROLL, 0.0, SpringSpec::scroll_inertia());
+                        self.springs.animate_to(
+                            ANIM_ARR_OVERSCROLL,
+                            0.0,
+                            SpringSpec::scroll_inertia(),
+                        );
                     } else {
                         self.vm.arranger_origin_tick = raw_origin;
                         self.vm.arranger_overscroll_tick = 0.0;
@@ -270,11 +277,16 @@ impl V2Workbench {
         }
         if id == arranger::ID_ARR_HEADER_COL {
             let max_y = (self.vm.tracks.len() as f32 * 56.0 - 120.0).max(0.0);
-            self.vm.arranger_scroll_y = (self.vm.arranger_scroll_y - delta.y * 28.0).clamp(0.0, max_y);
+            self.vm.arranger_scroll_y =
+                (self.vm.arranger_scroll_y - delta.y * 28.0).clamp(0.0, max_y);
             return;
         }
         if id == mixer::ID_MIX_SCROLL_AREA {
-            let step = if delta.x.abs() > 0.01 { delta.x } else { delta.y };
+            let step = if delta.x.abs() > 0.01 {
+                delta.x
+            } else {
+                delta.y
+            };
             let max_x = (self.vm.tracks.len() as f32 * 96.0).max(0.0);
             self.vm.mixer_scroll_x = (self.vm.mixer_scroll_x - step * 36.0).clamp(0.0, max_x);
             return;

@@ -118,8 +118,7 @@ impl<'a> Sources<'a> {
                             .is_some()
                     });
                     let target_frames = clip.stretch_length.map(|length| {
-                        let end_frame =
-                            view.frame_at(Tick(clip.start.0.saturating_add(length.0)));
+                        let end_frame = view.frame_at(Tick(clip.start.0.saturating_add(length.0)));
                         let max_frames = (MAX_PLAN_FRAMES - slice.start).max(1) as u64;
                         u64::try_from(end_frame.saturating_sub(slice.start))
                             .unwrap_or(0)
@@ -153,8 +152,8 @@ impl<'a> Sources<'a> {
                                     purloom_audio_io::WarpBoundary::Extrapolate,
                                 );
                                 let total_beats = end_beat - origin_beat;
-                                let bpm = (total_beats * 60.0 * f64::from(view.rate()))
-                                    / (target as f64);
+                                let bpm =
+                                    (total_beats * 60.0 * f64::from(view.rate())) / (target as f64);
                                 if total_beats > 0.0 && bpm.is_finite() && bpm > 0.0 {
                                     bpm
                                 } else {
@@ -678,7 +677,8 @@ mod tests {
         let slice_start = view.frame_at(clip.start);
 
         // 1. Stretched clip with empty pins produces monotonic endpoint anchors.
-        let empty = build_warp_anchors(&[], &clip, 48_000, &view, slice_start, 48_000, 120.0, false);
+        let empty =
+            build_warp_anchors(&[], &clip, 48_000, &view, slice_start, 48_000, 120.0, false);
         assert_eq!(empty.len(), 2);
         assert_eq!((empty[0].source_frame, empty[0].beat), (0, 0.0));
         assert_eq!((empty[1].source_frame, empty[1].beat), (48_000, 4.0));
@@ -711,13 +711,14 @@ mod tests {
         assert_eq!((anchors[1].source_frame, anchors[1].beat), (12_000, 1.0));
         assert_eq!((anchors[2].source_frame, anchors[2].beat), (36_000, 3.0));
         assert_eq!((anchors[3].source_frame, anchors[3].beat), (48_000, 4.0));
-        assert!(anchors
-            .windows(2)
-            .all(|pair| pair[0].source_frame < pair[1].source_frame && pair[0].beat < pair[1].beat));
-        let map = WarpMap::from_anchors(48_000, 48_000, 120.0, anchors).unwrap();
         assert!(
-            (map.frame_at_tick(Tick(PPQ), WarpBoundary::Extrapolate) - 12_000.0).abs() < 1e-6
+            anchors
+                .windows(2)
+                .all(|pair| pair[0].source_frame < pair[1].source_frame
+                    && pair[0].beat < pair[1].beat)
         );
+        let map = WarpMap::from_anchors(48_000, 48_000, 120.0, anchors).unwrap();
+        assert!((map.frame_at_tick(Tick(PPQ), WarpBoundary::Extrapolate) - 12_000.0).abs() < 1e-6);
 
         // 3. Natural-span pins stretched 2x via stretch_length remap proportionally.
         let natural_pins = [
@@ -770,7 +771,14 @@ mod tests {
                 .unwrap()
                 .created[0],
         );
-        let asset = write_wav(&mut project, &mut history, &dir, "tone.wav", rate, rate as usize);
+        let asset = write_wav(
+            &mut project,
+            &mut history,
+            &dir,
+            "tone.wav",
+            rate,
+            rate as usize,
+        );
         let clip = ClipId(
             history
                 .do_changes(

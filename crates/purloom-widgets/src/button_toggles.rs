@@ -36,14 +36,7 @@ pub fn draw_toggle_switch(
             border_color: Color::TRANSPARENT,
         });
     } else {
-        draw_well_crafted(
-            rect,
-            r,
-            Some(track_fill),
-            pal,
-            ctx.craft,
-            ctx.cmds,
-        );
+        draw_well_crafted(rect, r, Some(track_fill), pal, ctx.craft, ctx.cmds);
     }
 
     let pad = 2.0;
@@ -70,14 +63,7 @@ pub fn draw_toggle_switch(
             warmth: g.warmth,
         });
         if pressed {
-            emit_e1_pressed_inners(
-                thumb,
-                thumb_r,
-                pal,
-                ctx.is_dark(),
-                alpha_mul,
-                ctx.cmds,
-            );
+            emit_e1_pressed_inners(thumb, thumb_r, pal, ctx.is_dark(), alpha_mul, ctx.cmds);
         }
     } else {
         emit_e1_box(
@@ -171,7 +157,13 @@ pub fn draw_checkbox(
             );
         }
     }
-    emit_focus_ring(box_r, radius::CHIP, state.focused && !state.disabled, pal, ctx.cmds);
+    emit_focus_ring(
+        box_r,
+        radius::CHIP,
+        state.focused && !state.disabled,
+        pal,
+        ctx.cmds,
+    );
 }
 
 /// Slot identifier for [`draw_track_msr`].
@@ -337,7 +329,11 @@ fn draw_msr_letter(
     } else if hovered || pressed {
         (pal.raised, pal.line_strong, pal.ink)
     } else {
-        (pal.sheet_2.with_alpha(0.58), pal.line.with_alpha(0.32), pal.muted)
+        (
+            pal.sheet_2.with_alpha(0.58),
+            pal.line.with_alpha(0.32),
+            pal.muted,
+        )
     };
     emit_e1_box(
         ctx,

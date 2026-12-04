@@ -1,10 +1,10 @@
+use crate::legacy_domain::views::ArrangementAction;
 use purloom_core::{
     ClipId, Command as CoreCommand, KeySignatureSpec, LauncherSlot, LoopRange, Meter, MeterMap,
     NewNote, Tempo, TempoMap, Tick, TrackId, TrackKind, MAX_TIME, PPQ,
 };
 use purloom_engine::{CapturedMidiEvent, MidiParse};
 use purloom_features::V2Action;
-use crate::legacy_domain::views::ArrangementAction;
 
 use crate::studio::{
     AutoWriteMode, InputChannels, InputRoute, RecordingActivity, RecordingInputChoices,
@@ -186,7 +186,8 @@ impl V2Controller {
                     self.auto_record.set_mode(AutoWriteMode::Read);
                 }
                 self.workbench.vm.automation_arm = next;
-                self.workbench.vm.auto_write_mode = Self::topbar_auto_mode_from(self.auto_record.mode());
+                self.workbench.vm.auto_write_mode =
+                    Self::topbar_auto_mode_from(self.auto_record.mode());
             }
             V2Action::SetPlayheadTick(tick) => {
                 self.finish_active_gesture();
@@ -374,10 +375,12 @@ impl V2Controller {
                     .round()
                     .max((lo + 120) as f64)
                     .min(MAX_TIME as f64) as i64;
-                let applied = self.studio.commit(CoreCommand::SetLoopRange(Some(LoopRange {
-                    start: Tick(lo),
-                    end: Tick(hi),
-                })));
+                let applied = self
+                    .studio
+                    .commit(CoreCommand::SetLoopRange(Some(LoopRange {
+                        start: Tick(lo),
+                        end: Tick(hi),
+                    })));
                 self.record_applied_message(applied.message);
                 if !self.studio.editor().loop_enabled() {
                     let t = self

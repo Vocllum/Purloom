@@ -111,23 +111,22 @@ impl ParameterDefinition {
         if id == "ratio" && self.unit == Unit::Ratio {
             return ":1";
         }
-        if matches!(
-            self.spec.curve(),
-            Curve::Stepped { .. }
-        ) && matches!(
-            id,
-            "wave"
-                | "mode"
-                | "division"
-                | "algorithm"
-                | "bank"
-                | "sync"
-                | "ping_pong"
-                | "keytrack"
-                | "loop"
-                | "op"
-                | "clamp_mode"
-        ) {
+        if matches!(self.spec.curve(), Curve::Stepped { .. })
+            && matches!(
+                id,
+                "wave"
+                    | "mode"
+                    | "division"
+                    | "algorithm"
+                    | "bank"
+                    | "sync"
+                    | "ping_pong"
+                    | "keytrack"
+                    | "loop"
+                    | "op"
+                    | "clamp_mode"
+            )
+        {
             return "";
         }
         match self.unit {
@@ -147,7 +146,8 @@ impl ParameterDefinition {
         } else {
             self.spec.default_normalized().value()
         };
-        let normalized = Normalized::new(clamped).unwrap_or_else(|_| self.spec.default_normalized());
+        let normalized =
+            Normalized::new(clamped).unwrap_or_else(|_| self.spec.default_normalized());
         let actual = self.spec.denormalize(normalized);
         let id = self.id.as_str();
 

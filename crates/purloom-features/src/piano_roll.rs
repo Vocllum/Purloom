@@ -409,14 +409,13 @@ pub fn grid_pos_to_note(layout: &PianoRollLayout, pos: Point, snap_beats: f32) -
 pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
     let gap = 8.0;
     let (upper_sheet, lower_sheet) = if rect.height < 260.0 {
-        (
-            rect,
-            Rect::new(rect.x, rect.bottom(), rect.width, 0.0),
-        )
+        (rect, Rect::new(rect.x, rect.bottom(), rect.width, 0.0))
     } else {
         let ratio = if vm.pr_expr_visible { 0.66 } else { 0.80 };
         let max_upper = (rect.height - 76.0 - gap).max(160.0);
-        let upper_h = (rect.height * ratio).clamp(160.0, max_upper).min(rect.height);
+        let upper_h = (rect.height * ratio)
+            .clamp(160.0, max_upper)
+            .min(rect.height);
         let upper = Rect::new(rect.x, rect.y, rect.width, upper_h);
         let lower_h = (rect.height - upper_h - gap).max(0.0);
         let lower = Rect::new(rect.x, upper.bottom() + gap, rect.width, lower_h);
@@ -1559,7 +1558,9 @@ pub(crate) fn pitch_label(pitch: i32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use purloom_gfx::{Command, Rect};
-    use purloom_ui_core::{type_scale, InputState, TextEngine, ThemeCraft, ThemeId, Workspace, PPQ};
+    use purloom_ui_core::{
+        type_scale, InputState, TextEngine, ThemeCraft, ThemeId, Workspace, PPQ,
+    };
     use purloom_widgets::PaintCtx;
 
     use super::*;

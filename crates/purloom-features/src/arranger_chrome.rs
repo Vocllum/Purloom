@@ -3,8 +3,7 @@
 use purloom_gfx::{Command, Point, Rect};
 use purloom_ui_core::{radius, type_scale, InputState, TextAlign};
 use purloom_widgets::{
-    draw_pill_button, draw_select_chip, pill_ideal_width, Icon, PaintCtx, PillVariant,
-    WidgetState,
+    draw_pill_button, draw_select_chip, pill_ideal_width, Icon, PaintCtx, PillVariant, WidgetState,
 };
 
 use crate::arranger::{

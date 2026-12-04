@@ -2,12 +2,14 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::legacy_domain::views::{ExtensionContribution, ExtensionStatus, FooterExtensionSlot, PaneHeader};
+use crate::legacy_domain::views::{
+    ExtensionContribution, ExtensionStatus, FooterExtensionSlot, PaneHeader,
+};
 
 use crate::editor::{ActionDescriptor, ActionScope};
+use crate::legacy_domain::ExtensionPaneRender;
 use crate::preferences::{ExtensionEntryPreference, ExtensionTier, ExtensionTrustGrant};
 use crate::studio::Studio;
-use crate::legacy_domain::ExtensionPaneRender;
 
 use super::manifest::{load_extension_from_dir, ExtensionCommandMode, ExtensionContributionKind};
 use super::sandbox::{ExtensionRecord, SandboxGate};

@@ -1071,7 +1071,10 @@ fn parse_number_map(obj: &str) -> BTreeMap<String, f32> {
             idx += 1;
         }
         let num_start = idx;
-        while idx < bytes.len() && !matches!(bytes[idx], b',' | b'}' | b']') && !bytes[idx].is_ascii_whitespace() {
+        while idx < bytes.len()
+            && !matches!(bytes[idx], b',' | b'}' | b']')
+            && !bytes[idx].is_ascii_whitespace()
+        {
             idx += 1;
         }
         if let Ok(value) = inner[num_start..idx].parse::<f32>() {
@@ -1110,7 +1113,10 @@ mod tests {
             assert!(tpl.json.contains("\"format\":\"purloom-suite\""));
             assert!(tpl.json.contains("\"version\":1"));
             let origin_marker = format!("\"origin\":{{\"kind\":\"{kind}\",\"version\":1}}");
-            assert!(tpl.json.contains(&origin_marker), "missing origin for {kind}");
+            assert!(
+                tpl.json.contains(&origin_marker),
+                "missing origin for {kind}"
+            );
         }
     }
 

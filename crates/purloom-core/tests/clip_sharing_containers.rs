@@ -650,7 +650,12 @@ fn remove_clip_cascades_take_lane_refs_and_cross_track_move_clip_rejects() {
     );
     let t2 = TrackId(
         history
-            .do_changes(&mut project, Command::AddTrack { name: "Other".into() })
+            .do_changes(
+                &mut project,
+                Command::AddTrack {
+                    name: "Other".into(),
+                },
+            )
             .unwrap()
             .created[0],
     );

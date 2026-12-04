@@ -172,9 +172,7 @@ impl GpuAtlas {
     }
 
     pub fn should_use_dedicated_backdrop(bitmap: &Bitmap, is_tiled: bool) -> bool {
-        is_tiled
-            || bitmap.width() > MAX_ATLAS_BITMAP_DIM
-            || bitmap.height() > MAX_ATLAS_BITMAP_DIM
+        is_tiled || bitmap.width() > MAX_ATLAS_BITMAP_DIM || bitmap.height() > MAX_ATLAS_BITMAP_DIM
     }
 
     pub fn resolve_backdrop_texture(

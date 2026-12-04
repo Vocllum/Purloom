@@ -1189,12 +1189,10 @@ fn retarget_pool_command(
                 warp: warp.clone(),
             }
         }
-        Command::SetClipColor { clip, color } if branched.contains(clip) => {
-            Command::SetClipColor {
-                clip: sync_anchor,
-                color: *color,
-            }
-        }
+        Command::SetClipColor { clip, color } if branched.contains(clip) => Command::SetClipColor {
+            clip: sync_anchor,
+            color: *color,
+        },
         Command::Batch(items) => Command::Batch(
             items
                 .iter()

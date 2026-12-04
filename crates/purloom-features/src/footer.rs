@@ -237,7 +237,10 @@ impl ToastQueue {
     ) -> u64 {
         let title = title.into();
         let message = message.into();
-        let key = format!("{category:?}:{severity:?}:{}", message.trim().to_ascii_lowercase());
+        let key = format!(
+            "{category:?}:{severity:?}:{}",
+            message.trim().to_ascii_lowercase()
+        );
         self.push_with_dedup(severity, category, title, message, key, None)
     }
 
@@ -351,7 +354,10 @@ impl ToastQueue {
 }
 
 /// Classifies raw `Studio` / `V2Controller` messages into structured severity, domain category, and title.
-pub fn classify_notice(message: &str, is_error_flag: bool) -> (ToastSeverity, ToastCategory, &'static str) {
+pub fn classify_notice(
+    message: &str,
+    is_error_flag: bool,
+) -> (ToastSeverity, ToastCategory, &'static str) {
     let lower = message.to_ascii_lowercase();
 
     let category = if lower.contains("clap")
@@ -383,14 +389,9 @@ pub fn classify_notice(message: &str, is_error_flag: bool) -> (ToastSeverity, To
         || message.contains("整合")
     {
         ToastCategory::Freeze
-    } else if lower.contains("capture")
-        || lower.contains("midi")
-        || message.contains("捕获")
-    {
+    } else if lower.contains("capture") || lower.contains("midi") || message.contains("捕获") {
         ToastCategory::MidiCapture
-    } else if lower.contains("automation")
-        || lower.contains("rdp")
-        || message.contains("自动化")
+    } else if lower.contains("automation") || lower.contains("rdp") || message.contains("自动化")
     {
         ToastCategory::Automation
     } else if lower.contains("save")
@@ -490,7 +491,8 @@ pub fn layout_toast_stack(
     let min_w = 220.0_f32.min(max_w);
     let gap = 6.0;
     let margin_r = 14.0;
-    let mut y_bottom = (footer.y - 10.0).clamp(win.y + 44.0, (win.bottom() - 8.0).max(win.y + 44.0));
+    let mut y_bottom =
+        (footer.y - 10.0).clamp(win.y + 44.0, (win.bottom() - 8.0).max(win.y + 44.0));
     let mut cards = Vec::with_capacity(visible.len());
     let mut bounds = Rect::ZERO;
 
@@ -507,7 +509,12 @@ pub fn layout_toast_stack(
         }
         let card_x = (win.right() - w - margin_r).max(win.x + 8.0);
         let rect = Rect::new(card_x, card_y.max(win.y + 8.0), w, h);
-        let accent_rect = Rect::new(rect.x + 1.0, rect.y + 5.0, 3.0, (rect.height - 10.0).max(4.0));
+        let accent_rect = Rect::new(
+            rect.x + 1.0,
+            rect.y + 5.0,
+            3.0,
+            (rect.height - 10.0).max(4.0),
+        );
         let dismiss_rect = Rect::new(rect.right() - 24.0, rect.y + 6.0, 18.0, 18.0);
         bounds = bounds.union(rect);
         cards.push(ToastCardLayout {
@@ -525,8 +532,12 @@ pub fn layout_toast_stack(
 pub fn register_toast_stack_hits(layout: &ToastStackLayout, hits: &mut HitStack) {
     for card in &layout.cards {
         hits.add(
-            HitRegion::new(ID_TOAST_STACK_CARD_BASE.child(card.id), card.rect, Sense::CLICK)
-                .layer(ZLayer::Toast),
+            HitRegion::new(
+                ID_TOAST_STACK_CARD_BASE.child(card.id),
+                card.rect,
+                Sense::CLICK,
+            )
+            .layer(ZLayer::Toast),
         );
         hits.add(
             HitRegion::new(
@@ -598,9 +609,9 @@ pub fn paint_toast_stack(
 
         // Title + optional deduplication count pill
         let count_label = (entry.count > 1).then(|| format!("×{}", entry.count));
-        let count_w = count_label
-            .as_deref()
-            .map_or(0.0, |lbl| ctx.text.measure(lbl, &type_scale::MONO_10_5).0 + 12.0);
+        let count_w = count_label.as_deref().map_or(0.0, |lbl| {
+            ctx.text.measure(lbl, &type_scale::MONO_10_5).0 + 12.0
+        });
         let title_x = badge_r.right() + 6.0;
         let title_max_right = (card.dismiss_rect.x - 6.0 - count_w).max(title_x + 20.0);
         let title_r = Rect::new(title_x, card.rect.y + 5.0, title_max_right - title_x, 16.0);
@@ -706,9 +717,14 @@ pub fn layout_footer(rect: Rect, _is_comp: bool) -> FooterLayout {
     let mut tree = LayoutTree::new();
     let left_n = tree.leaf(sty::basis(left_w)).expect("footer_left");
     let mid_n = tree.leaf(sty::grow()).expect("footer_mid");
-    let right_n = tree.leaf(sty::basis(engine_w + 16.0)).expect("footer_right");
+    let right_n = tree
+        .leaf(sty::basis(engine_w + 16.0))
+        .expect("footer_right");
     let root = tree
-        .node(sty::row().pad_xy(8.0, 0.0).gap(8.0), &[left_n, mid_n, right_n])
+        .node(
+            sty::row().pad_xy(8.0, 0.0).gap(8.0),
+            &[left_n, mid_n, right_n],
+        )
         .expect("footer_root");
     let _ = tree.compute(root, rect);
 
@@ -736,12 +752,7 @@ pub fn layout_footer(rect: Rect, _is_comp: bool) -> FooterLayout {
     x += btn_w + 2.0;
     let toggle_layout_edit = Rect::new(x, y, btn_w, h);
 
-    let engine_rect = Rect::new(
-        right_r.right() - engine_w,
-        rect.y,
-        engine_w,
-        rect.height,
-    );
+    let engine_rect = Rect::new(right_r.right() - engine_w, rect.y, engine_w, rect.height);
     let (cpu_badge, pdc_badge, rate_badge) = if rect.width >= 960.0 {
         let cpu_w = 60.0;
         let pdc_w = 88.0;
@@ -763,7 +774,11 @@ pub fn layout_footer(rect: Rect, _is_comp: bool) -> FooterLayout {
             Rect::new(ex + cpu_w + 4.0 + pdc_w + 4.0, y, rate_w, h),
         )
     } else {
-        (Rect::ZERO, Rect::ZERO, Rect::new(engine_rect.x, y, engine_w, h))
+        (
+            Rect::ZERO,
+            Rect::ZERO,
+            Rect::new(engine_rect.x, y, engine_w, h),
+        )
     };
 
     FooterLayout {
@@ -960,7 +975,9 @@ pub fn default_dia_hint_for_vm(vm: &StudioViewModel) -> DiaHintSegments {
             }
         }
         ViewMode::Edit => {
-            let clip_name = vm.selected_clip().map_or("Piano Roll", |c| c.title.as_str());
+            let clip_name = vm
+                .selected_clip()
+                .map_or("Piano Roll", |c| c.title.as_str());
             let sel_cnt = vm.midi_notes.iter().filter(|n| n.selected).count();
             let lane_lbl = match vm.expr_lane {
                 ExprLaneKind::Velocity => "力度",
@@ -994,7 +1011,11 @@ pub fn default_dia_hint_for_vm(vm: &StudioViewModel) -> DiaHintSegments {
             DiaHintSegments {
                 target_path: format!("Comp / {tr_name}"),
                 control_name: "Take Lanes".to_owned(),
-                value_mod: format!("{used} / {} 遍 · XFade {:.0} ms", vm.comp_takes.len(), vm.comp_crossfade_ms),
+                value_mod: format!(
+                    "{used} / {} 遍 · XFade {:.0} ms",
+                    vm.comp_takes.len(),
+                    vm.comp_crossfade_ms
+                ),
                 is_modulated: false,
                 modifiers: "Drag Swipe · Click Solo · Space Audition".to_owned(),
             }
@@ -1019,7 +1040,10 @@ fn parse_pdc_samples_from_subtitle(sub: &str) -> Option<u32> {
 /// Extracts real-time DSP CPU %, total PDC latency (`ms`/`smp`), and sample rate / buffer size.
 pub fn extract_engine_status(vm: &StudioViewModel) -> EngineStatusReadout {
     let sample_rate = vm.audio_summary.sample_rate.max(1);
-    let buffer_size = vm.buffer_frames.unwrap_or(vm.audio_summary.buffer_size).max(1);
+    let buffer_size = vm
+        .buffer_frames
+        .unwrap_or(vm.audio_summary.buffer_size)
+        .max(1);
     let cpu_pct = if vm.cpu_pct.is_finite() {
         vm.cpu_pct.clamp(0.0, 999.0)
     } else {
@@ -1068,11 +1092,7 @@ fn format_sample_rate_khz(sr: u32) -> String {
     }
 }
 
-fn paint_dia_hint_bar(
-    ctx: &mut PaintCtx<'_>,
-    hint_rect: Rect,
-    segs: &DiaHintSegments,
-) {
+fn paint_dia_hint_bar(ctx: &mut PaintCtx<'_>, hint_rect: Rect, segs: &DiaHintSegments) {
     if hint_rect.width < 24.0 || hint_rect.height <= 0.0 {
         return;
     }
@@ -1221,7 +1241,11 @@ fn paint_dia_hint_bar(
             val_style,
             text_r,
             TextAlign::Center,
-            if segs.is_modulated { pal.playhead } else { pal.ink },
+            if segs.is_modulated {
+                pal.playhead
+            } else {
+                pal.ink
+            },
             ctx.cmds,
         );
         x = chip_r.right();
@@ -1389,7 +1413,12 @@ fn paint_engine_badges(
     } else {
         let strip_r = layout.rate_badge;
         draw_well(strip_r, radius::CONTROL, Some(well_fill), pal, ctx.cmds);
-        let gear = Rect::new(layout.engine_rect.x + 5.0, rect.center().y - 6.0, 12.0, 12.0);
+        let gear = Rect::new(
+            layout.engine_rect.x + 5.0,
+            rect.center().y - 6.0,
+            12.0,
+            12.0,
+        );
         draw_icon(
             Icon::Gear,
             gear,

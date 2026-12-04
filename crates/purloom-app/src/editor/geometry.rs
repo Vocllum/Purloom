@@ -1,5 +1,5 @@
-use purloom_core::{ClipId, RateMap, Tick, MAX_TIME};
 use crate::legacy_domain::timeline;
+use purloom_core::{ClipId, RateMap, Tick, MAX_TIME};
 
 use super::Scene;
 

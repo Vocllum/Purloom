@@ -188,9 +188,9 @@ impl V2Workbench {
                 let ap = pl.auto_plot;
                 let tx = ((pos.x - ap.x) / ap.width.max(1.0)).clamp(0.0, 1.0);
                 let val = ((ap.bottom() - pos.y) / ap.height.max(1.0)).clamp(0.0, 1.0);
-                let tick =
-                    (f64::from(pl.clip_start_beat) + f64::from(tx) * f64::from(pl.clip_beats))
-                        * PPQ;
+                let tick = (f64::from(pl.clip_start_beat)
+                    + f64::from(tx) * f64::from(pl.clip_beats))
+                    * PPQ;
                 self.upsert_piano_roll_auto_point(tick, val);
                 actions.push(V2Action::SetPianoRollAutoPoint {
                     clip_id: cid,

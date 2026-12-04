@@ -187,10 +187,7 @@ fn format_expr_lane_name(lane: ExprLaneKind) -> &'static str {
     }
 }
 
-fn format_note_expr_value(
-    lane: ExprLaneKind,
-    note: &crate::snapshot::MidiNoteVm,
-) -> String {
+fn format_note_expr_value(lane: ExprLaneKind, note: &crate::snapshot::MidiNoteVm) -> String {
     match lane {
         ExprLaneKind::Velocity => format!("Vel {}", note.velocity),
         ExprLaneKind::Chance => format!("{:.0}%", note.chance * 100.0),
@@ -270,10 +267,7 @@ pub(crate) fn resolve_context_hint(
         );
     }
     if id == topbar::ID_UNDO {
-        return Some(
-            DiaContextHint::new("History", "撤销 (Undo)")
-                .modifiers("Click / Ctrl+Z"),
-        );
+        return Some(DiaContextHint::new("History", "撤销 (Undo)").modifiers("Click / Ctrl+Z"));
     }
     if id == topbar::ID_REDO {
         return Some(
@@ -284,7 +278,11 @@ pub(crate) fn resolve_context_hint(
     if id == topbar::ID_SAVE {
         return Some(
             DiaContextHint::new("Project", "保存工程")
-                .value(if vm.is_dirty { "有未保存更改" } else { "已同步" })
+                .value(if vm.is_dirty {
+                    "有未保存更改"
+                } else {
+                    "已同步"
+                })
                 .modifiers("Click / Ctrl+S"),
         );
     }
@@ -319,7 +317,11 @@ pub(crate) fn resolve_context_hint(
     if id == topbar::ID_RECORD {
         return Some(
             DiaContextHint::new("Transport", "录音")
-                .value(if vm.recording { "Recording" } else { "Armed Ready" })
+                .value(if vm.recording {
+                    "Recording"
+                } else {
+                    "Armed Ready"
+                })
                 .modifiers("Click Record"),
         );
     }
@@ -373,7 +375,10 @@ pub(crate) fn resolve_context_hint(
     if id == topbar::ID_BPM_FIELD {
         return Some(
             DiaContextHint::new("Transport", "速度 (Tempo)")
-                .value(format!("{:.2} BPM · {}/{}", vm.bpm, vm.meter_num, vm.meter_den))
+                .value(format!(
+                    "{:.2} BPM · {}/{}",
+                    vm.bpm, vm.meter_num, vm.meter_den
+                ))
                 .modifiers("Drag Scrub · Shift Fine · DblClick Type/Reset"),
         );
     }
@@ -400,8 +405,7 @@ pub(crate) fn resolve_context_hint(
     }
     if id == topbar::ID_THEME_MENU_BTN {
         return Some(
-            DiaContextHint::new("Appearance", "主题选择菜单")
-                .modifiers("Click Open Palette"),
+            DiaContextHint::new("Appearance", "主题选择菜单").modifiers("Click Open Palette"),
         );
     }
     if id == topbar::ID_WIN_MIN || id == topbar::ID_WIN_MAX || id == topbar::ID_WIN_CLOSE {
@@ -425,7 +429,10 @@ pub(crate) fn resolve_context_hint(
         let buf = vm.buffer_frames.unwrap_or(vm.audio_summary.buffer_size);
         return Some(
             DiaContextHint::new("Audio Engine", "音频引擎与 PDC 状态")
-                .value(format!("CPU {:.0}% · {sr_k} / {buf} · {:.1} ms", vm.cpu_pct, vm.latency_ms))
+                .value(format!(
+                    "CPU {:.0}% · {sr_k} / {buf} · {:.1} ms",
+                    vm.cpu_pct, vm.latency_ms
+                ))
                 .modifiers("Click Settings Popover"),
         );
     }
@@ -445,16 +452,22 @@ pub(crate) fn resolve_context_hint(
         return Some(DiaContextHint::new("Panels", "左侧检查器").modifiers("Click Toggle"));
     }
     if id == footer::ID_TOGGLE_BOTTOM {
-        return Some(DiaContextHint::new("Panels", "底部设备 / 片段 / 混音栏").modifiers("Click Toggle"));
+        return Some(
+            DiaContextHint::new("Panels", "底部设备 / 片段 / 混音栏").modifiers("Click Toggle"),
+        );
     }
     if id == footer::ID_TOGGLE_RIGHT {
-        return Some(DiaContextHint::new("Panels", "右侧浏览器 / 助手栏").modifiers("Click Toggle"));
+        return Some(
+            DiaContextHint::new("Panels", "右侧浏览器 / 助手栏").modifiers("Click Toggle"),
+        );
     }
     if id == footer::ID_TOGGLE_LAYOUT_EDIT {
         return Some(DiaContextHint::new("Panels", "面板布局调整模式").modifiers("Click Toggle"));
     }
     if id == ID_SPLIT_LEFT || id == ID_SPLIT_RIGHT || id == ID_SPLIT_BOTTOM {
-        return Some(DiaContextHint::new("Layout", "面板分割线").modifiers("Drag Resize · Esc Cancel"));
+        return Some(
+            DiaContextHint::new("Layout", "面板分割线").modifiers("Drag Resize · Esc Cancel"),
+        );
     }
 
     // --- Toast Dismiss ---
@@ -474,10 +487,16 @@ pub(crate) fn resolve_context_hint(
         return Some(DiaContextHint::new("Arranger", "智能指针工具").modifiers("Click Select"));
     }
     if id == arranger::ID_TOOL_DRAW {
-        return Some(DiaContextHint::new("Arranger", "绘制片段工具").modifiers("Click / Drag Timeline Draw Clip"));
+        return Some(
+            DiaContextHint::new("Arranger", "绘制片段工具")
+                .modifiers("Click / Drag Timeline Draw Clip"),
+        );
     }
     if id == arranger::ID_TOOL_SLICE {
-        return Some(DiaContextHint::new("Arranger", "切片工具").modifiers("Click / Drag Clip Split · Shift Unsnapped"));
+        return Some(
+            DiaContextHint::new("Arranger", "切片工具")
+                .modifiers("Click / Drag Clip Split · Shift Unsnapped"),
+        );
     }
     if id == arranger::ID_SNAP_TOGGLE {
         return Some(
@@ -498,13 +517,17 @@ pub(crate) fn resolve_context_hint(
         );
     }
     if id == arranger::ID_SPLIT {
-        return Some(DiaContextHint::new("Arranger", "分割选中片段").modifiers("Click Split at Playhead"));
+        return Some(
+            DiaContextHint::new("Arranger", "分割选中片段").modifiers("Click Split at Playhead"),
+        );
     }
     if id == arranger::ID_DUP {
         return Some(DiaContextHint::new("Arranger", "复制选中片段").modifiers("Click Duplicate"));
     }
     if id == arranger::ID_CONSOLIDATE {
-        return Some(DiaContextHint::new("Arranger", "整合选中片段").modifiers("Click Consolidate"));
+        return Some(
+            DiaContextHint::new("Arranger", "整合选中片段").modifiers("Click Consolidate"),
+        );
     }
     if id == arranger::ID_QUANTIZE {
         return Some(
@@ -514,7 +537,9 @@ pub(crate) fn resolve_context_hint(
         );
     }
     if id == arranger::ID_BOUNCE {
-        return Some(DiaContextHint::new("Arranger", "并轨 / 冻结").modifiers("Click Bounce / Freeze"));
+        return Some(
+            DiaContextHint::new("Arranger", "并轨 / 冻结").modifiers("Click Bounce / Freeze"),
+        );
     }
     if id == arranger::ID_FOLLOW {
         return Some(
@@ -595,9 +620,11 @@ pub(crate) fn resolve_context_hint(
                         if clip.loop_enabled { "开" } else { "关" }
                     ))
                     .modifiers("Drag Loop Length · Shift Fine · Esc Cancel"),
-                HoverClipZone::TimeSelect => DiaContextHint::new(path, "片段时间选区 (Time Select)")
-                    .value(format!("{start_bar:.2}–{end_bar:.2} 小节"))
-                    .modifiers("Drag Select Loop · Upper Half Move · DblClick Edit"),
+                HoverClipZone::TimeSelect => {
+                    DiaContextHint::new(path, "片段时间选区 (Time Select)")
+                        .value(format!("{start_bar:.2}–{end_bar:.2} 小节"))
+                        .modifiers("Drag Select Loop · Upper Half Move · DblClick Edit")
+                }
                 HoverClipZone::Slice => DiaContextHint::new(path, "切片分割 (Slice)")
                     .value(format!("{start_bar:.2}–{end_bar:.2} 小节"))
                     .modifiers("Click/Drag Split · Shift Unsnapped · Esc Cancel"),
@@ -623,8 +650,7 @@ pub(crate) fn resolve_context_hint(
     }
     if id == ID_LAUNCHER_STOP_ALL {
         return Some(
-            DiaContextHint::new("Launcher", "停止全部 Launcher 片段")
-                .modifiers("Click Stop All"),
+            DiaContextHint::new("Launcher", "停止全部 Launcher 片段").modifiers("Click Stop All"),
         );
     }
     if id == ID_LAUNCHER_QUANTIZE {
@@ -674,7 +700,9 @@ pub(crate) fn resolve_context_hint(
         return Some(DiaContextHint::new("Bottom Dock", "设备机架视图").modifiers("Click Switch"));
     }
     if id == device_dock::ID_TAB_CLIP {
-        return Some(DiaContextHint::new("Bottom Dock", "片段属性编辑器").modifiers("Click Switch"));
+        return Some(
+            DiaContextHint::new("Bottom Dock", "片段属性编辑器").modifiers("Click Switch"),
+        );
     }
     if id == device_dock::ID_TAB_MIXER {
         return Some(DiaContextHint::new("Bottom Dock", "嵌入式混音台").modifiers("Click Switch"));
@@ -689,14 +717,22 @@ pub(crate) fn resolve_context_hint(
     if id == device_dock::ID_MIX_TOGGLE_SENDS {
         return Some(
             DiaContextHint::new("Mixer", "发送旋钮显示")
-                .value(if vm.mixer_show_sends { "显示" } else { "隐藏" })
+                .value(if vm.mixer_show_sends {
+                    "显示"
+                } else {
+                    "隐藏"
+                })
                 .modifiers("Click Toggle"),
         );
     }
     if id == device_dock::ID_MIX_TOGGLE_INSERTS {
         return Some(
             DiaContextHint::new("Mixer", "插入效果槽显示")
-                .value(if vm.mixer_show_inserts { "显示" } else { "隐藏" })
+                .value(if vm.mixer_show_inserts {
+                    "显示"
+                } else {
+                    "隐藏"
+                })
                 .modifiers("Click Toggle"),
         );
     }
@@ -733,9 +769,9 @@ pub(crate) fn resolve_context_hint(
         );
     }
     if id == device_dock::ID_CLIP_DOCK_LOOP || id == inspector::ID_INSP_CLIP_LOOP {
-        let val = vm.selected_clip().map_or("—", |c| {
-            if c.loop_enabled { "开启" } else { "关闭" }
-        });
+        let val =
+            vm.selected_clip()
+                .map_or("—", |c| if c.loop_enabled { "开启" } else { "关闭" });
         return Some(
             DiaContextHint::new("Clip", "片段循环")
                 .value(val)
@@ -778,24 +814,34 @@ pub(crate) fn resolve_context_hint(
         if id == device_dock::ID_DEV_ALL_PARAMS_BASE.child(dev.id) {
             return Some(
                 DiaContextHint::new(format!("{sel_tr_name} / {}", dev.name), "参数视图切换")
-                    .value(if dev.show_all_params { "全部参数" } else { "精选面板" })
+                    .value(if dev.show_all_params {
+                        "全部参数"
+                    } else {
+                        "精选面板"
+                    })
                     .modifiers("Click Toggle All Params"),
             );
         }
         if id == device_dock::ID_DEV_GRAPH_TOGGLE_BASE.child(dev.id) {
             return Some(
-                DiaContextHint::new(format!("{sel_tr_name} / {}", dev.name), "模块连线图 (D04/D17)")
-                    .value("Surface ↔ Module Graph")
-                    .modifiers("Click Open Modular Graph"),
+                DiaContextHint::new(
+                    format!("{sel_tr_name} / {}", dev.name),
+                    "模块连线图 (D04/D17)",
+                )
+                .value("Surface ↔ Module Graph")
+                .modifiers("Click Open Modular Graph"),
             );
         }
         if id == device_dock::ID_EQ_CURVE_BASE.child(dev.id)
             || (0..16_u64).any(|b| id == device_dock::ID_EQ_NODE_BASE.child(dev.id * 16 + b))
         {
             return Some(
-                DiaContextHint::new(format!("{sel_tr_name} / {}", dev.name), "交互式 EQ 频段节点")
-                    .value("Freq / Gain / Q")
-                    .modifiers("Drag Freq/Gain · Scroll Q · Shift Fine · DblClick Reset · Esc Cancel"),
+                DiaContextHint::new(
+                    format!("{sel_tr_name} / {}", dev.name),
+                    "交互式 EQ 频段节点",
+                )
+                .value("Freq / Gain / Q")
+                .modifiers("Drag Freq/Gain · Scroll Q · Shift Fine · DblClick Reset · Esc Cancel"),
             );
         }
         if (0..16_u64).any(|m| {
@@ -836,12 +882,10 @@ pub(crate) fn resolve_context_hint(
             if id == device_dock::ID_DEV_PARAM_BASE.child(p.id)
                 || id == peek::ID_PEEK_KNOB_BASE.child(p.id)
             {
-                let mut hint = DiaContextHint::new(
-                    format!("{sel_tr_name} / {}", dev.name),
-                    p.label.clone(),
-                )
-                .value(p.readout.clone())
-                .modifiers("Shift Fine · Alt Mod · DblClick Type/Reset · RClick Menu");
+                let mut hint =
+                    DiaContextHint::new(format!("{sel_tr_name} / {}", dev.name), p.label.clone())
+                        .value(p.readout.clone())
+                        .modifiers("Shift Fine · Alt Mod · DblClick Type/Reset · RClick Menu");
                 if let Some(mr) = p.mod_range {
                     hint = hint.mod_summary(format!("Mod {:+.0}%", mr * 100.0));
                 }
@@ -928,7 +972,11 @@ pub(crate) fn resolve_context_hint(
         if id == arranger::ID_AUTO_BASE.child(tr.id) {
             return Some(
                 DiaContextHint::new(tr.name.clone(), "展开自动化泳道")
-                    .value(if tr.auto_open { "已展开" } else { "已收起" })
+                    .value(if tr.auto_open {
+                        "已展开"
+                    } else {
+                        "已收起"
+                    })
                     .modifiers("Click Toggle"),
             );
         }
@@ -992,13 +1040,20 @@ pub(crate) fn resolve_context_hint(
 
     // --- Piano Roll Notes, MPE Expression Lanes & Clip Automation ---
     if id == piano_roll::ID_PR_DRAW {
-        return Some(DiaContextHint::new("Piano Roll", "画笔工具").modifiers("Click / Drag Grid Draw Note"));
+        return Some(
+            DiaContextHint::new("Piano Roll", "画笔工具").modifiers("Click / Drag Grid Draw Note"),
+        );
     }
     if id == piano_roll::ID_PR_SELECT {
-        return Some(DiaContextHint::new("Piano Roll", "选择工具").modifiers("Click Select · Drag Move/Resize"));
+        return Some(
+            DiaContextHint::new("Piano Roll", "选择工具")
+                .modifiers("Click Select · Drag Move/Resize"),
+        );
     }
     if id == piano_roll::ID_PR_SLICE {
-        return Some(DiaContextHint::new("Piano Roll", "切片工具").modifiers("Click Note Delete/Split"));
+        return Some(
+            DiaContextHint::new("Piano Roll", "切片工具").modifiers("Click Note Delete/Split"),
+        );
     }
     if id == piano_roll::ID_PR_SNAP {
         return Some(
@@ -1033,7 +1088,9 @@ pub(crate) fn resolve_context_hint(
         );
     }
     if id == piano_roll::ID_PR_EXPR_TOGGLE {
-        return Some(DiaContextHint::new("Piano Roll", "展开/收起 MPE 表情泳道").modifiers("Click Toggle"));
+        return Some(
+            DiaContextHint::new("Piano Roll", "展开/收起 MPE 表情泳道").modifiers("Click Toggle"),
+        );
     }
     if id == piano_roll::ID_PR_FOLLOW {
         return Some(DiaContextHint::new("Piano Roll", "跟随播放头").modifiers("Click Toggle"));
@@ -1070,7 +1127,8 @@ pub(crate) fn resolve_context_hint(
         }
     }
     for note in &vm.midi_notes {
-        let pitch_name = piano_roll::pitch_label(note.pitch).unwrap_or_else(|| format!("#{}", note.pitch));
+        let pitch_name =
+            piano_roll::pitch_label(note.pitch).unwrap_or_else(|| format!("#{}", note.pitch));
         if id == piano_roll::ID_PR_NOTE_BASE.child(note.id) {
             let expr_val = format_note_expr_value(vm.expr_lane, note);
             return Some(
@@ -1093,12 +1151,18 @@ pub(crate) fn resolve_context_hint(
             );
         }
         for pt_idx in 0..note.mpe_curve.len().min(32) {
-            if id == piano_roll::ID_PR_EXPR_POINT_BASE.child(piano_roll::expr_point_child_id(note.id, pt_idx))
+            if id
+                == piano_roll::ID_PR_EXPR_POINT_BASE
+                    .child(piano_roll::expr_point_child_id(note.id, pt_idx))
             {
                 return Some(
                     DiaContextHint::new(
                         format!("MPE Curve / {pitch_name}"),
-                        format!("{} 断点 #{}", format_expr_lane_name(vm.expr_lane), pt_idx + 1),
+                        format!(
+                            "{} 断点 #{}",
+                            format_expr_lane_name(vm.expr_lane),
+                            pt_idx + 1
+                        ),
                     )
                     .value(format_note_expr_value(vm.expr_lane, note))
                     .modifiers("Drag Edit Breakpoint · Esc Cancel"),
@@ -1115,10 +1179,14 @@ pub(crate) fn resolve_context_hint(
         return Some(DiaContextHint::new("Inspector", "轨道概览标签页").modifiers("Click Switch"));
     }
     if id == inspector::ID_CLIP_SWATCH {
-        return Some(DiaContextHint::new("Inspector", "轨道 / 片段颜色").modifiers("Click Color Picker"));
+        return Some(
+            DiaContextHint::new("Inspector", "轨道 / 片段颜色").modifiers("Click Color Picker"),
+        );
     }
     if id == inspector::ID_ADD_DEVICE {
-        return Some(DiaContextHint::new("Inspector", "向轨道添加设备").modifiers("Click Device Menu"));
+        return Some(
+            DiaContextHint::new("Inspector", "向轨道添加设备").modifiers("Click Device Menu"),
+        );
     }
     if id == inspector::ID_ADD_SEND {
         return Some(DiaContextHint::new("Inspector", "新建发送总线").modifiers("Click Add Send"));
@@ -1142,7 +1210,9 @@ pub(crate) fn resolve_context_hint(
         );
     }
     if id == inspector::ID_INSP_IO_OUT {
-        let out_lbl = vm.selected_track().map_or("—", |t| t.routing_label.as_str());
+        let out_lbl = vm
+            .selected_track()
+            .map_or("—", |t| t.routing_label.as_str());
         return Some(
             DiaContextHint::new("Inspector / I/O", "轨道输出 / PDC")
                 .value(out_lbl)
@@ -1151,7 +1221,11 @@ pub(crate) fn resolve_context_hint(
     }
     if id == inspector::ID_INSP_AUTO_TARGET {
         let target = vm.selected_track().map_or("Volume", |t| {
-            if t.auto_label.is_empty() { "Volume" } else { t.auto_label.as_str() }
+            if t.auto_label.is_empty() {
+                "Volume"
+            } else {
+                t.auto_label.as_str()
+            }
         });
         return Some(
             DiaContextHint::new("Inspector / Automation", "自动化目标参数")
@@ -1223,13 +1297,17 @@ pub(crate) fn resolve_context_hint(
         return Some(DiaContextHint::new("Comping", "独奏试听").modifiers("Click Toggle"));
     }
     if id == comping::ID_COMP_RULER || id == comping::ID_COMP_ZOOM_WAVE {
-        return Some(DiaContextHint::new("Comping", "接缝波形定位").modifiers("Click / Drag Scrub Playhead"));
+        return Some(
+            DiaContextHint::new("Comping", "接缝波形定位").modifiers("Click / Drag Scrub Playhead"),
+        );
     }
     if id == comping::ID_COMP_ZOOM_TRANSIENT
         || id == comping::ID_COMP_ZOOM_ZERO
         || id == comping::ID_COMP_ZOOM_SPECTRUM
     {
-        return Some(DiaContextHint::new("Comping", "放大视图分析模式").modifiers("Click Switch Tab"));
+        return Some(
+            DiaContextHint::new("Comping", "放大视图分析模式").modifiers("Click Switch Tab"),
+        );
     }
     if id == comping::ID_COMP_SCRUB_GAIN {
         return Some(
@@ -1273,13 +1351,18 @@ pub(crate) fn resolve_context_hint(
 
     // --- Sidebar (Browser / Project) & Command Bar ---
     if id == sidebar::ID_SEARCH || id == sidebar::ID_SEARCH_CLEAR {
-        return Some(DiaContextHint::new("Browser", "搜索设备、预设与采样").modifiers("Type Filter · Esc Clear"));
+        return Some(
+            DiaContextHint::new("Browser", "搜索设备、预设与采样")
+                .modifiers("Type Filter · Esc Clear"),
+        );
     }
     if id == sidebar::ID_TAB_BROWSER {
         return Some(DiaContextHint::new("Sidebar", "资源浏览器标签页").modifiers("Click Switch"));
     }
     if id == sidebar::ID_TAB_PROJECT {
-        return Some(DiaContextHint::new("Sidebar", "工程概览与导出标签页").modifiers("Click Switch"));
+        return Some(
+            DiaContextHint::new("Sidebar", "工程概览与导出标签页").modifiers("Click Switch"),
+        );
     }
     for idx in 0..5_u64 {
         if id == sidebar::ID_CAT_BASE.child(idx) {
@@ -1308,14 +1391,21 @@ pub(crate) fn resolve_context_hint(
         }
     }
     if id == crate::shell::ID_COMMAND_BAR_INPUT || id == crate::shell::ID_COMMAND_BAR_SEND {
-        return Some(DiaContextHint::new("Loom Command Bar", "发送编曲或分析指令").modifiers("Enter Run · Esc Close"));
+        return Some(
+            DiaContextHint::new("Loom Command Bar", "发送编曲或分析指令")
+                .modifiers("Enter Run · Esc Close"),
+        );
     }
     if id == crate::shell::ID_COMMAND_BAR_CLOSE {
-        return Some(DiaContextHint::new("Loom Command Bar", "关闭命令栏").modifiers("Click / Esc"));
+        return Some(
+            DiaContextHint::new("Loom Command Bar", "关闭命令栏").modifiers("Click / Esc"),
+        );
     }
     for idx in 0..4_u64 {
         if id == crate::shell::ID_COMMAND_BAR_ACTION_BASE.child(idx) {
-            return Some(DiaContextHint::new("Loom Command Bar", "快捷分析指令").modifiers("Click Run"));
+            return Some(
+                DiaContextHint::new("Loom Command Bar", "快捷分析指令").modifiers("Click Run"),
+            );
         }
     }
     if id == sidebar::ID_PROJ_SAVE {
@@ -1331,7 +1421,9 @@ pub(crate) fn resolve_context_hint(
     // --- Floating Peek Chrome ---
     for pid in 1..=16_u64 {
         if id == peek::ID_PEEK_HEADER_BASE.child(pid) {
-            return Some(DiaContextHint::new("Peek", "浮动检视窗").modifiers("Drag Move · Esc Close"));
+            return Some(
+                DiaContextHint::new("Peek", "浮动检视窗").modifiers("Drag Move · Esc Close"),
+            );
         }
         if id == peek::ID_PEEK_PIN_BASE.child(pid) {
             return Some(DiaContextHint::new("Peek", "固定悬浮窗").modifiers("Click Pin/Unpin"));
@@ -1345,7 +1437,9 @@ pub(crate) fn resolve_context_hint(
     }
     if id == peek::ID_XFADE_CURVE_EQ || id == peek::ID_XFADE_CURVE_LIN || id == peek::ID_XFADE_ZERO
     {
-        return Some(DiaContextHint::new("Crossfade Peek", "接缝淡化曲线设置").modifiers("Click Toggle"));
+        return Some(
+            DiaContextHint::new("Crossfade Peek", "接缝淡化曲线设置").modifiers("Click Toggle"),
+        );
     }
 
     None
@@ -1427,13 +1521,9 @@ mod tests {
         let vm = crate::snapshot::test_fixture_vm();
 
         // 1. Device knob with Shift/Alt/DblClick modifiers
-        let dev_hint = resolve_context_hint(
-            &vm,
-            device_dock::ID_DEV_PARAM_BASE.child(201),
-            None,
-            None,
-        )
-        .expect("Cutoff knob hint");
+        let dev_hint =
+            resolve_context_hint(&vm, device_dock::ID_DEV_PARAM_BASE.child(201), None, None)
+                .expect("Cutoff knob hint");
         assert_eq!(dev_hint.control_name, "Cutoff");
         assert!(dev_hint.modifier_keys.contains("Shift"));
         assert!(dev_hint.modifier_keys.contains("Alt"));
@@ -1481,32 +1571,18 @@ mod tests {
 
         // 4. Piano Roll note & MPE lane
         let note_id = vm.midi_notes[0].id;
-        let note_hint = resolve_context_hint(
-            &vm,
-            piano_roll::ID_PR_NOTE_BASE.child(note_id),
-            None,
-            None,
-        )
-        .expect("Piano roll note hint");
+        let note_hint =
+            resolve_context_hint(&vm, piano_roll::ID_PR_NOTE_BASE.child(note_id), None, None)
+                .expect("Piano roll note hint");
         assert_eq!(note_hint.control_name, "MIDI Note");
-        let mpe_hint = resolve_context_hint(
-            &vm,
-            piano_roll::ID_PR_EXPR_BASE.child(5),
-            None,
-            None,
-        )
-        .expect("MPE Pressure tab hint");
+        let mpe_hint = resolve_context_hint(&vm, piano_roll::ID_PR_EXPR_BASE.child(5), None, None)
+            .expect("MPE Pressure tab hint");
         assert!(mpe_hint.control_name.contains("Pressure"));
 
         // 5. Mixer fader & send
         let tid = vm.tracks[0].id;
-        let fader_hint = resolve_context_hint(
-            &vm,
-            mixer::ID_MIX_FADER_BASE.child(tid),
-            None,
-            None,
-        )
-        .expect("Mixer fader hint");
+        let fader_hint = resolve_context_hint(&vm, mixer::ID_MIX_FADER_BASE.child(tid), None, None)
+            .expect("Mixer fader hint");
         assert!(fader_hint.formatted_value.contains("dB"));
 
         // 6. Inspector Histogram
@@ -1515,8 +1591,8 @@ mod tests {
         assert!(hist_hint.target_path.contains("直方图"));
 
         // 7. Transport BPM
-        let bpm_hint = resolve_context_hint(&vm, topbar::ID_BPM_FIELD, None, None)
-            .expect("BPM hint");
+        let bpm_hint =
+            resolve_context_hint(&vm, topbar::ID_BPM_FIELD, None, None).expect("BPM hint");
         assert!(bpm_hint.formatted_value.contains("BPM"));
     }
 

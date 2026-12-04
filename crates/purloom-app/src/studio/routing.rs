@@ -140,11 +140,7 @@ impl Studio {
         if !self.is_open() {
             return TrackIoRoute::default();
         }
-        let mut route = self
-            .project
-            .track_io_route(id)
-            .copied()
-            .unwrap_or_default();
+        let mut route = self.project.track_io_route(id).copied().unwrap_or_default();
         if route.output == TrackOutputDest::ParentOrMaster {
             if let Some(parent) = self.project.track(id).and_then(|t| t.parent_group) {
                 route.output = TrackOutputDest::Track(parent);
@@ -267,7 +263,11 @@ impl Studio {
         let mut commands = Vec::new();
         let target_id = match target {
             Some(tid) => {
-                if self.project.track(tid).is_none_or(|t| t.kind != TrackKind::Return) {
+                if self
+                    .project
+                    .track(tid)
+                    .is_none_or(|t| t.kind != TrackKind::Return)
+                {
                     return Applied::failed(&"send target must be a Return track");
                 }
                 tid

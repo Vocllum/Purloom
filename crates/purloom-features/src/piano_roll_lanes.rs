@@ -676,16 +676,7 @@ fn paint_expr_note(
         }
         ExprLaneKind::Timbre => {
             if note_has_lane_mpe_curve(note, lane) {
-                paint_note_mpe_curve(
-                    ctx,
-                    ep,
-                    note,
-                    sx,
-                    (ex - sx).max(6.0),
-                    inner_bot,
-                    col,
-                    input,
-                );
+                paint_note_mpe_curve(ctx, ep, note, sx, (ex - sx).max(6.0), inner_bot, col, input);
             } else {
                 let w = (ex - sx).max(4.0);
                 push_rect(
@@ -713,16 +704,7 @@ fn paint_expr_note(
         }
         ExprLaneKind::Pressure => {
             if note_has_lane_mpe_curve(note, lane) {
-                paint_note_mpe_curve(
-                    ctx,
-                    ep,
-                    note,
-                    sx,
-                    (ex - sx).max(6.0),
-                    inner_bot,
-                    col,
-                    input,
-                );
+                paint_note_mpe_curve(ctx, ep, note, sx, (ex - sx).max(6.0), inner_bot, col, input);
             } else {
                 let w = (ex - sx).max(4.0);
                 push_rect(
@@ -749,16 +731,7 @@ fn paint_expr_note(
         }
         ExprLaneKind::Pitch => {
             if note_has_lane_mpe_curve(note, lane) {
-                paint_note_mpe_curve(
-                    ctx,
-                    ep,
-                    note,
-                    sx,
-                    (ex - sx).max(6.0),
-                    mid_y,
-                    col,
-                    input,
-                );
+                paint_note_mpe_curve(ctx, ep, note, sx, (ex - sx).max(6.0), mid_y, col, input);
             } else {
                 let w = (ex - sx).max(4.0);
                 let delta = (sy - mid_y).abs();

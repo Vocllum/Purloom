@@ -45,7 +45,12 @@ pub(crate) fn group_header_label_rects(row: &ArrangerRowLayout, cnt_text_w: f32)
     let badge_right = (controls_left - 6.0).max(title_left);
     let avail = (badge_right - title_left).max(0.0);
     let badge_w = cnt_text_w.ceil().max(18.0).min(avail);
-    let badge_rect = Rect::new(badge_right - badge_w, row.header.y, badge_w, row.header.height);
+    let badge_rect = Rect::new(
+        badge_right - badge_w,
+        row.header.y,
+        badge_w,
+        row.header.height,
+    );
     let title_right = (badge_rect.x - 6.0).max(title_left);
     let title_rect = Rect::new(
         title_left,
@@ -201,7 +206,8 @@ pub(crate) fn paint_rows_and_clips(
         let hdr_fill = if tr.kind == TrackKindVm::Group {
             pal.sheet_2
         } else if selected {
-            pal.sheet.mix(pal.select, if ctx.is_dark() { 0.16 } else { 0.09 })
+            pal.sheet
+                .mix(pal.select, if ctx.is_dark() { 0.16 } else { 0.09 })
         } else {
             pal.sheet
         };
@@ -291,7 +297,10 @@ pub(crate) fn paint_rows_and_clips(
                     ctx.cmds,
                 );
             }
-            if let Some(mr) = row.mute_btn.filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom()) {
+            if let Some(mr) = row
+                .mute_btn
+                .filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom())
+            {
                 paint_msr_letter_btn(
                     ctx,
                     mr,
@@ -303,7 +312,10 @@ pub(crate) fn paint_rows_and_clips(
                     input.is_pressed(ID_MUTE_BASE.child(tr.id)),
                 );
             }
-            if let Some(sr) = row.solo_btn.filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom()) {
+            if let Some(sr) = row
+                .solo_btn
+                .filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom())
+            {
                 paint_msr_letter_btn(
                     ctx,
                     sr,
@@ -404,7 +416,11 @@ pub(crate) fn paint_rows_and_clips(
                         radii: [radius::CHIP; 4],
                         fill: pal.sheet_2.with_alpha(0.75),
                         border_width: 0.75,
-                        border_color: if g_state.pressed { pal.select } else { pal.line },
+                        border_color: if g_state.pressed {
+                            pal.select
+                        } else {
+                            pal.line
+                        },
                     });
                 }
                 let track_bar_y = gr.bottom() - 2.5;
@@ -433,7 +449,11 @@ pub(crate) fn paint_rows_and_clips(
                         &type_scale::MONO_10_5.with_size(10.0),
                         Rect::new(gr.x + 2.0, gr.y, (gr.width - 4.0).max(0.0), gr.height - 3.0),
                         TextAlign::End,
-                        if g_state.hovered || g_state.pressed { pal.ink } else { pal.sub },
+                        if g_state.hovered || g_state.pressed {
+                            pal.ink
+                        } else {
+                            pal.sub
+                        },
                         ctx.cmds,
                     );
                 }
@@ -447,7 +467,11 @@ pub(crate) fn paint_rows_and_clips(
                 } else if hov || prs {
                     (pal.raised, pal.line_strong, pal.ink)
                 } else {
-                    (pal.sheet_2.with_alpha(0.55), pal.line.with_alpha(0.28), pal.muted)
+                    (
+                        pal.sheet_2.with_alpha(0.55),
+                        pal.line.with_alpha(0.28),
+                        pal.muted,
+                    )
                 };
                 if tr.auto_open || hov {
                     Elevation::E1Raised.emit(ar, radius::CONTROL, bg, pal, ctx.cmds);
@@ -468,7 +492,10 @@ pub(crate) fn paint_rows_and_clips(
                 });
                 draw_icon(Icon::Automation, ar.inflate(-3.5), fg, ctx.cmds);
             }
-            if let Some(mr) = row.mute_btn.filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom()) {
+            if let Some(mr) = row
+                .mute_btn
+                .filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom())
+            {
                 paint_msr_letter_btn(
                     ctx,
                     mr,
@@ -480,7 +507,10 @@ pub(crate) fn paint_rows_and_clips(
                     input.is_pressed(ID_MUTE_BASE.child(tr.id)),
                 );
             }
-            if let Some(sr) = row.solo_btn.filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom()) {
+            if let Some(sr) = row
+                .solo_btn
+                .filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom())
+            {
                 paint_msr_letter_btn(
                     ctx,
                     sr,
@@ -601,7 +631,11 @@ pub(crate) fn paint_rows_and_clips(
             };
             let clip_col = clip.color(ctx.theme);
             let title_visible = cr.y >= tl_vp.y && cr.y + 18.0 <= tl_vp.bottom();
-            let title_str = if title_visible { clip.title.as_str() } else { "" };
+            let title_str = if title_visible {
+                clip.title.as_str()
+            } else {
+                ""
+            };
             let mut spec = ClipSpec::new(title_str, clip_col, content);
             spec.selected = vm.selected_clip_id == clip.id;
             spec.muted = clip.muted
@@ -1036,8 +1070,7 @@ pub(crate) fn paint_master_and_minimap(
             ctx.cmds,
         );
     } else {
-        let lvl = master_tr
-            .map_or(0.0, |t| (t.meter_l.max(t.meter_r)).clamp(0.0, 1.0));
+        let lvl = master_tr.map_or(0.0, |t| (t.meter_l.max(t.meter_r)).clamp(0.0, 1.0));
         if lvl > 0.01 {
             ctx.cmds.push(Command::RoundedRect {
                 rect: Rect::new(wave_r.x, wave_r.center().y - 3.0, wave_r.width * lvl, 6.0),
@@ -1109,14 +1142,20 @@ pub(crate) fn paint_master_and_minimap(
     let non_master: Vec<&TrackVm> = vm
         .tracks
         .iter()
-        .filter(|t| !matches!(t.kind, TrackKindVm::Return | TrackKindVm::Master | TrackKindVm::Group))
+        .filter(|t| {
+            !matches!(
+                t.kind,
+                TrackKindVm::Return | TrackKindVm::Master | TrackKindVm::Group
+            )
+        })
         .take(6)
         .collect();
     for (idx, tr) in non_master.iter().enumerate() {
         let ly = map_r.y + 2.5 + idx as f32 * 2.5;
         let col = tr.hue.color(ctx.theme).with_alpha(0.7);
         for clip in vm.clips.iter().filter(|c| c.track_id == tr.id) {
-            let cx0 = map_r.x + ((clip.start_tick / total_ticks) as f32 * map_r.width).clamp(0.0, map_r.width);
+            let cx0 = map_r.x
+                + ((clip.start_tick / total_ticks) as f32 * map_r.width).clamp(0.0, map_r.width);
             let cx1 = map_r.x
                 + (((clip.start_tick + clip.length_ticks) / total_ticks) as f32 * map_r.width)
                     .clamp(0.0, map_r.width);
@@ -1148,7 +1187,11 @@ fn paint_track_header_meter(ctx: &mut PaintCtx<'_>, rect: Rect, tr: &TrackVm) {
     let ch_w = ((inner.width - 1.0) * 0.5).max(1.5);
     let bars = [
         (tr.meter_l.max(tr.peak_hold_l * 0.85), tr.clip_l, inner.x),
-        (tr.meter_r.max(tr.peak_hold_r * 0.85), tr.clip_r, inner.x + ch_w + 1.0),
+        (
+            tr.meter_r.max(tr.peak_hold_r * 0.85),
+            tr.clip_r,
+            inner.x + ch_w + 1.0,
+        ),
     ];
     for (level_raw, clipped, x) in bars {
         let lvl = level_raw.clamp(0.0, 1.0);
@@ -1194,7 +1237,11 @@ fn paint_msr_letter_btn(
     } else if hovered || pressed {
         (pal.raised, pal.line_strong, pal.ink)
     } else {
-        (pal.sheet_2.with_alpha(0.55), pal.line.with_alpha(0.28), pal.muted)
+        (
+            pal.sheet_2.with_alpha(0.55),
+            pal.line.with_alpha(0.28),
+            pal.muted,
+        )
     };
     if active || hovered {
         Elevation::E1Raised.emit(rect, radius::CONTROL, bg, pal, ctx.cmds);

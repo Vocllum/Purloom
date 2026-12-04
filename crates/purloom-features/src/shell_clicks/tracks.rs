@@ -315,10 +315,7 @@ impl V2Workbench {
             }
             if id == arranger::ID_AUTO_LANE_BASE.child(tid) {
                 if let (Some(al), Some(pos)) = (arr_l, self.last_press_pos) {
-                    if let Some(row) = al
-                        .rows
-                        .iter()
-                        .find(|r| r.is_auto_lane && r.track_id == tid)
+                    if let Some(row) = al.rows.iter().find(|r| r.is_auto_lane && r.track_id == tid)
                     {
                         let tick = al.viewport.x_to_tick(pos.x).max(0.0);
                         let pad = 8.0;
@@ -421,8 +418,7 @@ impl V2Workbench {
         let tick = (f64::from(frac) * total_ticks).max(0.0);
         self.vm.playhead_tick = tick;
         let visible_span = f64::from(self.vm.visible_bars.max(4)) * bar;
-        if tick < self.vm.arranger_origin_tick
-            || tick > self.vm.arranger_origin_tick + visible_span
+        if tick < self.vm.arranger_origin_tick || tick > self.vm.arranger_origin_tick + visible_span
         {
             self.vm.arranger_origin_tick = (tick - visible_span * 0.25).max(0.0);
         }

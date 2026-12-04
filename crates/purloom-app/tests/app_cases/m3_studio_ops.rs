@@ -134,7 +134,11 @@ fn host_truth_flags_track_ui_clip_color_and_audio_summary_persist_and_undo() {
     assert!(studio.set_comp_settings(comp).changed);
     assert_eq!(studio.comp_settings(), comp);
 
-    assert!(studio.set_track_hue(t1, Some(4), Some([12, 34, 56, 255])).changed);
+    assert!(
+        studio
+            .set_track_hue(t1, Some(4), Some([12, 34, 56, 255]))
+            .changed
+    );
     assert!(studio.set_track_folded(t1, true).changed);
     assert!(studio.set_track_automation_open(t1, true).changed);
     let target = Target::Gain(t1);
@@ -151,7 +155,11 @@ fn host_truth_flags_track_ui_clip_color_and_audio_summary_persist_and_undo() {
     assert_eq!(meta.active_automation_target, Some(target));
     assert!(!studio.track_automation_targets(t1).is_empty());
 
-    assert!(studio.set_clip_color(clip, Some([200, 100, 50, 255])).changed);
+    assert!(
+        studio
+            .set_clip_color(clip, Some([200, 100, 50, 255]))
+            .changed
+    );
     assert_eq!(studio.clip_color(clip), Some([200, 100, 50, 255]));
 
     // Undo clip color and verify restoration
@@ -358,9 +366,7 @@ fn waveform_pyramids_retain_ready_cache_and_compute_clip_lane_and_master_peaks()
         .add_asset("media/tone.wav", hash, 2, 48_000, 96_000)
         .unwrap();
     statuses.insert(asset, AssetStatus::Ok);
-    let clip = project
-        .add_clip(track, asset, Tick(0), 0, 96_000)
-        .unwrap();
+    let clip = project.add_clip(track, asset, Tick(0), 0, 96_000).unwrap();
 
     let mut studio = Studio::from_project(project, statuses, temp.0.clone(), Services::headless());
     studio.start_waveforms();
@@ -538,7 +544,10 @@ fn mpe_chords_key_detection_clip_inspector_quantize_consolidate_and_bounce() {
     assert!(studio.undo().changed);
     assert!(studio.quantize_selection(&[mc_swing], PPQ, None).changed);
     assert!(
-        studio.project().note_clip(mc_swing).unwrap().notes()[0].start.0 > PPQ,
+        studio.project().note_clip(mc_swing).unwrap().notes()[0]
+            .start
+            .0
+            > PPQ,
         "None must honor groove_pct=60 on odd grid step"
     );
     studio.commit(Command::RemoveNoteClip { id: mc_swing });
@@ -610,20 +619,24 @@ fn mpe_chords_key_detection_clip_inspector_quantize_consolidate_and_bounce() {
             .changes
             .created[0],
     );
-    assert!(studio
-        .insert_factory_device("purloom.basic-synth", mix_track, None)
-        .changed);
+    assert!(
+        studio
+            .insert_factory_device("purloom.basic-synth", mix_track, None)
+            .changed
+    );
 
     // 24,000 frames @ 48 kHz = 0.5 s = PPQ (960) ticks at 120 BPM
     let ac_mix = studio
         .create_audio_clip(mix_track, asset, Tick(0), 0, 24_000)
         .unwrap();
-    assert!(studio
-        .commit(Command::SetClipColor {
-            clip: ac_mix,
-            color: Some([12, 34, 56, 255]),
-        })
-        .changed);
+    assert!(
+        studio
+            .commit(Command::SetClipColor {
+                clip: ac_mix,
+                color: Some([12, 34, 56, 255]),
+            })
+            .changed
+    );
 
     let nc_mix = studio
         .create_note_clip(mix_track, Tick(PPQ * 2), Tick(PPQ * 2))
@@ -647,14 +660,18 @@ fn mpe_chords_key_detection_clip_inspector_quantize_consolidate_and_bounce() {
     });
     assert!(mix_notes_added.changed);
     let muted_note_id = purloom_core::NoteId(mix_notes_added.changes.created[0]);
-    assert!(studio
-        .set_notes_expression_field(nc_mix, &[muted_note_id], NoteExprField::Chance(0.0))
-        .changed);
+    assert!(
+        studio
+            .set_notes_expression_field(nc_mix, &[muted_note_id], NoteExprField::Chance(0.0))
+            .changed
+    );
 
     // Consolidate mixed Audio + MIDI clips
-    assert!(studio
-        .consolidate_clips(&[ac_mix, nc_mix], Some(&temp.0))
-        .changed);
+    assert!(
+        studio
+            .consolidate_clips(&[ac_mix, nc_mix], Some(&temp.0))
+            .changed
+    );
     let mix_audio_clips: Vec<_> = studio.project().clips_on_track(mix_track).collect();
     assert_eq!(mix_audio_clips.len(), 1);
     assert_eq!(studio.project().track_note_clips(mix_track).count(), 0);
@@ -731,8 +748,7 @@ fn mpe_chords_key_detection_clip_inspector_quantize_consolidate_and_bounce() {
         .freeze_track(mix_track, FreezeOptions::default())
         .expect("freeze mix_track");
     assert!(studio.is_track_frozen(mix_track));
-    let frozen_refused =
-        studio.consolidate_clips(&[freeze_report.clip_id], Some(&temp.0));
+    let frozen_refused = studio.consolidate_clips(&[freeze_report.clip_id], Some(&temp.0));
     assert!(
         !frozen_refused.changed,
         "consolidate_clips must refuse when track is frozen"

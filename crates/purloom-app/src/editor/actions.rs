@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
-use purloom_core::{ClipId, History, Project};
 use crate::legacy_domain::views::NotesTool;
+use purloom_core::{ClipId, History, Project};
 
 use super::{Applied, Editor, ViewContext};
 

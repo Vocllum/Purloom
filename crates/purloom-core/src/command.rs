@@ -1524,10 +1524,7 @@ impl Project {
                 let old = self.set_track_io_route(id, normalized)?;
                 owned_step(
                     id,
-                    Edit::SetTrackIo {
-                        id,
-                        io: normalized,
-                    },
+                    Edit::SetTrackIo { id, io: normalized },
                     Edit::SetTrackIo { id, io: old },
                 )
             }

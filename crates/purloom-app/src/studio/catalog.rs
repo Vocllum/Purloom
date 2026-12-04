@@ -18,8 +18,8 @@ use super::library::{
 };
 use super::{refused, Input, Studio};
 use crate::editor::Applied;
-use crate::lifecycle::ImportDestination;
 use crate::legacy_domain::{asset_name, display_text};
+use crate::lifecycle::ImportDestination;
 
 pub(super) use crate::device_params::registry;
 
@@ -53,9 +53,18 @@ pub enum CatalogCategory {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CatalogEntryId {
-    FactoryDevice { kind: String, version: u32 },
-    FactoryPreset { device_kind: String, preset_name: String },
-    UserPreset { path: PathBuf, device_kind: String },
+    FactoryDevice {
+        kind: String,
+        version: u32,
+    },
+    FactoryPreset {
+        device_kind: String,
+        preset_name: String,
+    },
+    UserPreset {
+        path: PathBuf,
+        device_kind: String,
+    },
     SampleFile(PathBuf),
     MidiFile(PathBuf),
     ProjectFile(PathBuf),
@@ -508,7 +517,13 @@ impl Studio {
                 Err(error) => return Applied::failed(&error),
             };
             for (key_str, &val) in &params {
-                if !def.suite.0.exposed.iter().any(|e| e.key.as_str() == key_str) {
+                if !def
+                    .suite
+                    .0
+                    .exposed
+                    .iter()
+                    .any(|e| e.key.as_str() == key_str)
+                {
                     return Applied::failed(&LibraryError::UnknownParameter {
                         device_kind: device_kind.to_owned(),
                         key: key_str.clone(),
@@ -681,7 +696,9 @@ impl Studio {
                         .values()
                         .flat_map(|nc| {
                             nc.notes().iter().map(|n| NewNote {
-                                start: Tick(n.start.0.saturating_add(nc.start.0).clamp(0, MAX_TIME)),
+                                start: Tick(
+                                    n.start.0.saturating_add(nc.start.0).clamp(0, MAX_TIME),
+                                ),
                                 length: n.length,
                                 key: n.key,
                                 velocity: n.velocity,
