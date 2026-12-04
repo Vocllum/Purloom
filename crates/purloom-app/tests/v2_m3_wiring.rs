@@ -1726,14 +1726,14 @@ fn commercial_daw_workflows_pins_range_loop_reverse_normalize_and_midi_ops() {
 }
 
 #[test]
-fn fixed_grid_beam_toggle_and_one_click_parallel_branch_build_real_suite_and_undo() {
+fn fixed_grid_lanes_toggle_and_one_click_parallel_branch_build_real_suite_and_undo() {
     use purloom_features::{actions_menu, device_dock, selection_bar};
     use purloom_ui_core::{InputEvent, Modifiers, PointerButton, WidgetId};
 
     let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
     app.dispatch_actions(&[V2Action::AddTrack {
         kind: TrackKindVm::Midi,
-        name: Some("GridBeam".to_owned()),
+        name: Some("GridLanes".to_owned()),
     }]);
     let tid = app.vm().selected_track_id;
     app.dispatch_actions(&[
@@ -1799,10 +1799,10 @@ fn fixed_grid_beam_toggle_and_one_click_parallel_branch_build_real_suite_and_und
         app.tick(1920, 1080, 1.0, 1.0 / 60.0, &evs, t0 + 0.05)
     };
 
-    click_widget(&mut app, device_dock::ID_DOCK_BEAM_TOGGLE, 0.10);
+    click_widget(&mut app, device_dock::ID_DOCK_LANES_TOGGLE, 0.10);
     assert!(
         (app.workbench().workspace.bottom_height - 412.0).abs() < 0.5,
-        "clicking BEAM toggle must expand dock to 2-lane height"
+        "clicking the lanes toggle must expand dock to 2-lane height"
     );
     let regions_2x = purloom_features::compute_shell_regions_for_vm(
         purloom_gfx::Rect::new(0.0, 0.0, 1920.0, 1080.0),
@@ -1814,20 +1814,20 @@ fn fixed_grid_beam_toggle_and_one_click_parallel_branch_build_real_suite_and_und
         app.vm(),
         &app.workbench().workspace,
     );
-    assert!(dock_2x.parallel_beam_lane.is_some());
+    assert!(dock_2x.parallel_lane.is_some());
     assert!(
         (dock_2x.cards[0].rect.height - device_dock::GRID_LANE_H).abs() < 1.0,
         "leaf cards must keep fixed 1-lane height even when dock unfolds to 2 lanes"
     );
 
-    click_widget(&mut app, device_dock::ID_DOCK_ADD_PARALLEL_BEAM, 0.30);
+    click_widget(&mut app, device_dock::ID_DOCK_ADD_PARALLEL_LANE, 0.30);
     app.poll_and_sync(0.36);
     let cont_dev = app
         .vm()
         .devices
         .iter()
         .find(|d| d.container.is_some())
-        .expect("clicking parallel BEAM button must create a 2D parallel container");
+        .expect("clicking the parallel-lane button must create a 2D parallel container");
     assert_eq!(cont_dev.container.as_ref().unwrap().layers.len(), 2);
     assert!(purloom_core::validate_project(app.studio().project()).is_ok());
 
@@ -1843,7 +1843,7 @@ fn fixed_grid_beam_toggle_and_one_click_parallel_branch_build_real_suite_and_und
         .unwrap();
     assert!(
         cont_card.rect.height > 320.0,
-        "2D container card must unfold vertically across both lanes in 2x BEAM mode"
+        "2D container card must unfold vertically across both lanes in 2-lane mode"
     );
 
     app.dispatch_actions(&[V2Action::Undo]);

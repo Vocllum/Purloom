@@ -1870,7 +1870,7 @@ pub fn paint_settings_modal(
     );
 }
 
-fn draw_arc_bento_card(ctx: &mut PaintCtx<'_>, rect: Rect, active: bool) {
+fn draw_settings_card(ctx: &mut PaintCtx<'_>, rect: Rect, active: bool) {
     let pal = ctx.palette;
     let r = 10.0;
     ctx.cmds.push(Command::Shadow {
@@ -1897,7 +1897,7 @@ fn draw_arc_bento_card(ctx: &mut PaintCtx<'_>, rect: Rect, active: bool) {
 }
 
 fn paint_setting_row_frame(ctx: &mut PaintCtx<'_>, rect: Rect) {
-    draw_arc_bento_card(ctx, rect, false);
+    draw_settings_card(ctx, rect, false);
 }
 
 fn paint_row_labels(
@@ -1947,7 +1947,7 @@ fn paint_general_tab(
     let bot_h = if cols == 2 { 92.0 } else { 60.0 };
 
     let c0 = Rect::new(body.x, body.y, col_w, top_h);
-    draw_arc_bento_card(ctx, c0, vm.autosave_enabled);
+    draw_settings_card(ctx, c0, vm.autosave_enabled);
     if let Some(tr) = layout.autosave_toggle {
         ctx.text.draw_label(
             "自动保存与恢复检查点",
@@ -2013,7 +2013,7 @@ fn paint_general_tab(
         Rect::new(body.x, c0.bottom() + gap, col_w, bot_h)
     };
     if let Some(tr) = layout.recovery_toggle {
-        draw_arc_bento_card(ctx, c1, vm.auto_recovery_enabled);
+        draw_settings_card(ctx, c1, vm.auto_recovery_enabled);
         ctx.text.draw_label(
             "启动崩溃恢复日志",
             &type_scale::LABEL_13.with_weight(600),
@@ -2063,7 +2063,7 @@ fn paint_general_tab(
     };
     let c2 = Rect::new(body.x, row2_y, col_w, bot_h);
     if let Some(tr) = layout.welcome_toggle {
-        draw_arc_bento_card(ctx, c2, vm.welcome_on_startup);
+        draw_settings_card(ctx, c2, vm.welcome_on_startup);
         ctx.text.draw_label(
             "启动时打开示例工作区",
             &type_scale::LABEL_13.with_weight(600),
@@ -2100,7 +2100,7 @@ fn paint_general_tab(
         Rect::new(body.x, c2.bottom() + gap, col_w, bot_h)
     };
     if let Some(tr) = layout.clip_fades_toggle {
-        draw_arc_bento_card(ctx, c3, vm.default_clip_fades);
+        draw_settings_card(ctx, c3, vm.default_clip_fades);
         ctx.text.draw_label(
             "默认防爆音边缘淡化",
             &type_scale::LABEL_13.with_weight(600),
@@ -2228,7 +2228,7 @@ fn paint_audio_tab(
         let row1_h = if compact_h { 64.0 } else { 72.0 };
         if let Some(dr) = layout.driver_chip {
             let card = Rect::new(body.x, y, col_w, row1_h);
-            draw_arc_bento_card(ctx, card, false);
+            draw_settings_card(ctx, card, false);
             ctx.text.draw_label(
                 "音频驱动后端",
                 &type_scale::LABEL_12.with_weight(600),
@@ -2246,7 +2246,7 @@ fn paint_audio_tab(
         }
         if let Some(dev_r) = layout.device_chip {
             let card = Rect::new(r_col_x, y, r_col_w, row1_h);
-            draw_arc_bento_card(ctx, card, false);
+            draw_settings_card(ctx, card, false);
             ctx.text.draw_label(
                 "硬件输出设备",
                 &type_scale::LABEL_12.with_weight(600),
@@ -2267,7 +2267,7 @@ fn paint_audio_tab(
         let row2_h = if compact_h { 68.0 } else { 76.0 };
         if !layout.sr_buttons.is_empty() {
             let card = Rect::new(body.x, y, col_w, row2_h);
-            draw_arc_bento_card(ctx, card, false);
+            draw_settings_card(ctx, card, false);
             ctx.text.draw_label(
                 "引擎采样率",
                 &type_scale::LABEL_12.with_weight(600),
@@ -2296,7 +2296,7 @@ fn paint_audio_tab(
         }
         if !layout.buf_buttons.is_empty() {
             let card = Rect::new(r_col_x, y, r_col_w, row2_h);
-            draw_arc_bento_card(ctx, card, false);
+            draw_settings_card(ctx, card, false);
             let title = format!("缓冲区大小 · {:.2} ms", vm.latency_ms);
             ctx.text.draw_label(
                 &title,
@@ -2326,7 +2326,7 @@ fn paint_audio_tab(
             (layout.met_vol_down, layout.met_vol_up, layout.met_mute)
         {
             let card = Rect::new(body.x, y, col_w, row3_h);
-            draw_arc_bento_card(ctx, card, false);
+            draw_settings_card(ctx, card, false);
             ctx.text.draw_label(
                 "节拍器电平",
                 &type_scale::LABEL_12.with_weight(600),
@@ -2391,7 +2391,7 @@ fn paint_audio_tab(
         }
         if let (Some(routing), Some(count_in)) = (layout.met_routing, layout.count_in) {
             let card = Rect::new(r_col_x, y, r_col_w, row3_h);
-            draw_arc_bento_card(ctx, card, false);
+            draw_settings_card(ctx, card, false);
             ctx.text.draw_label(
                 "节拍器路由与预备拍",
                 &type_scale::LABEL_12.with_weight(600),
@@ -2422,7 +2422,7 @@ fn paint_audio_tab(
         let row4_h = if compact_h { 48.0 } else { 58.0 };
         if let Some(dag_r) = layout.dag_workers {
             let card = Rect::new(body.x, y, body.width, row4_h);
-            draw_arc_bento_card(ctx, card, false);
+            draw_settings_card(ctx, card, false);
             paint_row_labels(
                 ctx,
                 card,
@@ -2654,7 +2654,7 @@ fn paint_shortcuts_tab(
             continue;
         };
         let capturing = state.capturing_action_id.as_deref() == Some(entry.action_id.as_str());
-        draw_arc_bento_card(ctx, r_lay.row_rect, capturing);
+        draw_settings_card(ctx, r_lay.row_rect, capturing);
         let text_w = (r_lay.rebind_rect.x - r_lay.row_rect.x - 18.0).max(40.0);
         if r_lay.row_rect.height >= 40.0 {
             ctx.text.draw_label(
@@ -3400,7 +3400,7 @@ fn paint_theme_tab(
             let wid = ID_SETTINGS_CRAFT_BASE.child(idx as u64);
             let active = current_craft_override == craft_opt;
             let hovered = input.hovered() == Some(wid);
-            draw_arc_bento_card(ctx, br, active);
+            draw_settings_card(ctx, br, active);
             if hovered && !active {
                 ctx.cmds.push(Command::RoundedRect {
                     rect: br,
@@ -3736,7 +3736,7 @@ fn paint_extensions_tab(
     let pal = ctx.palette;
     let mut y = layout.body.y;
     let hero_r = Rect::new(layout.body.x, y, layout.body.width, 66.0);
-    draw_arc_bento_card(ctx, hero_r, false);
+    draw_settings_card(ctx, hero_r, false);
     let summary_text = vm
         .clap_scan_summary
         .as_deref()
@@ -3831,7 +3831,7 @@ fn paint_extensions_tab(
         let Some(plugin) = vm.clap_plugins.get(r_lay.index) else {
             continue;
         };
-        draw_arc_bento_card(ctx, r_lay.row_rect, false);
+        draw_settings_card(ctx, r_lay.row_rect, false);
         let (badge_col, status_txt) = match &plugin.status {
             ClapPluginStatusVm::Verified => (pal.run, "Verified".to_owned()),
             ClapPluginStatusVm::Ready { generation, .. } => {

@@ -119,8 +119,8 @@ const KNOWN_WIDGET_NAMES: &[&str] = &[
     "arr.track",
     "arr.zoom_in",
     "arr.zoom_out",
-    "dock.beam.add_parallel",
-    "dock.beam_toggle",
+    "dock.lanes.add_parallel",
+    "dock.lanes_toggle",
     "selbar.customize",
     "selbar.loop_range",
     "selbar.normalize",
@@ -2209,13 +2209,13 @@ fn craft_gate_v5_actions_menu_selection_bar_arc_settings_and_2d_containers() {
     ctrl.workbench_mut().workspace.bottom_open = true;
     ctrl.workbench_mut().workspace.bottom_tab = BottomTab::Devices;
     ctrl.workbench_mut().workspace.bottom_height = 412.0;
-    check(&mut ctrl, res_1920, "V6 Parallel BEAM Lane @ 1920x1080");
+    check(&mut ctrl, res_1920, "V6 Parallel Lane @ 1920x1080");
     assert!(
         ctrl.workbench()
             .hit_stack()
-            .get(device_dock::ID_DOCK_ADD_PARALLEL_BEAM)
+            .get(device_dock::ID_DOCK_ADD_PARALLEL_LANE)
             .is_some(),
-        "2x BEAM dock without container must expose parallel route insert button"
+        "2-lane dock without container must expose parallel route insert button"
     );
     ctrl.workbench_mut().workspace.bottom_height = 264.0;
     ctrl.workbench_mut().set_theme(ThemeId::Day);

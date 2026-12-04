@@ -57,7 +57,7 @@ pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
             actions_menu: false,
             actions_arrange: false,
             container: false,
-            beam: false,
+            two_lane: false,
             settings_tab: None,
             width: SNAPSHOT_WIDTH,
             height: SNAPSHOT_HEIGHT,
@@ -79,7 +79,7 @@ struct V2SnapshotOpts {
     actions_menu: bool,
     actions_arrange: bool,
     container: bool,
-    beam: bool,
+    two_lane: bool,
     settings_tab: Option<purloom_features::SettingsTab>,
     width: u32,
     height: u32,
@@ -696,7 +696,7 @@ fn write_v2_snapshot(
         wb.workspace.bottom_tab = purloom_ui_core::BottomTab::Devices;
         wb.workspace.bottom_height = wb.workspace.bottom_height.max(264.0);
     }
-    if opts.beam {
+    if opts.two_lane {
         wb.workspace.bottom_open = true;
         wb.workspace.bottom_tab = purloom_ui_core::BottomTab::Devices;
         wb.workspace.bottom_height = 412.0;
@@ -793,7 +793,7 @@ pub fn snapshot_command(
     let mut actions_menu = false;
     let mut actions_arrange = false;
     let mut container = false;
-    let mut beam = false;
+    let mut two_lane = false;
     let mut settings_tab: Option<purloom_features::SettingsTab> = None;
     let mut width = V2_SNAPSHOT_WIDTH;
     let mut height = V2_SNAPSHOT_HEIGHT;
@@ -812,7 +812,7 @@ pub fn snapshot_command(
             Some("--actions-menu") => actions_menu = true,
             Some("--actions-arrange") => actions_arrange = true,
             Some("--container") => container = true,
-            Some("--beam") => beam = true,
+            Some("--two-lane") => two_lane = true,
             Some("--settings") => {
                 if let Some(next_str) = args
                     .get(i + 1)
@@ -1003,7 +1003,7 @@ pub fn snapshot_command(
             actions_menu,
             actions_arrange,
             container,
-            beam,
+            two_lane,
             settings_tab,
             width,
             height,
@@ -1161,7 +1161,7 @@ mod tests {
                 actions_menu: false,
                 actions_arrange: false,
                 container: false,
-                beam: false,
+                two_lane: false,
                 settings_tab: None,
                 width: 800,
                 height: 500,
