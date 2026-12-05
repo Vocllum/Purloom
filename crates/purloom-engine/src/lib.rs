@@ -119,7 +119,7 @@ mod preview;
 mod telemetry;
 
 pub use capture::{
-    capture_queue, midi_capture_channel, CaptureInput, CaptureReader, CaptureSpec,
+    capture_queue, midi_capture_channel, CaptureInput, CaptureReader, CaptureSpec, CaptureStatus,
     CapturedMidiEvent, MetronomeConfig, MetronomeSynth, MidiCaptureReceiver, MidiCaptureRing,
     MidiCaptureSender, DEFAULT_MIDI_CAPTURE_CAPACITY,
 };

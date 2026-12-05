@@ -27,28 +27,44 @@ pub(crate) fn real_input() -> Result<Box<dyn InputBackend>, String> {
 }
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use purloom_audio_io::RecordingWav;
+use purloom_audio_io::{PreparedRecording, RecordingWav};
 use purloom_core::{MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
-use purloom_engine::{capture_queue, CaptureReader, CaptureSpec, Preference};
+use purloom_engine::{capture_queue, CaptureReader, CaptureSpec, CaptureStatus, Preference};
 
 use super::negotiate::negotiate_with_fallback;
 use super::{driver_bits, BackendEvent};
 use crate::studio::{InputChannels, InputRoute, RecordingError};
 
-const QUEUE_FRAMES: usize = 131_072;
+const QUEUE_SECONDS: usize = 10;
 const WRITE_FRAMES: usize = 4096;
+const IDLE: Duration = Duration::from_millis(5);
+
+pub(crate) type Finished = Result<PreparedRecording, RecordingError>;
+
+struct Shared {
+    skip: AtomicU64,
+    armed: AtomicBool,
+    finishing: AtomicBool,
+    aborted: AtomicBool,
+    written: AtomicU64,
+    failure: OnceLock<RecordingError>,
+}
 
 pub(crate) struct Capture {
     stream: Option<Box<dyn RunningStream>>,
-    input: CaptureReader,
+    status: CaptureStatus,
+    shared: Arc<Shared>,
     events: Arc<AtomicU32>,
-    writer: RecordingWav,
-    samples: Vec<f32>,
+    worker: Option<JoinHandle<()>>,
+    finished: Option<Receiver<Finished>>,
+    armed: bool,
     pub(crate) rate: u32,
-    channels: usize,
 }
 
 impl Capture {
@@ -57,11 +73,31 @@ impl Capture {
         route: &InputRoute,
         folder: &Path,
         preferred_rate: u32,
+        wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, RecordingError> {
         let (choice, spec) = input_choice(backend, route, preferred_rate)?;
         let writer = RecordingWav::create(folder, choice.rate, spec.channels())
             .map_err(RecordingError::media)?;
-        let (producer, input) = capture_queue(spec, choice.rate, QUEUE_FRAMES);
+        let capacity = choice.rate as usize * QUEUE_SECONDS;
+        let (producer, reader) = capture_queue(spec, choice.rate, capacity);
+        let status = reader.status();
+        let shared = Arc::new(Shared {
+            skip: AtomicU64::new(0),
+            armed: AtomicBool::new(false),
+            finishing: AtomicBool::new(false),
+            aborted: AtomicBool::new(false),
+            written: AtomicU64::new(0),
+            failure: OnceLock::new(),
+        });
+        let channels = usize::from(spec.channels());
+        let (send, finished) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("purloom-recording".to_owned())
+            .spawn({
+                let shared = Arc::clone(&shared);
+                move || drain(&shared, reader, writer, channels, &send, wake.as_ref())
+            })
+            .map_err(RecordingError::media)?;
         let events = Arc::new(AtomicU32::new(0));
         let pending = Arc::clone(&events);
         let on_error = Arc::new(move |event| {
@@ -69,49 +105,65 @@ impl Capture {
                 pending.fetch_or(bits, Ordering::Release);
             }
         });
-        let stream = backend
-            .open_input(&route.device_id, &choice, producer, on_error)
-            .map_err(RecordingError::input)?;
-        let channels = usize::from(spec.channels());
-        Ok(Self {
-            stream: Some(stream),
-            input,
+        let mut capture = Self {
+            stream: None,
+            status,
+            shared,
             events,
-            writer,
-            samples: Vec::with_capacity(WRITE_FRAMES * channels),
+            worker: Some(worker),
+            finished: Some(finished),
+            armed: false,
             rate: choice.rate,
-            channels,
-        })
+        };
+        capture.stream = Some(
+            backend
+                .open_input(&route.device_id, &choice, producer, on_error)
+                .map_err(RecordingError::input)?,
+        );
+        Ok(capture)
     }
 
     pub(crate) fn frames(&self) -> u64 {
-        self.writer.frames()
+        self.shared.written.load(Ordering::Acquire)
     }
 
     pub(crate) fn first_sample_ns(&self) -> Option<u64> {
-        self.input.first_sample_ns()
+        self.status.first_sample_ns()
     }
 
     pub(crate) fn last_block_ns(&self) -> u64 {
-        self.input.last_sample_block_ns()
+        self.status.last_sample_block_ns()
     }
 
     pub(crate) fn stop_at(&self, time_ns: u64) {
-        self.input.stop_at(time_ns);
+        self.status.stop_at(time_ns);
     }
 
     pub(crate) fn ended(&self) -> bool {
-        self.input.ended()
+        self.status.ended()
+    }
+
+    pub(crate) fn arm(&mut self, skip: u64) {
+        if self.armed {
+            return;
+        }
+        self.armed = true;
+        self.shared.skip.store(skip, Ordering::Release);
+        self.shared.armed.store(true, Ordering::Release);
+        self.unpark();
     }
 
     pub(crate) fn check(&self) -> Result<(), RecordingError> {
         use purloom_engine::DriverEvent;
 
-        let dropped = self.input.dropped();
+        if let Some(error) = self.shared.failure.get() {
+            return Err(error.clone());
+        }
+        let dropped = self.status.dropped();
         if dropped != 0 {
             return Err(RecordingError::DroppedFrames(dropped));
         }
-        if self.input.malformed() {
+        if self.status.malformed() {
             return Err(RecordingError::MalformedInput);
         }
         let events = self.events.load(Ordering::Acquire);
@@ -130,42 +182,132 @@ impl Capture {
         if self.stream.as_ref().is_some_and(|stream| stream.released()) {
             return Err(RecordingError::InputInterrupted(BackendEvent::Lost));
         }
-        Ok(())
-    }
-
-    pub(crate) fn drain(&mut self, skip: &mut u64) -> Result<(), RecordingError> {
-        let mut remaining = self.input.available();
-        let discard = (*skip).min(remaining as u64) as usize;
-        for _ in 0..discard {
-            self.input.pop();
-        }
-        *skip -= discard as u64;
-        remaining -= discard;
-        while remaining > 0 {
-            self.samples.clear();
-            let batch = remaining.min(WRITE_FRAMES);
-            for _ in 0..batch {
-                let Some(frame) = self.input.pop() else { break };
-                self.samples.extend_from_slice(&frame[..self.channels]);
-            }
-            self.writer
-                .write_frames(&self.samples)
-                .map_err(RecordingError::media)?;
-            remaining -= batch;
+        if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+            return Err(RecordingError::media("the recording worker stopped"));
         }
         Ok(())
     }
 
-    pub(crate) fn into_writer(mut self, skip: &mut u64) -> Result<RecordingWav, RecordingError> {
+    pub(crate) fn finish(mut self) -> Result<(Receiver<Finished>, JoinHandle<()>), RecordingError> {
         self.check()?;
         drop(self.stream.take());
         self.check()?;
-        self.drain(skip)?;
-        if self.frames() == 0 {
-            return Err(RecordingError::NoAudio);
-        }
-        Ok(self.writer)
+        self.shared.finishing.store(true, Ordering::Release);
+        self.unpark();
+        let worker = self
+            .worker
+            .take()
+            .ok_or_else(|| RecordingError::media("the recording worker stopped"))?;
+        let finished = self
+            .finished
+            .take()
+            .ok_or_else(|| RecordingError::media("the recording worker stopped"))?;
+        Ok((finished, worker))
     }
+
+    fn unpark(&self) {
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        self.shared.aborted.store(true, Ordering::Release);
+        worker.thread().unpark();
+        let _ = worker.join();
+    }
+}
+
+fn drain(
+    shared: &Shared,
+    mut reader: CaptureReader,
+    mut writer: RecordingWav,
+    channels: usize,
+    send: &SyncSender<Finished>,
+    wake: &(dyn Fn() + Send + Sync),
+) {
+    let Some(result) = drain_into(shared, &mut reader, &mut writer, channels) else {
+        return;
+    };
+    let finished = match result {
+        Ok(()) if writer.frames() == 0 => Err(RecordingError::NoAudio),
+        Ok(()) => writer.finish().map_err(RecordingError::media),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = &finished {
+        let _ = shared.failure.set(error.clone());
+    }
+    let _ = send.send(finished);
+    wake();
+}
+
+fn drain_into(
+    shared: &Shared,
+    reader: &mut CaptureReader,
+    writer: &mut RecordingWav,
+    channels: usize,
+) -> Option<Result<(), RecordingError>> {
+    let mut samples = Vec::with_capacity(WRITE_FRAMES * channels);
+    let mut skip = None;
+    loop {
+        if shared.aborted.load(Ordering::Acquire) {
+            return None;
+        }
+        let finishing = shared.finishing.load(Ordering::Acquire);
+        if skip.is_none() && shared.armed.load(Ordering::Acquire) {
+            skip = Some(shared.skip.load(Ordering::Acquire));
+        }
+        let Some(skip) = skip.as_mut() else {
+            if finishing {
+                return Some(Err(RecordingError::NoAudio));
+            }
+            thread::park_timeout(IDLE);
+            continue;
+        };
+        samples.clear();
+        let taken = refill(reader, skip, &mut samples, channels);
+        if !samples.is_empty() {
+            if let Err(error) = writer.write_frames(&samples) {
+                return Some(Err(RecordingError::media(error)));
+            }
+            shared.written.store(writer.frames(), Ordering::Release);
+        }
+        if taken == 0 {
+            if finishing {
+                if reader.dropped() != 0 {
+                    return Some(Err(RecordingError::DroppedFrames(reader.dropped())));
+                }
+                if reader.malformed() {
+                    return Some(Err(RecordingError::MalformedInput));
+                }
+                return Some(Ok(()));
+            }
+            thread::park_timeout(IDLE);
+        }
+    }
+}
+
+fn refill(
+    reader: &mut CaptureReader,
+    skip: &mut u64,
+    samples: &mut Vec<f32>,
+    channels: usize,
+) -> usize {
+    let discard = (*skip).min(reader.available() as u64) as usize;
+    for _ in 0..discard {
+        reader.pop();
+    }
+    *skip -= discard as u64;
+    for _ in 0..reader.available().min(WRITE_FRAMES) {
+        let Some(frame) = reader.pop() else { break };
+        samples.extend_from_slice(&frame[..channels]);
+    }
+    discard + samples.len() / channels
 }
 
 fn recordable_caps(mut caps: DeviceCaps) -> DeviceCaps {

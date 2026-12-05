@@ -1,16 +1,19 @@
 use std::fmt;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 
-use purloom_audio_io::PreparedRecording;
-use purloom_core::{AssetId, ClipId, Command, TempoMap, Tick, TrackId, MAX_TIME};
+use purloom_audio_io::{ImportedWav, PreparedRecording};
+use purloom_core::{
+    AssetId, ChangeSet, ClipId, Command, LoopRange, TempoMap, Tick, TrackId, MAX_TIME,
+};
 use purloom_engine::OutputAnchor;
 
 use super::{Studio, StudioEvent};
 use crate::audio::{
     recording_channels, BackendError, BackendEvent, Capture, DeviceListing, InputBackend,
 };
+use crate::editor::Applied;
 use crate::lifecycle::Generation;
 use crate::PlaybackClock;
 
@@ -296,7 +299,13 @@ impl Studio {
             Some(self.editor.play_start())
         };
         let backend = self.recorder.backend()?;
-        let capture = Capture::open(backend.as_mut(), &route, folder, clock.sample_rate)?;
+        let capture = Capture::open(
+            backend.as_mut(),
+            &route,
+            folder,
+            clock.sample_rate,
+            Arc::clone(&self.exec.wake),
+        )?;
         let status = RecordingStatus {
             phase: RecordingPhase::Starting,
             generation,
@@ -417,10 +426,10 @@ impl Studio {
                     if !ended {
                         return Ok(Job::Capture(active));
                     }
-                    let writer = active.capture.into_writer(&mut active.skip)?;
-                    take.status.frames = writer.frames();
+                    take.status.frames = active.capture.frames();
                     take.status.phase = RecordingPhase::Finalizing;
-                    finalize(writer, Arc::clone(&self.exec.wake)).map(Job::Finalize)
+                    let (receive, thread) = active.capture.finish()?;
+                    Ok(Job::Finalize(Finalizer { receive, thread }))
                 }),
             Job::Finalize(job) => match job.receive.try_recv() {
                 Ok(Ok(media)) => Ok(Job::Ready(media)),
@@ -463,11 +472,12 @@ impl Studio {
             if status.start.is_none() {
                 return Err(RecordingError::NoAudio);
             }
+            active.capture.arm(active.skip);
             return Ok(true);
         }
         active.check_progress(clock)?;
         if status.start.is_some() {
-            active.capture.drain(&mut active.skip)?;
+            active.capture.arm(active.skip);
             status.frames = active.capture.frames();
             if active.stop_at.is_none() {
                 status.phase = RecordingPhase::Recording;
@@ -504,54 +514,18 @@ impl Studio {
             .publish(&self.project)
             .map_err(RecordingError::media)?;
         let wav = published.wav();
+        let frames = u64::try_from(wav.frames).unwrap_or(0);
         let asset = AssetId(self.project.next_id());
         if self.take_lane_loop_recording && self.recording_loop_enabled() {
             if let Some(loop_range) = self.project.loop_range() {
-                let applied = self.commit(wav.add_asset());
-                if !applied.changed {
-                    return Err(RecordingError::Edit(applied.message.unwrap_or_else(|| {
-                        "the project rejected the loop take asset".to_owned()
-                    })));
-                }
-                let asset_frames = wav.frames;
-                let rate_map = self
-                    .project
-                    .tempo_map()
-                    .at_rate(status.sample_rate)
-                    .map_err(|e| RecordingError::Edit(e.to_string()))?;
-                let loop_start_frame = rate_map.frame_at(loop_range.start);
-                let mut total_ticks = (rate_map
-                    .tick_at(loop_start_frame.saturating_add(asset_frames))
-                    .0
-                    - loop_range.start.0)
-                    .max(1);
-                while total_ticks > 1
-                    && (rate_map.frame_at(Tick(loop_range.start.0 + total_ticks))
-                        - loop_start_frame)
-                        > asset_frames
-                {
-                    total_ticks -= 1;
-                }
-                let report = self
-                    .split_recording_into_take_lanes(
-                        status.track,
-                        asset,
-                        loop_range.start,
-                        loop_range.end,
-                        total_ticks,
-                    )
-                    .map_err(|e| RecordingError::Edit(e.to_string()))?;
+                let clip = self.commit_loop_take(&status, wav, asset, loop_range)?;
                 self.adopt(vec![published.keep()]);
-                let clip = report
-                    .passes
-                    .last()
-                    .map_or(ClipId(asset.0), |pass| pass.clip_id);
                 return Ok(RecordedClip {
                     clip,
                     asset,
                     start: loop_range.start,
                     sample_rate: status.sample_rate,
-                    frames: status.frames,
+                    frames,
                 });
             }
         }
@@ -577,8 +551,87 @@ impl Studio {
             asset,
             start,
             sample_rate: status.sample_rate,
-            frames: status.frames,
+            frames,
         })
+    }
+
+    fn commit_loop_take(
+        &mut self,
+        status: &RecordingStatus,
+        wav: &ImportedWav,
+        asset: AssetId,
+        loop_range: LoopRange,
+    ) -> Result<ClipId, RecordingError> {
+        self.history
+            .begin_group()
+            .map_err(|error| RecordingError::Edit(error.to_string()))?;
+        match self.place_loop_take(status, wav, asset, loop_range) {
+            Ok(clip) => {
+                self.history
+                    .end_group()
+                    .map_err(|error| RecordingError::Edit(error.to_string()))?;
+                Ok(clip)
+            }
+            Err(error) => {
+                if self.history.cancel_group(&mut self.project).is_ok() {
+                    self.settle(Applied {
+                        changed: true,
+                        changes: ChangeSet {
+                            global: true,
+                            ..ChangeSet::default()
+                        },
+                        ..Applied::default()
+                    });
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn place_loop_take(
+        &mut self,
+        status: &RecordingStatus,
+        wav: &ImportedWav,
+        asset: AssetId,
+        loop_range: LoopRange,
+    ) -> Result<ClipId, RecordingError> {
+        let applied = self.commit(wav.add_asset());
+        if !applied.changed {
+            return Err(RecordingError::Edit(applied.message.unwrap_or_else(|| {
+                "the project rejected the loop take asset".to_owned()
+            })));
+        }
+        let asset_frames = wav.frames;
+        let rate_map = self
+            .project
+            .tempo_map()
+            .at_rate(status.sample_rate)
+            .map_err(|e| RecordingError::Edit(e.to_string()))?;
+        let loop_start_frame = rate_map.frame_at(loop_range.start);
+        let mut total_ticks = (rate_map
+            .tick_at(loop_start_frame.saturating_add(asset_frames))
+            .0
+            - loop_range.start.0)
+            .max(1);
+        while total_ticks > 1
+            && (rate_map.frame_at(Tick(loop_range.start.0 + total_ticks)) - loop_start_frame)
+                > asset_frames
+        {
+            total_ticks -= 1;
+        }
+        let report = self
+            .split_recording_into_take_lanes(
+                status.track,
+                asset,
+                loop_range.start,
+                loop_range.end,
+                total_ticks,
+            )
+            .map_err(|e| RecordingError::Edit(e.to_string()))?;
+        Ok(report
+            .passes
+            .last()
+            .map_or(ClipId(asset.0), |pass| pass.clip_id))
     }
 
     fn recording_event(
@@ -671,20 +724,4 @@ impl Active {
         status.start = Some(Tick(tick));
         Ok(())
     }
-}
-
-fn finalize(
-    writer: purloom_audio_io::RecordingWav,
-    wake: Arc<dyn Fn() + Send + Sync>,
-) -> Result<Finalizer, RecordingError> {
-    let (send, receive) = mpsc::sync_channel(1);
-    let thread = thread::Builder::new()
-        .name("purloom-recording".to_owned())
-        .spawn(move || {
-            let result = writer.finish().map_err(RecordingError::media);
-            let _ = send.send(result);
-            wake();
-        })
-        .map_err(RecordingError::media)?;
-    Ok(Finalizer { receive, thread })
 }
