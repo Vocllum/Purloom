@@ -11,14 +11,14 @@ use purloom_app::studio::{
 };
 use purloom_core::{
     validate_project, Addr, ClipId, Command, DeviceId, LanePoint, ModuleKind, NewNote, ParamKey,
-    Project, Shape, Target, Tick, MAX_POINTS_PER_LANE, MAX_TIME, PPQ,
+    Project, Shape, Target, Tick, MAX_GAIN, MAX_POINTS_PER_LANE, MAX_TIME, PPQ,
 };
 use purloom_interchange::{
-    AssetIr, AudioClipIr, AutomationCurveShape, AutomationLaneIr, AutomationPointIr,
-    AutomationTargetIr, AutomationTargetKind, ChannelIr, ClipContent, ClipIr, ClipLinkId, DeviceIr,
-    InterchangeProject, LossDomain, LossItem, LossReport, LossSeverity, MissingPluginPlaceholder,
-    NoteIr, PluginFormat, PluginParamBinding, SmfImportOptions, Tick as IrTick, TimeUnit, TrackIr,
-    TrackKind as IrTrackKind,
+    export_dawproject_bytes, import_dawproject_bytes, AssetIr, AudioClipIr, AutomationCurveShape,
+    AutomationLaneIr, AutomationPointIr, AutomationTargetIr, AutomationTargetKind, ChannelIr,
+    ClipContent, ClipIr, ClipLinkId, DeviceIr, InterchangeProject, LossDomain, LossItem,
+    LossReport, LossSeverity, MissingPluginPlaceholder, NoteIr, PluginFormat, PluginParamBinding,
+    SmfImportOptions, Tick as IrTick, TimeUnit, TrackIr, TrackKind as IrTrackKind,
 };
 
 struct TempDir(PathBuf);
@@ -582,4 +582,302 @@ fn a_midi_file_with_controller_and_bend_lanes_reports_them_as_dropped() {
     assert_eq!(project.note_clips().len(), 1, "the note is kept");
     assert!(project.lanes().is_empty());
     assert!(!report.is_lossless());
+}
+
+fn kept_points(project: &Project) -> Vec<Vec<(i64, f64)>> {
+    project
+        .lanes()
+        .values()
+        .map(|lane| {
+            lane.points()
+                .iter()
+                .map(|point| (point.tick.0, point.value))
+                .collect()
+        })
+        .collect()
+}
+
+fn missing_synth() -> DeviceIr {
+    DeviceIr::MissingPlugin(MissingPluginPlaceholder::new(
+        "plug_1",
+        PluginFormat::Clap,
+        "com.example.synth",
+        "Missing Synth",
+        None,
+        None,
+        true,
+        Vec::new(),
+        None,
+        vec![PluginParamBinding {
+            id: "pm1".to_owned(),
+            name: "Cutoff".to_owned(),
+            value: Some(0.5),
+            min: Some(0.0),
+            max: Some(1.0),
+            unit: None,
+        }],
+    ))
+}
+
+#[test]
+fn an_infinite_point_is_reported_and_never_clamped_to_the_end_of_its_range() {
+    let lanes = vec![
+        lane(
+            "gain",
+            target_of(AutomationTargetKind::Volume),
+            &[(0, f64::INFINITY), (PPQ, 0.5)],
+        ),
+        lane(
+            "pan",
+            target_of(AutomationTargetKind::Pan),
+            &[(0, f64::NEG_INFINITY), (PPQ, 0.25)],
+        ),
+    ];
+    let ir = interchange_of(vec![track("t1", lanes, Vec::new(), Vec::new())]);
+
+    let (project, report) = interchange_to_project(&ir).unwrap();
+
+    let dropped = dropped_lane_items(&report);
+    assert_eq!(
+        locators(&dropped),
+        ["Track[t1].Lane[gain]", "Track[t1].Lane[pan]"],
+        "{:#?}",
+        report.items
+    );
+    assert!(
+        dropped
+            .iter()
+            .all(|item| item.reason.contains("1 point") && item.reason.contains("non-finite")),
+        "{dropped:?}"
+    );
+    assert_eq!(kept_points(&project), [vec![(PPQ, 0.5)], vec![(PPQ, 0.25)]]);
+    assert!(!report.is_lossless());
+}
+
+#[test]
+fn a_lane_of_nothing_but_infinities_is_reported_and_not_imported() {
+    let lanes = vec![lane(
+        "gain",
+        target_of(AutomationTargetKind::Volume),
+        &[(0, f64::INFINITY), (PPQ, f64::NEG_INFINITY)],
+    )];
+    let ir = interchange_of(vec![track("t1", lanes, Vec::new(), Vec::new())]);
+
+    let (project, report) = interchange_to_project(&ir).unwrap();
+
+    let dropped = dropped_lane_items(&report);
+    assert_eq!(
+        locators(&dropped),
+        ["Track[t1].Lane[gain]"],
+        "{:#?}",
+        report.items
+    );
+    assert!(dropped[0].reason.contains("2 point"), "{:?}", dropped[0]);
+    assert!(dropped[0].fallback_applied.contains("no usable point"));
+    assert!(project.lanes().is_empty());
+}
+
+#[test]
+fn nan_and_both_infinities_in_one_lane_are_counted_in_one_item() {
+    let lanes = vec![lane(
+        "gain",
+        target_of(AutomationTargetKind::Volume),
+        &[
+            (0, f64::NAN),
+            (PPQ / 4, f64::INFINITY),
+            (PPQ / 2, f64::NEG_INFINITY),
+            (PPQ, 1.0),
+        ],
+    )];
+    let ir = interchange_of(vec![track("t1", lanes, Vec::new(), Vec::new())]);
+
+    let (project, report) = interchange_to_project(&ir).unwrap();
+
+    let dropped = dropped_lane_items(&report);
+    assert_eq!(dropped.len(), 1, "{:#?}", report.items);
+    assert!(dropped[0].reason.contains("3 point"), "{:?}", dropped[0]);
+    assert_eq!(kept_points(&project), [vec![(PPQ, 1.0)]]);
+}
+
+#[test]
+fn a_finite_value_beyond_the_range_is_still_clamped_and_kept() {
+    let lanes = vec![lane(
+        "gain",
+        target_of(AutomationTargetKind::Volume),
+        &[(0, 1.0e9), (PPQ, 0.5)],
+    )];
+    let ir = interchange_of(vec![track("t1", lanes, Vec::new(), Vec::new())]);
+
+    let (project, report) = interchange_to_project(&ir).unwrap();
+
+    assert_eq!(
+        kept_points(&project),
+        [vec![(0, f64::from(MAX_GAIN)), (PPQ, 0.5)]]
+    );
+    assert!(
+        report
+            .items
+            .iter()
+            .all(|item| !item.reason.contains("non-finite")),
+        "{:#?}",
+        report.items
+    );
+}
+
+#[test]
+fn a_lane_without_points_is_not_reported_whatever_its_target() {
+    let lanes = vec![
+        lane(
+            "cc7_empty",
+            AutomationTargetIr {
+                cc: Some(7),
+                channel: Some(0),
+                ..target_of(AutomationTargetKind::ControlChange)
+            },
+            &[],
+        ),
+        lane("orphan_empty", AutomationTargetIr::parameter("nope"), &[]),
+        lane(
+            "anon_empty",
+            target_of(AutomationTargetKind::Parameter),
+            &[],
+        ),
+        lane("mute_empty", target_of(AutomationTargetKind::Mute), &[]),
+        lane(
+            "bend",
+            target_of(AutomationTargetKind::ChannelPitchBend),
+            &[(0, 0.5)],
+        ),
+    ];
+    let ir = interchange_of(vec![track("t1", lanes, Vec::new(), Vec::new())]);
+
+    let (_project, report) = interchange_to_project(&ir).unwrap();
+
+    assert_eq!(
+        locators(&dropped_lane_items(&report)),
+        ["Track[t1].Lane[bend]"],
+        "{:#?}",
+        report.items
+    );
+}
+
+#[test]
+fn a_lane_without_points_on_a_target_the_project_carries_adds_nothing() {
+    let lanes = vec![
+        lane("gain_empty", target_of(AutomationTargetKind::Volume), &[]),
+        lane("pan_empty", target_of(AutomationTargetKind::Pan), &[]),
+    ];
+    let ir = interchange_of(vec![track("t1", lanes, Vec::new(), Vec::new())]);
+
+    let (project, report) = interchange_to_project(&ir).unwrap();
+
+    assert!(project.lanes().is_empty());
+    assert!(report.items.is_empty(), "{:#?}", report.items);
+    assert!(report.is_lossless());
+}
+
+#[test]
+fn an_empty_points_element_in_a_dawproject_file_is_not_reported_as_a_lost_lane() {
+    let lanes = vec![lane("cutoff", AutomationTargetIr::parameter("pm1"), &[])];
+    let ir = interchange_of(vec![track("t1", lanes, Vec::new(), vec![missing_synth()])]);
+    let (bytes, _export_report) = export_dawproject_bytes(&ir).unwrap();
+    let (parsed, _parse_report) = import_dawproject_bytes(&bytes).unwrap();
+    let parsed_lanes: Vec<&AutomationLaneIr> = parsed
+        .tracks
+        .iter()
+        .flat_map(|track| track.automation_lanes.iter())
+        .collect();
+    assert_eq!(
+        parsed_lanes.len(),
+        1,
+        "the parser keeps a Points element without points as a lane"
+    );
+    assert!(parsed_lanes[0].points.is_empty());
+
+    let (project, report) = interchange_to_project(&parsed).unwrap();
+
+    assert!(
+        dropped_lane_items(&report).is_empty(),
+        "{:#?}",
+        report.items
+    );
+    assert!(project.lanes().is_empty());
+}
+
+fn import_with_one_audio_asset(clips: Vec<ClipIr>, label: &str) -> (Project, LossReport) {
+    let dir = TempDir::new(label);
+    let mut ir = interchange_of(vec![track("t1", Vec::new(), clips, Vec::new())]);
+    ir.assets.push(AssetIr::new(
+        "a1",
+        "audio/loop.wav",
+        "loop.wav",
+        None,
+        encode_wav(&vec![0.25_f32; 4_800 * 2], 48_000),
+    ));
+    let (project, _statuses, report) = interchange_to_project_in_folder(&ir, &dir.0).unwrap();
+    (project, report)
+}
+
+#[test]
+fn note_clips_after_an_audio_clip_still_link_to_the_first_note_clip() {
+    let clips = vec![
+        note_clip("n1", 0, PPQ, Some(7)),
+        audio_clip("ac", PPQ * 4, 7),
+        note_clip("n2", PPQ * 8, PPQ, Some(7)),
+    ];
+
+    let (project, report) = import_with_one_audio_asset(clips, "mixed-link");
+
+    assert_eq!(project.note_clips().len(), 2);
+    assert_eq!(project.clips().len(), 1);
+    assert_eq!(
+        project.clip_links().len(),
+        2,
+        "the two note clips share one link: {:#?}",
+        report.items
+    );
+    assert_eq!(report.items.len(), 1, "{:#?}", report.items);
+    let item = &report.items[0];
+    assert_eq!(item.severity, LossSeverity::Degraded);
+    assert_eq!(item.domain, LossDomain::Asset);
+    assert_eq!(item.source_locator, "Clip[ac].Link");
+    assert!(item.reason.contains("not restored"), "{item:?}");
+}
+
+#[test]
+fn a_link_across_the_two_clip_kinds_is_reported_for_the_clips_that_cannot_join_it() {
+    let (project, report) = import_with_one_audio_asset(
+        vec![
+            note_clip("nc", 0, PPQ, Some(7)),
+            audio_clip("ac", PPQ * 4, 7),
+        ],
+        "notes-first",
+    );
+    assert_eq!(
+        locators(&report.items.iter().collect::<Vec<_>>()),
+        ["Clip[ac].Link"],
+        "{:#?}",
+        report.items
+    );
+    assert!(project.clip_links().is_empty());
+
+    let (project, report) = import_with_one_audio_asset(
+        vec![
+            audio_clip("ac", 0, 7),
+            note_clip("n1", PPQ * 4, PPQ, Some(7)),
+            note_clip("n2", PPQ * 8, PPQ, Some(7)),
+        ],
+        "audio-first",
+    );
+    assert_eq!(
+        locators(&report.items.iter().collect::<Vec<_>>()),
+        ["Clip[n1].Link", "Clip[n2].Link"],
+        "{:#?}",
+        report.items
+    );
+    assert!(report
+        .items
+        .iter()
+        .all(|item| item.severity == LossSeverity::Degraded && item.domain == LossDomain::Note));
+    assert!(project.clip_links().is_empty());
 }
