@@ -20,6 +20,7 @@ use purloom_engine::{
 use super::backend::{driver_bits, Backend, BackendError, EventSink, RunningStream};
 use super::banks::{Accepted, Banks, Built, MixUpdates};
 use super::negotiate::{caps_equal, negotiate_with_fallback};
+use super::panic_text::{rebuild_notice, stderr_line, swallowed_notice};
 use super::recovery::{AttemptOutcome, PanicOutcome, RecoveryMachine, RecoveryPolicy};
 use super::selector::DeviceSelector;
 use super::telemetry::CallbackTelemetry;
@@ -181,19 +182,10 @@ struct PanicSeen {
     cause: Option<FaultCause>,
     fresh: bool,
     location: Option<PanicLocation>,
+    message: String,
 }
 
 const SWALLOWED_NOTICE_NS: u64 = 10_000_000_000;
-
-fn place(location: &Option<PanicLocation>) -> String {
-    match location {
-        Some(place) => {
-            let name = place.file.rsplit(['/', '\\']).next().unwrap_or(&place.file);
-            format!("（{name}:{}）", place.line)
-        }
-        None => String::new(),
-    }
-}
 
 enum ProbeOrNegotiateError {
     Fatal(BackendError),
@@ -1106,6 +1098,11 @@ impl Session {
                     } else {
                         None
                     },
+                    message: if fresh {
+                        host.telemetry.panic_message()
+                    } else {
+                        String::new()
+                    },
                 };
                 (
                     report, released, denied, max_cb, dl_delta, late_delta, panics,
@@ -1117,6 +1114,9 @@ impl Session {
             .fold_engine_metrics(max_cb, dl, late, self.clock.now_ns());
         if denied {
             self.note("the driver refused real-time priority to the audio thread".to_owned());
+        }
+        if panics.fresh {
+            eprintln!("{}", stderr_line(panics.location.as_ref(), &panics.message));
         }
         if report.faulted {
             if panics.cause == Some(FaultCause::Panic) {
@@ -1158,10 +1158,7 @@ impl Session {
                 self.rejected_caps = None;
                 self.last_attempted_choice = None;
                 let seconds = self.recovery.pump_panic_window_ns() / 1_000_000_000;
-                self.note(format!(
-                    "音频回调出错{}，正在重建音频输出，第 {used} 次，{seconds} 秒内最多 {budget} 次",
-                    place(location)
-                ));
+                self.note(rebuild_notice(location.as_ref(), used, budget, seconds));
             }
             PanicOutcome::Exhausted { .. } | PanicOutcome::NoReopens => {
                 self.note("the audio callback failed and stays silent".to_owned());
@@ -1183,10 +1180,7 @@ impl Session {
             }
         }
         self.swallowed_notice = Some((key.0, key.1, now));
-        self.note(format!(
-            "音频处理里有一个节点出错，调度器接住了，输出没有中断{}",
-            place(location)
-        ));
+        self.note(swallowed_notice(location.as_ref()));
     }
 
     fn lost(&mut self) {

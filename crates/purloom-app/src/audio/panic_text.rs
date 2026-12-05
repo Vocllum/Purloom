@@ -1,3 +1,54 @@
+use purloom_engine::PanicLocation;
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn place(location: Option<&PanicLocation>) -> String {
+    location.map_or_else(String::new, |at| {
+        format!("（{}:{}）", file_name(&at.file), at.line)
+    })
+}
+
+/// The notice for a panic that faulted the pump and is being rebuilt: the file name and the line, never the message.
+pub(crate) fn rebuild_notice(
+    location: Option<&PanicLocation>,
+    used: u32,
+    budget: u32,
+    window_seconds: u64,
+) -> String {
+    format!(
+        "音频回调出错{}，正在重建音频输出，第 {used} 次，{window_seconds} 秒内最多 {budget} 次",
+        place(location)
+    )
+}
+
+/// The notice for a panic that the scheduler caught on the audio thread: the pump lives on.
+pub(crate) fn swallowed_notice(location: Option<&PanicLocation>) -> String {
+    format!(
+        "音频处理里有一个节点出错，调度器接住了，输出没有中断{}",
+        place(location)
+    )
+}
+
+/// The one line for the standard error: the whole recorded path, the line and the message.
+pub(crate) fn stderr_line(location: Option<&PanicLocation>, message: &str) -> String {
+    let at = location.map_or_else(
+        || "an unknown place".to_owned(),
+        |at| format!("{}:{}", at.file, at.line),
+    );
+    let message: String = message
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let message = message.trim();
+    if message.is_empty() {
+        format!("purloom: audio callback panicked at {at}")
+    } else {
+        format!("purloom: audio callback panicked at {at}: {message}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use purloom_engine::PanicLocation;
