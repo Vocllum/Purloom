@@ -138,7 +138,7 @@ fn has_track(studio: &Studio, name: &str) -> bool {
 fn failures(ctrl: &V2Controller) -> usize {
     ctrl.notices()
         .iter()
-        .filter(|text| text.contains("recovery checkpoint failed"))
+        .filter(|text| text.contains("恢复检查点失败"))
         .count()
 }
 
@@ -261,6 +261,7 @@ fn a_dirty_journal_is_offered_when_a_project_is_opened() {
     );
     let prompt = &app.vm().crash_recovery;
     assert_eq!(prompt.revision, 7);
+    assert_eq!(prompt.timestamp_label, "刚刚");
     assert_eq!(prompt.corrupted_reason, None);
     assert!(
         prompt.project_path.contains("crashed"),
@@ -281,6 +282,24 @@ fn a_dirty_journal_is_offered_at_startup() {
         "starting on a project with a dirty journal did not offer recovery"
     );
     assert_eq!(app.vm().crash_recovery.revision, 7);
+}
+
+#[test]
+fn a_damaged_checkpoint_is_reported_in_chinese_and_not_offered() {
+    let dir = TempDir::new("damaged");
+    let folder = folder_with_dirty_journal(&dir, "damaged");
+    let checkpoint = recovery_dir_for(&folder).join("checkpoint-rev-7.purloom");
+    fs::write(&checkpoint, b"{\"truncated\"").unwrap();
+    let mut app = V2HeadlessApp::open_folder(&folder, Services::headless()).unwrap();
+
+    assert!(
+        app_until(&mut app, |app| {
+            app.notices().iter().any(|text| text.contains("无法使用"))
+        }),
+        "a damaged checkpoint was not reported in Chinese: {:?}",
+        app.notices()
+    );
+    assert!(!app.vm().crash_recovery.open);
 }
 
 #[test]
