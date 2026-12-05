@@ -50,6 +50,11 @@ pub struct CaptureInput {
 
 pub struct CaptureReader {
     frames: Consumer<[f32; 2]>,
+    status: CaptureStatus,
+}
+
+#[derive(Clone)]
+pub struct CaptureStatus {
     status: Arc<Status>,
 }
 
@@ -76,7 +81,7 @@ pub fn capture_queue(
         },
         CaptureReader {
             frames: consumer,
-            status,
+            status: CaptureStatus { status },
         },
     )
 }
@@ -130,7 +135,7 @@ impl CaptureInput {
     }
 }
 
-impl CaptureReader {
+impl CaptureStatus {
     pub fn first_sample_ns(&self) -> Option<u64> {
         let time = self.status.first_ns.load(Ordering::Acquire);
         (time != u64::MAX).then_some(time)
@@ -154,6 +159,36 @@ impl CaptureReader {
 
     pub fn malformed(&self) -> bool {
         self.status.malformed.load(Ordering::Acquire)
+    }
+}
+
+impl CaptureReader {
+    pub fn status(&self) -> CaptureStatus {
+        self.status.clone()
+    }
+
+    pub fn first_sample_ns(&self) -> Option<u64> {
+        self.status.first_sample_ns()
+    }
+
+    pub fn last_sample_block_ns(&self) -> u64 {
+        self.status.last_sample_block_ns()
+    }
+
+    pub fn stop_at(&self, time_ns: u64) {
+        self.status.stop_at(time_ns);
+    }
+
+    pub fn ended(&self) -> bool {
+        self.status.ended()
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.status.dropped()
+    }
+
+    pub fn malformed(&self) -> bool {
+        self.status.malformed()
     }
 
     pub fn available(&self) -> usize {
