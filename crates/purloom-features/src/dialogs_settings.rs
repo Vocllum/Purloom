@@ -4476,21 +4476,21 @@ mod tests {
             corrupted_reason: None,
         };
         let texts = crash_recovery_texts(&prompt);
-        assert_eq!(texts.title, "要恢复未保存的会话吗？");
-        assert_eq!(texts.project, "项目：Midnight  ·  修订 42");
+        assert_eq!(texts.title, "要恢复未保存的更改吗？");
+        assert_eq!(texts.project, "工程：Midnight  ·  修订 42");
         assert_eq!(
             texts.detail,
-            "快照：checkpoint-rev-42.purloom（3 分钟前），已通过 BLAKE3 校验"
+            "检查点：checkpoint-rev-42.purloom（3 分钟前），已通过 BLAKE3 校验"
         );
-        assert_eq!(texts.discard, "丢弃恢复");
-        assert_eq!(texts.recover, "恢复上次会话");
+        assert_eq!(texts.discard, "丢弃更改");
+        assert_eq!(texts.recover, "恢复更改");
 
         let damaged = CrashRecoveryPromptVm {
             corrupted_reason: Some("BLAKE3 mismatch".to_owned()),
             ..prompt
         };
         let texts = crash_recovery_texts(&damaged);
-        assert_eq!(texts.title, "崩溃恢复日志已损坏");
+        assert_eq!(texts.title, "崩溃恢复检查点已损坏");
         assert_eq!(texts.detail, "完整性校验失败：BLAKE3 mismatch");
     }
 
