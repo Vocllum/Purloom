@@ -1046,7 +1046,7 @@ impl BarSelection {
     }
 }
 
-pub fn select_for_selection_bar(app: &mut SilentE2eApp, selection: BarSelection) {
+pub fn pin_consolidate(app: &mut SilentE2eApp) {
     let consolidate_pinned = app
         .workbench()
         .workspace
@@ -1058,6 +1058,10 @@ pub fn select_for_selection_bar(app: &mut SilentE2eApp, selection: BarSelection)
             .workspace
             .update(WorkspaceMsg::TogglePinnedAction("consolidate".to_owned()));
     }
+}
+
+pub fn select_for_selection_bar(app: &mut SilentE2eApp, selection: BarSelection) {
+    pin_consolidate(app);
     app.workbench_mut().arranger_range = None;
     let first_clip = |app: &SilentE2eApp, kind: ClipKindVm| {
         app.vm()
@@ -1088,7 +1092,7 @@ pub fn select_for_selection_bar(app: &mut SilentE2eApp, selection: BarSelection)
     app.tick();
 }
 
-fn painted_label_masks(cmds: &[GfxCommand], rect: Rect, scale: f32) -> Vec<(u32, u32)> {
+pub fn painted_label_masks(cmds: &[GfxCommand], rect: Rect, scale: f32) -> Vec<(u32, u32)> {
     let zone = rect.inflate(2.0);
     let mut masks: Vec<(i32, u32, u32)> = cmds
         .iter()
@@ -1105,15 +1109,19 @@ fn painted_label_masks(cmds: &[GfxCommand], rect: Rect, scale: f32) -> Vec<(u32,
     masks.into_iter().map(|(_, w, h)| (w, h)).collect()
 }
 
-fn selection_bar_cut_off_labels(app: &SilentE2eApp) -> Vec<String> {
+pub fn selection_bar_layout(app: &SilentE2eApp) -> Option<selection_bar::SelectionBarLayout> {
     let r = app.shell_regions();
     let arr_l = arranger::layout_arranger(r.center, app.vm());
-    let Some(bar) = selection_bar::layout_selection_bar_with_pins(
+    selection_bar::layout_selection_bar_with_pins(
         &arr_l,
         app.vm(),
         app.workbench().arranger_range,
         Some(&app.workbench().workspace.pinned_actions),
-    ) else {
+    )
+}
+
+fn selection_bar_cut_off_labels(app: &SilentE2eApp) -> Vec<String> {
+    let Some(bar) = selection_bar_layout(app) else {
         return vec!["no selection bar".to_owned()];
     };
     let theme = app.workbench().workspace.theme;
