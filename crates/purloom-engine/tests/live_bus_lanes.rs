@@ -4,7 +4,7 @@ mod live_lane_common;
 mod live_table_common;
 
 use compile_common::{channel, Synthetic};
-use instrument_common::{add_lane, bits, lane_oracle};
+use instrument_common::{add_lane, bits, ideal_bus, lane_oracle};
 use live_lane_common::{
     frames, lane_of, lane_points, swap_bus_lane, swap_param, table, Frames, Ticks, AT, CUTS,
     FRAMES, GAIN, GAIN_NEW, PAN, PAN_NEW, RATE,
@@ -42,25 +42,36 @@ fn stage(from: usize, gain: Option<&Ticks>, pan: Option<&Ticks>) -> Stage {
 
 const MANUAL: [f32; 2] = [0.8, -0.25];
 
-fn multipliers(stages: &[Stage], frame: usize) -> [f32; 2] {
+const TOLERANCE: f64 = 5e-6;
+
+fn multipliers(stages: &[Stage], frame: usize, end: usize) -> [f64; 2] {
     let (_, gain, pan) = stages.iter().rev().find(|s| s.0 <= frame).unwrap();
-    let end = (frame as i64 / 32 + 1) * 32;
     let value = |lane: &Option<Frames>, manual: f32| {
         lane.as_ref()
-            .map_or(manual, |lane| lane_oracle(lane, end) as f32)
+            .map_or(manual, |lane| lane_oracle(lane, end as i64) as f32)
     };
     let (gain, pan) = (value(gain, MANUAL[0]), value(pan, MANUAL[1]));
-    bus_target(f64::from(gain), f64::from(pan), true)
+    bus_target(f64::from(gain), f64::from(pan), true).map(f64::from)
+}
+
+fn model(stages: &[Stage], frames: usize) -> Vec<[f64; 2]> {
+    let swaps: Vec<usize> = stages
+        .iter()
+        .map(|stage| stage.0)
+        .filter(|&from| from > 0)
+        .collect();
+    ideal_bus(frames, &swaps, |frame, end| multipliers(stages, frame, end))
 }
 
 fn assert_bus_multipliers(out: &[f32], stages: &[Stage], label: &str) {
+    let wanted = model(stages, out.len() / 2);
     for side in 0..2 {
         for (frame, &sample) in channel(out, side).iter().enumerate() {
-            let wanted = multipliers(stages, frame)[side];
-            assert_eq!(
-                sample.to_bits(),
-                wanted.to_bits(),
-                "{label} side {side} frame {frame}"
+            let miss = (f64::from(sample) - wanted[frame][side]).abs();
+            assert!(
+                miss <= TOLERANCE,
+                "{label} side {side} frame {frame}: {sample} against {}",
+                wanted[frame][side]
             );
         }
     }
@@ -283,11 +294,12 @@ fn a_bus_that_keeps_one_lane_stays_in_lane_mode_and_ignores_set_bus_target() {
         ];
         let run = play_at(RATE, plan, cut, FRAMES, acts, &[]);
         assert_bus_multipliers(&run.out[..(AT + 128) * 2], &stages, "before the target");
+        let wanted = model(&stages, run.out.len() / 2);
         for side in 0..2 {
             let heard = channel(&run.out, side);
             for (frame, &sample) in heard.iter().enumerate().skip(settled) {
-                let wanted = multipliers(&stages, frame)[side];
-                assert_eq!(sample.to_bits(), wanted.to_bits(), "{side} {frame}");
+                let miss = (f64::from(sample) - wanted[frame][side]).abs();
+                assert!(miss <= TOLERANCE, "{side} {frame}");
             }
         }
         assert_eq!(run.stats.stale_bus_swaps, 0);
@@ -388,13 +400,15 @@ fn a_lane_swapped_into_one_of_two_buses_leaves_the_other_bus_alone() {
     let (synth, other, _) = duo(&GAIN, &GAIN);
     let (first, second) = (synth.track.0, other.0);
     let (old, new) = (frames(&GAIN, RATE), frames(&GAIN_NEW, RATE));
-    let left = |frame: usize, lanes: [&Frames; 2]| -> f32 {
-        let end = (frame as i64 / 32 + 1) * 32;
-        let heard = |lane: &Frames, pan: f32| {
-            let gain = lane_oracle(lane, end) as f32;
-            bus_target(f64::from(gain), f64::from(pan), true)[0]
-        };
-        heard(lanes[0], -0.25) + heard(lanes[1], 0.5)
+    let series = |before: &Frames, after: &Frames, pan: f32| -> Vec<f64> {
+        ideal_bus(FRAMES, &[AT], |frame, end| {
+            let lane = if frame < AT { before } else { after };
+            let gain = lane_oracle(lane, end as i64) as f32;
+            bus_target(f64::from(gain), f64::from(pan), true).map(f64::from)
+        })
+        .iter()
+        .map(|multiplier| multiplier[0])
+        .collect()
     };
     for target in [first, second] {
         for cut in CUTS {
@@ -402,14 +416,14 @@ fn a_lane_swapped_into_one_of_two_buses_leaves_the_other_bus_alone() {
             let act = swap_bus_lane(target, LaneSlot::Gain, Some(table(&GAIN_NEW, RATE)));
             let run = play_at(RATE, plan, cut, FRAMES, vec![(AT, act)], &[]);
             assert_eq!(run.stats.stale_bus_swaps, 0);
+            let (one, two) = if target == first {
+                (series(&old, &new, -0.25), series(&old, &old, 0.5))
+            } else {
+                (series(&old, &old, -0.25), series(&old, &new, 0.5))
+            };
             for (frame, &sample) in channel(&run.out, 0).iter().enumerate() {
-                let lanes = match (frame < AT, target == first) {
-                    (true, _) => [&old, &old],
-                    (false, true) => [&new, &old],
-                    (false, false) => [&old, &new],
-                };
-                let wanted = left(frame, lanes);
-                assert_eq!(sample.to_bits(), wanted.to_bits(), "{target} {frame}");
+                let miss = (f64::from(sample) - (one[frame] + two[frame])).abs();
+                assert!(miss <= 2.0 * TOLERANCE, "{target} {frame}: {miss:e}");
             }
         }
     }

@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use compile_common::{constant_stereo, Studio, BUDGET};
 use export_common::decode;
-use instrument_common::{add_lane, frame_of, lane_oracle, lane_point, param, set_tempo};
+use instrument_common::{add_lane, frame_of, lane_oracle, lane_point, param, ramp_step, set_tempo};
 use purloom_audio_io::{encode_wav, Dither, OutputFormat, SampleFormat, WavSpec};
 use purloom_core::Target;
 use purloom_engine::{
@@ -193,22 +193,35 @@ fn read_back_bits(format: OutputFormat, bits: [u32; 2]) -> [u32; 2] {
     bits.map(|bits| read_back(format, f32::from_bits(bits)).to_bits())
 }
 
-fn multiplier(gain: f32, pan: f32) -> [u32; 2] {
-    bus_target(f64::from(gain), f64::from(pan), true).map(f32::to_bits)
+fn multipliers(gain: f32, pan: f32) -> [f32; 2] {
+    bus_target(f64::from(gain), f64::from(pan), true)
 }
 
-fn lane_value(lanes: &Lanes, slot: Slot, frame: usize) -> Option<f32> {
-    let period_end = (frame as i64 / PERIOD + 1) * PERIOD;
+fn multiplier(gain: f32, pan: f32) -> [u32; 2] {
+    multipliers(gain, pan).map(f32::to_bits)
+}
+
+fn lane_value(lanes: &Lanes, slot: Slot, end: i64) -> Option<f32> {
     let (_, points) = lanes.iter().find(|(candidate, _)| *candidate == slot)?;
-    Some(lane_oracle(points, period_end) as f32)
+    Some(lane_oracle(points, end) as f32)
 }
 
 fn bus_bits(lanes: &Lanes, frame: usize, replaced: Option<(Slot, f32)>) -> [u32; 2] {
-    let value = |slot: Slot, manual: f32| match replaced {
-        Some((target, held)) if target == slot => held,
-        _ => lane_value(lanes, slot, frame).unwrap_or(manual),
+    let target = |end: i64| {
+        let value = |slot: Slot, manual: f32| match replaced {
+            Some((target, held)) if target == slot => held,
+            _ => lane_value(lanes, slot, end).unwrap_or(manual),
+        };
+        multipliers(value(Slot::Gain, MANUAL_GAIN), value(Slot::Pan, MANUAL_PAN))
     };
-    multiplier(value(Slot::Gain, MANUAL_GAIN), value(Slot::Pan, MANUAL_PAN))
+    let period = frame as i64 / PERIOD;
+    let now = target((period + 1) * PERIOD);
+    if period == 0 {
+        return now.map(f32::to_bits);
+    }
+    let before = target(period * PERIOD);
+    let position = frame % PERIOD as usize;
+    [0, 1].map(|side| ramp_step(before[side], now[side], position, PERIOD as usize).to_bits())
 }
 
 fn oracle(lanes: &Lanes, frame: usize) -> [u32; 2] {
@@ -397,7 +410,7 @@ fn a_gain_or_pan_lane_under_a_tempo_map_is_heard_frame_for_frame() {
 }
 
 #[test]
-fn under_a_tempo_map_each_hold_steps_in_the_period_before_its_next_point_and_is_flat_until_then() {
+fn under_a_tempo_map_each_hold_rises_in_the_period_before_its_next_point_and_is_flat_until_then() {
     for rate in RATES {
         for (slot, values) in TEMPO_VALUES {
             let scene = tempo_scene(rate, slot, values);
@@ -420,7 +433,7 @@ fn under_a_tempo_map_each_hold_steps_in_the_period_before_its_next_point_and_is_
                 let flat_from = if index == 0 {
                     GUARD
                 } else {
-                    first_reader(from)
+                    first_reader(from) + PERIOD as usize
                 };
                 for frame in flat_from..step {
                     assert_eq!(heard.at(frame), held, "{label} frame {frame}");
@@ -465,7 +478,7 @@ fn a_gain_lane_and_a_pan_lane_on_one_track_are_heard_frame_for_frame_in_every_ho
 }
 
 #[test]
-fn each_hold_lane_of_one_track_steps_in_its_own_period_whatever_the_other_lane_does() {
+fn each_hold_lane_of_one_track_rises_in_its_own_period_whatever_the_other_lane_does() {
     for rate in RATES {
         for (gain_holds, pan_holds) in DUAL_HOLDS {
             let scene = dual_scene(rate, gain_holds, pan_holds);
@@ -500,7 +513,7 @@ fn each_hold_lane_of_one_track_steps_in_its_own_period_whatever_the_other_lane_d
 }
 
 #[test]
-fn two_hold_lanes_on_one_track_change_the_multiplier_once_each_at_their_own_steps() {
+fn two_hold_lanes_on_one_track_change_the_multiplier_once_each_in_their_own_periods() {
     for rate in RATES {
         let scene = dual_scene(rate, true, true);
         let heard = export(&scene);
@@ -526,11 +539,22 @@ fn two_hold_lanes_on_one_track_change_the_multiplier_once_each_at_their_own_step
         };
         assert_eq!(BTreeSet::from([before, middle, after]).len(), 3);
         let (first, second) = (step_gain.min(step_pan), step_gain.max(step_pan));
+        let period = PERIOD as usize;
+        let rise = |from: [u32; 2], to: [u32; 2], frame: usize| -> [u32; 2] {
+            [0, 1].map(|side| {
+                let (from, to) = (f32::from_bits(from[side]), f32::from_bits(to[side]));
+                ramp_step(from, to, frame % period, period).to_bits()
+            })
+        };
         for frame in scene.audible() {
             let expected = if frame < first {
                 before
+            } else if frame < first + period {
+                rise(before, middle, frame)
             } else if frame < second {
                 middle
+            } else if frame < second + period {
+                rise(middle, after, frame)
             } else {
                 after
             };
@@ -594,7 +618,7 @@ fn a_device_parameter_lane_holds_each_hold_point_bit_for_bit_until_the_period_be
             let start = if index == 0 {
                 GUARD
             } else {
-                first_reader(from)
+                first_reader(from) + PERIOD as usize
             };
             let step = first_reader(next);
             assert!(
@@ -625,18 +649,22 @@ fn turning_the_first_hold_of_a_device_lane_into_linear_changes_only_the_frames_b
         assert_clean(&format!("{rate} hold"), &held);
         assert_clean(&format!("{rate} linear"), &ramped);
         let frame_points = device_frames(rate, &device_staircase(true));
-        let differing = period_start(frame_points[0].0)..first_reader(frame_points[1].0);
+        let flat = period_start(frame_points[0].0)..first_reader(frame_points[1].0);
+        let differing = flat.start..flat.end + PERIOD as usize;
         assert_eq!(held.samples.len(), ramped.samples.len(), "{rate}");
         for frame in 0..held.samples.len() / 2 {
             if !differing.contains(&frame) {
                 assert_eq!(held.at(frame), ramped.at(frame), "{rate} frame {frame}");
             }
         }
-        let values = |heard: &Heard| -> BTreeSet<[u32; 2]> {
-            differing.clone().map(|frame| heard.at(frame)).collect()
+        let values = |heard: &Heard, frames: &Range<usize>| -> BTreeSet<[u32; 2]> {
+            frames.clone().map(|frame| heard.at(frame)).collect()
         };
-        assert_eq!(values(&held).len(), 1, "{rate} hold in {differing:?}");
-        assert!(values(&ramped).len() >= 2, "{rate} linear in {differing:?}");
+        assert_eq!(values(&held, &flat).len(), 1, "{rate} hold in {flat:?}");
+        assert!(
+            values(&ramped, &differing).len() >= 2,
+            "{rate} linear in {differing:?}"
+        );
     }
 }
 
@@ -661,7 +689,7 @@ fn the_last_point_of_a_device_lane_is_held_after_it_whatever_its_shape() {
         );
         for frame in 0..held.samples.len() / 2 {
             assert_eq!(held.at(frame), ramped.at(frame), "{rate} frame {frame}");
-            if frame >= step && frame < held.samples.len() / 2 - GUARD {
+            if frame >= step + PERIOD as usize && frame < held.samples.len() / 2 - GUARD {
                 assert_eq!(held.at(frame), reference.at(frame), "{rate} frame {frame}");
             }
         }
@@ -716,8 +744,8 @@ fn short_hold_sweep(slot: Slot) {
         match multiple {
             Some(m) => assert_eq!(
                 frames_heard,
-                ((m - PERIOD) as usize..m as usize).collect::<Vec<_>>(),
-                "{label} frames {from}..{next} hold ends at {m}"
+                vec![(m - 1) as usize],
+                "{label} frames {from}..{next} the ramp reaches the hold at {m}"
             ),
             None => assert!(
                 frames_heard.is_empty(),

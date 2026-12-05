@@ -4,7 +4,7 @@ mod instrument_common;
 use std::sync::{Mutex, MutexGuard};
 
 use compile_common::samples;
-use instrument_common::{add_lane, frame_of, lane_oracle, lane_point};
+use instrument_common::{add_lane, frame_of, lane_oracle, lane_point, ramp_step};
 use purloom_core::{Command, Target};
 use purloom_engine::{Diagnostic, DiagnosticKind, Subject};
 
@@ -36,7 +36,7 @@ fn lane_output(synth: &mut compile_common::Synthetic, block: usize) -> Vec<f32> 
 }
 
 #[test]
-fn gain_and_pan_lanes_set_the_bus_multipliers_once_per_period() {
+fn gain_and_pan_lanes_ramp_the_bus_multipliers_over_each_period() {
     let _serial = serial();
     let gain_ticks = [
         (0, 0.2, false),
@@ -76,8 +76,7 @@ fn gain_and_pan_lanes_set_the_bus_multipliers_once_per_period() {
             let (gain_points, pan_points) =
                 (frames_of(&gain_ticks, rate), frames_of(&pan_ticks, rate));
             let reference = lane_output(&mut synth, 512);
-            for (frame, heard) in reference.iter().enumerate() {
-                let end = (frame as i64 / 32 + 1) * 32;
+            let target = |end: i64| {
                 let at = |points: &[(i64, f64, bool)], base: f32| {
                     if points.is_empty() {
                         base
@@ -87,7 +86,16 @@ fn gain_and_pan_lanes_set_the_bus_multipliers_once_per_period() {
                 };
                 let g = if gain { at(&gain_points, 0.8) } else { 0.8 };
                 let p = if pan { at(&pan_points, -0.25) } else { -0.25 };
-                let wanted = purloom_engine::bus_target(f64::from(g), f64::from(p), true)[0];
+                purloom_engine::bus_target(f64::from(g), f64::from(p), true)[0]
+            };
+            for (frame, heard) in reference.iter().enumerate() {
+                let period = frame as i64 / 32;
+                let wanted = if period == 0 {
+                    target(32)
+                } else {
+                    let (before, now) = (target(period * 32), target((period + 1) * 32));
+                    ramp_step(before, now, frame % 32, 32)
+                };
                 assert_eq!(
                     heard.to_bits(),
                     wanted.to_bits(),
@@ -213,7 +221,8 @@ fn a_swap_ramp_continues_toward_the_moving_lane_target() {
             if left > 0 {
                 step = (target - multiplier) / f64::from(left);
             } else {
-                multiplier = target;
+                step = (target - multiplier) / 32.0;
+                left = 32;
             }
         }
         if left > 0 {

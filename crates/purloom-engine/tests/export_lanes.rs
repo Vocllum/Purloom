@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use compile_common::{constant_stereo, Studio, BUDGET};
 use export_common::{decode, float_settings};
-use instrument_common::{add_lane, frame_of, lane_oracle, lane_point};
+use instrument_common::{add_lane, frame_of, lane_oracle, lane_point, ramp_step};
 use purloom_core::{Target, Tick, TrackId};
 use purloom_engine::{
     bus_target, export_project, ExportRange, ExportRate, ExportSettings, ModuleRegistry,
@@ -76,17 +76,28 @@ fn target(axis: Axis, track: TrackId) -> Target {
     }
 }
 
-fn multiplier(axis: Axis, value: f32) -> [u32; 2] {
+fn multipliers(axis: Axis, value: f32) -> [f32; 2] {
     let (gain, pan) = match axis {
         Axis::Gain => (value, MANUAL_PAN),
         Axis::Pan => (MANUAL_GAIN, value),
     };
-    bus_target(f64::from(gain), f64::from(pan), true).map(f32::to_bits)
+    bus_target(f64::from(gain), f64::from(pan), true)
+}
+
+fn multiplier(axis: Axis, value: f32) -> [u32; 2] {
+    multipliers(axis, value).map(f32::to_bits)
 }
 
 fn oracle(axis: Axis, frame_points: &[Point], frame: usize) -> [u32; 2] {
-    let period_end = (frame as i64 / PERIOD + 1) * PERIOD;
-    multiplier(axis, lane_oracle(frame_points, period_end) as f32)
+    let target = |end: i64| multipliers(axis, lane_oracle(frame_points, end) as f32);
+    let period = frame as i64 / PERIOD;
+    let now = target((period + 1) * PERIOD);
+    if period == 0 {
+        return now.map(f32::to_bits);
+    }
+    let before = target(period * PERIOD);
+    let position = frame % PERIOD as usize;
+    [0, 1].map(|side| ramp_step(before[side], now[side], position, PERIOD as usize).to_bits())
 }
 
 fn first_reader(point_frame: i64) -> usize {
@@ -155,7 +166,7 @@ fn an_exported_gain_or_pan_lane_is_heard_frame_for_frame_with_hold_steps_and_lin
 }
 
 #[test]
-fn a_hold_point_steps_at_the_first_period_that_reads_the_next_point_and_is_flat_until_then() {
+fn a_hold_point_rises_over_the_first_period_that_reads_the_next_point_and_is_flat_until_then() {
     for rate in RATES {
         for axis in AXES {
             let points = staircase(axis);
@@ -182,13 +193,20 @@ fn a_hold_point_steps_at_the_first_period_that_reads_the_next_point_and_is_flat_
                 let flat_from = if index == 0 {
                     GUARD
                 } else {
-                    first_reader(from)
+                    first_reader(from) + PERIOD as usize
                 };
                 for frame in flat_from..step {
                     assert_eq!(
                         heard(&samples, frame),
                         held,
                         "{rate} {axis:?} frame {frame}"
+                    );
+                }
+                for frame in step..step + PERIOD as usize {
+                    assert_eq!(
+                        heard(&samples, frame),
+                        oracle(axis, &frame_points, frame),
+                        "{rate} {axis:?} rising frame {frame}"
                     );
                 }
             }
@@ -208,7 +226,8 @@ fn turning_the_first_hold_into_linear_changes_only_the_frames_between_its_period
             let held = whole(rate, axis, &hold_points);
             let ramped = whole(rate, axis, &linear_points);
             let first = on_frames(&hold_points, rate);
-            let differing = (PERIOD * (first[0].0 / PERIOD)) as usize..first_reader(first[1].0);
+            let flat = (PERIOD * (first[0].0 / PERIOD)) as usize..first_reader(first[1].0);
+            let differing = flat.start..flat.end + PERIOD as usize;
             for frame in audible(rate) {
                 assert_eq!(
                     heard(&ramped, frame),
@@ -223,14 +242,14 @@ fn turning_the_first_hold_into_linear_changes_only_the_frames_between_its_period
                     );
                 }
             }
-            let values = |samples: &[f32]| -> BTreeSet<[u32; 2]> {
-                differing
-                    .clone()
-                    .map(|frame| heard(samples, frame))
-                    .collect()
+            let values = |samples: &[f32], frames: &Range<usize>| -> BTreeSet<[u32; 2]> {
+                frames.clone().map(|frame| heard(samples, frame)).collect()
             };
-            assert_eq!(values(&held).len(), 1, "{rate} {axis:?} hold");
-            assert!(values(&ramped).len() >= 2, "{rate} {axis:?} linear");
+            assert_eq!(values(&held, &flat).len(), 1, "{rate} {axis:?} hold");
+            assert!(
+                values(&ramped, &differing).len() >= 2,
+                "{rate} {axis:?} linear"
+            );
         }
     }
 }
@@ -264,7 +283,7 @@ fn the_last_point_value_is_held_after_it_whatever_its_shape() {
                     oracle(axis, &frame_points, frame),
                     "{rate} {axis:?} frame {frame}"
                 );
-                if frame >= step {
+                if frame >= step + PERIOD as usize {
                     assert_eq!(heard(&held, frame), end, "{rate} {axis:?} frame {frame}");
                 }
             }

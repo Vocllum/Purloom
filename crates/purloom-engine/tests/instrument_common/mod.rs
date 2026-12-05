@@ -457,3 +457,41 @@ pub fn lane_oracle(points: &[(i64, f64, bool)], frame: i64) -> f64 {
         Some(_) => v0,
     }
 }
+
+pub fn ramp_step(before: f32, target: f32, position: usize, length: usize) -> f32 {
+    if position + 1 >= length {
+        return target;
+    }
+    let step = (target - before) / length as f32;
+    (0..=position).fold(before, |value, _| value + step)
+}
+
+pub fn ideal_bus(
+    frames: usize,
+    swaps: &[usize],
+    target_at: impl Fn(usize, usize) -> [f64; 2],
+) -> Vec<[f64; 2]> {
+    let mut out = Vec::with_capacity(frames);
+    let mut value = [0.0_f64; 2];
+    let (mut goal, mut start) = ([0.0_f64; 2], [0.0_f64; 2]);
+    let (mut from, mut until) = (0_usize, 0_usize);
+    for frame in 0..frames {
+        if frame % 32 == 0 || swaps.contains(&frame) {
+            let end = (frame / 32 + 1) * 32;
+            let target = target_at(frame, end);
+            if frame == 0 {
+                goal = target;
+            } else if target != goal {
+                (goal, start, from, until) = (target, value, frame, end);
+            }
+        }
+        if frame < until {
+            let along = (frame + 1 - from) as f64 / (until - from) as f64;
+            value = [0, 1].map(|side| start[side] + (goal[side] - start[side]) * along);
+        } else {
+            value = goal;
+        }
+        out.push(value);
+    }
+    out
+}
