@@ -553,6 +553,10 @@ impl V2Workbench {
         self.toast.as_ref()
     }
 
+    pub fn focused_widget(&self) -> Option<WidgetId> {
+        self.input.focus()
+    }
+
     pub fn hit_stack(&self) -> &HitStack {
         &self.hits
     }
