@@ -1,0 +1,829 @@
+use std::collections::BTreeMap;
+
+use purloom_features::{arranger, selection_bar, sidebar, topbar, TrackKindVm, V2Action};
+use purloom_gfx::Point;
+use purloom_ui_core::{Key, Modifiers, WidgetId};
+
+use crate::harness::{click_arrange_actions_tile, selection_bar_layout, SilentE2eApp};
+use crate::multi_clip::{
+    assert_one_undo_restores, clip_ids, kick_clips_in_time_order,
+    multi_select_first_three_kick_clips, range_select_first_three_kick_clips, sorted,
+    KickSelection,
+};
+
+const MENU_SPLIT: usize = 0;
+const MENU_DELETE: usize = 4;
+
+#[derive(Clone, Copy, Debug)]
+enum Pick {
+    Range,
+    Multi,
+}
+
+const PICKS: [Pick; 2] = [Pick::Range, Pick::Multi];
+
+fn select_three(app: &mut SilentE2eApp, pick: Pick) -> KickSelection {
+    let selection = match pick {
+        Pick::Range => range_select_first_three_kick_clips(app),
+        Pick::Multi => multi_select_first_three_kick_clips(app),
+    };
+    app.click_widget(arranger::ID_TOOL_PTR);
+    selection
+}
+
+fn clip_widget(id: u64) -> WidgetId {
+    arranger::ID_CLIP_BASE.child(id)
+}
+
+fn alt() -> Modifiers {
+    Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    }
+}
+
+fn clip_starts(app: &SilentE2eApp) -> BTreeMap<u64, f64> {
+    app.vm()
+        .clips
+        .iter()
+        .map(|c| (c.id, c.start_tick))
+        .collect()
+}
+
+fn overlapping_clip_pair(app: &SilentE2eApp) -> (u64, u64, f64) {
+    let clips: Vec<(u64, u64, f64, f64)> = app
+        .vm()
+        .clips
+        .iter()
+        .map(|c| {
+            (
+                c.id,
+                c.track_id,
+                c.start_tick,
+                c.start_tick + c.length_ticks,
+            )
+        })
+        .collect();
+    let mut widest: Option<(u64, u64, f64, f64)> = None;
+    for a in &clips {
+        for b in &clips {
+            if a.1 != b.1 && a.0 < b.0 {
+                let lo = a.2.max(b.2);
+                let hi = a.3.min(b.3);
+                if hi - lo > widest.map_or(16.0, |w| w.3 - w.2)
+                    && app.hit_rect(clip_widget(a.0)).is_some()
+                    && app.hit_rect(clip_widget(b.0)).is_some()
+                {
+                    widest = Some((a.0, b.0, lo, hi));
+                }
+            }
+        }
+    }
+    let (a, b, lo, hi) =
+        widest.expect("two clips on different tracks overlap in time and are both on screen");
+    (a, b, (lo + hi) * 0.5)
+}
+
+fn clip_extent(app: &SilentE2eApp, id: u64) -> (f64, f64) {
+    app.vm()
+        .clips
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| (c.start_tick, c.length_ticks))
+        .unwrap_or_else(|| panic!("clip {id} is gone"))
+}
+
+fn select_both(app: &mut SilentE2eApp, a: u64, b: u64) {
+    {
+        let vm = &mut app.workbench_mut().vm;
+        vm.selected_clip_id = a;
+        vm.selected_clip_ids = vec![a, b];
+        vm.refresh_multi_select_summary();
+    }
+    app.tick();
+}
+
+#[test]
+fn the_context_menu_helpers_open_the_menu_of_the_clip_that_was_clicked() {
+    let mut app = SilentE2eApp::new();
+    let target = kick_clips_in_time_order(&app)[1].0;
+
+    app.right_click_widget(clip_widget(target));
+
+    assert_eq!(app.vm().effective_selected_clip_ids(), vec![target]);
+    assert_eq!(
+        app.context_menu_item_points().len(),
+        5,
+        "Split, Consolidate, Freeze Track, Color and Delete"
+    );
+}
+
+#[test]
+fn right_click_on_a_selected_clip_keeps_the_whole_selection() {
+    for pick in PICKS {
+        let mut app = SilentE2eApp::new();
+        let selection = select_three(&mut app, pick);
+        assert_eq!(
+            sorted(app.vm().effective_selected_clip_ids()),
+            sorted(selection.selected.clone()),
+            "{pick:?}: three clips are selected before the right click"
+        );
+        let edits = app.studio().edits();
+        let range = app.workbench().arranger_range;
+
+        app.right_click_widget(clip_widget(selection.selected[1]));
+
+        assert_eq!(
+            sorted(app.vm().effective_selected_clip_ids()),
+            sorted(selection.selected.clone()),
+            "{pick:?}: the selection survives the right click"
+        );
+        assert_eq!(
+            app.workbench().arranger_range,
+            range,
+            "{pick:?}: so does the range highlight"
+        );
+        assert_eq!(
+            app.studio().edits(),
+            edits,
+            "{pick:?}: a right click is not an edit"
+        );
+    }
+}
+
+#[test]
+fn right_click_delete_removes_every_selected_clip_in_one_undo() {
+    for pick in PICKS {
+        let mut app = SilentE2eApp::new();
+        let selection = select_three(&mut app, pick);
+        let before = clip_ids(&app);
+
+        app.right_click_widget(clip_widget(selection.selected[1]));
+        app.click_context_menu_item(MENU_DELETE);
+
+        let after = clip_ids(&app);
+        assert_eq!(
+            after.len(),
+            before.len() - 3,
+            "{pick:?}: Delete removes the three selected clips"
+        );
+        for id in &selection.selected {
+            assert!(!after.contains(id), "{pick:?}: clip {id} is gone");
+        }
+        assert!(after.contains(&selection.untouched));
+        assert_one_undo_restores(&mut app, &before);
+    }
+}
+
+#[test]
+fn right_click_split_cuts_every_selected_clip_under_the_playhead() {
+    let mut app = SilentE2eApp::new();
+    let (a, b, at) = overlapping_clip_pair(&app);
+    select_both(&mut app, a, b);
+    app.dispatch(&[V2Action::SetPlayheadTick(at)]);
+    let before = clip_ids(&app);
+
+    app.right_click_widget(clip_widget(a));
+    app.click_context_menu_item(MENU_SPLIT);
+
+    assert_eq!(
+        clip_ids(&app).len(),
+        before.len() + 2,
+        "both selected clips under the playhead are cut"
+    );
+    assert_one_undo_restores(&mut app, &before);
+}
+
+#[test]
+fn right_click_on_a_clip_outside_the_selection_selects_only_that_clip() {
+    for pick in PICKS {
+        let mut app = SilentE2eApp::new();
+        let selection = select_three(&mut app, pick);
+
+        app.right_click_widget(clip_widget(selection.untouched));
+
+        assert_eq!(
+            app.vm().effective_selected_clip_ids(),
+            vec![selection.untouched],
+            "{pick:?}"
+        );
+    }
+
+    let mut app = SilentE2eApp::new();
+    let selection = select_three(&mut app, Pick::Range);
+    app.click_widget(arranger::ID_DEL_CLIP);
+    app.tick();
+    app.right_click_widget(clip_widget(selection.untouched));
+    assert_eq!(
+        app.vm().effective_selected_clip_ids(),
+        vec![selection.untouched],
+        "after a batch was deleted"
+    );
+}
+
+#[test]
+fn right_click_outside_the_selection_ends_the_range_highlight() {
+    let mut app = SilentE2eApp::new();
+    let selection = select_three(&mut app, Pick::Range);
+
+    app.right_click_widget(clip_widget(selection.untouched));
+
+    assert_eq!(
+        app.vm().effective_selected_clip_ids(),
+        vec![selection.untouched]
+    );
+    assert!(
+        app.workbench().arranger_range.is_none(),
+        "the range highlight ends with the selection it showed"
+    );
+    let bar = selection_bar_layout(&app).expect("the bar of the one clip");
+    assert!(
+        !matches!(bar.context_badge, "区间" | "多选"),
+        "the bar is the one of a single clip, not '{}'",
+        bar.context_badge
+    );
+}
+
+#[test]
+fn right_click_delete_outside_the_selection_removes_only_that_clip() {
+    for pick in PICKS {
+        let mut app = SilentE2eApp::new();
+        let selection = select_three(&mut app, pick);
+        let before = clip_ids(&app);
+
+        app.right_click_widget(clip_widget(selection.untouched));
+        app.click_context_menu_item(MENU_DELETE);
+
+        let after = clip_ids(&app);
+        assert_eq!(after.len(), before.len() - 1, "{pick:?}");
+        assert!(!after.contains(&selection.untouched), "{pick:?}");
+        for id in &selection.selected {
+            assert!(after.contains(id), "{pick:?}: clip {id} stays");
+        }
+        assert_one_undo_restores(&mut app, &before);
+    }
+}
+
+#[test]
+fn alt_dragging_a_selected_clip_copies_the_whole_selection_in_one_undo() {
+    let mut app = SilentE2eApp::new();
+    let selection = select_three(&mut app, Pick::Range);
+    let before = clip_ids(&app);
+    let starts_before = clip_starts(&app);
+    let from = app.require_hit(clip_widget(selection.selected[1])).center();
+    let to = Point::new(from.x + 30.0, from.y);
+
+    app.drag_from_to(from, to, alt());
+
+    let after = clip_ids(&app);
+    assert_eq!(
+        after.len(),
+        before.len() + 3,
+        "Alt-dragging one selected clip copies all three"
+    );
+    let starts_after = clip_starts(&app);
+    for id in &before {
+        assert_eq!(starts_after[id], starts_before[id], "original {id} stays");
+    }
+    let mut originals: Vec<(f64, u64)> = selection
+        .selected
+        .iter()
+        .map(|id| (starts_before[id], *id))
+        .collect();
+    originals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut copies: Vec<(f64, u64)> = after
+        .difference(&before)
+        .map(|id| (starts_after[id], *id))
+        .collect();
+    copies.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let offsets: Vec<f64> = originals
+        .iter()
+        .zip(&copies)
+        .map(|(o, c)| c.0 - o.0)
+        .collect();
+    assert!(
+        offsets.iter().all(|d| (d - offsets[0]).abs() < 1.0),
+        "every copy sits the same distance from its original: {offsets:?}"
+    );
+    assert_eq!(
+        sorted(app.vm().effective_selected_clip_ids()),
+        sorted(copies.iter().map(|c| c.1).collect()),
+        "the copies are the selection afterwards"
+    );
+    assert!(app.workbench().arranger_range.is_none());
+    assert_one_undo_restores(&mut app, &before);
+}
+
+#[test]
+fn alt_dragging_a_clip_outside_the_selection_copies_only_that_clip() {
+    for pick in PICKS {
+        let mut app = SilentE2eApp::new();
+        let selection = select_three(&mut app, pick);
+        let before = clip_ids(&app);
+        let from = app.require_hit(clip_widget(selection.untouched)).center();
+
+        app.drag_from_to(from, Point::new(from.x + 30.0, from.y), alt());
+
+        let after = clip_ids(&app);
+        assert_eq!(after.len(), before.len() + 1, "{pick:?}");
+        let copies: Vec<u64> = after.difference(&before).copied().collect();
+        assert_eq!(
+            sorted(app.vm().effective_selected_clip_ids()),
+            copies,
+            "{pick:?}: the copy is selected"
+        );
+        assert_one_undo_restores(&mut app, &before);
+    }
+}
+
+#[test]
+fn escape_cancels_an_alt_drag_without_changing_anything() {
+    let mut app = SilentE2eApp::new();
+    let selection = select_three(&mut app, Pick::Multi);
+    let before = clip_ids(&app);
+    let edits = app.studio().edits();
+    let from = app.require_hit(clip_widget(selection.selected[1])).center();
+    let to = Point::new(from.x + 30.0, from.y);
+
+    app.drag_hold_from_to(from, to, alt());
+    app.press_key(Key::Escape, Modifiers::default());
+    app.pointer_up(to);
+
+    assert_eq!(clip_ids(&app), before, "no clip was copied");
+    assert_eq!(
+        sorted(app.vm().effective_selected_clip_ids()),
+        sorted(selection.selected.clone()),
+        "the selection is unchanged"
+    );
+    assert_eq!(app.studio().edits(), edits, "nothing was committed");
+}
+
+#[test]
+fn after_deleting_the_selection_nothing_is_selected() {
+    let mut app = SilentE2eApp::new();
+    let _ = select_three(&mut app, Pick::Range);
+    let track = app.vm().selected_track_id;
+
+    app.click_widget(arranger::ID_DEL_CLIP);
+
+    for when in ["right after the click", "after one more frame"] {
+        assert_eq!(app.vm().selected_clip_id, 0, "{when}: no primary clip");
+        assert!(
+            app.vm().effective_selected_clip_ids().is_empty(),
+            "{when}: no selected clips"
+        );
+        let editor = app.studio().editor().selection();
+        assert!(
+            editor.clips.is_empty() && editor.note_clips.is_empty(),
+            "{when}: the editor selects nothing"
+        );
+        assert!(
+            app.workbench().arranger_range.is_none(),
+            "{when}: no range highlight"
+        );
+        assert!(
+            selection_bar_layout(&app).is_none(),
+            "{when}: the selection bar is gone"
+        );
+        assert_eq!(app.vm().selected_track_id, track, "{when}: same track");
+        app.tick();
+    }
+}
+
+#[test]
+fn pressing_delete_again_removes_nothing() {
+    let mut app = SilentE2eApp::new();
+    let _ = select_three(&mut app, Pick::Range);
+    let before = clip_ids(&app);
+    let tracks = app.vm().tracks.len();
+    app.click_widget(arranger::ID_DEL_CLIP);
+    app.tick();
+    let after_first = clip_ids(&app);
+    assert_eq!(after_first.len(), before.len() - 3);
+
+    app.press_key(Key::Delete, Modifiers::default());
+
+    assert_eq!(
+        clip_ids(&app),
+        after_first,
+        "the second Delete removes no clip"
+    );
+    assert_eq!(app.vm().tracks.len(), tracks, "and no track");
+    app.click_widget(topbar::ID_UNDO);
+    assert_eq!(
+        clip_ids(&app),
+        before,
+        "one Undo brings back the three clips the first Delete removed"
+    );
+}
+
+#[test]
+fn duplicating_a_range_selection_ends_the_range_highlight() {
+    for via_menu in [false, true] {
+        let mut app = SilentE2eApp::new();
+        let _ = select_three(&mut app, Pick::Range);
+        let before = clip_ids(&app);
+
+        if via_menu {
+            click_arrange_actions_tile(&mut app, "duplicate");
+        } else {
+            app.click_widget(arranger::ID_DUP);
+        }
+        app.tick();
+
+        let copies: Vec<u64> = clip_ids(&app).difference(&before).copied().collect();
+        let at = if via_menu {
+            "Actions menu"
+        } else {
+            "bar button"
+        };
+        assert_eq!(copies.len(), 3, "{at}");
+        assert_eq!(
+            sorted(app.vm().effective_selected_clip_ids()),
+            copies,
+            "{at}: the copies are the selection"
+        );
+        assert!(
+            app.workbench().arranger_range.is_none(),
+            "{at}: the range highlight ends"
+        );
+        let bar = selection_bar_layout(&app).expect("a selection bar");
+        assert_eq!(bar.context_badge, "多选", "{at}");
+        assert!(
+            bar.buttons.iter().any(|b| b.id == arranger::ID_DUP),
+            "{at}: the copy key is there"
+        );
+        assert!(
+            !bar.buttons
+                .iter()
+                .any(|b| b.id == selection_bar::ID_SELBAR_LOOP_RANGE),
+            "{at}: the loop key of the range bar is gone"
+        );
+    }
+}
+
+#[test]
+fn splitting_two_selected_clips_on_two_tracks_is_one_undo() {
+    let mut app = SilentE2eApp::new();
+    let (a, b, at) = overlapping_clip_pair(&app);
+    select_both(&mut app, a, b);
+    app.dispatch(&[V2Action::SetPlayheadTick(at)]);
+    let before = clip_ids(&app);
+
+    app.click_widget(arranger::ID_SPLIT);
+
+    assert_eq!(clip_ids(&app).len(), before.len() + 2);
+    assert_one_undo_restores(&mut app, &before);
+}
+
+#[test]
+fn the_slice_gesture_cuts_only_the_clip_it_crosses() {
+    let mut app = SilentE2eApp::new();
+    let (a, b, at) = overlapping_clip_pair(&app);
+    select_both(&mut app, a, b);
+    app.click_widget(arranger::ID_TOOL_SLICE);
+    let before = clip_ids(&app);
+    let b_before = clip_extent(&app, b);
+    let layout = arranger::layout_arranger(app.shell_regions().center, app.vm());
+    let y = app.require_hit(clip_widget(a)).center().y;
+    let x = layout.viewport.tick_to_x(at);
+
+    assert_eq!(
+        sorted(app.vm().effective_selected_clip_ids()),
+        sorted(vec![a, b])
+    );
+    app.drag_from_to(
+        Point::new(x, y),
+        Point::new(x + 12.0, y),
+        Modifiers::default(),
+    );
+
+    let cut = app.vm().playhead_tick;
+    assert!(
+        cut > b_before.0 + 1.0 && cut < b_before.0 + b_before.1 - 1.0,
+        "the cut at {cut} is also inside the other clip's extent {b_before:?}"
+    );
+
+    assert_eq!(
+        clip_ids(&app).len(),
+        before.len() + 1,
+        "only the clip the gesture crosses is cut"
+    );
+    assert_eq!(
+        clip_extent(&app, b),
+        b_before,
+        "the other selected clip is untouched"
+    );
+    assert_one_undo_restores(&mut app, &before);
+}
+
+#[test]
+fn opening_a_project_selects_the_first_clip_of_the_selected_track() {
+    let app = SilentE2eApp::new();
+    let track = app.vm().selected_track_id;
+    let first = app
+        .vm()
+        .clips
+        .iter()
+        .find(|c| c.track_id == track)
+        .map_or(0, |c| c.id);
+    assert_ne!(track, 0, "a track is selected");
+    assert_eq!(app.vm().selected_clip_id, first);
+}
+
+#[test]
+fn delete_with_a_track_header_selected_still_removes_the_track() {
+    let mut app = SilentE2eApp::new();
+    let track = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Kick Audio")
+        .expect("Kick Audio track")
+        .id;
+    app.click_widget(arranger::ID_TRACK_BASE.child(track));
+    let tracks = app.vm().tracks.len();
+
+    app.press_key(Key::Delete, Modifiers::default());
+
+    assert_eq!(app.vm().tracks.len(), tracks - 1, "the track is removed");
+    app.click_widget(topbar::ID_UNDO);
+    assert_eq!(app.vm().tracks.len(), tracks, "one Undo brings it back");
+}
+
+#[test]
+fn delete_with_a_new_empty_track_selected_removes_that_track() {
+    let mut app = SilentE2eApp::new();
+    app.dispatch(&[V2Action::AddTrack {
+        kind: TrackKindVm::Midi,
+        name: Some("Empty".to_owned()),
+    }]);
+    let tracks = app.vm().tracks.len();
+    assert_eq!(app.vm().selected_clip_id, 0, "the new track has no clip");
+
+    app.press_key(Key::Delete, Modifiers::default());
+
+    assert_eq!(
+        app.vm().tracks.len(),
+        tracks - 1,
+        "the new track is removed"
+    );
+}
+
+#[test]
+fn delete_with_a_new_empty_track_selected_after_a_clip_delete_removes_that_track() {
+    let mut app = SilentE2eApp::new();
+    let _ = select_three(&mut app, Pick::Range);
+    app.click_widget(arranger::ID_DEL_CLIP);
+    app.dispatch(&[V2Action::AddTrack {
+        kind: TrackKindVm::Midi,
+        name: Some("Empty".to_owned()),
+    }]);
+    let tracks = app.vm().tracks.len();
+    assert_eq!(app.vm().selected_clip_id, 0, "the new track has no clip");
+
+    app.press_key(Key::Delete, Modifiers::default());
+
+    assert_eq!(
+        app.vm().tracks.len(),
+        tracks - 1,
+        "the new track is removed even though clips were deleted before"
+    );
+}
+
+#[test]
+fn delete_with_an_empty_track_picked_in_the_project_list_removes_it_after_a_clip_delete() {
+    let mut app = SilentE2eApp::new();
+    app.dispatch(&[V2Action::AddTrack {
+        kind: TrackKindVm::Midi,
+        name: Some("Empty".to_owned()),
+    }]);
+    let empty = app.vm().selected_track_id;
+    let _ = select_three(&mut app, Pick::Range);
+    app.click_widget(arranger::ID_DEL_CLIP);
+    app.click_widget(sidebar::ID_TAB_PROJECT);
+    app.click_widget(sidebar::ID_PROJ_TRACK_BASE.child(empty));
+    assert_eq!(
+        app.vm().selected_track_id,
+        empty,
+        "the project list picked the empty track"
+    );
+    assert_eq!(app.vm().selected_clip_id, 0, "the empty track has no clip");
+    let tracks = app.vm().tracks.len();
+
+    app.press_key(Key::Delete, Modifiers::default());
+
+    assert_eq!(
+        app.vm().tracks.len(),
+        tracks - 1,
+        "the picked track is removed even though clips were deleted before"
+    );
+}
+
+const MENU_CONSOLIDATE: usize = 1;
+
+fn tracks_and_clips(app: &SilentE2eApp) -> (usize, usize) {
+    (app.vm().tracks.len(), clip_ids(app).len())
+}
+
+fn track_named(app: &SilentE2eApp, name: &str) -> u64 {
+    app.vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| panic!("track {name}"))
+        .id
+}
+
+fn clips_of(app: &SilentE2eApp, track: u64) -> Vec<u64> {
+    let mut clips: Vec<(u64, f64)> = app
+        .vm()
+        .clips
+        .iter()
+        .filter(|c| c.track_id == track)
+        .map(|c| (c.id, c.start_tick))
+        .collect();
+    clips.sort_by(|a, b| a.1.total_cmp(&b.1));
+    clips.into_iter().map(|c| c.0).collect()
+}
+
+#[test]
+fn delete_right_after_undoing_an_added_track_removes_nothing() {
+    let mut app = SilentE2eApp::new();
+    let before = tracks_and_clips(&app);
+    app.dispatch(&[V2Action::AddTrack {
+        kind: TrackKindVm::Midi,
+        name: Some("Empty".to_owned()),
+    }]);
+    app.click_widget(topbar::ID_UNDO);
+    assert_eq!(
+        tracks_and_clips(&app),
+        before,
+        "Undo takes the added track away again"
+    );
+
+    app.press_key(Key::Delete, Modifiers::default());
+
+    assert_eq!(
+        tracks_and_clips(&app),
+        before,
+        "the track Undo left selected was nobody's pick, so Delete leaves every track and clip alone"
+    );
+}
+
+#[test]
+fn delete_after_deleting_a_track_removes_no_second_track() {
+    let mut app = SilentE2eApp::new();
+    let kick = track_named(&app, "Kick Audio");
+    app.click_widget(arranger::ID_TRACK_BASE.child(kick));
+    let before = tracks_and_clips(&app);
+
+    app.press_key(Key::Delete, Modifiers::default());
+    let after_first = tracks_and_clips(&app);
+    assert_eq!(after_first.0, before.0 - 1, "the picked track is removed");
+
+    for press in 2..=3 {
+        app.press_key(Key::Delete, Modifiers::default());
+        assert_eq!(
+            tracks_and_clips(&app),
+            after_first,
+            "Delete press {press} removes nothing: the track the selection moved to was not picked"
+        );
+    }
+    app.click_widget(topbar::ID_UNDO);
+    assert_eq!(
+        tracks_and_clips(&app),
+        before,
+        "one Undo brings the picked track back"
+    );
+}
+
+#[test]
+fn after_deleting_one_clip_pressing_delete_again_removes_nothing() {
+    let mut app = SilentE2eApp::new();
+    let second = kick_clips_in_time_order(&app)[1].0;
+    app.click_widget(clip_widget(second));
+    let before = tracks_and_clips(&app);
+
+    app.click_widget(arranger::ID_DEL_CLIP);
+    let after_first = tracks_and_clips(&app);
+    assert_eq!(
+        after_first,
+        (before.0, before.1 - 1),
+        "the bar button removes the one selected clip"
+    );
+
+    app.press_key(Key::Delete, Modifiers::default());
+
+    assert_eq!(
+        tracks_and_clips(&app),
+        after_first,
+        "the second Delete removes no clip and no track"
+    );
+}
+
+#[test]
+fn after_the_delete_key_removed_the_selection_pressing_delete_again_removes_nothing() {
+    let mut app = SilentE2eApp::new();
+    let _ = select_three(&mut app, Pick::Multi);
+    let before = tracks_and_clips(&app);
+
+    app.press_key(Key::Delete, Modifiers::default());
+    let after_first = tracks_and_clips(&app);
+    assert_eq!(
+        after_first,
+        (before.0, before.1 - 3),
+        "the key removes the three selected clips"
+    );
+
+    app.press_key(Key::Delete, Modifiers::default());
+
+    assert_eq!(
+        tracks_and_clips(&app),
+        after_first,
+        "the second Delete removes no clip and no track"
+    );
+}
+
+#[test]
+fn after_the_menu_delete_pressing_delete_again_removes_nothing() {
+    let mut app = SilentE2eApp::new();
+    let selection = select_three(&mut app, Pick::Range);
+    let before = tracks_and_clips(&app);
+
+    app.right_click_widget(clip_widget(selection.selected[1]));
+    app.click_context_menu_item(MENU_DELETE);
+    let after_first = tracks_and_clips(&app);
+    assert_eq!(
+        after_first,
+        (before.0, before.1 - 3),
+        "the menu removes the three selected clips"
+    );
+
+    app.press_key(Key::Delete, Modifiers::default());
+
+    assert_eq!(
+        tracks_and_clips(&app),
+        after_first,
+        "the second Delete removes no clip and no track"
+    );
+}
+
+#[test]
+fn right_click_consolidate_merges_the_selected_clips_and_not_what_the_editor_still_holds() {
+    let mut app = SilentE2eApp::new();
+    let keys = clips_of(&app, track_named(&app, "Keys"));
+    assert_eq!(keys.len(), 2, "the starter project has two Keys clips");
+    let drums = clips_of(&app, track_named(&app, "Drums"))[0];
+    app.click_widget(clip_widget(drums));
+    select_both(&mut app, keys[0], keys[1]);
+    let before = clip_ids(&app);
+
+    app.right_click_widget(clip_widget(keys[1]));
+    app.click_context_menu_item(MENU_CONSOLIDATE);
+
+    let after = clip_ids(&app);
+    assert_eq!(
+        after.len(),
+        before.len() - 1,
+        "the two Keys clips become one"
+    );
+    assert!(
+        !after.contains(&keys[0]) && !after.contains(&keys[1]),
+        "both Keys clips are merged away"
+    );
+    assert!(
+        after.contains(&drums),
+        "the clip the editor still held is not merged in"
+    );
+    app.click_widget(topbar::ID_UNDO);
+    assert_eq!(clip_ids(&app), before, "one Undo restores both Keys clips");
+}
+
+#[test]
+fn right_click_on_a_selected_clip_leaves_the_selected_track_alone() {
+    let mut app = SilentE2eApp::new();
+    let keys_track = track_named(&app, "Keys");
+    let keys = clips_of(&app, keys_track);
+    let bass = clips_of(&app, track_named(&app, "Bass"))[0];
+    app.click_widget(clip_widget(keys[0]));
+    select_both(&mut app, keys[0], bass);
+    assert_eq!(
+        app.vm().selected_track_id,
+        keys_track,
+        "the user was working on the Keys track"
+    );
+
+    app.right_click_widget(clip_widget(bass));
+
+    assert_eq!(
+        app.vm().selected_track_id,
+        keys_track,
+        "the inspector and the device dock stay on the track the user was working on"
+    );
+    assert_eq!(
+        sorted(app.vm().effective_selected_clip_ids()),
+        sorted(vec![keys[0], bass]),
+        "the selection is unchanged"
+    );
+}

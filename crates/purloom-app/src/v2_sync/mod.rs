@@ -450,6 +450,16 @@ fn reconcile_selection(
         }
     }
 
+    let first_clip_of_track = |next: &StudioViewModel| {
+        if gen_changed || prev.selected_clip_id != 0 {
+            next.clips
+                .iter()
+                .find(|c| c.track_id == next.selected_track_id)
+                .map_or(0, |c| c.id)
+        } else {
+            0
+        }
+    };
     if !gen_changed
         && prev.selected_clip_id != 0
         && next.clips.iter().any(|c| c.id == prev.selected_clip_id)
@@ -466,18 +476,10 @@ fn reconcile_selection(
         if next.clips.iter().any(|c| c.id == cid.0) {
             next.selected_clip_id = cid.0;
         } else {
-            next.selected_clip_id = next
-                .clips
-                .iter()
-                .find(|c| c.track_id == next.selected_track_id)
-                .map_or(0, |c| c.id);
+            next.selected_clip_id = first_clip_of_track(next);
         }
     } else {
-        next.selected_clip_id = next
-            .clips
-            .iter()
-            .find(|c| c.track_id == next.selected_track_id)
-            .map_or(0, |c| c.id);
+        next.selected_clip_id = first_clip_of_track(next);
     }
 
     if !gen_changed {

@@ -1035,7 +1035,7 @@ impl V2Workbench {
                             actions.push(V2Action::SetPlayheadTick(s.cur_sel_lo));
                         }
                     } else if duplicate {
-                        actions.push(V2Action::SelectClip(clip_id));
+                        actions.push(V2Action::SelectClipForCommand(clip_id));
                         actions.push(V2Action::DuplicateSelectedClip);
                     } else {
                         emit_clip_zone_action(
@@ -1047,7 +1047,7 @@ impl V2Workbench {
                         );
                     }
                 } else if duplicate {
-                    actions.push(V2Action::SelectClip(clip_id));
+                    actions.push(V2Action::SelectClipForCommand(clip_id));
                     actions.push(V2Action::DuplicateSelectedClip);
                 } else {
                     self.drag = Some(drag);
@@ -2418,7 +2418,7 @@ mod tests {
             .iter()
             .any(|a| matches!(a, V2Action::SetPlayheadTick(_))));
 
-        // 5. Alt+Drag clip duplicate emits SelectClip + DuplicateSelectedClip without moving source.
+        // 5. Alt+Drag clip duplicate emits SelectClipForCommand + DuplicateSelectedClip without moving source.
         let out_dup = wb.frame(
             1440,
             900,
@@ -2434,7 +2434,9 @@ mod tests {
             ),
         );
         assert!((wb.vm.clips[0].start_tick - start_before_sel).abs() < 1e-6);
-        assert!(out_dup.actions.contains(&V2Action::SelectClip(cid)));
+        assert!(out_dup
+            .actions
+            .contains(&V2Action::SelectClipForCommand(cid)));
         assert!(out_dup.actions.contains(&V2Action::DuplicateSelectedClip));
 
         // 6. Snapped Slice drag emits SelectClip + SetPlayheadTick + SplitSelectedClip without moving clip.

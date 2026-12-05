@@ -70,7 +70,15 @@ fn expected_hint(
         } else {
             "编辑采样"
         };
-        (control, String::new(), "单击 在底部面板展开片段属性编辑器")
+        (
+            control,
+            String::new(),
+            if selected >= 2 {
+                "单击 在底部面板展开当前片段的属性编辑器"
+            } else {
+                "单击 在底部面板展开片段属性编辑器"
+            },
+        )
     } else if id == selection_bar::ID_SELBAR_LOOP_RANGE {
         (
             "设为循环区间",
@@ -81,19 +89,31 @@ fn expected_hint(
         (
             "反转音频片段",
             String::new(),
-            "单击 切换倒放，再点一次恢复正向",
+            if selected >= 2 {
+                "单击 切换当前片段的倒放，再单击一次恢复正向"
+            } else {
+                "单击 切换倒放，再单击一次恢复正向"
+            },
         )
     } else if id == selection_bar::ID_SELBAR_NORMALIZE {
         (
             "归一化音频片段",
             "峰值 -0.3 dBFS".to_owned(),
-            "单击 调整片段增益，不改动原文件",
+            if selected >= 2 {
+                "单击 调整当前片段的增益，不改动原文件"
+            } else {
+                "单击 调整片段增益，不改动原文件"
+            },
         )
     } else if id == selection_bar::ID_SELBAR_OCTAVE_UP {
         (
             "升高八度",
             "+12 st".to_owned(),
-            "单击 转调所选音符，没选音符时转调整个片段",
+            if selected >= 2 {
+                "单击 转调当前片段的所选音符，没选音符时转调整个片段"
+            } else {
+                "单击 转调所选音符，没选音符时转调整个片段"
+            },
         )
     } else if id == selection_bar::ID_SELBAR_CUSTOMIZE {
         (
@@ -261,7 +281,7 @@ fn the_hovered_hint_is_in_the_frame_the_app_draws() {
 }
 
 #[test]
-fn every_hint_is_drawn_whole_at_1280_with_the_shipped_fonts() {
+fn every_hint_is_drawn_whole_from_1040_to_1920_with_the_shipped_fonts() {
     let mut te = TextEngine::new();
     let mut problems = Vec::new();
     let mut skipped = Vec::new();
@@ -269,47 +289,47 @@ fn every_hint_is_drawn_whole_at_1280_with_the_shipped_fonts() {
         let mut app = SilentE2eApp::new();
         app.set_viewport(1280, 720, 1.0);
         arrange(&mut app, scene);
-        let bar = selection_bar_layout(&app).expect("the selection bar is up");
-        let rect = app.shell_regions().footer;
-        let layout = footer::layout_footer(rect, false);
-        let theme = app.workbench().workspace.theme;
-        let craft = ThemeCraft::for_theme(theme);
-        te.set_scale(app.scale);
-        for button in &bar.buttons {
-            app.hover_widget(button.id);
-            let Some(raw) = app.workbench().workspace.hover_hint.clone() else {
-                problems.push(format!("{scene:?} '{}': no hint", button.label));
-                continue;
-            };
-            let missing = glyphs_without_a_font(&mut te, &raw);
-            if missing > 0 {
-                skipped.push(format!(
-                    "{scene:?} '{}': {missing} glyphs have no font",
-                    button.label
-                ));
-                continue;
-            }
-            let mut painted = Vec::new();
-            {
-                let mut ctx = PaintCtx::new(theme, &craft, &mut te, &mut painted);
-                footer::paint_footer(
-                    &mut ctx,
-                    rect,
-                    &layout,
-                    app.vm(),
-                    &app.workbench().workspace,
-                    &InputState::default(),
-                );
-            }
-            let drawn = painted_label_masks(&painted, layout.hint_rect, app.scale);
-            let expected = whole_hint_masks(&mut te, &parse_hint_line(&raw), app.scale);
-            if !same_masks(&drawn, &expected) {
-                problems.push(format!(
-                    "{scene:?} '{}': the footer draws {} glyphs of the {} in '{raw}'",
-                    button.label,
-                    drawn.len(),
-                    expected.len()
-                ));
+        for (width, height) in [(1040_u32, 650_u32), (1100, 700), (1280, 720), (1920, 1080)] {
+            app.set_viewport(width, height, 1.0);
+            let bar = selection_bar_layout(&app).expect("the selection bar is up");
+            let rect = app.shell_regions().footer;
+            let layout = footer::layout_footer(rect, false);
+            let theme = app.workbench().workspace.theme;
+            let craft = ThemeCraft::for_theme(theme);
+            te.set_scale(app.scale);
+            for button in &bar.buttons {
+                let at = format!("{scene:?} at {width}x{height} '{}'", button.label);
+                app.hover_widget(button.id);
+                let Some(raw) = app.workbench().workspace.hover_hint.clone() else {
+                    problems.push(format!("{at}: no hint"));
+                    continue;
+                };
+                let missing = glyphs_without_a_font(&mut te, &raw);
+                if missing > 0 {
+                    skipped.push(format!("{at}: {missing} glyphs have no font"));
+                    continue;
+                }
+                let mut painted = Vec::new();
+                {
+                    let mut ctx = PaintCtx::new(theme, &craft, &mut te, &mut painted);
+                    footer::paint_footer(
+                        &mut ctx,
+                        rect,
+                        &layout,
+                        app.vm(),
+                        &app.workbench().workspace,
+                        &InputState::default(),
+                    );
+                }
+                let drawn = painted_label_masks(&painted, layout.hint_rect, app.scale);
+                let expected = whole_hint_masks(&mut te, &parse_hint_line(&raw), app.scale);
+                if !same_masks(&drawn, &expected) {
+                    problems.push(format!(
+                        "{at}: the footer draws {} glyphs of the {} in '{raw}'",
+                        drawn.len(),
+                        expected.len()
+                    ));
+                }
             }
         }
     }

@@ -60,6 +60,7 @@ impl V2Controller {
                         self.workbench.vm.selected_track_id = new_id;
                         self.studio.select_v2_track(TrackId(new_id));
                         self.workbench.vm.selected_clip_id = 0;
+                        self.workbench.delete_key_removes_track = true;
                     }
                 }
             }
@@ -92,11 +93,13 @@ impl V2Controller {
                         .map_or(0, |t| t.id.0);
                     self.workbench.vm.selected_track_id = next_tid;
                     self.workbench.vm.selected_clip_id = 0;
+                    self.workbench.delete_key_removes_track = false;
                 }
             }
             V2Action::SelectTrack(id) => {
                 if self.studio.project().track(TrackId(*id)).is_some() {
                     self.workbench.vm.selected_track_id = *id;
+                    self.workbench.delete_key_removes_track = true;
                     self.studio.select_v2_track(TrackId(*id));
                     let first_clip = self
                         .studio

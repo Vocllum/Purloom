@@ -1115,6 +1115,7 @@ pub enum V2Action {
 
     // Clips, Arranger Ops & Comping (R2, M4)
     SelectClip(u64),
+    SelectClipForCommand(u64),
     MoveClip {
         clip_id: u64,
         start_tick: f64,
