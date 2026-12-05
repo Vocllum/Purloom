@@ -355,7 +355,8 @@ impl Lifecycle {
             Done::SuiteSaved { .. }
             | Done::SuiteLoaded { .. }
             | Done::Checkpointed { .. }
-            | Done::Probed { .. } => Vec::new(),
+            | Done::Probed { .. }
+            | Done::RecoveryCleared { .. } => Vec::new(),
         }
     }
 

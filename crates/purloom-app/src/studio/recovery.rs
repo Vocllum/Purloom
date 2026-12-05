@@ -138,7 +138,7 @@ impl Studio {
         self.file_ahead = Some(self.lifecycle.generation());
     }
 
-    fn settle_checkpoint(&mut self) {
+    pub(super) fn settle_checkpoint(&mut self) {
         let deadline = Instant::now() + CHECKPOINT_SETTLE_LIMIT;
         while self.checkpoint_state().in_flight && Instant::now() < deadline {
             self.drain_worker();
@@ -146,6 +146,10 @@ impl Studio {
                 thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+
+    pub(super) fn forget_written_checkpoint(&mut self) {
+        self.checkpoint_state().written_revision = None;
     }
 
     fn checkpoint_state(&mut self) -> &mut Checkpointing {
@@ -164,7 +168,51 @@ impl Studio {
         needed && !state.in_flight && !state.probing && state.written_revision != Some(revision)
     }
 
+    fn checkpoint_stale(&mut self) -> bool {
+        let settled = self.is_open()
+            && !self.is_dirty()
+            && self.folder.is_some()
+            && !self.exec.exit
+            && !self.exec.replacing_or_saving();
+        let state = self.checkpoint_state();
+        settled && state.written_revision.is_some() && !state.in_flight && !state.probing
+    }
+
+    fn retire_checkpoint(&mut self) {
+        let generation = self.lifecycle.generation();
+        self.checkpoint_state().in_flight = true;
+        let job = Job::ClearRecovery {
+            generation,
+            folder: self.folder.clone().unwrap_or_default(),
+        };
+        let landed = self
+            .exec
+            .dispatch(job, Flight::ClearRecovery { generation });
+        for input in landed {
+            self.feed(input);
+        }
+    }
+
+    pub(super) fn recovery_cleared(&mut self, generation: Generation, result: Result<(), String>) {
+        if generation != self.lifecycle.generation() {
+            return;
+        }
+        let state = self.checkpoint_state();
+        state.in_flight = false;
+        state.written_revision = None;
+        if let Err(text) = result {
+            self.events.push(StudioEvent::Notice {
+                kind: NoticeKind::Warning,
+                text: format!("清除恢复检查点失败：{text}"),
+            });
+        }
+    }
+
     pub fn checkpoint_if_due(&mut self, now_s: f64, interval_s: f64) -> bool {
+        if self.checkpoint_stale() {
+            self.retire_checkpoint();
+            return false;
+        }
         if !self.checkpoint_wanted() || !self.checkpoint_state().due(now_s, interval_s) {
             return false;
         }

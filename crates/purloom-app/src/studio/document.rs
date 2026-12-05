@@ -45,6 +45,9 @@ impl Studio {
                 )
             }
         };
+        let discarded = self.folder.clone().filter(|left| {
+            *left != folder && (self.history.is_dirty() || self.file_ahead.is_some())
+        });
         self.set_midi_arm(None);
         self.project = project;
         self.revision = self.revision.saturating_add(1);
@@ -53,6 +56,9 @@ impl Studio {
         self.editor = Editor::default();
         self.statuses = statuses;
         self.folder = Some(folder.clone());
+        if let Some(left) = discarded {
+            let _ = Self::clear_recovery(&left);
+        }
         self.waves = None;
         self.retained_peaks.clear();
         self.opened_wave_keys.clear();
@@ -163,11 +169,15 @@ impl Studio {
         purloom_core::save_atomic(&self.project, &target_file)
             .map_err(|e| format!("cannot save {}: {e}", target_file.display()))?;
 
-        self.folder = Some(folder.clone());
+        self.settle_checkpoint();
+        let left = self.folder.replace(folder.clone());
         self.file_ahead = None;
         self.history.mark_saved();
         self.lifecycle.replace_open();
         let _ = Self::clear_recovery(&folder);
+        if let Some(left) = left.filter(|left| *left != folder) {
+            let _ = Self::clear_recovery(&left);
+        }
         self.revision = self.revision.saturating_add(1);
         self.seed_library_roots();
         self.start_waveforms();

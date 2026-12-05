@@ -30,6 +30,10 @@ fn lock_key(path: &Path) -> PathBuf {
     }
 }
 
+fn save_target(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| lock_key(path))
+}
+
 struct InProcessLock {
     key: PathBuf,
 }
@@ -170,13 +174,15 @@ fn try_reclaim_stale_lock(lock_path: &Path) -> io::Result<bool> {
 pub(crate) struct SaveLock {
     lock_path: PathBuf,
     token: String,
+    target: PathBuf,
     _in_process: InProcessLock,
 }
 
 impl SaveLock {
     fn acquire(path: &Path, timeout: Duration) -> io::Result<Self> {
-        let in_process = InProcessLock::acquire(path);
-        let lock_path = suffixed_path(path, ".lock");
+        let target = save_target(path);
+        let in_process = InProcessLock::acquire(&target);
+        let lock_path = suffixed_path(&target, ".lock");
         let start = Instant::now();
         let mut backoff_ms = 1_u64;
         let mut reclaims = 0_usize;
@@ -206,6 +212,7 @@ impl SaveLock {
                     return Ok(Self {
                         lock_path,
                         token,
+                        target,
                         _in_process: in_process,
                     });
                 }
@@ -231,6 +238,12 @@ impl SaveLock {
     }
 }
 
+impl SaveLock {
+    fn target(&self) -> &Path {
+        &self.target
+    }
+}
+
 impl Drop for SaveLock {
     fn drop(&mut self) {
         if fs::read_to_string(&self.lock_path).ok().as_deref() == Some(self.token.as_str()) {
@@ -239,9 +252,9 @@ impl Drop for SaveLock {
     }
 }
 
-pub(crate) fn with_save_lock<T>(path: &Path, action: impl FnOnce() -> Result<T>) -> Result<T> {
-    let _lock = SaveLock::acquire(path, DEFAULT_LOCK_TIMEOUT)?;
-    action()
+pub(crate) fn with_save_lock<T>(path: &Path, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let lock = SaveLock::acquire(path, DEFAULT_LOCK_TIMEOUT)?;
+    action(lock.target())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -555,6 +568,7 @@ fn save_serialized_unlocked(
     steps: &mut impl SaveSteps,
 ) -> Result<()> {
     check_file_len(serialized.len() as u64, limit)?;
+    sweep_dead_temp_files(path);
     let mut transaction = SaveTransaction::new(path, protect_valid_backup)?;
     if let Err(error) = transaction.run(serialized, steps) {
         return Err(transaction.recover(error).into());
@@ -574,8 +588,8 @@ fn save_serialized(
     steps: &mut impl SaveSteps,
 ) -> Result<()> {
     check_file_len(serialized.len() as u64, limit)?;
-    with_save_lock(path, || {
-        save_serialized_unlocked(serialized, limit, path, true, steps)
+    with_save_lock(path, |target| {
+        save_serialized_unlocked(serialized, limit, target, true, steps)
     })
 }
 
@@ -608,6 +622,53 @@ pub(super) fn save_text_unlocked(serialized: &str, path: &Path) -> Result<()> {
         false,
         &mut FileSystemSteps,
     )
+}
+
+fn is_dead_temp_of(file: &str, target: &str) -> bool {
+    let Some(rest) = file
+        .strip_prefix(target)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((ids, role)) = rest.split_once('.') else {
+        return false;
+    };
+    if !matches!(
+        role,
+        "data" | "backup" | "previous-backup" | "target-rollback"
+    ) {
+        return false;
+    }
+    let parts: Vec<&str> = ids.split('-').collect();
+    let [pid, nonce, serial] = parts[..] else {
+        return false;
+    };
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    digits(nonce) && digits(serial) && pid.parse::<u32>().is_ok_and(|pid| !is_process_alive(pid))
+}
+
+fn sweep_dead_temp_files(path: &Path) {
+    let Some(target) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_stale = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|file| is_dead_temp_of(file, target));
+        if is_stale && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn path_exists(path: &Path) -> io::Result<bool> {

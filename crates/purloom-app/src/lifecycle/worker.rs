@@ -106,6 +106,10 @@ pub enum Job {
         generation: Generation,
         folder: PathBuf,
     },
+    ClearRecovery {
+        generation: Generation,
+        folder: PathBuf,
+    },
 }
 
 #[derive(Debug)]
@@ -156,6 +160,10 @@ pub enum Done {
         generation: Generation,
         probe: RecoveryProbe,
     },
+    RecoveryCleared {
+        generation: Generation,
+        result: Result<(), String>,
+    },
 }
 
 impl Done {
@@ -165,7 +173,8 @@ impl Done {
             | Self::Opened { generation, .. }
             | Self::Imported { generation, .. }
             | Self::Checkpointed { generation, .. }
-            | Self::Probed { generation, .. } => *generation,
+            | Self::Probed { generation, .. }
+            | Self::RecoveryCleared { generation, .. } => *generation,
             Self::SuiteSaved { file, .. } => file.generation,
             Self::SuiteLoaded { file, .. } => file.generation,
         }
@@ -310,6 +319,10 @@ fn run(job: Job) -> Done {
                         .join(recovery::RECOVERY_JOURNAL_FILE),
                 }
             }),
+        },
+        Job::ClearRecovery { generation, folder } => Done::RecoveryCleared {
+            generation,
+            result: run_guarded(|| recovery::clear(&folder).map_err(|error| error.to_string())),
         },
     }
 }

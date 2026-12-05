@@ -69,6 +69,9 @@ pub(super) enum Flight {
     Probe {
         generation: Generation,
     },
+    ClearRecovery {
+        generation: Generation,
+    },
 }
 
 impl Flight {
@@ -116,6 +119,12 @@ impl Flight {
             (
                 Self::Probe { generation },
                 Done::Probed {
+                    generation: other, ..
+                },
+            ) => generation == other,
+            (
+                Self::ClearRecovery { generation },
+                Done::RecoveryCleared {
                     generation: other, ..
                 },
             ) => generation == other,
@@ -174,6 +183,10 @@ impl Flight {
                     reason: WORKER_STOPPED.to_owned(),
                     journal_path: PathBuf::new(),
                 },
+            },
+            Self::ClearRecovery { generation } => Done::RecoveryCleared {
+                generation,
+                result: Err(WORKER_STOPPED.to_owned()),
             },
         }
     }
@@ -391,6 +404,10 @@ impl Studio {
                 self.recovery_probed(generation, probe);
                 return Vec::new();
             }
+            Input::Done(Done::RecoveryCleared { generation, result }) => {
+                self.recovery_cleared(generation, result);
+                return Vec::new();
+            }
             Input::Done(Done::Opened { generation, result }) => {
                 let opened = self.exec.opened_at.take_if(|(at, _)| *at == generation);
                 let moved = opened.is_some_and(|(_, edits)| edits != self.lifecycle.edits());
@@ -445,6 +462,7 @@ impl Studio {
                 if let Some(folder) = self.folder.as_deref() {
                     let _ = Self::clear_recovery(folder);
                 }
+                self.forget_written_checkpoint();
                 self.events.push(StudioEvent::Saved);
                 Vec::new()
             }
