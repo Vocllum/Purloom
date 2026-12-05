@@ -30,6 +30,13 @@ fn child_rig(two_bombs: bool) -> Rig {
     rig
 }
 
+/// Polls of a pump with no new panic must stay silent.
+fn polled_again(rig: &mut Rig) {
+    for _ in 0..3 {
+        rig.session.tick();
+    }
+}
+
 fn print_notices(rig: &Rig) {
     for notice in rig.session.status().notices {
         println!("NOTICE={notice}");
@@ -53,6 +60,7 @@ fn child_entry() {
             }
             rig.session.tick();
             rig.running();
+            polled_again(&mut rig);
             print_notices(&rig);
         }
         "swallowed" => {
@@ -64,6 +72,7 @@ fn child_entry() {
                 }
             }
             rig.session.tick();
+            polled_again(&mut rig);
             print_notices(&rig);
         }
         other => panic!("unknown mode {other}"),
@@ -136,9 +145,10 @@ fn a_panic_the_scheduler_caught_is_written_to_the_standard_error_too() {
         .lines()
         .filter(|line| line.starts_with(PREFIX))
         .collect();
-    assert!(
-        !ours.is_empty(),
-        "no line of the session on the standard error:\n{stderr}"
+    assert_eq!(
+        ours.len(),
+        1,
+        "the session writes one line for the panics it saw, and none for the polls after:\n{stderr}"
     );
     assert!(
         ours.iter()
