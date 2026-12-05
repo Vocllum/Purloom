@@ -9,6 +9,7 @@
 //! All tests enforce `PURLOOM_AUDIO=null` / `Services::null` (zero audible sound per D25)
 //! and clean up temporary directories on drop.
 
+mod dock_scroll;
 mod harness;
 mod multi_clip;
 mod phase2_loops;
