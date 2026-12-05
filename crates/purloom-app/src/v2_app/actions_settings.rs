@@ -1182,19 +1182,18 @@ impl V2Controller {
                 (id, st)
             })
             .collect();
-        let label = format!(
-            "{} (recovered rev {})",
-            recovered.info.project_identity, recovered.info.revision
-        );
         self.sync.reset_for_new_project();
         self.param_mod_overrides.clear();
         self.auto_record.clear();
         self.was_playing = false;
         self.studio
-            .load_imported_project(recovered.project, statuses, project_dir, &label);
+            .load_imported_project(recovered.project, statuses, project_dir, "");
         self.studio.mark_unsaved();
         self.replace_owned_dir(None);
-        self.record_notice(format!("Recovered unsaved session: {label}"));
+        self.record_notice(format!(
+            "已恢复未保存的会话：{}（修订 {}）",
+            recovered.info.project_identity, recovered.info.revision
+        ));
         Ok(recovered.info)
     }
 
@@ -1204,7 +1203,7 @@ impl V2Controller {
             self.record_error(msg.clone());
             msg
         })?;
-        self.record_notice("Discarded crash recovery journal");
+        self.record_notice("已丢弃崩溃恢复日志");
         Ok(())
     }
 
