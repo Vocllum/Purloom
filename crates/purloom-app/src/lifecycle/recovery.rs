@@ -223,6 +223,10 @@ fn read_manifest(journal_path: &Path) -> Result<Option<RecoveryJournalManifest>,
     Ok(Some(manifest))
 }
 
+fn hash_start(hash: &str) -> &str {
+    hash.get(..8).unwrap_or(hash)
+}
+
 fn verify_and_load_checkpoint(
     recovery_dir: &Path,
     journal_path: &Path,
@@ -264,8 +268,13 @@ fn verify_and_load_checkpoint(
         ));
     }
     if !actual_blake3.eq_ignore_ascii_case(expected_blake3) {
+        eprintln!(
+            "purloom: recovery checkpoint BLAKE3 mismatch: expected {expected_blake3}, got {actual_blake3}"
+        );
         return Err(format!(
-            "recovery checkpoint BLAKE3 mismatch: expected {expected_blake3}, got {actual_blake3}"
+            "recovery checkpoint BLAKE3 mismatch: expected {}, got {}",
+            hash_start(expected_blake3),
+            hash_start(&actual_blake3)
         ));
     }
 

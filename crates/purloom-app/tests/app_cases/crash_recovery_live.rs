@@ -520,7 +520,7 @@ fn recovering_is_reported_once_and_in_chinese() {
 
     assert_eq!(
         app.take_notices(),
-        [format!("已恢复未保存的会话：{title}（修订 7）")]
+        [format!("已恢复未保存的更改：{title}（修订 7）")]
     );
 }
 
@@ -535,7 +535,7 @@ fn the_toast_after_recovering_is_the_chinese_report() {
 
     assert_eq!(
         toast_text(&app),
-        format!("已恢复未保存的会话：{title}（修订 7）")
+        format!("已恢复未保存的更改：{title}（修订 7）")
     );
 }
 
@@ -548,8 +548,77 @@ fn discarding_is_reported_in_chinese() {
 
     click(&mut app, ID_RECOVERY_DISCARD, &mut now);
 
-    assert_eq!(app.take_notices(), ["已丢弃崩溃恢复日志"]);
-    assert_eq!(toast_text(&app), "已丢弃崩溃恢复日志");
+    assert_eq!(app.take_notices(), ["已丢弃崩溃恢复检查点"]);
+    assert_eq!(toast_text(&app), "已丢弃崩溃恢复检查点");
+}
+
+#[test]
+fn a_failed_recover_says_so_in_chinese() {
+    let dir = TempDir::new("recover-fails");
+    let (mut app, crashed) = open_crashed(&dir);
+    fs::remove_file(recovery_dir_for(&crashed).join("checkpoint-rev-7.purloom")).unwrap();
+    let _ = app.take_notices();
+    let mut now = 1.0;
+
+    click(&mut app, ID_RECOVERY_RECOVER, &mut now);
+
+    let notices = app.take_notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].starts_with("恢复失败："), "{notices:?}");
+    assert!(!has_track(app.studio(), "Recovered Pad"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_discard_says_so_in_chinese() {
+    let dir = TempDir::new("discard-fails");
+    let (mut app, crashed) = open_crashed(&dir);
+    let recovery = recovery_dir_for(&crashed);
+    let elsewhere = dir.0.join("elsewhere");
+    fs::rename(&recovery, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &recovery).unwrap();
+    let _ = app.take_notices();
+    let mut now = 1.0;
+
+    click(&mut app, ID_RECOVERY_DISCARD, &mut now);
+
+    let notices = app.take_notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].starts_with("丢弃失败："), "{notices:?}");
+}
+
+#[test]
+fn a_damaged_checkpoint_shows_only_the_start_of_each_hash() {
+    let dir = TempDir::new("short-hashes");
+    let folder = folder_with_dirty_journal(&dir, "damaged");
+    let checkpoint = recovery_dir_for(&folder).join("checkpoint-rev-7.purloom");
+    let mut bytes = fs::read(&checkpoint).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x55;
+    fs::write(&checkpoint, bytes).unwrap();
+    let mut app = V2HeadlessApp::open_folder(&folder, Services::headless()).unwrap();
+
+    assert!(
+        app_until(&mut app, |app| {
+            app.notices().iter().any(|text| text.contains("无法使用"))
+        }),
+        "{:?}",
+        app.notices()
+    );
+
+    let warning = app
+        .notices()
+        .iter()
+        .find(|text| text.contains("BLAKE3 mismatch"))
+        .cloned()
+        .expect("the warning names the BLAKE3 mismatch");
+    let hex_after = |label: &str| {
+        warning.split(label).nth(1).map_or(0, |rest| {
+            rest.chars().take_while(|c| c.is_ascii_hexdigit()).count()
+        })
+    };
+    assert_eq!(hex_after("expected "), 8, "{warning}");
+    assert_eq!(hex_after("got "), 8, "{warning}");
 }
 
 fn render(project: &Project, folder: &Path) -> Vec<f32> {
