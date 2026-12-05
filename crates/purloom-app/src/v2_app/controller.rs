@@ -3,12 +3,14 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::legacy_domain::views::ControlPhase as UiControlPhase;
+use purloom_audio_io::OutputFormat;
 use purloom_core::{ClipId, Command as CoreCommand, NoteId, Target, TrackId};
 use purloom_features::{
     ControlPhase, CrossfadeCurve, ExprLaneKind, StudioViewModel, V2Action, V2Workbench,
 };
 use purloom_ui_core::InputEvent;
 
+use crate::export_job::ExportSummary;
 use crate::lifecycle::{Choice, V2FileDialogs};
 use crate::studio::{
     AutoRecordSession, AutoWriteMode, NoticeKind, Polled, RecoverySnapshotInfo, Services, Studio,
@@ -556,11 +558,7 @@ impl V2Controller {
                     self.record_notice(format!("Imported {added} file(s), skipped {skipped}"));
                 }
                 StudioEvent::ExportFinished(summary) => {
-                    self.record_notice(format!(
-                        "Exported {} ({} frames)",
-                        summary.path.display(),
-                        summary.frames
-                    ));
+                    self.record_notice(export_finished_text(&summary));
                 }
                 StudioEvent::ExportFailed(lines) => {
                     self.record_error(lines.join("; "));
@@ -988,14 +986,158 @@ fn age_label(now_ms: u64, then_ms: u64) -> String {
     }
 }
 
+fn export_finished_text(summary: &ExportSummary) -> String {
+    let name = summary.path.file_name().map_or_else(
+        || summary.path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let peak = summary.peak_db().map_or_else(
+        || "峰值 —".to_owned(),
+        |db| format!("峰值 {} dBFS", signed_db(db)),
+    );
+    let over = match (summary.clipped, summary.format) {
+        (0, _) => String::new(),
+        (count, OutputFormat::Float32) => format!(" · {count} 个样本超出满刻度（原样保留）"),
+        (count, OutputFormat::Pcm16 | OutputFormat::Pcm24) => format!(" · {count} 个样本被削平"),
+    };
+    format!("已导出 · {peak}{over} · {name}")
+}
+
+fn signed_db(db: f64) -> String {
+    let rounded = (db * 10.0).round() / 10.0;
+    if rounded > 0.0 {
+        format!("+{rounded:.1}")
+    } else if rounded == 0.0 {
+        "0.0".to_owned()
+    } else {
+        format!("{rounded:.1}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use purloom_audio_io::OutputFormat;
     use purloom_core::{Addr, DeviceId, ParamKey};
     use purloom_features::{ControlPhase, V2Action};
+    use purloom_ui_core::{type_scale, TextEngine};
 
-    use super::age_label;
+    use super::{age_label, export_finished_text};
+    use crate::export_job::ExportSummary;
     use crate::studio::Services;
     use crate::v2_app::{ActiveGesture, V2HeadlessApp};
+
+    const TOAST_TEXT_WIDTH: f32 = 392.0;
+
+    fn finished(format: OutputFormat, peak: f32, clipped: u64) -> ExportSummary {
+        ExportSummary {
+            path: PathBuf::from("/music/mix.wav"),
+            rate: 48_000,
+            format,
+            frames: 96_000,
+            seconds: 2.0,
+            peak,
+            clipped,
+            sanitized: 0,
+            notes: Vec::new(),
+            audible_errors: 0,
+        }
+    }
+
+    #[test]
+    fn the_export_notice_names_the_peak_and_the_file() {
+        assert_eq!(
+            export_finished_text(&finished(OutputFormat::Pcm24, 0.5, 0)),
+            "已导出 · 峰值 -6.0 dBFS · mix.wav"
+        );
+    }
+
+    #[test]
+    fn a_float_file_keeps_its_samples_over_full_scale_and_the_notice_says_so() {
+        assert_eq!(
+            export_finished_text(&finished(OutputFormat::Float32, 2.0, 12)),
+            "已导出 · 峰值 +6.0 dBFS · 12 个样本超出满刻度（原样保留） · mix.wav"
+        );
+    }
+
+    #[test]
+    fn an_integer_file_flattens_its_samples_over_full_scale_and_the_notice_says_so() {
+        for format in [OutputFormat::Pcm16, OutputFormat::Pcm24] {
+            assert_eq!(
+                export_finished_text(&finished(format, 2.0, 1)),
+                "已导出 · 峰值 +6.0 dBFS · 1 个样本被削平 · mix.wav"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_about_overload_is_written_when_no_sample_was_counted() {
+        for format in [
+            OutputFormat::Pcm16,
+            OutputFormat::Pcm24,
+            OutputFormat::Float32,
+        ] {
+            assert_eq!(
+                export_finished_text(&finished(format, 0.9, 0)),
+                "已导出 · 峰值 -0.9 dBFS · mix.wav"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_without_a_peak_writes_a_dash() {
+        for peak in [0.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                export_finished_text(&finished(OutputFormat::Float32, peak, 0)),
+                "已导出 · 峰值 — · mix.wav"
+            );
+        }
+    }
+
+    #[test]
+    fn the_peak_is_rounded_to_a_tenth_and_zero_has_no_sign() {
+        let notice = |linear: f32| export_finished_text(&finished(OutputFormat::Pcm24, linear, 0));
+        assert_eq!(notice(1.0), "已导出 · 峰值 0.0 dBFS · mix.wav");
+        assert_eq!(notice(0.9999), "已导出 · 峰值 0.0 dBFS · mix.wav");
+        assert_eq!(notice(1.0116), "已导出 · 峰值 +0.1 dBFS · mix.wav");
+        assert_eq!(notice(0.5), "已导出 · 峰值 -6.0 dBFS · mix.wav");
+    }
+
+    #[test]
+    fn a_path_without_a_file_name_is_shown_whole() {
+        let mut summary = finished(OutputFormat::Pcm24, 0.5, 0);
+        summary.path = PathBuf::from("/");
+        assert_eq!(
+            export_finished_text(&summary),
+            "已导出 · 峰值 -6.0 dBFS · /"
+        );
+    }
+
+    #[test]
+    fn the_numbers_of_the_export_notice_fit_the_toast_before_the_file_name() {
+        let mut engine = TextEngine::new();
+        for (format, clipped) in [
+            (OutputFormat::Float32, 1_234_567),
+            (OutputFormat::Pcm24, 1_234_567),
+            (OutputFormat::Pcm16, 0),
+        ] {
+            let notice = export_finished_text(&finished(format, 2.0, clipped));
+            let before_the_name = notice
+                .strip_suffix(" mix.wav")
+                .expect("the file name closes the notice");
+            let shaped = engine.shape_line(before_the_name, &type_scale::BODY_12, None);
+            if shaped.missing_glyphs > 0 {
+                eprintln!("SKIPPED: this machine has no font for the Chinese words of the notice");
+                return;
+            }
+            assert!(
+                shaped.width <= TOAST_TEXT_WIDTH,
+                "{before_the_name:?} is {} px wide",
+                shaped.width
+            );
+        }
+    }
 
     #[test]
     fn a_checkpoint_age_reads_in_the_largest_whole_unit() {

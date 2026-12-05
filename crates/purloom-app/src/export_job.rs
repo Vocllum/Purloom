@@ -57,6 +57,7 @@ impl ExportProgress {
 pub struct ExportSummary {
     pub path: PathBuf,
     pub rate: u32,
+    pub format: OutputFormat,
     pub frames: u64,
     pub seconds: f64,
     pub peak: f32,
@@ -410,7 +411,7 @@ fn render_with_workers(
                 pending,
                 pace,
             )
-            .map(|rendered| summarize(project, &request.output, rendered)))
+            .map(|rendered| summarize(project, &request.output, request.format, rendered)))
         }));
     }
     end_of(run_guarded(|| {
@@ -477,7 +478,12 @@ fn render_with_workers(
                 audible_errors: heard.len(),
                 report,
             };
-            Ok(summarize(project, &request.output, rendered))
+            Ok(summarize(
+                project,
+                &request.output,
+                request.format,
+                rendered,
+            ))
         })();
         Ok(out)
     }))
@@ -492,11 +498,17 @@ fn end_of(ended: Result<Result<ExportSummary, Failure>, String>) -> ExportEnd {
     }
 }
 
-fn summarize(project: &Project, output: &Path, rendered: Rendered) -> ExportSummary {
+fn summarize(
+    project: &Project,
+    output: &Path,
+    format: OutputFormat,
+    rendered: Rendered,
+) -> ExportSummary {
     let report = rendered.report;
     ExportSummary {
         path: output.to_path_buf(),
         rate: report.rate,
+        format,
         frames: report.frames,
         seconds: report.frames as f64 / f64::from(report.rate),
         peak: report.peak,
@@ -883,6 +895,7 @@ mod tests {
         let summary = ExportSummary {
             path: PathBuf::from("out.wav"),
             rate: 48_000,
+            format: OutputFormat::Pcm24,
             frames: 48_000,
             seconds: 1.0,
             peak: 0.5,

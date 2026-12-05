@@ -42,6 +42,8 @@ mod export_cli;
 mod export_job;
 #[path = "app_cases/export_job_hostile.rs"]
 mod export_job_hostile;
+#[path = "app_cases/export_notice.rs"]
+mod export_notice;
 #[path = "app_cases/hal_r2_audio.rs"]
 mod hal_r2_audio;
 #[path = "app_cases/hal_r2_midi.rs"]
