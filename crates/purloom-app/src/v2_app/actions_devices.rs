@@ -93,6 +93,7 @@ impl V2Controller {
                         .map_or(0, |t| t.id.0);
                     self.workbench.vm.selected_track_id = next_tid;
                     self.workbench.vm.selected_clip_id = 0;
+                    self.workbench.delete_key_removes_track = false;
                 }
             }
             V2Action::SelectTrack(id) => {

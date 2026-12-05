@@ -260,11 +260,13 @@ impl V2Controller {
             V2Action::Undo => {
                 self.finish_active_gesture();
                 let applied = self.studio.undo();
+                self.workbench.delete_key_removes_track = false;
                 self.record_applied_message(applied.message);
             }
             V2Action::Redo => {
                 self.finish_active_gesture();
                 let applied = self.studio.redo();
+                self.workbench.delete_key_removes_track = false;
                 self.record_applied_message(applied.message);
             }
 
