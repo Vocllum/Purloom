@@ -1,5 +1,6 @@
 mod common;
 
+use std::f64::consts::TAU;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -508,4 +509,185 @@ fn the_work_of_a_call_follows_the_buffers_it_was_given_and_not_the_frames_it_cla
     assert_eq!(total(), 40);
     segment(&mut module, frame(100, 128, false), &[], [&[], &[]]);
     assert_eq!(total(), 140);
+}
+
+fn linear_db(db: f64) -> f64 {
+    if db <= -120.0 {
+        0.0
+    } else {
+        10f64.powf(db / 20.0)
+    }
+}
+
+fn ramped(
+    kind: &str,
+    schedules: &[Vec<f32>],
+    rate: u32,
+    input: &[Vec<f32>; 2],
+) -> (Rig, Box<dyn ModuleRuntime>) {
+    let def = ModuleRegistry::builtin().module(kind, 1).unwrap().clone();
+    let mut rig = Rig::new(&def.description, rate);
+    for (index, schedule) in schedules.iter().enumerate() {
+        rig.set_param(index, schedule);
+    }
+    rig.feed_audio(0, 0, &input[0]);
+    rig.feed_audio(0, 1, &input[1]);
+    let module = rig.build(def.build);
+    (rig, module)
+}
+
+fn between(from: f64, to: f64, position: usize) -> f64 {
+    let fraction = ((position % 32) + 1) as f64 / 32.0;
+    from * (1.0 - fraction) + to * fraction
+}
+
+#[test]
+fn a_gain_that_changes_inside_a_period_follows_the_straight_line_between_its_two_ends() {
+    let tone: Vec<f32> = (0..160)
+        .map(|n| (0.5 * (TAU * 1_000.0 * f64::from(n) / 48_000.0).sin()) as f32)
+        .collect();
+    let input = [tone.clone(), tone];
+    for (from, to) in [
+        (0.0_f32, -24.0_f32),
+        (-24.0, 6.0),
+        (-120.0, 0.0),
+        (0.0, -120.0),
+    ] {
+        let (mut rig, mut module) = ramped("purloom.gain", &[vec![from, to]], 48_000, &input);
+        rig.run(module.as_mut(), 160);
+        let (start, end) = (linear_db(f64::from(from)), linear_db(f64::from(to)));
+        let mut worst = 0.0_f64;
+        for ch in 0..2 {
+            for (n, &heard) in rig.audio_out(1, ch).iter().enumerate() {
+                let gain = match n / 32 {
+                    0 => start,
+                    1 => between(start, end, n),
+                    _ => end,
+                };
+                worst = worst.max((f64::from(heard) - f64::from(input[ch][n]) * gain).abs());
+            }
+        }
+        println!("gain {from} dB to {to} dB: worst deviation {worst:e}");
+        assert!(
+            worst <= 1e-6,
+            "{from} dB to {to} dB: the gain left the line between its ends by {worst:e}"
+        );
+        for ch in 0..2 {
+            assert_eq!(
+                rig.audio_out(1, ch)[63],
+                input[ch][63] * end as f32,
+                "{from} dB to {to} dB: the last frame of the period is not on the end gain"
+            );
+        }
+    }
+}
+
+fn peaking(frequency: f64, q: f64, gain_db: f64, rate: f64) -> ([f64; 3], [f64; 2]) {
+    let a = 10f64.powf(gain_db / 40.0);
+    let (sin, cos) = (TAU * frequency / rate).sin_cos();
+    let alpha = sin / (2.0 * q);
+    let a0 = 1.0 + alpha / a;
+    (
+        [
+            (1.0 + alpha * a) / a0,
+            -2.0 * cos / a0,
+            (1.0 - alpha * a) / a0,
+        ],
+        [-2.0 * cos / a0, (1.0 - alpha / a) / a0],
+    )
+}
+
+fn reference_peq(input: &[f32], frequency: f64, q: f64, gains: &[f32], rate: f64) -> Vec<f64> {
+    let (mut x, mut y) = ([0.0_f64; 2], [0.0_f64; 2]);
+    let end = |period: usize| f64::from(gains[period.min(gains.len() - 1)]);
+    input
+        .iter()
+        .enumerate()
+        .map(|(n, &sample)| {
+            let period = n / 32;
+            let to = end(period);
+            let from = if period == 0 { to } else { end(period - 1) };
+            let (b, a) = peaking(frequency, q, between(from, to, n), rate);
+            let sample = f64::from(sample);
+            let heard = b[0] * sample + b[1] * x[0] + b[2] * x[1] - a[0] * y[0] - a[1] * y[1];
+            x = [sample, x[0]];
+            y = [heard, y[0]];
+            heard
+        })
+        .collect()
+}
+
+#[test]
+fn a_peq_gain_that_changes_inside_a_period_follows_the_filter_of_every_frame() {
+    let input = noise(1_100, 21);
+    let gains: Vec<f32> = (0..=30).map(|k| 24.0 * k as f32 / 30.0).collect();
+    let mut lines = Vec::new();
+    let mut failed = false;
+    for frequency in [20.0_f32, 1_000.0, 20_000.0] {
+        for q in [0.707_f32, 40.0] {
+            let schedules = [vec![frequency], vec![q], gains.clone()];
+            let (mut rig, mut module) = ramped("purloom.peq", &schedules, 48_000, &input);
+            rig.run(module.as_mut(), 1_100);
+            let mut worst = 0.0_f64;
+            for ch in 0..2 {
+                let wanted = reference_peq(
+                    &input[ch],
+                    f64::from(frequency),
+                    f64::from(q),
+                    &gains,
+                    48_000.0,
+                );
+                for (heard, want) in rig.audio_out(1, ch).iter().zip(&wanted) {
+                    assert!(heard.is_finite());
+                    worst = worst.max((f64::from(*heard) - want).abs());
+                }
+            }
+            failed |= worst > 1e-3;
+            lines.push(format!("{frequency} Hz Q {q}: worst deviation {worst:e}"));
+        }
+    }
+    println!("{}", lines.join("\n"));
+    assert!(
+        !failed,
+        "the filter did not follow the gain frame by frame:\n{}",
+        lines.join("\n")
+    );
+}
+
+#[test]
+fn a_frequency_sweep_at_the_highest_q_stays_finite_and_bounded() {
+    let sweep: Vec<f32> = (0..=150)
+        .map(|k| (20.0 * 1_000f64.powf(f64::from(k) / 150.0)) as f32)
+        .collect();
+    let input = noise(4_900, 11);
+    let schedules = [sweep, vec![40.0], vec![24.0]];
+    let (mut rig, mut module) = ramped("purloom.peq", &schedules, 48_000, &input);
+    rig.run(module.as_mut(), 4_900);
+    for ch in 0..2 {
+        for (n, sample) in rig.audio_out(1, ch).iter().enumerate() {
+            assert!(
+                sample.is_finite() && sample.abs() < 200.0,
+                "channel {ch} frame {n}: {sample}"
+            );
+        }
+    }
+}
+
+#[test]
+fn processing_with_parameters_that_move_every_period_does_not_allocate() {
+    assert!(heap_events(|| drop(std::hint::black_box(vec![1u8; 64]))) > 0);
+    let schedules = [
+        vec![(0..40).map(|k| -24.0 + 0.6 * k as f32).collect::<Vec<_>>()],
+        vec![
+            (0..40).map(|k| 200.0 + 50.0 * k as f32).collect(),
+            vec![0.7; 40],
+            (0..40).map(|k| 12.0 - 0.5 * k as f32).collect(),
+        ],
+    ];
+    for (kind, schedule) in KINDS.into_iter().zip(&schedules) {
+        let (rig, module) = ramped(kind, schedule, 48_000, &noise(1_500, 7));
+        let mut meter = Meter(module, 0);
+        rig.cuts(9).run(&mut meter, 1_500);
+        assert_eq!(meter.1, 0, "{kind}");
+    }
 }
