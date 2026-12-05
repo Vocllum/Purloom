@@ -14,6 +14,7 @@ use crate::inspector;
 use crate::mixer;
 use crate::peek;
 use crate::piano_roll;
+use crate::selection_bar;
 use crate::shell::{
     ToastNotice, V2Workbench, ID_PEEK_XFADE_LEN, ID_SPLIT_BOTTOM, ID_SPLIT_LEFT, ID_SPLIT_RIGHT,
     ID_TOAST_DISMISS,
@@ -222,6 +223,23 @@ const ID_INSP_HIST_TIMING: WidgetId = WidgetId::named("inspector.hist.timing");
 
 const ID_TOPBAR_CAPTURE_MIDI: WidgetId = WidgetId::named("topbar.capture_midi");
 const ID_TOPBAR_AUTO_MODE: WidgetId = WidgetId::named("topbar.auto_mode");
+
+const SELECTION_BAR_PATH: &str = "编排快捷栏";
+
+fn selection_bar_hint(control: &str, value: &str, modifiers: &str) -> ContextHint {
+    ContextHint::new(SELECTION_BAR_PATH, control)
+        .value(value)
+        .modifiers(modifiers)
+}
+
+fn with_selected_clip_count(vm: &StudioViewModel, lead: &str) -> String {
+    let selected = vm.effective_selected_clip_ids().len();
+    match (lead.is_empty(), selected >= 2) {
+        (_, false) => lead.to_owned(),
+        (true, true) => format!("{selected} 个片段"),
+        (false, true) => format!("{lead} · {selected} 个片段"),
+    }
+}
 
 /// Resolves a rich structured contextual hint for any hovered or focused `WidgetId`.
 pub(crate) fn resolve_context_hint(
@@ -514,27 +532,89 @@ pub(crate) fn resolve_context_hint(
         );
     }
     if id == arranger::ID_SPLIT {
-        return Some(
-            ContextHint::new("Arranger", "分割选中片段").modifiers("Click Split at Playhead"),
-        );
+        return Some(selection_bar_hint(
+            "分割",
+            &with_selected_clip_count(vm, ""),
+            "单击 在播放头处分割全部选中的片段",
+        ));
     }
     if id == arranger::ID_DUP {
-        return Some(ContextHint::new("Arranger", "复制选中片段").modifiers("Click Duplicate"));
+        return Some(selection_bar_hint(
+            "复制",
+            &with_selected_clip_count(vm, ""),
+            "单击 复制全部选中的片段",
+        ));
     }
     if id == arranger::ID_CONSOLIDATE {
-        return Some(ContextHint::new("Arranger", "整合选中片段").modifiers("Click Consolidate"));
+        return Some(selection_bar_hint(
+            "合并",
+            &with_selected_clip_count(vm, ""),
+            "单击 合并全部选中的片段",
+        ));
     }
     if id == arranger::ID_QUANTIZE {
-        return Some(
-            ContextHint::new("Arranger", "量化选区")
-                .value(vm.snap_label.clone())
-                .modifiers("Click Quantize"),
-        );
+        return Some(selection_bar_hint(
+            "量化",
+            &with_selected_clip_count(vm, &vm.snap_label),
+            "单击 按吸附网格量化全部选中的片段",
+        ));
     }
     if id == arranger::ID_BOUNCE {
-        return Some(
-            ContextHint::new("Arranger", "并轨 / 冻结").modifiers("Click Bounce / Freeze"),
-        );
+        return Some(selection_bar_hint(
+            "并轨",
+            "",
+            "单击 把当前片段并轨到新的音频轨",
+        ));
+    }
+    if id == selection_bar::ID_SELBAR_OPEN_EDITOR {
+        let control = if vm
+            .selected_clip()
+            .is_some_and(|c| c.kind == ClipKindVm::Midi)
+        {
+            "编辑 MIDI 片段"
+        } else {
+            "编辑采样"
+        };
+        return Some(selection_bar_hint(
+            control,
+            "",
+            "单击 在底部面板展开片段属性编辑器",
+        ));
+    }
+    if id == selection_bar::ID_SELBAR_LOOP_RANGE {
+        return Some(selection_bar_hint(
+            "设为循环区间",
+            "",
+            "单击 把选中的区间设为循环范围并开启循环",
+        ));
+    }
+    if id == selection_bar::ID_SELBAR_REVERSE {
+        return Some(selection_bar_hint(
+            "反转音频片段",
+            "",
+            "单击 切换倒放，再点一次恢复正向",
+        ));
+    }
+    if id == selection_bar::ID_SELBAR_NORMALIZE {
+        return Some(selection_bar_hint(
+            "归一化音频片段",
+            "峰值 -0.3 dBFS",
+            "单击 调整片段增益，不改动原文件",
+        ));
+    }
+    if id == selection_bar::ID_SELBAR_OCTAVE_UP {
+        return Some(selection_bar_hint(
+            "升高八度",
+            "+12 st",
+            "单击 转调所选音符，没选音符时转调整个片段",
+        ));
+    }
+    if id == selection_bar::ID_SELBAR_CUSTOMIZE {
+        return Some(selection_bar_hint(
+            "定制显示的操作",
+            "",
+            "单击 打开 Actions 菜单，用图钉选择快捷栏上显示的操作",
+        ));
     }
     if id == arranger::ID_FOLLOW {
         return Some(
@@ -557,7 +637,11 @@ pub(crate) fn resolve_context_hint(
         return Some(ContextHint::new("Arranger", "删除选中轨道").modifiers("Click Delete"));
     }
     if id == arranger::ID_DEL_CLIP {
-        return Some(ContextHint::new("Arranger", "删除选中片段").modifiers("Click / Del Key"));
+        return Some(selection_bar_hint(
+            "删除",
+            &with_selected_clip_count(vm, ""),
+            "单击 / Delete 键 删除全部选中的片段",
+        ));
     }
     if id == arranger::ID_RULER {
         return Some(
