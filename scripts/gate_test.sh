@@ -211,6 +211,15 @@ else
   echo "FAIL a step saw sound or a display: $(sort -u "$work/cargo.log.env" | tr '\n' ' ')"
 fi
 
+run_gate env -u PURLOOM_AUDIO "$gate"
+expect "a run passes when the caller sets no audio variable" 0 "GATE PASS head="
+if [ -s "$work/cargo.log.env" ] && [ "$(sort -u "$work/cargo.log.env")" = "null|unset|unset|unset" ]; then
+  echo "ok   every step sees PURLOOM_AUDIO=null even when the caller does not set it"
+else
+  failures=$((failures + 1))
+  echo "FAIL with no audio variable from the caller a step saw: $(sort -u "$work/cargo.log.env" | tr '\n' ' ')"
+fi
+
 run_gate env GATE_ALLOW_WINDOW=1 PURLOOM_AUDIO=speakers DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 WAYLAND_SOCKET=3 "$gate"
 expect "a run with GATE_ALLOW_WINDOW=1 passes" 0 "GATE PASS head="
 if [ -s "$work/cargo.log.env" ] && [ "$(sort -u "$work/cargo.log.env")" = "null|:0|wayland-0|3" ]; then
