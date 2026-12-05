@@ -138,7 +138,7 @@ fn has_track(studio: &Studio, name: &str) -> bool {
 fn failures(ctrl: &V2Controller) -> usize {
     ctrl.notices()
         .iter()
-        .filter(|text| text.contains("recovery checkpoint failed"))
+        .filter(|text| text.contains("恢复检查点失败"))
         .count()
 }
 
@@ -261,6 +261,7 @@ fn a_dirty_journal_is_offered_when_a_project_is_opened() {
     );
     let prompt = &app.vm().crash_recovery;
     assert_eq!(prompt.revision, 7);
+    assert_eq!(prompt.timestamp_label, "刚刚");
     assert_eq!(prompt.corrupted_reason, None);
     assert!(
         prompt.project_path.contains("crashed"),
@@ -281,6 +282,24 @@ fn a_dirty_journal_is_offered_at_startup() {
         "starting on a project with a dirty journal did not offer recovery"
     );
     assert_eq!(app.vm().crash_recovery.revision, 7);
+}
+
+#[test]
+fn a_damaged_checkpoint_is_reported_in_chinese_and_not_offered() {
+    let dir = TempDir::new("damaged");
+    let folder = folder_with_dirty_journal(&dir, "damaged");
+    let checkpoint = recovery_dir_for(&folder).join("checkpoint-rev-7.purloom");
+    fs::write(&checkpoint, b"{\"truncated\"").unwrap();
+    let mut app = V2HeadlessApp::open_folder(&folder, Services::headless()).unwrap();
+
+    assert!(
+        app_until(&mut app, |app| {
+            app.notices().iter().any(|text| text.contains("无法使用"))
+        }),
+        "a damaged checkpoint was not reported in Chinese: {:?}",
+        app.notices()
+    );
+    assert!(!app.vm().crash_recovery.open);
 }
 
 #[test]
@@ -479,6 +498,58 @@ fn the_discard_button_clears_the_checkpoint() {
         thread::sleep(Duration::from_millis(5));
     }
     assert!(!app.vm().crash_recovery.open);
+}
+
+fn toast_text(app: &V2HeadlessApp) -> String {
+    app.workbench()
+        .active_toast()
+        .map(|toast| toast.message.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn recovering_is_reported_once_and_in_chinese() {
+    let dir = TempDir::new("recover-notice");
+    let (mut app, _crashed) = open_crashed(&dir);
+    let title = app.vm().crash_recovery.project_title.clone();
+    assert!(!title.is_empty());
+    let _ = app.take_notices();
+    let mut now = 1.0;
+
+    click(&mut app, ID_RECOVERY_RECOVER, &mut now);
+
+    assert_eq!(
+        app.take_notices(),
+        [format!("已恢复未保存的会话：{title}（修订 7）")]
+    );
+}
+
+#[test]
+fn the_toast_after_recovering_is_the_chinese_report() {
+    let dir = TempDir::new("recover-toast");
+    let (mut app, _crashed) = open_crashed(&dir);
+    let title = app.vm().crash_recovery.project_title.clone();
+    let mut now = 1.0;
+
+    click(&mut app, ID_RECOVERY_RECOVER, &mut now);
+
+    assert_eq!(
+        toast_text(&app),
+        format!("已恢复未保存的会话：{title}（修订 7）")
+    );
+}
+
+#[test]
+fn discarding_is_reported_in_chinese() {
+    let dir = TempDir::new("discard-notice");
+    let (mut app, _crashed) = open_crashed(&dir);
+    let _ = app.take_notices();
+    let mut now = 1.0;
+
+    click(&mut app, ID_RECOVERY_DISCARD, &mut now);
+
+    assert_eq!(app.take_notices(), ["已丢弃崩溃恢复日志"]);
+    assert_eq!(toast_text(&app), "已丢弃崩溃恢复日志");
 }
 
 fn render(project: &Project, folder: &Path) -> Vec<f32> {

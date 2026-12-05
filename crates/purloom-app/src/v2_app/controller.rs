@@ -981,11 +981,10 @@ impl V2Controller {
 fn age_label(now_ms: u64, then_ms: u64) -> String {
     let secs = now_ms.saturating_sub(then_ms) / 1000;
     match secs {
-        0..=59 => "just now".to_owned(),
-        60..=3_599 => format!("{} min ago", secs / 60),
-        3_600..=86_399 => format!("{} h ago", secs / 3_600),
-        86_400..=172_799 => "1 day ago".to_owned(),
-        _ => format!("{} days ago", secs / 86_400),
+        0..=59 => "刚刚".to_owned(),
+        60..=3_599 => format!("{} 分钟前", secs / 60),
+        3_600..=86_399 => format!("{} 小时前", secs / 3_600),
+        _ => format!("{} 天前", secs / 86_400),
     }
 }
 
@@ -1001,15 +1000,15 @@ mod tests {
     #[test]
     fn a_checkpoint_age_reads_in_the_largest_whole_unit() {
         let at = |secs: u64| age_label(secs * 1000 + 5, 5);
-        assert_eq!(at(0), "just now");
-        assert_eq!(at(59), "just now");
-        assert_eq!(at(60), "1 min ago");
-        assert_eq!(at(3_599), "59 min ago");
-        assert_eq!(at(3_600), "1 h ago");
-        assert_eq!(at(86_399), "23 h ago");
-        assert_eq!(at(86_400), "1 day ago");
-        assert_eq!(at(172_800), "2 days ago");
-        assert_eq!(age_label(1_000, 9_000), "just now");
+        assert_eq!(at(0), "刚刚");
+        assert_eq!(at(59), "刚刚");
+        assert_eq!(at(60), "1 分钟前");
+        assert_eq!(at(3_599), "59 分钟前");
+        assert_eq!(at(3_600), "1 小时前");
+        assert_eq!(at(86_399), "23 小时前");
+        assert_eq!(at(86_400), "1 天前");
+        assert_eq!(at(172_800), "2 天前");
+        assert_eq!(age_label(1_000, 9_000), "刚刚");
     }
 
     #[test]

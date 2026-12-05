@@ -1,6 +1,6 @@
 //! Non-blurred modal dialogs & inline plugin crash banner for Purloom Studio v2:
 //! - `SettingsModal`: `General`, `Audio`, `Shortcuts`, `Theme`, `Extensions / CLAP`
-//! - `CrashRecoveryModal`: startup recovery journal prompt (`Recover Last Session` / `Discard Recovery`)
+//! - `CrashRecoveryModal`: startup recovery journal prompt (recover or discard the last session)
 //! - `ClapCrashBanner`: inline worker fault banner (`Plugin X crashed — Reload | Bypass | Details`)
 //!
 //! All cards render opaque/crisp with subtle `E4Float` drop shadows and zero `Backdrop::Blur`
@@ -3931,7 +3931,7 @@ fn pur_draw_default_paths_row(
     );
 }
 
-/// Computes layout for the Crash Recovery Startup Modal (`Recover Last Session` / `Discard Recovery`).
+/// Computes layout for the crash recovery startup modal (recover or discard the last session).
 pub fn layout_crash_recovery_modal(
     win: Rect,
     vm: &CrashRecoveryPromptVm,
@@ -4003,6 +4003,34 @@ pub fn handle_crash_recovery_click(id: WidgetId) -> Option<SettingsUiAction> {
     }
 }
 
+struct CrashRecoveryTexts {
+    title: &'static str,
+    project: String,
+    detail: String,
+    discard: &'static str,
+    recover: &'static str,
+}
+
+fn crash_recovery_texts(vm: &CrashRecoveryPromptVm) -> CrashRecoveryTexts {
+    let (title, detail) = match &vm.corrupted_reason {
+        Some(reason) => ("崩溃恢复日志已损坏", format!("完整性校验失败：{reason}")),
+        None => (
+            "要恢复未保存的会话吗？",
+            format!(
+                "快照：{}（{}），已通过 BLAKE3 校验",
+                vm.checkpoint_file, vm.timestamp_label
+            ),
+        ),
+    };
+    CrashRecoveryTexts {
+        title,
+        project: format!("项目：{}  ·  修订 {}", vm.project_title, vm.revision),
+        detail,
+        discard: "丢弃恢复",
+        recover: "恢复上次会话",
+    }
+}
+
 pub fn paint_crash_recovery_modal(
     ctx: &mut PaintCtx<'_>,
     layout: &CrashRecoveryModalLayout,
@@ -4039,12 +4067,9 @@ pub fn paint_crash_recovery_modal(
         radius: 4.5,
         color: accent,
     });
+    let texts = crash_recovery_texts(vm);
     ctx.text.draw_label(
-        if vm.corrupted_reason.is_some() {
-            "Corrupted Crash Recovery Journal"
-        } else {
-            "Recover Unsaved Session?"
-        },
+        texts.title,
         &type_scale::LABEL_13.with_weight(600),
         Rect::new(
             layout.header.x + 16.0,
@@ -4059,25 +4084,16 @@ pub fn paint_crash_recovery_modal(
 
     draw_well(layout.body, radius::CARD, Some(pal.sheet), pal, ctx.cmds);
     let inner = layout.body.inflate_xy(-12.0, -10.0);
-    let line1 = format!("Project: {}  ·  Revision {}", vm.project_title, vm.revision);
     ctx.text.draw_label(
-        &line1,
+        &texts.project,
         &type_scale::LABEL_12,
         Rect::new(inner.x, inner.y, inner.width, 18.0),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
     );
-    let line2 = if let Some(reason) = &vm.corrupted_reason {
-        format!("Integrity check failed: {reason}")
-    } else {
-        format!(
-            "Snapshot: {} ({}) — BLAKE3 verified",
-            vm.checkpoint_file, vm.timestamp_label
-        )
-    };
     ctx.text.draw_label(
-        &line2,
+        &texts.detail,
         &type_scale::BODY_12,
         Rect::new(inner.x, inner.y + 24.0, inner.width, 20.0),
         TextAlign::Start,
@@ -4100,7 +4116,7 @@ pub fn paint_crash_recovery_modal(
     draw_pill_button(
         ctx,
         layout.discard_btn,
-        Some("Discard Recovery"),
+        Some(texts.discard),
         None,
         PillVariant::Neutral,
         WidgetState::from_input(ID_RECOVERY_DISCARD, input),
@@ -4109,7 +4125,7 @@ pub fn paint_crash_recovery_modal(
         draw_pill_button(
             ctx,
             rr,
-            Some("Recover Last Session"),
+            Some(texts.recover),
             None,
             PillVariant::Primary,
             WidgetState::from_input(ID_RECOVERY_RECOVER, input),
@@ -4449,6 +4465,36 @@ mod tests {
     }
 
     #[test]
+    fn the_recovery_prompt_speaks_chinese() {
+        let prompt = CrashRecoveryPromptVm {
+            open: true,
+            project_title: "Midnight".to_owned(),
+            project_path: "/music/Midnight".to_owned(),
+            revision: 42,
+            timestamp_label: "3 分钟前".to_owned(),
+            checkpoint_file: "checkpoint-rev-42.purloom".to_owned(),
+            corrupted_reason: None,
+        };
+        let texts = crash_recovery_texts(&prompt);
+        assert_eq!(texts.title, "要恢复未保存的会话吗？");
+        assert_eq!(texts.project, "项目：Midnight  ·  修订 42");
+        assert_eq!(
+            texts.detail,
+            "快照：checkpoint-rev-42.purloom（3 分钟前），已通过 BLAKE3 校验"
+        );
+        assert_eq!(texts.discard, "丢弃恢复");
+        assert_eq!(texts.recover, "恢复上次会话");
+
+        let damaged = CrashRecoveryPromptVm {
+            corrupted_reason: Some("BLAKE3 mismatch".to_owned()),
+            ..prompt
+        };
+        let texts = crash_recovery_texts(&damaged);
+        assert_eq!(texts.title, "崩溃恢复日志已损坏");
+        assert_eq!(texts.detail, "完整性校验失败：BLAKE3 mismatch");
+    }
+
+    #[test]
     fn crash_recovery_and_clap_banner_clicks_and_hits_work() {
         let win = Rect::new(0.0, 0.0, 1440.0, 900.0);
         let rec_vm = CrashRecoveryPromptVm {
@@ -4456,7 +4502,7 @@ mod tests {
             project_title: "Midnight".to_owned(),
             project_path: r"D:\Projects\Midnight".to_owned(),
             revision: 42,
-            timestamp_label: "just now".to_owned(),
+            timestamp_label: "刚刚".to_owned(),
             checkpoint_file: "checkpoint-rev-42.purloom".to_owned(),
             corrupted_reason: None,
         };

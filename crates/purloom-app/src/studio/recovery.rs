@@ -216,7 +216,7 @@ impl Studio {
             Ok(_) => state.written_revision = Some(revision),
             Err(text) => self.events.push(StudioEvent::Notice {
                 kind: NoticeKind::Error,
-                text: format!("Auto-save recovery checkpoint failed: {text}"),
+                text: format!("自动保存恢复检查点失败：{text}"),
             }),
         }
     }
@@ -254,9 +254,9 @@ impl Studio {
                 self.events
                     .push(StudioEvent::RecoveryOffered { folder, info });
             }
-            RecoveryProbe::Corrupted { reason, .. } => self.warn(format!(
-                "The crash-recovery checkpoint of this project cannot be used: {reason}"
-            )),
+            RecoveryProbe::Corrupted { reason, .. } => {
+                self.warn(format!("这个工程的崩溃恢复检查点无法使用：{reason}"));
+            }
             RecoveryProbe::Clean | RecoveryProbe::None => {}
         }
     }
@@ -363,7 +363,8 @@ mod tests {
         }));
         assert!(matches!(
             studio.take_events().as_slice(),
-            [StudioEvent::Notice { kind: NoticeKind::Error, text }] if text.contains("disk full")
+            [StudioEvent::Notice { kind: NoticeKind::Error, text }]
+                if text.starts_with("自动保存恢复检查点失败") && text.contains("disk full")
         ));
     }
 
@@ -380,7 +381,8 @@ mod tests {
         }));
         assert!(matches!(
             studio.take_events().as_slice(),
-            [StudioEvent::Notice { kind: NoticeKind::Warning, text }] if text.contains("BLAKE3 mismatch")
+            [StudioEvent::Notice { kind: NoticeKind::Warning, text }]
+                if text.starts_with("这个工程的崩溃恢复检查点无法使用") && text.contains("BLAKE3 mismatch")
         ));
     }
 }
