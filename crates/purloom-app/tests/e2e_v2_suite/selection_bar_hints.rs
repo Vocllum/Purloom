@@ -81,7 +81,7 @@ fn expected_hint(
         (
             "反转音频片段",
             String::new(),
-            "单击 切换倒放，再点一次恢复正向",
+            "单击 切换倒放，再单击一次恢复正向",
         )
     } else if id == selection_bar::ID_SELBAR_NORMALIZE {
         (

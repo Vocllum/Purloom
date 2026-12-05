@@ -592,7 +592,7 @@ pub(crate) fn resolve_context_hint(
         return Some(selection_bar_hint(
             "反转音频片段",
             "",
-            "单击 切换倒放，再点一次恢复正向",
+            "单击 切换倒放，再单击一次恢复正向",
         ));
     }
     if id == selection_bar::ID_SELBAR_NORMALIZE {
@@ -1781,7 +1781,7 @@ mod tests {
                 ID_SELBAR_REVERSE,
                 "反转音频片段",
                 "",
-                "单击 切换倒放，再点一次恢复正向",
+                "单击 切换倒放，再单击一次恢复正向",
             ),
             (
                 "归一",
