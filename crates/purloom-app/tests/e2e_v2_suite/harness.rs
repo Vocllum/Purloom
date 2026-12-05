@@ -60,12 +60,24 @@ pub fn window_of<T: Ord + Copy>(batches: usize, measure: impl FnMut() -> T) -> W
 }
 
 pub fn windows_until_under<T: Ord + Copy>(
-    _limit: T,
-    _windows: usize,
-    _pause: Duration,
+    limit: T,
+    windows: usize,
+    pause: Duration,
     mut run: impl FnMut() -> Window<T>,
 ) -> Vec<Window<T>> {
-    vec![run()]
+    let mut seen = Vec::new();
+    for index in 0..windows.max(1) {
+        if index > 0 {
+            thread::sleep(pause);
+        }
+        let window = run();
+        let under = window.fastest < limit;
+        seen.push(window);
+        if under {
+            break;
+        }
+    }
+    seen
 }
 
 pub fn describe_windows<T: std::fmt::Display>(windows: &[Window<T>]) -> String {

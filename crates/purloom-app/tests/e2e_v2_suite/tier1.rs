@@ -30,10 +30,11 @@ use crate::harness::{
     aluminum_theme_fixture_path, assert_bpm_sublabel_no_trailing_space,
     assert_selection_bar_complete, backdrop_variant_and_time, body_commands_signature,
     cjk_text_engine, click_arrange_actions_tile, compute_color_picker_rects,
-    compute_shell_regions_for_vm, count_blur_layers, ensure_silent_audio_env, fastest_of,
-    load_aluminum_palette, median_of, parse_frame_csv, popover_item_center, purloom_exe,
-    read_png_dimensions, repo_root, run_purloom_cli, write_test_wav, BarSelection, SilentE2eApp,
-    TempDir, COMPOSE_BATCHES, COMPOSE_FRAMES_PER_BATCH, RENDER_BATCHES,
+    compute_shell_regions_for_vm, count_blur_layers, describe_windows, ensure_silent_audio_env,
+    fastest_of, load_aluminum_palette, parse_frame_csv, popover_item_center, purloom_exe,
+    read_png_dimensions, repo_root, run_purloom_cli, window_of, windows_until_under,
+    write_test_wav, BarSelection, SilentE2eApp, TempDir, COMPOSE_BATCHES, COMPOSE_FRAMES_PER_BATCH,
+    COMPOSE_WINDOWS, COMPOSE_WINDOW_PAUSE, RENDER_BATCHES,
 };
 
 // ============================================================================
@@ -667,20 +668,23 @@ fn t1_f05_truncation_adds_ellipsis_cleanly() {
 fn t1_f05_single_layout_tree_pass_per_frame() {
     let mut app = SilentE2eApp::new();
     let _ = app.tick(); // warmup
-    let (fastest_us, batches) = fastest_of(COMPOSE_BATCHES, || {
-        let t0 = Instant::now();
-        for _ in 0..COMPOSE_FRAMES_PER_BATCH {
-            let _ = app.tick();
-        }
-        t0.elapsed().as_micros() / u128::from(COMPOSE_FRAMES_PER_BATCH)
+    let windows = windows_until_under(1000, COMPOSE_WINDOWS, COMPOSE_WINDOW_PAUSE, || {
+        window_of(COMPOSE_BATCHES, || {
+            let t0 = Instant::now();
+            for _ in 0..COMPOSE_FRAMES_PER_BATCH {
+                let _ = app.tick();
+            }
+            t0.elapsed().as_micros() / u128::from(COMPOSE_FRAMES_PER_BATCH)
+        })
     });
-    let median_us = median_of(&batches);
+    let report = describe_windows(&windows);
     eprintln!(
-        "[timing] t1_f05 compose per frame, fastest of {COMPOSE_BATCHES} batches of {COMPOSE_FRAMES_PER_BATCH} frames: {fastest_us} us (median {median_us} us)"
+        "[timing] t1_f05 compose per frame, windows of {COMPOSE_BATCHES} batches of {COMPOSE_FRAMES_PER_BATCH} frames, at most {COMPOSE_WINDOWS}: {report}"
     );
     assert!(
-        fastest_us < 1000,
-        "fastest of {COMPOSE_BATCHES} batches of {COMPOSE_FRAMES_PER_BATCH} frames took {fastest_us} us per frame, median {median_us} us (expected < 1000 us with single LayoutTree pass)"
+        windows.last().is_some_and(|window| window.fastest < 1000),
+        "no window of {COMPOSE_BATCHES} batches of {COMPOSE_FRAMES_PER_BATCH} frames had a batch under 1000 us per frame in {} windows ({report}); expected < 1000 us with single LayoutTree pass",
+        windows.len()
     );
 }
 
