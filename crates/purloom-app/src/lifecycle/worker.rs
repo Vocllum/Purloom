@@ -14,6 +14,7 @@ use purloom_core::{
 };
 
 use super::paths::{project_file, project_folder};
+use super::recovery::{self, RecoveryProbe, RecoverySnapshotInfo};
 use super::texts::{
     file_label, folder_missing_text, import_error_text, not_a_file_text, open_error_text,
     save_error_text, short, AssetNotice,
@@ -95,6 +96,16 @@ pub enum Job {
         def: Box<SuiteDef>,
     },
     LoadSuite(SuiteFile<SuiteInsertTarget>),
+    Checkpoint {
+        generation: Generation,
+        revision: u64,
+        snapshot: Project,
+        folder: PathBuf,
+    },
+    Probe {
+        generation: Generation,
+        folder: PathBuf,
+    },
 }
 
 #[derive(Debug)]
@@ -102,6 +113,7 @@ pub struct Opened {
     pub folder: PathBuf,
     pub project: Project,
     pub statuses: Vec<AssetNotice>,
+    pub recovery: RecoveryProbe,
 }
 
 #[derive(Debug)]
@@ -135,6 +147,15 @@ pub enum Done {
         file: SuiteFile<SuiteInsertTarget>,
         result: Result<Box<SuiteDef>, String>,
     },
+    Checkpointed {
+        generation: Generation,
+        revision: u64,
+        result: Result<RecoverySnapshotInfo, String>,
+    },
+    Probed {
+        generation: Generation,
+        probe: RecoveryProbe,
+    },
 }
 
 impl Done {
@@ -142,7 +163,9 @@ impl Done {
         match self {
             Self::Saved { generation, .. }
             | Self::Opened { generation, .. }
-            | Self::Imported { generation, .. } => *generation,
+            | Self::Imported { generation, .. }
+            | Self::Checkpointed { generation, .. }
+            | Self::Probed { generation, .. } => *generation,
             Self::SuiteSaved { file, .. } => file.generation,
             Self::SuiteLoaded { file, .. } => file.generation,
         }
@@ -265,6 +288,29 @@ fn run(job: Job) -> Done {
             result: run_guarded(|| load_suite_file(&file.path).map(Box::new)),
             file,
         },
+        Job::Checkpoint {
+            generation,
+            revision,
+            snapshot,
+            folder,
+        } => Done::Checkpointed {
+            generation,
+            revision,
+            result: run_guarded(|| {
+                recovery::write_checkpoint(&folder, &snapshot, revision)
+                    .map_err(|error| error.to_string())
+            }),
+        },
+        Job::Probe { generation, folder } => Done::Probed {
+            generation,
+            probe: run_guarded(|| Ok(recovery::probe(&folder))).unwrap_or_else(|reason| {
+                RecoveryProbe::Corrupted {
+                    reason,
+                    journal_path: recovery::recovery_dir_for(&folder)
+                        .join(recovery::RECOVERY_JOURNAL_FILE),
+                }
+            }),
+        },
     }
 }
 
@@ -336,6 +382,7 @@ fn open(file: &Path) -> Result<Opened, String> {
         folder: folder.to_path_buf(),
         project: opened.project,
         statuses,
+        recovery: recovery::probe(folder),
     })
 }
 

@@ -6,6 +6,7 @@ use purloom_core::{DeviceId, TrackId};
 use super::{RecordedClip, RecordingError};
 
 use crate::export_job::ExportSummary;
+use crate::lifecycle::recovery::RecoverySnapshotInfo;
 use crate::lifecycle::{Generation, SuiteInsertTarget};
 use crate::playback::PlaybackState;
 
@@ -53,6 +54,10 @@ pub enum StudioEvent {
         generation: Generation,
         track: TrackId,
         result: Result<RecordedClip, RecordingError>,
+    },
+    RecoveryOffered {
+        folder: PathBuf,
+        info: RecoverySnapshotInfo,
     },
 }
 

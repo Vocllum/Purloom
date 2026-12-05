@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::legacy_domain::views::ControlPhase as UiControlPhase;
 use purloom_core::{ClipId, Command as CoreCommand, NoteId, Target, TrackId};
@@ -10,13 +11,16 @@ use purloom_ui_core::InputEvent;
 
 use crate::lifecycle::{Choice, V2FileDialogs};
 use crate::studio::{
-    AutoRecordSession, AutoWriteMode, NoticeKind, Polled, Services, Studio, StudioEvent,
+    AutoRecordSession, AutoWriteMode, NoticeKind, Polled, RecoverySnapshotInfo, Services, Studio,
+    StudioEvent,
 };
 use crate::v2_sync::{self, V2SyncState};
 use crate::Applied;
 
 use super::actions_transport::format_key_signature_spec;
 use super::{ActiveGesture, UiLocalVmSnapshot, V2Controller, V2FrameStep};
+
+const MIN_CHECKPOINT_INTERVAL_SECS: u32 = 15;
 
 impl Drop for V2Controller {
     fn drop(&mut self) {
@@ -55,6 +59,8 @@ impl V2Controller {
         } else {
             super::actions_settings::V2SettingsRuntime::default()
         };
+        let startup_probe =
+            owned_starter_dir.is_none() && studio.is_open() && studio.folder().is_some();
         let mut controller = Self {
             studio,
             workbench,
@@ -80,6 +86,7 @@ impl V2Controller {
             last_error: None,
             notices: Vec::new(),
             unsaved_choice: Choice::Discard,
+            startup_probe,
         };
         controller.reconcile_vm_with_studio();
         if !bundled_text {
@@ -174,8 +181,17 @@ impl V2Controller {
             self.was_playing = false;
         }
 
-        let polled = self.studio.poll(now_s);
+        if std::mem::take(&mut self.startup_probe) {
+            self.studio.request_recovery_probe();
+        }
+        let mut polled = self.studio.poll(now_s);
         self.drain_studio_events();
+        let checkpoint_wake = self.run_autosave(now_s);
+        self.drain_studio_events();
+        polled.wake_at = match (polled.wake_at, checkpoint_wake) {
+            (Some(audio), Some(checkpoint)) => Some(audio.min(checkpoint)),
+            (audio, checkpoint) => audio.or(checkpoint),
+        };
         self.update_auto_record_transport();
 
         v2_sync::sync_from_studio(
@@ -192,6 +208,39 @@ impl V2Controller {
             self.should_close = true;
         }
         polled
+    }
+
+    fn run_autosave(&mut self, now_s: f64) -> Option<f64> {
+        let profile = &self.settings_runtime.profile;
+        if !profile.autosave_enabled
+            || !profile.auto_recovery_enabled
+            || self.owned_starter_dir.is_some()
+            || self.workbench.vm.crash_recovery.open
+        {
+            return None;
+        }
+        let interval_s = f64::from(
+            profile
+                .autosave_interval_secs
+                .max(MIN_CHECKPOINT_INTERVAL_SECS),
+        );
+        self.studio.checkpoint_if_due(now_s, interval_s);
+        self.studio.checkpoint_wake_at(interval_s)
+    }
+
+    fn offer_recovery(&mut self, folder: &Path, info: &RecoverySnapshotInfo) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        let prompt = &mut self.workbench.vm.crash_recovery;
+        prompt.project_title = info.project_identity.clone();
+        prompt.project_path = folder.display().to_string();
+        prompt.revision = info.revision;
+        prompt.timestamp_label = age_label(now_ms, info.timestamp_ms);
+        prompt.checkpoint_file = info.checkpoint_file.clone();
+        prompt.corrupted_reason = None;
+        self.workbench
+            .open_crash_recovery(info.checkpoint_file.clone());
     }
 
     fn update_auto_record_transport(&mut self) {
@@ -526,6 +575,11 @@ impl V2Controller {
                 }
                 StudioEvent::RecordingFinished { result: Ok(_), .. } => {
                     self.record_notice("Recording saved");
+                }
+                StudioEvent::RecoveryOffered { folder, info } => {
+                    if self.settings_runtime.profile.auto_recovery_enabled {
+                        self.offer_recovery(&folder, &info);
+                    }
                 }
                 _ => {}
             }
@@ -924,13 +978,39 @@ impl V2Controller {
     }
 }
 
+fn age_label(now_ms: u64, then_ms: u64) -> String {
+    let secs = now_ms.saturating_sub(then_ms) / 1000;
+    match secs {
+        0..=59 => "just now".to_owned(),
+        60..=3_599 => format!("{} min ago", secs / 60),
+        3_600..=86_399 => format!("{} h ago", secs / 3_600),
+        86_400..=172_799 => "1 day ago".to_owned(),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use purloom_core::{Addr, DeviceId, ParamKey};
     use purloom_features::{ControlPhase, V2Action};
 
+    use super::age_label;
     use crate::studio::Services;
     use crate::v2_app::{ActiveGesture, V2HeadlessApp};
+
+    #[test]
+    fn a_checkpoint_age_reads_in_the_largest_whole_unit() {
+        let at = |secs: u64| age_label(secs * 1000 + 5, 5);
+        assert_eq!(at(0), "just now");
+        assert_eq!(at(59), "just now");
+        assert_eq!(at(60), "1 min ago");
+        assert_eq!(at(3_599), "59 min ago");
+        assert_eq!(at(3_600), "1 h ago");
+        assert_eq!(at(86_399), "23 h ago");
+        assert_eq!(at(86_400), "1 day ago");
+        assert_eq!(at(172_800), "2 days ago");
+        assert_eq!(age_label(1_000, 9_000), "just now");
+    }
 
     #[test]
     fn control_phase_cancel_closes_grouped_gesture_and_reverts_bpm() {

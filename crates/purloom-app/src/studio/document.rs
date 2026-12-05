@@ -17,14 +17,14 @@ impl Studio {
         self.stop_preview();
         self.clear_suggestion_audition();
         self.end_recording(RecordingError::TargetChanged);
-        let (project, statuses, folder, notices) = match replacement {
+        let (project, statuses, folder, notices, recovery) = match replacement {
             Replacement::Created { folder } => {
                 let project = self
                     .exec
                     .created
                     .take()
                     .unwrap_or_else(crate::lifecycle::fresh_project);
-                (project, BTreeMap::new(), folder, Vec::new())
+                (project, BTreeMap::new(), folder, Vec::new(), None)
             }
             Replacement::Opened(opened) => {
                 let assets = opened.project.assets().keys();
@@ -36,7 +36,13 @@ impl Studio {
                     .map(|notice| asset_notice_text(&opened.project, notice.id, &notice.status))
                     .collect();
                 statuses.extend(opened.statuses.into_iter().map(|n| (n.id, n.status)));
-                (opened.project, statuses, opened.folder, texts)
+                (
+                    opened.project,
+                    statuses,
+                    opened.folder,
+                    texts,
+                    Some(opened.recovery),
+                )
             }
         };
         self.set_midi_arm(None);
@@ -58,6 +64,9 @@ impl Studio {
         self.bind_audio();
         self.events.push(StudioEvent::Opened { folder });
         self.warn_batch(notices);
+        if let Some(probe) = recovery {
+            self.offer_recovery(probe);
+        }
     }
 
     pub(super) fn commit_import(

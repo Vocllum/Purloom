@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use purloom_app::lifecycle::{
     AssetNotice, Choice, Done, Generation as G, ImportOutcome, Intent, Opened,
 };
-use purloom_app::studio::{Act, Input, Question, Replacement, Request};
+use purloom_app::studio::{Act, Input, Question, RecoveryProbe, Replacement, Request};
 use purloom_audio_io::{ImportedWav, PyramidBuilder};
 use purloom_core::{AssetId, AssetStatus, Project};
 
@@ -71,6 +71,7 @@ pub fn project_in(folder: &str) -> Opened {
             id: AssetId(1),
             status: AssetStatus::Missing,
         }],
+        recovery: RecoveryProbe::None,
     }
 }
 
