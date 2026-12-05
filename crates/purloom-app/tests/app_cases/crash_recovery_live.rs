@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1267,5 +1267,34 @@ fn an_open_that_lands_first_is_not_followed_by_a_dirty_journal_of_the_old_projec
     assert!(
         not_offered(&old),
         "a checkpoint queued behind the open wrote the discarded edit back"
+    );
+}
+
+#[test]
+fn retiring_a_checkpoint_does_not_repeat_while_the_project_stays_clean() {
+    let dir = TempDir::new("retire-once");
+    let folder = project_folder(&dir, "song");
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let mut services = Services::headless();
+    let counter = Arc::clone(&wakes);
+    services.wake = Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    let studio = Studio::open_folder(&folder, services).unwrap();
+    let mut ctrl = V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
+    ctrl.set_settings_runtime(runtime(true, true));
+    undone_to_the_saved_state(&mut ctrl, &folder);
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, &folder).is_none()
+    }));
+    pump_for(&mut ctrl, 0.0, SETTLE);
+    let settled = wakes.load(Ordering::SeqCst);
+
+    pump_for(&mut ctrl, 1.0, SETTLE);
+
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        settled,
+        "polling a clean project keeps queueing work for the project worker"
     );
 }
