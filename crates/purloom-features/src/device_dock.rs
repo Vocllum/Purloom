@@ -46,9 +46,16 @@ pub const ID_CONTAINER_ADD_STAGE_BASE: WidgetId = WidgetId::named("dock.containe
 pub const ID_CONTAINER_ADD_LAYER_BASE: WidgetId = WidgetId::named("dock.container.add_layer");
 pub const ID_DOCK_LANES_TOGGLE: WidgetId = WidgetId::named("dock.lanes_toggle");
 pub const ID_DOCK_ADD_PARALLEL_LANE: WidgetId = WidgetId::named("dock.lanes.add_parallel");
+pub const ID_DOCK_SCROLL_AREA: WidgetId = WidgetId::named("dock.scroll_area");
+pub const ID_DOCK_SCROLLBAR: WidgetId = WidgetId::named("dock.scrollbar");
 pub const ID_MOD_DOCK_TOGGLE: WidgetId = WidgetId::named("dock.mod.header_toggle");
 
 pub const GRID_CELL_W: f32 = 108.0;
+pub const DOCK_CHAIN_GAP: f32 = 18.0;
+pub const DOCK_CHAIN_TRAILING_W: f32 = 24.0;
+pub const DOCK_SCROLL_EDGE: f32 = 12.0;
+const DOCK_SCROLLBAR_H: f32 = 5.0;
+const DOCK_SCROLLBAR_MIN_THUMB: f32 = 18.0;
 pub const GRID_LANE_H: f32 = 214.0;
 pub const MULTI_LANE_BODY_MIN_H: f32 = 304.0;
 
@@ -583,6 +590,104 @@ pub struct DockLayout {
     pub mixer: Option<MixerLayout>,
     pub mixer_toggles: [Rect; 3],
     pub clip_editor: Option<ClipDockLayout>,
+    pub scroll_x: f32,
+    pub max_scroll_x: f32,
+    pub content_w: f32,
+    pub scrollbar: Option<DockScrollbar>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DockScrollbar {
+    pub track: Rect,
+    pub thumb: Rect,
+    pub hit: Rect,
+}
+
+pub fn dock_owns_wheel(layout: &DockLayout, id: WidgetId) -> bool {
+    id == ID_DOCK_SCROLL_AREA
+        || id == ID_DOCK_SCROLLBAR
+        || layout.cards.iter().any(|card| {
+            card.knob_rects
+                .iter()
+                .any(|&(pid, _)| id == ID_DEV_PARAM_BASE.child(pid))
+                || id == ID_EQ_CURVE_BASE.child(card.device_id)
+                || card.eq_node_rects.iter().any(|&(band, _)| {
+                    id == ID_EQ_NODE_BASE.child(card.device_id * 16 + band as u64)
+                })
+                || card.mod_strip.as_ref().is_some_and(|strip| {
+                    strip.slots.iter().any(|slot| {
+                        id == ID_MOD_CHIP_BASE.child(slot.slot_id)
+                            || id == ID_MOD_DEPTH_BASE.child(slot.slot_id)
+                    })
+                })
+        })
+}
+
+pub fn dock_focus_target(layout: &DockLayout, id: WidgetId) -> Option<(Rect, Rect)> {
+    layout.cards.iter().find_map(|card| {
+        let control = card
+            .knob_rects
+            .iter()
+            .find(|&&(pid, _)| id == ID_DEV_PARAM_BASE.child(pid))
+            .map(|&(_, rect)| rect)
+            .or_else(|| {
+                card.eq_curve_rect
+                    .filter(|_| id == ID_EQ_CURVE_BASE.child(card.device_id))
+            })
+            .or_else(|| {
+                card.eq_node_rects
+                    .iter()
+                    .find(|&&(band, _)| {
+                        id == ID_EQ_NODE_BASE.child(card.device_id * 16 + band as u64)
+                    })
+                    .map(|&(_, rect)| rect)
+            })?;
+        Some((card.rect, control))
+    })
+}
+
+pub fn dock_scroll_to_reveal(layout: &DockLayout, rect: Rect) -> Option<f32> {
+    let body = layout.body;
+    if rect.x >= body.x && rect.right() <= body.right() {
+        return None;
+    }
+    let right_margin = if layout
+        .cards
+        .last()
+        .is_some_and(|card| card.rect.right() == rect.right())
+    {
+        DOCK_CHAIN_TRAILING_W
+    } else {
+        DOCK_SCROLL_EDGE
+    };
+    let wanted = if rect.width + 2.0 * DOCK_SCROLL_EDGE > body.width {
+        rect.x - body.x
+    } else if rect.x < body.x {
+        rect.x - (body.x + DOCK_SCROLL_EDGE)
+    } else {
+        rect.right() + right_margin - body.right()
+    };
+    Some((layout.scroll_x + wanted).clamp(0.0, layout.max_scroll_x))
+}
+
+fn add_focusable(hits: &mut HitStack, region: HitRegion, body: Rect, anchors: &mut usize) {
+    if region.rect.intersect(body).is_empty() {
+        let rows = body.height.max(1.0) as usize;
+        let dx = (*anchors / rows) as f32;
+        let dy = (*anchors % rows) as f32;
+        *anchors += 1;
+        let x = if region.rect.x < body.x {
+            body.x + dx
+        } else {
+            body.right() - 1.0 - dx
+        };
+        hits.add(
+            HitRegion::new(region.id, Rect::new(x, body.y + dy, 1.0, 1.0), Sense::FOCUS)
+                .layer(region.layer),
+        );
+    } else {
+        hits.add(region);
+    }
 }
 
 pub(crate) fn displayed_param_ids(dev: &DeviceVm) -> Vec<u64> {
@@ -949,32 +1054,37 @@ pub fn layout_dock_with_state(
     let lane1_cy = body.y + lane1_h * 0.5;
 
     let show_chain_slots = body.width >= 120.0 && lane1_h >= 40.0;
-    let between_step = if show_chain_slots { 18.0 } else { 8.0 };
+    let between_step = if show_chain_slots {
+        DOCK_CHAIN_GAP
+    } else {
+        8.0
+    };
     let trailing_reserve = if show_chain_slots && !vm.devices.is_empty() {
-        24.0
+        DOCK_CHAIN_TRAILING_W
     } else {
         0.0
     };
     let between_count = vm.devices.len().saturating_sub(1);
-    let avail = (body.width - between_step * between_count as f32 - trailing_reserve).max(0.0);
     let raw_cols: Vec<usize> = vm.devices.iter().map(device_grid_cols).collect();
-    let total_cols: usize = raw_cols.iter().sum::<usize>().max(1);
-    let unit_w = if (total_cols as f32 * GRID_CELL_W) > avail {
-        (avail / total_cols as f32).clamp(8.0, GRID_CELL_W)
+    let total_cols: usize = raw_cols.iter().sum();
+    let content_w =
+        total_cols as f32 * GRID_CELL_W + between_step * between_count as f32 + trailing_reserve;
+    let max_scroll_x = (content_w - body.width).max(0.0);
+    let scroll_x = if vm.dock_scroll_x.is_finite() {
+        vm.dock_scroll_x.clamp(0.0, max_scroll_x)
     } else {
-        GRID_CELL_W
+        0.0
     };
 
-    let mut x = body.x;
+    let mut x = body.x - scroll_x;
     let mut cards_out = Vec::with_capacity(vm.devices.len());
     let mut chain_insert_slots = Vec::new();
     if vm.devices.is_empty() && show_chain_slots {
         chain_insert_slots.push((0usize, Rect::new(body.x + 8.0, lane1_cy - 13.0, 26.0, 26.0)));
     }
     for (idx, dev) in vm.devices.iter().enumerate() {
-        let w = raw_cols[idx] as f32 * unit_w;
-        let card_x = x.min(body.right());
-        let card_w = w.min((body.right() - card_x).max(0.0));
+        let card_x = x;
+        let card_w = raw_cols[idx] as f32 * GRID_CELL_W;
         let target_card_h = if dev.container.is_some() && multi_lane {
             body.height
         } else {
@@ -1445,19 +1555,13 @@ pub fn layout_dock_with_state(
         if show_chain_slots {
             if idx + 1 < vm.devices.len() {
                 let slot_x = card_r.right() + 2.0;
-                if slot_x + 14.0 <= body.right() + 0.01 {
-                    chain_insert_slots
-                        .push((idx + 1, Rect::new(slot_x, lane1_cy - 13.0, 14.0, 26.0)));
-                }
+                chain_insert_slots.push((idx + 1, Rect::new(slot_x, lane1_cy - 13.0, 14.0, 26.0)));
             } else {
                 let slot_x = card_r.right() + 3.0;
-                let slot_w = (body.right() - slot_x).min(19.0);
-                if slot_w >= 14.0 {
-                    chain_insert_slots.push((
-                        vm.devices.len(),
-                        Rect::new(slot_x, lane1_cy - 13.0, slot_w, 26.0),
-                    ));
-                }
+                chain_insert_slots.push((
+                    vm.devices.len(),
+                    Rect::new(slot_x, lane1_cy - 13.0, 19.0, 26.0),
+                ));
             }
         }
         x += card_w + between_step;
@@ -1468,7 +1572,12 @@ pub fn layout_dock_with_state(
         if multi_lane && !has_container_card && body.width >= 240.0 {
             let lane2_y = body.y + lane1_h + 10.0;
             let lane2_h = (body.bottom() - lane2_y).max(60.0);
-            let lane2_r = Rect::new(body.x, lane2_y, body.width, lane2_h);
+            let lane2_r = Rect::new(
+                body.x - scroll_x,
+                lane2_y,
+                content_w.max(body.width),
+                lane2_h,
+            );
             let add_w = 248.0_f32.min((lane2_r.width - 80.0).max(110.0));
             let add_btn = Rect::new(lane2_r.x + 62.0, lane2_r.center().y - 15.0, add_w, 30.0);
             (Some(lane2_r), add_btn)
@@ -1492,6 +1601,20 @@ pub fn layout_dock_with_state(
         mixer: None,
         mixer_toggles: [Rect::ZERO; 3],
         clip_editor: None,
+        scroll_x,
+        max_scroll_x,
+        content_w,
+        scrollbar: (max_scroll_x > 0.0).then(|| {
+            let track = Rect::new(body.x, body.bottom() + 1.5, body.width, DOCK_SCROLLBAR_H);
+            let thumb_w = (track.width * body.width / content_w)
+                .clamp(DOCK_SCROLLBAR_MIN_THUMB.min(track.width), track.width);
+            let thumb_x = track.x + (track.width - thumb_w) * scroll_x / max_scroll_x;
+            DockScrollbar {
+                track,
+                thumb: Rect::new(thumb_x, track.y, thumb_w, track.height),
+                hit: Rect::new(track.x, body.bottom(), track.width, 8.0),
+            }
+        }),
     }
 }
 
@@ -1534,17 +1657,6 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
             HitRegion::new(ID_MOD_DOCK_TOGGLE, layout.mod_header_btn, Sense::CLICK)
                 .layer(ZLayer::Base)
                 .cursor(CursorIcon::Pointer),
-        );
-    }
-    if !layout.parallel_add_btn.is_empty() {
-        hits.add(
-            HitRegion::new(
-                ID_DOCK_ADD_PARALLEL_LANE,
-                layout.parallel_add_btn,
-                Sense::CLICK,
-            )
-            .layer(ZLayer::Base)
-            .cursor(CursorIcon::Pointer),
         );
     }
     if let Some(mixer) = &layout.mixer {
@@ -1644,6 +1756,24 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
             );
         }
         return;
+    }
+    if layout.max_scroll_x > 0.0 {
+        hits.add(
+            HitRegion::new(ID_DOCK_SCROLL_AREA, layout.body, Sense::SCROLL).layer(ZLayer::Base),
+        );
+    }
+    hits.push_clip(layout.body);
+    let mut anchors = 0usize;
+    if !layout.parallel_add_btn.is_empty() {
+        hits.add(
+            HitRegion::new(
+                ID_DOCK_ADD_PARALLEL_LANE,
+                layout.parallel_add_btn,
+                Sense::CLICK,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::Pointer),
+        );
     }
     for card in &layout.cards {
         if let Some(strip) = &card.mod_strip {
@@ -1760,7 +1890,8 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
             );
         }
         if let Some(eq_r) = card.eq_curve_rect {
-            hits.add(
+            add_focusable(
+                hits,
                 HitRegion::new(
                     ID_EQ_CURVE_BASE.child(card.device_id),
                     eq_r,
@@ -1768,9 +1899,12 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                 )
                 .layer(ZLayer::Base)
                 .cursor(CursorIcon::Crosshair),
+                layout.body,
+                &mut anchors,
             );
             for &(band_idx, nr) in &card.eq_node_rects {
-                hits.add(
+                add_focusable(
+                    hits,
                     HitRegion::new(
                         ID_EQ_NODE_BASE.child(card.device_id * 16 + band_idx as u64),
                         nr,
@@ -1779,6 +1913,8 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                     .layer(ZLayer::Base)
                     .cursor(CursorIcon::Grab)
                     .slop(SMALL_TARGET_SLOP),
+                    layout.body,
+                    &mut anchors,
                 );
             }
         }
@@ -1864,7 +2000,8 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
             );
         }
         for &(pid, kr) in &card.knob_rects {
-            hits.add(
+            add_focusable(
+                hits,
                 HitRegion::new(
                     ID_DEV_PARAM_BASE.child(pid),
                     kr,
@@ -1873,6 +2010,8 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                 .layer(ZLayer::Base)
                 .cursor(CursorIcon::ResizeNs)
                 .auto_slop(),
+                layout.body,
+                &mut anchors,
             );
         }
         for &(m, mr) in &card.mode_rects {
@@ -1901,6 +2040,18 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                 .auto_slop(),
             );
         }
+    }
+    hits.pop_clip();
+    if let Some(bar) = &layout.scrollbar {
+        hits.add(
+            HitRegion::new(
+                ID_DOCK_SCROLLBAR,
+                bar.hit,
+                Sense::CLICK | Sense::DRAG | Sense::SCROLL,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::Pointer),
+        );
     }
 }
 
@@ -2213,13 +2364,20 @@ pub fn paint_dock_full(
             overlay.as_deref_mut(),
         );
     } else {
+        ctx.cmds.push(Command::PushClip(layout.body));
         paint_grid_rack_chassis(ctx, layout, track_color, input);
         for card in &layout.cards {
+            let exposed = card.rect.x >= layout.body.x - 0.01
+                && card.rect.right() <= layout.body.right() + 0.01;
             if let Some(dev) = vm.devices.iter().find(|d| d.id == card.device_id) {
                 if let Some(strip) = &card.mod_strip {
                     paint_mod_strip(ctx, strip, mod_state, track_color, input);
                 }
-                let ov_ref = overlay.as_deref_mut();
+                let ov_ref = if exposed {
+                    overlay.as_deref_mut()
+                } else {
+                    None
+                };
                 cards::paint_device_card_with_overlay(
                     ctx,
                     card,
@@ -2229,7 +2387,7 @@ pub fn paint_dock_full(
                     input,
                     ov_ref,
                 );
-                if let Some(ov) = overlay.as_deref_mut() {
+                if let Some(ov) = overlay.as_deref_mut().filter(|_| exposed) {
                     let telem = vm.device_telemetry.iter().find(|t| t.device_id == dev.id);
                     let spec = telem
                         .filter(|t| !t.spectrum_db.is_empty())
@@ -2352,6 +2510,25 @@ pub fn paint_dock_full(
                 );
             }
         }
+        ctx.cmds.push(Command::PopClip);
+        if let Some(bar) = &layout.scrollbar {
+            let state = WidgetState::from_input(ID_DOCK_SCROLLBAR, input);
+            let thumb_alpha = if state.hovered || state.pressed {
+                1.0
+            } else {
+                0.85
+            };
+            ctx.cmds.push(Command::Rect {
+                rect: bar.track,
+                radius: DOCK_SCROLLBAR_H * 0.5,
+                color: pal.line.with_alpha(0.45),
+            });
+            ctx.cmds.push(Command::Rect {
+                rect: bar.thumb,
+                radius: DOCK_SCROLLBAR_H * 0.5,
+                color: pal.line_strong.with_alpha(thumb_alpha),
+            });
+        }
     }
     ctx.cmds.push(Command::PopClip);
 }
@@ -2378,7 +2555,7 @@ fn paint_grid_rack_chassis(
         .map_or(cards_right, |(_, r)| r.right())
         + 8.0;
 
-    let mut gx = layout.body.x + GRID_CELL_W;
+    let mut gx = layout.body.x - layout.scroll_x + GRID_CELL_W;
     while gx < layout.body.right() - 8.0 {
         if gx >= open_start_x {
             ctx.cmds.push(Command::Line {
@@ -3918,9 +4095,10 @@ mod tests {
         });
 
         let ws = Workspace::default();
-        let dock_r = Rect::new(0.0, 0.0, 480.0, 300.0);
+        let dock_r = Rect::new(0.0, 0.0, 640.0, 300.0);
         let dock_l = layout_dock(dock_r, &vm, &ws);
         assert_eq!(dock_l.cards.len(), 2);
+        assert_eq!(dock_l.max_scroll_x, 0.0);
         assert_eq!(dock_l.cards[0].knob_rects.len(), 6);
         assert_eq!(dock_l.cards[0].knob_rects[0].0, 90_000);
         assert!(!dock_l.cards[0].all_params_rect.is_empty());
@@ -3947,7 +4125,7 @@ mod tests {
         assert!(hits.get(ID_DEV_ALL_PARAMS_BASE.child(90)).is_some());
 
         let eq_card = &dock_l.cards[1];
-        assert!(eq_card.preset_rect.is_empty());
+        assert!(!eq_card.preset_rect.intersects(eq_card.graph_toggle_rect));
         assert!(!eq_card.graph_toggle_rect.is_empty());
         let eq_hdr_hit = hits
             .get(ID_DEV_CARD_BASE.child(91))

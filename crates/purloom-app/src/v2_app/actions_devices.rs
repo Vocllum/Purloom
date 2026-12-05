@@ -343,6 +343,7 @@ impl V2Controller {
             V2Action::SelectDevice(id) => {
                 if self.studio.project().device(DeviceId(*id)).is_some() {
                     self.workbench.vm.selected_device_id = *id;
+                    self.workbench.reveal_selected_device();
                 }
             }
             V2Action::ToggleDeviceBypass(id) => {
@@ -358,6 +359,7 @@ impl V2Controller {
             V2Action::OpenDevicePeek(id) => {
                 if self.studio.project().device(DeviceId(*id)).is_some() {
                     self.workbench.vm.selected_device_id = *id;
+                    self.workbench.reveal_selected_device();
                     let target = PeekTarget::Device(*id);
                     if !self
                         .workbench

@@ -77,6 +77,12 @@ impl V2Workbench {
             self.context_menu = self.handle_secondary_press(id, pos, arr_l, pr_l, dock_l, actions);
             return;
         }
+        if id == crate::device_dock::ID_DOCK_SCROLLBAR {
+            if button == PointerButton::Primary {
+                self.begin_dock_thumb_drag(pos, dock_l);
+            }
+            return;
+        }
         if id == topbar::ID_BPM_FIELD {
             self.drag = Some(ActiveDrag::Bpm {
                 start_bpm: self.vm.bpm,

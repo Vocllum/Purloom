@@ -805,6 +805,13 @@ pub(crate) fn resolve_context_hint(
     if id == device_dock::ID_TAB_MIXER {
         return Some(ContextHint::new("Bottom Dock", "嵌入式混音台").modifiers("Click Switch"));
     }
+    if id == device_dock::ID_DOCK_SCROLLBAR {
+        return Some(
+            ContextHint::new("Bottom Dock", "设备栏")
+                .value(format!("{} 个设备", vm.devices.len()))
+                .modifiers("滚轮、触控板左右滑或拖动滚动条查看其余"),
+        );
+    }
     if id == device_dock::ID_MIX_TOGGLE_IO {
         return Some(
             ContextHint::new("Mixer", "输入 / 输出显示")

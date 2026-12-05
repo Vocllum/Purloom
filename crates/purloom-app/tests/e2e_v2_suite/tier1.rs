@@ -1871,7 +1871,16 @@ fn t1_f13_parallel_rack_bounds_1280_1440_1920() {
             &app.workbench().workspace,
         );
         assert_eq!(dock_l.cards.len(), 4);
-        assert!(dock_l.cards.last().unwrap().rect.right() <= dock_l.body.right() + 0.01);
+        for card in &dock_l.cards {
+            let offset =
+                device_dock::dock_scroll_to_reveal(&dock_l, card.rect).unwrap_or(dock_l.scroll_x);
+            let x = card.rect.x + dock_l.scroll_x - offset;
+            assert!(
+                x >= dock_l.body.x - 0.01 && x + card.rect.width <= dock_l.body.right() + 0.01,
+                "card {} cannot be scrolled fully into view at {w}x{h}",
+                card.device_id
+            );
+        }
     }
 }
 

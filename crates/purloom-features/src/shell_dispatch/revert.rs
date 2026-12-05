@@ -365,6 +365,7 @@ impl V2Workbench {
             | ActiveDrag::ClipDraw { .. }
             | ActiveDrag::CompSwipe { .. }
             | ActiveDrag::NoteDraw { .. }
+            | ActiveDrag::DockThumb { .. }
             | ActiveDrag::BrowserItem { .. } => {}
         }
     }

@@ -1126,6 +1126,7 @@ impl V2Workbench {
                     self.eq_interactive.dragging = None;
                 }
             }
+            ActiveDrag::DockThumb { .. } => {}
             other => {
                 self.drag = Some(other);
                 self.emit_drag_phase(ControlPhase::End, actions);
@@ -1147,6 +1148,7 @@ impl V2Workbench {
     ) {
         let fine = self.input.mods.shift;
         match self.drag.clone() {
+            Some(ActiveDrag::DockThumb { .. }) => self.move_dock_thumb(pos.x),
             Some(ActiveDrag::Bpm { cur_bpm, .. }) => {
                 let next =
                     (cur_bpm + f64::from(scrub_delta(delta.y, 1.0, fine))).clamp(40.0, 260.0);

@@ -964,6 +964,7 @@ pub struct StudioViewModel {
     pub open_device_graph_id: Option<u64>,
     pub clip_warps: Vec<ClipWarpVm>,
     pub mixer_scroll_x: f32,
+    pub dock_scroll_x: f32,
     pub mixer_show_inserts: bool,
     pub mixer_show_sends: bool,
     pub mixer_show_io: bool,

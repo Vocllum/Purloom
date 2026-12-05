@@ -65,6 +65,7 @@ pub(crate) const ANIM_THEME_LERP: AnimKey = AnimKey(0x5448_454D_4501);
 pub(crate) const ANIM_PRESS: AnimKey = AnimKey(0x5052_4553_5301);
 pub(crate) const ANIM_ARR_OVERSCROLL: AnimKey = AnimKey(0x4F56_4552_5301);
 pub(crate) const ANIM_TOAST: AnimKey = AnimKey(0x544F_4153_5401);
+pub(crate) const ANIM_DOCK_SCROLL: AnimKey = AnimKey(0x444F_434B_5301);
 pub(crate) const ANIM_PEEK_BASE: u64 = 0x5045_454B_0000_0000;
 
 const OVL_FILE_MENU: OverlayId = OverlayId(1_000_001);
@@ -350,6 +351,11 @@ pub struct V2Workbench {
     pub(crate) eq_interactive: device_dock::EqCurveInteractiveState,
     pub(crate) frame_mod_ring: Option<(Rect, f32)>,
     pub(crate) frame_drag_ghost: Option<Rect>,
+    pub(crate) dock_wheel_latch: f32,
+    pub(crate) dock_followed_device: u64,
+    pub(crate) dock_followed_width: f32,
+    pub(crate) dock_spring_track: u64,
+    pub(crate) dock_pan: Option<(f32, f32)>,
     pub(crate) auditioning_browser_item: Option<u64>,
     pub(crate) last_frame_layout_passes: usize,
 }
@@ -409,6 +415,11 @@ impl V2Workbench {
             eq_interactive: device_dock::EqCurveInteractiveState::default(),
             frame_mod_ring: None,
             frame_drag_ghost: None,
+            dock_wheel_latch: 0.0,
+            dock_followed_device: 0,
+            dock_followed_width: 0.0,
+            dock_spring_track: 0,
+            dock_pan: None,
             auditioning_browser_item: None,
             last_frame_layout_passes: 0,
         }
@@ -555,6 +566,10 @@ impl V2Workbench {
 
     pub fn focused_widget(&self) -> Option<WidgetId> {
         self.input.focus()
+    }
+
+    pub fn reveal_selected_device(&mut self) {
+        self.dock_followed_device = 0;
     }
 
     pub fn hit_stack(&self) -> &HitStack {
@@ -908,6 +923,9 @@ impl V2Workbench {
         let mut dock_l = regions.bottom.map(|r| {
             device_dock::layout_dock_with_state(r, &self.vm, &self.workspace, &self.mod_dock)
         });
+        if let Some(dock) = &dock_l {
+            self.follow_dock_selection(dock);
+        }
         let mut arr_l = matches!(self.vm.view_mode, ViewMode::Arrange | ViewMode::Mix)
             .then(|| arranger::layout_arranger(regions.center, &self.vm));
         let mut sel_bar_l = arr_l.as_ref().and_then(|al| {
@@ -1047,6 +1065,9 @@ impl V2Workbench {
         let mut actions = Vec::new();
         let mut ui_events = Vec::new();
         for &ev in events {
+            if self.pan_dock_with_middle_button(ev, &dock_l) {
+                continue;
+            }
             if let InputEvent::Key { key, mods } = ev {
                 if matches!(
                     self.active_dialog,
@@ -1182,6 +1203,19 @@ impl V2Workbench {
         }
         self.sync_peek_springs();
         let springs_active = self.springs.tick(safe_dt);
+        self.dock_wheel_latch = (self.dock_wheel_latch - safe_dt).max(0.0);
+        let mut dock_scroll_moved = false;
+        if let Some(offset) = self.springs.get(ANIM_DOCK_SCROLL) {
+            if self.dock_spring_track == self.vm.selected_track_id {
+                dock_scroll_moved = offset != self.vm.dock_scroll_x;
+                self.vm.dock_scroll_x = offset;
+                if !springs_active {
+                    self.springs.remove(ANIM_DOCK_SCROLL);
+                }
+            } else {
+                self.springs.remove(ANIM_DOCK_SCROLL);
+            }
+        }
 
         // Recover rubber-banded arranger horizontal overscroll smoothly back to 0.
         if let Some(ov_tick) = self.springs.get(ANIM_ARR_OVERSCROLL) {
@@ -1219,7 +1253,7 @@ impl V2Workbench {
             );
             self.last_frame_layout_passes += 1;
         }
-        if panel_geom_changed || !events.is_empty() || springs_active {
+        if panel_geom_changed || !events.is_empty() || springs_active || dock_scroll_moved {
             let top_pin_cnt = topbar::topbar_pinned_actions(&self.workspace).len();
             top_l = topbar::layout_topbar_with_pins(regions.topbar, top_pin_cnt);
             foot_l = footer::layout_footer(regions.footer, self.vm.view_mode == ViewMode::Comp);
@@ -1740,6 +1774,7 @@ impl V2Workbench {
             cursor,
             actions,
             wants_redraw: springs_active
+                || dock_scroll_moved
                 || self.vm.playing
                 || self.vm.recording
                 || ambient_animating
@@ -4592,7 +4627,7 @@ mod w2_4_tests {
             .find(|p| {
                 wb.hits
                     .get(device_dock::ID_DEV_PARAM_BASE.child(p.id))
-                    .is_some()
+                    .is_some_and(|r| r.sense.contains(purloom_ui_core::Sense::CLICK))
             })
             .expect("param hit")
             .id;
