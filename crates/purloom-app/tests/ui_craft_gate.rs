@@ -2467,6 +2467,8 @@ const WORDING_RULES: &[WordingRule] = &[
     rule("Di|a", NO_SEPARATOR, false, true, WordEnd::Boundary),
     rule("Di|a", NO_SEPARATOR, false, true, WordEnd::UpperCase),
     rule("di|a", NO_SEPARATOR, false, true, WordEnd::UpperCase),
+    rule("di|a_hint", NO_SEPARATOR, false, true, WordEnd::Any),
+    rule("_di|a_hint", NO_SEPARATOR, false, false, WordEnd::Any),
     rule("be|am", NO_SEPARATOR, true, false, WordEnd::Any),
     rule("ar|c~ben|to", ANY_SEPARATOR, true, false, WordEnd::Any),
     rule("ar|c~set|tings", ANY_SEPARATOR, true, false, WordEnd::Any),
