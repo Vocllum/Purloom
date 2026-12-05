@@ -43,6 +43,7 @@ fn two_bomb_plan() -> RenderPlan {
 }
 
 fn swallow() {
+    println!();
     install_audio_panic_hook();
     let (mut engine, processor) =
         Engine::new(common::config().with_dag_workers(2), two_bomb_plan()).unwrap();

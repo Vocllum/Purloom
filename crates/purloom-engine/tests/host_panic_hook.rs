@@ -108,6 +108,8 @@ fn child_entry() {
     let Ok(mode) = std::env::var("A6_CHILD") else {
         return;
     };
+    // libtest prints "test child_entry ... " without a newline: start a line of our own.
+    println!();
     match mode.as_str() {
         "hooked" => {
             install_audio_panic_hook();
