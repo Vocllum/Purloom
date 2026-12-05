@@ -11,7 +11,7 @@ use purloom_ui_core::{
     radius, type_scale, AmbientMode, BackdropShaderKind, BackdropSpec, ClipHue, ControlCraft,
     CuratedThemeKind, CursorIcon, Dismiss, HitRegion, HitStack, InputState, Key, Modifiers,
     OverlayEntry, OverlayId, OverlayStack, Palette, Sense, TextAlign, ThemeCraft, ThemeId,
-    WidgetId, Workspace, ZLayer,
+    WidgetId, Workspace, ZLayer, ELLIPSIS,
 };
 use purloom_widgets::{
     draw_clip, draw_float_glass, draw_icon, draw_knob, draw_pill_button, draw_seam,
@@ -4005,7 +4005,9 @@ pub fn handle_crash_recovery_click(id: WidgetId) -> Option<SettingsUiAction> {
 
 struct CrashRecoveryTexts {
     title: &'static str,
-    project: String,
+    project_label: &'static str,
+    project_name: String,
+    project_revision: String,
     detail: String,
     discard: &'static str,
     recover: &'static str,
@@ -4013,22 +4015,82 @@ struct CrashRecoveryTexts {
 
 fn crash_recovery_texts(vm: &CrashRecoveryPromptVm) -> CrashRecoveryTexts {
     let (title, detail) = match &vm.corrupted_reason {
-        Some(reason) => ("崩溃恢复日志已损坏", format!("完整性校验失败：{reason}")),
+        Some(reason) => ("崩溃恢复检查点已损坏", format!("完整性校验失败：{reason}")),
         None => (
-            "要恢复未保存的会话吗？",
+            "要恢复未保存的更改吗？",
             format!(
-                "快照：{}（{}），已通过 BLAKE3 校验",
+                "检查点：{}（{}），已通过 BLAKE3 校验",
                 vm.checkpoint_file, vm.timestamp_label
             ),
         ),
     };
     CrashRecoveryTexts {
         title,
-        project: format!("项目：{}  ·  修订 {}", vm.project_title, vm.revision),
+        project_label: "工程：",
+        project_name: vm.project_title.clone(),
+        project_revision: format!("  ·  修订 {}", vm.revision),
         detail,
-        discard: "丢弃恢复",
-        recover: "恢复上次会话",
+        discard: "丢弃更改",
+        recover: "恢复更改",
     }
+}
+
+fn fit_keeping_suffix(
+    prefix: &str,
+    name: &str,
+    suffix: &str,
+    width: f32,
+    measure: &mut impl FnMut(&str) -> f32,
+) -> String {
+    let full = format!("{prefix}{name}{suffix}");
+    if name.is_empty() || measure(&full) <= width {
+        return full;
+    }
+    let starts: Vec<usize> = name.char_indices().map(|(at, _)| at).collect();
+    let candidate = |kept: usize| {
+        format!(
+            "{prefix}{}{ELLIPSIS}{suffix}",
+            name[..starts[kept]].trim_end()
+        )
+    };
+    if measure(&candidate(0)) > width {
+        return full;
+    }
+    let (mut fits, mut limit) = (0, starts.len() - 1);
+    while fits < limit {
+        let mid = (fits + limit).div_ceil(2);
+        if measure(&candidate(mid)) <= width {
+            fits = mid;
+        } else {
+            limit = mid - 1;
+        }
+    }
+    candidate(fits)
+}
+
+fn fit_middle(text: &str, width: f32, measure: &mut impl FnMut(&str) -> f32) -> String {
+    if measure(text) <= width {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let candidate = |kept: usize| {
+        let head = kept / 3;
+        let tail = kept - head;
+        let mut out: String = chars[..head].iter().collect();
+        out.push_str(ELLIPSIS);
+        out.extend(&chars[chars.len() - tail..]);
+        out
+    };
+    let (mut fits, mut limit) = (0, chars.len().saturating_sub(1));
+    while fits < limit {
+        let mid = (fits + limit).div_ceil(2);
+        if measure(&candidate(mid)) <= width {
+            fits = mid;
+        } else {
+            limit = mid - 1;
+        }
+    }
+    candidate(fits)
 }
 
 pub fn paint_crash_recovery_modal(
@@ -4084,8 +4146,16 @@ pub fn paint_crash_recovery_modal(
 
     draw_well(layout.body, radius::CARD, Some(pal.sheet), pal, ctx.cmds);
     let inner = layout.body.inflate_xy(-12.0, -10.0);
+    let mut label_width = |text: &str| ctx.text.measure(text, &type_scale::LABEL_12).0;
+    let project = fit_keeping_suffix(
+        texts.project_label,
+        &texts.project_name,
+        &texts.project_revision,
+        inner.width,
+        &mut label_width,
+    );
     ctx.text.draw_label(
-        &texts.project,
+        &project,
         &type_scale::LABEL_12,
         Rect::new(inner.x, inner.y, inner.width, 18.0),
         TextAlign::Start,
@@ -4104,8 +4174,10 @@ pub fn paint_crash_recovery_modal(
         },
         ctx.cmds,
     );
+    let mut path_width = |text: &str| ctx.text.measure(text, &type_scale::MONO_10_5).0;
+    let path = fit_middle(&vm.project_path, inner.width, &mut path_width);
     ctx.text.draw_label(
-        &vm.project_path,
+        &path,
         &type_scale::MONO_10_5,
         Rect::new(inner.x, inner.y + 50.0, inner.width, 16.0),
         TextAlign::Start,
@@ -4477,7 +4549,9 @@ mod tests {
         };
         let texts = crash_recovery_texts(&prompt);
         assert_eq!(texts.title, "要恢复未保存的更改吗？");
-        assert_eq!(texts.project, "工程：Midnight  ·  修订 42");
+        assert_eq!(texts.project_label, "工程：");
+        assert_eq!(texts.project_name, "Midnight");
+        assert_eq!(texts.project_revision, "  ·  修订 42");
         assert_eq!(
             texts.detail,
             "检查点：checkpoint-rev-42.purloom（3 分钟前），已通过 BLAKE3 校验"
@@ -4492,6 +4566,35 @@ mod tests {
         let texts = crash_recovery_texts(&damaged);
         assert_eq!(texts.title, "崩溃恢复检查点已损坏");
         assert_eq!(texts.detail, "完整性校验失败：BLAKE3 mismatch");
+    }
+
+    fn ten_per_char(text: &str) -> f32 {
+        text.chars().count() as f32 * 10.0
+    }
+
+    #[test]
+    fn a_long_name_gives_way_to_what_follows_it() {
+        let fit = |name: &str, width: f32| {
+            fit_keeping_suffix("工程：", name, "  ·  修订 42", width, &mut ten_per_char)
+        };
+        assert_eq!(fit("Mid", 200.0), "工程：Mid  ·  修订 42");
+        assert_eq!(fit("Midnight Sessions", 200.0), "工程：Midnig…  ·  修订 42");
+        assert_eq!(
+            fit("Midnight Sessions", 100.0),
+            "工程：Midnight Sessions  ·  修订 42"
+        );
+        assert_eq!(fit("", 100.0), "工程：  ·  修订 42");
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_start_and_its_end() {
+        let path = "/studio/clients/northern-lights/Midnight";
+        assert_eq!(fit_middle(path, 400.0, &mut ten_per_char), path);
+        assert_eq!(
+            fit_middle(path, 150.0, &mut ten_per_char),
+            "/stu…s/Midnight"
+        );
+        assert_eq!(fit_middle(path, 5.0, &mut ten_per_char), "…");
     }
 
     #[test]

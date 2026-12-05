@@ -1164,7 +1164,7 @@ impl V2Controller {
     ) -> Result<RecoverySnapshotInfo, String> {
         self.finish_active_gesture();
         let recovered = Studio::recover_from_journal(project_path).map_err(|e| {
-            let msg = e.to_string();
+            let msg = format!("恢复失败：{e}");
             self.record_error(msg.clone());
             msg
         })?;
@@ -1191,7 +1191,7 @@ impl V2Controller {
         self.studio.mark_unsaved();
         self.replace_owned_dir(None);
         self.record_notice(format!(
-            "已恢复未保存的会话：{}（修订 {}）",
+            "已恢复未保存的更改：{}（修订 {}）",
             recovered.info.project_identity, recovered.info.revision
         ));
         Ok(recovered.info)
@@ -1199,11 +1199,11 @@ impl V2Controller {
 
     pub fn discard_crash_recovery(&mut self, project_path: &Path) -> Result<(), String> {
         Studio::clear_recovery(project_path).map_err(|e| {
-            let msg = e.to_string();
+            let msg = format!("丢弃失败：{e}");
             self.record_error(msg.clone());
             msg
         })?;
-        self.record_notice("已丢弃崩溃恢复日志");
+        self.record_notice("已丢弃崩溃恢复检查点");
         Ok(())
     }
 
