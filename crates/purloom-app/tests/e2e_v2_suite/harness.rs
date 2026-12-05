@@ -30,6 +30,8 @@ pub const DEFAULT_DT: f32 = 1.0 / 60.0;
 pub const COMPOSE_BATCHES: usize = 400;
 pub const COMPOSE_FRAMES_PER_BATCH: u32 = 2;
 pub const RENDER_BATCHES: usize = 16;
+pub const COMPOSE_WINDOWS: usize = 4;
+pub const COMPOSE_WINDOW_PAUSE: Duration = Duration::from_millis(1500);
 
 pub fn fastest_of<T: Ord + Copy>(batches: usize, mut measure: impl FnMut() -> T) -> (T, Vec<T>) {
     let readings: Vec<T> = (0..batches).map(|_| measure()).collect();
@@ -41,6 +43,45 @@ pub fn median_of<T: Ord + Copy>(readings: &[T]) -> T {
     let mut sorted = readings.to_vec();
     sorted.sort();
     sorted[sorted.len() / 2]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window<T> {
+    pub fastest: T,
+    pub median: T,
+}
+
+pub fn window_of<T: Ord + Copy>(batches: usize, measure: impl FnMut() -> T) -> Window<T> {
+    let (fastest, readings) = fastest_of(batches, measure);
+    Window {
+        fastest,
+        median: median_of(&readings),
+    }
+}
+
+pub fn windows_until_under<T: Ord + Copy>(
+    _limit: T,
+    _windows: usize,
+    _pause: Duration,
+    mut run: impl FnMut() -> Window<T>,
+) -> Vec<Window<T>> {
+    vec![run()]
+}
+
+pub fn describe_windows<T: std::fmt::Display>(windows: &[Window<T>]) -> String {
+    windows
+        .iter()
+        .enumerate()
+        .map(|(index, window)| {
+            format!(
+                "window {}: fastest {} us, median {} us",
+                index + 1,
+                window.fastest,
+                window.median
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 static HEAVY_RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
@@ -1416,4 +1457,96 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
         "topbar bpm_sub rendered truncated/trailing-space masks {rendered:?} instead of clean '4/4' ({expected_start:?}); live scene masks={}",
         extract_sub_masks(step.frame.frame.base.commands(), app.scale).len()
     );
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    const LIMIT: u128 = 1000;
+
+    fn run_script(script: &[(u128, u128)], allowed: usize) -> (Vec<Window<u128>>, usize) {
+        let mut calls = 0;
+        let seen = windows_until_under(LIMIT, allowed, Duration::ZERO, || {
+            let (fastest, median) = script[calls.min(script.len() - 1)];
+            calls += 1;
+            Window { fastest, median }
+        });
+        (seen, calls)
+    }
+
+    #[test]
+    fn a_slow_window_is_followed_by_another_until_one_is_under_the_limit() {
+        let (seen, calls) = run_script(&[(1500, 2100), (1200, 1900), (800, 900), (700, 800)], 4);
+        assert_eq!(calls, 3);
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.last().map(|window| window.fastest), Some(800));
+    }
+
+    #[test]
+    fn when_every_window_is_slow_all_of_them_run_and_none_is_under() {
+        let script = [(1500, 2100), (1200, 1900), (1100, 1700), (1050, 1650)];
+        let (seen, calls) = run_script(&script, 4);
+        assert_eq!((calls, seen.len()), (4, 4));
+        assert!(seen.iter().all(|window| window.fastest >= LIMIT));
+        let text = describe_windows(&seen);
+        for (index, (fastest, median)) in script.iter().enumerate() {
+            let line = format!(
+                "window {}: fastest {fastest} us, median {median} us",
+                index + 1
+            );
+            assert!(text.contains(&line), "{line} is missing from: {text}");
+        }
+    }
+
+    #[test]
+    fn a_fast_first_window_is_the_only_one() {
+        let (seen, calls) = run_script(&[(560, 900), (9000, 9000)], 4);
+        assert_eq!((calls, seen.len()), (1, 1));
+    }
+
+    #[test]
+    fn a_reading_equal_to_the_limit_is_not_under_it() {
+        let (seen, calls) = run_script(&[(1000, 1500), (999, 1500)], 4);
+        assert_eq!(calls, 2);
+        assert_eq!(seen[1].fastest, 999);
+    }
+
+    #[test]
+    fn at_least_one_window_runs_even_when_none_are_allowed() {
+        let (seen, calls) = run_script(&[(5000, 6000)], 0);
+        assert_eq!((calls, seen.len()), (1, 1));
+    }
+
+    #[test]
+    fn the_pause_comes_between_windows_and_never_before_the_first() {
+        let pause = Duration::from_millis(30);
+        let started = Instant::now();
+        let seen = windows_until_under(LIMIT, 3, pause, || Window {
+            fastest: 5000u128,
+            median: 6000,
+        });
+        assert_eq!(seen.len(), 3);
+        assert!(started.elapsed() >= 2 * pause);
+        let started = Instant::now();
+        let seen = windows_until_under(LIMIT, 3, Duration::from_secs(60), || Window {
+            fastest: 1u128,
+            median: 2,
+        });
+        assert_eq!(seen.len(), 1);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_window_holds_the_fastest_and_the_median_of_its_batches() {
+        let mut readings = [5u128, 3, 9, 7, 4].into_iter();
+        let window = window_of(5, || readings.next().expect("five batches"));
+        assert_eq!(
+            window,
+            Window {
+                fastest: 3,
+                median: 5
+            }
+        );
+    }
 }
