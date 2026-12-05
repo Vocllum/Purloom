@@ -55,6 +55,22 @@ impl BiquadCoefficients {
         )
         .unwrap_or_default()
     }
+
+    /// Blends two sections: `t = 0` gives `self` and `t = 1` gives `other`, both exactly.
+    pub fn lerp(self, other: Self, t: f64) -> Self {
+        let blend = |from: f64, to: f64| from * (1.0 - t) + to * t;
+        Self {
+            numerator: [
+                blend(self.numerator[0], other.numerator[0]),
+                blend(self.numerator[1], other.numerator[1]),
+                blend(self.numerator[2], other.numerator[2]),
+            ],
+            denominator: [
+                blend(self.denominator[0], other.denominator[0]),
+                blend(self.denominator[1], other.denominator[1]),
+            ],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

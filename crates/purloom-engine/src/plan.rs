@@ -687,7 +687,7 @@ impl RenderPlan {
                     .is_some_and(|lanes| !lanes.has_points())
                 {
                     target.lanes = None;
-                    state.follow(target.target);
+                    state.follow_manual(target.target);
                 }
                 (Some(table), true)
             }

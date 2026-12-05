@@ -8,7 +8,7 @@ use common::heap_events;
 use purloom_devices::modulator::Tick;
 use purloom_devices::{
     partition_mismatch, AsAnyMut, Build, EffectModule, EventBuf, Frame, Io, ModuleEntry,
-    ModuleRegistry, ModuleRuntime, PortIn, PortOut, Rig, Slope, StereoEffect,
+    ModuleRegistry, ModuleRuntime, ParamRamp, PortIn, PortOut, Rig, Slope, StereoEffect,
 };
 
 const KINDS: [&str; 2] = ["purloom.gain", "purloom.peq"];
@@ -190,7 +190,7 @@ fn segment(
             events: &mut events,
         },
     ];
-    let params: Vec<Slope> = to.iter().map(|&to| Slope { from: 0.0, to }).collect();
+    let params: Vec<Slope> = to.iter().map(|&to| Slope { from: to, to }).collect();
     module.process(&mut Io::new(f, &ins, &mut outs, &params));
     [left, right]
 }
@@ -557,14 +557,14 @@ fn a_gain_that_changes_inside_a_period_follows_the_straight_line_between_its_two
         rig.run(module.as_mut(), 160);
         let (start, end) = (linear_db(f64::from(from)), linear_db(f64::from(to)));
         let mut worst = 0.0_f64;
-        for ch in 0..2 {
+        for (ch, source) in input.iter().enumerate() {
             for (n, &heard) in rig.audio_out(1, ch).iter().enumerate() {
                 let gain = match n / 32 {
                     0 => start,
                     1 => between(start, end, n),
                     _ => end,
                 };
-                worst = worst.max((f64::from(heard) - f64::from(input[ch][n]) * gain).abs());
+                worst = worst.max((f64::from(heard) - f64::from(source[n]) * gain).abs());
             }
         }
         println!("gain {from} dB to {to} dB: worst deviation {worst:e}");
@@ -572,10 +572,10 @@ fn a_gain_that_changes_inside_a_period_follows_the_straight_line_between_its_two
             worst <= 1e-6,
             "{from} dB to {to} dB: the gain left the line between its ends by {worst:e}"
         );
-        for ch in 0..2 {
+        for (ch, source) in input.iter().enumerate() {
             assert_eq!(
                 rig.audio_out(1, ch)[63],
-                input[ch][63] * end as f32,
+                source[63] * end as f32,
                 "{from} dB to {to} dB: the last frame of the period is not on the end gain"
             );
         }
@@ -597,7 +597,13 @@ fn peaking(frequency: f64, q: f64, gain_db: f64, rate: f64) -> ([f64; 3], [f64; 
     )
 }
 
-fn reference_peq(input: &[f32], frequency: f64, q: f64, gains: &[f32], rate: f64) -> Vec<f64> {
+type Coefficients = ([f64; 3], [f64; 2]);
+
+fn reference_peq(
+    input: &[f32],
+    gains: &[f32],
+    section: impl Fn(f64, f64, f64) -> Coefficients,
+) -> Vec<f64> {
     let (mut x, mut y) = ([0.0_f64; 2], [0.0_f64; 2]);
     let end = |period: usize| f64::from(gains[period.min(gains.len() - 1)]);
     input
@@ -607,7 +613,8 @@ fn reference_peq(input: &[f32], frequency: f64, q: f64, gains: &[f32], rate: f64
             let period = n / 32;
             let to = end(period);
             let from = if period == 0 { to } else { end(period - 1) };
-            let (b, a) = peaking(frequency, q, between(from, to, n), rate);
+            let fraction = ((n % 32) + 1) as f64 / 32.0;
+            let (b, a) = section(from, to, fraction);
             let sample = f64::from(sample);
             let heard = b[0] * sample + b[1] * x[0] + b[2] * x[1] - a[0] * y[0] - a[1] * y[1];
             x = [sample, x[0]];
@@ -617,40 +624,85 @@ fn reference_peq(input: &[f32], frequency: f64, q: f64, gains: &[f32], rate: f64
         .collect()
 }
 
-#[test]
-fn a_peq_gain_that_changes_inside_a_period_follows_the_filter_of_every_frame() {
+fn recomputed(frequency: f64, q: f64) -> impl Fn(f64, f64, f64) -> Coefficients {
+    move |from, to, fraction| {
+        peaking(
+            frequency,
+            q,
+            from * (1.0 - fraction) + to * fraction,
+            48_000.0,
+        )
+    }
+}
+
+fn blended(frequency: f64, q: f64) -> impl Fn(f64, f64, f64) -> Coefficients {
+    move |from, to, fraction| {
+        let (b_from, a_from) = peaking(frequency, q, from, 48_000.0);
+        let (b_to, a_to) = peaking(frequency, q, to, 48_000.0);
+        let mix = |a: f64, b: f64| a * (1.0 - fraction) + b * fraction;
+        (
+            [0, 1, 2].map(|i| mix(b_from[i], b_to[i])),
+            [0, 1].map(|i| mix(a_from[i], a_to[i])),
+        )
+    }
+}
+
+type Section = Box<dyn Fn(f64, f64, f64) -> Coefficients>;
+
+fn peq_worst_deviations(reference: fn(f64, f64) -> Section) -> Vec<(String, f64)> {
     let input = noise(1_100, 21);
     let gains: Vec<f32> = (0..=30).map(|k| 24.0 * k as f32 / 30.0).collect();
-    let mut lines = Vec::new();
-    let mut failed = false;
+    let mut worst = Vec::new();
     for frequency in [20.0_f32, 1_000.0, 20_000.0] {
         for q in [0.707_f32, 40.0] {
             let schedules = [vec![frequency], vec![q], gains.clone()];
             let (mut rig, mut module) = ramped("purloom.peq", &schedules, 48_000, &input);
             rig.run(module.as_mut(), 1_100);
-            let mut worst = 0.0_f64;
-            for ch in 0..2 {
-                let wanted = reference_peq(
-                    &input[ch],
-                    f64::from(frequency),
-                    f64::from(q),
-                    &gains,
-                    48_000.0,
-                );
+            let section = reference(f64::from(frequency), f64::from(q));
+            let mut largest = 0.0_f64;
+            for (ch, source) in input.iter().enumerate() {
+                let wanted = reference_peq(source, &gains, &section);
                 for (heard, want) in rig.audio_out(1, ch).iter().zip(&wanted) {
                     assert!(heard.is_finite());
-                    worst = worst.max((f64::from(*heard) - want).abs());
+                    largest = largest.max((f64::from(*heard) - want).abs());
                 }
             }
-            failed |= worst > 1e-3;
-            lines.push(format!("{frequency} Hz Q {q}: worst deviation {worst:e}"));
+            worst.push((format!("{frequency} Hz Q {q}"), largest));
         }
     }
-    println!("{}", lines.join("\n"));
+    worst
+}
+
+fn assert_within(what: &str, tolerance: f64, worst: &[(String, f64)]) {
+    let lines: Vec<String> = worst
+        .iter()
+        .map(|(label, value)| format!("{label}: worst deviation {value:e}"))
+        .collect();
+    println!("{what}\n{}", lines.join("\n"));
     assert!(
-        !failed,
-        "the filter did not follow the gain frame by frame:\n{}",
+        worst.iter().all(|(_, value)| *value <= tolerance),
+        "{what} (tolerance {tolerance:e}):\n{}",
         lines.join("\n")
+    );
+}
+
+#[test]
+fn a_peq_gain_that_changes_inside_a_period_follows_the_filter_of_every_frame() {
+    let worst = peq_worst_deviations(|frequency, q| Box::new(recomputed(frequency, q)));
+    assert_within(
+        "the filter did not follow the gain frame by frame",
+        3e-3,
+        &worst,
+    );
+}
+
+#[test]
+fn a_peq_blends_the_coefficients_of_the_two_ends_of_the_period() {
+    let worst = peq_worst_deviations(|frequency, q| Box::new(blended(frequency, q)));
+    assert_within(
+        "the filter is not the blend of the coefficients of the two ends",
+        5e-6,
+        &worst,
     );
 }
 
@@ -674,6 +726,101 @@ fn a_frequency_sweep_at_the_highest_q_stays_finite_and_bounded() {
 }
 
 #[test]
+fn slopes_with_hostile_ends_never_panic_or_make_nan_at_any_rate() {
+    let hostile = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        -f32::MAX,
+        f32::MIN_POSITIVE,
+        0.0,
+        -0.0,
+        0.707,
+        1.0,
+        24.0,
+        -24.0,
+        40.0,
+        1e30,
+        20_000.0,
+        24_000.0,
+        -120.0,
+    ];
+    let schedule = |salt: usize| -> Vec<f32> {
+        (0..hostile.len() * 4)
+            .map(|k| hostile[(k * (salt + 2) + salt) % hostile.len()])
+            .collect()
+    };
+    let frames = 32 * hostile.len() * 4;
+    let input = noise(frames, 31);
+    for kind in KINDS {
+        let count = if kind == KINDS[0] { 1 } else { 3 };
+        for rate in [0, 8_000, 44_100, 48_000, 96_000, 384_000] {
+            let schedules: Vec<Vec<f32>> = (0..count).map(|i| schedule(i + 3)).collect();
+            let (mut rig, mut module) = ramped(kind, &schedules, rate, &input);
+            rig.run(module.as_mut(), frames);
+            for ch in 0..2 {
+                for (n, sample) in rig.audio_out(1, ch).iter().enumerate() {
+                    assert!(
+                        sample.is_finite() && sample.abs() < 1e4,
+                        "{kind} {rate} channel {ch} frame {n}: {sample}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+type Pair = (&'static [f32], &'static [f32]);
+
+const NAN: f32 = f32::NAN;
+const INF: f32 = f32::INFINITY;
+const NEG_INF: f32 = f32::NEG_INFINITY;
+
+const GAIN_CASE: [Pair; 1] = [(
+    &[30.0, -200.0, 1e9, -1e9, 24.0, NAN, INF, NEG_INF, 0.0],
+    &[24.0, -120.0, 24.0, -120.0, 24.0, 0.0, 0.0, 0.0, 0.0],
+)];
+
+const PEQ_CASE: [Pair; 3] = [
+    (
+        &[5.0, 50_000.0, 1e30, -3.0, 20.0, NAN, INF, NEG_INF, 1_000.0],
+        &[
+            20.0, 20_000.0, 20_000.0, 20.0, 20.0, 1_000.0, 1_000.0, 1_000.0, 1_000.0,
+        ],
+    ),
+    (
+        &[0.01, 100.0, 1e9, -1.0, 0.1, NAN, INF, NEG_INF, 0.707],
+        &[0.1, 40.0, 40.0, 0.1, 0.1, 0.707, 0.707, 0.707, 0.707],
+    ),
+    (
+        &[-100.0, 100.0, 1e9, -1e9, 24.0, NAN, INF, NEG_INF, 0.0],
+        &[-24.0, 24.0, 24.0, -24.0, 24.0, 0.0, 0.0, 0.0, 0.0],
+    ),
+];
+
+#[test]
+fn slope_ends_outside_the_declared_range_render_like_the_nearest_end_of_the_range() {
+    let input = noise(288, 41);
+    let cases: [(&str, &[Pair]); 2] = [(KINDS[0], &GAIN_CASE), (KINDS[1], &PEQ_CASE)];
+    for (kind, parameters) in cases {
+        for rate in [44_100, 48_000, 96_000] {
+            let render = |pick: fn(&Pair) -> Vec<f32>| {
+                let schedules: Vec<Vec<f32>> = parameters.iter().map(pick).collect();
+                let (mut rig, mut module) = ramped(kind, &schedules, rate, &input);
+                rig.run(module.as_mut(), 288);
+                [0, 1].map(|ch| bits(rig.audio_out(1, ch)))
+            };
+            assert_eq!(
+                render(|pair| pair.0.to_vec()),
+                render(|pair| pair.1.to_vec()),
+                "{kind} {rate}"
+            );
+        }
+    }
+}
+
+#[test]
 fn processing_with_parameters_that_move_every_period_does_not_allocate() {
     assert!(heap_events(|| drop(std::hint::black_box(vec![1u8; 64]))) > 0);
     let schedules = [
@@ -690,4 +837,28 @@ fn processing_with_parameters_that_move_every_period_does_not_allocate() {
         rig.cuts(9).run(&mut meter, 1_500);
         assert_eq!(meter.1, 0, "{kind}");
     }
+}
+
+#[test]
+fn the_fraction_of_a_period_counts_its_samples_and_ends_at_exactly_one() {
+    let slopes = [Slope { from: 0.0, to: 1.0 }];
+    let ramp = |offset, length| ParamRamp {
+        slopes: &slopes,
+        offset,
+        length,
+    };
+    assert_eq!(ramp(0, 32).fraction(0), 1.0 / 32.0);
+    assert_eq!(ramp(0, 32).fraction(31), 1.0);
+    assert_eq!(ramp(8, 32).fraction(0), 9.0 / 32.0);
+    assert_eq!(ramp(8, 32).fraction(23), 1.0);
+    assert_eq!(ramp(8, 32).fraction(500), 1.0);
+    assert_eq!(ramp(0, 0).fraction(0), 1.0);
+    assert!(!ramp(0, 32).is_flat());
+    let still = [Slope { from: 0.5, to: 0.5 }];
+    let flat = ParamRamp {
+        slopes: &still,
+        offset: 0,
+        length: 32,
+    };
+    assert!(flat.is_flat());
 }

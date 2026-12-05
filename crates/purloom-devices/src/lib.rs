@@ -27,7 +27,7 @@ pub use descriptor::{
     ModuleOrigin, ModuleVersionId, PortSchema, RateCapability, SignalDomain, SignalRate,
     SignalUnit, TransferCurve, VoiceAggregation,
 };
-pub use effect::StereoEffect;
+pub use effect::{ParamRamp, StereoEffect};
 pub use error::ParameterError;
 pub use module::{
     Build, Caps, DescriptionError, Dir, Domain, ModuleDef, ModuleDescription, ModuleMigration,

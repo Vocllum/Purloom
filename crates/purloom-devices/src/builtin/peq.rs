@@ -1,13 +1,13 @@
 use std::f64::consts::TAU;
 use std::mem;
 
-use purloom_dsp::{sample_rate, PeakingEq};
+use purloom_dsp::{sample_rate, BiquadCoefficients, PeakingEq};
 
 use super::effect_module::{describe, EffectModule};
 use super::Range;
 use crate::{
-    Build, Curve, ModuleDef, ModuleEntry, ModuleRuntime, ParameterError, ParameterSet,
-    StereoEffect, Unit,
+    Build, Curve, ModuleDef, ModuleEntry, ModuleRuntime, ParamRamp, ParameterError, ParameterSet,
+    Slope, StereoEffect, Unit,
 };
 
 const FREQUENCY: Range = Range {
@@ -100,6 +100,40 @@ impl StereoEffect for Peq {
         }
         for sample in right {
             *sample = self.filters[1].process(*sample);
+        }
+    }
+
+    fn process_ramped(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        _sidechain: Option<(&[f32], &[f32])>,
+        ramp: &ParamRamp<'_>,
+    ) {
+        let [frequency, q, gain, ..] = ramp.slopes else {
+            self.process(left, right);
+            return;
+        };
+        if ramp.is_flat() {
+            self.process(left, right);
+            return;
+        }
+        let rate = self.rate;
+        let end = |side: fn(&Slope) -> f32| {
+            BiquadCoefficients::peaking(
+                FREQUENCY.pick(&[side(frequency)], 0),
+                Q.pick(&[side(q)], 0),
+                GAIN_DB.pick(&[side(gain)], 0),
+                rate,
+            )
+        };
+        let (from, to) = (end(|slope| slope.from), end(|slope| slope.to));
+        for (index, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+            let section = from.lerp(to, ramp.fraction(index));
+            self.filters[0].set_coefficients(section);
+            self.filters[1].set_coefficients(section);
+            *l = self.filters[0].process(*l);
+            *r = self.filters[1].process(*r);
         }
     }
 

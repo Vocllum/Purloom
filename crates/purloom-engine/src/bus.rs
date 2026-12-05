@@ -183,6 +183,7 @@ pub(crate) struct BusState {
     target: [f32; 2],
     step: [f32; 2],
     remaining: u32,
+    lane_ramp: bool,
     pub(crate) peaks: [f32; 2],
 }
 
@@ -193,6 +194,7 @@ impl BusState {
             target,
             step: [0.0; 2],
             remaining: 0,
+            lane_ramp: false,
             peaks: [0.0; 2],
         }
     }
@@ -208,23 +210,52 @@ impl BusState {
             (self.target[1] - from[1]) / frames as f32,
         ];
         self.remaining = frames;
+        self.lane_ramp = false;
     }
 
-    pub(crate) fn follow(&mut self, target: [f32; 2]) {
+    pub(crate) fn follow(&mut self, target: [f32; 2], frames: u32, restart: bool) {
+        if restart && (self.remaining == 0 || self.lane_ramp) {
+            *self = Self {
+                value: target,
+                target,
+                step: [0.0; 2],
+                remaining: 0,
+                lane_ramp: false,
+                peaks: self.peaks,
+            };
+            return;
+        }
         if target == self.target {
             return;
         }
-        self.target = target;
-        match self.remaining {
-            0 => self.value = target,
-            left => {
-                let left = left as f32;
-                self.step = [
-                    (target[0] - self.value[0]) / left,
-                    (target[1] - self.value[1]) / left,
-                ];
-            }
+        if self.remaining == 0 {
+            self.target = target;
+            self.fade_from(self.value, frames);
+            self.lane_ramp = true;
+        } else {
+            self.reaim(target);
         }
+    }
+
+    pub(crate) fn follow_manual(&mut self, target: [f32; 2]) {
+        if target == self.target {
+            return;
+        }
+        if self.remaining == 0 {
+            self.target = target;
+            self.value = target;
+        } else {
+            self.reaim(target);
+        }
+    }
+
+    fn reaim(&mut self, target: [f32; 2]) {
+        self.target = target;
+        let left = self.remaining as f32;
+        self.step = [
+            (target[0] - self.value[0]) / left,
+            (target[1] - self.value[1]) / left,
+        ];
     }
 
     pub(crate) fn retarget(&mut self, target: [f32; 2], frames: u32) {
@@ -597,7 +628,12 @@ pub(crate) fn apply_fader_split<const METER: bool>(
                 } else {
                     at.timeline
                 };
-                state.follow(lane_target(lanes, timeline));
+                let period = u32::try_from(length).unwrap_or(CONTROL_FRAMES);
+                state.follow(
+                    lane_target(lanes, timeline),
+                    period,
+                    at.restart && done == 0,
+                );
                 let end =
                     frames.min(done.saturating_add(usize::try_from(length).unwrap_or(usize::MAX)));
                 let (Some(dl), Some(dr), Some(sl), Some(sr)) = (
@@ -660,7 +696,12 @@ fn accumulate_lanes<const METER: bool>(
         } else {
             at.timeline
         };
-        state.follow(lane_target(lanes, timeline));
+        let period = u32::try_from(length).unwrap_or(CONTROL_FRAMES);
+        state.follow(
+            lane_target(lanes, timeline),
+            period,
+            at.restart && done == 0,
+        );
         let end = frames.min(done.saturating_add(usize::try_from(length).unwrap_or(usize::MAX)));
         let (Some(out), Some(left), Some(right)) = (
             out.get_mut(done * 2..end * 2),

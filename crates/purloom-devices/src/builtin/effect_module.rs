@@ -3,7 +3,7 @@ use std::mem;
 use crate::modulator::CONTROL_FRAMES;
 use crate::{
     Build, Caps, Dir, Domain, Io, ModuleDef, ModuleDescription, ModuleEntry, ModuleRuntime,
-    ParameterId, PortDesc, ScopeCap, StereoEffect, Unit,
+    ParamRamp, ParameterId, PortDesc, ScopeCap, Slope, StereoEffect, Unit,
 };
 
 const CHUNK: usize = CONTROL_FRAMES as usize;
@@ -15,6 +15,7 @@ pub struct EffectModule<E: StereoEffect> {
     effect: E,
     fresh: E,
     actual: Box<[f32]>,
+    ramp: Box<[Slope]>,
     scratch: [[f32; CHUNK]; 2],
 }
 
@@ -25,6 +26,13 @@ impl<E: StereoEffect + Clone> EffectModule<E> {
             fresh: effect.clone(),
             effect,
             actual: values.into(),
+            ramp: values
+                .iter()
+                .map(|&value| Slope {
+                    from: value,
+                    to: value,
+                })
+                .collect(),
             scratch: [[0.0; CHUNK]; 2],
         }
     }
@@ -46,6 +54,14 @@ impl<E: StereoEffect + Clone + 'static> ModuleRuntime for EffectModule<E> {
         if io.tick().is_some() {
             self.follow_params(io);
         }
+        let slopes = io.slopes();
+        for (index, (slot, &actual)) in self.ramp.iter_mut().zip(self.actual.iter()).enumerate() {
+            *slot = slopes.get(index).copied().unwrap_or(Slope {
+                from: actual,
+                to: actual,
+            });
+        }
+        let (offset, length) = io.period_position();
         let frames = (0..2)
             .flat_map(|ch| [io.audio_in(INPUT, ch).len(), io.audio_out(OUTPUT, ch).len()])
             .max()
@@ -64,8 +80,13 @@ impl<E: StereoEffect + Clone + 'static> ModuleRuntime for EffectModule<E> {
             let sc_chunk = io
                 .sidechain_in()
                 .and_then(|(sl, sr)| Some((sl.get(start..end)?, sr.get(start..end)?)));
+            let ramp = ParamRamp {
+                slopes: &self.ramp,
+                offset: offset.saturating_add(start as u32),
+                length,
+            };
             self.effect
-                .process_with_sidechain(&mut left[..len], &mut right[..len], sc_chunk);
+                .process_ramped(&mut left[..len], &mut right[..len], sc_chunk, &ramp);
             for (ch, buffer) in self.scratch.iter().enumerate() {
                 if let Some(output) = io.audio_out(OUTPUT, ch).get_mut(start..end) {
                     output.copy_from_slice(&buffer[..len]);

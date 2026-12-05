@@ -17,6 +17,9 @@ impl PeakingEq {
             sample_rate,
         ));
     }
+    pub fn set_coefficients(&mut self, coefficients: BiquadCoefficients) {
+        self.section.set_coefficients(coefficients);
+    }
     pub fn reset(&mut self) {
         self.section.reset();
     }

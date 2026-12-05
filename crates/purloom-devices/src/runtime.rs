@@ -228,6 +228,10 @@ impl<'a> Io<'a> {
         self.params
     }
 
+    pub(crate) fn period_position(&self) -> (u32, u32) {
+        (self.frame.offset, self.frame.length)
+    }
+
     /// `from + (to - from) * (offset + i + 1) / length` in f64, with the fraction capped at 1.
     pub fn ramp(&self, s: Slope, i: usize) -> f32 {
         let length = u64::from(self.frame.length);

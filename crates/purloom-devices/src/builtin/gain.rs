@@ -3,7 +3,7 @@ use purloom_dsp::SILENCE_DB;
 use super::effect_module::{describe, EffectModule};
 use super::Range;
 use crate::{
-    Build, Curve, ModuleDef, ModuleEntry, ModuleRuntime, ParameterError, ParameterSet,
+    Build, Curve, ModuleDef, ModuleEntry, ModuleRuntime, ParamRamp, ParameterError, ParameterSet,
     StereoEffect, Unit,
 };
 
@@ -69,6 +69,31 @@ impl StereoEffect for Gain {
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         for sample in left.iter_mut().chain(right.iter_mut()) {
             *sample *= self.gain;
+        }
+    }
+
+    fn process_ramped(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        _sidechain: Option<(&[f32], &[f32])>,
+        ramp: &ParamRamp<'_>,
+    ) {
+        let Some(slope) = ramp
+            .slopes
+            .first()
+            .filter(|slope| slope.from.to_bits() != slope.to.to_bits())
+        else {
+            self.process(left, right);
+            return;
+        };
+        let from = f64::from(linear_gain(GAIN_DB.pick(&[slope.from], 0)));
+        let to = f64::from(linear_gain(GAIN_DB.pick(&[slope.to], 0)));
+        for (index, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+            let fraction = ramp.fraction(index);
+            let gain = (from * (1.0 - fraction) + to * fraction) as f32;
+            *l *= gain;
+            *r *= gain;
         }
     }
 }
