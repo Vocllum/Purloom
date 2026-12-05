@@ -4041,4 +4041,84 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_card_that_hangs_out_of_the_dock_emits_no_live_overlay() {
+        use crate::snapshot::DeviceTelemetryVm;
+
+        let mut vm = crate::snapshot::test_fixture_vm();
+        let mut compressor = vm
+            .devices
+            .iter()
+            .find(|d| d.kind == DeviceKindVm::TiltEq)
+            .expect("a tilt EQ in the fixture")
+            .clone();
+        compressor.id = 77;
+        compressor.kind = DeviceKindVm::Compressor;
+        compressor.name = "Compressor".into();
+        vm.devices.push(compressor);
+        vm.device_telemetry = vm
+            .devices
+            .iter()
+            .map(|dev| DeviceTelemetryVm {
+                device_id: dev.id,
+                pdc_frames: 0,
+                pdc_ms: 0.0,
+                gr_db: Some(-9.0),
+                spectrum_db: vec![-30.0; 64],
+                mod_live_values: Vec::new(),
+            })
+            .collect();
+        let ws = Workspace::default();
+        let dock_r = Rect::new(0.0, 0.0, 700.0, 300.0);
+        let input = InputState::new();
+        let mut text = TextEngine::bundled_only();
+        let craft = ThemeCraft::for_theme(ThemeId::Day);
+        let mut emitted_somewhere = false;
+        let mut hung_somewhere = false;
+
+        for step in 0..16 {
+            vm.dock_scroll_x = step as f32 * 40.0;
+            let dock_l = layout_dock(dock_r, &vm, &ws);
+            let body = dock_l.body;
+            hung_somewhere |= dock_l.cards.iter().any(|card| {
+                (card.rect.x < body.x && card.rect.right() > body.x)
+                    || (card.rect.x < body.right() && card.rect.right() > body.right())
+            });
+            let mut cmds = Vec::new();
+            let mut ctx = PaintCtx::new(ThemeId::Day, &craft, &mut text, &mut cmds);
+            let mut overlay = HighFreqOverlay::default();
+            paint_dock_with_state(
+                &mut ctx,
+                dock_r,
+                &dock_l,
+                &vm,
+                &ws,
+                &input,
+                &ModulatorDockState::default(),
+                &ClipDockState::default(),
+                Some(&mut overlay),
+            );
+            emitted_somewhere |= !overlay.is_empty();
+            let inside = |r: Rect| r.x >= body.x - 0.5 && r.right() <= body.right() + 0.5;
+            for &(rect, _) in &overlay.meter_bars {
+                assert!(
+                    inside(rect),
+                    "a meter bar {rect:?} reaches out of the dock body {body:?} at {} px",
+                    vm.dock_scroll_x
+                );
+            }
+            for command in &overlay.drag_ghosts {
+                if let Some(bounds) = command.bounds(1.0) {
+                    assert!(
+                        inside(bounds),
+                        "{command:?} reaches out of the dock body {body:?} at {} px",
+                        vm.dock_scroll_x
+                    );
+                }
+            }
+        }
+        assert!(hung_somewhere, "no card hangs over an edge of the dock");
+        assert!(emitted_somewhere, "no card emitted a live overlay");
+    }
 }
