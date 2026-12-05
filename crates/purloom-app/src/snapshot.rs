@@ -58,6 +58,8 @@ pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
             actions_arrange: false,
             container: false,
             two_lane: false,
+            all_devices: false,
+            dock_scroll: None,
             settings_tab: None,
             width: SNAPSHOT_WIDTH,
             height: SNAPSHOT_HEIGHT,
@@ -80,6 +82,8 @@ struct V2SnapshotOpts {
     actions_arrange: bool,
     container: bool,
     two_lane: bool,
+    all_devices: bool,
+    dock_scroll: Option<f32>,
     settings_tab: Option<purloom_features::SettingsTab>,
     width: u32,
     height: u32,
@@ -695,11 +699,44 @@ fn write_v2_snapshot(
         wb.workspace.bottom_open = true;
         wb.workspace.bottom_tab = purloom_ui_core::BottomTab::Devices;
         wb.workspace.bottom_height = wb.workspace.bottom_height.max(264.0);
+    } else if opts.all_devices {
+        let mut ctrl = crate::v2_app::V2Controller::new(
+            studio,
+            owned_temp_dir.take(),
+            false,
+            Box::new(crate::QueuedV2Dialogs::default()),
+        );
+        ctrl.dispatch_actions(&[purloom_features::V2Action::AddTrack {
+            kind: purloom_features::TrackKindVm::Midi,
+            name: Some("SoundDesign".to_owned()),
+        }]);
+        let tid = ctrl.vm().selected_track_id;
+        for template in purloom_devices::factory::TEMPLATES {
+            ctrl.dispatch_actions(&[purloom_features::V2Action::AddDevice {
+                track_id: tid,
+                kind: template.kind.to_owned(),
+            }]);
+        }
+        let _ = ctrl.poll_and_sync(0.0);
+        wb = purloom_features::V2Workbench::new(ctrl.vm().clone());
+        wb.workspace.reduced_motion = true;
+        wb.set_theme(opts.theme);
+        if let Some(pack) = &opts.custom_theme {
+            wb.set_theme_pack(Some(pack.clone()));
+        }
+        wb.workspace.bottom_open = true;
+        wb.workspace.bottom_tab = purloom_ui_core::BottomTab::Devices;
+        wb.workspace.bottom_height = wb.workspace.bottom_height.max(264.0);
     }
     if opts.two_lane {
         wb.workspace.bottom_open = true;
         wb.workspace.bottom_tab = purloom_ui_core::BottomTab::Devices;
         wb.workspace.bottom_height = 412.0;
+    }
+    if let Some(offset) = opts.dock_scroll {
+        wb.workspace.reduced_motion = true;
+        let _ = wb.frame(opts.width, opts.height, opts.scale, 1.0 / 60.0, &[]);
+        wb.vm.dock_scroll_x = offset;
     }
     wb.workspace.reduced_motion = false;
     let out = wb.frame(opts.width, opts.height, opts.scale, 1.0 / 60.0, &[]);
@@ -794,6 +831,8 @@ pub fn snapshot_command(
     let mut actions_arrange = false;
     let mut container = false;
     let mut two_lane = false;
+    let mut all_devices = false;
+    let mut dock_scroll: Option<f32> = None;
     let mut settings_tab: Option<purloom_features::SettingsTab> = None;
     let mut width = V2_SNAPSHOT_WIDTH;
     let mut height = V2_SNAPSHOT_HEIGHT;
@@ -813,6 +852,21 @@ pub fn snapshot_command(
             Some("--actions-arrange") => actions_arrange = true,
             Some("--container") => container = true,
             Some("--two-lane") => two_lane = true,
+            Some("--all-devices") => all_devices = true,
+            Some("--dock-scroll") => {
+                i += 1;
+                let Some(offset) = args.get(i).and_then(|s| s.to_str()).and_then(|s| {
+                    if s.eq_ignore_ascii_case("end") {
+                        Some(f32::MAX)
+                    } else {
+                        s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+                    }
+                }) else {
+                    let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
+                    return 2;
+                };
+                dock_scroll = Some(offset);
+            }
             Some("--settings") => {
                 if let Some(next_str) = args
                     .get(i + 1)
@@ -1004,6 +1058,8 @@ pub fn snapshot_command(
             actions_arrange,
             container,
             two_lane,
+            all_devices,
+            dock_scroll,
             settings_tab,
             width,
             height,
@@ -1162,6 +1218,8 @@ mod tests {
                 actions_arrange: false,
                 container: false,
                 two_lane: false,
+                all_devices: false,
+                dock_scroll: None,
                 settings_tab: None,
                 width: 800,
                 height: 500,
