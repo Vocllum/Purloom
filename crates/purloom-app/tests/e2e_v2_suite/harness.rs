@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -43,7 +43,41 @@ pub fn median_of<T: Ord + Copy>(readings: &[T]) -> T {
     sorted[sorted.len() / 2]
 }
 
+static HEAVY_RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+struct HeavySlot;
+
+impl HeavySlot {
+    fn acquire() -> Self {
+        let slots = (thread::available_parallelism().map_or(2, |n| n.get()) / 2).max(1);
+        let (running, wake) = &HEAVY_RUNNING;
+        let mut count = running.lock().unwrap_or_else(|e| e.into_inner());
+        while *count >= slots {
+            count = wake.wait(count).unwrap_or_else(|e| e.into_inner());
+        }
+        *count += 1;
+        Self
+    }
+}
+
+impl Drop for HeavySlot {
+    fn drop(&mut self) {
+        let (running, wake) = &HEAVY_RUNNING;
+        *running.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        wake.notify_one();
+    }
+}
+
+thread_local! {
+    static THIS_CASE_SLOT: HeavySlot = HeavySlot::acquire();
+}
+
+pub fn hold_heavy_slot() {
+    THIS_CASE_SLOT.with(|_| {});
+}
+
 pub fn ensure_silent_audio_env() {
+    hold_heavy_slot();
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         std::env::set_var("PURLOOM_AUDIO", "null");
@@ -741,6 +775,7 @@ pub fn purloom_exe() -> PathBuf {
 }
 
 pub fn run_purloom_cli(exe: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    hold_heavy_slot();
     let mut cmd = ProcessCommand::new(exe);
     cmd.args(args);
     cmd.env("PURLOOM_AUDIO", "null");
