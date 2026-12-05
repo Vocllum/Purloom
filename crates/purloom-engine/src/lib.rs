@@ -115,6 +115,7 @@ mod clock;
 mod dsp_probe;
 mod host;
 mod negotiate;
+mod panic_hook;
 mod preview;
 mod telemetry;
 
@@ -135,11 +136,12 @@ pub use negotiate::{
     negotiate, open_with_default_fallback, BufferCaps, BufferChoice, CapRange, Choice, DeviceCaps,
     NegotiateError, Preference, DEFAULT_BUFFER_TARGET,
 };
+pub use panic_hook::{install_audio_panic_hook, PanicLocation};
 pub use preview::{
     preview_channel, preview_stream, PreviewError, PreviewPhase, PreviewReceiver, PreviewSender,
     PreviewStream, PreviewStreamWriter, PREVIEW_IN_FLIGHT,
 };
-pub use telemetry::{HostState, OutputAnchor, Telemetry};
+pub use telemetry::{FaultCause, HostState, OutputAnchor, Telemetry};
 
 #[cfg(test)]
 mod tests {

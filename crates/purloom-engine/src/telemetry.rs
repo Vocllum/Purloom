@@ -1,9 +1,35 @@
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+use crate::panic_hook::{PanicLocation, PanicSlot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostState {
     Running,
     Faulted,
+}
+
+/// Why a pump is `Faulted`: a panic inside its callback, or a callback of another sample type than it was built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultCause {
+    Panic,
+    Format,
+}
+
+impl FaultCause {
+    pub(crate) fn code(self) -> u8 {
+        match self {
+            Self::Panic => 1,
+            Self::Format => 2,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Panic),
+            2 => Some(Self::Format),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +102,7 @@ pub struct Telemetry {
     pub(crate) peak: [AtomicU32; 2],
     pub(crate) cue_peak: [AtomicU32; 2],
     pub(crate) faulted: AtomicBool,
+    pub(crate) fault_cause: AtomicU8,
     pub(crate) muted: AtomicBool,
     pub(crate) seek_pending: AtomicBool,
     pub(crate) events: AtomicU32,
@@ -84,6 +111,7 @@ pub struct Telemetry {
     pub(crate) transport_executed: AtomicU64,
     pub(crate) ramped_frames: AtomicU64,
     pub(crate) plugin_faults: AtomicU64,
+    pub(crate) panic: PanicSlot,
 }
 
 impl Telemetry {
@@ -180,6 +208,38 @@ impl Telemetry {
         } else {
             HostState::Running
         }
+    }
+
+    /// Why the pump is faulted. The cause is written before `faulted` is published, so a reader that sees `Faulted` sees it.
+    pub fn fault_cause(&self) -> Option<FaultCause> {
+        if self.faulted.load(Ordering::Acquire) {
+            FaultCause::from_code(self.fault_cause.load(Ordering::Relaxed))
+        } else {
+            None
+        }
+    }
+
+    /// Panics recorded inside the callback guard since the pump was built, including those the DAG scheduler caught.
+    pub fn panic_count(&self) -> u64 {
+        self.panic.count()
+    }
+
+    pub fn panic_location(&self) -> Option<PanicLocation> {
+        self.panic.location()
+    }
+
+    /// The first 160 bytes of the message of the last recorded panic.
+    pub fn panic_message(&self) -> String {
+        self.panic.message()
+    }
+
+    /// What the panic hook does for a panic inside the callback guard; real-time safe.
+    pub fn record_panic(&self, location: Option<&std::panic::Location<'_>>, message: &str) {
+        self.panic.record(location, message);
+    }
+
+    pub(crate) fn panic_slot(&self) -> *const PanicSlot {
+        &self.panic
     }
 
     /// Largest absolute left and right sample after clamping since the previous call, which resets both to zero.

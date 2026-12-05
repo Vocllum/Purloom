@@ -6,8 +6,10 @@ use std::sync::Arc;
 
 use crate::cue::{CueBus, CueShared};
 use crate::midi::{take_events, MidiConsumers, MidiIntake, Window};
+use crate::panic_hook;
 use crate::plan::{MAX_ENGINE_RATE, MIN_ENGINE_RATE};
 use crate::preview::{Preview, PreviewReceiver};
+use crate::telemetry::FaultCause;
 use crate::transport::{Declick, TransportReceiver};
 use crate::{Clock, EngineError, Processor, Telemetry};
 
@@ -284,26 +286,33 @@ impl Pump {
 
     fn guarded<T: DeviceSample>(&mut self, out: &mut [T]) -> Option<Rendered> {
         if !self.faulted && T::FORMAT != self.format {
-            self.fault();
+            self.fault(FaultCause::Format);
         }
         if self.faulted {
             out.fill(T::SILENCE);
             return None;
         }
-        match catch_unwind(AssertUnwindSafe(|| self.process_all(out))) {
+        let slot = self.telemetry.panic_slot();
+        match catch_unwind(AssertUnwindSafe(|| {
+            let _scope = panic_hook::enter(slot);
+            self.process_all(out)
+        })) {
             Ok(rendered) => Some(rendered),
             Err(payload) => {
                 // Real-time: the payload is leaked so that none of its destructors runs on the audio thread.
                 std::mem::forget(payload);
-                self.fault();
+                self.fault(FaultCause::Panic);
                 out.fill(T::SILENCE);
                 None
             }
         }
     }
 
-    fn fault(&mut self) {
+    fn fault(&mut self, cause: FaultCause) {
         self.faulted = true;
+        self.telemetry
+            .fault_cause
+            .store(cause.code(), Ordering::Relaxed);
         self.telemetry.playing.store(false, Ordering::Relaxed);
         self.telemetry.faulted.store(true, Ordering::Release);
     }

@@ -1,5 +1,8 @@
 use super::session::{SessionState, MAX_RENEGOTIATIONS, MAX_REOPENS, REOPEN_INTERVAL_NS};
 
+const PUMP_PANIC_BUDGET: u32 = 3;
+const PUMP_PANIC_WINDOW_NS: u64 = 60_000_000_000;
+
 /// Configures attempt limits and retry spacing for startup renegotiation and stream recovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RecoveryPolicy {
@@ -8,6 +11,8 @@ pub(crate) struct RecoveryPolicy {
     pub backoff_multiplier: u32,
     pub max_reopens: u32,
     pub max_renegotiations: u32,
+    pub pump_panic_budget: u32,
+    pub pump_panic_window_ns: u64,
 }
 
 impl Default for RecoveryPolicy {
@@ -18,6 +23,8 @@ impl Default for RecoveryPolicy {
             backoff_multiplier: 1,
             max_reopens: MAX_REOPENS,
             max_renegotiations: MAX_RENEGOTIATIONS,
+            pump_panic_budget: PUMP_PANIC_BUDGET,
+            pump_panic_window_ns: PUMP_PANIC_WINDOW_NS,
         }
     }
 }
@@ -30,6 +37,8 @@ impl RecoveryPolicy {
             backoff_multiplier: 2,
             max_reopens,
             max_renegotiations: MAX_RENEGOTIATIONS,
+            pump_panic_budget: PUMP_PANIC_BUDGET,
+            pump_panic_window_ns: PUMP_PANIC_WINDOW_NS,
         }
     }
 }
@@ -52,6 +61,14 @@ pub(crate) enum LostOutcome {
     NoReopensSilent,
 }
 
+/// What the session does after a panic in the audio callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanicOutcome {
+    Rebuild { used: u32, budget: u32 },
+    Exhausted { budget: u32 },
+    NoReopens,
+}
+
 /// Deterministic, clock-driven state machine for audio session lifecycle & recovery transitions.
 #[derive(Clone, Debug)]
 pub(crate) struct RecoveryMachine {
@@ -61,6 +78,7 @@ pub(crate) struct RecoveryMachine {
     spacing_ns: u64,
     retry_at: Option<u64>,
     policy: RecoveryPolicy,
+    panics: Vec<u64>,
 }
 
 impl RecoveryMachine {
@@ -72,6 +90,7 @@ impl RecoveryMachine {
             spacing_ns: 0,
             retry_at: None,
             policy,
+            panics: Vec::new(),
         }
     }
 
@@ -193,6 +212,29 @@ impl RecoveryMachine {
         self.recovering = false;
         self.retry_at = None;
         self.assert_invariants();
+    }
+
+    pub(crate) fn pump_panic_window_ns(&self) -> u64 {
+        self.policy.pump_panic_window_ns
+    }
+
+    /// A panic inside the audio callback: rebuild at once while fewer than the budget happened within the window.
+    pub(crate) fn on_pump_panic(&mut self, now_ns: u64) -> PanicOutcome {
+        let window = self.policy.pump_panic_window_ns;
+        self.panics.retain(|&at| now_ns.saturating_sub(at) < window);
+        let budget = self.policy.pump_panic_budget;
+        if self.panics.len() >= budget as usize {
+            self.on_faulted();
+            return PanicOutcome::Exhausted { budget };
+        }
+        if !self.on_recover(now_ns, Some(0)) {
+            return PanicOutcome::NoReopens;
+        }
+        self.panics.push(now_ns);
+        PanicOutcome::Rebuild {
+            used: u32::try_from(self.panics.len()).unwrap_or(u32::MAX),
+            budget,
+        }
     }
 
     pub(crate) fn on_fatal_error(&mut self) -> bool {
