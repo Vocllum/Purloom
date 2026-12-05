@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
@@ -1347,28 +1348,30 @@ fn interchange_to_project_inner(
                 _ => None,
             };
             let Some(target) = target else {
-                report.push(
-                    LossSeverity::Dropped,
-                    LossDomain::Automation,
-                    locator,
-                    unmapped_lane_reason(&lane.target),
-                    "lane not imported",
-                );
+                if !lane.points.is_empty() {
+                    report.push(
+                        LossSeverity::Dropped,
+                        LossDomain::Automation,
+                        locator,
+                        unmapped_lane_reason(&lane.target),
+                        "lane not imported",
+                    );
+                }
                 continue;
             };
             let mut by_tick: BTreeMap<i64, LanePoint> = BTreeMap::new();
             let mut non_finite = 0usize;
             for pt in &lane.points {
+                if !pt.value.is_finite() {
+                    non_finite += 1;
+                    continue;
+                }
                 let tick = pt.time.0.clamp(0, purloom_core::MAX_TIME);
                 let value = match target {
                     Target::Gain(_) => pt.value.clamp(0.0, f64::from(MAX_GAIN)),
                     Target::Pan(_) => pt.value.clamp(-1.0, 1.0),
                     Target::Param(_) => pt.value.clamp(0.0, 1.0),
                 };
-                if !value.is_finite() {
-                    non_finite += 1;
-                    continue;
-                }
                 by_tick.insert(
                     tick,
                     LanePoint {
@@ -1552,7 +1555,9 @@ fn import_clip_into_track(
                         source_frames,
                     })?;
                     if let Some(link) = clip.link_id {
-                        if linked_clip_head.insert(link, clip_id).is_some() {
+                        if let Entry::Vacant(head) = linked_clip_head.entry(link) {
+                            head.insert(clip_id);
+                        } else {
                             report.push(
                                 LossSeverity::Degraded,
                                 LossDomain::Asset,
