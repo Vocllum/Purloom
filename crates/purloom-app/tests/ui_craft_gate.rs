@@ -2467,6 +2467,8 @@ const WORDING_RULES: &[WordingRule] = &[
     rule("Di|a", NO_SEPARATOR, false, true, WordEnd::Boundary),
     rule("Di|a", NO_SEPARATOR, false, true, WordEnd::UpperCase),
     rule("di|a", NO_SEPARATOR, false, true, WordEnd::UpperCase),
+    rule("di|a_hint", NO_SEPARATOR, false, true, WordEnd::Any),
+    rule("_di|a_hint", NO_SEPARATOR, false, false, WordEnd::Any),
     rule("be|am", NO_SEPARATOR, true, false, WordEnd::Any),
     rule("ar|c~ben|to", ANY_SEPARATOR, true, false, WordEnd::Any),
     rule("ar|c~set|tings", ANY_SEPARATOR, true, false, WordEnd::Any),
@@ -2502,6 +2504,42 @@ fn comparison_wording_hit(line: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[test]
+fn craft_gate_wording_rules_catch_the_old_identifier_spellings_and_spare_look_alikes() {
+    let old = concat!("di", "a_hint");
+    let hits = [
+        (format!("fn {old}() {{}}"), old.to_owned()),
+        (format!("self.{old}"), old.to_owned()),
+        (old.to_owned(), old.to_owned()),
+        (format!("{old}s"), old.to_owned()),
+        (format!("// {old} was renamed"), old.to_owned()),
+        (format!("fn paint_{old}()"), format!("_{old}")),
+        (format!("x_{old}"), format!("_{old}")),
+    ];
+    for (line, needle) in &hits {
+        assert_eq!(
+            comparison_wording_hit(line).as_deref(),
+            Some(needle.as_str()),
+            "{line}"
+        );
+    }
+
+    let spared = [
+        format!("me{old}"),
+        format!("stu{old}"),
+        format!("// me{old} is a different word"),
+        concat!("di", "al_hint").to_owned(),
+        concat!("di", "agram_hint").to_owned(),
+        concat!("di", "a_hin").to_owned(),
+        concat!("di", "a hint").to_owned(),
+        concat!("hint_", "dia").to_owned(),
+        "crossbeam_hint".to_owned(),
+    ];
+    for line in &spared {
+        assert_eq!(comparison_wording_hit(line), None, "{line}");
+    }
 }
 
 #[test]
