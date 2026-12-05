@@ -801,3 +801,143 @@ fn the_startup_toggle_silences_the_prompt() {
         RecoveryProbe::Available(_)
     ));
 }
+
+struct Turnstile {
+    state: Mutex<TurnstileState>,
+    changed: Condvar,
+}
+
+struct TurnstileState {
+    holding: bool,
+    permits: u32,
+}
+
+impl Turnstile {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(TurnstileState {
+                holding: false,
+                permits: 0,
+            }),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn hold(&self) {
+        self.state.lock().unwrap().holding = true;
+    }
+
+    fn let_one_through(&self) {
+        self.state.lock().unwrap().permits += 1;
+        self.changed.notify_all();
+    }
+
+    fn release(&self) {
+        self.state.lock().unwrap().holding = false;
+        self.changed.notify_all();
+    }
+
+    fn pass(&self) {
+        let mut state = self.state.lock().unwrap();
+        while state.holding && state.permits == 0 {
+            state = self.changed.wait(state).unwrap();
+        }
+        if state.holding {
+            state.permits -= 1;
+        }
+    }
+}
+
+struct ReleaseOnExit(Arc<Turnstile>);
+
+impl Drop for ReleaseOnExit {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+fn held_worker_with_a_save_queued(folder: &Path) -> (V2Controller, Arc<Turnstile>, ReleaseOnExit) {
+    let turnstile = Turnstile::new();
+    let mut services = Services::headless();
+    let hook = Arc::clone(&turnstile);
+    services.wake = Arc::new(move || hook.pass());
+    let studio = Studio::open_folder(folder, services).unwrap();
+    let mut ctrl = V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
+    ctrl.set_settings_runtime(runtime(true, true));
+    let release = ReleaseOnExit(Arc::clone(&turnstile));
+    pump_for(&mut ctrl, 0.0, SETTLE);
+
+    turnstile.hold();
+    add_track(&mut ctrl, "Pad");
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, folder).is_some()
+    }));
+    pump_for(&mut ctrl, 0.0, SETTLE);
+
+    add_track(&mut ctrl, "Second edit");
+    ctrl.studio_mut().request(Request::Save);
+    assert!(ctrl.studio().jobs().saving, "the save is not in flight");
+    (ctrl, turnstile, release)
+}
+
+#[test]
+fn no_checkpoint_is_queued_while_a_save_is_in_flight() {
+    let dir = TempDir::new("save-in-flight");
+    let folder = project_folder(&dir, "song");
+    let (mut ctrl, _turnstile, _release) = held_worker_with_a_save_queued(&folder);
+
+    let queued = ctrl.studio_mut().checkpoint_if_due(1_000.0, 60.0);
+
+    assert!(
+        !queued,
+        "a checkpoint was queued behind a save that is in flight"
+    );
+}
+
+#[test]
+fn a_save_that_lands_first_is_not_followed_by_a_dirty_journal() {
+    let dir = TempDir::new("save-then-checkpoint");
+    let folder = project_folder(&dir, "song");
+    let (mut ctrl, turnstile, _release) = held_worker_with_a_save_queued(&folder);
+    ctrl.poll_and_sync(1_000.0);
+
+    turnstile.let_one_through();
+    assert!(
+        pump_until(&mut ctrl, 1_000.0, |ctrl| !ctrl.studio().is_dirty()),
+        "the save never landed"
+    );
+    turnstile.release();
+    pump_for(&mut ctrl, 2_000.0, Duration::from_millis(500));
+
+    assert_eq!(ctrl.probe_crash_recovery(&folder), RecoveryProbe::None);
+}
+
+#[test]
+fn the_interval_never_drops_below_fifteen_seconds() {
+    let dir = TempDir::new("floor");
+    let folder = project_folder(&dir, "song");
+    let studio = Studio::open_folder(&folder, Services::headless()).unwrap();
+    let mut ctrl = V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
+    let mut settings = runtime(true, true);
+    settings.profile.autosave_interval_secs = 1;
+    ctrl.set_settings_runtime(settings);
+    add_track(&mut ctrl, "Pad");
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, &folder).is_some()
+    }));
+    let first = checkpoint_revision(&ctrl, &folder).unwrap();
+
+    add_track(&mut ctrl, "Bass");
+    pump_for(&mut ctrl, 14.9, SETTLE);
+    assert_eq!(
+        checkpoint_revision(&ctrl, &folder),
+        Some(first),
+        "written before the fifteen second floor"
+    );
+    assert!(
+        pump_until(&mut ctrl, 15.0, |ctrl| {
+            checkpoint_revision(ctrl, &folder).is_some_and(|revision| revision > first)
+        }),
+        "not written once the fifteen second floor had passed"
+    );
+}
