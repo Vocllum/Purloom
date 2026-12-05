@@ -9,7 +9,8 @@
 //! 2. WCAG 2.1 contrast ratios across all 4 built-in themes (`Day`, `Night`, `Meadow`, `Tide`)
 //!    plus the external `anodized_aluminum.json` custom theme fixture (`ink` >= 7.0 AAA,
 //!    `sub` >= 4.5 AA against both `desk` and `sheet`).
-//! 3. Repository hygiene: zero `"Quiet Hours"`, `fn showcase(`, or `// WIRE(` slop/stubs under `crates/`.
+//! 3. Repository hygiene: zero `"Quiet Hours"`, `fn showcase(`, or `// WIRE(` slop/stubs under `crates/`,
+//!    and no line under `crates/` or in `docs/tasks/board.md` that names another product.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -2388,6 +2389,167 @@ fn craft_gate_repo_hygiene_zero_slop_stubs() {
     assert!(
         hits.is_empty(),
         "Repository hygiene gate found {} forbidden stub/slop occurrence(s):\n  {}",
+        hits.len(),
+        hits.join("\n  ")
+    );
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+enum WordEnd {
+    Any,
+    Boundary,
+    UpperCase,
+}
+
+struct WordingRule {
+    template: &'static str,
+    separators: &'static [&'static str],
+    ignore_case: bool,
+    word_start: bool,
+    end: WordEnd,
+}
+
+impl WordingRule {
+    fn needles(&self) -> Vec<String> {
+        let bare = self.template.replace('|', "");
+        self.separators
+            .iter()
+            .map(|separator| bare.replace('~', separator))
+            .collect()
+    }
+}
+
+const fn rule(
+    template: &'static str,
+    separators: &'static [&'static str],
+    ignore_case: bool,
+    word_start: bool,
+    end: WordEnd,
+) -> WordingRule {
+    WordingRule {
+        template,
+        separators,
+        ignore_case,
+        word_start,
+        end,
+    }
+}
+
+const NO_SEPARATOR: &[&str] = &[""];
+const ANY_SEPARATOR: &[&str] = &["", " ", "_", "-"];
+const SPACE_OR_HYPHEN: &[&str] = &[" ", "-"];
+
+const WORDING_RULES: &[WordingRule] = &[
+    rule("bit|wig", NO_SEPARATOR, true, false, WordEnd::Any),
+    rule("able|ton", NO_SEPARATOR, true, false, WordEnd::Any),
+    rule("rea|per", NO_SEPARATOR, true, false, WordEnd::Any),
+    rule("cu|base", NO_SEPARATOR, true, false, WordEnd::Any),
+    rule("nu|endo", NO_SEPARATOR, true, false, WordEnd::Any),
+    rule("mas|chine", NO_SEPARATOR, true, false, WordEnd::Any),
+    rule("kon|takt", NO_SEPARATOR, true, false, WordEnd::Any),
+    rule("cake|walk", NO_SEPARATOR, true, false, WordEnd::Any),
+    rule("reno|ise", NO_SEPARATOR, true, false, WordEnd::Any),
+    rule("stu|dio one", NO_SEPARATOR, true, false, WordEnd::Any),
+    rule("fl~stu|dio", ANY_SEPARATOR, true, false, WordEnd::Any),
+    rule("pro~to|ols", ANY_SEPARATOR, true, false, WordEnd::Any),
+    rule("garage~ba|nd", ANY_SEPARATOR, true, false, WordEnd::Any),
+    rule("lo|gic~pro", ANY_SEPARATOR, true, false, WordEnd::Boundary),
+    rule("fl~sty|le", SPACE_OR_HYPHEN, true, true, WordEnd::Any),
+    rule("fl~insp|ired", SPACE_OR_HYPHEN, true, true, WordEnd::Any),
+    rule("Mix|bus", NO_SEPARATOR, false, true, WordEnd::Boundary),
+    rule("DX|7", NO_SEPARATOR, false, true, WordEnd::Boundary),
+    rule("DX~sty|le", SPACE_OR_HYPHEN, false, true, WordEnd::Boundary),
+    rule("DX~li|ke", SPACE_OR_HYPHEN, false, true, WordEnd::Boundary),
+    rule("Ser|um", NO_SEPARATOR, false, true, WordEnd::Boundary),
+    rule("Di|a", NO_SEPARATOR, false, true, WordEnd::Boundary),
+    rule("Di|a", NO_SEPARATOR, false, true, WordEnd::UpperCase),
+    rule("di|a", NO_SEPARATOR, false, true, WordEnd::UpperCase),
+    rule("be|am", NO_SEPARATOR, true, false, WordEnd::Any),
+    rule("ar|c~ben|to", ANY_SEPARATOR, true, false, WordEnd::Any),
+    rule("ar|c~set|tings", ANY_SEPARATOR, true, false, WordEnd::Any),
+    rule("ar|c~sty|le", SPACE_OR_HYPHEN, true, false, WordEnd::Any),
+    rule("ar|c 风格", NO_SEPARATOR, true, false, WordEnd::Any),
+    rule("ar|c 式", NO_SEPARATOR, true, false, WordEnd::Any),
+    rule("ar|c 设置页", NO_SEPARATOR, true, false, WordEnd::Any),
+];
+
+fn comparison_wording_hit(line: &str) -> Option<String> {
+    let folded = line.to_ascii_lowercase().replace("crossbeam", "");
+    for rule in WORDING_RULES {
+        let text = if rule.ignore_case {
+            folded.as_str()
+        } else {
+            line
+        };
+        for needle in rule.needles() {
+            for (at, _) in text.match_indices(needle.as_str()) {
+                let bytes = text.as_bytes();
+                let before = at.checked_sub(1).map(|index| bytes[index]);
+                let after = bytes.get(at + needle.len()).copied();
+                let start_ok = !rule.word_start || !before.is_some_and(is_word_byte);
+                let end_ok = match rule.end {
+                    WordEnd::Any => true,
+                    WordEnd::Boundary => !after.is_some_and(is_word_byte),
+                    WordEnd::UpperCase => after.is_some_and(|byte| byte.is_ascii_uppercase()),
+                };
+                if start_ok && end_ok {
+                    return Some(needle);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn craft_gate_repo_hygiene_zero_comparison_wording() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut files);
+    files.sort();
+    files.push(root.join("docs").join("tasks").join("board.md"));
+
+    let guard_files: Vec<PathBuf> = [
+        "crates/purloom-mcp/src/cleanroom.rs",
+        "crates/purloom-app/tests/e2e_r2_support/mod.rs",
+        "crates/purloom-app/tests/app_cases/e2e_r2_governance.rs",
+        "crates/purloom-app/tests/app_cases/playback_r2_cli.rs",
+    ]
+    .iter()
+    .map(|relative| root.join(relative))
+    .collect();
+
+    let mut hits: Vec<String> = Vec::new();
+    for path in &files {
+        let guard = guard_files.contains(path);
+        let content = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        for (line_idx, line) in content.lines().enumerate() {
+            if guard && !line.trim_start().starts_with("//") {
+                continue;
+            }
+            if let Some(found) = comparison_wording_hit(line) {
+                hits.push(format!(
+                    "{}:{} names `{found}`: {}",
+                    path.display(),
+                    line_idx + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+
+    eprintln!(
+        "[repo_hygiene] scanned {} files for comparison wording ({} hits)",
+        files.len(),
+        hits.len()
+    );
+    assert!(
+        hits.is_empty(),
+        "Repository hygiene gate found {} line(s) that name another product:\n  {}",
         hits.len(),
         hits.join("\n  ")
     );

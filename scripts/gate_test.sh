@@ -12,6 +12,7 @@ mkdir -p "$stubs" "$repo" "$work/home"
 cat > "$stubs/cargo" << 'EOF'
 #!/usr/bin/env bash
 printf '%s|%s\n' "$*" "${RUSTFLAGS:-unset}" >> "$STUB_LOG"
+printf '%s|%s|%s|%s\n' "${PURLOOM_AUDIO:-unset}" "${DISPLAY:-unset}" "${WAYLAND_DISPLAY:-unset}" "${WAYLAND_SOCKET:-unset}" >> "$STUB_LOG.env"
 verb="$1"
 if [ "$verb" = tree ]; then
   echo "purloom-app v0.1.0"
@@ -95,6 +96,7 @@ code=0
 run_gate() {
   runs=$((runs + 1))
   : > "$work/cargo.log"
+  : > "$work/cargo.log.env"
   out=$(cd "$repo" && env HOME="$work/home" PATH="$stubs:$PATH" STUB_LOG="$work/cargo.log" STUB_ALSA_SYSTEM=1 \
     GATE_CACHE_DIR="$work/cache" GATE_LOG_DIR="$work/logs-$runs" GATE_LOCK_FILE="$work/lock" \
     GATE_MIN_FREE_GB=0 CARGO_TARGET_DIR="$work/target" "$@" 2>&1)
@@ -198,6 +200,24 @@ expect "ambient RUSTFLAGS is ignored and reported" 0 "ignored environment: RUSTF
 if grep -q '|-Dwarnings$' "$work/cargo.log"; then
   failures=$((failures + 1))
   echo "FAIL RUSTFLAGS reached cargo"
+fi
+
+run_gate env PURLOOM_AUDIO=speakers DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 WAYLAND_SOCKET=3 "$gate"
+expect "a run passes when the caller exports sound and a display" 0 "GATE PASS head="
+if [ -s "$work/cargo.log.env" ] && [ "$(sort -u "$work/cargo.log.env")" = "null|unset|unset|unset" ]; then
+  echo "ok   every step runs silent and without a display, whatever the caller exports"
+else
+  failures=$((failures + 1))
+  echo "FAIL a step saw sound or a display: $(sort -u "$work/cargo.log.env" | tr '\n' ' ')"
+fi
+
+run_gate env GATE_ALLOW_WINDOW=1 PURLOOM_AUDIO=speakers DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 WAYLAND_SOCKET=3 "$gate"
+expect "a run with GATE_ALLOW_WINDOW=1 passes" 0 "GATE PASS head="
+if [ -s "$work/cargo.log.env" ] && [ "$(sort -u "$work/cargo.log.env")" = "null|:0|wayland-0|3" ]; then
+  echo "ok   GATE_ALLOW_WINDOW=1 keeps the display variables and the run stays silent"
+else
+  failures=$((failures + 1))
+  echo "FAIL with GATE_ALLOW_WINDOW=1 a step saw: $(sort -u "$work/cargo.log.env" | tr '\n' ' ')"
 fi
 
 run_gate env STUB_SPAWN=1 "$gate"

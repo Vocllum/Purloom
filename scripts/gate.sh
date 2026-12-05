@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
+export PURLOOM_AUDIO=null
+if [ "${GATE_ALLOW_WINDOW:-0}" != 1 ]; then
+  unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+fi
+
 steps_all="fmt clippy test tree clippy-linux-audio test-linux-audio check-macos clippy-macos check-windows clippy-windows"
 steps_fast="fmt clippy"
 macos_target=aarch64-apple-darwin
@@ -15,6 +20,7 @@ usage() {
     '             1 a step failed or the tree changed during the run' \
     '             2 a precondition failed' \
     '             3 the steps passed but the run does not meet the merge standard (--fast, --skip, --allow-dirty)' \
+    'the gate sets PURLOOM_AUDIO=null and clears DISPLAY, WAYLAND_DISPLAY and WAYLAND_SOCKET, so no step makes sound or opens a window; GATE_ALLOW_WINDOW=1 keeps the display variables' \
     'the test executables in the target directory are deleted after a run to save disk (a run rebuilds them anyway); GATE_KEEP_BINARIES=1 keeps them'
 }
 
