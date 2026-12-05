@@ -1334,6 +1334,7 @@ fn interchange_to_project_inner(
 
         // Automation lanes
         for lane in &trk.automation_lanes {
+            let locator = format!("Track[{}].Lane[{}]", trk.id, lane.id);
             let target = match lane.target.kind {
                 AutomationTargetKind::Volume => Some(Target::Gain(tid)),
                 AutomationTargetKind::Pan => Some(Target::Pan(tid)),
@@ -1346,9 +1347,17 @@ fn interchange_to_project_inner(
                 _ => None,
             };
             let Some(target) = target else {
+                report.push(
+                    LossSeverity::Dropped,
+                    LossDomain::Automation,
+                    locator,
+                    unmapped_lane_reason(&lane.target),
+                    "lane not imported",
+                );
                 continue;
             };
             let mut by_tick: BTreeMap<i64, LanePoint> = BTreeMap::new();
+            let mut non_finite = 0usize;
             for pt in &lane.points {
                 let tick = pt.time.0.clamp(0, purloom_core::MAX_TIME);
                 let value = match target {
@@ -1357,6 +1366,7 @@ fn interchange_to_project_inner(
                     Target::Param(_) => pt.value.clamp(0.0, 1.0),
                 };
                 if !value.is_finite() {
+                    non_finite += 1;
                     continue;
                 }
                 by_tick.insert(
@@ -1372,8 +1382,29 @@ fn interchange_to_project_inner(
                 );
             }
             let points: Vec<LanePoint> = by_tick.into_values().collect();
+            if non_finite > 0 {
+                report.push(
+                    LossSeverity::Dropped,
+                    LossDomain::Automation,
+                    locator.clone(),
+                    format!("{non_finite} point(s) with a non-finite value"),
+                    if points.is_empty() {
+                        "lane not imported, no usable point"
+                    } else {
+                        "points skipped, the rest of the lane kept"
+                    },
+                );
+            }
             if !points.is_empty() {
-                let _ = project.apply(Command::AddLane { target, points });
+                if let Err(err) = project.apply(Command::AddLane { target, points }) {
+                    report.push(
+                        LossSeverity::Dropped,
+                        LossDomain::Automation,
+                        locator,
+                        format!("the project refused the lane: {err}"),
+                        "lane not imported",
+                    );
+                }
             }
         }
     }
@@ -1416,6 +1447,18 @@ fn interchange_to_project_inner(
     Ok((project, statuses, report))
 }
 
+fn unmapped_lane_reason(target: &AutomationTargetIr) -> String {
+    match (target.kind, target.param_id.as_deref()) {
+        (AutomationTargetKind::Parameter, Some(pid)) => {
+            format!("no imported device parameter has id '{pid}'")
+        }
+        (AutomationTargetKind::Parameter, None) => {
+            "the automation lane names no target parameter".to_owned()
+        }
+        (kind, _) => format!("automation target {kind:?} has no counterpart in the project"),
+    }
+}
+
 fn convert_notes(notes: &[NoteIr]) -> Vec<NewNote> {
     notes
         .iter()
@@ -1455,10 +1498,18 @@ fn import_clip_into_track(
             }
             if let Some(link) = clip.link_id {
                 if let Some(&head) = linked_clip_head.get(&link) {
-                    let _ = project.apply(Command::LinkClips {
+                    if let Err(err) = project.apply(Command::LinkClips {
                         source: head,
                         target: clip_id,
-                    });
+                    }) {
+                        report.push(
+                            LossSeverity::Degraded,
+                            LossDomain::Note,
+                            format!("Clip[{}].Link", clip.id),
+                            format!("the project refused the clip link: {err}"),
+                            "clip kept, link not restored",
+                        );
+                    }
                 } else {
                     linked_clip_head.insert(link, clip_id);
                 }
@@ -1492,6 +1543,7 @@ fn import_clip_into_track(
                         };
                     let source_frames = raw_frames.clamp(1, available);
                     let start = CoreTick(clip.start.0.clamp(0, purloom_core::MAX_TIME - 1));
+                    let clip_id = ClipId(project.next_id());
                     project.apply(Command::AddClip {
                         track,
                         asset: asset_id,
@@ -1499,6 +1551,17 @@ fn import_clip_into_track(
                         source_offset,
                         source_frames,
                     })?;
+                    if let Some(link) = clip.link_id {
+                        if linked_clip_head.insert(link, clip_id).is_some() {
+                            report.push(
+                                LossSeverity::Degraded,
+                                LossDomain::Asset,
+                                format!("Clip[{}].Link", clip.id),
+                                "audio clip links are not restored",
+                                "clip kept as an independent copy",
+                            );
+                        }
+                    }
                     return Ok(());
                 }
             }
