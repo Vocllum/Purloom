@@ -64,21 +64,24 @@ fn overlapping_clip_pair(app: &SilentE2eApp) -> (u64, u64, f64) {
             )
         })
         .collect();
+    let mut widest: Option<(u64, u64, f64, f64)> = None;
     for a in &clips {
         for b in &clips {
             if a.1 != b.1 && a.0 < b.0 {
                 let lo = a.2.max(b.2);
                 let hi = a.3.min(b.3);
-                if hi - lo > 16.0
+                if hi - lo > widest.map_or(16.0, |w| w.3 - w.2)
                     && app.hit_rect(clip_widget(a.0)).is_some()
                     && app.hit_rect(clip_widget(b.0)).is_some()
                 {
-                    return (a.0, b.0, (lo + hi) * 0.5);
+                    widest = Some((a.0, b.0, lo, hi));
                 }
             }
         }
     }
-    panic!("two clips on different tracks overlap in time and are both on screen");
+    let (a, b, lo, hi) =
+        widest.expect("two clips on different tracks overlap in time and are both on screen");
+    (a, b, (lo + hi) * 0.5)
 }
 
 fn clip_extent(app: &SilentE2eApp, id: u64) -> (f64, f64) {
@@ -485,10 +488,20 @@ fn the_slice_gesture_cuts_only_the_clip_it_crosses() {
     let y = app.require_hit(clip_widget(a)).center().y;
     let x = layout.viewport.tick_to_x(at);
 
+    assert_eq!(
+        sorted(app.vm().effective_selected_clip_ids()),
+        sorted(vec![a, b])
+    );
     app.drag_from_to(
         Point::new(x, y),
         Point::new(x + 12.0, y),
         Modifiers::default(),
+    );
+
+    let cut = app.vm().playhead_tick;
+    assert!(
+        cut > b_before.0 + 1.0 && cut < b_before.0 + b_before.1 - 1.0,
+        "the cut at {cut} is also inside the other clip's extent {b_before:?}"
     );
 
     assert_eq!(
@@ -554,5 +567,26 @@ fn delete_with_a_new_empty_track_selected_removes_that_track() {
         app.vm().tracks.len(),
         tracks - 1,
         "the new track is removed"
+    );
+}
+
+#[test]
+fn delete_with_a_new_empty_track_selected_after_a_clip_delete_removes_that_track() {
+    let mut app = SilentE2eApp::new();
+    let _ = select_three(&mut app, Pick::Range);
+    app.click_widget(arranger::ID_DEL_CLIP);
+    app.dispatch(&[V2Action::AddTrack {
+        kind: TrackKindVm::Midi,
+        name: Some("Empty".to_owned()),
+    }]);
+    let tracks = app.vm().tracks.len();
+    assert_eq!(app.vm().selected_clip_id, 0, "the new track has no clip");
+
+    app.press_key(Key::Delete, Modifiers::default());
+
+    assert_eq!(
+        app.vm().tracks.len(),
+        tracks - 1,
+        "the new track is removed even though clips were deleted before"
     );
 }
