@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use purloom_features::{arranger, selection_bar, topbar, TrackKindVm, V2Action};
+use purloom_features::{arranger, selection_bar, sidebar, topbar, TrackKindVm, V2Action};
 use purloom_gfx::Point;
 use purloom_ui_core::{Key, Modifiers, WidgetId};
 
@@ -588,5 +588,34 @@ fn delete_with_a_new_empty_track_selected_after_a_clip_delete_removes_that_track
         app.vm().tracks.len(),
         tracks - 1,
         "the new track is removed even though clips were deleted before"
+    );
+}
+
+#[test]
+fn delete_with_an_empty_track_picked_in_the_project_list_removes_it_after_a_clip_delete() {
+    let mut app = SilentE2eApp::new();
+    app.dispatch(&[V2Action::AddTrack {
+        kind: TrackKindVm::Midi,
+        name: Some("Empty".to_owned()),
+    }]);
+    let empty = app.vm().selected_track_id;
+    let _ = select_three(&mut app, Pick::Range);
+    app.click_widget(arranger::ID_DEL_CLIP);
+    app.click_widget(sidebar::ID_TAB_PROJECT);
+    app.click_widget(sidebar::ID_PROJ_TRACK_BASE.child(empty));
+    assert_eq!(
+        app.vm().selected_track_id,
+        empty,
+        "the project list picked the empty track"
+    );
+    assert_eq!(app.vm().selected_clip_id, 0, "the empty track has no clip");
+    let tracks = app.vm().tracks.len();
+
+    app.press_key(Key::Delete, Modifiers::default());
+
+    assert_eq!(
+        app.vm().tracks.len(),
+        tracks - 1,
+        "the picked track is removed even though clips were deleted before"
     );
 }
