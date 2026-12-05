@@ -46,6 +46,8 @@ mod export_job_hostile;
 mod hal_r2_audio;
 #[path = "app_cases/hal_r2_midi.rs"]
 mod hal_r2_midi;
+#[path = "app_cases/import_loss_report.rs"]
+mod import_loss_report;
 #[path = "app_cases/lifecycle_batch.rs"]
 mod lifecycle_batch;
 #[path = "app_cases/lifecycle_guard.rs"]
