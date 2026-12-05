@@ -619,3 +619,211 @@ fn delete_with_an_empty_track_picked_in_the_project_list_removes_it_after_a_clip
         "the picked track is removed even though clips were deleted before"
     );
 }
+
+const MENU_CONSOLIDATE: usize = 1;
+
+fn tracks_and_clips(app: &SilentE2eApp) -> (usize, usize) {
+    (app.vm().tracks.len(), clip_ids(app).len())
+}
+
+fn track_named(app: &SilentE2eApp, name: &str) -> u64 {
+    app.vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| panic!("track {name}"))
+        .id
+}
+
+fn clips_of(app: &SilentE2eApp, track: u64) -> Vec<u64> {
+    let mut clips: Vec<(u64, f64)> = app
+        .vm()
+        .clips
+        .iter()
+        .filter(|c| c.track_id == track)
+        .map(|c| (c.id, c.start_tick))
+        .collect();
+    clips.sort_by(|a, b| a.1.total_cmp(&b.1));
+    clips.into_iter().map(|c| c.0).collect()
+}
+
+#[test]
+fn delete_right_after_undoing_an_added_track_removes_nothing() {
+    let mut app = SilentE2eApp::new();
+    let before = tracks_and_clips(&app);
+    app.dispatch(&[V2Action::AddTrack {
+        kind: TrackKindVm::Midi,
+        name: Some("Empty".to_owned()),
+    }]);
+    app.click_widget(topbar::ID_UNDO);
+    assert_eq!(
+        tracks_and_clips(&app),
+        before,
+        "Undo takes the added track away again"
+    );
+
+    app.press_key(Key::Delete, Modifiers::default());
+
+    assert_eq!(
+        tracks_and_clips(&app),
+        before,
+        "the track Undo left selected was nobody's pick, so Delete leaves every track and clip alone"
+    );
+}
+
+#[test]
+fn delete_after_deleting_a_track_removes_no_second_track() {
+    let mut app = SilentE2eApp::new();
+    let kick = track_named(&app, "Kick Audio");
+    app.click_widget(arranger::ID_TRACK_BASE.child(kick));
+    let before = tracks_and_clips(&app);
+
+    app.press_key(Key::Delete, Modifiers::default());
+    let after_first = tracks_and_clips(&app);
+    assert_eq!(after_first.0, before.0 - 1, "the picked track is removed");
+
+    for press in 2..=3 {
+        app.press_key(Key::Delete, Modifiers::default());
+        assert_eq!(
+            tracks_and_clips(&app),
+            after_first,
+            "Delete press {press} removes nothing: the track the selection moved to was not picked"
+        );
+    }
+    app.click_widget(topbar::ID_UNDO);
+    assert_eq!(
+        tracks_and_clips(&app),
+        before,
+        "one Undo brings the picked track back"
+    );
+}
+
+#[test]
+fn after_deleting_one_clip_pressing_delete_again_removes_nothing() {
+    let mut app = SilentE2eApp::new();
+    let second = kick_clips_in_time_order(&app)[1].0;
+    app.click_widget(clip_widget(second));
+    let before = tracks_and_clips(&app);
+
+    app.click_widget(arranger::ID_DEL_CLIP);
+    let after_first = tracks_and_clips(&app);
+    assert_eq!(
+        after_first,
+        (before.0, before.1 - 1),
+        "the bar button removes the one selected clip"
+    );
+
+    app.press_key(Key::Delete, Modifiers::default());
+
+    assert_eq!(
+        tracks_and_clips(&app),
+        after_first,
+        "the second Delete removes no clip and no track"
+    );
+}
+
+#[test]
+fn after_the_delete_key_removed_the_selection_pressing_delete_again_removes_nothing() {
+    let mut app = SilentE2eApp::new();
+    let _ = select_three(&mut app, Pick::Multi);
+    let before = tracks_and_clips(&app);
+
+    app.press_key(Key::Delete, Modifiers::default());
+    let after_first = tracks_and_clips(&app);
+    assert_eq!(
+        after_first,
+        (before.0, before.1 - 3),
+        "the key removes the three selected clips"
+    );
+
+    app.press_key(Key::Delete, Modifiers::default());
+
+    assert_eq!(
+        tracks_and_clips(&app),
+        after_first,
+        "the second Delete removes no clip and no track"
+    );
+}
+
+#[test]
+fn after_the_menu_delete_pressing_delete_again_removes_nothing() {
+    let mut app = SilentE2eApp::new();
+    let selection = select_three(&mut app, Pick::Range);
+    let before = tracks_and_clips(&app);
+
+    app.right_click_widget(clip_widget(selection.selected[1]));
+    app.click_context_menu_item(MENU_DELETE);
+    let after_first = tracks_and_clips(&app);
+    assert_eq!(
+        after_first,
+        (before.0, before.1 - 3),
+        "the menu removes the three selected clips"
+    );
+
+    app.press_key(Key::Delete, Modifiers::default());
+
+    assert_eq!(
+        tracks_and_clips(&app),
+        after_first,
+        "the second Delete removes no clip and no track"
+    );
+}
+
+#[test]
+fn right_click_consolidate_merges_the_selected_clips_and_not_what_the_editor_still_holds() {
+    let mut app = SilentE2eApp::new();
+    let keys = clips_of(&app, track_named(&app, "Keys"));
+    assert_eq!(keys.len(), 2, "the starter project has two Keys clips");
+    let drums = clips_of(&app, track_named(&app, "Drums"))[0];
+    app.click_widget(clip_widget(drums));
+    select_both(&mut app, keys[0], keys[1]);
+    let before = clip_ids(&app);
+
+    app.right_click_widget(clip_widget(keys[1]));
+    app.click_context_menu_item(MENU_CONSOLIDATE);
+
+    let after = clip_ids(&app);
+    assert_eq!(
+        after.len(),
+        before.len() - 1,
+        "the two Keys clips become one"
+    );
+    assert!(
+        !after.contains(&keys[0]) && !after.contains(&keys[1]),
+        "both Keys clips are merged away"
+    );
+    assert!(
+        after.contains(&drums),
+        "the clip the editor still held is not merged in"
+    );
+    app.click_widget(topbar::ID_UNDO);
+    assert_eq!(clip_ids(&app), before, "one Undo restores both Keys clips");
+}
+
+#[test]
+fn right_click_on_a_selected_clip_leaves_the_selected_track_alone() {
+    let mut app = SilentE2eApp::new();
+    let keys_track = track_named(&app, "Keys");
+    let keys = clips_of(&app, keys_track);
+    let bass = clips_of(&app, track_named(&app, "Bass"))[0];
+    app.click_widget(clip_widget(keys[0]));
+    select_both(&mut app, keys[0], bass);
+    assert_eq!(
+        app.vm().selected_track_id,
+        keys_track,
+        "the user was working on the Keys track"
+    );
+
+    app.right_click_widget(clip_widget(bass));
+
+    assert_eq!(
+        app.vm().selected_track_id,
+        keys_track,
+        "the inspector and the device dock stay on the track the user was working on"
+    );
+    assert_eq!(
+        sorted(app.vm().effective_selected_clip_ids()),
+        sorted(vec![keys[0], bass]),
+        "the selection is unchanged"
+    );
+}
