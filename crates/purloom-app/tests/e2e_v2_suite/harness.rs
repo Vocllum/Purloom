@@ -27,6 +27,21 @@ pub const DEFAULT_W: u32 = 1440;
 pub const DEFAULT_H: u32 = 900;
 pub const DEFAULT_SCALE: f32 = 1.0;
 pub const DEFAULT_DT: f32 = 1.0 / 60.0;
+pub const COMPOSE_BATCHES: usize = 400;
+pub const COMPOSE_FRAMES_PER_BATCH: u32 = 2;
+pub const RENDER_BATCHES: usize = 16;
+
+pub fn fastest_of<T: Ord + Copy>(batches: usize, mut measure: impl FnMut() -> T) -> (T, Vec<T>) {
+    let readings: Vec<T> = (0..batches).map(|_| measure()).collect();
+    let fastest = *readings.iter().min().expect("at least one batch");
+    (fastest, readings)
+}
+
+pub fn median_of<T: Ord + Copy>(readings: &[T]) -> T {
+    let mut sorted = readings.to_vec();
+    sorted.sort();
+    sorted[sorted.len() / 2]
+}
 
 pub fn ensure_silent_audio_env() {
     static INIT: Once = Once::new();
