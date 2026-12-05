@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use purloom_app::lifecycle::create_project;
+use purloom_app::lifecycle::{create_project, Choice};
 use purloom_app::studio::{
     recovery_dir_for, RecoveryProbe, Request, Services, Studio, RECOVERY_DIR_NAME,
     RECOVERY_JOURNAL_FILE,
@@ -927,7 +927,9 @@ impl Drop for ReleaseOnExit {
     }
 }
 
-fn held_worker_with_a_save_queued(folder: &Path) -> (V2Controller, Arc<Turnstile>, ReleaseOnExit) {
+fn held_worker_after_a_first_checkpoint(
+    folder: &Path,
+) -> (V2Controller, Arc<Turnstile>, ReleaseOnExit) {
     let turnstile = Turnstile::new();
     let mut services = Services::headless();
     let hook = Arc::clone(&turnstile);
@@ -944,7 +946,11 @@ fn held_worker_with_a_save_queued(folder: &Path) -> (V2Controller, Arc<Turnstile
         checkpoint_revision(ctrl, folder).is_some()
     }));
     pump_for(&mut ctrl, 0.0, SETTLE);
+    (ctrl, turnstile, release)
+}
 
+fn held_worker_with_a_save_queued(folder: &Path) -> (V2Controller, Arc<Turnstile>, ReleaseOnExit) {
+    let (mut ctrl, turnstile, release) = held_worker_after_a_first_checkpoint(folder);
     add_track(&mut ctrl, "Second edit");
     ctrl.studio_mut().request(Request::Save);
     assert!(ctrl.studio().jobs().saving, "the save is not in flight");
@@ -1010,5 +1016,256 @@ fn the_interval_never_drops_below_fifteen_seconds() {
             checkpoint_revision(ctrl, &folder).is_some_and(|revision| revision > first)
         }),
         "not written once the fifteen second floor had passed"
+    );
+}
+
+fn not_offered(folder: &Path) -> bool {
+    !matches!(Studio::probe_recovery(folder), RecoveryProbe::Available(_))
+}
+
+fn undone_to_the_saved_state(ctrl: &mut V2Controller, folder: &Path) {
+    add_track(ctrl, "Pad");
+    assert!(pump_until(ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, folder).is_some()
+    }));
+    assert!(ctrl.studio_mut().undo().changed);
+    assert!(!ctrl.studio().is_dirty());
+}
+
+#[test]
+fn undoing_back_to_the_saved_state_retires_the_checkpoint() {
+    let dir = TempDir::new("undo-to-saved");
+    let folder = project_folder(&dir, "song");
+    let mut ctrl = controller(&folder, true);
+    undone_to_the_saved_state(&mut ctrl, &folder);
+
+    assert!(
+        pump_until(&mut ctrl, 0.0, |ctrl| {
+            checkpoint_revision(ctrl, &folder).is_none()
+        }),
+        "the checkpoint of the undone edit is still there"
+    );
+    drop(ctrl);
+    let mut app = V2HeadlessApp::open_folder(&folder, Services::headless()).unwrap();
+    for _ in 0..40 {
+        app.poll_and_sync(0.0);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !app.vm().crash_recovery.open,
+        "the undone edit is offered after a crash"
+    );
+}
+
+#[test]
+fn editing_again_after_the_retire_writes_a_fresh_checkpoint() {
+    let dir = TempDir::new("redo-after-retire");
+    let folder = project_folder(&dir, "song");
+    let mut ctrl = controller(&folder, true);
+    undone_to_the_saved_state(&mut ctrl, &folder);
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, &folder).is_none()
+    }));
+
+    assert!(ctrl.studio_mut().redo().changed);
+
+    assert!(
+        pump_until(&mut ctrl, 61.0, |ctrl| {
+            checkpoint_revision(ctrl, &folder).is_some()
+        }),
+        "the redone edit was never checkpointed"
+    );
+}
+
+#[test]
+fn a_checkpoint_that_lands_after_the_undo_is_retired_too() {
+    let dir = TempDir::new("undo-in-flight");
+    let folder = project_folder(&dir, "song");
+    let (mut ctrl, turnstile, _release) = held_worker_after_a_first_checkpoint(&folder);
+    add_track(&mut ctrl, "Second edit");
+    ctrl.poll_and_sync(61.0);
+    assert!(ctrl.studio_mut().undo().changed);
+    assert!(ctrl.studio_mut().undo().changed);
+    assert!(!ctrl.studio().is_dirty());
+
+    turnstile.release();
+
+    assert!(
+        pump_until(&mut ctrl, 61.0, |ctrl| {
+            checkpoint_revision(ctrl, &folder).is_none()
+        }),
+        "the checkpoint that landed after the undo is still there"
+    );
+}
+
+#[test]
+fn save_as_retires_the_checkpoint_of_the_folder_it_left() {
+    let dir = TempDir::new("save-as");
+    let old = project_folder(&dir, "old");
+    let new = dir.0.join("new");
+    let mut ctrl = controller(&old, true);
+    add_track(&mut ctrl, "Pad");
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, &old).is_some()
+    }));
+
+    ctrl.studio_mut().save_as(new.clone()).unwrap();
+
+    assert!(
+        not_offered(&old),
+        "the old folder still offers the edit that was saved elsewhere"
+    );
+    assert_eq!(Studio::probe_recovery(&new), RecoveryProbe::None);
+}
+
+#[test]
+fn save_as_waits_for_a_checkpoint_in_flight_before_it_retires_the_old_folder() {
+    let dir = TempDir::new("save-as-in-flight");
+    let old = project_folder(&dir, "old");
+    let new = dir.0.join("new");
+    let (mut ctrl, turnstile, _release) = held_worker_after_a_first_checkpoint(&old);
+    add_track(&mut ctrl, "Second edit");
+    ctrl.poll_and_sync(61.0);
+    let release = {
+        let turnstile = Arc::clone(&turnstile);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            turnstile.release();
+        })
+    };
+
+    ctrl.studio_mut().save_as(new.clone()).unwrap();
+    release.join().unwrap();
+    pump_for(&mut ctrl, 62.0, SETTLE);
+
+    assert!(
+        not_offered(&old),
+        "a checkpoint that was in flight put the journal back"
+    );
+}
+
+#[test]
+fn a_failed_save_as_leaves_the_old_checkpoint_alone() {
+    let dir = TempDir::new("save-as-fails");
+    let old = project_folder(&dir, "old");
+    let mut ctrl = controller(&old, true);
+    add_track(&mut ctrl, "Pad");
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, &old).is_some()
+    }));
+    let blocker = dir.0.join("blocker");
+    fs::write(&blocker, b"a file").unwrap();
+
+    assert!(ctrl.studio_mut().save_as(blocker.join("inside")).is_err());
+
+    assert!(checkpoint_revision(&ctrl, &old).is_some());
+}
+
+fn dirty_with_a_checkpoint(dir: &TempDir) -> (V2Controller, PathBuf, PathBuf) {
+    let old = project_folder(dir, "old");
+    let other = project_folder(dir, "other");
+    let mut ctrl = controller(&old, true);
+    add_track(&mut ctrl, "Pad");
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, &old).is_some()
+    }));
+    (ctrl, old, other)
+}
+
+#[test]
+fn discarding_and_opening_another_project_retires_the_old_checkpoint() {
+    let dir = TempDir::new("discard-then-open");
+    let (mut ctrl, old, other) = dirty_with_a_checkpoint(&dir);
+
+    ctrl.studio_mut().request(Request::Open {
+        folder: other.clone(),
+    });
+    ctrl.studio_mut().answer(Choice::Discard);
+
+    assert!(
+        pump_until(&mut ctrl, 0.0, |ctrl| {
+            ctrl.studio().folder() == Some(other.as_path())
+        }),
+        "the other project never opened"
+    );
+    assert!(not_offered(&old), "the discarded edit is still offered");
+}
+
+#[test]
+fn cancelling_the_open_keeps_the_checkpoint_of_the_project_that_stays() {
+    let dir = TempDir::new("cancel-open");
+    let (mut ctrl, old, other) = dirty_with_a_checkpoint(&dir);
+
+    ctrl.studio_mut().request(Request::Open { folder: other });
+    ctrl.studio_mut().answer(Choice::Cancel);
+    pump_for(&mut ctrl, 0.0, SETTLE);
+
+    assert_eq!(ctrl.studio().folder(), Some(old.as_path()));
+    assert!(checkpoint_revision(&ctrl, &old).is_some());
+}
+
+#[test]
+fn reopening_the_same_folder_after_a_discard_keeps_the_journal_the_prompt_points_to() {
+    let dir = TempDir::new("discard-reopen");
+    let (mut ctrl, old, _other) = dirty_with_a_checkpoint(&dir);
+    let before = ctrl.studio().generation();
+
+    ctrl.studio_mut().request(Request::Open {
+        folder: old.clone(),
+    });
+    ctrl.studio_mut().answer(Choice::Discard);
+
+    assert!(
+        pump_until(&mut ctrl, 0.0, |ctrl| ctrl.vm().crash_recovery.open),
+        "the reopened folder did not offer its checkpoint"
+    );
+    assert_ne!(ctrl.studio().generation(), before);
+    assert!(checkpoint_revision(&ctrl, &old).is_some());
+}
+
+#[test]
+fn no_checkpoint_is_queued_while_an_open_is_in_flight() {
+    let dir = TempDir::new("open-in-flight");
+    let old = project_folder(&dir, "old");
+    let other = project_folder(&dir, "other");
+    let (mut ctrl, _turnstile, _release) = held_worker_after_a_first_checkpoint(&old);
+    add_track(&mut ctrl, "Second edit");
+    ctrl.studio_mut().request(Request::Open { folder: other });
+    ctrl.studio_mut().answer(Choice::Discard);
+
+    let queued = ctrl.studio_mut().checkpoint_if_due(1_000.0, 60.0);
+
+    assert!(
+        !queued,
+        "a checkpoint was queued behind an open that is in flight"
+    );
+}
+
+#[test]
+fn an_open_that_lands_first_is_not_followed_by_a_dirty_journal_of_the_old_project() {
+    let dir = TempDir::new("open-then-checkpoint");
+    let old = project_folder(&dir, "old");
+    let other = project_folder(&dir, "other");
+    let (mut ctrl, turnstile, _release) = held_worker_after_a_first_checkpoint(&old);
+    add_track(&mut ctrl, "Second edit");
+    ctrl.studio_mut().request(Request::Open {
+        folder: other.clone(),
+    });
+    ctrl.studio_mut().answer(Choice::Discard);
+    ctrl.poll_and_sync(1_000.0);
+
+    turnstile.let_one_through();
+    assert!(
+        pump_until(&mut ctrl, 1_000.0, |ctrl| {
+            ctrl.studio().folder() == Some(other.as_path())
+        }),
+        "the other project never opened"
+    );
+    turnstile.release();
+    pump_for(&mut ctrl, 2_000.0, Duration::from_millis(500));
+
+    assert!(
+        not_offered(&old),
+        "a checkpoint queued behind the open wrote the discarded edit back"
     );
 }

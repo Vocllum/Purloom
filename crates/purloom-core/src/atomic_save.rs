@@ -965,4 +965,113 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::WouldBlock);
         assert_eq!(fs::read_to_string(&lock_path).unwrap(), live_token);
     }
+
+    fn dead_pid() -> u32 {
+        (999_996_u32..)
+            .step_by(4)
+            .find(|&pid| !is_process_alive(pid))
+            .expect("dead PID available")
+    }
+
+    #[test]
+    fn a_dead_process_temp_file_is_swept_by_the_next_save() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("project.purloom");
+        let dead = dead_pid();
+        let stale: Vec<PathBuf> = ["data", "backup", "previous-backup", "target-rollback"]
+            .iter()
+            .map(|role| suffixed_path(&path, &format!(".{dead}-1-0.{role}.tmp")))
+            .collect();
+        let alive = suffixed_path(&path, &format!(".{}-1-0.data.tmp", std::process::id()));
+        let other_target = directory
+            .0
+            .join(format!("other.purloom.{dead}-1-0.data.tmp"));
+        let fixed_name = suffixed_path(&path, ".tmp");
+        let lookalike = suffixed_path(&path, &format!(".{dead}-x-0.data.tmp"));
+        let kept = [&alive, &other_target, &fixed_name, &lookalike];
+        for file in stale.iter().chain(kept) {
+            fs::write(file, b"leftover").unwrap();
+        }
+
+        save_atomic(&Project::new(), &path).unwrap();
+
+        for file in &stale {
+            assert!(!file.exists(), "{} was not swept", file.display());
+        }
+        for file in kept {
+            assert!(file.exists(), "{} was swept", file.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_leaves_a_link_with_a_temporary_name_alone() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("project.purloom");
+        let sentinel = directory.0.join("sentinel");
+        fs::write(&sentinel, b"untouched").unwrap();
+        let link = suffixed_path(&path, &format!(".{}-1-0.data.tmp", dead_pid()));
+        std::os::unix::fs::symlink(&sentinel, &link).unwrap();
+
+        save_atomic(&Project::new(), &path).unwrap();
+
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_and_its_target_share_one_save_lock() {
+        let directory = TestDirectory::new();
+        let real = directory.0.join("real.purloom");
+        save_atomic(&Project::new(), &real).unwrap();
+        let link = directory.0.join("link.purloom");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let live_token = format!("pid={}\ntime_ns=1\nnonce=1\n", std::process::id());
+        fs::write(suffixed_path(&real, ".lock"), &live_token).unwrap();
+
+        let err = SaveLock::acquire(&link, Duration::from_millis(40))
+            .err()
+            .expect("a link must wait for the lock of the file it points to");
+
+        assert_eq!(err.kind(), ErrorKind::WouldBlock);
+        assert!(!suffixed_path(&link, ".lock").exists());
+        assert_eq!(
+            fs::read_to_string(suffixed_path(&real, ".lock")).unwrap(),
+            live_token
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_through_a_link_waits_for_the_save_of_its_target() {
+        use std::sync::mpsc;
+
+        let directory = TestDirectory::new();
+        let real = directory.0.join("real.purloom");
+        save_atomic(&Project::new(), &real).unwrap();
+        let link = directory.0.join("link.purloom");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let held = SaveLock::acquire(&real, Duration::from_secs(5)).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiting = std::thread::spawn({
+            let link = link.clone();
+            move || {
+                let lock = SaveLock::acquire(&link, Duration::from_secs(5));
+                done_tx.send(lock.is_ok()).unwrap();
+            }
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "a save through a link took its lock while the target was being saved"
+        );
+        drop(held);
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        waiting.join().unwrap();
+    }
 }
