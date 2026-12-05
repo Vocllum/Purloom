@@ -292,14 +292,14 @@ pub fn save_suite(def: &SuiteDef, path: &Path) -> Result<()> {
     if text.len() as u64 > MAX_SUITE_FILE_BYTES {
         return Err(Error::LimitExceeded("suite file bytes"));
     }
-    with_save_lock(path, || {
-        refuse_newer(path, MAX_SUITE_FILE_BYTES, |bytes, header| {
+    with_save_lock(path, |target| {
+        refuse_newer(target, MAX_SUITE_FILE_BYTES, |bytes, header| {
             header.format == FORMAT
                 && header.required_version() > FILE_VERSION
                 && !is_known_position_format(bytes, header)
         })
         .map_err(size_error)?;
-        save_text_atomic_unlocked(&text, path)
+        save_text_atomic_unlocked(&text, target)
     })
 }
 

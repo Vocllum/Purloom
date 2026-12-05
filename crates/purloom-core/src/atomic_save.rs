@@ -30,6 +30,10 @@ fn lock_key(path: &Path) -> PathBuf {
     }
 }
 
+fn save_target(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| lock_key(path))
+}
+
 struct InProcessLock {
     key: PathBuf,
 }
@@ -170,13 +174,15 @@ fn try_reclaim_stale_lock(lock_path: &Path) -> io::Result<bool> {
 pub(crate) struct SaveLock {
     lock_path: PathBuf,
     token: String,
+    target: PathBuf,
     _in_process: InProcessLock,
 }
 
 impl SaveLock {
     fn acquire(path: &Path, timeout: Duration) -> io::Result<Self> {
-        let in_process = InProcessLock::acquire(path);
-        let lock_path = suffixed_path(path, ".lock");
+        let target = save_target(path);
+        let in_process = InProcessLock::acquire(&target);
+        let lock_path = suffixed_path(&target, ".lock");
         let start = Instant::now();
         let mut backoff_ms = 1_u64;
         let mut reclaims = 0_usize;
@@ -206,6 +212,7 @@ impl SaveLock {
                     return Ok(Self {
                         lock_path,
                         token,
+                        target,
                         _in_process: in_process,
                     });
                 }
@@ -231,6 +238,12 @@ impl SaveLock {
     }
 }
 
+impl SaveLock {
+    fn target(&self) -> &Path {
+        &self.target
+    }
+}
+
 impl Drop for SaveLock {
     fn drop(&mut self) {
         if fs::read_to_string(&self.lock_path).ok().as_deref() == Some(self.token.as_str()) {
@@ -239,9 +252,9 @@ impl Drop for SaveLock {
     }
 }
 
-pub(crate) fn with_save_lock<T>(path: &Path, action: impl FnOnce() -> Result<T>) -> Result<T> {
-    let _lock = SaveLock::acquire(path, DEFAULT_LOCK_TIMEOUT)?;
-    action()
+pub(crate) fn with_save_lock<T>(path: &Path, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let lock = SaveLock::acquire(path, DEFAULT_LOCK_TIMEOUT)?;
+    action(lock.target())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -555,6 +568,7 @@ fn save_serialized_unlocked(
     steps: &mut impl SaveSteps,
 ) -> Result<()> {
     check_file_len(serialized.len() as u64, limit)?;
+    sweep_dead_temp_files(path);
     let mut transaction = SaveTransaction::new(path, protect_valid_backup)?;
     if let Err(error) = transaction.run(serialized, steps) {
         return Err(transaction.recover(error).into());
@@ -574,8 +588,8 @@ fn save_serialized(
     steps: &mut impl SaveSteps,
 ) -> Result<()> {
     check_file_len(serialized.len() as u64, limit)?;
-    with_save_lock(path, || {
-        save_serialized_unlocked(serialized, limit, path, true, steps)
+    with_save_lock(path, |target| {
+        save_serialized_unlocked(serialized, limit, target, true, steps)
     })
 }
 
@@ -608,6 +622,53 @@ pub(super) fn save_text_unlocked(serialized: &str, path: &Path) -> Result<()> {
         false,
         &mut FileSystemSteps,
     )
+}
+
+fn is_dead_temp_of(file: &str, target: &str) -> bool {
+    let Some(rest) = file
+        .strip_prefix(target)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((ids, role)) = rest.split_once('.') else {
+        return false;
+    };
+    if !matches!(
+        role,
+        "data" | "backup" | "previous-backup" | "target-rollback"
+    ) {
+        return false;
+    }
+    let parts: Vec<&str> = ids.split('-').collect();
+    let [pid, nonce, serial] = parts[..] else {
+        return false;
+    };
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    digits(nonce) && digits(serial) && pid.parse::<u32>().is_ok_and(|pid| !is_process_alive(pid))
+}
+
+fn sweep_dead_temp_files(path: &Path) {
+    let Some(target) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_stale = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|file| is_dead_temp_of(file, target));
+        if is_stale && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn path_exists(path: &Path) -> io::Result<bool> {
@@ -964,5 +1025,114 @@ mod tests {
             .expect("live PID lock must block");
         assert_eq!(err.kind(), ErrorKind::WouldBlock);
         assert_eq!(fs::read_to_string(&lock_path).unwrap(), live_token);
+    }
+
+    fn dead_pid() -> u32 {
+        (999_996_u32..)
+            .step_by(4)
+            .find(|&pid| !is_process_alive(pid))
+            .expect("dead PID available")
+    }
+
+    #[test]
+    fn a_dead_process_temp_file_is_swept_by_the_next_save() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("project.purloom");
+        let dead = dead_pid();
+        let stale: Vec<PathBuf> = ["data", "backup", "previous-backup", "target-rollback"]
+            .iter()
+            .map(|role| suffixed_path(&path, &format!(".{dead}-1-0.{role}.tmp")))
+            .collect();
+        let alive = suffixed_path(&path, &format!(".{}-1-0.data.tmp", std::process::id()));
+        let other_target = directory
+            .0
+            .join(format!("other.purloom.{dead}-1-0.data.tmp"));
+        let fixed_name = suffixed_path(&path, ".tmp");
+        let lookalike = suffixed_path(&path, &format!(".{dead}-x-0.data.tmp"));
+        let kept = [&alive, &other_target, &fixed_name, &lookalike];
+        for file in stale.iter().chain(kept) {
+            fs::write(file, b"leftover").unwrap();
+        }
+
+        save_atomic(&Project::new(), &path).unwrap();
+
+        for file in &stale {
+            assert!(!file.exists(), "{} was not swept", file.display());
+        }
+        for file in kept {
+            assert!(file.exists(), "{} was swept", file.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_leaves_a_link_with_a_temporary_name_alone() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("project.purloom");
+        let sentinel = directory.0.join("sentinel");
+        fs::write(&sentinel, b"untouched").unwrap();
+        let link = suffixed_path(&path, &format!(".{}-1-0.data.tmp", dead_pid()));
+        std::os::unix::fs::symlink(&sentinel, &link).unwrap();
+
+        save_atomic(&Project::new(), &path).unwrap();
+
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_and_its_target_share_one_save_lock() {
+        let directory = TestDirectory::new();
+        let real = directory.0.join("real.purloom");
+        save_atomic(&Project::new(), &real).unwrap();
+        let link = directory.0.join("link.purloom");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let live_token = format!("pid={}\ntime_ns=1\nnonce=1\n", std::process::id());
+        fs::write(suffixed_path(&real, ".lock"), &live_token).unwrap();
+
+        let err = SaveLock::acquire(&link, Duration::from_millis(40))
+            .err()
+            .expect("a link must wait for the lock of the file it points to");
+
+        assert_eq!(err.kind(), ErrorKind::WouldBlock);
+        assert!(!suffixed_path(&link, ".lock").exists());
+        assert_eq!(
+            fs::read_to_string(suffixed_path(&real, ".lock")).unwrap(),
+            live_token
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_through_a_link_waits_for_the_save_of_its_target() {
+        use std::sync::mpsc;
+
+        let directory = TestDirectory::new();
+        let real = directory.0.join("real.purloom");
+        save_atomic(&Project::new(), &real).unwrap();
+        let link = directory.0.join("link.purloom");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let held = SaveLock::acquire(&real, Duration::from_secs(5)).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiting = std::thread::spawn({
+            let link = link.clone();
+            move || {
+                let lock = SaveLock::acquire(&link, Duration::from_secs(5));
+                done_tx.send(lock.is_ok()).unwrap();
+            }
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "a save through a link took its lock while the target was being saved"
+        );
+        drop(held);
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        waiting.join().unwrap();
     }
 }

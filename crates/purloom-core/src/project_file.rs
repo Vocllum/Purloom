@@ -223,23 +223,25 @@ fn load_with_reader(source: &str, reader_version: u64) -> Result<Project> {
 pub fn save_atomic(project: &Project, path: impl AsRef<Path>) -> Result<()> {
     crate::validate_project(project)?;
     let path = path.as_ref();
-    atomic_save::with_save_lock(path, || {
-        refuse_newer_target(path)?;
-        atomic_save::save_atomic_unlocked(project, path)
+    atomic_save::with_save_lock(path, |target| {
+        refuse_newer_target(target)?;
+        atomic_save::save_atomic_unlocked(project, target)
     })
 }
 
 pub fn save_atomic_overwriting_newer(project: &Project, path: impl AsRef<Path>) -> Result<()> {
     crate::validate_project(project)?;
     let path = path.as_ref();
-    atomic_save::with_save_lock(path, || atomic_save::save_atomic_unlocked(project, path))
+    atomic_save::with_save_lock(path, |target| {
+        atomic_save::save_atomic_unlocked(project, target)
+    })
 }
 
 pub(crate) fn save_text_atomic_unlocked(text: &str, path: &Path) -> Result<()> {
     atomic_save::save_text_unlocked(text, path)
 }
 
-pub(crate) fn with_save_lock<T>(path: &Path, action: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn with_save_lock<T>(path: &Path, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     atomic_save::with_save_lock(path, action)
 }
 
