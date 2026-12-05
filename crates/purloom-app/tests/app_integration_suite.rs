@@ -15,6 +15,10 @@ mod table_support;
 
 #[path = "app_cases/a3_recording_take.rs"]
 mod a3_recording_take;
+#[path = "app_cases/a6_pump_recovery.rs"]
+mod a6_pump_recovery;
+#[path = "app_cases/a6_swallowed_notice.rs"]
+mod a6_swallowed_notice;
 #[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
 #[path = "app_cases/audio_cpal.rs"]
 mod audio_cpal;

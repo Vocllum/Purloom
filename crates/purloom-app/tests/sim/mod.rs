@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use purloom_app::{
 };
 use purloom_audio_io::Pcm;
 use purloom_core::TempoMap;
+use purloom_devices::StereoEffect;
 use purloom_engine::{
     BufferCaps, CapRange, Choice, Clock, DeviceCaps, DeviceFormat, ManualClock, MidiSender,
     PlanBus, PlanClip, Preference, Pump, RenderPlan, Telemetry,
@@ -574,4 +575,94 @@ impl Rig {
     pub fn advance(&self, ns: u64) {
         self.clock.advance(ns);
     }
+}
+
+/// Panics in its fourth call: three callbacks run, the fourth one goes off.
+pub struct Bomb {
+    calls: usize,
+}
+
+impl StereoEffect for Bomb {
+    fn process(&mut self, _left: &mut [f32], _right: &mut [f32]) {
+        self.calls += 1;
+        if self.calls == 4 {
+            panic!("the bomb in the plan went off");
+        }
+    }
+}
+
+/// Panics in every call.
+pub struct AlwaysBomb;
+
+impl StereoEffect for AlwaysBomb {
+    fn process(&mut self, _left: &mut [f32], _right: &mut [f32]) {
+        panic!("a node of the plan failed");
+    }
+}
+
+fn clip_of(pcm: &Arc<Pcm>) -> PlanClip {
+    PlanClip {
+        pcm: Arc::clone(pcm),
+        start: 0,
+        pcm_start: 0,
+        frames: pcm.frames,
+        fade_in: 0,
+        fade_out: 0,
+        gain: 1.0,
+        fade_in_curve: 0.0,
+        fade_out_curve: 0.0,
+        reverse: false,
+        loop_frames: None,
+        pitch_semitones: 0.0,
+    }
+}
+
+/// One bus with a device that panics in its fourth call.
+pub fn bomb_plan(rate: u32, pcm: &Arc<Pcm>) -> RenderPlan {
+    let effects: Vec<Box<dyn StereoEffect>> = vec![Box::new(Bomb { calls: 0 })];
+    let bus = PlanBus::new(1, vec![clip_of(pcm)], effects, [0.5, 0.5]).expect("a valid bus");
+    RenderPlan::empty()
+        .with_buses(rate, vec![bus])
+        .expect("a valid plan")
+}
+
+/// Two buses that both panic in every call: with two DAG workers the scheduler catches these on whichever thread runs them.
+pub fn two_bomb_plan(rate: u32, pcm: &Arc<Pcm>) -> RenderPlan {
+    let bus = |id: u64| {
+        let effects: Vec<Box<dyn StereoEffect>> = vec![Box::new(AlwaysBomb)];
+        PlanBus::new(id, vec![clip_of(pcm)], effects, [0.5, 0.5]).expect("a valid bus")
+    };
+    RenderPlan::empty()
+        .with_buses(rate, vec![bus(1), bus(2)])
+        .expect("a valid plan")
+}
+
+/// Like `fake_compile`, but the first `bombs` plans carry a bomb (the plan after that is the audible one).
+pub fn fake_compile_bomb(pcm: Arc<Pcm>, bombs: usize) -> (CompileFn, CompileProbe) {
+    let (mut inner, probe) = fake_compile(Arc::clone(&pcm), true);
+    let remaining = Arc::new(AtomicUsize::new(bombs));
+    let compile: CompileFn = Box::new(move |rate| {
+        let plan = inner(rate)?;
+        let armed = remaining
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if armed {
+            Ok(bomb_plan(rate, &pcm).into())
+        } else {
+            Ok(plan)
+        }
+    });
+    (compile, probe)
+}
+
+/// Like `fake_compile`, but every plan has two buses that panic in every call.
+pub fn fake_compile_two_bombs(pcm: Arc<Pcm>) -> (CompileFn, CompileProbe) {
+    let (mut inner, probe) = fake_compile(Arc::clone(&pcm), true);
+    let compile: CompileFn = Box::new(move |rate| {
+        inner(rate)?;
+        Ok(two_bomb_plan(rate, &pcm).into())
+    });
+    (compile, probe)
 }
