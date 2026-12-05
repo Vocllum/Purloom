@@ -281,7 +281,7 @@ fn the_hovered_hint_is_in_the_frame_the_app_draws() {
 }
 
 #[test]
-fn every_hint_is_drawn_whole_at_1280_with_the_shipped_fonts() {
+fn every_hint_is_drawn_whole_from_1040_to_1920_with_the_shipped_fonts() {
     let mut te = TextEngine::new();
     let mut problems = Vec::new();
     let mut skipped = Vec::new();
@@ -289,47 +289,47 @@ fn every_hint_is_drawn_whole_at_1280_with_the_shipped_fonts() {
         let mut app = SilentE2eApp::new();
         app.set_viewport(1280, 720, 1.0);
         arrange(&mut app, scene);
-        let bar = selection_bar_layout(&app).expect("the selection bar is up");
-        let rect = app.shell_regions().footer;
-        let layout = footer::layout_footer(rect, false);
-        let theme = app.workbench().workspace.theme;
-        let craft = ThemeCraft::for_theme(theme);
-        te.set_scale(app.scale);
-        for button in &bar.buttons {
-            app.hover_widget(button.id);
-            let Some(raw) = app.workbench().workspace.hover_hint.clone() else {
-                problems.push(format!("{scene:?} '{}': no hint", button.label));
-                continue;
-            };
-            let missing = glyphs_without_a_font(&mut te, &raw);
-            if missing > 0 {
-                skipped.push(format!(
-                    "{scene:?} '{}': {missing} glyphs have no font",
-                    button.label
-                ));
-                continue;
-            }
-            let mut painted = Vec::new();
-            {
-                let mut ctx = PaintCtx::new(theme, &craft, &mut te, &mut painted);
-                footer::paint_footer(
-                    &mut ctx,
-                    rect,
-                    &layout,
-                    app.vm(),
-                    &app.workbench().workspace,
-                    &InputState::default(),
-                );
-            }
-            let drawn = painted_label_masks(&painted, layout.hint_rect, app.scale);
-            let expected = whole_hint_masks(&mut te, &parse_hint_line(&raw), app.scale);
-            if !same_masks(&drawn, &expected) {
-                problems.push(format!(
-                    "{scene:?} '{}': the footer draws {} glyphs of the {} in '{raw}'",
-                    button.label,
-                    drawn.len(),
-                    expected.len()
-                ));
+        for (width, height) in [(1040_u32, 650_u32), (1100, 700), (1280, 720), (1920, 1080)] {
+            app.set_viewport(width, height, 1.0);
+            let bar = selection_bar_layout(&app).expect("the selection bar is up");
+            let rect = app.shell_regions().footer;
+            let layout = footer::layout_footer(rect, false);
+            let theme = app.workbench().workspace.theme;
+            let craft = ThemeCraft::for_theme(theme);
+            te.set_scale(app.scale);
+            for button in &bar.buttons {
+                let at = format!("{scene:?} at {width}x{height} '{}'", button.label);
+                app.hover_widget(button.id);
+                let Some(raw) = app.workbench().workspace.hover_hint.clone() else {
+                    problems.push(format!("{at}: no hint"));
+                    continue;
+                };
+                let missing = glyphs_without_a_font(&mut te, &raw);
+                if missing > 0 {
+                    skipped.push(format!("{at}: {missing} glyphs have no font"));
+                    continue;
+                }
+                let mut painted = Vec::new();
+                {
+                    let mut ctx = PaintCtx::new(theme, &craft, &mut te, &mut painted);
+                    footer::paint_footer(
+                        &mut ctx,
+                        rect,
+                        &layout,
+                        app.vm(),
+                        &app.workbench().workspace,
+                        &InputState::default(),
+                    );
+                }
+                let drawn = painted_label_masks(&painted, layout.hint_rect, app.scale);
+                let expected = whole_hint_masks(&mut te, &parse_hint_line(&raw), app.scale);
+                if !same_masks(&drawn, &expected) {
+                    problems.push(format!(
+                        "{at}: the footer draws {} glyphs of the {} in '{raw}'",
+                        drawn.len(),
+                        expected.len()
+                    ));
+                }
             }
         }
     }
