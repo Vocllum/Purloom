@@ -271,10 +271,7 @@ impl V2Controller {
             }
             V2Action::SplitSelectedClip => {
                 self.finish_active_gesture();
-                let cid = self.workbench.vm.selected_clip_id;
-                if cid != 0 {
-                    self.studio.select_v2_clip(ClipId(cid));
-                }
+                self.select_effective_clips_in_studio();
                 let applied = self
                     .studio
                     .perform(AppAction::SplitAtPlayStart, default_view_ctx());
@@ -282,17 +279,12 @@ impl V2Controller {
             }
             V2Action::DuplicateSelectedClip => {
                 self.finish_active_gesture();
-                let cid = self.workbench.vm.selected_clip_id;
-                if cid != 0 {
-                    self.studio.select_v2_clip(ClipId(cid));
-                }
+                self.select_effective_clips_in_studio();
                 let applied = self
                     .studio
                     .perform(AppAction::DuplicateSelection, default_view_ctx());
                 if applied.changed {
-                    if let Some(&new_id) = applied.changes.created.first() {
-                        self.workbench.vm.selected_clip_id = new_id;
-                    }
+                    self.select_copies_in_view_model();
                 }
                 self.record_applied_message(applied.message);
             }
@@ -349,15 +341,13 @@ impl V2Controller {
             }
             V2Action::DeleteSelectedClip => {
                 self.finish_active_gesture();
-                let cid = self.workbench.vm.selected_clip_id;
-                if cid != 0 {
-                    self.studio.select_v2_clip(ClipId(cid));
-                }
+                self.select_effective_clips_in_studio();
                 let applied = self
                     .studio
                     .perform(AppAction::DeleteSelection, default_view_ctx());
                 if applied.changed {
                     self.workbench.vm.selected_clip_id = 0;
+                    self.workbench.vm.selected_clip_ids.clear();
                 }
                 self.record_applied_message(applied.message);
             }
@@ -1983,6 +1973,31 @@ impl V2Controller {
         });
     }
 
+    fn select_effective_clips_in_studio(&mut self) {
+        let clips: Vec<ClipId> = self
+            .workbench
+            .vm
+            .effective_selected_clip_ids()
+            .into_iter()
+            .map(ClipId)
+            .collect();
+        self.studio.select_v2_clips(&clips);
+    }
+
+    fn select_copies_in_view_model(&mut self) {
+        let selection = self.studio.editor().selection();
+        let copies: Vec<u64> = selection
+            .clips
+            .iter()
+            .chain(&selection.note_clips)
+            .map(|id| id.0)
+            .collect();
+        if let Some(&first) = copies.first() {
+            self.workbench.vm.selected_clip_id = first;
+            self.workbench.vm.selected_clip_ids = copies;
+        }
+    }
+
     pub(super) fn select_clip_in_app(&mut self, id: u64) {
         let owner = self
             .studio
@@ -1998,6 +2013,7 @@ impl V2Controller {
             });
         if let Some(track_id) = owner {
             self.workbench.vm.selected_clip_id = id;
+            self.workbench.vm.selected_clip_ids = vec![id];
             self.workbench.vm.selected_track_id = track_id.0;
             self.studio.select_v2_clip(ClipId(id));
             v2_sync::reproject_and_enrich(&self.studio, &mut self.workbench.vm, &mut self.sync);
