@@ -7,6 +7,7 @@ mod input;
 mod listing;
 mod negotiate;
 mod null_backend;
+mod panic_text;
 mod recovery;
 mod selector;
 mod session;

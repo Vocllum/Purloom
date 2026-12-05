@@ -15,6 +15,8 @@ mod table_support;
 
 #[path = "app_cases/a3_recording_take.rs"]
 mod a3_recording_take;
+#[path = "app_cases/a6_panic_stderr.rs"]
+mod a6_panic_stderr;
 #[path = "app_cases/a6_pump_recovery.rs"]
 mod a6_pump_recovery;
 #[path = "app_cases/a6_swallowed_notice.rs"]
