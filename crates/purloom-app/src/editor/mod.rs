@@ -232,15 +232,32 @@ impl Editor {
     }
 
     pub(crate) fn select_clip_preserving_play_start(&mut self, project: &Project, clip: ClipId) {
+        self.select_clips_preserving_play_start(project, &[clip]);
+    }
+
+    pub(crate) fn select_clips_preserving_play_start(
+        &mut self,
+        project: &Project,
+        clips: &[ClipId],
+    ) {
         self.gesture = None;
         self.looping = None;
-        if project.clips().contains_key(&clip) {
-            self.selection.replace([clip]);
-            self.anchor = Some(clip);
-        } else if project.note_clip(clip).is_some() {
-            self.selection.replace_note_clips([clip]);
-            self.anchor = Some(clip);
-        }
+        let audio: Vec<ClipId> = clips
+            .iter()
+            .copied()
+            .filter(|id| project.clips().contains_key(id))
+            .collect();
+        let note_clips: Vec<ClipId> = clips
+            .iter()
+            .copied()
+            .filter(|id| project.note_clip(*id).is_some())
+            .collect();
+        let Some(anchor) = audio.first().or(note_clips.first()).copied() else {
+            return;
+        };
+        self.selection.replace(audio);
+        self.selection.add_note_clips(note_clips);
+        self.anchor = Some(anchor);
     }
 
     pub fn loop_enabled(&self) -> bool {

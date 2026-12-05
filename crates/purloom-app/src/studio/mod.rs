@@ -526,6 +526,13 @@ impl Studio {
         }
     }
 
+    pub fn select_v2_clips(&mut self, clips: &[ClipId]) {
+        if self.is_open() {
+            self.editor
+                .select_clips_preserving_play_start(&self.project, clips);
+        }
+    }
+
     pub fn begin_edit_group(&mut self) -> Result<(), String> {
         if !self.is_open() {
             return Err(NO_PROJECT.to_owned());
