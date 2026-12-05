@@ -1966,4 +1966,16 @@ mod tests {
             "words that are not Chinese text, a name, a key or a unit: {problems:#?}"
         );
     }
+
+    #[test]
+    fn selection_bar_quantize_hint_names_the_grid_in_use() {
+        let mut one = vm_selecting(ClipKindVm::Midi, 1);
+        one.snap_label = "1/8".to_owned();
+        let mut three = vm_selecting(ClipKindVm::Audio, 3);
+        three.snap_label = "1/8".to_owned();
+        for (vm, want) in [(&one, "1/8"), (&three, "1/8 · 3 个片段")] {
+            let got = footer_segments(vm, arranger::ID_QUANTIZE).expect("a hint");
+            assert_eq!(got[2], want);
+        }
+    }
 }
