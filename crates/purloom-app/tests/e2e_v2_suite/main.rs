@@ -10,6 +10,7 @@
 //! and clean up temporary directories on drop.
 
 mod harness;
+mod multi_clip;
 mod phase2_loops;
 mod tier1;
 mod tier2;
