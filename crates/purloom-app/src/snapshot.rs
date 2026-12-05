@@ -1303,4 +1303,41 @@ mod tests {
             assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
         }
     }
+
+    #[test]
+    fn snapshot_shows_all_devices_and_scrolls_the_dock() {
+        let scratch = TestScratch::new("dock-scroll");
+        let render = |name: &str, extra: &[&str]| {
+            let png = scratch.0.join(name);
+            let mut args = vec![
+                png.to_str().unwrap(),
+                "--v2",
+                "--cpu",
+                "--width",
+                "1280",
+                "--height",
+                "720",
+            ];
+            args.extend_from_slice(extra);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let rc = snapshot_command(&args, &mut out, &mut err);
+            (
+                rc,
+                String::from_utf8_lossy(&err).into_owned(),
+                std::fs::read(&png).ok(),
+            )
+        };
+
+        let (rc, err, start) = render("start.png", &["--all-devices", "--dock-scroll", "0"]);
+        assert_eq!(rc, 0, "{err}");
+        let (rc, err, end) = render("end.png", &["--all-devices", "--dock-scroll", "end"]);
+        assert_eq!(rc, 0, "{err}");
+        let (rc, err, plain) = render("plain.png", &[]);
+        assert_eq!(rc, 0, "{err}");
+        assert_ne!(start, end, "scrolling the dock changed nothing");
+        assert_ne!(start, plain, "--all-devices changed nothing");
+        let (rc, _, _) = render("bad.png", &["--dock-scroll", "sideways"]);
+        assert_eq!(rc, 2);
+    }
 }
