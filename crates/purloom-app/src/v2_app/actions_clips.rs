@@ -109,6 +109,14 @@ impl V2Controller {
             V2Action::SelectClip(id) => {
                 self.select_clip_in_app(*id);
             }
+            V2Action::SelectClipForCommand(id) => {
+                if self.workbench.vm.effective_selected_clip_ids().contains(id) {
+                    self.workbench.vm.selected_clip_id = *id;
+                    self.select_effective_clips_in_studio();
+                } else {
+                    self.select_clip_in_app(*id);
+                }
+            }
             V2Action::MoveClip {
                 clip_id,
                 start_tick,
@@ -285,6 +293,7 @@ impl V2Controller {
                     .perform(AppAction::DuplicateSelection, default_view_ctx());
                 if applied.changed {
                     self.select_copies_in_view_model();
+                    self.workbench.arranger_range = None;
                 }
                 self.record_applied_message(applied.message);
             }
@@ -348,6 +357,8 @@ impl V2Controller {
                 if applied.changed {
                     self.workbench.vm.selected_clip_id = 0;
                     self.workbench.vm.selected_clip_ids.clear();
+                    self.workbench.arranger_range = None;
+                    self.workbench.delete_key_removes_track = false;
                 }
                 self.record_applied_message(applied.message);
             }

@@ -350,6 +350,7 @@ impl V2Workbench {
                 self.vm.selected_clip_id = cid;
                 self.vm.selected_track_id = tid;
                 self.vm.selected_clip_ids = vec![cid];
+                self.arranger_range = None;
                 self.vm.refresh_multi_select_summary();
                 if click_count >= 2 {
                     self.workspace.bottom_open = true;

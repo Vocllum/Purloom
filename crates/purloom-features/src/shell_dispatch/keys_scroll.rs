@@ -177,7 +177,7 @@ impl V2Workbench {
                     actions.push(V2Action::DeleteSelectedTrack);
                 } else if self.vm.selected_clip_id != 0 {
                     actions.push(V2Action::DeleteSelectedClip);
-                } else if self.vm.selected_track_id != 0 {
+                } else if self.vm.selected_track_id != 0 && self.delete_key_removes_track {
                     actions.push(V2Action::DeleteSelectedTrack);
                 }
             }

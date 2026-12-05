@@ -1041,9 +1041,15 @@ impl V2Workbench {
                 }
             }
             ContextTarget::Clip { clip_id, track_id } => {
+                let inside = self.vm.effective_selected_clip_ids().contains(clip_id);
                 self.vm.selected_clip_id = *clip_id;
-                self.vm.selected_track_id = *track_id;
-                actions.push(V2Action::SelectClip(*clip_id));
+                if inside {
+                    actions.push(V2Action::SelectClipForCommand(*clip_id));
+                } else {
+                    self.vm.selected_track_id = *track_id;
+                    self.arranger_range = None;
+                    actions.push(V2Action::SelectClip(*clip_id));
+                }
             }
             ContextTarget::Track { track_id }
             | ContextTarget::TrackGain { track_id }
@@ -1528,10 +1534,9 @@ impl V2Workbench {
                 }
             }
             ContextMenuActionId::Split => {
-                if let ContextTarget::Clip { clip_id, track_id } = target {
+                if let ContextTarget::Clip { clip_id, .. } = target {
                     self.vm.selected_clip_id = *clip_id;
-                    self.vm.selected_track_id = *track_id;
-                    actions.push(V2Action::SelectClip(*clip_id));
+                    actions.push(V2Action::SelectClipForCommand(*clip_id));
                 }
                 actions.push(V2Action::SplitSelectedClip);
                 true
@@ -1569,7 +1574,7 @@ impl V2Workbench {
             ContextMenuActionId::Delete => match target {
                 ContextTarget::Clip { clip_id, .. } => {
                     self.vm.selected_clip_id = *clip_id;
-                    actions.push(V2Action::SelectClip(*clip_id));
+                    actions.push(V2Action::SelectClipForCommand(*clip_id));
                     actions.push(V2Action::DeleteSelectedClip);
                     true
                 }

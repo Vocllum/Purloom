@@ -837,6 +837,7 @@ impl V2Controller {
             // E. Clips, Arranger Ops & Comping, F. Piano Roll Notes & Expression,
             // D. Track Automation, A7/A8/A9 extensions
             V2Action::SelectClip(_)
+            | V2Action::SelectClipForCommand(_)
             | V2Action::MoveClip { .. }
             | V2Action::CreateClip { .. }
             | V2Action::SetClipColor { .. }
