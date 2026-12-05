@@ -70,7 +70,15 @@ fn expected_hint(
         } else {
             "编辑采样"
         };
-        (control, String::new(), "单击 在底部面板展开片段属性编辑器")
+        (
+            control,
+            String::new(),
+            if selected >= 2 {
+                "单击 在底部面板展开当前片段的属性编辑器"
+            } else {
+                "单击 在底部面板展开片段属性编辑器"
+            },
+        )
     } else if id == selection_bar::ID_SELBAR_LOOP_RANGE {
         (
             "设为循环区间",
@@ -81,19 +89,31 @@ fn expected_hint(
         (
             "反转音频片段",
             String::new(),
-            "单击 切换倒放，再单击一次恢复正向",
+            if selected >= 2 {
+                "单击 切换当前片段的倒放，再单击一次恢复正向"
+            } else {
+                "单击 切换倒放，再单击一次恢复正向"
+            },
         )
     } else if id == selection_bar::ID_SELBAR_NORMALIZE {
         (
             "归一化音频片段",
             "峰值 -0.3 dBFS".to_owned(),
-            "单击 调整片段增益，不改动原文件",
+            if selected >= 2 {
+                "单击 调整当前片段的增益，不改动原文件"
+            } else {
+                "单击 调整片段增益，不改动原文件"
+            },
         )
     } else if id == selection_bar::ID_SELBAR_OCTAVE_UP {
         (
             "升高八度",
             "+12 st".to_owned(),
-            "单击 转调所选音符，没选音符时转调整个片段",
+            if selected >= 2 {
+                "单击 转调当前片段的所选音符，没选音符时转调整个片段"
+            } else {
+                "单击 转调所选音符，没选音符时转调整个片段"
+            },
         )
     } else if id == selection_bar::ID_SELBAR_CUSTOMIZE {
         (

@@ -241,6 +241,14 @@ fn with_selected_clip_count(vm: &StudioViewModel, lead: &str) -> String {
     }
 }
 
+fn for_the_current_clip(vm: &StudioViewModel, one: &str, many: &str) -> String {
+    if vm.effective_selected_clip_ids().len() >= 2 {
+        many.to_owned()
+    } else {
+        one.to_owned()
+    }
+}
+
 /// Resolves a rich structured contextual hint for any hovered or focused `WidgetId`.
 pub(crate) fn resolve_context_hint(
     vm: &StudioViewModel,
@@ -578,7 +586,11 @@ pub(crate) fn resolve_context_hint(
         return Some(selection_bar_hint(
             control,
             "",
-            "单击 在底部面板展开片段属性编辑器",
+            &for_the_current_clip(
+                vm,
+                "单击 在底部面板展开片段属性编辑器",
+                "单击 在底部面板展开当前片段的属性编辑器",
+            ),
         ));
     }
     if id == selection_bar::ID_SELBAR_LOOP_RANGE {
@@ -592,21 +604,33 @@ pub(crate) fn resolve_context_hint(
         return Some(selection_bar_hint(
             "反转音频片段",
             "",
-            "单击 切换倒放，再单击一次恢复正向",
+            &for_the_current_clip(
+                vm,
+                "单击 切换倒放，再单击一次恢复正向",
+                "单击 切换当前片段的倒放，再单击一次恢复正向",
+            ),
         ));
     }
     if id == selection_bar::ID_SELBAR_NORMALIZE {
         return Some(selection_bar_hint(
             "归一化音频片段",
             "峰值 -0.3 dBFS",
-            "单击 调整片段增益，不改动原文件",
+            &for_the_current_clip(
+                vm,
+                "单击 调整片段增益，不改动原文件",
+                "单击 调整当前片段的增益，不改动原文件",
+            ),
         ));
     }
     if id == selection_bar::ID_SELBAR_OCTAVE_UP {
         return Some(selection_bar_hint(
             "升高八度",
             "+12 st",
-            "单击 转调所选音符，没选音符时转调整个片段",
+            &for_the_current_clip(
+                vm,
+                "单击 转调所选音符，没选音符时转调整个片段",
+                "单击 转调当前片段的所选音符，没选音符时转调整个片段",
+            ),
         ));
     }
     if id == selection_bar::ID_SELBAR_CUSTOMIZE {
@@ -1760,14 +1784,19 @@ mod tests {
         open_editor: &'a str,
         count: &'a str,
         quantize: &'a str,
+        many: bool,
     ) -> Vec<(&'a str, WidgetId, &'a str, &'a str, &'a str)> {
+        let pick = |one: &'a str, multi: &'a str| if many { multi } else { one };
         vec![
             (
                 "编辑/采样",
                 ID_SELBAR_OPEN_EDITOR,
                 open_editor,
                 "",
-                "单击 在底部面板展开片段属性编辑器",
+                pick(
+                    "单击 在底部面板展开片段属性编辑器",
+                    "单击 在底部面板展开当前片段的属性编辑器",
+                ),
             ),
             (
                 "循环",
@@ -1781,21 +1810,30 @@ mod tests {
                 ID_SELBAR_REVERSE,
                 "反转音频片段",
                 "",
-                "单击 切换倒放，再单击一次恢复正向",
+                pick(
+                    "单击 切换倒放，再单击一次恢复正向",
+                    "单击 切换当前片段的倒放，再单击一次恢复正向",
+                ),
             ),
             (
                 "归一",
                 ID_SELBAR_NORMALIZE,
                 "归一化音频片段",
                 "峰值 -0.3 dBFS",
-                "单击 调整片段增益，不改动原文件",
+                pick(
+                    "单击 调整片段增益，不改动原文件",
+                    "单击 调整当前片段的增益，不改动原文件",
+                ),
             ),
             (
                 "+12",
                 ID_SELBAR_OCTAVE_UP,
                 "升高八度",
                 "+12 st",
-                "单击 转调所选音符，没选音符时转调整个片段",
+                pick(
+                    "单击 转调所选音符，没选音符时转调整个片段",
+                    "单击 转调当前片段的所选音符，没选音符时转调整个片段",
+                ),
             ),
             (
                 "定制",
@@ -1853,15 +1891,21 @@ mod tests {
     fn selection_bar_hints_name_the_action_for_one_selected_clip() {
         let audio = vm_selecting(ClipKindVm::Audio, 1);
         let midi = vm_selecting(ClipKindVm::Midi, 1);
-        let mut problems = bar_problems(&audio, &bar_rows("编辑采样", "", "1/16"));
-        problems.extend(bar_problems(&midi, &bar_rows("编辑 MIDI 片段", "", "1/16")));
+        let mut problems = bar_problems(&audio, &bar_rows("编辑采样", "", "1/16", false));
+        problems.extend(bar_problems(
+            &midi,
+            &bar_rows("编辑 MIDI 片段", "", "1/16", false),
+        ));
         assert!(problems.is_empty(), "{problems:#?}");
     }
 
     #[test]
     fn selection_bar_hints_count_the_clips_they_act_on() {
         let three = vm_selecting(ClipKindVm::Audio, 3);
-        let problems = bar_problems(&three, &bar_rows("编辑采样", "3 个片段", "1/16 · 3 个片段"));
+        let problems = bar_problems(
+            &three,
+            &bar_rows("编辑采样", "3 个片段", "1/16 · 3 个片段", true),
+        );
         assert!(problems.is_empty(), "{problems:#?}");
     }
 
