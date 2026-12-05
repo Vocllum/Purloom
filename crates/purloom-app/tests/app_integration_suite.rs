@@ -13,6 +13,8 @@ mod studio_fuzz_support;
 mod studio_support;
 mod table_support;
 
+#[path = "app_cases/a3_recording_take.rs"]
+mod a3_recording_take;
 #[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
 #[path = "app_cases/audio_cpal.rs"]
 mod audio_cpal;
