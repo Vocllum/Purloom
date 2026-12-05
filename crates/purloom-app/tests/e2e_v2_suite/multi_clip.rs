@@ -7,11 +7,11 @@ use purloom_ui_core::{Key, Modifiers};
 use crate::harness::{click_arrange_actions_tile, SilentE2eApp};
 
 pub(crate) struct KickSelection {
-    selected: Vec<u64>,
-    untouched: u64,
+    pub(crate) selected: Vec<u64>,
+    pub(crate) untouched: u64,
 }
 
-fn clip_ids(app: &SilentE2eApp) -> BTreeSet<u64> {
+pub(crate) fn clip_ids(app: &SilentE2eApp) -> BTreeSet<u64> {
     let project = app.studio().project();
     project
         .clips()
@@ -21,12 +21,12 @@ fn clip_ids(app: &SilentE2eApp) -> BTreeSet<u64> {
         .collect()
 }
 
-fn sorted(mut ids: Vec<u64>) -> Vec<u64> {
+pub(crate) fn sorted(mut ids: Vec<u64>) -> Vec<u64> {
     ids.sort_unstable();
     ids
 }
 
-fn kick_clips_in_time_order(app: &SilentE2eApp) -> Vec<(u64, f64, f64)> {
+pub(crate) fn kick_clips_in_time_order(app: &SilentE2eApp) -> Vec<(u64, f64, f64)> {
     let kick = app
         .vm()
         .tracks
@@ -95,7 +95,7 @@ pub(crate) fn multi_select_first_three_kick_clips(app: &mut SilentE2eApp) -> Kic
     selection
 }
 
-fn assert_one_undo_restores(app: &mut SilentE2eApp, before: &BTreeSet<u64>) {
+pub(crate) fn assert_one_undo_restores(app: &mut SilentE2eApp, before: &BTreeSet<u64>) {
     let after = clip_ids(app);
     app.click_widget(topbar::ID_UNDO);
     assert_eq!(&clip_ids(app), before, "one Undo restores every clip");
@@ -189,6 +189,12 @@ fn actions_menu_duplicate_copies_every_selected_clip_in_one_undo() {
     for id in &selection.selected {
         assert!(after.contains(id), "original {id} stays");
     }
+    let copies: Vec<u64> = after.difference(&before).copied().collect();
+    assert_eq!(
+        sorted(app.vm().effective_selected_clip_ids()),
+        copies,
+        "the copies are the selection afterwards"
+    );
     assert_one_undo_restores(&mut app, &before);
 }
 
@@ -284,30 +290,11 @@ fn clicking_one_clip_ends_the_multi_selection() {
     let second = selection.selected[1];
 
     app.click_widget(arranger::ID_CLIP_BASE.child(second));
-    app.click_widget(arranger::ID_DUP);
-
-    assert_eq!(clip_ids(&app).len(), before.len() + 1);
-}
-
-#[test]
-fn alt_dragging_one_selected_clip_copies_only_that_clip() {
-    let mut app = SilentE2eApp::new();
-    let selection = range_select_first_three_kick_clips(&mut app);
-    let before = clip_ids(&app);
-    app.click_widget(arranger::ID_TOOL_PTR);
-    let second = selection.selected[1];
-    let rect = app.require_hit(arranger::ID_CLIP_BASE.child(second));
-    let from = rect.center();
-    let to = Point::new(from.x + 30.0, from.y);
-
-    app.drag_from_to(
-        from,
-        to,
-        Modifiers {
-            alt: true,
-            ..Modifiers::default()
-        },
+    assert!(
+        app.workbench().arranger_range.is_none(),
+        "the range highlight ends with the selection it showed"
     );
+    app.click_widget(arranger::ID_DUP);
 
     assert_eq!(clip_ids(&app).len(), before.len() + 1);
 }

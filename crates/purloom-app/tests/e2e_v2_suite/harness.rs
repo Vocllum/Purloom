@@ -533,6 +533,124 @@ impl SilentE2eApp {
         )
     }
 
+    pub fn right_click_point(&mut self, pos: Point) -> V2FrameStep {
+        let t0 = self.time_s + 0.01;
+        let evs = [
+            InputEvent::PointerMove { pos, time: t0 },
+            InputEvent::PointerDown {
+                pos,
+                button: PointerButton::Secondary,
+                mods: Modifiers::default(),
+                time: t0 + 0.01,
+            },
+            InputEvent::PointerUp {
+                pos,
+                button: PointerButton::Secondary,
+                time: t0 + 0.03,
+            },
+        ];
+        self.time_s = t0 + 0.04;
+        self.app.tick(
+            self.width,
+            self.height,
+            self.scale,
+            DEFAULT_DT,
+            &evs,
+            self.time_s,
+        );
+        self.tick()
+    }
+
+    pub fn right_click_widget(&mut self, id: WidgetId) -> V2FrameStep {
+        let pt = self.require_hit(id).center();
+        self.right_click_point(pt)
+    }
+
+    pub fn context_menu_item_points(&self) -> Vec<Point> {
+        let stack = self.hit_stack();
+        let popovers: Vec<HitRegion> = stack
+            .regions()
+            .iter()
+            .copied()
+            .filter(|r| r.layer == ZLayer::Popover)
+            .collect();
+        let area = |r: &HitRegion| r.rect.width * r.rect.height;
+        let menu = popovers
+            .iter()
+            .max_by(|a, b| area(a).total_cmp(&area(b)))
+            .unwrap_or_else(|| panic!("no context menu is open"));
+        let mut items: Vec<Rect> = popovers
+            .iter()
+            .filter(|r| r.rect != menu.rect && menu.rect.contains(r.rect.center()))
+            .map(|r| r.rect)
+            .collect();
+        items.sort_by(|a, b| a.y.total_cmp(&b.y));
+        items.iter().map(|r| r.center()).collect()
+    }
+
+    pub fn click_context_menu_item(&mut self, index: usize) -> V2FrameStep {
+        let points = self.context_menu_item_points();
+        let pos = *points.get(index).unwrap_or_else(|| {
+            panic!(
+                "the context menu has {} items, there is no item {index}",
+                points.len()
+            )
+        });
+        self.click_point(pos)
+    }
+
+    pub fn drag_hold_from_to(&mut self, from: Point, to: Point, mods: Modifiers) -> V2FrameStep {
+        let mid = Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5);
+        let t0 = self.time_s + 0.01;
+        let evs = [
+            InputEvent::PointerMove {
+                pos: from,
+                time: t0,
+            },
+            InputEvent::PointerDown {
+                pos: from,
+                button: PointerButton::Primary,
+                mods,
+                time: t0 + 0.01,
+            },
+            InputEvent::PointerMove {
+                pos: mid,
+                time: t0 + 0.03,
+            },
+            InputEvent::PointerMove {
+                pos: to,
+                time: t0 + 0.05,
+            },
+        ];
+        self.time_s = t0 + 0.06;
+        self.app.tick(
+            self.width,
+            self.height,
+            self.scale,
+            DEFAULT_DT,
+            &evs,
+            self.time_s,
+        )
+    }
+
+    pub fn pointer_up(&mut self, pos: Point) -> V2FrameStep {
+        let t0 = self.time_s + 0.01;
+        let evs = [InputEvent::PointerUp {
+            pos,
+            button: PointerButton::Primary,
+            time: t0,
+        }];
+        self.time_s = t0 + 0.01;
+        self.app.tick(
+            self.width,
+            self.height,
+            self.scale,
+            DEFAULT_DT,
+            &evs,
+            self.time_s,
+        )
+    }
+
     pub fn dblclick_point(&mut self, pos: Point) -> V2FrameStep {
         let t0 = self.time_s + 0.01;
         let evs = [
