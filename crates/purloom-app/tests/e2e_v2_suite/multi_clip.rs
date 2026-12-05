@@ -6,7 +6,7 @@ use purloom_ui_core::{Key, Modifiers};
 
 use crate::harness::{click_arrange_actions_tile, SilentE2eApp};
 
-struct KickSelection {
+pub(crate) struct KickSelection {
     selected: Vec<u64>,
     untouched: u64,
 }
@@ -46,7 +46,7 @@ fn kick_clips_in_time_order(app: &SilentE2eApp) -> Vec<(u64, f64, f64)> {
     clips
 }
 
-fn range_select_first_three_kick_clips(app: &mut SilentE2eApp) -> KickSelection {
+pub(crate) fn range_select_first_three_kick_clips(app: &mut SilentE2eApp) -> KickSelection {
     let clips = kick_clips_in_time_order(app);
     let kick = app
         .vm()
@@ -83,7 +83,7 @@ fn range_select_first_three_kick_clips(app: &mut SilentE2eApp) -> KickSelection 
     }
 }
 
-fn multi_select_first_three_kick_clips(app: &mut SilentE2eApp) -> KickSelection {
+pub(crate) fn multi_select_first_three_kick_clips(app: &mut SilentE2eApp) -> KickSelection {
     let selection = range_select_first_three_kick_clips(app);
     app.press_key(Key::Escape, Modifiers::default());
     assert!(app.workbench().arranger_range.is_none());

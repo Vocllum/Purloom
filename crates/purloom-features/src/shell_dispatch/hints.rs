@@ -1597,4 +1597,245 @@ mod tests {
         assert!(legacy.is_error);
         assert!((legacy.remaining_sec - 6.0).abs() < 1e-4);
     }
+
+    use crate::selection_bar::{
+        ID_SELBAR_CUSTOMIZE, ID_SELBAR_LOOP_RANGE, ID_SELBAR_NORMALIZE, ID_SELBAR_OCTAVE_UP,
+        ID_SELBAR_OPEN_EDITOR, ID_SELBAR_REVERSE,
+    };
+
+    const BAR_PATH: &str = "编排快捷栏";
+
+    fn bar_keys() -> [(&'static str, WidgetId); 12] {
+        [
+            ("编辑/采样", ID_SELBAR_OPEN_EDITOR),
+            ("循环", ID_SELBAR_LOOP_RANGE),
+            ("反转", ID_SELBAR_REVERSE),
+            ("归一", ID_SELBAR_NORMALIZE),
+            ("+12", ID_SELBAR_OCTAVE_UP),
+            ("定制", ID_SELBAR_CUSTOMIZE),
+            ("分割", arranger::ID_SPLIT),
+            ("复制", arranger::ID_DUP),
+            ("合并", arranger::ID_CONSOLIDATE),
+            ("量化", arranger::ID_QUANTIZE),
+            ("并轨", arranger::ID_BOUNCE),
+            ("删除", arranger::ID_DEL_CLIP),
+        ]
+    }
+
+    fn vm_selecting(lead_kind: ClipKindVm, count: usize) -> StudioViewModel {
+        let mut vm = crate::snapshot::test_fixture_vm();
+        let lead = vm
+            .clips
+            .iter()
+            .find(|c| c.kind == lead_kind)
+            .expect("the fixture has audio and MIDI clips")
+            .id;
+        let mut ids = vec![lead];
+        ids.extend(
+            vm.clips
+                .iter()
+                .map(|c| c.id)
+                .filter(|&id| id != lead)
+                .take(count - 1),
+        );
+        vm.selected_clip_id = lead;
+        vm.selected_clip_ids = ids;
+        vm
+    }
+
+    fn footer_segments(vm: &StudioViewModel, id: WidgetId) -> Option<[String; 4]> {
+        let hint = resolve_context_hint(vm, id, None, None)?;
+        let parsed = parse_hint_line(&hint.format_display());
+        Some([
+            parsed.target_path,
+            parsed.control_name,
+            parsed.value_mod,
+            parsed.modifiers,
+        ])
+    }
+
+    fn bar_problems(
+        vm: &StudioViewModel,
+        rows: &[(&str, WidgetId, &str, &str, &str)],
+    ) -> Vec<String> {
+        let mut problems = Vec::new();
+        for &(name, id, control, value, modifiers) in rows {
+            let want = [BAR_PATH, control, value, modifiers];
+            match footer_segments(vm, id) {
+                None => problems.push(format!("{name}: no hover hint")),
+                Some(got) if got != want => {
+                    problems.push(format!("{name}: footer shows {got:?}, wanted {want:?}"));
+                }
+                Some(_) => {}
+            }
+        }
+        problems
+    }
+
+    fn bar_rows<'a>(
+        open_editor: &'a str,
+        count: &'a str,
+        quantize: &'a str,
+    ) -> Vec<(&'a str, WidgetId, &'a str, &'a str, &'a str)> {
+        vec![
+            (
+                "编辑/采样",
+                ID_SELBAR_OPEN_EDITOR,
+                open_editor,
+                "",
+                "单击 在底部面板展开片段属性编辑器",
+            ),
+            (
+                "循环",
+                ID_SELBAR_LOOP_RANGE,
+                "设为循环区间",
+                "",
+                "单击 把选中的区间设为循环范围并开启循环",
+            ),
+            (
+                "反转",
+                ID_SELBAR_REVERSE,
+                "反转音频片段",
+                "",
+                "单击 切换倒放，再点一次恢复正向",
+            ),
+            (
+                "归一",
+                ID_SELBAR_NORMALIZE,
+                "归一化音频片段",
+                "峰值 -0.3 dBFS",
+                "单击 调整片段增益，不改动原文件",
+            ),
+            (
+                "+12",
+                ID_SELBAR_OCTAVE_UP,
+                "升高八度",
+                "+12 st",
+                "单击 转调所选音符，没选音符时转调整个片段",
+            ),
+            (
+                "定制",
+                ID_SELBAR_CUSTOMIZE,
+                "定制显示的操作",
+                "",
+                "单击 打开 Actions 菜单，用图钉选择快捷栏上显示的操作",
+            ),
+            (
+                "分割",
+                arranger::ID_SPLIT,
+                "分割",
+                count,
+                "单击 在播放头处分割全部选中的片段",
+            ),
+            (
+                "复制",
+                arranger::ID_DUP,
+                "复制",
+                count,
+                "单击 复制全部选中的片段",
+            ),
+            (
+                "合并",
+                arranger::ID_CONSOLIDATE,
+                "合并",
+                count,
+                "单击 合并全部选中的片段",
+            ),
+            (
+                "量化",
+                arranger::ID_QUANTIZE,
+                "量化",
+                quantize,
+                "单击 按吸附网格量化全部选中的片段",
+            ),
+            (
+                "并轨",
+                arranger::ID_BOUNCE,
+                "并轨",
+                "",
+                "单击 把当前片段并轨到新的音频轨",
+            ),
+            (
+                "删除",
+                arranger::ID_DEL_CLIP,
+                "删除",
+                count,
+                "单击 / Delete 键 删除全部选中的片段",
+            ),
+        ]
+    }
+
+    #[test]
+    fn selection_bar_hints_name_the_action_for_one_selected_clip() {
+        let audio = vm_selecting(ClipKindVm::Audio, 1);
+        let midi = vm_selecting(ClipKindVm::Midi, 1);
+        let mut problems = bar_problems(&audio, &bar_rows("编辑采样", "", "1/16"));
+        problems.extend(bar_problems(&midi, &bar_rows("编辑 MIDI 片段", "", "1/16")));
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    #[test]
+    fn selection_bar_hints_count_the_clips_they_act_on() {
+        let three = vm_selecting(ClipKindVm::Audio, 3);
+        let problems = bar_problems(&three, &bar_rows("编辑采样", "3 个片段", "1/16 · 3 个片段"));
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    #[test]
+    fn selection_bar_hints_read_back_whole_through_the_footer_parser() {
+        let mut problems = Vec::new();
+        for vm in [
+            vm_selecting(ClipKindVm::Audio, 1),
+            vm_selecting(ClipKindVm::Midi, 1),
+            vm_selecting(ClipKindVm::Audio, 3),
+        ] {
+            for (name, id) in bar_keys() {
+                let Some(hint) = resolve_context_hint(&vm, id, None, None) else {
+                    problems.push(format!("{name}: no hover hint"));
+                    continue;
+                };
+                let parsed = parse_hint_line(&hint.format_display());
+                let same = parsed.target_path == hint.target_path
+                    && parsed.control_name == hint.control_name
+                    && parsed.value_mod == hint.formatted_value
+                    && parsed.modifiers == hint.modifier_keys
+                    && !parsed.is_modulated;
+                if !same {
+                    problems.push(format!(
+                        "{name}: the footer reads {parsed:?} back from {hint:?}"
+                    ));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    #[test]
+    fn selection_bar_hints_are_chinese_apart_from_names_keys_and_units() {
+        const ALLOWED: [&str; 5] = ["MIDI", "Delete", "Actions", "dBFS", "st"];
+        let mut problems = Vec::new();
+        for vm in [
+            vm_selecting(ClipKindVm::Audio, 1),
+            vm_selecting(ClipKindVm::Midi, 1),
+            vm_selecting(ClipKindVm::Audio, 3),
+        ] {
+            for (name, id) in bar_keys() {
+                let Some(hint) = resolve_context_hint(&vm, id, None, None) else {
+                    problems.push(format!("{name}: no hover hint"));
+                    continue;
+                };
+                let text = hint.format_display();
+                for word in text
+                    .split(|c: char| !c.is_ascii_alphabetic())
+                    .filter(|w| !w.is_empty() && !ALLOWED.contains(w))
+                {
+                    problems.push(format!("{name}: '{word}' in '{text}'"));
+                }
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "words that are not Chinese text, a name, a key or a unit: {problems:#?}"
+        );
+    }
 }

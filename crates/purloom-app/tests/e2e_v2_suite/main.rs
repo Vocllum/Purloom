@@ -12,6 +12,7 @@
 mod harness;
 mod multi_clip;
 mod phase2_loops;
+mod selection_bar_hints;
 mod tier1;
 mod tier2;
 mod tier3;
