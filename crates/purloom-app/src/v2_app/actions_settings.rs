@@ -233,8 +233,6 @@ pub struct V2SettingsRuntime {
     pub last_scan_report: Option<ScanReport>,
     pub last_scan_error: Option<String>,
     pub hosted_slots: BTreeMap<u64, HostedClapSlotMeta>,
-    pub last_checkpoint_s: Option<f64>,
-    pub last_checkpoint_rev: Option<u64>,
 }
 
 impl Default for V2SettingsRuntime {
@@ -279,8 +277,6 @@ impl Default for V2SettingsRuntime {
             last_scan_report: None,
             last_scan_error: None,
             hosted_slots: BTreeMap::new(),
-            last_checkpoint_s: None,
-            last_checkpoint_rev: None,
         }
     }
 }
@@ -299,8 +295,6 @@ impl V2SettingsRuntime {
             last_scan_report: None,
             last_scan_error: None,
             hosted_slots: BTreeMap::new(),
-            last_checkpoint_s: None,
-            last_checkpoint_rev: None,
         }
     }
 
@@ -340,8 +334,6 @@ impl V2SettingsRuntime {
             last_scan_report: None,
             last_scan_error: None,
             hosted_slots: BTreeMap::new(),
-            last_checkpoint_s: None,
-            last_checkpoint_rev: None,
         }
     }
 
@@ -1166,45 +1158,6 @@ impl V2Controller {
             .map_err(|e| e.to_string())
     }
 
-    /// Periodic auto-save checkpoint tick driven by `V2SettingsRuntime`.
-    /// Returns `true` when a new atomic BLAKE3 checkpoint was staged.
-    pub fn autosave_recovery_checkpoint_tick(
-        &mut self,
-        now_s: f64,
-        runtime: &mut V2SettingsRuntime,
-    ) -> bool {
-        if !runtime.profile.autosave_enabled
-            || !runtime.profile.auto_recovery_enabled
-            || !self.studio.is_open()
-            || !self.studio.is_dirty()
-            || self.studio.folder().is_none()
-        {
-            return false;
-        }
-        let rev = self.studio.revision();
-        if runtime.last_checkpoint_rev == Some(rev) {
-            return false;
-        }
-        let interval = f64::from(runtime.profile.autosave_interval_secs.max(15));
-        let due = runtime
-            .last_checkpoint_s
-            .is_none_or(|prev| now_s < prev || now_s - prev >= interval);
-        if !due {
-            return false;
-        }
-        match self.studio.write_recovery_checkpoint() {
-            Ok(_) => {
-                runtime.last_checkpoint_s = Some(now_s);
-                runtime.last_checkpoint_rev = Some(rev);
-                true
-            }
-            Err(err) => {
-                self.record_error(format!("Auto-save recovery checkpoint failed: {err}"));
-                false
-            }
-        }
-    }
-
     pub fn recover_session_from_journal(
         &mut self,
         project_path: &Path,
@@ -1239,6 +1192,7 @@ impl V2Controller {
         self.was_playing = false;
         self.studio
             .load_imported_project(recovered.project, statuses, project_dir, &label);
+        self.studio.mark_unsaved();
         self.replace_owned_dir(None);
         self.record_notice(format!("Recovered unsaved session: {label}"));
         Ok(recovered.info)
@@ -1913,6 +1867,7 @@ impl V2Controller {
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
 
     use purloom_core::{Command as CoreCommand, Project};
     use purloom_engine::{PluginDescriptor, PluginFormat, PluginId, WorkerPluginSpec};
@@ -1996,6 +1951,7 @@ mod tests {
         );
         let mut runtime = V2SettingsRuntime::in_directory(&dir.0);
         runtime.profile.autosave_interval_secs = 15;
+        ctrl.set_settings_runtime(runtime);
 
         assert!(
             ctrl.studio_mut()
@@ -2004,11 +1960,18 @@ mod tests {
                 })
                 .changed
         );
-        assert!(ctrl.autosave_recovery_checkpoint_tick(20.0, &mut runtime));
-        assert!(matches!(
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(
             ctrl.probe_crash_recovery(&dir.0),
             RecoveryProbe::Available(_)
-        ));
+        ) {
+            assert!(
+                Instant::now() < deadline,
+                "the live loop never wrote a checkpoint"
+            );
+            ctrl.poll_and_sync(20.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         // Simulate restart into a fresh controller and recover unsaved session
         let fresh_studio =

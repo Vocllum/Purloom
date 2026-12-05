@@ -9,6 +9,7 @@ use purloom_core::{DeviceId, Project};
 use super::{Act, Input, NoticeKind, RecordingError, Request, Studio, StudioEvent};
 use crate::editor::{AppAction, Applied};
 use crate::export_job::ExportProgress;
+use crate::lifecycle::recovery::RecoveryProbe;
 use crate::lifecycle::{
     create_project, import_error_text, project_file, Choice, Done, Generation, ImportDestination,
     ImportOutcome, Job, LifecycleError, ProjectWorker, SuiteFile, SuiteInsertTarget,
@@ -61,6 +62,13 @@ pub(super) enum Flight {
     },
     SuiteSave(SuiteFile<DeviceId>),
     SuiteLoad(SuiteFile<SuiteInsertTarget>),
+    Checkpoint {
+        generation: Generation,
+        revision: u64,
+    },
+    Probe {
+        generation: Generation,
+    },
 }
 
 impl Flight {
@@ -94,6 +102,23 @@ impl Flight {
             ) => generation == other && destination == landed,
             (Self::SuiteSave(file), Done::SuiteSaved { file: other, .. }) => file == other,
             (Self::SuiteLoad(file), Done::SuiteLoaded { file: other, .. }) => file == other,
+            (
+                Self::Checkpoint {
+                    generation,
+                    revision,
+                },
+                Done::Checkpointed {
+                    generation: other,
+                    revision: written,
+                    ..
+                },
+            ) => generation == other && revision == written,
+            (
+                Self::Probe { generation },
+                Done::Probed {
+                    generation: other, ..
+                },
+            ) => generation == other,
             _ => false,
         }
     }
@@ -135,6 +160,21 @@ impl Flight {
                 file,
                 result: Err(WORKER_STOPPED.to_owned()),
             },
+            Self::Checkpoint {
+                generation,
+                revision,
+            } => Done::Checkpointed {
+                generation,
+                revision,
+                result: Err(WORKER_STOPPED.to_owned()),
+            },
+            Self::Probe { generation } => Done::Probed {
+                generation,
+                probe: RecoveryProbe::Corrupted {
+                    reason: WORKER_STOPPED.to_owned(),
+                    journal_path: PathBuf::new(),
+                },
+            },
         }
     }
 }
@@ -166,6 +206,12 @@ impl Exec {
             created: None,
             exit: false,
         }
+    }
+
+    pub(super) fn replacing_or_saving(&self) -> bool {
+        self.flights
+            .iter()
+            .any(|flight| matches!(flight, Flight::Save { .. } | Flight::Open { .. }))
     }
 
     pub(super) fn dispatch(&mut self, job: Job, flight: Flight) -> Vec<Input> {
@@ -331,6 +377,18 @@ impl Studio {
             }
             Input::Done(Done::SuiteLoaded { file, result }) => {
                 self.finish_suite_insert(file, result);
+                return Vec::new();
+            }
+            Input::Done(Done::Checkpointed {
+                generation,
+                revision,
+                result,
+            }) => {
+                self.checkpoint_finished(generation, revision, result);
+                return Vec::new();
+            }
+            Input::Done(Done::Probed { generation, probe }) => {
+                self.recovery_probed(generation, probe);
                 return Vec::new();
             }
             Input::Done(Done::Opened { generation, result }) => {

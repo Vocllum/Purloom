@@ -193,6 +193,7 @@ pub struct V2Controller {
     pub(crate) last_error: Option<String>,
     pub(crate) notices: Vec<String>,
     pub(crate) unsaved_choice: Choice,
+    pub(crate) startup_probe: bool,
 }
 
 pub struct V2HeadlessApp {

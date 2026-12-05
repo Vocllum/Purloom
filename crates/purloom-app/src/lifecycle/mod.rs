@@ -2,6 +2,7 @@ mod batch;
 mod dialogs;
 mod guard;
 mod paths;
+pub(crate) mod recovery;
 mod texts;
 mod worker;
 

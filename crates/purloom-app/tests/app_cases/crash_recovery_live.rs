@@ -1,0 +1,803 @@
+use std::convert::Infallible;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use purloom_app::lifecycle::create_project;
+use purloom_app::studio::{
+    recovery_dir_for, RecoveryProbe, Request, Services, Studio, RECOVERY_DIR_NAME,
+    RECOVERY_JOURNAL_FILE,
+};
+use purloom_app::v2_app::V2SettingsRuntime;
+use purloom_app::{QueuedV2Dialogs, V2Controller, V2HeadlessApp};
+use purloom_audio_io::{AssetStore, DEFAULT_BUDGET_BYTES};
+use purloom_core::{hash_file, ClipId, Command, NewNote, Project, Tick, TrackId, TrackMix, PPQ};
+use purloom_engine::{
+    compile_with_project_fades, prepare_assets, render_blocks, EngineConfig, ModuleRegistry,
+};
+use purloom_features::dialogs_settings::{ID_RECOVERY_DISCARD, ID_RECOVERY_RECOVER};
+use purloom_features::V2Action;
+use purloom_ui_core::{InputEvent, Modifiers, PointerButton, WidgetId};
+
+const WAIT: Duration = Duration::from_secs(5);
+const SETTLE: Duration = Duration::from_millis(200);
+const RATE: u32 = 48_000;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "purloom-crash-recovery-{label}-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn project_folder(dir: &TempDir, name: &str) -> PathBuf {
+    let folder = dir.0.join(name);
+    create_project(&folder).unwrap();
+    folder
+}
+
+fn folder_with_dirty_journal(dir: &TempDir, name: &str) -> PathBuf {
+    let folder = project_folder(dir, name);
+    let mut project = Project::new();
+    project.add_track("Recovered Pad").unwrap();
+    Studio::write_recovery_checkpoint_to(&folder, &project, 7).unwrap();
+    folder
+}
+
+fn runtime(autosave: bool, recovery: bool) -> V2SettingsRuntime {
+    let mut runtime = V2SettingsRuntime::in_memory();
+    runtime.profile.autosave_enabled = autosave;
+    runtime.profile.auto_recovery_enabled = recovery;
+    runtime.profile.autosave_interval_secs = 60;
+    runtime
+}
+
+fn controller(folder: &Path, autosave: bool) -> V2Controller {
+    let studio = Studio::open_folder(folder, Services::headless()).unwrap();
+    let mut ctrl = V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
+    ctrl.set_settings_runtime(runtime(autosave, true));
+    ctrl
+}
+
+fn pump_until(
+    ctrl: &mut V2Controller,
+    now_s: f64,
+    mut done: impl FnMut(&V2Controller) -> bool,
+) -> bool {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        ctrl.poll_and_sync(now_s);
+        if done(ctrl) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+fn pump_for(ctrl: &mut V2Controller, now_s: f64, span: Duration) {
+    let deadline = Instant::now() + span;
+    while Instant::now() < deadline {
+        ctrl.poll_and_sync(now_s);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn app_until(app: &mut V2HeadlessApp, mut done: impl FnMut(&V2HeadlessApp) -> bool) -> bool {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        app.poll_and_sync(0.0);
+        if done(app) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+fn checkpoint_revision(ctrl: &V2Controller, folder: &Path) -> Option<u64> {
+    match ctrl.probe_crash_recovery(folder) {
+        RecoveryProbe::Available(info) => Some(info.revision),
+        _ => None,
+    }
+}
+
+fn add_track(ctrl: &mut V2Controller, name: &str) {
+    let applied = ctrl.studio_mut().commit(Command::AddTrack {
+        name: name.to_owned(),
+    });
+    assert!(applied.changed);
+}
+
+fn has_track(studio: &Studio, name: &str) -> bool {
+    studio
+        .project()
+        .tracks()
+        .iter()
+        .any(|track| track.name == name)
+}
+
+fn failures(ctrl: &V2Controller) -> usize {
+    ctrl.notices()
+        .iter()
+        .filter(|text| text.contains("recovery checkpoint failed"))
+        .count()
+}
+
+#[test]
+fn autosave_runs_in_the_live_loop() {
+    let dir = TempDir::new("live-loop");
+    let folder = project_folder(&dir, "song");
+    let mut ctrl = controller(&folder, true);
+    add_track(&mut ctrl, "Pad");
+
+    assert!(
+        pump_until(&mut ctrl, 0.0, |ctrl| checkpoint_revision(ctrl, &folder)
+            .is_some()),
+        "poll_and_sync alone never wrote a recovery checkpoint"
+    );
+    let journal =
+        fs::read_to_string(recovery_dir_for(&folder).join(RECOVERY_JOURNAL_FILE)).unwrap();
+    assert!(journal.contains("\"dirty\""), "{journal}");
+}
+
+#[test]
+fn autosave_respects_the_interval() {
+    let dir = TempDir::new("interval");
+    let folder = project_folder(&dir, "song");
+    let mut ctrl = controller(&folder, true);
+    add_track(&mut ctrl, "Pad");
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, &folder).is_some()
+    }));
+    let first = checkpoint_revision(&ctrl, &folder).unwrap();
+
+    add_track(&mut ctrl, "Bass");
+    pump_for(&mut ctrl, 30.0, SETTLE);
+    assert_eq!(
+        checkpoint_revision(&ctrl, &folder),
+        Some(first),
+        "a checkpoint was written before the 60 s interval ran out"
+    );
+    assert!(
+        pump_until(&mut ctrl, 61.0, |ctrl| {
+            checkpoint_revision(ctrl, &folder).is_some_and(|revision| revision > first)
+        }),
+        "no newer checkpoint after the interval"
+    );
+}
+
+#[test]
+fn an_unchanged_project_is_not_checkpointed_twice() {
+    let dir = TempDir::new("unchanged");
+    let folder = project_folder(&dir, "song");
+    let mut ctrl = controller(&folder, true);
+    add_track(&mut ctrl, "Pad");
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, &folder).is_some()
+    }));
+    let journal = recovery_dir_for(&folder).join(RECOVERY_JOURNAL_FILE);
+    let written = fs::read(&journal).unwrap();
+
+    pump_for(&mut ctrl, 61.0, SETTLE);
+    pump_for(&mut ctrl, 200.0, SETTLE);
+    assert_eq!(fs::read(&journal).unwrap(), written);
+}
+
+#[test]
+fn a_clean_or_disabled_project_writes_no_checkpoint() {
+    let dir = TempDir::new("quiet");
+    let folder = project_folder(&dir, "song");
+
+    let mut clean = controller(&folder, true);
+    pump_for(&mut clean, 61.0, SETTLE);
+    assert_eq!(clean.probe_crash_recovery(&folder), RecoveryProbe::None);
+    drop(clean);
+
+    let mut off = controller(&folder, false);
+    add_track(&mut off, "Pad");
+    pump_for(&mut off, 61.0, SETTLE);
+    assert_eq!(off.probe_crash_recovery(&folder), RecoveryProbe::None);
+
+    off.set_settings_runtime(runtime(true, false));
+    pump_for(&mut off, 200.0, SETTLE);
+    assert_eq!(off.probe_crash_recovery(&folder), RecoveryProbe::None);
+}
+
+#[test]
+fn saving_clears_the_checkpoint_and_stops_the_writes() {
+    let dir = TempDir::new("saved");
+    let folder = project_folder(&dir, "song");
+    let mut ctrl = controller(&folder, true);
+    add_track(&mut ctrl, "Pad");
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, &folder).is_some()
+    }));
+
+    ctrl.dispatch_actions(&[V2Action::Save]);
+    assert!(
+        pump_until(&mut ctrl, 1.0, |ctrl| {
+            ctrl.probe_crash_recovery(&folder) == RecoveryProbe::None
+        }),
+        "saving left the recovery journal behind"
+    );
+    pump_for(&mut ctrl, 200.0, SETTLE);
+    assert_eq!(ctrl.probe_crash_recovery(&folder), RecoveryProbe::None);
+}
+
+#[test]
+fn a_dirty_journal_is_offered_when_a_project_is_opened() {
+    let dir = TempDir::new("offer-open");
+    let current = project_folder(&dir, "current");
+    let crashed = folder_with_dirty_journal(&dir, "crashed");
+    let mut app = V2HeadlessApp::open_folder(&current, Services::headless()).unwrap();
+    app.poll_and_sync(0.0);
+    assert!(!app.vm().crash_recovery.open);
+
+    app.dispatch_actions(&[V2Action::OpenProject {
+        folder: Some(crashed.clone()),
+    }]);
+    assert!(
+        app_until(&mut app, |app| app.vm().crash_recovery.open),
+        "opening a project with a dirty journal did not offer recovery"
+    );
+    let prompt = &app.vm().crash_recovery;
+    assert_eq!(prompt.revision, 7);
+    assert_eq!(prompt.corrupted_reason, None);
+    assert!(
+        prompt.project_path.contains("crashed"),
+        "{}",
+        prompt.project_path
+    );
+    assert!(prompt.checkpoint_file.contains("checkpoint-rev-7"));
+}
+
+#[test]
+fn a_dirty_journal_is_offered_at_startup() {
+    let dir = TempDir::new("offer-startup");
+    let crashed = folder_with_dirty_journal(&dir, "crashed");
+    let mut app = V2HeadlessApp::open_folder(&crashed, Services::headless()).unwrap();
+
+    assert!(
+        app_until(&mut app, |app| app.vm().crash_recovery.open),
+        "starting on a project with a dirty journal did not offer recovery"
+    );
+    assert_eq!(app.vm().crash_recovery.revision, 7);
+}
+
+#[test]
+fn a_clean_project_is_not_offered_anything() {
+    let dir = TempDir::new("offer-none");
+    let current = project_folder(&dir, "current");
+    let other = project_folder(&dir, "other");
+    let mut app = V2HeadlessApp::open_folder(&current, Services::headless()).unwrap();
+    app.dispatch_actions(&[V2Action::OpenProject {
+        folder: Some(other.clone()),
+    }]);
+    let opened = app_until(&mut app, |app| {
+        app.studio().folder() == Some(other.as_path())
+    });
+    assert!(opened);
+    for _ in 0..40 {
+        app.poll_and_sync(0.0);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.vm().crash_recovery.open);
+}
+
+#[test]
+fn a_clean_exit_is_not_offered_again() {
+    let dir = TempDir::new("clean-exit");
+    let folder = project_folder(&dir, "song");
+    let mut ctrl = controller(&folder, true);
+    add_track(&mut ctrl, "Pad");
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, &folder).is_some()
+    }));
+
+    ctrl.dispatch_actions(&[V2Action::CloseWindow]);
+    ctrl.poll_and_sync(1.0);
+    assert!(ctrl.should_close());
+    assert_eq!(ctrl.probe_crash_recovery(&folder), RecoveryProbe::Clean);
+    drop(ctrl);
+
+    let mut app = V2HeadlessApp::open_folder(&folder, Services::headless()).unwrap();
+    for _ in 0..40 {
+        app.poll_and_sync(0.0);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.vm().crash_recovery.open);
+}
+
+#[test]
+fn a_failing_checkpoint_is_reported_once_per_interval() {
+    let dir = TempDir::new("failing");
+    let folder = project_folder(&dir, "song");
+    fs::write(
+        folder.join(RECOVERY_DIR_NAME),
+        b"a file where the directory belongs",
+    )
+    .unwrap();
+    let mut ctrl = controller(&folder, true);
+    add_track(&mut ctrl, "Pad");
+
+    assert!(
+        pump_until(&mut ctrl, 0.0, |ctrl| failures(ctrl) == 1),
+        "the failed checkpoint was never reported"
+    );
+    pump_for(&mut ctrl, 0.0, SETTLE);
+    pump_for(&mut ctrl, 30.0, SETTLE);
+    assert_eq!(failures(&ctrl), 1, "retried inside the interval");
+    assert!(
+        pump_until(&mut ctrl, 61.0, |ctrl| failures(ctrl) == 2),
+        "never retried once the interval ran out"
+    );
+}
+
+#[test]
+fn an_unsaved_project_asks_the_host_to_wake_for_the_next_checkpoint() {
+    let dir = TempDir::new("wake");
+    let folder = project_folder(&dir, "song");
+    let mut ctrl = controller(&folder, true);
+    add_track(&mut ctrl, "Pad");
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, &folder).is_some()
+    }));
+    pump_for(&mut ctrl, 1.0, SETTLE);
+    assert_eq!(ctrl.poll_and_sync(2.0).wake_at, None);
+
+    add_track(&mut ctrl, "Bass");
+    assert_eq!(ctrl.poll_and_sync(10.0).wake_at, Some(60.0));
+}
+
+#[test]
+fn a_recovered_session_counts_as_unsaved() {
+    let dir = TempDir::new("recovered-dirty");
+    let folder = folder_with_dirty_journal(&dir, "crashed");
+    let mut ctrl = controller(&folder, true);
+
+    ctrl.recover_session_from_journal(&folder).unwrap();
+    assert!(has_track(ctrl.studio(), "Recovered Pad"));
+    assert!(
+        ctrl.studio().is_dirty(),
+        "the recovered work exists only in memory"
+    );
+    ctrl.studio_mut().request(Request::Close);
+    assert!(
+        ctrl.studio().question().is_some(),
+        "closing silently threw the recovered work away"
+    );
+}
+
+#[test]
+fn the_journal_outlives_the_recovery_until_the_session_is_saved() {
+    let dir = TempDir::new("outlives");
+    let folder = folder_with_dirty_journal(&dir, "crashed");
+    let mut ctrl = controller(&folder, false);
+    ctrl.recover_session_from_journal(&folder).unwrap();
+    pump_for(&mut ctrl, 0.0, SETTLE);
+    assert!(matches!(
+        ctrl.probe_crash_recovery(&folder),
+        RecoveryProbe::Available(_)
+    ));
+
+    ctrl.dispatch_actions(&[V2Action::Save]);
+    assert!(pump_until(&mut ctrl, 1.0, |ctrl| {
+        ctrl.probe_crash_recovery(&folder) == RecoveryProbe::None
+    }));
+    let reopened = Studio::open_folder(&folder, Services::headless()).unwrap();
+    assert!(has_track(&reopened, "Recovered Pad"));
+}
+
+fn click(app: &mut V2HeadlessApp, id: WidgetId, now: &mut f64) {
+    app.tick(1440, 900, 1.0, 1.0 / 60.0, &[], *now);
+    let pos = app
+        .workbench()
+        .hit_stack()
+        .get(id)
+        .unwrap_or_else(|| panic!("no hit region for {id:?}"))
+        .rect
+        .center();
+    let at = *now + 0.01;
+    let events = [
+        InputEvent::PointerMove { pos, time: at },
+        InputEvent::PointerDown {
+            pos,
+            button: PointerButton::Primary,
+            mods: Modifiers::default(),
+            time: at + 0.01,
+        },
+        InputEvent::PointerUp {
+            pos,
+            button: PointerButton::Primary,
+            time: at + 0.03,
+        },
+    ];
+    *now = at + 0.04;
+    app.tick(1440, 900, 1.0, 1.0 / 60.0, &events, *now);
+}
+
+fn open_crashed(dir: &TempDir) -> (V2HeadlessApp, PathBuf) {
+    let current = project_folder(dir, "current");
+    let crashed = folder_with_dirty_journal(dir, "crashed");
+    let mut app = V2HeadlessApp::open_folder(&current, Services::headless()).unwrap();
+    app.dispatch_actions(&[V2Action::OpenProject {
+        folder: Some(crashed.clone()),
+    }]);
+    assert!(app_until(&mut app, |app| app.vm().crash_recovery.open));
+    (app, crashed)
+}
+
+#[test]
+fn the_recover_button_brings_the_session_back() {
+    let dir = TempDir::new("click-recover");
+    let (mut app, crashed) = open_crashed(&dir);
+    let mut now = 1.0;
+
+    click(&mut app, ID_RECOVERY_RECOVER, &mut now);
+
+    assert!(has_track(app.studio(), "Recovered Pad"));
+    assert!(!app.vm().crash_recovery.open);
+    assert!(matches!(
+        Studio::probe_recovery(&crashed),
+        RecoveryProbe::Available(_)
+    ));
+    assert!(app.studio().is_dirty());
+}
+
+#[test]
+fn the_discard_button_clears_the_checkpoint() {
+    let dir = TempDir::new("click-discard");
+    let (mut app, crashed) = open_crashed(&dir);
+    let mut now = 1.0;
+
+    click(&mut app, ID_RECOVERY_DISCARD, &mut now);
+
+    assert!(!has_track(app.studio(), "Recovered Pad"));
+    assert!(!app.vm().crash_recovery.open);
+    assert_eq!(Studio::probe_recovery(&crashed), RecoveryProbe::None);
+    for _ in 0..40 {
+        app.poll_and_sync(0.0);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.vm().crash_recovery.open);
+}
+
+fn render(project: &Project, folder: &Path) -> Vec<f32> {
+    let mut store = AssetStore::new(folder.to_path_buf(), DEFAULT_BUDGET_BYTES);
+    prepare_assets(project, &mut store, RATE).unwrap();
+    let registry = ModuleRegistry::builtin();
+    let compiled = compile_with_project_fades(project, &store, &registry, RATE).unwrap();
+    let mut out = Vec::new();
+    render_blocks(
+        EngineConfig::new(RATE),
+        compiled.plan,
+        0,
+        u64::from(RATE),
+        512,
+        |chunk| -> Result<(), Infallible> {
+            out.extend_from_slice(chunk);
+            Ok(())
+        },
+    )
+    .unwrap();
+    out
+}
+
+fn fingerprint(dir: &TempDir, label: &str, samples: &[f32]) -> String {
+    let path = dir.0.join(format!("{label}.f32"));
+    let bytes: Vec<u8> = samples
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect();
+    fs::write(&path, bytes).unwrap();
+    hash_file(&path).unwrap()
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}
+
+fn set_gain(ctrl: &mut V2Controller, track: TrackId, gain: f32) {
+    let applied = ctrl.studio_mut().commit(Command::SetTrackMix {
+        id: track,
+        mix: TrackMix {
+            gain,
+            ..TrackMix::default()
+        },
+    });
+    assert!(applied.changed);
+}
+
+#[test]
+fn a_recovered_project_renders_what_the_checkpoint_held_and_undo_stops_at_the_recovery() {
+    let dir = TempDir::new("render");
+    let folder = dir.0.join("reference");
+    let studio = Studio::create_reference(folder.clone(), Services::headless()).unwrap();
+    let mut ctrl = V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
+    ctrl.set_settings_runtime(runtime(true, true));
+    let track = ctrl
+        .studio()
+        .project()
+        .tracks()
+        .iter()
+        .find(|track| track.name.contains("Kick"))
+        .unwrap()
+        .id;
+    let saved = render(ctrl.studio().project(), &folder);
+
+    set_gain(&mut ctrl, track, 0.25);
+    let edited_revision = ctrl.studio().revision();
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, &folder).is_some_and(|revision| revision >= edited_revision)
+    }));
+    let at_checkpoint = render(ctrl.studio().project(), &folder);
+    assert!(
+        max_abs_diff(&saved, &at_checkpoint) > 1e-4,
+        "the edit must be audible"
+    );
+    drop(ctrl);
+
+    let mut after_crash = controller(&folder, false);
+    after_crash.recover_session_from_journal(&folder).unwrap();
+    let recovered = render(after_crash.studio().project(), &folder);
+    assert_eq!(max_abs_diff(&at_checkpoint, &recovered), 0.0);
+    assert_eq!(
+        fingerprint(&dir, "checkpoint", &at_checkpoint),
+        fingerprint(&dir, "recovered", &recovered)
+    );
+
+    after_crash.dispatch_actions(&[V2Action::Undo]);
+    let undone_at_the_recovery_point = render(after_crash.studio().project(), &folder);
+    assert_eq!(max_abs_diff(&recovered, &undone_at_the_recovery_point), 0.0);
+
+    set_gain(&mut after_crash, track, 1.0);
+    let edited = render(after_crash.studio().project(), &folder);
+    assert!(max_abs_diff(&recovered, &edited) > 1e-4);
+    after_crash.dispatch_actions(&[V2Action::Undo]);
+    let back = render(after_crash.studio().project(), &folder);
+    assert_eq!(max_abs_diff(&recovered, &back), 0.0);
+    assert_eq!(
+        fingerprint(&dir, "recovered-again", &recovered),
+        fingerprint(&dir, "undone", &back)
+    );
+}
+
+fn busy_controller(folder: &Path) -> V2Controller {
+    let mut ctrl = controller(folder, false);
+    for index in 0..64u64 {
+        add_track(&mut ctrl, &format!("Track {index}"));
+        let track = ctrl.studio().project().tracks()[index as usize].id;
+        let clip = ClipId(ctrl.studio().project().next_id());
+        let added = ctrl.studio_mut().commit(Command::AddNoteClip {
+            track,
+            start: Tick::ZERO,
+            length: Tick(PPQ * 4),
+        });
+        assert!(added.changed);
+        let notes = (0..16u8)
+            .map(|step| NewNote {
+                start: Tick(i64::from(step) * PPQ / 4),
+                length: Tick(PPQ / 8),
+                key: 48 + step,
+                velocity: 90,
+            })
+            .collect();
+        let added = ctrl.studio_mut().commit(Command::AddNotes { clip, notes });
+        assert!(added.changed);
+    }
+    ctrl
+}
+
+fn timed_poll(ctrl: &mut V2Controller, now_s: f64) -> Duration {
+    let start = Instant::now();
+    ctrl.poll_and_sync(now_s);
+    start.elapsed()
+}
+
+#[test]
+fn a_checkpoint_costs_the_ui_thread_less_than_a_frame() {
+    let dir = TempDir::new("cost");
+    let folder = project_folder(&dir, "song");
+    let mut ctrl = busy_controller(&folder);
+    let mut quiet = Duration::MAX;
+    for round in 0..12 {
+        add_track(&mut ctrl, &format!("Edit {round}"));
+        quiet = quiet.min(timed_poll(&mut ctrl, f64::from(round)));
+    }
+
+    ctrl.set_settings_runtime(runtime(true, true));
+    let mut busy = Duration::MAX;
+    let mut now = 1_000.0;
+    for round in 0..12 {
+        add_track(&mut ctrl, &format!("Checkpointed {round}"));
+        now += 61.0;
+        busy = busy.min(timed_poll(&mut ctrl, now));
+        let revision = ctrl.studio().revision();
+        assert!(
+            pump_until(&mut ctrl, now, |ctrl| {
+                checkpoint_revision(ctrl, &folder).is_some_and(|written| written >= revision)
+            }),
+            "round {round} never produced a checkpoint"
+        );
+    }
+    let mut idle = Duration::MAX;
+    for round in 0..12 {
+        idle = idle.min(timed_poll(&mut ctrl, now + 1.0 + f64::from(round)));
+    }
+    let project = ctrl.studio().project().snapshot();
+    let started = Instant::now();
+    let info =
+        Studio::write_recovery_checkpoint_to(&folder, &project, ctrl.studio().revision()).unwrap();
+    let written = started.elapsed();
+    let extra = busy.saturating_sub(quiet);
+    println!(
+        "quiet poll {quiet:?}, idle poll with autosave on {idle:?}, due poll {busy:?}, extra {extra:?}, checkpoint {} bytes written in {written:?}",
+        info.checkpoint_bytes
+    );
+    assert!(
+        extra < Duration::from_micros(8_300),
+        "the checkpoint decision and snapshot cost {extra:?} on the UI thread"
+    );
+}
+
+struct Gate {
+    open: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: Mutex::new(true),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn shut(&self) {
+        *self.open.lock().unwrap() = false;
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
+
+    fn pass(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.changed.wait(open).unwrap();
+        }
+    }
+}
+
+fn gated_controller(folder: &Path, gate: &Arc<Gate>) -> V2Controller {
+    let mut services = Services::headless();
+    let hook = Arc::clone(gate);
+    services.wake = Arc::new(move || hook.pass());
+    let studio = Studio::open_folder(folder, services).unwrap();
+    let mut ctrl = V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
+    ctrl.set_settings_runtime(runtime(true, true));
+    ctrl
+}
+
+struct OpenOnDrop(Arc<Gate>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+#[test]
+fn closing_while_a_checkpoint_is_queued_still_ends_clean() {
+    let dir = TempDir::new("close-queued");
+    let folder = project_folder(&dir, "song");
+    let gate = Gate::new();
+    let mut ctrl = gated_controller(&folder, &gate);
+    let _reopen = OpenOnDrop(Arc::clone(&gate));
+    pump_for(&mut ctrl, 0.0, SETTLE);
+
+    gate.shut();
+    add_track(&mut ctrl, "Pad");
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, &folder).is_some()
+    }));
+
+    add_track(&mut ctrl, "Last edit");
+    ctrl.poll_and_sync(61.0);
+
+    let release = {
+        let gate = Arc::clone(&gate);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            gate.open();
+        })
+    };
+    ctrl.dispatch_actions(&[V2Action::CloseWindow]);
+    ctrl.poll_and_sync(62.0);
+    release.join().unwrap();
+
+    assert!(ctrl.should_close());
+    pump_for(&mut ctrl, 63.0, SETTLE);
+    assert_eq!(ctrl.probe_crash_recovery(&folder), RecoveryProbe::Clean);
+}
+
+#[test]
+fn a_checkpoint_never_replaces_the_journal_that_is_being_offered() {
+    let dir = TempDir::new("offered-journal");
+    let crashed = folder_with_dirty_journal(&dir, "crashed");
+    let mut ctrl = controller(&crashed, true);
+    add_track(&mut ctrl, "Fresh edit");
+
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        ctrl.vm().crash_recovery.open
+    }));
+    pump_for(&mut ctrl, 61.0, SETTLE);
+    pump_for(&mut ctrl, 200.0, SETTLE);
+
+    assert_eq!(checkpoint_revision(&ctrl, &crashed), Some(7));
+}
+
+#[test]
+fn autosave_resumes_once_the_prompt_is_answered() {
+    let dir = TempDir::new("resume");
+    let (mut app, crashed) = open_crashed(&dir);
+    let mut now = 1.0;
+    click(&mut app, ID_RECOVERY_DISCARD, &mut now);
+    assert_eq!(Studio::probe_recovery(&crashed), RecoveryProbe::None);
+
+    let applied = app.studio_mut().commit(Command::AddTrack {
+        name: "After discard".to_owned(),
+    });
+    assert!(applied.changed);
+    assert!(
+        app_until(&mut app, |_| {
+            matches!(
+                Studio::probe_recovery(&crashed),
+                RecoveryProbe::Available(_)
+            )
+        }),
+        "autosave stayed off after the prompt was answered"
+    );
+}
+
+#[test]
+fn the_startup_toggle_silences_the_prompt() {
+    let dir = TempDir::new("toggle");
+    let crashed = folder_with_dirty_journal(&dir, "crashed");
+    let studio = Studio::open_folder(&crashed, Services::headless()).unwrap();
+    let mut ctrl = V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
+    ctrl.set_settings_runtime(runtime(true, false));
+
+    pump_for(&mut ctrl, 0.0, SETTLE);
+    pump_for(&mut ctrl, 61.0, SETTLE);
+
+    assert!(!ctrl.vm().crash_recovery.open);
+    assert!(matches!(
+        ctrl.probe_crash_recovery(&crashed),
+        RecoveryProbe::Available(_)
+    ));
+}

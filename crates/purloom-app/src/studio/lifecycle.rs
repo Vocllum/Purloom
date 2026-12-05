@@ -85,8 +85,12 @@ impl PartialEq for Opened {
             folder,
             project,
             statuses,
+            recovery,
         } = self;
-        *folder == other.folder && *project == other.project && *statuses == other.statuses
+        *folder == other.folder
+            && *project == other.project
+            && *statuses == other.statuses
+            && *recovery == other.recovery
     }
 }
 
@@ -348,7 +352,10 @@ impl Lifecycle {
                     folder,
                 }]
             }
-            Done::SuiteSaved { .. } | Done::SuiteLoaded { .. } => Vec::new(),
+            Done::SuiteSaved { .. }
+            | Done::SuiteLoaded { .. }
+            | Done::Checkpointed { .. }
+            | Done::Probed { .. } => Vec::new(),
         }
     }
 

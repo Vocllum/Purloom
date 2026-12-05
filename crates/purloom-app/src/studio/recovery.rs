@@ -1,74 +1,22 @@
 use std::fmt;
-use std::fs;
-use std::io::{self, ErrorKind, Write};
-use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use purloom_audio_io::{
-    atomic_write_bytes, atomic_write_stream_with, hash_regular_file_bounded,
-    is_regular_non_symlink, NoopWriteHook,
+use purloom_core::Project;
+
+use super::exec::Flight;
+use super::{Input, NoticeKind, Studio, StudioEvent, NO_PROJECT};
+use crate::lifecycle::recovery::{self as journal, JournalError};
+use crate::lifecycle::{Generation, Job};
+
+pub use crate::lifecycle::recovery::{
+    recovery_dir_for, resolve_project_dir, RecoveredProject, RecoveryProbe, RecoverySnapshotInfo,
+    RecoveryState, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE,
 };
-use purloom_core::{
-    open_project, save_to_string, validate_project, Project, MAX_PROJECT_FILE_BYTES,
-};
-use serde::{Deserialize, Serialize};
 
-use super::{Studio, NO_PROJECT};
-
-pub const RECOVERY_DIR_NAME: &str = ".purloom-recovery";
-pub const RECOVERY_JOURNAL_FILE: &str = "journal.json";
-const JOURNAL_FORMAT: &str = "purloom-recovery-journal";
-const JOURNAL_VERSION: u32 = 1;
-const MAX_JOURNAL_BYTES: u64 = 1024 * 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecoveryState {
-    Dirty,
-    CleanShutdown,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct RecoveryJournalManifest {
-    format: String,
-    version: u32,
-    project_identity: String,
-    state: RecoveryState,
-    revision: u64,
-    timestamp_ms: u64,
-    checkpoint_file: Option<String>,
-    checkpoint_blake3: Option<String>,
-    checkpoint_bytes: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecoverySnapshotInfo {
-    pub project_identity: String,
-    pub revision: u64,
-    pub timestamp_ms: u64,
-    pub checkpoint_file: String,
-    pub checkpoint_blake3: String,
-    pub checkpoint_bytes: u64,
-    pub journal_path: PathBuf,
-    pub checkpoint_path: PathBuf,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RecoveryProbe {
-    None,
-    Clean,
-    Available(RecoverySnapshotInfo),
-    Corrupted {
-        reason: String,
-        journal_path: PathBuf,
-    },
-}
-
-#[derive(Debug)]
-pub struct RecoveredProject {
-    pub project: Project,
-    pub info: RecoverySnapshotInfo,
-}
+const CHECKPOINT_SETTLE_LIMIT: Duration = Duration::from_secs(3);
 
 #[derive(Debug)]
 pub enum RecoveryError {
@@ -103,200 +51,44 @@ impl From<purloom_core::Error> for RecoveryError {
     }
 }
 
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// Resolves either a project directory or a `.purloom` file path to the owning project directory.
-pub fn resolve_project_dir(project_path: &Path) -> PathBuf {
-    let is_purloom_file = project_path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("purloom"));
-    if is_purloom_file || project_path.is_file() {
-        project_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf()
-    } else {
-        project_path.to_path_buf()
-    }
-}
-
-pub fn recovery_dir_for(project_path: &Path) -> PathBuf {
-    resolve_project_dir(project_path).join(RECOVERY_DIR_NAME)
-}
-
-fn project_identity_for(project_dir: &Path) -> String {
-    project_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("project")
-        .to_owned()
-}
-
-fn ensure_regular_recovery_dir(dir: &Path) -> Result<(), RecoveryError> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(RecoveryError::Io {
-                    path: dir.to_path_buf(),
-                    source: io::Error::new(
-                        ErrorKind::InvalidInput,
-                        "recovery directory path is a symlink or non-directory",
-                    ),
-                });
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            fs::create_dir_all(dir).map_err(|source| RecoveryError::Io {
-                path: dir.to_path_buf(),
-                source,
-            })
-        }
-        Err(source) => Err(RecoveryError::Io {
-            path: dir.to_path_buf(),
-            source,
-        }),
-    }
-}
-
-fn is_safe_checkpoint_filename(name: &str) -> bool {
-    if name.is_empty() || name.len() > 128 {
-        return false;
-    }
-    let path = Path::new(name);
-    let mut components = path.components();
-    matches!(
-        (components.next(), components.next()),
-        (Some(Component::Normal(_)), None)
-    ) && name.starts_with("checkpoint-rev-")
-        && name.ends_with(".purloom")
-}
-
-fn cleanup_stale_checkpoints(dir: &Path, keep_file: Option<&str>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let is_checkpoint = name.starts_with("checkpoint-rev-") && name.ends_with(".purloom");
-        let is_orphan_tmp = name.ends_with(".s2tmp");
-        if (is_checkpoint && keep_file != Some(name.as_str())) || is_orphan_tmp {
-            let _ = fs::remove_file(entry.path());
+impl From<JournalError> for RecoveryError {
+    fn from(value: JournalError) -> Self {
+        match value {
+            JournalError::NotAvailable => Self::NotAvailable,
+            JournalError::Corrupted(reason) => Self::Corrupted(reason),
+            JournalError::Io { path, source } => Self::Io { path, source },
+            JournalError::Core(error) => Self::Core(error),
         }
     }
 }
 
-fn read_manifest(journal_path: &Path) -> Result<Option<RecoveryJournalManifest>, String> {
-    match fs::symlink_metadata(journal_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err("recovery journal is a symlink or non-regular file".to_owned());
-            }
-            if meta.len() > MAX_JOURNAL_BYTES {
-                return Err(format!(
-                    "recovery journal exceeds {} bytes",
-                    MAX_JOURNAL_BYTES
-                ));
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("cannot stat recovery journal: {err}")),
-    }
-
-    let raw =
-        fs::read(journal_path).map_err(|err| format!("cannot read recovery journal: {err}"))?;
-    let manifest: RecoveryJournalManifest = serde_json::from_slice(&raw)
-        .map_err(|err| format!("malformed recovery journal JSON: {err}"))?;
-    if manifest.format != JOURNAL_FORMAT {
-        return Err(format!(
-            "unexpected recovery journal format '{}'",
-            manifest.format
-        ));
-    }
-    if manifest.version != JOURNAL_VERSION {
-        return Err(format!(
-            "unsupported recovery journal version {}",
-            manifest.version
-        ));
-    }
-    Ok(Some(manifest))
+#[derive(Debug, Default)]
+pub(super) struct Checkpointing {
+    generation: Generation,
+    in_flight: bool,
+    probing: bool,
+    attempted_s: Option<f64>,
+    written_revision: Option<u64>,
 }
 
-fn verify_and_load_checkpoint(
-    recovery_dir: &Path,
-    journal_path: &Path,
-    manifest: &RecoveryJournalManifest,
-) -> Result<(Project, RecoverySnapshotInfo), String> {
-    let checkpoint_file = manifest
-        .checkpoint_file
-        .as_deref()
-        .ok_or_else(|| "dirty recovery journal missing checkpoint_file".to_owned())?;
-    if !is_safe_checkpoint_filename(checkpoint_file) {
-        return Err(format!("unsafe checkpoint filename '{checkpoint_file}'"));
-    }
-    let expected_blake3 = manifest
-        .checkpoint_blake3
-        .as_deref()
-        .ok_or_else(|| "dirty recovery journal missing checkpoint_blake3".to_owned())?;
-    let expected_bytes = manifest
-        .checkpoint_bytes
-        .ok_or_else(|| "dirty recovery journal missing checkpoint_bytes".to_owned())?;
-
-    let checkpoint_path = recovery_dir.join(checkpoint_file);
-    match is_regular_non_symlink(&checkpoint_path) {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(format!(
-                "recovery checkpoint '{}' is missing or non-regular",
-                checkpoint_file
-            ));
+impl Checkpointing {
+    fn for_generation(&mut self, generation: Generation) -> &mut Self {
+        if self.generation != generation {
+            *self = Self {
+                generation,
+                ..Self::default()
+            };
         }
-        Err(err) => return Err(format!("cannot stat recovery checkpoint: {err}")),
+        self
     }
 
-    let (actual_bytes, actual_blake3) =
-        hash_regular_file_bounded(&checkpoint_path, MAX_PROJECT_FILE_BYTES)
-            .map_err(|err| format!("cannot hash recovery checkpoint: {err}"))?;
-    if actual_bytes != expected_bytes {
-        return Err(format!(
-            "recovery checkpoint truncated/size mismatch: expected {expected_bytes} bytes, got {actual_bytes}"
-        ));
+    fn due(&self, now_s: f64, interval_s: f64) -> bool {
+        self.attempted_s
+            .is_none_or(|prev| now_s < prev || now_s - prev >= interval_s)
     }
-    if !actual_blake3.eq_ignore_ascii_case(expected_blake3) {
-        return Err(format!(
-            "recovery checkpoint BLAKE3 mismatch: expected {expected_blake3}, got {actual_blake3}"
-        ));
-    }
-
-    let opened = open_project(&checkpoint_path)
-        .map_err(|err| format!("recovery checkpoint failed project load: {err}"))?;
-    validate_project(&opened.project)
-        .map_err(|err| format!("recovery checkpoint failed project validation: {err}"))?;
-
-    let info = RecoverySnapshotInfo {
-        project_identity: manifest.project_identity.clone(),
-        revision: manifest.revision,
-        timestamp_ms: manifest.timestamp_ms,
-        checkpoint_file: checkpoint_file.to_owned(),
-        checkpoint_blake3: actual_blake3,
-        checkpoint_bytes: actual_bytes,
-        journal_path: journal_path.to_path_buf(),
-        checkpoint_path,
-    };
-    Ok((opened.project, info))
 }
 
 impl Studio {
-    /// Writes an atomic S2 crash-recovery checkpoint for the currently open project under
-    /// `<project_dir>/.purloom-recovery/`.
     pub fn write_recovery_checkpoint(&self) -> Result<RecoverySnapshotInfo, RecoveryError> {
         if !self.is_open() {
             return Err(RecoveryError::NoProject);
@@ -307,195 +99,288 @@ impl Studio {
         Self::write_recovery_checkpoint_to(folder, &self.project, self.revision)
     }
 
-    /// Writes an atomic S2 crash-recovery checkpoint for `project` at `revision` under
-    /// `<project_dir>/.purloom-recovery/` using `StagedTemp` + `sync_all` + atomic rename.
     pub fn write_recovery_checkpoint_to(
         project_path: &Path,
         project: &Project,
         revision: u64,
     ) -> Result<RecoverySnapshotInfo, RecoveryError> {
-        let project_dir = resolve_project_dir(project_path);
-        let recovery_dir = project_dir.join(RECOVERY_DIR_NAME);
-        ensure_regular_recovery_dir(&recovery_dir)?;
-
-        let serialized = save_to_string(project);
-        let checkpoint_bytes = serialized.len() as u64;
-        let checkpoint_file = format!("checkpoint-rev-{revision}.purloom");
-        let checkpoint_path = recovery_dir.join(&checkpoint_file);
-
-        // Phase 1: durably stage, hash, fsync, and rename the checkpoint snapshot first.
-        let mut hook = NoopWriteHook;
-        let checkpoint_blake3 = atomic_write_stream_with(
-            &checkpoint_path,
-            |writer: &mut dyn Write| writer.write_all(serialized.as_bytes()),
-            &mut hook,
-        )
-        .map_err(|source| RecoveryError::Io {
-            path: checkpoint_path.clone(),
-            source,
-        })?;
-
-        // Phase 2: atomically publish the dirty manifest pointing to the committed checkpoint.
-        let project_identity = project_identity_for(&project_dir);
-        let timestamp_ms = now_epoch_ms();
-        let manifest = RecoveryJournalManifest {
-            format: JOURNAL_FORMAT.to_owned(),
-            version: JOURNAL_VERSION,
-            project_identity: project_identity.clone(),
-            state: RecoveryState::Dirty,
-            revision,
-            timestamp_ms,
-            checkpoint_file: Some(checkpoint_file.clone()),
-            checkpoint_blake3: Some(checkpoint_blake3.clone()),
-            checkpoint_bytes: Some(checkpoint_bytes),
-        };
-        let manifest_bytes =
-            serde_json::to_vec_pretty(&manifest).map_err(|err| RecoveryError::Io {
-                path: recovery_dir.join(RECOVERY_JOURNAL_FILE),
-                source: io::Error::other(err),
-            })?;
-        let journal_path = recovery_dir.join(RECOVERY_JOURNAL_FILE);
-        atomic_write_bytes(&journal_path, &manifest_bytes).map_err(|source| RecoveryError::Io {
-            path: journal_path.clone(),
-            source,
-        })?;
-
-        // Phase 3: prune older superseded checkpoints now that journal.json is durable.
-        cleanup_stale_checkpoints(&recovery_dir, Some(&checkpoint_file));
-
-        Ok(RecoverySnapshotInfo {
-            project_identity,
-            revision,
-            timestamp_ms,
-            checkpoint_file,
-            checkpoint_blake3,
-            checkpoint_bytes,
-            journal_path,
-            checkpoint_path,
-        })
+        Ok(journal::write_checkpoint(project_path, project, revision)?)
     }
 
-    /// Marks the active project's recovery journal as cleanly shut down.
-    pub fn mark_recovery_clean_shutdown(&self) -> Result<(), RecoveryError> {
-        if !self.is_open() {
-            return Err(RecoveryError::NoProject);
-        }
-        let Some(folder) = self.folder.as_deref() else {
+    pub fn mark_recovery_clean_shutdown(&mut self) -> Result<(), RecoveryError> {
+        let Some(folder) = self.folder.clone() else {
             return Err(RecoveryError::NoFolder);
         };
-        Self::mark_recovery_clean_shutdown_at(folder, self.revision)
+        self.settle_checkpoint();
+        Self::mark_recovery_clean_shutdown_at(&folder, self.revision)
     }
 
-    /// Atomically transitions `<project_dir>/.purloom-recovery/journal.json` to `clean_shutdown`.
     pub fn mark_recovery_clean_shutdown_at(
         project_path: &Path,
         revision: u64,
     ) -> Result<(), RecoveryError> {
-        let project_dir = resolve_project_dir(project_path);
-        let recovery_dir = project_dir.join(RECOVERY_DIR_NAME);
-        if !recovery_dir.exists() {
-            return Ok(());
-        }
-        ensure_regular_recovery_dir(&recovery_dir)?;
-        let journal_path = recovery_dir.join(RECOVERY_JOURNAL_FILE);
-        let manifest = RecoveryJournalManifest {
-            format: JOURNAL_FORMAT.to_owned(),
-            version: JOURNAL_VERSION,
-            project_identity: project_identity_for(&project_dir),
-            state: RecoveryState::CleanShutdown,
-            revision,
-            timestamp_ms: now_epoch_ms(),
-            checkpoint_file: None,
-            checkpoint_blake3: None,
-            checkpoint_bytes: None,
-        };
-        let bytes = serde_json::to_vec_pretty(&manifest).map_err(|err| RecoveryError::Io {
-            path: journal_path.clone(),
-            source: io::Error::other(err),
-        })?;
-        atomic_write_bytes(&journal_path, &bytes).map_err(|source| RecoveryError::Io {
-            path: journal_path,
-            source,
-        })?;
-        cleanup_stale_checkpoints(&recovery_dir, None);
-        Ok(())
+        Ok(journal::mark_clean_shutdown(project_path, revision)?)
     }
 
-    /// Probes `<project_dir>/.purloom-recovery/` for an uncleaned crash-recovery checkpoint,
-    /// validating manifest syntax, file size, BLAKE3 integrity, and project invariants without
-    /// modifying the project's `.purloom` file.
     pub fn probe_recovery(project_path: &Path) -> RecoveryProbe {
-        let recovery_dir = recovery_dir_for(project_path);
-        let journal_path = recovery_dir.join(RECOVERY_JOURNAL_FILE);
-        let manifest = match read_manifest(&journal_path) {
-            Ok(Some(manifest)) => manifest,
-            Ok(None) => return RecoveryProbe::None,
-            Err(reason) => {
-                return RecoveryProbe::Corrupted {
-                    reason,
-                    journal_path,
-                };
-            }
-        };
-
-        if manifest.state == RecoveryState::CleanShutdown {
-            return RecoveryProbe::Clean;
-        }
-
-        match verify_and_load_checkpoint(&recovery_dir, &journal_path, &manifest) {
-            Ok((_project, info)) => RecoveryProbe::Available(info),
-            Err(reason) => RecoveryProbe::Corrupted {
-                reason,
-                journal_path,
-            },
-        }
+        journal::probe(project_path)
     }
 
-    /// Atomically loads and validates the dirty crash-recovery snapshot without modifying
-    /// the last good `.purloom` file on disk. Refuses truncated or corrupt journals cleanly.
     pub fn recover_from_journal(project_path: &Path) -> Result<RecoveredProject, RecoveryError> {
-        let recovery_dir = recovery_dir_for(project_path);
-        let journal_path = recovery_dir.join(RECOVERY_JOURNAL_FILE);
-        let manifest = match read_manifest(&journal_path) {
-            Ok(Some(manifest)) => manifest,
-            Ok(None) => return Err(RecoveryError::NotAvailable),
-            Err(reason) => return Err(RecoveryError::Corrupted(reason)),
-        };
-
-        if manifest.state == RecoveryState::CleanShutdown {
-            return Err(RecoveryError::NotAvailable);
-        }
-
-        let (project, info) = verify_and_load_checkpoint(&recovery_dir, &journal_path, &manifest)
-            .map_err(RecoveryError::Corrupted)?;
-        Ok(RecoveredProject { project, info })
+        Ok(journal::recover(project_path)?)
     }
 
-    /// Removes the crash-recovery journal and checkpoints cleanly (e.g. after a clean save or
-    /// user discard).
     pub fn clear_recovery(project_path: &Path) -> Result<(), RecoveryError> {
-        let recovery_dir = recovery_dir_for(project_path);
-        match fs::symlink_metadata(&recovery_dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(RecoveryError::Io {
-                        path: recovery_dir,
-                        source: io::Error::new(
-                            ErrorKind::InvalidInput,
-                            "recovery path is a symlink or non-directory",
-                        ),
-                    });
-                }
-                fs::remove_dir_all(&recovery_dir).map_err(|source| RecoveryError::Io {
-                    path: recovery_dir,
-                    source,
-                })
+        Ok(journal::clear(project_path)?)
+    }
+
+    pub(crate) fn mark_unsaved(&mut self) {
+        self.file_ahead = Some(self.lifecycle.generation());
+    }
+
+    fn settle_checkpoint(&mut self) {
+        let deadline = Instant::now() + CHECKPOINT_SETTLE_LIMIT;
+        while self.checkpoint_state().in_flight && Instant::now() < deadline {
+            self.drain_worker();
+            if self.checkpoint_state().in_flight {
+                thread::sleep(Duration::from_millis(1));
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(RecoveryError::Io {
-                path: recovery_dir,
-                source,
+        }
+    }
+
+    fn checkpoint_state(&mut self) -> &mut Checkpointing {
+        let generation = self.lifecycle.generation();
+        self.checkpoint.for_generation(generation)
+    }
+
+    fn checkpoint_wanted(&mut self) -> bool {
+        let needed = self.is_open()
+            && self.is_dirty()
+            && self.folder.is_some()
+            && !self.exec.exit
+            && !self.exec.replacing_or_saving();
+        let revision = self.revision;
+        let state = self.checkpoint_state();
+        needed && !state.in_flight && !state.probing && state.written_revision != Some(revision)
+    }
+
+    pub fn checkpoint_if_due(&mut self, now_s: f64, interval_s: f64) -> bool {
+        if !self.checkpoint_wanted() || !self.checkpoint_state().due(now_s, interval_s) {
+            return false;
+        }
+        let generation = self.lifecycle.generation();
+        let revision = self.revision;
+        let state = self.checkpoint_state();
+        state.in_flight = true;
+        state.attempted_s = Some(now_s);
+        let job = Job::Checkpoint {
+            generation,
+            revision,
+            snapshot: self.project.snapshot(),
+            folder: self.folder.clone().unwrap_or_default(),
+        };
+        let landed = self.exec.dispatch(
+            job,
+            Flight::Checkpoint {
+                generation,
+                revision,
+            },
+        );
+        for input in landed {
+            self.feed(input);
+        }
+        true
+    }
+
+    pub fn checkpoint_wake_at(&mut self, interval_s: f64) -> Option<f64> {
+        if !self.checkpoint_wanted() {
+            return None;
+        }
+        self.checkpoint_state()
+            .attempted_s
+            .map(|attempted| attempted + interval_s)
+    }
+
+    pub(super) fn checkpoint_finished(
+        &mut self,
+        generation: Generation,
+        revision: u64,
+        result: Result<RecoverySnapshotInfo, String>,
+    ) {
+        if generation != self.lifecycle.generation() {
+            return;
+        }
+        let state = self.checkpoint_state();
+        state.in_flight = false;
+        match result {
+            Ok(_) => state.written_revision = Some(revision),
+            Err(text) => self.events.push(StudioEvent::Notice {
+                kind: NoticeKind::Error,
+                text: format!("Auto-save recovery checkpoint failed: {text}"),
             }),
         }
+    }
+
+    pub fn request_recovery_probe(&mut self) {
+        for input in self.begin_recovery_probe() {
+            self.feed(input);
+        }
+    }
+
+    pub(super) fn begin_recovery_probe(&mut self) -> Vec<Input> {
+        let Some(folder) = self.folder.clone() else {
+            return Vec::new();
+        };
+        let generation = self.lifecycle.generation();
+        self.checkpoint_state().probing = true;
+        self.exec.dispatch(
+            Job::Probe { generation, folder },
+            Flight::Probe { generation },
+        )
+    }
+
+    pub(super) fn recovery_probed(&mut self, generation: Generation, probe: RecoveryProbe) {
+        if generation != self.lifecycle.generation() {
+            return;
+        }
+        self.checkpoint_state().probing = false;
+        self.offer_recovery(probe);
+    }
+
+    pub(super) fn offer_recovery(&mut self, probe: RecoveryProbe) {
+        match probe {
+            RecoveryProbe::Available(info) => {
+                let folder = self.folder.clone().unwrap_or_default();
+                self.events
+                    .push(StudioEvent::RecoveryOffered { folder, info });
+            }
+            RecoveryProbe::Corrupted { reason, .. } => self.warn(format!(
+                "The crash-recovery checkpoint of this project cannot be used: {reason}"
+            )),
+            RecoveryProbe::Clean | RecoveryProbe::None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::lifecycle::{Done, Opened};
+    use crate::studio::{Replacement, Services};
+
+    fn studio() -> Studio {
+        Studio::from_project(
+            Project::new(),
+            BTreeMap::new(),
+            PathBuf::from("song"),
+            Services::headless(),
+        )
+    }
+
+    fn info() -> RecoverySnapshotInfo {
+        RecoverySnapshotInfo {
+            project_identity: "song".to_owned(),
+            revision: 3,
+            timestamp_ms: 1,
+            checkpoint_file: "checkpoint-rev-3.purloom".to_owned(),
+            checkpoint_blake3: String::new(),
+            checkpoint_bytes: 0,
+            journal_path: PathBuf::new(),
+            checkpoint_path: PathBuf::new(),
+        }
+    }
+
+    fn opened(recovery: RecoveryProbe) -> Replacement {
+        Replacement::Opened(Opened {
+            folder: PathBuf::from("other"),
+            project: Project::new(),
+            statuses: Vec::new(),
+            recovery,
+        })
+    }
+
+    #[test]
+    fn an_open_that_finds_a_dirty_journal_offers_it_together_with_the_project() {
+        let mut studio = studio();
+        studio.replace(opened(RecoveryProbe::Available(info())));
+        assert!(matches!(
+            studio.take_events().as_slice(),
+            [StudioEvent::Opened { .. }, StudioEvent::RecoveryOffered { folder, .. }]
+                if folder == Path::new("other")
+        ));
+    }
+
+    #[test]
+    fn an_open_without_a_usable_journal_offers_nothing() {
+        let mut studio = studio();
+        studio.replace(opened(RecoveryProbe::None));
+        studio.replace(opened(RecoveryProbe::Clean));
+        assert!(studio
+            .take_events()
+            .iter()
+            .all(|event| matches!(event, StudioEvent::Opened { .. })));
+    }
+
+    #[test]
+    fn a_probe_answer_for_a_replaced_project_is_dropped() {
+        let mut studio = studio();
+        let stale = Generation(studio.generation().0 + 1);
+        studio.feed(Input::Done(Done::Probed {
+            generation: stale,
+            probe: RecoveryProbe::Available(info()),
+        }));
+        assert!(studio.take_events().is_empty());
+
+        let current = studio.generation();
+        studio.feed(Input::Done(Done::Probed {
+            generation: current,
+            probe: RecoveryProbe::Available(info()),
+        }));
+        assert!(matches!(
+            studio.take_events().as_slice(),
+            [StudioEvent::RecoveryOffered { .. }]
+        ));
+    }
+
+    #[test]
+    fn a_checkpoint_answer_for_a_replaced_project_is_dropped() {
+        let mut studio = studio();
+        let stale = Generation(studio.generation().0 + 1);
+        studio.feed(Input::Done(Done::Checkpointed {
+            generation: stale,
+            revision: 1,
+            result: Err("disk full".to_owned()),
+        }));
+        assert!(studio.take_events().is_empty());
+
+        let current = studio.generation();
+        studio.feed(Input::Done(Done::Checkpointed {
+            generation: current,
+            revision: 1,
+            result: Err("disk full".to_owned()),
+        }));
+        assert!(matches!(
+            studio.take_events().as_slice(),
+            [StudioEvent::Notice { kind: NoticeKind::Error, text }] if text.contains("disk full")
+        ));
+    }
+
+    #[test]
+    fn a_damaged_checkpoint_is_reported_and_not_offered() {
+        let mut studio = studio();
+        let current = studio.generation();
+        studio.feed(Input::Done(Done::Probed {
+            generation: current,
+            probe: RecoveryProbe::Corrupted {
+                reason: "BLAKE3 mismatch".to_owned(),
+                journal_path: PathBuf::new(),
+            },
+        }));
+        assert!(matches!(
+            studio.take_events().as_slice(),
+            [StudioEvent::Notice { kind: NoticeKind::Warning, text }] if text.contains("BLAKE3 mismatch")
+        ));
     }
 }
