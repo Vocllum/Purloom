@@ -261,16 +261,7 @@ fn export_cli_command(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn 
         Ok(parsed) => parsed,
         Err(message) => {
             let _ = writeln!(stderr, "{message}\n{USAGE}");
-            let _ = write_json_line(
-                stdout,
-                &json!({
-                    "status": "error",
-                    "kind": "usage",
-                    "exit_code": 2,
-                    "error": message,
-                }),
-            );
-            return 2;
+            return write_export_json_error(stdout, "usage", 2, &message);
         }
     };
 
@@ -279,16 +270,7 @@ fn export_cli_command(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn 
         Err(error) => {
             let message = format!("cannot open {}: {error}", parsed.project.display());
             let _ = writeln!(stderr, "export failed: {message}");
-            let _ = write_json_line(
-                stdout,
-                &json!({
-                    "status": "error",
-                    "kind": "open",
-                    "exit_code": 1,
-                    "error": message,
-                }),
-            );
-            return 1;
+            return write_export_json_error(stdout, "open", 1, &message);
         }
     };
 
@@ -311,22 +293,13 @@ fn export_cli_command(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn 
     ) {
         Ok(job) => job,
         Err(message) => {
-            let code = if message.contains("choose another output") {
-                2
+            let (kind, exit_code) = if message.contains("choose another output") {
+                ("usage", 2)
             } else {
-                1
+                ("start", 1)
             };
             let _ = writeln!(stderr, "export failed: {message}");
-            let _ = write_json_line(
-                stdout,
-                &json!({
-                    "status": "error",
-                    "kind": if code == 2 { "usage" } else { "start" },
-                    "exit_code": code,
-                    "error": message,
-                }),
-            );
-            return code;
+            return write_export_json_error(stdout, kind, exit_code, &message);
         }
     };
 
@@ -349,6 +322,19 @@ fn export_cli_command(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn 
     if write_json_line(stdout, &payload) != 0 {
         return 1;
     }
+    exit_code
+}
+
+fn write_export_json_error(stdout: &mut dyn Write, kind: &str, exit_code: u8, message: &str) -> u8 {
+    let _ = write_json_line(
+        stdout,
+        &json!({
+            "status": "error",
+            "kind": kind,
+            "exit_code": exit_code,
+            "error": message,
+        }),
+    );
     exit_code
 }
 
