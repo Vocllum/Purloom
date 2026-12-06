@@ -7,7 +7,9 @@ trap 'rm -rf "$work"' EXIT
 
 stubs="$work/stubs"
 repo="$work/repo"
-mkdir -p "$stubs" "$repo" "$work/home"
+caller_config="$work/caller-config"
+mkdir -p "$stubs" "$repo" "$work/home" "$work/tmp" "$caller_config/purloom"
+printf '%s\n' 'caller settings' > "$work/sentinel"
 
 cat > "$stubs/cargo" << 'EOF'
 #!/usr/bin/env bash
@@ -23,6 +25,14 @@ if [ -n "${STUB_FAIL_VERB:-}" ] && [ "$verb" = "$STUB_FAIL_VERB" ]; then
   exit 101
 fi
 if [ "$verb" = test ]; then
+  if [ -n "${STUB_WRITE_CONFIG:-}" ]; then
+    bash -c '
+      config=${XDG_CONFIG_HOME:-$HOME/.config}
+      mkdir -p "$config/purloom" &&
+        printf "%s\n" "test settings" > "$config/purloom/preferences.json" &&
+        printf "%s\n" "$config" >> "$STUB_LOG.config"
+    ' || exit 1
+  fi
   echo "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s"
 fi
 if [ -n "${STUB_EDIT_FILE:-}" ]; then
@@ -97,7 +107,10 @@ run_gate() {
   runs=$((runs + 1))
   : > "$work/cargo.log"
   : > "$work/cargo.log.env"
-  out=$(cd "$repo" && env HOME="$work/home" PATH="$stubs:$PATH" STUB_LOG="$work/cargo.log" STUB_ALSA_SYSTEM=1 \
+  : > "$work/cargo.log.config"
+  cp "$work/sentinel" "$caller_config/purloom/preferences.json"
+  out=$(cd "$repo" && env HOME="$work/home" XDG_CONFIG_HOME="$caller_config" TMPDIR="$work/tmp" \
+    PATH="$stubs:$PATH" STUB_LOG="$work/cargo.log" STUB_ALSA_SYSTEM=1 \
     GATE_CACHE_DIR="$work/cache" GATE_LOG_DIR="$work/logs-$runs" GATE_LOCK_FILE="$work/lock" \
     GATE_MIN_FREE_GB=0 CARGO_TARGET_DIR="$work/target" "$@" 2>&1)
   code=$?
@@ -114,10 +127,27 @@ expect() {
   fi
 }
 
-run_gate "$gate"
+expect_isolated_config() {
+  local name="$1"
+  local -a paths
+  mapfile -t paths < "$work/cargo.log.config"
+  if [ "${#paths[@]}" -eq 2 ] && [[ "${paths[0]}" = /* ]] &&
+    [ "${paths[0]}" = "${paths[1]}" ] && [ ! -e "${paths[0]}" ] &&
+    cmp -s "$work/sentinel" "$caller_config/purloom/preferences.json" &&
+    [ ! -e "$work/home/.config/purloom/preferences.json" ]; then
+    printf 'ok   %s\n' "$name"
+  else
+    failures=$((failures + 1))
+    printf 'FAIL %s\n' "$name"
+  fi
+}
+
+run_gate env STUB_WRITE_CONFIG=1 "$gate"
 expect "a clean full run passes" 0 "GATE PASS head="
 expect "the verdict carries the tree hash" 0 "tree=$tree"
 expect "the test counts come from this run" 0 "workspace passed=3 failed=0 ignored=1 suites=1"
+expect_isolated_config "both test steps write through an isolated config path and the gate removes it on success"
+first_config=$(sort -u "$work/cargo.log.config")
 
 run_gate "$gate" --fast
 expect "--fast does not count as a pass" 3 "GATE FAST-PASS"
@@ -142,9 +172,14 @@ expect "a skip list in one argument is refused" 2 "unknown step"
 run_gate "$gate" --fast --skip fmt --skip clippy
 expect "an empty selection is refused" 2 "no step is selected"
 
-run_gate env STUB_FAIL_VERB=clippy "$gate"
+run_gate env STUB_FAIL_VERB=clippy STUB_WRITE_CONFIG=1 "$gate"
 expect "a failing step fails the gate" 1 "GATE FAIL"
 expect "the failing step is named" 1 "clippy *FAIL"
+expect_isolated_config "the gate removes the isolated config after a failed step"
+if [ "$(sort -u "$work/cargo.log.config")" = "$first_config" ]; then
+  failures=$((failures + 1))
+  echo "FAIL a later run reused the first run's config directory"
+fi
 
 run_gate env STUB_EDIT_FILE="$repo/a.rs" "$gate"
 expect "a change during the run fails the gate" 1 "state changed during the run"
@@ -191,6 +226,13 @@ fi
 
 run_gate env -u HOME "$gate"
 expect "a missing HOME is a precondition failure" 2 "HOME is not set"
+
+run_gate env TMPDIR="$work/missing-tmp" "$gate"
+expect "a missing config directory is a precondition failure" 2 "cannot create a config directory"
+if [ -s "$work/cargo.log" ]; then
+  failures=$((failures + 1))
+  echo "FAIL cargo ran without an isolated config directory"
+fi
 
 run_gate env GATE_MIN_FREE_GB=abc "$gate"
 expect "a malformed override is a precondition failure" 2 "must be whole numbers"
