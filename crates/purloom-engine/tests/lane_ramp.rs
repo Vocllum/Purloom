@@ -497,3 +497,60 @@ fn one_undo_restores_the_render_after_a_lane_and_after_a_parameter_edit() {
         "one undo of the parameter edit"
     );
 }
+
+#[test]
+fn a_seek_during_a_peq_ramp_uses_the_destination_gain() {
+    use std::sync::Arc;
+
+    use purloom_engine::{host_pair, DeviceFormat, ManualClock, PumpConfig};
+
+    let mut studio = Studio::new();
+    let tone: Vec<f32> = (0..FRAMES)
+        .map(|frame| (0.025 * (TAU * frame as f64 / 48.0).sin()) as f32)
+        .collect();
+    let asset = studio.float("tone.wav", &tone, 1, RATE);
+    let track = studio.track();
+    studio.clip(track, asset, 0, 0, FRAMES as i64);
+    let frequency = instrument_common::unit("purloom.peq", "freq", 1_000.0);
+    let q = instrument_common::unit("purloom.peq", "q", 0.707);
+    let peq = studio.device(
+        track,
+        "purloom.peq",
+        1,
+        true,
+        &[("freq", frequency), ("q", q)],
+    );
+    add_lane(
+        &mut studio,
+        param(peq, "gain_db"),
+        lane_points(&[(0, 0.0, true), (20, 0.25, true), (39, 1.0, true)]),
+    );
+    let (mut host, mut pump) = host_pair(
+        EngineConfig::new(RATE),
+        PumpConfig::new(DeviceFormat::F32, 2),
+        compile_common::build(&studio.project, &mut studio.store(BUDGET), RATE).plan,
+        Arc::new(ManualClock::new(0)),
+    )
+    .unwrap();
+    host.play().unwrap();
+    pump.render(&mut [0.0_f32; 490 * 2]);
+    host.seek(2_400).unwrap();
+    pump.render(&mut [0.0_f32; 480 * 2]);
+    assert_eq!(host.telemetry().position(), 2_400);
+
+    let mut resumed = [0.0_f32; 2_880 * 2];
+    pump.render(&mut resumed);
+    let steady = &resumed[1_920 * 2..];
+    let expected = (0.025 * linear_db(24.0)) / 2.0_f64.sqrt();
+    for channel in 0..2 {
+        let energy: f64 = steady
+            .chunks_exact(2)
+            .map(|frame| f64::from(frame[channel]).powi(2))
+            .sum();
+        let rms = (energy / (steady.len() / 2) as f64).sqrt();
+        assert!(
+            (rms / expected - 1.0).abs() < 0.005,
+            "channel {channel}: RMS {rms}, expected {expected}"
+        );
+    }
+}

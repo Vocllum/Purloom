@@ -92,9 +92,16 @@ impl Biquad {
         self.outputs = [0.0; 2];
     }
     pub fn process(&mut self, input: f32) -> f32 {
+        self.process_with_coefficients(input, self.coefficients)
+    }
+    pub(crate) fn process_with_coefficients(
+        &mut self,
+        input: f32,
+        coefficients: BiquadCoefficients,
+    ) -> f32 {
         let input = f64::from(finite(input, 0.0));
-        let [b0, b1, b2] = self.coefficients.numerator;
-        let [a1, a2] = self.coefficients.denominator;
+        let [b0, b1, b2] = coefficients.numerator;
+        let [a1, a2] = coefficients.denominator;
         let computed = b0 * input + b1 * self.inputs[0] + b2 * self.inputs[1]
             - a1 * self.outputs[0]
             - a2 * self.outputs[1];

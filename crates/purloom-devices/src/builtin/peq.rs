@@ -130,10 +130,8 @@ impl StereoEffect for Peq {
         let (from, to) = (end(|slope| slope.from), end(|slope| slope.to));
         for (index, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
             let section = from.lerp(to, ramp.fraction(index));
-            self.filters[0].set_coefficients(section);
-            self.filters[1].set_coefficients(section);
-            *l = self.filters[0].process(*l);
-            *r = self.filters[1].process(*r);
+            *l = self.filters[0].process_with_coefficients(*l, section);
+            *r = self.filters[1].process_with_coefficients(*r, section);
         }
     }
 

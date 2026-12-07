@@ -26,4 +26,12 @@ impl PeakingEq {
     pub fn process(&mut self, input: f32) -> f32 {
         self.section.process(input)
     }
+    /// Advances the filter history using coefficients for this sample only.
+    pub fn process_with_coefficients(
+        &mut self,
+        input: f32,
+        coefficients: BiquadCoefficients,
+    ) -> f32 {
+        self.section.process_with_coefficients(input, coefficients)
+    }
 }
