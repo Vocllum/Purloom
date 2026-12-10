@@ -668,8 +668,7 @@ impl StereoSlotBuffers {
         assert!(frames <= self.stride, "frames exceeds max_frames");
         let n = frames.min(dst_left.len()).min(dst_right.len());
         // SAFETY: `&self` guarantees no parallel wave write is active.
-        let left_all = unsafe { &*self.left.0.get() };
-        let right_all = unsafe { &*self.right.0.get() };
+        let (left_all, right_all) = unsafe { (&*self.left.0.get(), &*self.right.0.get()) };
         for &node in canonical_order {
             assert!(node < self.slots, "node index out of bounds");
             let base = node * self.stride;
@@ -692,8 +691,7 @@ impl StereoSlotBuffers {
         assert!(frames <= self.stride, "frames exceeds max_frames");
         let n = frames.min(out.len() / 2);
         // SAFETY: `&self` guarantees no parallel wave write is active.
-        let left_all = unsafe { &*self.left.0.get() };
-        let right_all = unsafe { &*self.right.0.get() };
+        let (left_all, right_all) = unsafe { (&*self.left.0.get(), &*self.right.0.get()) };
         for &node in canonical_order {
             assert!(node < self.slots, "node index out of bounds");
             let base = node * self.stride;
@@ -728,10 +726,10 @@ impl<T> DisjointSlicePtr<T> {
         }
     }
 
-    // SAFETY: caller must ensure `index < self.len` and no other thread accesses `index`.
     #[allow(clippy::mut_from_ref)]
     unsafe fn get_unchecked_mut(&self, index: usize) -> &mut T {
         debug_assert!(index < self.len);
+        // SAFETY: Caller guarantees `index < self.len` and exclusive access to this slot.
         unsafe { &mut *self.ptr.add(index) }
     }
 }
@@ -836,9 +834,13 @@ impl ParallelMixWorkspace {
                 });
 
             // SAFETY: wave barrier completed; no worker accesses scratch buffers now.
-            let pre_l_all = unsafe { &*self.pre_left.0.get() };
-            let pre_r_all = unsafe { &*self.pre_right.0.get() };
-            let stats_all = unsafe { &*self.slot_stats.0.get() };
+            let (pre_l_all, pre_r_all, stats_all) = unsafe {
+                (
+                    &*self.pre_left.0.get(),
+                    &*self.pre_right.0.get(),
+                    &*self.slot_stats.0.get(),
+                )
+            };
             for slot in 0..chunk_len {
                 let idx = offset + slot;
                 let base = slot * stride;
@@ -969,13 +971,25 @@ impl ParallelMixWorkspace {
             }
 
             // SAFETY: wave barrier completed; no worker accesses scratch buffers now.
-            let pre_l_all = unsafe { &*self.pre_left.0.get() };
-            let pre_r_all = unsafe { &*self.pre_right.0.get() };
-            let post_l_all = unsafe { &*self.post_left.0.get() };
-            let post_r_all = unsafe { &*self.post_right.0.get() };
-            let stats_all = unsafe { &*self.slot_stats.0.get() };
-            let pre_aud_all = unsafe { &*self.slot_pre_audible.0.get() };
-            let cue_gains_all = unsafe { &*self.slot_cue_gains.0.get() };
+            let (
+                pre_l_all,
+                pre_r_all,
+                post_l_all,
+                post_r_all,
+                stats_all,
+                pre_aud_all,
+                cue_gains_all,
+            ) = unsafe {
+                (
+                    &*self.pre_left.0.get(),
+                    &*self.pre_right.0.get(),
+                    &*self.post_left.0.get(),
+                    &*self.post_right.0.get(),
+                    &*self.slot_stats.0.get(),
+                    &*self.slot_pre_audible.0.get(),
+                    &*self.slot_cue_gains.0.get(),
+                )
+            };
 
             for (slot, &idx) in chunk.iter().enumerate() {
                 let base = slot * stride;

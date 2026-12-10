@@ -6,3 +6,6 @@ rust-version.workspace = true
 
 [dependencies]
 purloom-core = { path = "../purloom-core" }
+
+[lints]
+workspace = true

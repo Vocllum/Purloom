@@ -6,6 +6,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PURLOOM_AUDIO: "null"
+
 jobs:
   macos:
     runs-on: macos-latest

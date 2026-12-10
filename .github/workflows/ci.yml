@@ -19,6 +19,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  PURLOOM_AUDIO: "null"
+
 jobs:
   linux:
     runs-on: ubuntu-latest

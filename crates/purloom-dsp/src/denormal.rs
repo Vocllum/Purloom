@@ -34,11 +34,11 @@ impl DenormalGuard {
             // SAFETY: x86_64 guarantees SSE2 support, so reading and writing the
             // per-thread MXCSR control register is always valid.
             #[allow(deprecated)]
-            let saved = unsafe { core::arch::x86_64::_mm_getcsr() };
-            #[allow(deprecated)]
-            unsafe {
+            let saved = unsafe {
+                let saved = core::arch::x86_64::_mm_getcsr();
                 core::arch::x86_64::_mm_setcsr(saved | MXCSR_FTZ | MXCSR_DAZ);
-            }
+                saved
+            };
             Self {
                 saved,
                 _not_send: PhantomData,

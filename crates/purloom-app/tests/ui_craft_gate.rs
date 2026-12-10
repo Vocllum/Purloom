@@ -2592,3 +2592,214 @@ fn craft_gate_repo_hygiene_zero_comparison_wording() {
         hits.join("\n  ")
     );
 }
+
+fn forbidden_comment_marker(line: &str) -> Option<&'static str> {
+    let trimmed = line.trim_start();
+    let comment = if let Some((_, rest)) = line.split_once("//") {
+        rest
+    } else if trimmed.starts_with("/*") || trimmed.starts_with('*') {
+        trimmed
+    } else {
+        return None;
+    };
+
+    let bytes = comment.as_bytes();
+    for tag in ["TODO", "FIXME"] {
+        for (at, _) in comment.match_indices(tag) {
+            let before = at.checked_sub(1).map(|i| bytes[i]);
+            let after = bytes.get(at + tag.len()).copied();
+            if !before.is_some_and(is_word_byte) && !after.is_some_and(is_word_byte) {
+                return Some(tag);
+            }
+        }
+    }
+
+    let lower = comment.to_ascii_lowercase();
+    ["temporary workaround", "do not remove"]
+        .into_iter()
+        .find(|&phrase| lower.contains(phrase))
+}
+
+#[test]
+fn craft_gate_forbidden_comment_rules_catch_violations_and_spare_code() {
+    let bad_todo = concat!("// ", "TO", "DO: clean up");
+    let bad_fixme = concat!("let x = 1; // ", "FIX", "ME later");
+    let bad_temp = concat!("// ", "temporary ", "workaround for driver");
+    let bad_keep = concat!("// ", "Do Not ", "Remove this line");
+    assert_eq!(forbidden_comment_marker(bad_todo), Some("TODO"));
+    assert_eq!(forbidden_comment_marker(bad_fixme), Some("FIXME"));
+    assert_eq!(
+        forbidden_comment_marker(bad_temp),
+        Some("temporary workaround")
+    );
+    assert_eq!(forbidden_comment_marker(bad_keep), Some("do not remove"));
+
+    assert_eq!(forbidden_comment_marker("let todo_count = 1;"), None);
+    assert_eq!(
+        forbidden_comment_marker("// SAFETY: pointer is valid and aligned"),
+        None
+    );
+}
+
+#[test]
+fn craft_gate_repo_hygiene_zero_forbidden_comments() {
+    let crates_dir = workspace_root().join("crates");
+    let self_file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("ui_craft_gate.rs");
+
+    let mut rs_files = Vec::new();
+    collect_rs_files(&crates_dir, &mut rs_files);
+    rs_files.sort();
+
+    let mut hits = Vec::new();
+    for path in &rs_files {
+        if path == &self_file {
+            continue;
+        }
+        let content = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        for (line_idx, line) in content.lines().enumerate() {
+            if let Some(marker) = forbidden_comment_marker(line) {
+                hits.push(format!(
+                    "{}:{} contains forbidden comment marker `{marker}`: {}",
+                    path.display(),
+                    line_idx + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "Repository hygiene gate found {} forbidden comment marker(s):\n  {}",
+        hits.len(),
+        hits.join("\n  ")
+    );
+}
+
+fn collect_matching_files(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_matching_files(&path, exts, out);
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if exts.iter().any(|wanted| ext.eq_ignore_ascii_case(wanted)) {
+                out.push(path);
+            }
+        }
+    }
+}
+
+#[test]
+fn craft_gate_repo_hygiene_zero_figma_secrets_and_nested_agent_rules() {
+    let root = workspace_root();
+    let self_file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("ui_craft_gate.rs");
+
+    let mut files = Vec::new();
+    collect_matching_files(&root.join("crates"), &["rs"], &mut files);
+    collect_matching_files(&root.join("docs"), &["md"], &mut files);
+    files.sort();
+
+    let secret_needles = [
+        concat!("figma.com/", "file/"),
+        concat!("figma.com/", "design/"),
+        concat!("file", "Key="),
+    ];
+
+    let mut secret_hits = Vec::new();
+    let mut nested_agent_hits = Vec::new();
+    for path in &files {
+        if path == &self_file {
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name.eq_ignore_ascii_case("AGENTS.md") || name.eq_ignore_ascii_case("CLAUDE.md") {
+                nested_agent_hits.push(path.display().to_string());
+            }
+        }
+        let content = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        for (line_idx, line) in content.lines().enumerate() {
+            let lower = line.to_ascii_lowercase();
+            for needle in &secret_needles {
+                if lower.contains(&needle.to_ascii_lowercase()) {
+                    secret_hits.push(format!(
+                        "{}:{} contains secret marker `{needle}`",
+                        path.display(),
+                        line_idx + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        secret_hits.is_empty(),
+        "Repository hygiene gate found {} Figma secret link(s):\n  {}",
+        secret_hits.len(),
+        secret_hits.join("\n  ")
+    );
+    assert!(
+        nested_agent_hits.is_empty(),
+        "Repository hygiene gate found {} nested AGENTS.md/CLAUDE.md file(s) outside repo root:\n  {}",
+        nested_agent_hits.len(),
+        nested_agent_hits.join("\n  ")
+    );
+}
+
+#[test]
+fn craft_gate_repo_hygiene_workspace_lints_and_d25_mute_defaults() {
+    let root = workspace_root();
+
+    let root_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+    assert!(
+        root_toml.contains("undocumented_unsafe_blocks = \"deny\""),
+        "root Cargo.toml must deny clippy::undocumented_unsafe_blocks"
+    );
+    assert!(
+        root_toml.contains("todo = \"deny\""),
+        "root Cargo.toml must deny clippy::todo"
+    );
+
+    let mut crate_tomls = Vec::new();
+    for entry in fs::read_dir(root.join("crates"))
+        .expect("read crates/")
+        .flatten()
+    {
+        let manifest = entry.path().join("Cargo.toml");
+        if manifest.is_file() {
+            crate_tomls.push(manifest);
+        }
+    }
+    crate_tomls.sort();
+    assert!(!crate_tomls.is_empty(), "expected workspace crates");
+    for manifest in &crate_tomls {
+        let text = fs::read_to_string(manifest)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest.display()));
+        assert!(
+            text.contains("[lints]") && text.contains("workspace = true"),
+            "{} must inherit workspace lints via `[lints] workspace = true`",
+            manifest.display()
+        );
+    }
+
+    for rel in [
+        ".cargo/config.toml",
+        "scripts/gate.sh",
+        ".github/workflows/ci.yml",
+        ".github/workflows/macos.yml",
+    ] {
+        let text = fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        assert!(
+            text.contains("PURLOOM_AUDIO") && text.contains("null"),
+            "{rel} must enforce D25 mute default PURLOOM_AUDIO=null"
+        );
+    }
+}

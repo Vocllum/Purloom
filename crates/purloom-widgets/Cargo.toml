@@ -7,3 +7,6 @@ rust-version.workspace = true
 [dependencies]
 purloom-gfx = { path = "../purloom-gfx" }
 purloom-ui-core = { path = "../purloom-ui-core" }
+
+[lints]
+workspace = true

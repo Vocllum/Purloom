@@ -64,6 +64,7 @@ fn end_counting() -> (usize, usize) {
     }
 }
 
+// SAFETY: Delegates directly to `System` after recording per-thread/atomic test counters.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         #[cfg(not(windows))]
@@ -79,6 +80,7 @@ unsafe impl GlobalAlloc for Counting {
                 ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
             }
         }
+        // SAFETY: Caller upholds `GlobalAlloc::alloc` preconditions for `layout`.
         unsafe { System.alloc(layout) }
     }
 
@@ -96,6 +98,7 @@ unsafe impl GlobalAlloc for Counting {
                 FREE_COUNT.fetch_add(1, Ordering::Relaxed);
             }
         }
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc` preconditions for `pointer` and `layout`.
         unsafe { System.dealloc(pointer, layout) }
     }
 }

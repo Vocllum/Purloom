@@ -21,15 +21,18 @@ static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[global_allocator]
 static GLOBAL: AtomicCountingAllocator = AtomicCountingAllocator;
 
+// SAFETY: Delegates directly to `System` after updating pure atomic test counters.
 unsafe impl GlobalAlloc for AtomicCountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if TRACK_ALLOCS.load(Ordering::Relaxed) {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
+        // SAFETY: Caller upholds `GlobalAlloc::alloc` preconditions for `layout`.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc` preconditions for `ptr` and `layout`.
         unsafe { System.dealloc(ptr, layout) }
     }
 
@@ -37,6 +40,7 @@ unsafe impl GlobalAlloc for AtomicCountingAllocator {
         if TRACK_ALLOCS.load(Ordering::Relaxed) {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
+        // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` preconditions for `layout`.
         unsafe { System.alloc_zeroed(layout) }
     }
 
@@ -44,6 +48,7 @@ unsafe impl GlobalAlloc for AtomicCountingAllocator {
         if TRACK_ALLOCS.load(Ordering::Relaxed) {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
+        // SAFETY: Caller upholds `GlobalAlloc::realloc` preconditions.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }

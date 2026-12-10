@@ -37,6 +37,7 @@ unsafe impl GlobalAlloc for AtomicCountingAllocator {
         if COUNTING_ENABLED.load(Ordering::Relaxed) {
             ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
         }
+        // SAFETY: Caller upholds `GlobalAlloc::alloc` preconditions for `layout`.
         unsafe { System.alloc(layout) }
     }
 
@@ -44,6 +45,7 @@ unsafe impl GlobalAlloc for AtomicCountingAllocator {
         if COUNTING_ENABLED.load(Ordering::Relaxed) {
             DEALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
         }
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc` preconditions for `ptr` and `layout`.
         unsafe { System.dealloc(ptr, layout) }
     }
 }

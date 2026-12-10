@@ -35,3 +35,6 @@ linux-audio = ["dep:cpal", "dep:midir"]
 [[bin]]
 name = "purloom"
 path = "src/main.rs"
+
+[lints]
+workspace = true

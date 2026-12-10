@@ -1,2 +1,5 @@
 [resolver]
 incompatible-rust-versions = "fallback"
+
+[env]
+PURLOOM_AUDIO = { value = "null", force = false }

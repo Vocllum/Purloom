@@ -7,3 +7,6 @@ rust-version.workspace = true
 [dependencies]
 purloom-audio-io = { path = "../purloom-audio-io" }
 purloom-dsp = { path = "../purloom-dsp" }
+
+[lints]
+workspace = true

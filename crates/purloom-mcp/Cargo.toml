@@ -12,3 +12,6 @@ purloom-devices = { path = "../purloom-devices" }
 purloom-engine = { path = "../purloom-engine" }
 purloom-gfx = { path = "../purloom-gfx" }
 serde_json = "=1.0.154"
+
+[lints]
+workspace = true

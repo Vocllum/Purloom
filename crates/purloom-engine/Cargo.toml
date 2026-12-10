@@ -12,3 +12,6 @@ purloom-devices = { path = "../purloom-devices" }
 purloom-dsp = { path = "../purloom-dsp" }
 purloom-plugin-host = { path = "../purloom-plugin-host" }
 rtrb = "0.3"
+
+[lints]
+workspace = true

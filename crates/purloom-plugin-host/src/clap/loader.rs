@@ -1502,9 +1502,11 @@ impl PluginInstance for ClapPluginInstance {
                 "plugin does not implement clap.state".to_owned(),
             ));
         };
-        // SAFETY: `state_ext` is non-null.
-        let save_fn =
-            unsafe { (*state_ext).save }.ok_or(PluginError::SymbolMissing("clap.state.save"))?;
+        let save_fn = {
+            // SAFETY: `state_ext` is non-null and returned by the plugin's `get_extension`.
+            unsafe { (*state_ext).save }
+        }
+        .ok_or(PluginError::SymbolMissing("clap.state.save"))?;
         let mut ctx = OStreamCtx { bytes: Vec::new() };
         let stream = ClapOStream {
             ctx: (&mut ctx as *mut OStreamCtx).cast::<c_void>(),
@@ -1528,9 +1530,11 @@ impl PluginInstance for ClapPluginInstance {
                 "plugin does not implement clap.state".to_owned(),
             ));
         };
-        // SAFETY: `state_ext` is non-null.
-        let load_fn =
-            unsafe { (*state_ext).load }.ok_or(PluginError::SymbolMissing("clap.state.load"))?;
+        let load_fn = {
+            // SAFETY: `state_ext` is non-null and returned by the plugin's `get_extension`.
+            unsafe { (*state_ext).load }
+        }
+        .ok_or(PluginError::SymbolMissing("clap.state.load"))?;
         let mut ctx = IStreamCtx { bytes, offset: 0 };
         let stream = ClapIStream {
             ctx: (&mut ctx as *mut IStreamCtx<'_>).cast::<c_void>(),
