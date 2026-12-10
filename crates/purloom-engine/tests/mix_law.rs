@@ -147,6 +147,8 @@ fn out_of_range_pan_is_clamped_and_not_a_number_stays_visible() {
 fn solo_silences_everything_else_and_overrides_the_same_track_mute() {
     assert!(audible(false, false, false));
     assert!(!audible(false, false, true));
+    assert!(audible(false, true, false));
+    assert!(!audible(false, true, true));
     assert!(audible(true, true, false));
     assert!(audible(true, true, true));
     assert!(!audible(true, false, false));

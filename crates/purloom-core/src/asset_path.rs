@@ -58,7 +58,7 @@ pub fn is_forbidden_character(character: char) -> bool {
     character.is_control() || FORBIDDEN_CHARACTERS.contains(&character)
 }
 
-/// Whether Windows treats the name of this path component as a device, judged on the part before the first dot.
+/// Rejects Windows reserved device stems (CON, PRN, AUX, NUL, COM0-9/¹-³, LPT0-9/¹-³) before the first dot, trimming trailing spaces.
 pub fn is_reserved_device_name(component: &str) -> bool {
     let stem = component
         .split('.')
