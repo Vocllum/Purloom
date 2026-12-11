@@ -1887,7 +1887,7 @@ fn craft_gate_dark_themepack_matches_builtin_night_polarity() {
     let tmp = TempDir::new("w3_dark_pack_polarity");
     let studio =
         Studio::create_reference(tmp.child("ref_proj"), null_services()).expect("create reference");
-    let mut ctrl = V2Controller::new(studio, None, false, Box::new(QueuedV2Dialogs::default()));
+    let mut ctrl = V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
     ctrl.studio_mut().wait_waveforms();
     let _ = ctrl.poll_and_sync(0.0);
 
@@ -2001,7 +2001,7 @@ fn craft_gate_minimal_tide_themepack_preserves_ocean_clips_and_topbar_contrast()
     let tmp = TempDir::new("w3_tide_min_pack");
     let studio =
         Studio::create_reference(tmp.child("ref_proj"), null_services()).expect("create reference");
-    let mut ctrl = V2Controller::new(studio, None, false, Box::new(QueuedV2Dialogs::default()));
+    let mut ctrl = V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
     ctrl.studio_mut().wait_waveforms();
     let _ = ctrl.poll_and_sync(0.0);
 

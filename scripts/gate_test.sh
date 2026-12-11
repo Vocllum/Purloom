@@ -149,6 +149,10 @@ expect "the test counts come from this run" 0 "workspace passed=3 failed=0 ignor
 expect_isolated_config "both test steps write through an isolated config path and the gate removes it on success"
 first_config=$(sort -u "$work/cargo.log.config")
 
+run_gate env TMPDIR=. STUB_WRITE_CONFIG=1 "$gate"
+expect "a relative TMPDIR inside the worktree does not affect the verdict" 0 "GATE PASS head="
+expect_isolated_config "a relative TMPDIR still gives the test processes an absolute config path"
+
 run_gate "$gate" --fast
 expect "--fast does not count as a pass" 3 "GATE FAST-PASS"
 if grep -q '^test ' "$work/cargo.log"; then

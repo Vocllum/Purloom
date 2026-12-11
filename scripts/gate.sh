@@ -21,6 +21,7 @@ usage() {
     '             2 a precondition failed' \
     '             3 the steps passed but the run does not meet the merge standard (--fast, --skip, --allow-dirty)' \
     'the gate sets PURLOOM_AUDIO=null and clears DISPLAY, WAYLAND_DISPLAY and WAYLAND_SOCKET, so no step makes sound or opens a window; GATE_ALLOW_WINDOW=1 keeps the display variables' \
+    'gate steps use a temporary XDG_CONFIG_HOME on Linux' \
     'the test executables in the target directory are deleted after a run to save disk (a run rebuilds them anyway); GATE_KEEP_BINARIES=1 keeps them'
 }
 
@@ -155,6 +156,9 @@ else
   log_dir=$(mktemp -d "${TMPDIR:-/tmp}/pluto-gate.XXXXXX") || die "cannot create a log directory"
 fi
 
+config_dir=$(mktemp -d "$(absolute "${TMPDIR:-/tmp}")/purloom-gate-config.XXXXXX") || die "cannot create a config directory"
+trap 'rm -rf -- "$config_dir"' EXIT
+
 ignored_env=""
 for var in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTDOCFLAGS CARGO_BUILD_TARGET CARGO_FEATURE_PURE; do
   if [ -n "${!var:-}" ]; then
@@ -192,7 +196,7 @@ run_step() {
     return
   fi
   begin=$SECONDS
-  (invoke_step "$name") > "$log_dir/$name.log" 2>&1 9>&-
+  (XDG_CONFIG_HOME="$config_dir" invoke_step "$name") > "$log_dir/$name.log" 2>&1 9>&-
   rc=$?
   if [ "$rc" -eq 0 ]; then
     record "$name" PASS $((SECONDS - begin))
@@ -335,6 +339,7 @@ for name in $steps_all; do
   run_step "$name"
 done
 
+rm -rf -- "$config_dir" && trap - EXIT
 [ -n "${GATE_KEEP_BINARIES:-}" ] || prune_binaries
 
 changed=0

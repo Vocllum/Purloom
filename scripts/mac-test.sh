@@ -5,6 +5,7 @@ usage() {
   printf '%s\n' \
     'usage: scripts/mac-test.sh <git ref>   (for example origin/main)' \
     'archives the ref, copies it to the Mac over ssh and runs the macOS tests there: cargo test --workspace, a release build, purloom demo and purloom devices (no sound)' \
+    'the remote tests, build and smoke commands use a temporary HOME' \
     'exit status: 0 everything passed; 1 a test or build step failed; 2 a precondition failed (also a host that is not a Mac); 3 the Mac has no rustup; 4 the toolchain could not be installed or verified; 255 ssh failed' \
     'environment: MAC_HOST (ssh host, default mac), MAC_DIR (one directory name under the home of the Mac user, default pluto-mactest), MAC_MIRROR (ustc by default; official uses the Rust servers directly)'
 }
@@ -99,6 +100,10 @@ rm -f "$name.tar.gz"
 cd "$name" || exit 2
 export CARGO_TARGET_DIR="$dir/target" CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TERM_COLOR=never
 rustup show active-toolchain < /dev/null
+test_home=$(mktemp -d "$dir/.purloom-config.XXXXXX") || { echo "cannot create an isolated HOME"; exit 2; }
+trap 'rm -rf -- "$test_home"' EXIT
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export HOME="$test_home"
 log="$dir/$name-test.log"
 nice -n 10 cargo test --locked --workspace --no-fail-fast $cargo_flags < /dev/null 2>&1 | tee "$log" | grep -E --line-buffered "^test result|FAILED|panicked|error(\[|:)"
 tests_rc=${PIPESTATUS[0]}
