@@ -231,6 +231,13 @@ fi
 run_gate env -u HOME "$gate"
 expect "a missing HOME is a precondition failure" 2 "HOME is not set"
 
+mkdir -p "$work/home/.cargo/bin" "$work/sys-stubs"
+cp "$stubs/cargo" "$stubs/rustup" "$stubs/rustc" "$work/home/.cargo/bin/"
+cp "$stubs/pkg-config" "$stubs/apt-get" "$stubs/dpkg" "$stubs/dpkg-architecture" "$work/sys-stubs/"
+run_gate env PATH="$work/sys-stubs:/usr/bin:/bin" "$gate"
+expect "rustup in HOME/.cargo/bin is found when missing from PATH" 0 "GATE PASS head="
+rm -rf "$work/home/.cargo" "$work/sys-stubs"
+
 run_gate env TMPDIR="$work/missing-tmp" "$gate"
 expect "a missing config directory is a precondition failure" 2 "cannot create a config directory"
 if [ -s "$work/cargo.log" ]; then

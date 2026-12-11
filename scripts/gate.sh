@@ -71,6 +71,9 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "${HOME:-}" ] || die "HOME is not set"
+if ! command -v rustup > /dev/null && [ -x "$HOME/.cargo/bin/rustup" ]; then
+  export PATH="$HOME/.cargo/bin:$PATH"
+fi
 for tool in git flock df rustup rustc cargo; do
   command -v "$tool" > /dev/null || die "$tool is not on PATH"
 done
