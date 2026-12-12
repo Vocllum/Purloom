@@ -15,7 +15,7 @@ use purloom_app::studio::{
 };
 use purloom_app::{
     BackendError, DeviceListing, DeviceReport, EventSink, InputBackend, LiveConfig, LivePlayback,
-    PlaybackPort, PlaybackState, PlaybackStatus, RunningStream,
+    PlaybackPort, PlaybackState, PlaybackStatus, QueuedV2Dialogs, RunningStream, V2Controller,
 };
 use purloom_audio_io::Pcm;
 use purloom_core::{save_to_string, Command, Project, Tick, TrackId};
@@ -40,7 +40,18 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-struct RampStream;
+type InFlight = Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, thread::JoinHandle<()>)>>>;
+
+struct RampStream(InFlight);
+
+impl Drop for RampStream {
+    fn drop(&mut self) {
+        if let Some((resume, worker)) = locked(&self.0).take() {
+            resume.send(()).unwrap();
+            worker.join().unwrap();
+        }
+    }
+}
 
 impl RunningStream for RampStream {
     fn released(&self) -> bool {
@@ -52,6 +63,7 @@ impl RunningStream for RampStream {
 struct RampRig {
     rate: u32,
     capture: Arc<Mutex<Option<CaptureInput>>>,
+    in_flight: InFlight,
 }
 
 impl RampRig {
@@ -59,6 +71,7 @@ impl RampRig {
         Self {
             rate,
             capture: Arc::new(Mutex::new(None)),
+            in_flight: Arc::default(),
         }
     }
 
@@ -120,7 +133,7 @@ impl InputBackend for RampRig {
             return Err(BackendError::DeviceMissing);
         }
         *locked(&self.capture) = Some(input);
-        Ok(Box::new(RampStream))
+        Ok(Box::new(RampStream(Arc::clone(&self.in_flight))))
     }
 }
 
@@ -267,6 +280,9 @@ impl PlaybackPort for BombPortAdapter {
     fn recording_clock(&self) -> Option<purloom_app::PlaybackClock> {
         self.0.live.borrow().recording_clock()
     }
+    fn recording_telemetry(&self) -> Option<Arc<purloom_engine::Telemetry>> {
+        self.0.live.borrow().recording_telemetry()
+    }
     fn track_peaks(&self) -> Vec<(TrackId, [f32; 2])> {
         self.0.live.borrow().track_peaks()
     }
@@ -292,9 +308,13 @@ struct SalvageRig {
 
 impl SalvageRig {
     fn open(tag: &str, rate: u32, bomb_fires: usize) -> Self {
+        Self::open_at_rates(tag, rate, rate, bomb_fires)
+    }
+
+    fn open_at_rates(tag: &str, rate: u32, input_rate: u32, bomb_fires: usize) -> Self {
         let temp = TempDir::new(tag);
         let playback = Rc::new(RefCell::new(None));
-        let input = RampRig::new(rate);
+        let input = RampRig::new(input_rate);
         let mut services = Services::headless();
         services.playback = Some(BombPortHandle::factory(
             rate,
@@ -388,13 +408,13 @@ impl SalvageRig {
 
     fn deliver_blocks(&mut self, blocks: u64) {
         let port = self.port();
-        let frames = self.block_frames();
+        let frames = u64::from(self.input.rate / 100);
         for _ in 0..blocks {
             self.input
                 .deliver(port.clock.now_ns(), self.next_frame, frames);
             self.next_frame += frames;
             port.advance(BLOCK_NS);
-            port.render(frames as usize);
+            port.render(self.block_frames() as usize);
             thread::sleep(BLOCK_PACE);
         }
     }
@@ -412,6 +432,30 @@ impl SalvageRig {
             "take ended before aligning: {:?}",
             self.events
         );
+    }
+
+    fn assert_salvaged_prefix(&mut self, frames: u64) {
+        self.until("salvage finished", |studio| {
+            studio.recording_activity() == RecordingActivity::Idle
+        });
+        let results = self.finished_results();
+        assert_eq!(results.len(), 1);
+        let clip = results[0].as_ref().expect("pre-fault audio must survive");
+        assert_eq!(clip.frames, frames);
+        let asset = &self.studio.project().assets()[&clip.asset];
+        let bytes = std::fs::read(self.temp.join("song").join(&asset.rel_path)).unwrap();
+        let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        assert_eq!(bytes.len(), riff_size as usize + 8);
+        let samples = self.recorded_samples(clip);
+        assert_eq!(samples.len() as u64, frames * 2);
+        assert_eq!(max_abs_diff_from_ramp(&samples, 0), 0.0);
+        assert!(self
+            .notices()
+            .iter()
+            .any(|(kind, text)| { *kind == NoticeKind::Warning && text == SALVAGE_NOTICE }));
+        assert!(self.studio.undo().changed);
+        assert!(self.studio.project().clips().is_empty());
+        assert!(self.studio.project().assets().is_empty());
     }
 
     fn finished_results(&self) -> Vec<Result<RecordedClip, RecordingError>> {
@@ -437,7 +481,7 @@ impl SalvageRig {
     fn recorded_samples(&self, clip: &RecordedClip) -> Vec<f32> {
         let asset = &self.studio.project().assets()[&clip.asset];
         let (spec, samples) = read_wav_f32(&self.temp.join("song").join(&asset.rel_path));
-        assert_eq!((spec.channels, spec.sample_rate), (2, self.rate));
+        assert_eq!((spec.channels, spec.sample_rate), (2, self.input.rate));
         samples
     }
 }
@@ -451,6 +495,170 @@ fn max_abs_diff_from_ramp(samples: &[f32], first_index: u64) -> f32 {
             (frame[0] - want[0]).abs().max((frame[1] - want[1]).abs())
         })
         .fold(0.0, f32::max)
+}
+
+#[test]
+fn q6_panic_before_first_poll_uses_the_original_output_anchor() {
+    let mut rig = SalvageRig::open("q6-unpolled", 48_000, 1);
+    rig.begin_take();
+    let frames = rig.block_frames();
+    rig.input
+        .deliver(rig.port().clock.now_ns() - BLOCK_NS, 100_000, frames);
+    rig.deliver_blocks(3);
+    rig.port().trigger_panic(frames as usize);
+    rig.assert_salvaged_prefix(rig.next_frame);
+}
+
+#[test]
+fn q6_fault_waits_for_the_first_in_flight_input_block() {
+    let mut rig = SalvageRig::open("q6-in-flight", 48_000, 1);
+    rig.begin_take();
+    let port = rig.port();
+    let frames = rig.block_frames();
+    let first = port.clock.now_ns();
+    let samples: Vec<_> = (0..frames).flat_map(ramp_frame).collect();
+    let last = *samples.last().unwrap();
+    let input = Arc::clone(&rig.input.capture);
+    let (paused, ready) = std::sync::mpsc::channel();
+    let (resume, resume_rx) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        locked(&input)
+            .as_mut()
+            .unwrap()
+            .push(first, &samples, |sample| {
+                if sample == last {
+                    paused.send(()).unwrap();
+                    resume_rx.recv_timeout(WATCHDOG).unwrap();
+                }
+                sample
+            });
+    });
+    *locked(&rig.input.in_flight) = Some((resume, worker));
+    ready.recv_timeout(WATCHDOG).unwrap();
+    port.advance(BLOCK_NS);
+    port.trigger_panic(frames as usize);
+    rig.assert_salvaged_prefix(frames);
+}
+
+#[test]
+fn q6_panic_before_first_poll_when_punching_into_running_playback() {
+    let mut rig = SalvageRig::open("q6-punch-in", 48_000, 1);
+    rig.studio.perform(
+        purloom_app::AppAction::PlayStop,
+        crate::studio_exec_support::ctx(),
+    );
+    rig.port().render(rig.block_frames() as usize);
+    rig.poll();
+    assert!(rig.studio.audio().is_some_and(|audio| audio.playing));
+    rig.begin_take();
+    rig.deliver_blocks(3);
+    rig.port().trigger_panic(rig.block_frames() as usize);
+    rig.assert_salvaged_prefix(rig.next_frame);
+}
+
+#[test]
+fn q6_delayed_poll_excludes_input_after_the_fault() {
+    let mut rig = SalvageRig::open("q6-delayed", 44_100, 1);
+    rig.begin_take();
+    rig.deliver_blocks(2);
+    rig.align();
+    rig.deliver_blocks(3);
+    let before_fault = rig.next_frame;
+    rig.port().trigger_panic(rig.block_frames() as usize);
+    rig.deliver_blocks(8);
+    rig.assert_salvaged_prefix(before_fault);
+}
+
+#[test]
+fn q6_fault_trims_a_straddling_block_already_written_to_disk() {
+    let mut rig = SalvageRig::open("q6-straddling", 48_000, 1);
+    rig.begin_take();
+    rig.deliver_blocks(2);
+    rig.align();
+    let port = rig.port();
+    let frames = rig.block_frames();
+    rig.input
+        .deliver(port.clock.now_ns(), rig.next_frame, frames);
+    let written = rig.next_frame + frames;
+    rig.until("straddling block written", |studio| {
+        studio
+            .recording_status()
+            .is_some_and(|s| s.frames == written)
+    });
+    port.advance(BLOCK_NS / 2);
+    port.trigger_panic(frames as usize);
+    rig.assert_salvaged_prefix(rig.next_frame + frames / 2);
+}
+
+#[test]
+fn q6_late_input_straddling_the_fault_keeps_only_earlier_samples() {
+    let mut rig = SalvageRig::open_at_rates("q6-late-input", 48_000, 44_100, 1);
+    rig.begin_take();
+    rig.deliver_blocks(2);
+    let port = rig.port();
+    let first = port.clock.now_ns();
+    port.advance(BLOCK_NS / 2);
+    port.trigger_panic(rig.block_frames() as usize);
+    rig.input.deliver(first, rig.next_frame, 441);
+    rig.assert_salvaged_prefix(rig.next_frame + 221);
+}
+
+#[test]
+fn q6_controller_keeps_the_salvage_warning_visible_once() {
+    let mut rig = SalvageRig::open("q6-warning", 48_000, 1);
+    rig.begin_take();
+    rig.deliver_blocks(2);
+    rig.align();
+    rig.port().trigger_panic(rig.block_frames() as usize);
+    let controller = finish_in_controller(rig.studio, rig.now);
+    let toast = controller
+        .workbench()
+        .active_toast()
+        .expect("completion toast");
+    assert_eq!(toast.message, SALVAGE_NOTICE);
+    assert!(toast.is_error);
+    assert_eq!(
+        controller
+            .notices()
+            .iter()
+            .filter(|text| text.as_str() == SALVAGE_NOTICE)
+            .count(),
+        1
+    );
+    assert!(!controller
+        .notices()
+        .iter()
+        .any(|text| text == "Recording saved"));
+}
+
+#[test]
+fn q6_controller_still_confirms_a_normal_stop() {
+    let mut rig = SalvageRig::open("q6-normal", 48_000, 0);
+    rig.begin_take();
+    rig.deliver_blocks(2);
+    rig.align();
+    rig.studio.stop_recording().unwrap();
+    rig.deliver_blocks(1);
+    let controller = finish_in_controller(rig.studio, rig.now);
+    let toast = controller
+        .workbench()
+        .active_toast()
+        .expect("completion toast");
+    assert_eq!(toast.message, "Recording saved");
+    assert!(!toast.is_error);
+}
+
+fn finish_in_controller(studio: Studio, mut now: f64) -> V2Controller {
+    let mut controller =
+        V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
+    let deadline = Instant::now() + WATCHDOG;
+    while controller.studio().recording_activity() != RecordingActivity::Idle {
+        now += 0.125;
+        controller.poll_and_sync(now);
+        assert!(Instant::now() < deadline, "recording completion stalled");
+        thread::yield_now();
+    }
+    controller
 }
 
 #[test]

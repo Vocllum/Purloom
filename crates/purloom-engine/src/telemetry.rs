@@ -102,6 +102,7 @@ pub struct Telemetry {
     pub(crate) peak: [AtomicU32; 2],
     pub(crate) cue_peak: [AtomicU32; 2],
     pub(crate) faulted: AtomicBool,
+    pub(crate) fault_time_ns: AtomicU64,
     pub(crate) fault_cause: AtomicU8,
     pub(crate) muted: AtomicBool,
     pub(crate) seek_pending: AtomicBool,
@@ -137,6 +138,19 @@ impl Telemetry {
         (self.state() == HostState::Running)
             .then(|| self.output_clock.read())
             .flatten()
+    }
+
+    /// The monotonic instant when this pump first entered permanent silence.
+    pub fn fault_time_ns(&self) -> Option<u64> {
+        self.faulted
+            .load(Ordering::Acquire)
+            .then(|| self.fault_time_ns.load(Ordering::Relaxed))
+    }
+
+    /// The last uninterrupted output run, retained for recording recovery only.
+    pub fn anchors_before_fault(&self) -> Option<(OutputAnchor, OutputAnchor)> {
+        self.fault_time_ns()?;
+        self.output_clock.read()
     }
 
     pub fn callbacks(&self) -> u64 {

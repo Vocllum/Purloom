@@ -358,18 +358,16 @@ impl<W: Write + Seek> CaptureWriter<W> {
         self.writer.write_frames(samples)
     }
 
-    pub(crate) fn finish(mut self) -> Result<W> {
+    pub(crate) fn finish(mut self, limit: u64) -> Result<(W, u64)> {
         let writer = &mut self.writer;
-        let (header, _) = header(
-            self.sample_rate,
-            writer.channels,
-            writer.format,
-            writer.written,
-        )?;
+        let frames = writer.written.min(limit);
+        let (header, _) = header(self.sample_rate, writer.channels, writer.format, frames)?;
+        let bytes = header.len() as u64
+            + frames * u64::from(writer.channels) * u64::from(writer.format.sample_bytes());
         writer.out.seek(SeekFrom::Start(0))?;
         writer.out.write_all(&header)?;
         writer.out.flush()?;
-        Ok(self.writer.out)
+        Ok((self.writer.out, bytes))
     }
 }
 

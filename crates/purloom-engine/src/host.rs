@@ -311,6 +311,9 @@ impl Pump {
     fn fault(&mut self, cause: FaultCause) {
         self.faulted = true;
         self.telemetry
+            .fault_time_ns
+            .store(self.clock.now_ns(), Ordering::Relaxed);
+        self.telemetry
             .fault_cause
             .store(cause.code(), Ordering::Relaxed);
         self.telemetry.playing.store(false, Ordering::Relaxed);

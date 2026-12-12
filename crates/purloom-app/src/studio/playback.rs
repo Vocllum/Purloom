@@ -582,6 +582,10 @@ impl Studio {
         self.audio.port.as_ref()?.recording_clock()
     }
 
+    pub(super) fn recording_telemetry(&self) -> Option<std::sync::Arc<purloom_engine::Telemetry>> {
+        self.audio.port.as_ref()?.recording_telemetry()
+    }
+
     pub(super) fn play_requested(&self) -> bool {
         self.audio.play_requested
     }
