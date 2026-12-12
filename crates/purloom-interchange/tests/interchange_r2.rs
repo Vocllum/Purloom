@@ -354,6 +354,62 @@ fn xml_security_and_two_phase_id_idref_validation() {
 }
 
 #[test]
+fn dawproject_references_preserve_source_audio_and_warps_in_both_directions() {
+    let xml = br#"<Project version="1.0"><Structure><Track id="t" name="T"/></Structure>
+      <Arrangement><Lanes track="t"><Clips>
+        <Clip id="a" time="0" reference="b"/>
+        <Clip id="b" time="4" reference="root"/>
+        <Clip id="root" time="8"><Warps contentTimeUnit="beats">
+          <Audio gain="-3.25" duration="1"><File path="audio/t.wav"/></Audio>
+          <Warp time="0" contentTime="0"/><Warp time="2" contentTime="1"/>
+        </Warps></Clip>
+        <Clip id="c" time="12" reference="a"/>
+      </Clips></Lanes></Arrangement></Project>"#;
+    let archive = write_zip_entries(
+        [
+            ("project.xml", xml.as_slice()),
+            ("audio/t.wav", b"wav data"),
+        ],
+        ZipMethod::Stored,
+    )
+    .unwrap();
+    let (project, _) = import_dawproject_bytes(&archive).unwrap();
+    let clips = &project.tracks[0].clips;
+    assert_eq!(clips.len(), 4);
+    assert_eq!(project.assets.len(), 1);
+    assert!(matches!(clips[2].content, ClipContent::Audio(_)));
+    assert_eq!(clips[2].warp_markers.len(), 2);
+    assert!(clips[2].link_id.is_some());
+    for (index, clip) in clips.iter().enumerate() {
+        assert_eq!(clip.start, Tick(index as i64 * PPQ * 4));
+        assert_eq!(clip.content, clips[2].content);
+        assert_eq!(clip.warp_markers, clips[2].warp_markers);
+        assert_eq!(clip.link_id, clips[2].link_id);
+    }
+}
+
+#[test]
+fn dawproject_references_reject_cycles_and_non_clip_targets() {
+    for target in ["alias", "t"] {
+        let xml = format!(
+            r#"<Project version="1.0"><Structure><Track id="t" name="T"/></Structure>
+          <Arrangement><Lanes track="t"><Clips>
+            <Clip id="alias" reference="other"/><Clip id="other" reference="{target}"/>
+          </Clips></Lanes></Arrangement></Project>"#
+        );
+        let archive =
+            write_zip_entries([("project.xml", xml.as_bytes())], ZipMethod::Stored).unwrap();
+        assert!(
+            matches!(
+                import_dawproject_bytes(&archive),
+                Err(InterchangeError::UnresolvedIdRef(_))
+            ),
+            "{target}"
+        );
+    }
+}
+
+#[test]
 fn dawproject_atomic_export_preserves_existing_target_on_failure_and_handles_warps_devices() {
     let dir = unique_temp_dir("atomic");
     let target = dir.join("song.dawproject");

@@ -4,10 +4,11 @@ use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use purloom_app::studio::interchange::import_project_dawproject_in_folder;
 use purloom_app::studio::{
-    extract_missing_plugin_placeholders, insert_missing_plugin_placeholder, recovery_dir_for,
-    ArbitrationOwner, ArbitrationPending, RecoveryError, RecoveryProbe, Request, Services, Studio,
-    StudioEvent, RECOVERY_JOURNAL_FILE,
+    export_project_dawproject, extract_missing_plugin_placeholders,
+    insert_missing_plugin_placeholder, recovery_dir_for, ArbitrationOwner, ArbitrationPending,
+    RecoveryError, RecoveryProbe, Request, Services, Studio, StudioEvent, RECOVERY_JOURNAL_FILE,
 };
 use purloom_app::{
     LaunchTiming, LauncherAction, LauncherSource, LauncherState, PlaybackPort, PlaybackState,
@@ -15,16 +16,17 @@ use purloom_app::{
 };
 use purloom_audio_io::AssetStore;
 use purloom_core::{
-    open_project, save_atomic, validate_project, ChangeSet, ClipId, Command, DeviceId, End,
-    LoopRange, Meter, MeterMap, ModuleKind, NewNote, ParamKey, PortDir, PortDomain, Project,
-    SendSpec, SendTap, Suite, SuiteInit, SuitePort, Tempo, TempoMap, Tick, TrackId, TrackKind,
-    TrackMix, Wire, WireId, PPQ, SUITE_KIND,
+    open_project, save_atomic, validate_project, AssetStatus, ChangeSet, ClipId, Command, DeviceId,
+    End, LauncherClip, LoopRange, Meter, MeterMap, ModuleKind, NewNote, ParamKey, PortDir,
+    PortDomain, Project, SendSpec, SendTap, Suite, SuiteInit, SuitePort, Tempo, TempoMap, Tick,
+    TrackId, TrackKind, TrackMix, Wire, WireId, PPQ, SUITE_KIND,
 };
 use purloom_devices::ModuleRegistry;
 use purloom_engine::compile;
+use purloom_interchange::zip_container::{write_zip_entries, ZipMethod};
 use purloom_interchange::{
-    LossDomain, LossSeverity, MissingPluginPlaceholder, PluginFormat, PluginParamBinding,
-    SmfExportOptions, SmfImportOptions,
+    AllPluginsUnavailable, LossDomain, LossReport, LossSeverity, MissingPluginPlaceholder,
+    PluginFormat, PluginParamBinding, SmfExportOptions, SmfImportOptions,
 };
 use serde_json::Value;
 
@@ -413,6 +415,284 @@ fn smf_and_ump_roundtrips_preserve_multitrack_notes_and_tempo() {
         .collect();
     ump_notes.sort();
     assert_eq!(ump_notes, all_notes);
+}
+
+fn audio_archive(dir: &TempDir, first: &[u8], second: &[u8]) -> PathBuf {
+    let xml = br#"<Project version="1.0"><Application name="Test" version="1"/>
+      <Structure><Track id="t" name="Audio" contentType="audio"/></Structure>
+      <Arrangement><Lanes track="t"><Clips><Clip id="main" time="0" duration="1">
+        <Audio gain="-4.5" duration="0.1" sampleRate="48000"><File path="first/loop.wav"/></Audio>
+      </Clip></Clips></Lanes></Arrangement>
+      <Scenes><Scene id="scene"><ClipSlot track="t"><Clip id="slot" duration="1">
+        <Audio gain="3.25" duration="0.1" sampleRate="48000"><File path="second/loop.wav"/></Audio>
+      </Clip></ClipSlot></Scene></Scenes></Project>"#;
+    let bytes = write_zip_entries(
+        [
+            ("project.xml", xml.as_slice()),
+            ("first/loop.wav", first),
+            ("second/loop.wav", second),
+        ],
+        ZipMethod::Deflate,
+    )
+    .unwrap();
+    let archive = dir.0.join("audio.dawproject");
+    fs::write(&archive, bytes).unwrap();
+    archive
+}
+
+#[test]
+fn dawproject_cli_import_reopens_both_wavs_without_overwriting_media() {
+    let dir = TempDir::new("cli-media");
+    let first = purloom_app::encode_wav(&[0.25; 9_600], 48_000);
+    let second = purloom_app::encode_wav(&[-0.5; 9_600], 48_000);
+    let archive = audio_archive(&dir, &first, &second);
+    let folder = dir.0.join("destination");
+    let media = folder.join("media");
+    fs::create_dir_all(&media).unwrap();
+    let existing = ["loop.wav", "0_loop.wav", "1_loop.wav"];
+    for name in existing {
+        fs::write(media.join(name), name).unwrap();
+    }
+    let output = folder.join("song.purloom");
+    let result = ProcessCommand::new(env!("CARGO_BIN_EXE_purloom"))
+        .arg("import-dawproject")
+        .arg(archive)
+        .arg(&output)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let json: Value = serde_json::from_slice(&result.stdout).unwrap();
+    for name in existing {
+        assert_eq!(fs::read(media.join(name)).unwrap(), name.as_bytes());
+    }
+    let opened = open_project(&output).unwrap();
+    assert_eq!(opened.asset_statuses.len(), 2, "{json}");
+    assert!(opened
+        .asset_statuses
+        .values()
+        .all(|s| *s == AssetStatus::Ok));
+    assert_eq!(json["loss_report"]["counts"]["dropped"], 0);
+    let project = opened.project;
+    let main = project.clips().values().next().unwrap();
+    let LauncherClip::Audio(slot) = project.launcher_slots().values().next().unwrap() else {
+        panic!("missing launcher audio");
+    };
+    for (clip, expected) in [(main, first), (slot, second)] {
+        let asset = &project.assets()[&clip.asset];
+        assert_eq!(fs::read(folder.join(&asset.rel_path)).unwrap(), expected);
+        assert_eq!(clip.source_frames, 4_800);
+    }
+}
+
+#[test]
+fn dawproject_invalid_wav_does_not_remove_existing_media() {
+    let dir = TempDir::new("invalid-wav");
+    let wav = purloom_app::encode_wav(&[0.25; 9_600], 48_000);
+    let archive = audio_archive(&dir, b"invalid", &wav);
+    let media = dir.0.join("media");
+    fs::create_dir(&media).unwrap();
+    fs::write(media.join("loop.wav"), b"existing").unwrap();
+    fs::write(media.join("0_loop.wav"), b"existing backup").unwrap();
+    let (project, _, report) =
+        import_project_dawproject_in_folder(&archive, &dir.0, &AllPluginsUnavailable).unwrap();
+    assert_eq!(
+        fs::read(media.join("0_loop.wav")).unwrap(),
+        b"existing backup"
+    );
+    assert_eq!(fs::read(media.join("loop.wav")).unwrap(), b"existing");
+    assert_eq!(project.assets().len(), 1);
+    assert_eq!(project.launcher_slots().len(), 1);
+    assert!(report
+        .items
+        .iter()
+        .any(|item| item.domain == LossDomain::Asset && item.severity == LossSeverity::Dropped));
+}
+
+fn roundtrip_audio(dir: &TempDir, source: &Project) -> (Project, LossReport) {
+    let output = dir.0.join("exported.dawproject");
+    let export = export_project_dawproject(source, Some(&dir.0), &output).unwrap();
+    let (project, _, import) = import_project_dawproject_in_folder(
+        &output,
+        &dir.0.join("reopened"),
+        &AllPluginsUnavailable,
+    )
+    .unwrap();
+    assert!(import.is_lossless(), "{import:?}");
+    (project, export)
+}
+
+#[test]
+fn dawproject_zip_roundtrip_preserves_arrangement_and_launcher_gain() {
+    let dir = TempDir::new("audio-gain");
+    let wav = purloom_app::encode_wav(&[0.25; 9_600], 48_000);
+    let archive = audio_archive(&dir, &wav, &wav);
+    let (source, _, _) =
+        import_project_dawproject_in_folder(&archive, &dir.0, &AllPluginsUnavailable).unwrap();
+    let (project, report) = roundtrip_audio(&dir, &source);
+    assert!(report.is_lossless(), "{report:?}");
+    let main = *project.clips().keys().next().unwrap();
+    let slot = project.launcher_slots().values().next().unwrap().id();
+    let gains = [main, slot].map(|id| project.clip_mix_props(id).map_or(0.0, |p| p.gain_db));
+    assert_eq!(gains, [-4.5, 3.25], "{report:?}");
+}
+
+fn linked_audio_project(dir: &TempDir) -> (Project, ClipId, ClipId) {
+    let wav = purloom_app::encode_wav(&[0.25; 9_600], 48_000);
+    let archive = audio_archive(dir, &wav, &wav);
+    let (mut project, _, _) =
+        import_project_dawproject_in_folder(&archive, &dir.0, &AllPluginsUnavailable).unwrap();
+    let source = *project.clips().keys().next().unwrap();
+    let target = project.launcher_slots().values().next().unwrap().id();
+    project
+        .apply(Command::LinkClips { source, target })
+        .unwrap();
+    (project, source, target)
+}
+
+#[test]
+fn dawproject_linked_audio_does_not_silently_inherit_a_different_gain() {
+    let dir = TempDir::new("linked-gain");
+    let (project, _, target) = linked_audio_project(&dir);
+    assert_eq!(project.clip_mix_props(target).unwrap().gain_db, 3.25);
+    let (reopened, report) = roundtrip_audio(&dir, &project);
+    let slot = reopened.launcher_slots().values().next().unwrap().id();
+    assert_eq!(
+        reopened.clip_mix_props(slot).unwrap().gain_db,
+        3.25,
+        "{report:?}"
+    );
+    let main = *reopened.clips().keys().next().unwrap();
+    assert_eq!(reopened.clip_mix_props(main).unwrap().gain_db, -4.5);
+    assert!(!reopened.clip_links().contains_key(&slot));
+    assert!(report.items.iter().any(|item| {
+        item.domain == LossDomain::Asset
+            && item.severity == LossSeverity::Degraded
+            && item.source_locator == format!("Clip[lclip_{}].Link", target.0)
+    }));
+}
+
+#[test]
+fn dawproject_linked_audio_preserves_distinct_warp_markers_at_equal_gain() {
+    use purloom_core::{ClipWarpSpec, WarpPin, WarpStretchMode};
+
+    let dir = TempDir::new("linked-warp");
+    let (mut project, source, target) = linked_audio_project(&dir);
+    project
+        .set_clip_mix_props(target, project.clip_mix_props(source).copied())
+        .unwrap();
+    let warp = |source_frame| ClipWarpSpec {
+        mode: WarpStretchMode::Beats,
+        pins: vec![WarpPin {
+            source_frame,
+            song_tick: Tick(PPQ),
+            locked: true,
+        }],
+    };
+    project
+        .set_clip_warp_spec(source, Some(warp(1_200)))
+        .unwrap();
+    project
+        .set_clip_warp_spec(target, Some(warp(2_400)))
+        .unwrap();
+    let (reopened, report) = roundtrip_audio(&dir, &project);
+    let main = *reopened.clips().keys().next().unwrap();
+    let slot = reopened.launcher_slots().values().next().unwrap().id();
+    assert_eq!(reopened.clip_warp_spec(main), Some(&warp(1_200)));
+    assert_eq!(
+        reopened.clip_warp_spec(slot),
+        Some(&warp(2_400)),
+        "{report:?}"
+    );
+    assert!(report.items.iter().any(|item| {
+        item.domain == LossDomain::Asset
+            && item.severity == LossSeverity::Degraded
+            && item.source_locator == format!("Clip[lclip_{}].Link", target.0)
+    }));
+}
+
+#[test]
+fn dawproject_audio_reference_links_the_actual_launcher_clip_through_zip() {
+    let dir = TempDir::new("audio-link");
+    let wav = purloom_app::encode_wav(&[0.25; 9_600], 48_000);
+    let xml = br#"<Project version="1.0"><Structure><Track id="t" name="Audio"/></Structure>
+      <Arrangement><Lanes track="t"><Clip id="main">
+        <Audio gain="-2.5" duration="0.1" sampleRate="48000"><File path="loop.wav"/></Audio>
+      </Clip></Lanes></Arrangement>
+      <Scenes><Scene id="s"><ClipSlot track="t"><Clip id="alias" reference="main"/></ClipSlot></Scene></Scenes>
+    </Project>"#;
+    let archive = dir.0.join("audio.dawproject");
+    let bytes = write_zip_entries(
+        [("project.xml", xml.as_slice()), ("loop.wav", &wav)],
+        ZipMethod::Deflate,
+    )
+    .unwrap();
+    fs::write(&archive, bytes).unwrap();
+    let (source, _, _) =
+        import_project_dawproject_in_folder(&archive, &dir.0, &AllPluginsUnavailable).unwrap();
+    assert_eq!(source.clip_links().len(), 2);
+    let (project, report) = roundtrip_audio(&dir, &source);
+    assert!(report.is_lossless(), "{report:?}");
+    let main = *project.clips().keys().next().unwrap();
+    let slot = project.launcher_slots().values().next().unwrap().id();
+    assert_eq!(project.clip_links()[&main], project.clip_links()[&slot]);
+    assert_eq!(project.clip_mix_props(slot).unwrap().gain_db, -2.5);
+}
+
+#[test]
+fn dawproject_forward_chain_links_arrangement_and_launcher_through_zip() {
+    let dir = TempDir::new("clip-chain");
+    let xml = br#"<Project version="1.0"><Application name="Test" version="1"/>
+      <Structure><Track id="t" name="Lead" contentType="notes"/></Structure>
+      <Arrangement><Lanes track="t"><Clips>
+        <Clip id="first" time="0" duration="4" reference="middle"/>
+        <Clip id="last" time="4" duration="4" reference="first"/>
+      </Clips></Lanes></Arrangement>
+      <Scenes>
+        <Scene id="s1"><ClipSlot track="t"><Clip id="middle" duration="4" reference="root"/></ClipSlot></Scene>
+        <Scene id="s2"><ClipSlot track="t"><Clip id="root" duration="4">
+          <Notes><Note time="0" duration="1" key="64" vel="0.75"/></Notes>
+        </Clip></ClipSlot></Scene>
+      </Scenes></Project>"#;
+    let archive = dir.0.join("notes.dawproject");
+    fs::write(
+        &archive,
+        write_zip_entries([("project.xml", xml.as_slice())], ZipMethod::Deflate).unwrap(),
+    )
+    .unwrap();
+    let (source, _, report) =
+        import_project_dawproject_in_folder(&archive, &dir.0, &AllPluginsUnavailable).unwrap();
+    assert_eq!(source.note_clips().len(), 2, "{report:?}");
+    assert_eq!(source.launcher_slots().len(), 2);
+    assert_eq!(source.clip_links().len(), 4);
+    let output = dir.0.join("exported.dawproject");
+    export_project_dawproject(&source, Some(&dir.0), &output).unwrap();
+    let (mut project, _, _) =
+        import_project_dawproject_in_folder(&output, &dir.0, &AllPluginsUnavailable).unwrap();
+    assert_eq!(project.note_clips().len(), 2);
+    assert_eq!(project.launcher_slots().len(), 2);
+    let clip = *project.note_clips().keys().next().unwrap();
+    project
+        .apply(Command::AddNotes {
+            clip,
+            notes: vec![NewNote {
+                start: Tick(PPQ),
+                length: Tick(PPQ),
+                key: 67,
+                velocity: 90,
+            }],
+        })
+        .unwrap();
+    for slot in project.launcher_slots().values() {
+        let LauncherClip::Notes(notes) = slot else {
+            panic!("expected note clip")
+        };
+        assert_eq!(
+            notes.notes().iter().map(|n| n.key).collect::<Vec<_>>(),
+            [64, 67]
+        );
+    }
+    validate_project(&project).unwrap();
 }
 
 #[test]
