@@ -306,6 +306,14 @@ impl V2Controller {
                     Ok((imported, report)) => {
                         let start = self.studio.playhead_tick();
                         let applied = self.studio.import_midi_tracks(&imported, start);
+                        if !applied.changed {
+                            if applied.message.is_some() {
+                                self.record_applied_message(applied.message);
+                            } else {
+                                self.record_notice("未导入 MIDI，文件中没有可插入的音符片段");
+                            }
+                            return;
+                        }
                         self.record_applied_message(applied.message);
                         if let Some(summary) =
                             crate::studio::interchange::format_loss_report_notice_zh(
@@ -314,22 +322,21 @@ impl V2Controller {
                         {
                             self.record_notice(summary);
                         }
-                        if applied.changed {
-                            if let Some(&new_tid) = applied
-                                .changes
-                                .created
-                                .iter()
-                                .find(|&&id| self.studio.project().track(TrackId(id)).is_some())
-                            {
-                                self.workbench.vm.selected_track_id = new_tid;
-                            }
-                            if let Some(&new_cid) =
-                                applied.changes.created.iter().find(|&&id| {
-                                    self.studio.project().note_clip(ClipId(id)).is_some()
-                                })
-                            {
-                                self.workbench.vm.selected_clip_id = new_cid;
-                            }
+                        if let Some(&new_tid) = applied
+                            .changes
+                            .created
+                            .iter()
+                            .find(|&&id| self.studio.project().track(TrackId(id)).is_some())
+                        {
+                            self.workbench.vm.selected_track_id = new_tid;
+                        }
+                        if let Some(&new_cid) = applied
+                            .changes
+                            .created
+                            .iter()
+                            .find(|&&id| self.studio.project().note_clip(ClipId(id)).is_some())
+                        {
+                            self.workbench.vm.selected_clip_id = new_cid;
                         }
                     }
                     Err(err) => self.record_error(err.to_string()),
@@ -370,9 +377,23 @@ impl V2Controller {
                         self.param_mod_overrides.clear();
                         self.auto_record.clear();
                         self.was_playing = false;
+                        let recovery_root = self
+                            .studio
+                            .unsaved_recovery_root()
+                            .map(|p| p.to_owned())
+                            .or_else(|| {
+                                self.settings_runtime.prefs_path.as_ref().map(|p| {
+                                    p.with_file_name(
+                                        crate::lifecycle::recovery::UNSAVED_RECOVERY_DIR_NAME,
+                                    )
+                                })
+                            });
                         self.studio
                             .load_imported_project(project, statuses, target_dir, "");
                         self.studio.mark_unsaved();
+                        if let Some(root) = recovery_root {
+                            self.studio.enable_unsaved_recovery_in(root);
+                        }
                         self.replace_owned_dir(Some(root));
                         let notice = crate::studio::interchange::format_loss_report_notice_zh(
                             "DAWproject",
@@ -454,7 +475,11 @@ impl V2Controller {
                     }
                 };
                 match self.studio.export_new_interchange(&out_path) {
-                    Ok(_) => self.record_notice(format!("已导出 {format}：{}", out_path.display())),
+                    Ok(report) => {
+                        let detail = crate::studio::interchange::loss_summary_zh(&report)
+                            .unwrap_or_else(|| out_path.display().to_string());
+                        self.record_notice(format!("已导出 {format}：{detail}"));
+                    }
                     Err(err) => self.record_error(err.to_string()),
                 }
             }

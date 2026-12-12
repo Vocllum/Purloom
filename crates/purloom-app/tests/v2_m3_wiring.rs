@@ -75,6 +75,76 @@ fn write_test_wav(path: &Path) {
 }
 
 #[test]
+fn interchange_controller_only_midi_does_not_announce_an_import() {
+    let dir = TempDir::new("cc-only");
+    let path = dir.child("volume.mid");
+    fs::write(&path, b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x03\xc0MTrk\x00\x00\x00\x08\x00\xb0\x07\x64\x00\xff\x2f\x00").unwrap();
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+    let before = app.studio().revision();
+    app.dispatch_actions(&[V2Action::ImportMidi { path: Some(path) }]);
+    assert_eq!(app.studio().revision(), before);
+    assert!(!app.studio().is_dirty());
+    let toast = &app.workbench().active_toast().unwrap().message;
+    assert!(
+        toast.contains("未导入") && toast.contains("音符"),
+        "{toast}"
+    );
+}
+
+#[test]
+fn interchange_export_notice_reports_missing_audio_in_the_archive() {
+    let dir = TempDir::new("archive-audio");
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+    let studio = app.studio();
+    let asset = studio.project().assets().values().next().unwrap();
+    let audio = studio.folder().unwrap().join(&asset.rel_path);
+    fs::rename(&audio, dir.child("unavailable.wav")).unwrap();
+    let path = dir.child("mix.dawproject");
+    app.dispatch_actions(&[V2Action::ExportDawproject {
+        path: Some(path.clone()),
+    }]);
+    assert!(path.is_file());
+    let toast = &app.workbench().active_toast().unwrap().message;
+    assert!(
+        toast.contains("已导出 DAWproject") && toast.contains("警告 1"),
+        "{toast}"
+    );
+}
+
+#[test]
+fn interchange_archive_gets_a_fresh_recovery_slot_until_saved() {
+    let dir = TempDir::new("archive-recovery");
+    let root = dir.child("unsaved-recovery");
+    let archive = dir.child("song.dawproject");
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+    app.controller_mut()
+        .enable_unsaved_recovery_in(root.clone());
+    app.dispatch_actions(&[V2Action::ExportDawproject {
+        path: Some(archive.clone()),
+    }]);
+    let original = app.studio().recovery_folder_override().unwrap().to_owned();
+    app.dispatch_actions(&[V2Action::ImportDawproject {
+        path: Some(archive),
+    }]);
+    let slot = app
+        .studio()
+        .recovery_folder_override()
+        .expect("imported document needs a recovery slot")
+        .to_owned();
+    assert!(slot.starts_with(&root));
+    assert_ne!(slot, original);
+    assert!(pump_until(&mut app, Duration::from_secs(5), |a| matches!(
+        a.controller().probe_crash_recovery(&slot),
+        purloom_app::studio::RecoveryProbe::Available(_)
+    )));
+    app.dispatch_actions(&[V2Action::SaveAs {
+        folder: Some(dir.child("saved")),
+    }]);
+    assert!(!app.studio().is_dirty());
+    assert!(!slot.exists());
+}
+
+#[test]
 fn starter_launch_is_open_editable_dynamic() {
     let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
     assert!(app.studio().is_open());

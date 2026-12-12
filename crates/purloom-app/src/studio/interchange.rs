@@ -2417,17 +2417,22 @@ pub fn format_loss_report_text_lines(report: &LossReport, max_items: usize) -> V
 }
 
 pub fn format_loss_report_notice_zh(kind: &str, report: &LossReport) -> Option<String> {
+    loss_summary_zh(report).map(|summary| format!("已导入 {kind}：{summary}"))
+}
+
+pub(crate) fn loss_summary_zh(report: &LossReport) -> Option<String> {
     if report.is_lossless() {
         return None;
     }
     let dropped = report.count_by_severity(LossSeverity::Dropped);
     let degraded = report.count_by_severity(LossSeverity::Degraded)
-        + report.count_by_severity(LossSeverity::Approximated)
-        + report.count_by_severity(LossSeverity::Warning);
-    let total = dropped + degraded;
-    Some(format!(
-        "已导入 {kind}：共 {total} 项未完整保留（已丢弃 {dropped}，降级 {degraded}）"
-    ))
+        + report.count_by_severity(LossSeverity::Approximated);
+    let warnings = report.count_by_severity(LossSeverity::Warning);
+    let mut summary = format!("已丢弃 {dropped}，降级 {degraded}");
+    if warnings > 0 {
+        summary.push_str(&format!("，警告 {warnings}"));
+    }
+    Some(summary)
 }
 
 pub fn project_summary_counts(project: &Project) -> (usize, usize, usize) {
