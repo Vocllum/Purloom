@@ -150,7 +150,6 @@ impl Editor {
         }
         let applied = self.run(project, history, plan.commands);
         if applied.changed {
-            self.selection.clear();
             self.select_clips_preserving_play_start(project, &plan.selected);
         }
         applied

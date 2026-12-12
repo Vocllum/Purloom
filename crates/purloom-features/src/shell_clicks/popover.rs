@@ -115,6 +115,7 @@ pub(crate) enum ContextTarget {
     Clip {
         clip_id: u64,
         track_id: u64,
+        split_tick: i64,
     },
     Track {
         track_id: u64,
@@ -140,7 +141,7 @@ pub(crate) enum ContextMenuActionId {
     PasteValue,
     Split,
     Consolidate,
-    FreezeTrack,
+    Bounce,
     Color,
     Delete,
     QuantizeNotes,
@@ -1105,6 +1106,7 @@ impl V2Workbench {
                     ContextTarget::Clip {
                         clip_id: clip.id,
                         track_id: clip.track_id,
+                        split_tick: self.arranger_click_tick(arr_l.as_ref()?, pos.x).round() as i64,
                     },
                     Rect::new(pos.x, pos.y, 1.0, 1.0),
                 ));
@@ -1297,32 +1299,32 @@ impl V2Workbench {
             ContextTarget::Clip { .. } | ContextTarget::Track { .. } => vec![
                 ContextMenuItem {
                     action: ContextMenuActionId::Split,
-                    label: "Split",
+                    label: "分割",
                     shortcut: "S",
                     enabled: matches!(target, ContextTarget::Clip { .. })
                         || self.vm.selected_clip_id != 0,
                 },
                 ContextMenuItem {
                     action: ContextMenuActionId::Consolidate,
-                    label: "Consolidate",
+                    label: "合并片段",
                     shortcut: "Ctrl+J",
                     enabled: !self.vm.clips.is_empty(),
                 },
                 ContextMenuItem {
-                    action: ContextMenuActionId::FreezeTrack,
-                    label: "Freeze Track",
+                    action: ContextMenuActionId::Bounce,
+                    label: "并轨",
                     shortcut: "",
                     enabled: true,
                 },
                 ContextMenuItem {
                     action: ContextMenuActionId::Color,
-                    label: "Color",
+                    label: "颜色",
                     shortcut: "",
                     enabled: true,
                 },
                 ContextMenuItem {
                     action: ContextMenuActionId::Delete,
-                    label: "Delete",
+                    label: "删除",
                     shortcut: "Del",
                     enabled: true,
                 },
@@ -1348,7 +1350,7 @@ impl V2Workbench {
                 },
                 ContextMenuItem {
                     action: ContextMenuActionId::Delete,
-                    label: "Delete",
+                    label: "删除",
                     shortcut: "Del",
                     enabled: true,
                 },
@@ -1383,7 +1385,9 @@ impl V2Workbench {
                     actions.push(V2Action::SelectDevice(*device_id));
                 }
             }
-            ContextTarget::Clip { clip_id, track_id } => {
+            ContextTarget::Clip {
+                clip_id, track_id, ..
+            } => {
                 let inside = self.vm.effective_selected_clip_ids().contains(clip_id);
                 self.vm.selected_clip_id = *clip_id;
                 if inside {
@@ -1971,21 +1975,25 @@ impl V2Workbench {
                 }
             }
             ContextMenuActionId::Split => {
-                if let ContextTarget::Clip { clip_id, .. } = target {
-                    self.vm.selected_clip_id = *clip_id;
+                if let ContextTarget::Clip {
+                    clip_id,
+                    split_tick,
+                    ..
+                } = target
+                {
                     actions.push(V2Action::SelectClipForCommand(*clip_id));
+                    actions.push(V2Action::SplitSelectedAt(*split_tick));
+                } else {
+                    actions.push(V2Action::SplitSelectedClip);
                 }
-                actions.push(V2Action::SplitSelectedClip);
                 true
             }
             ContextMenuActionId::Consolidate => {
                 actions.push(V2Action::ConsolidateSelectedClips);
                 true
             }
-            ContextMenuActionId::FreezeTrack => {
-                if let ContextTarget::Track { track_id } | ContextTarget::Clip { track_id, .. } =
-                    target
-                {
+            ContextMenuActionId::Bounce => {
+                if let ContextTarget::Track { track_id } = target {
                     self.vm.selected_track_id = *track_id;
                     actions.push(V2Action::SelectTrack(*track_id));
                 }
@@ -1994,7 +2002,9 @@ impl V2Workbench {
             }
             ContextMenuActionId::Color => {
                 match target {
-                    ContextTarget::Clip { clip_id, track_id } => {
+                    ContextTarget::Clip {
+                        clip_id, track_id, ..
+                    } => {
                         self.vm.selected_clip_id = *clip_id;
                         self.vm.selected_track_id = *track_id;
                         self.vm.color_apply_to_track = false;
@@ -3307,14 +3317,12 @@ mod tests {
         let target = ContextTarget::Clip {
             clip_id: clip.id,
             track_id: clip.track_id,
+            split_tick: 240,
         };
         let menu =
             wb.build_context_menu(target.clone(), Rect::new(200.0, 200.0, 80.0, 40.0), false);
         let labels: Vec<&str> = menu.items.iter().map(|i| i.label).collect();
-        assert_eq!(
-            labels,
-            vec!["Split", "Consolidate", "Freeze Track", "Color", "Delete"]
-        );
+        assert_eq!(labels, vec!["分割", "合并片段", "并轨", "颜色", "删除"]);
 
         let mut clip_state = Some(menu);
         let mut cb = None;
@@ -3329,7 +3337,6 @@ mod tests {
         assert!(clip_state.is_some());
         assert!(actions.is_empty());
 
-        // Clicking Split (idx 0) closes menu and emits SplitSelectedClip.
         assert!(wb.handle_context_menu_click(
             ID_CONTEXT_MENU_ITEM_BASE.child(0),
             &mut clip_state,
@@ -3337,7 +3344,7 @@ mod tests {
             &mut actions
         ));
         assert!(clip_state.is_none());
-        assert!(actions.contains(&V2Action::SplitSelectedClip));
+        assert!(actions.contains(&V2Action::SplitSelectedAt(240)));
 
         // Color opens clip color picker.
         let mut act2 = Vec::new();
@@ -3349,10 +3356,9 @@ mod tests {
         ));
         assert!(wb.vm.color_picker_open);
 
-        // Freeze Track emits BounceSelectionOrTrack.
         assert!(wb.execute_context_menu_action(
             &target,
-            ContextMenuActionId::FreezeTrack,
+            ContextMenuActionId::Bounce,
             &mut cb,
             &mut act2
         ));

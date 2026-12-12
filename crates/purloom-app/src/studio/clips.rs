@@ -90,6 +90,10 @@ impl Studio {
             .collect()
     }
 
+    pub(crate) fn split_selected_at(&mut self, at: Tick) -> Applied {
+        self.edit(|editor, project, history| editor.split_at(project, history, at))
+    }
+
     pub(crate) fn edit_range(
         &mut self,
         track: TrackId,

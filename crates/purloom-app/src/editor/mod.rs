@@ -254,12 +254,9 @@ impl Editor {
             .copied()
             .filter(|id| project.note_clip(*id).is_some())
             .collect();
-        let Some(anchor) = audio.first().or(note_clips.first()).copied() else {
-            return;
-        };
+        self.anchor = audio.first().or(note_clips.first()).copied();
         self.selection.replace(audio);
         self.selection.add_note_clips(note_clips);
-        self.anchor = Some(anchor);
     }
 
     pub fn loop_enabled(&self) -> bool {

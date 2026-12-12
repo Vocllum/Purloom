@@ -350,6 +350,16 @@ impl V2Workbench {
         false
     }
 
+    pub(super) fn arranger_click_tick(&self, layout: &ArrangerLayout, x: f32) -> f64 {
+        let raw = layout.viewport.x_to_tick(x).max(0.0);
+        if self.vm.arr_snap_enabled && !self.input.mods.shift {
+            let grid = snap_ticks_from_label(&self.vm.snap_label, &self.vm);
+            layout.viewport.snap_tick(raw, grid, None).max(0.0)
+        } else {
+            raw
+        }
+    }
+
     pub(super) fn handle_clip_click(
         &mut self,
         id: WidgetId,
@@ -361,6 +371,29 @@ impl V2Workbench {
             if id == arranger::ID_CLIP_BASE.child(clip.id) {
                 let cid = clip.id;
                 let tid = clip.track_id;
+                if self.vm.edit_tool == EditTool::Pointer
+                    && (self.input.mods.ctrl || self.input.mods.meta)
+                {
+                    let mut ids = self.vm.effective_selected_clip_ids();
+                    if let Some(index) = ids.iter().position(|&id| id == cid) {
+                        ids.remove(index);
+                        if self.vm.selected_clip_id == cid {
+                            self.vm.selected_clip_id = ids.last().copied().unwrap_or(0);
+                        }
+                    } else {
+                        ids.push(cid);
+                        self.vm.selected_clip_id = cid;
+                    }
+                    if let Some(primary) = self.vm.selected_clip() {
+                        self.vm.selected_track_id = primary.track_id;
+                    }
+                    self.arranger_range = None;
+                    self.delete_key_removes_track = false;
+                    self.vm.selected_clip_ids = ids.clone();
+                    self.vm.refresh_multi_select_summary();
+                    actions.push(V2Action::SetClipSelection(ids));
+                    return true;
+                }
                 self.vm.selected_clip_id = cid;
                 self.vm.selected_track_id = tid;
                 self.vm.selected_clip_ids = vec![cid];
@@ -384,13 +417,7 @@ impl V2Workbench {
                 } else if self.vm.edit_tool == EditTool::Slice {
                     actions.push(V2Action::SelectClip(cid));
                     if let (Some(al), Some(pos)) = (arr_l, self.last_press_pos) {
-                        let raw_tick = al.viewport.x_to_tick(pos.x).max(0.0);
-                        let tick = if self.vm.arr_snap_enabled && !self.input.mods.shift {
-                            let grid = snap_ticks_from_label(&self.vm.snap_label, &self.vm);
-                            al.viewport.snap_tick(raw_tick, grid, None).max(0.0)
-                        } else {
-                            raw_tick
-                        };
+                        let tick = self.arranger_click_tick(al, pos.x);
                         self.vm.playhead_tick = tick;
                         actions.push(V2Action::SetPlayheadTick(tick));
                     }

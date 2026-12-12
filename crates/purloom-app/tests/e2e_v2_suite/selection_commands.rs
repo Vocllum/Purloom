@@ -114,7 +114,7 @@ fn the_context_menu_helpers_open_the_menu_of_the_clip_that_was_clicked() {
     assert_eq!(
         app.context_menu_item_points().len(),
         5,
-        "Split, Consolidate, Freeze Track, Color and Delete"
+        "分割、合并片段、并轨、颜色和删除"
     );
 }
 
@@ -176,22 +176,99 @@ fn right_click_delete_removes_every_selected_clip_in_one_undo() {
 }
 
 #[test]
-fn right_click_split_cuts_every_selected_clip_under_the_playhead() {
+fn right_click_split_uses_the_pressed_tick_without_seeking() {
+    for snap in [false, true] {
+        let mut app = SilentE2eApp::new();
+        let (a, b, at) = overlapping_clip_pair(&app);
+        select_both(&mut app, a, b);
+        app.dispatch(&[V2Action::SetPlayheadTick(27.0)]);
+        app.workbench_mut().vm.arr_snap_enabled = snap;
+        app.workbench_mut().vm.snap_label = "1/16".into();
+        let before = clip_ids(&app);
+        let layout = arranger::layout_arranger(app.shell_regions().center, app.vm());
+        let raw = (at / 240.0).round() * 240.0 + 37.0;
+        let target = if snap { raw - 37.0 } else { raw };
+        let point = Point::new(
+            layout.viewport.tick_to_x(raw),
+            app.require_hit(clip_widget(a)).center().y,
+        );
+        app.right_click_point(point);
+        app.click_context_menu_item(MENU_SPLIT);
+        let cuts: Vec<_> = app
+            .vm()
+            .clips
+            .iter()
+            .filter(|c| !before.contains(&c.id))
+            .map(|c| c.start_tick)
+            .collect();
+        assert_eq!(cuts, vec![target, target]);
+        assert_eq!(app.studio().editor().play_start().0, 27);
+        assert_one_undo_restores(&mut app, &before);
+    }
+}
+
+#[test]
+fn ctrl_and_command_toggle_whole_clips_across_tracks_and_clear_the_last_one() {
     let mut app = SilentE2eApp::new();
-    let (a, b, at) = overlapping_clip_pair(&app);
-    select_both(&mut app, a, b);
-    app.dispatch(&[V2Action::SetPlayheadTick(at)]);
+    let (a, b, _) = overlapping_clip_pair(&app);
     let before = clip_ids(&app);
-
-    app.right_click_widget(clip_widget(a));
-    app.click_context_menu_item(MENU_SPLIT);
-
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    let cmd = Modifiers {
+        meta: true,
+        ..Default::default()
+    };
+    app.click_widget(clip_widget(a));
+    app.click_widget_mods(clip_widget(b), ctrl);
+    assert_eq!(app.vm().effective_selected_clip_ids(), vec![a, b]);
+    assert_eq!(app.vm().selected_clip_id, b);
+    app.click_widget_mods(clip_widget(b), cmd);
+    assert_eq!(app.vm().effective_selected_clip_ids(), vec![a]);
     assert_eq!(
-        clip_ids(&app).len(),
-        before.len() + 2,
-        "both selected clips under the playhead are cut"
+        app.vm().selected_track_id,
+        app.vm().selected_clip().unwrap().track_id
     );
-    assert_one_undo_restores(&mut app, &before);
+    app.click_widget_mods(clip_widget(a), ctrl);
+    app.tick();
+    assert!(app.vm().effective_selected_clip_ids().is_empty());
+    assert!(app.studio().editor().selection().clips.is_empty());
+    assert!(app.studio().editor().selection().note_clips.is_empty());
+    app.press_key(Key::Delete, Modifiers::default());
+    assert_eq!(clip_ids(&app), before);
+}
+
+#[test]
+fn context_color_changes_only_the_selected_clips_in_one_undo() {
+    let mut app = SilentE2eApp::new();
+    let (a, b, _) = overlapping_clip_pair(&app);
+    select_both(&mut app, a, b);
+    let colors = |app: &SilentE2eApp| {
+        app.vm()
+            .clips
+            .iter()
+            .map(|c| (c.id, c.custom_color))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = colors(&app);
+    app.right_click_widget(clip_widget(a));
+    app.click_context_menu_item(3);
+    assert!(app.vm().color_picker_open);
+    let anchor = app.require_hit(purloom_features::inspector::ID_CLIP_SWATCH);
+    let (_, swatches, _, _) = crate::harness::compute_color_picker_rects(anchor, app.win_rect());
+    app.click_point(swatches[5].center());
+    app.tick();
+    let after = colors(&app);
+    assert_ne!(after[&a], before[&a]);
+    assert_eq!(after[&a], after[&b]);
+    for (id, color) in &before {
+        if *id != a && *id != b {
+            assert_eq!(&after[id], color);
+        }
+    }
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(colors(&app), before);
 }
 
 #[test]

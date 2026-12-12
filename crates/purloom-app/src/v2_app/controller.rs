@@ -970,21 +970,10 @@ impl V2Controller {
 
             // E. Clips, Arranger Ops & Comping, F. Piano Roll Notes & Expression,
             // D. Track Automation, A7/A8/A9 extensions
-            V2Action::SetRangeClipSelection(ids) => {
+            V2Action::SetClipSelection(ids) => {
                 self.finish_active_gesture();
-                if ids.is_empty() {
-                    self.studio.apply(
-                        crate::legacy_domain::views::ArrangementAction::ClickEmpty {
-                            track: None,
-                            tick: 0.0,
-                            modifiers: Default::default(),
-                        },
-                        super::default_view_ctx(),
-                    );
-                } else {
-                    self.studio
-                        .select_v2_clips(&ids.iter().copied().map(ClipId).collect::<Vec<_>>());
-                }
+                self.studio
+                    .select_v2_clips(&ids.iter().copied().map(ClipId).collect::<Vec<_>>());
             }
             V2Action::SelectClip(_)
             | V2Action::SelectClipForCommand(_)
@@ -993,6 +982,7 @@ impl V2Controller {
             | V2Action::SetClipColor { .. }
             | V2Action::SetClipProperties { .. }
             | V2Action::SplitSelectedClip
+            | V2Action::SplitSelectedAt(_)
             | V2Action::DuplicateSelectedClip
             | V2Action::ConsolidateSelectedClips
             | V2Action::QuantizeSelection

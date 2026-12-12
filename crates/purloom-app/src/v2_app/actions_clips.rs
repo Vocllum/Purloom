@@ -186,7 +186,22 @@ impl V2Controller {
                 custom_color,
             } => {
                 self.finish_active_gesture();
-                let applied = self.studio.set_clip_color(ClipId(*clip_id), *custom_color);
+                let ids = self.workbench.vm.effective_selected_clip_ids();
+                let applied = if ids.len() > 1
+                    && ids.contains(clip_id)
+                    && !self.workbench.vm.color_apply_to_track
+                {
+                    self.studio.commit(CoreCommand::Batch(
+                        ids.into_iter()
+                            .map(|id| CoreCommand::SetClipColor {
+                                clip: ClipId(id),
+                                color: *custom_color,
+                            })
+                            .collect(),
+                    ))
+                } else {
+                    self.studio.set_clip_color(ClipId(*clip_id), *custom_color)
+                };
                 self.record_applied_message(applied.message);
             }
             V2Action::SetClipProperties {
@@ -276,6 +291,15 @@ impl V2Controller {
                         applied
                     },
                 );
+            }
+            V2Action::SplitSelectedAt(at) => {
+                self.finish_active_gesture();
+                self.select_effective_clips_in_studio();
+                let applied = self.studio.split_selected_at(Tick(*at));
+                if applied.changed {
+                    self.workbench.arranger_range = None;
+                }
+                self.record_applied_message(applied.message);
             }
             V2Action::SplitSelectedClip => {
                 self.finish_active_gesture();

@@ -1053,7 +1053,7 @@ impl V2Workbench {
             ActiveDrag::RangeSelect { .. } => {
                 if let Some(ids) = self.arranger_range_clip_ids() {
                     self.vm.selected_clip_id = ids.first().copied().unwrap_or(0);
-                    actions.push(V2Action::SetRangeClipSelection(ids.clone()));
+                    actions.push(V2Action::SetClipSelection(ids.clone()));
                     self.vm.selected_clip_ids = ids;
                     self.vm.refresh_multi_select_summary();
                     self.delete_key_removes_track = false;

@@ -732,7 +732,15 @@ impl Editor {
         project: &mut Project,
         history: &mut History,
     ) -> Applied {
-        let at = self.play_start;
+        self.split_at(project, history, self.play_start)
+    }
+
+    pub(crate) fn split_at(
+        &mut self,
+        project: &mut Project,
+        history: &mut History,
+        at: Tick,
+    ) -> Applied {
         let clips = selected_clips(self, project);
         let note_clips = selected_note_clips(self, project);
         let mut next_id = project.next_id();
@@ -748,7 +756,7 @@ impl Editor {
                 .filter_map(|clip| split_note_command(clip, at)),
         );
         if commands.is_empty() {
-            return Applied::failed(&"no selected clip can be split at the play start");
+            return Applied::failed(&"所选片段无法在此位置分割");
         }
         match self.submit(project, history, commands) {
             Ok(done) => {

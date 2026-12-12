@@ -1189,7 +1189,7 @@ pub enum V2Action {
     // Clips, Arranger Ops & Comping (R2, M4)
     SelectClip(u64),
     SelectClipForCommand(u64),
-    SetRangeClipSelection(Vec<u64>),
+    SetClipSelection(Vec<u64>),
     MoveClip {
         clip_id: u64,
         start_tick: f64,
@@ -1216,6 +1216,7 @@ pub enum V2Action {
         phase: ControlPhase,
     },
     SplitSelectedClip,
+    SplitSelectedAt(i64),
     DuplicateSelectedClip,
     DropClips {
         anchor: u64,
