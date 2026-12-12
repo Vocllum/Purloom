@@ -1461,7 +1461,7 @@ fn real_vst3_cdylib_scanner_in_process_and_out_of_process_worker_with_midi_ipc_a
     let mut bridged = worker_backend
         .instantiate(&desc, 48_000, 128)
         .expect("WorkerSupervisorBackend instantiate VST3");
-    assert_eq!(bridged.latency_frames(), 48);
+    assert_eq!(bridged.latency_frames(), 48 + 128);
 
     let worker_events = [
         Event {
