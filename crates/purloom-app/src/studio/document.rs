@@ -137,6 +137,7 @@ impl Studio {
         if folder.as_os_str().is_empty() {
             return Err("target project folder must not be empty".to_owned());
         }
+        crate::lifecycle::validate_project_destination(&folder).map_err(|e| e.to_string())?;
         let target_file = crate::lifecycle::project_file(&folder);
         std::fs::create_dir_all(&folder)
             .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;

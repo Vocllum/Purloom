@@ -107,6 +107,9 @@ fn now_epoch_ms() -> u64 {
 }
 
 pub fn resolve_project_dir(project_path: &Path) -> PathBuf {
+    if project_path.is_dir() {
+        return project_path.to_path_buf();
+    }
     let is_purloom_file = project_path
         .extension()
         .and_then(|ext| ext.to_str())

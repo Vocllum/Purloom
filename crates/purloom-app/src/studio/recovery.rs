@@ -320,6 +320,10 @@ impl Studio {
         }
     }
 
+    pub(crate) fn recovery_probe_pending(&self) -> bool {
+        self.checkpoint.generation == self.lifecycle.generation() && self.checkpoint.probing
+    }
+
     pub fn request_recovery_probe(&mut self) {
         for input in self.begin_recovery_probe() {
             self.feed(input);

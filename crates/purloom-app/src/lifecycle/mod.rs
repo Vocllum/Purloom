@@ -10,6 +10,7 @@ pub use batch::{import_batch, BatchError, ImportBatch};
 pub(crate) use batch::{plan_import, ImportPlacement};
 pub use dialogs::{FileDialogs, NativeV2Dialogs, QueuedV2Dialogs, ScriptedDialogs, V2FileDialogs};
 pub use guard::{Choice, Guard, Intent, Step};
+pub(crate) use paths::validate_project_destination;
 pub use paths::{
     create_project, fresh_project, open_folder, project_file, project_folder, LifecycleError,
     MEDIA_DIR, NEW_PROJECT_EDGE_FADES, PROJECT_FILE,

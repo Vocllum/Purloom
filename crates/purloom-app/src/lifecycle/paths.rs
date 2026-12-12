@@ -23,6 +23,7 @@ pub enum LifecycleError {
     NoProjectFile(PathBuf),
     NotARegularFile(PathBuf),
     ParentOfMissing(PathBuf),
+    RecoveryFolder(PathBuf),
     Io {
         path: PathBuf,
         source: io::Error,
@@ -69,6 +70,11 @@ impl fmt::Display for LifecycleError {
                 "\"{}\" cannot be created: \"..\" follows a folder that does not exist",
                 file_label(path)
             ),
+            Self::RecoveryFolder(path) => write!(
+                formatter,
+                "不能把工程保存在自动恢复目录中，请为“{}”选择其他位置",
+                file_label(path)
+            ),
             Self::Io { path, source } => write!(
                 formatter,
                 "cannot use \"{}\": {}",
@@ -100,7 +106,44 @@ pub fn fresh_project() -> Project {
     project
 }
 
+pub(crate) fn validate_project_destination(folder: &Path) -> Result<(), LifecycleError> {
+    use super::recovery::RECOVERY_DIR_NAME;
+
+    if folder.as_os_str().is_empty() {
+        return Err(LifecycleError::NotADirectory(folder.to_path_buf()));
+    }
+    let reserved = |path: &Path| {
+        path.iter()
+            .any(|part| part.eq_ignore_ascii_case(RECOVERY_DIR_NAME))
+    };
+    if reserved(folder) {
+        return Err(LifecycleError::RecoveryFolder(folder.to_path_buf()));
+    }
+    for ancestor in folder.ancestors() {
+        let path = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        match fs::canonicalize(path) {
+            Ok(real) if reserved(&real) => {
+                return Err(LifecycleError::RecoveryFolder(folder.to_path_buf()))
+            }
+            Ok(_) => break,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(LifecycleError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn create_project(folder: &Path) -> Result<Project, LifecycleError> {
+    validate_project_destination(folder)?;
     let project = fresh_project();
     let created = prepare_folder(folder)?;
     if let Err(source) = save_atomic(&project, project_file(folder)) {
@@ -129,9 +172,6 @@ pub fn open_folder(folder: &Path) -> Result<PathBuf, LifecycleError> {
 }
 
 fn prepare_folder(folder: &Path) -> Result<Vec<PathBuf>, LifecycleError> {
-    if folder.as_os_str().is_empty() {
-        return Err(LifecycleError::NotADirectory(folder.to_path_buf()));
-    }
     match fs::symlink_metadata(folder) {
         Ok(metadata) => {
             check_existing(folder, &metadata)?;

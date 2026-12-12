@@ -88,7 +88,12 @@ impl V2Controller {
         request: &Request,
     ) {
         if matches!(request, Request::Close) && !self.studio.is_open() {
-            let _ = self.studio.mark_recovery_clean_shutdown();
+            if !self.startup_probe
+                && !self.studio.recovery_probe_pending()
+                && !self.workbench.vm.crash_recovery.open
+            {
+                let _ = self.studio.mark_recovery_clean_shutdown();
+            }
             self.should_close = true;
         } else if self.studio.generation() != before {
             self.sync.reset_for_new_project();

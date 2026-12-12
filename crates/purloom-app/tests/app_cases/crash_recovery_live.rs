@@ -285,6 +285,49 @@ fn a_dirty_journal_is_offered_at_startup() {
 }
 
 #[test]
+fn closing_without_answering_the_recovery_prompt_preserves_the_checkpoint() {
+    for wait_for_prompt in [false, true] {
+        let dir = TempDir::new("close-before-recovery");
+        let folder = folder_with_dirty_journal(&dir, "song");
+        let mut app = V2HeadlessApp::open_folder(&folder, Services::headless()).unwrap();
+        if wait_for_prompt {
+            assert!(app_until(&mut app, |a| a.vm().crash_recovery.open));
+        }
+        app.dispatch_actions(&[V2Action::CloseWindow]);
+        assert!(app.controller().should_close());
+        drop(app);
+
+        let mut reopened = V2HeadlessApp::open_folder(&folder, Services::headless()).unwrap();
+        assert!(app_until(&mut reopened, |a| a.vm().crash_recovery.open));
+        reopened.dispatch_actions(&[V2Action::RecoverLastSession]);
+        assert!(has_track(reopened.studio(), "Recovered Pad"));
+    }
+}
+
+#[test]
+fn project_directories_with_a_purloom_suffix_keep_separate_checkpoints() {
+    let dir = TempDir::new("folder-suffix");
+    let parent = folder_with_dirty_journal(&dir, "parent");
+    for revision in [11, 12] {
+        let folder = parent.join(format!("take-{revision}.purloom"));
+        create_project(&folder).unwrap();
+        let saved =
+            Studio::write_recovery_checkpoint_to(&folder, &Project::new(), revision).unwrap();
+        assert!(saved.checkpoint_path.starts_with(&folder));
+        let file = purloom_app::lifecycle::project_file(&folder);
+        assert_eq!(
+            Studio::recover_from_journal(&file).unwrap().info.revision,
+            revision
+        );
+        Studio::clear_recovery(&folder).unwrap();
+        assert_eq!(
+            Studio::recover_from_journal(&parent).unwrap().info.revision,
+            7
+        );
+    }
+}
+
+#[test]
 fn a_damaged_checkpoint_is_reported_in_chinese_and_not_offered() {
     let dir = TempDir::new("damaged");
     let folder = folder_with_dirty_journal(&dir, "damaged");
@@ -1246,6 +1289,37 @@ fn dirty_with_a_checkpoint(dir: &TempDir) -> (V2Controller, PathBuf, PathBuf) {
         checkpoint_revision(ctrl, &old).is_some()
     }));
     (ctrl, old, other)
+}
+
+#[test]
+fn a_project_cannot_be_created_or_saved_inside_recovery_storage() {
+    let dir = TempDir::new("recovery-destination");
+    let (mut ctrl, old, _) = dirty_with_a_checkpoint(&dir);
+    let recovery = recovery_dir_for(&old);
+    let target = recovery.join("copy");
+    fs::create_dir(&target).unwrap();
+    let before = Studio::recover_from_journal(&old).unwrap().info;
+    assert!(ctrl.studio_mut().save_as(target.clone()).is_err());
+    assert!(create_project(&recovery.join("new")).is_err());
+    assert_eq!(ctrl.studio().folder(), Some(old.as_path()));
+    assert!(ctrl.studio().is_dirty());
+    assert_eq!(Studio::recover_from_journal(&old).unwrap().info, before);
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    assert!(!recovery.join("new").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_alias_does_not_turn_recovery_storage_into_a_save_destination() {
+    let dir = TempDir::new("recovery-destination-alias");
+    let (mut ctrl, old, _) = dirty_with_a_checkpoint(&dir);
+    let alias = dir.0.join("destination");
+    std::os::unix::fs::symlink(recovery_dir_for(&old), &alias).unwrap();
+    let target = alias.join("new").join("copy");
+    assert!(create_project(&target).is_err());
+    assert!(ctrl.studio_mut().save_as(target).is_err());
+    assert!(!alias.join("new").exists());
+    assert!(checkpoint_revision(&ctrl, &old).is_some());
 }
 
 #[test]
