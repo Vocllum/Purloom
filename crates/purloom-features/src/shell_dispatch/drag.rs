@@ -790,24 +790,7 @@ impl V2Workbench {
                 phase,
             }),
             Some(ActiveDrag::EqBand { device_id }) => {
-                if let Some(dev) = self.vm.devices.iter().find(|d| d.id == *device_id) {
-                    if let Some(target) = crate::device_dock::EqBandTarget::resolve(dev) {
-                        for idx in [target.freq_idx, target.gain_idx, target.q_idx]
-                            .into_iter()
-                            .flatten()
-                        {
-                            if let Some(p) = dev.params.get(idx) {
-                                actions.push(V2Action::SetDeviceParam {
-                                    device_id: dev.id,
-                                    param_id: p.id,
-                                    param_key: p.key.clone(),
-                                    value: p.value.clamp(0.0, 1.0),
-                                    phase,
-                                });
-                            }
-                        }
-                    }
-                }
+                actions.push(V2Action::BeginEqBandDrag(*device_id));
             }
             Some(ActiveDrag::Fader {
                 track_id, cur_db, ..
@@ -1205,11 +1188,11 @@ impl V2Workbench {
                 }
             }
             ActiveDrag::EqBand { device_id } => {
-                if let Some(dev) = self.vm.devices.iter().find(|d| d.id == device_id) {
-                    actions.extend(self.eq_interactive.end_drag(dev));
-                } else {
-                    self.eq_interactive.dragging = None;
-                }
+                self.eq_interactive.dragging = None;
+                actions.push(V2Action::EndEqBandDrag {
+                    device_id,
+                    cancel: false,
+                });
             }
             ActiveDrag::DockThumb { .. } => {}
             other => {

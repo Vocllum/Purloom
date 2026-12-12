@@ -667,7 +667,10 @@ pub fn apply_eq_band_drag(
         pos
     };
 
-    if let Some(fi) = target.freq_idx {
+    if let Some(fi) = target
+        .freq_idx
+        .filter(|_| prev_pos.is_none_or(|prev| prev.x != pos.x))
+    {
         if let Some(p) = dev.params.get_mut(fi) {
             let hz = if let (true, Some(prev)) = (fine, prev_pos) {
                 let cur_x = eq_freq_hz_to_x(plot, param_norm_to_freq_hz(p));
@@ -689,7 +692,8 @@ pub fn apply_eq_band_drag(
         }
     }
 
-    if let Some(gi) = target.gain_idx {
+    let moved_y = prev_pos.is_none_or(|prev| prev.y != pos.y);
+    if let Some(gi) = target.gain_idx.filter(|_| moved_y) {
         if let Some(p) = dev.params.get_mut(gi) {
             let db = if let (true, Some(prev)) = (fine, prev_pos) {
                 let cur_y = eq_gain_db_to_y(plot, param_norm_to_gain_db(p));
@@ -709,7 +713,7 @@ pub fn apply_eq_band_drag(
                 phase,
             });
         }
-    } else if let Some(qi) = target.q_idx {
+    } else if let Some(qi) = target.q_idx.filter(|_| moved_y) {
         if let Some(p) = dev.params.get_mut(qi) {
             let q = if let (true, Some(prev)) = (fine, prev_pos) {
                 let dy = eff_pos.y - prev.y;
