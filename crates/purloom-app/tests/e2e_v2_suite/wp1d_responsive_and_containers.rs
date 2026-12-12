@@ -703,6 +703,44 @@ fn t21_showing_the_selection_badge_never_evicts_an_action() {
 }
 
 #[test]
+fn mixed_clip_actions_unfold_one_at_a_time_and_octave_pin_controls_both_paths() {
+    let mut app = SilentE2eApp::new();
+    crate::harness::select_for_selection_bar(&mut app, crate::harness::BarSelection::MultiClip);
+    let mut text = TextEngine::bundled_only();
+    let mut last = 0;
+    for w in 350..=940 {
+        let arr = arranger::layout_arranger(Rect::new(0.0, 0.0, w as f32, 480.0), app.vm());
+        let bar =
+            selection_bar::layout_selection_bar_measured(&arr, app.vm(), None, None, &mut text)
+                .unwrap();
+        let count = bar.visible_action_count();
+        assert!(
+            (last..=last + 1).contains(&count),
+            "width {w}: {last} to {count}"
+        );
+        assert_eq!(count + bar.folded.len(), 9);
+        last = count;
+    }
+    assert_eq!(last, 9);
+    for visible in [true, false, true] {
+        for (w, h) in [(960, 600), (1920, 1080)] {
+            app.set_viewport(w, h, 1.0);
+            let bar = current_selection_bar(&app).unwrap();
+            let present = bar
+                .buttons
+                .iter()
+                .any(|b| b.id == selection_bar::ID_SELBAR_OCTAVE_UP)
+                || bar
+                    .folded
+                    .iter()
+                    .any(|b| b.id == selection_bar::ID_SELBAR_OCTAVE_UP);
+            assert_eq!(present, visible);
+        }
+        app.dispatch(&[V2Action::TogglePinnedAction("octave_up".into())]);
+    }
+}
+
+#[test]
 fn t22_one_pixel_resize_closes_more_even_if_the_center_width_rounds_to_the_same_value() {
     let mut app = SilentE2eApp::new();
     app.set_viewport(983, 600, 1.0);
@@ -935,7 +973,7 @@ fn t31_every_pin_in_the_customize_menu_has_a_real_destination() {
     let win = Rect::new(0.0, 0.0, 960.0, 600.0);
     let mut tiles = 0;
     for (zone, pins) in [
-        (ActionsMenuZone::Arrange, 7),
+        (ActionsMenuZone::Arrange, 8),
         (ActionsMenuZone::Transport, 8),
     ] {
         let menu = layout_actions_menu_for_zone(Rect::new(400.0, 24.0, 24.0, 24.0), win, zone);
@@ -955,7 +993,7 @@ fn t31_every_pin_in_the_customize_menu_has_a_real_destination() {
         }
         assert_eq!(count, pins);
     }
-    assert_eq!(tiles, 23);
+    assert_eq!(tiles, 24);
 }
 
 #[test]
@@ -1024,6 +1062,8 @@ fn t30_rejected_pins_never_come_back_when_a_different_key_is_unpinned() {
             .iter()
             .any(|p| p == id)
     };
+    assert!(pinned(&app, "octave_up"));
+    toggle(&mut app, "octave_up");
     for action in ["freeze", "capture_midi", "metronome", "loop", "mixer"] {
         toggle(&mut app, action);
     }

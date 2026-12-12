@@ -32,7 +32,14 @@ pub fn can_pin(action: &str) -> bool {
     crate::topbar::is_topbar_pin_domain(action)
         || matches!(
             action,
-            "split" | "duplicate" | "consolidate" | "quantize" | "reverse" | "normalize" | "bounce"
+            "split"
+                | "duplicate"
+                | "consolidate"
+                | "quantize"
+                | "reverse"
+                | "normalize"
+                | "octave_up"
+                | "bounce"
         )
 }
 

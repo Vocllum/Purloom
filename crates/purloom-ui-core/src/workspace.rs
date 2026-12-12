@@ -187,6 +187,7 @@ pub fn default_pinned_actions() -> Vec<String> {
         "duplicate".to_owned(),
         "reverse".to_owned(),
         "normalize".to_owned(),
+        "octave_up".to_owned(),
         "quantize".to_owned(),
         "bounce".to_owned(),
         "consolidate".to_owned(),

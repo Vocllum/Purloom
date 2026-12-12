@@ -104,6 +104,8 @@ fn pin_key_for_button(id: WidgetId) -> Option<&'static str> {
         Some("reverse")
     } else if id == ID_SELBAR_NORMALIZE {
         Some("normalize")
+    } else if id == ID_SELBAR_OCTAVE_UP {
+        Some("octave_up")
     } else if id == ID_BOUNCE {
         Some("bounce")
     } else {
@@ -255,15 +257,20 @@ pub fn layout_selection_bar_measured(
     let physical_avail = (inline_right - inline_left).max(0.0);
     let budget = selection_bar_monotonic_budget(arr.toolbar.width).min(physical_avail);
 
-    let min_no_badge = PAD_X * 2.0 + MORE_BTN_W + GAP + CUSTOMIZE_W;
+    let dense = specs.len() > 7;
+    let (icon_width, gap) = if dense {
+        (23.0, 1.0)
+    } else {
+        (ICON_BTN_W, GAP)
+    };
+    let min_no_badge = PAD_X * 2.0 + MORE_BTN_W + gap + CUSTOMIZE_W;
     if budget < min_no_badge {
         return None;
     }
-    let min_with_badge = PAD_X * 2.0 + BADGE_W + BADGE_GAP + MORE_BTN_W + GAP + CUSTOMIZE_W;
-    let all_icons = PAD_X * 2.0 + CUSTOMIZE_W + specs.len() as f32 * (ICON_BTN_W + GAP);
-    let show_badge =
-        budget >= min_with_badge && !(all_icons..all_icons + BADGE_W + BADGE_GAP).contains(&budget);
-    let budget = if budget >= min_with_badge {
+    let all_icons = PAD_X * 2.0 + CUSTOMIZE_W + specs.len() as f32 * (icon_width + gap);
+    let badge_budget = if dense { all_icons } else { min_no_badge };
+    let show_badge = budget >= badge_budget + BADGE_W + BADGE_GAP;
+    let budget = if dense || show_badge {
         budget
     } else {
         min_no_badge
@@ -281,9 +288,9 @@ pub fn layout_selection_bar_measured(
         .map(|&(_, lbl, _)| (pill_ideal_width(text, Some(lbl), false, BTN_H) + 1.0).ceil())
         .collect();
 
-    let total_icon_text = chrome_base + icon_text_widths.iter().sum::<f32>() + n as f32 * GAP;
-    let total_text_only = chrome_base + text_only_widths.iter().sum::<f32>() + n as f32 * GAP;
-    let total_icon_only = chrome_base + n as f32 * (ICON_BTN_W + GAP);
+    let total_icon_text = chrome_base + icon_text_widths.iter().sum::<f32>() + n as f32 * gap;
+    let total_text_only = chrome_base + text_only_widths.iter().sum::<f32>() + n as f32 * gap;
+    let total_icon_only = chrome_base + n as f32 * (icon_width + gap);
 
     let (tier, visible_indices, visible_widths, folded) = if total_icon_text <= budget {
         (
@@ -303,13 +310,13 @@ pub fn layout_selection_bar_measured(
         (
             SelectionBarTier::IconOnly,
             (0..n).collect::<Vec<_>>(),
-            vec![ICON_BTN_W; n],
+            vec![icon_width; n],
             Vec::new(),
         )
     } else {
-        let more_slot = MORE_BTN_W + GAP;
+        let more_slot = MORE_BTN_W + gap;
         let rem = (budget - chrome_base - more_slot).max(0.0);
-        let k = ((rem / (ICON_BTN_W + GAP)).floor() as usize).min(n.saturating_sub(1));
+        let k = ((rem / (icon_width + gap)).floor() as usize).min(n.saturating_sub(1));
 
         let mut ranked: Vec<usize> = (0..n).collect();
         ranked.sort_by_key(|&i| (Reverse(keep_priority(specs[i].0)), i));
@@ -326,14 +333,14 @@ pub fn layout_selection_bar_measured(
                 folded.push(SelectionBarFoldedItem { id, label, icon });
             }
         }
-        let vis_w = vec![ICON_BTN_W; vis_idx.len()];
+        let vis_w = vec![icon_width; vis_idx.len()];
         (SelectionBarTier::IconOnly, vis_idx, vis_w, folded)
     };
 
     let has_more = !folded.is_empty();
     let content_w = visible_widths.iter().sum::<f32>()
-        + visible_widths.len() as f32 * GAP
-        + if has_more { MORE_BTN_W + GAP } else { 0.0 };
+        + visible_widths.len() as f32 * gap
+        + if has_more { MORE_BTN_W + gap } else { 0.0 };
     let total_w = (chrome_base + content_w).min(physical_avail);
     let x = (inline_right - total_w).max(inline_left);
     let rect = Rect::new(x, arr.toolbar.center().y - BAR_H * 0.5, total_w, BAR_H);
@@ -350,7 +357,7 @@ pub fn layout_selection_bar_measured(
             rect: Rect::new(bx, by, w, BTN_H),
             tier,
         });
-        bx += w + GAP;
+        bx += w + gap;
     }
     if has_more {
         buttons.push(SelectionBarButton {
@@ -360,7 +367,7 @@ pub fn layout_selection_bar_measured(
             rect: Rect::new(bx, by, MORE_BTN_W, BTN_H),
             tier: SelectionBarTier::IconOnly,
         });
-        bx += MORE_BTN_W + GAP;
+        bx += MORE_BTN_W + gap;
     }
     buttons.push(SelectionBarButton {
         id: ID_SELBAR_CUSTOMIZE,
