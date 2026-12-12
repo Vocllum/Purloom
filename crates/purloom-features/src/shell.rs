@@ -88,6 +88,7 @@ const OVL_IO_OUT_MENU: OverlayId = OverlayId(1_000_019);
 const OVL_AUTO_TARGET_MENU: OverlayId = OverlayId(1_000_020);
 const OVL_AUTO_MODE_MENU: OverlayId = OverlayId(1_000_021);
 const OVL_TOPBAR_AUTO_MODE_MENU: OverlayId = OverlayId(1_000_022);
+const OVL_PIANO_NOTES: OverlayId = OverlayId(piano_roll::ID_PR_SELBAR_MORE.0);
 
 pub(crate) const ENGINE_SAMPLE_RATES: [u32; 4] = [44_100, 48_000, 88_200, 96_000];
 pub(crate) const ENGINE_BUFFER_SIZES: [u32; 5] = [64, 128, 256, 512, 1024];
@@ -190,6 +191,10 @@ pub(crate) enum ActivePopover {
     AutoTargetMenu,
     AutoModeMenu,
     TopBarAutoModeMenu,
+    PianoNotes {
+        clip_id: u64,
+        docked: bool,
+    },
 }
 
 pub(crate) const ASSISTANT_QUICK_PROMPTS: &[(&str, &str)] = &[
@@ -753,7 +758,10 @@ impl V2Workbench {
                 .or_else(|| self.vm.tracks.first())
                 .map_or(0, |t| t.id);
         }
-        if mode == ViewMode::Edit {
+        if mode == ViewMode::Comp {
+            self.vm.select_comp_clip();
+            self.vm.refresh_multi_select_summary();
+        } else if mode == ViewMode::Edit {
             let has_midi_sel = self
                 .vm
                 .selected_clip()
@@ -1017,6 +1025,7 @@ impl V2Workbench {
             command_bar_l.as_ref().map(|c| c.rect),
             dialog_l.as_ref().map(ActiveDialogLayout::rect),
         );
+        self.sync_piano_menu(&mut pr_l, &mut dock_l);
         self.rebuild_hits(&ShellFrameLayouts {
             regions: &regions,
             top_l: &top_l,
@@ -1108,7 +1117,9 @@ impl V2Workbench {
                 {
                     self.inline_edit = None;
                 }
-                for closed in self.overlays.click_outside(pos) {
+                let closed_overlays = self.overlays.click_outside(pos);
+                let dismissed_piano_menu = closed_overlays.contains(&OVL_PIANO_NOTES);
+                for closed in closed_overlays {
                     if matches!(
                         closed,
                         OVL_FILE_MENU
@@ -1127,6 +1138,7 @@ impl V2Workbench {
                             | OVL_AUTO_TARGET_MENU
                             | OVL_AUTO_MODE_MENU
                             | OVL_TOPBAR_AUTO_MODE_MENU
+                            | OVL_PIANO_NOTES
                     ) {
                         self.popover = ActivePopover::None;
                     } else if closed == crate::actions_menu::OVL_ACTIONS_MENU {
@@ -1140,6 +1152,9 @@ impl V2Workbench {
                     } else if !matches!(closed, OVL_TOAST | OVL_MOD_MAP_BANNER | OVL_MODAL_DIALOG) {
                         self.workspace.update(WorkspaceMsg::ClosePeek(closed.0));
                     }
+                }
+                if dismissed_piano_menu {
+                    continue;
                 }
             }
             ui_events.extend(self.input.handle(ev, &self.hits));
@@ -1339,6 +1354,7 @@ impl V2Workbench {
                 command_bar_l.as_ref().map(|c| c.rect),
                 dialog_l.as_ref().map(ActiveDialogLayout::rect),
             );
+            self.sync_piano_menu(&mut pr_l, &mut dock_l);
             self.rebuild_hits(&ShellFrameLayouts {
                 regions: &regions,
                 top_l: &top_l,
@@ -1743,6 +1759,39 @@ impl V2Workbench {
         }
     }
 
+    fn sync_piano_menu(
+        &mut self,
+        piano: &mut Option<piano_roll::PianoRollLayout>,
+        dock: &mut Option<DockLayout>,
+    ) {
+        let ActivePopover::PianoNotes { clip_id, docked } = self.popover else {
+            return;
+        };
+        let layout = if docked {
+            dock.as_mut()
+                .and_then(|dock| dock.clip_editor.as_mut())
+                .and_then(|editor| editor.docked_piano_roll.as_mut())
+        } else {
+            piano.as_mut()
+        };
+        let Some(layout) = layout
+            .filter(|l| clip_id == self.vm.selected_clip_id && !l.note_selbar_more_rect.is_empty())
+        else {
+            self.popover = ActivePopover::None;
+            return;
+        };
+        layout.expand_note_menu();
+        self.overlays.open(
+            OverlayEntry::new(
+                OVL_PIANO_NOTES,
+                ZLayer::Popover,
+                layout.note_selbar_overflow_rect,
+            )
+            .anchored(layout.note_selbar_more_rect)
+            .dismiss(Dismiss::TRANSIENT),
+        );
+    }
+
     fn rebuild_hits(&mut self, l: &ShellFrameLayouts<'_>) {
         self.hits.begin_frame();
         if let Some(floor) = self.overlays.modal_floor() {
@@ -1933,7 +1982,7 @@ fn layout_active_popover(
     ws: &Workspace,
 ) -> Option<PopoverLayout> {
     let (overlay_id, anchor, raw_items, width, side) = match popover {
-        ActivePopover::None => return None,
+        ActivePopover::None | ActivePopover::PianoNotes { .. } => return None,
         ActivePopover::FileMenu => (
             OVL_FILE_MENU,
             top_l.menu,

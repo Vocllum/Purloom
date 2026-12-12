@@ -233,10 +233,12 @@ pub(crate) fn layout_inspector_for(
             }
         }
         // Clip section
-        let row2_y = y + 18.0 + 36.0 + 14.0;
-        clip_loop = Rect::new(rect.x + pad, row2_y, cw3, 20.0);
-        clip_gain = Rect::new(rect.x + pad + (cw3 + gap3), row2_y, cw3, 20.0);
-        clip_transpose = Rect::new(rect.x + pad + (cw3 + gap3) * 2.0, row2_y, cw3, 20.0);
+        if vm.view_mode != ViewMode::Comp || vm.comp_reference_clip().is_some() {
+            let row2_y = y + 18.0 + 36.0 + 14.0;
+            clip_loop = Rect::new(rect.x + pad, row2_y, cw3, 20.0);
+            clip_gain = Rect::new(rect.x + pad + (cw3 + gap3), row2_y, cw3, 20.0);
+            clip_transpose = Rect::new(rect.x + pad + (cw3 + gap3) * 2.0, row2_y, cw3, 20.0);
+        }
         let q_y = y + 18.0 + 36.0 * 2.0 + 14.0;
         quantize_chip = Rect::new(rect.x + pad, q_y, half, 22.0);
         groove_field = Rect::new(rect.x + pad + half + 6.0, q_y, half, 22.0);
@@ -523,11 +525,8 @@ pub fn inspector_header_texts(vm: &StudioViewModel) -> (String, String) {
             format!("{} 个片段 · {tr_name}", summary.clips.count),
         )
     } else if vm.view_mode == ViewMode::Comp {
-        let comp_clip = vm
-            .selected_clip()
-            .filter(|c| c.track_id == vm.selected_track_id)
-            .or_else(|| vm.clips.iter().find(|c| c.track_id == vm.selected_track_id));
-        let title = comp_clip
+        let title = vm
+            .comp_reference_clip()
             .map(|c| c.title.clone())
             .or_else(|| tr.map(|t| t.name.clone()))
             .unwrap_or_else(|| "未选择片段".to_owned());
@@ -796,13 +795,16 @@ pub fn paint_inspector(
         }
 
         // Clip parameter grid (`片段` / `音频片段`)
+        let inspected_clip = if vm.view_mode == ViewMode::Comp {
+            vm.comp_reference_clip()
+        } else {
+            vm.selected_clip()
+        };
         let clip_count = summary.clips.count;
         let clip_hdr = if clip_count > 1 && summary.clips.kind_mixed {
             "片段 · 混合"
         } else if vm.view_mode == ViewMode::Comp
-            || vm
-                .selected_clip()
-                .is_some_and(|c| c.kind == ClipKindVm::Audio)
+            || inspected_clip.is_some_and(|c| c.kind == ClipKindVm::Audio)
         {
             "音频片段"
         } else {
@@ -835,7 +837,7 @@ pub fn paint_inspector(
             gain_mix,
             trans_str,
             trans_mix,
-        ) = if let Some(c) = vm.selected_clip() {
+        ) = if let Some(c) = inspected_clip {
             let loop_whole = c.loop_bars.floor() as u32;
             let loop_beats =
                 ((c.loop_bars.fract() * f32::from(meter)).round() as u32) % u32::from(meter);
@@ -913,12 +915,12 @@ pub fn paint_inspector(
         let half = (inner_w - 6.0) * 0.5;
         let (l1, v1, l2, v2, v2_mix): (&str, String, &str, String, bool) =
             if vm.view_mode == ViewMode::Comp {
-                let elastic = if vm.selected_clip().is_some() {
+                let elastic = if inspected_clip.is_some() {
                     "Elastic · Mono".to_owned()
                 } else {
                     "—".to_owned()
                 };
-                let pitch_ct = vm.selected_clip().map_or(0, |c| c.transpose * 100);
+                let pitch_ct = inspected_clip.map_or(0, |c| c.transpose * 100);
                 (
                     "伸缩",
                     elastic,

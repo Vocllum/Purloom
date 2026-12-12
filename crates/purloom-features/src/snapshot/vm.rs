@@ -157,8 +157,11 @@ impl StudioViewModel {
         }
         self.clip_warps = project_clip_warps(project);
         self.sends = project_sends_for_track(project, self.selected_track_id);
-        self.midi_notes = project_notes_for_clip(project, self.selected_clip_id);
         self.comp_takes = project_comp_takes_for_track(project, self.selected_track_id);
+        if self.view_mode == ViewMode::Comp {
+            self.select_comp_clip();
+        }
+        self.midi_notes = project_notes_for_clip(project, self.selected_clip_id);
         self.selected_track_ids
             .retain(|id| self.tracks.iter().any(|t| t.id == *id));
         if self.selected_track_ids.is_empty() && self.selected_track_id != 0 {
@@ -494,6 +497,57 @@ impl StudioViewModel {
 
     pub fn selected_clip(&self) -> Option<&ClipVm> {
         self.clips.iter().find(|c| c.id == self.selected_clip_id)
+    }
+
+    pub(crate) fn comp_reference_clip(&self) -> Option<&ClipVm> {
+        let on_track =
+            |c: &&ClipVm| c.track_id == self.selected_track_id && c.kind == ClipKindVm::Audio;
+        self.selected_clip()
+            .filter(on_track)
+            .or_else(|| {
+                self.comp_takes
+                    .iter()
+                    .filter_map(|t| t.source_clip_id)
+                    .find_map(|id| self.clips.iter().find(|c| c.id == id).filter(on_track))
+            })
+            .or_else(|| self.clips.iter().find(on_track))
+    }
+
+    pub(crate) fn select_comp_clip(&mut self) {
+        let ms_per_tick = 60_000.0 / (self.bpm.max(20.0) * PPQ);
+        let (id, gain, fade_in, fade_out) =
+            self.comp_reference_clip()
+                .map_or((0, 0.0, 0.0, 0.0), |clip| {
+                    (
+                        clip.id,
+                        clip.gain_db,
+                        clip.fade_in_ticks,
+                        clip.fade_out_ticks,
+                    )
+                });
+        self.comp_clip_gain_db = gain;
+        self.comp_fade_in_ms = (fade_in * ms_per_tick) as f32;
+        self.comp_fade_out_ms = (fade_out * ms_per_tick) as f32;
+        if self.selected_clip_id != id {
+            self.selected_note_ids.clear();
+        }
+        self.selected_clip_id = id;
+        self.selected_clip_ids.clear();
+        if id != 0 {
+            self.selected_clip_ids.push(id);
+        }
+        self.selected_track_ids.clear();
+        if self.selected_track_id != 0 {
+            self.selected_track_ids.push(self.selected_track_id);
+        }
+    }
+
+    pub(crate) fn clip_edit_target(&self) -> Option<&ClipVm> {
+        if self.view_mode == ViewMode::Comp {
+            self.comp_reference_clip()
+        } else {
+            self.selected_clip().or_else(|| self.clips.first())
+        }
     }
 
     pub fn selected_device(&self) -> Option<&DeviceVm> {

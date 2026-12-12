@@ -6,10 +6,13 @@ use purloom_app::v2_app::V2HeadlessApp;
 use purloom_app::{QueuedV2Dialogs, V2Controller};
 use purloom_core::ClipId;
 use purloom_features::{
-    inspector, piano_roll, topbar, ClipKindVm, TrackKindVm, V2Action, ViewMode,
+    comping, device_dock, footer, inspector, mixer, piano_roll, topbar, ClipKindVm, TrackKindVm,
+    V2Action, ViewMode,
 };
-use purloom_gfx::{Color, Rect};
-use purloom_ui_core::{InputEvent, Modifiers, PointerButton, ThemeId, ThemeManifest, WidgetId};
+use purloom_gfx::{Color, Point, Rect};
+use purloom_ui_core::{
+    InputEvent, Key, Modifiers, PointerButton, Sense, ThemeId, ThemeManifest, WidgetId,
+};
 
 fn null_services() -> Services {
     Services::null(Arc::new(|| {}))
@@ -27,6 +30,10 @@ fn rect_intersection_area(a: Rect, b: Rect) -> f32 {
 }
 
 fn click_widget(app: &mut V2HeadlessApp, w: u32, h: u32, id: WidgetId, t0: f64) {
+    click_control(app.controller_mut(), w, h, id, t0);
+}
+
+fn click_control(app: &mut V2Controller, w: u32, h: u32, id: WidgetId, t0: f64) {
     let _ = app.workbench_mut().frame(w, h, 1.0, 1.0 / 60.0, &[]);
     let rect = app
         .workbench()
@@ -34,7 +41,10 @@ fn click_widget(app: &mut V2HeadlessApp, w: u32, h: u32, id: WidgetId, t0: f64) 
         .get(id)
         .unwrap_or_else(|| panic!("expected widget {id:?} to be hit-testable at {w}x{h}"))
         .rect;
-    let pt = rect.center();
+    click_at(app, w, h, rect.center(), t0);
+}
+
+fn click_at(app: &mut V2Controller, w: u32, h: u32, pt: Point, t0: f64) {
     let events = [
         InputEvent::PointerMove {
             pos: pt,
@@ -52,12 +62,10 @@ fn click_widget(app: &mut V2HeadlessApp, w: u32, h: u32, id: WidgetId, t0: f64) 
             time: t0 + 0.04,
         },
     ];
-    let _ = app.tick(w, h, 1.0, 1.0 / 60.0, &events, t0 + 0.05);
+    let _ = app.step_logical(w, h, 1.0, 1.0 / 60.0, &events, t0 + 0.05);
 }
 
-#[test]
-fn pv5_03_piano_roll_selbar_zero_grid_overlap_and_960x600_overflow_reachable() {
-    piano_roll::set_selbar_overflow_open(false);
+fn piano_with_selection() -> V2HeadlessApp {
     let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
     let keys_tid = app
         .vm()
@@ -82,8 +90,197 @@ fn pv5_03_piano_roll_selbar_zero_grid_overlap_and_960x600_overflow_reachable() {
         note.selected = true;
     }
 
+    app
+}
+
+fn overflow_visible(app: &mut V2HeadlessApp) -> bool {
+    let _ = app.workbench_mut().frame(960, 600, 1.0, 1.0 / 60.0, &[]);
+    app.workbench()
+        .hit_stack()
+        .get(piano_roll::ID_PR_SELBAR_HALF_TIME)
+        .is_some()
+}
+
+fn note_count(app: &V2HeadlessApp) -> usize {
+    app.studio()
+        .project()
+        .note_clip(ClipId(app.vm().selected_clip_id))
+        .unwrap()
+        .notes()
+        .len()
+}
+
+fn check_grid_edit_under_menu(tool: WidgetId, offset_y: f32, delta: isize) {
+    let mut app = piano_with_selection();
+    click_widget(&mut app, 960, 600, tool, 0.1);
+    let hits = app.workbench().hit_stack();
+    let grid = hits.get(piano_roll::ID_PR_GRID).unwrap().rect;
+    let more = hits.get(piano_roll::ID_PR_SELBAR_MORE).unwrap().rect;
+    let gap = Point::new(more.right() - 47.0, grid.y + offset_y);
+    let under = hits.hit(gap, Sense::CLICK).unwrap().id;
+    if tool == piano_roll::ID_PR_DRAW {
+        assert_eq!(under, piano_roll::ID_PR_GRID);
+    } else {
+        assert!(app
+            .vm()
+            .midi_notes
+            .iter()
+            .any(|note| under == piano_roll::ID_PR_NOTE_BASE.child(note.id)));
+    }
+    click_widget(&mut app, 960, 600, piano_roll::ID_PR_SELBAR_MORE, 0.2);
+    assert!(overflow_visible(&mut app));
+    let count = note_count(&app);
+    let revision = app.studio().revision();
+    click_at(app.controller_mut(), 960, 600, gap, 0.3);
+    assert_eq!(app.studio().revision(), revision);
+    assert_eq!(
+        note_count(&app),
+        count,
+        "the first click edited through the note menu"
+    );
+    assert!(!overflow_visible(&mut app));
+    click_at(app.controller_mut(), 960, 600, gap, 0.8);
+    assert_eq!(note_count(&app), count.checked_add_signed(delta).unwrap());
+}
+
+#[test]
+fn piano_menu_gap_blocks_note_drawing() {
+    check_grid_edit_under_menu(piano_roll::ID_PR_DRAW, 6.5, 1);
+}
+
+#[test]
+fn piano_menu_gap_blocks_note_deletion() {
+    check_grid_edit_under_menu(piano_roll::ID_PR_SLICE, 33.5, -1);
+}
+
+#[test]
+fn piano_menu_is_local_to_each_workbench() {
+    let mut first = piano_with_selection();
+    let mut second = piano_with_selection();
+    click_widget(&mut first, 960, 600, piano_roll::ID_PR_SELBAR_MORE, 0.1);
+    assert!(overflow_visible(&mut first));
+    assert!(!overflow_visible(&mut second));
+    assert!(overflow_visible(&mut first));
+}
+
+#[test]
+fn piano_menu_closes_on_resize_and_works_in_the_dock() {
+    let mut app = piano_with_selection();
+    click_widget(&mut app, 960, 600, piano_roll::ID_PR_SELBAR_MORE, 0.1);
+    assert!(overflow_visible(&mut app));
+    let _ = app.workbench_mut().frame(1920, 1080, 1.0, 1.0 / 60.0, &[]);
+    assert!(app
+        .workbench()
+        .hit_stack()
+        .get(piano_roll::ID_PR_SELBAR_MORE)
+        .is_none());
+    assert!(!overflow_visible(&mut app));
+    let wb = app.workbench_mut();
+    wb.set_view_mode(ViewMode::Arrange);
+    wb.workspace.bottom_tab = purloom_ui_core::BottomTab::Clip;
+    wb.workspace.bottom_open = true;
+    click_widget(&mut app, 1280, 720, piano_roll::ID_PR_SELBAR_MORE, 0.2);
+    let hits = app.workbench().hit_stack();
+    let button = hits.get(piano_roll::ID_PR_SELBAR_DOUBLE_TIME).unwrap();
+    assert_eq!(button.layer, purloom_ui_core::ZLayer::Popover);
+    assert_eq!(
+        hits.hit(button.rect.center(), Sense::CLICK).unwrap().id,
+        button.id
+    );
+    click_widget(&mut app, 1280, 720, piano_roll::ID_PR_SELBAR_MORE, 0.3);
+    assert!(app
+        .workbench()
+        .hit_stack()
+        .get(piano_roll::ID_PR_SELBAR_DOUBLE_TIME)
+        .is_none());
+}
+
+#[test]
+fn piano_menu_opens_in_the_roll_that_owns_the_clicked_toggle() {
+    for (w, h) in [(1920, 1080), (1280, 720)] {
+        let mut app = piano_with_selection();
+        let wb = app.workbench_mut();
+        wb.workspace.bottom_tab = purloom_ui_core::BottomTab::Clip;
+        wb.workspace.bottom_height = 200.0;
+        click_widget(&mut app, w, h, footer::ID_TOGGLE_BOTTOM, 0.1);
+        assert_eq!(app.vm().view_mode, ViewMode::Edit);
+        let bounds = purloom_features::compute_shell_regions_for_vm(
+            Rect::new(0.0, 0.0, w as f32, h as f32),
+            &app.workbench().workspace,
+            app.vm(),
+        );
+        let dock = bounds.bottom.unwrap();
+        let more = app
+            .workbench()
+            .hit_stack()
+            .get(piano_roll::ID_PR_SELBAR_MORE)
+            .unwrap()
+            .rect;
+        assert!(dock.contains(more.center()));
+        click_at(app.controller_mut(), w, h, more.center(), 0.2);
+        let hits = app.workbench().hit_stack();
+        let button = hits
+            .get(piano_roll::ID_PR_SELBAR_DELETE)
+            .expect("docked menu exposes delete");
+        assert!(
+            dock.contains(button.rect.center()) && button.layer == purloom_ui_core::ZLayer::Popover,
+            "wrong menu at {w}x{h}"
+        );
+        let count = note_count(&app);
+        let selected = app.vm().effective_selected_note_ids().len();
+        click_widget(&mut app, w, h, piano_roll::ID_PR_SELBAR_DELETE, 0.3);
+        assert_eq!(note_count(&app), count - selected);
+        app.dispatch_actions(&[V2Action::Undo]);
+        assert_eq!(note_count(&app), count);
+    }
+}
+
+#[test]
+fn piano_menu_escape_preserves_selection() {
+    let mut app = piano_with_selection();
+    click_widget(&mut app, 960, 600, piano_roll::ID_PR_SELBAR_MORE, 0.1);
+    assert!(overflow_visible(&mut app));
+    let selected = app.vm().effective_selected_note_ids();
+    let _ = app.tick(
+        960,
+        600,
+        1.0,
+        1.0 / 60.0,
+        &[InputEvent::Key {
+            key: Key::Escape,
+            mods: Modifiers::default(),
+        }],
+        0.2,
+    );
+    assert!(!overflow_visible(&mut app));
+    assert_eq!(app.vm().effective_selected_note_ids(), selected);
+}
+
+#[test]
+fn piano_menu_outside_click_dismisses_before_grid_edit() {
+    let mut app = piano_with_selection();
+    click_widget(&mut app, 960, 600, piano_roll::ID_PR_DRAW, 0.1);
+    click_widget(&mut app, 960, 600, piano_roll::ID_PR_SELBAR_MORE, 0.2);
+    assert!(overflow_visible(&mut app));
+    let grid = app
+        .workbench()
+        .hit_stack()
+        .get(piano_roll::ID_PR_GRID)
+        .unwrap()
+        .rect;
+    let outside = Point::new(grid.x + 5.0, grid.y + 5.0);
+    let count = note_count(&app);
+    click_at(app.controller_mut(), 960, 600, outside, 0.3);
+    assert!(!overflow_visible(&mut app));
+    assert_eq!(note_count(&app), count);
+    click_at(app.controller_mut(), 960, 600, outside, 0.8);
+    assert_eq!(note_count(&app), count + 1);
+}
+
+#[test]
+fn pv5_03_piano_roll_selbar_zero_grid_overlap_and_960x600_overflow_reachable() {
+    let mut app = piano_with_selection();
     for (w, h) in [(1920_u32, 1080_u32), (1280, 720), (960, 600)] {
-        piano_roll::set_selbar_overflow_open(false);
         let regions = purloom_features::compute_shell_regions_for_vm(
             Rect::new(0.0, 0.0, w as f32, h as f32),
             &app.workbench().workspace,
@@ -132,28 +329,54 @@ fn pv5_03_piano_roll_selbar_zero_grid_overlap_and_960x600_overflow_reachable() {
     );
     click_widget(&mut app, 960, 600, piano_roll::ID_PR_SELBAR_MORE, 0.10);
     assert!(
-        piano_roll::is_selbar_overflow_open(),
+        overflow_visible(&mut app),
         "clicking ⋯ must open overflow menu"
     );
-    let pr_960_open = piano_roll::layout_piano_roll(regions_960.center, app.vm());
-    let total_exposed =
-        pr_960_open.note_selbar_btns.len() + pr_960_open.note_selbar_overflow_btns.len();
+    let hits = app.workbench().hit_stack();
+    for id in [
+        piano_roll::ID_PR_SELBAR_QUANTIZE,
+        piano_roll::ID_PR_SELBAR_LEGATO,
+        piano_roll::ID_PR_SELBAR_OCT_DOWN,
+        piano_roll::ID_PR_SELBAR_OCT_UP,
+        piano_roll::ID_PR_SELBAR_HUMANIZE,
+        piano_roll::ID_PR_SELBAR_HALF_TIME,
+        piano_roll::ID_PR_SELBAR_DOUBLE_TIME,
+        piano_roll::ID_PR_SELBAR_DELETE,
+    ] {
+        let rect = hits.get(id).expect("note action must be exposed").rect;
+        assert_eq!(hits.hit(rect.center(), Sense::CLICK).unwrap().id, id);
+        assert_eq!(rect_intersection_area(rect, pr_960_closed.grid_rect), 0.0);
+    }
+    let humanize = hits.get(piano_roll::ID_PR_SELBAR_HUMANIZE).unwrap().rect;
+    let half = hits.get(piano_roll::ID_PR_SELBAR_HALF_TIME).unwrap().rect;
+    let gap = Point::new((humanize.right() + half.x) * 0.5, half.center().y);
+    assert!(humanize.right() < gap.x && gap.x < half.x);
+    let background = hits
+        .hit(gap, Sense::CLICK)
+        .expect("menu padding captures clicks");
+    assert_eq!(background.layer, purloom_ui_core::ZLayer::Popover);
     assert_eq!(
-        total_exposed, 7,
-        "all 7 note actions must be reachable at 960x600 when overflow is opened"
+        rect_intersection_area(background.rect, pr_960_closed.grid_rect),
+        0.0
     );
+    let background = background.rect;
+    let open = app.workbench_mut().frame(960, 600, 1.0, 1.0 / 60.0, &[]);
+    assert!(open.frame.overlay_occluders.contains(&background));
+    let revision = app.studio().revision();
+    click_at(app.controller_mut(), 960, 600, gap, 0.15);
+    assert!(overflow_visible(&mut app));
+    assert_eq!(app.studio().revision(), revision);
 
     // Clicking Half-Speed from the open overflow menu runs Half-Speed and auto-closes the popover.
     click_widget(&mut app, 960, 600, piano_roll::ID_PR_SELBAR_HALF_TIME, 0.20);
     assert!(
-        !piano_roll::is_selbar_overflow_open(),
+        !overflow_visible(&mut app),
         "clicking a note action must auto-close the overflow menu"
     );
 }
 
 #[test]
-fn pv5_03_all_7_note_actions_numerical_accuracy_unselected_untouched_and_single_undo() {
-    piano_roll::set_selbar_overflow_open(false);
+fn pv5_03_all_8_note_actions_numerical_accuracy_unselected_untouched_and_single_undo() {
     let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
     app.dispatch_actions(&[V2Action::AddTrack {
         kind: TrackKindVm::Midi,
@@ -348,9 +571,73 @@ fn pv5_03_all_7_note_actions_numerical_accuracy_unselected_untouched_and_single_
     app.dispatch_actions(&[V2Action::Undo]);
     assert_eq!(snapshot_notes(&app), base, "Half-Speed must undo in 1 step");
 
+    select_pair(&mut app);
+    click_widget(&mut app, 960, 600, piano_roll::ID_PR_SELBAR_MORE, 0.35);
+    click_widget(
+        &mut app,
+        960,
+        600,
+        piano_roll::ID_PR_SELBAR_DOUBLE_TIME,
+        0.45,
+    );
+    let after_double = snapshot_notes(&app);
+    assert_eq!(after_double[0].1, anchor);
+    assert_eq!(after_double[0].2, base[0].2 / 2);
+    assert_eq!(after_double[1].1 - anchor, (base[1].1 - anchor) / 2);
+    assert_eq!(after_double[1].2, base[1].2 / 2);
+    assert_eq!(after_double[2], sentinel);
+    assert_eq!(app.notices().last().map(String::as_str), Some("已应用倍速"));
+    assert!(!overflow_visible(&mut app));
+    app.dispatch_actions(&[V2Action::Undo]);
+    assert_eq!(
+        snapshot_notes(&app),
+        base,
+        "Double-Speed must undo in 1 step"
+    );
+
+    let length = |app: &V2HeadlessApp| {
+        app.studio()
+            .project()
+            .note_clip(ClipId(cid))
+            .unwrap()
+            .length
+            .0
+    };
+    let old_length = length(&app);
+    app.dispatch_actions(&[V2Action::AddNote {
+        clip_id: cid,
+        start_tick: old_length - 240,
+        length_ticks: 240,
+        key: 70,
+        velocity: 90,
+    }]);
+    let with_tail = snapshot_notes(&app);
+    assert_eq!(with_tail.len(), 4);
+    let tail = with_tail[3].0;
+    app.workbench_mut().vm.selected_note_ids = vec![tail];
+    for n in &mut app.workbench_mut().vm.midi_notes {
+        n.selected = n.id == tail;
+    }
+    click_widget(
+        &mut app,
+        1920,
+        1080,
+        piano_roll::ID_PR_SELBAR_HALF_TIME,
+        0.55,
+    );
+    assert_eq!(length(&app), old_length + 240);
+    let extended = snapshot_notes(&app);
+    assert_eq!(extended[..3], base);
+    assert_eq!(extended[3].2, 480);
+    app.dispatch_actions(&[V2Action::Undo]);
+    assert_eq!(length(&app), old_length);
+    assert_eq!(snapshot_notes(&app), with_tail);
+    app.dispatch_actions(&[V2Action::Undo]);
+    assert_eq!(snapshot_notes(&app), base);
+
     // 6. Delete via actual button click: removes both selected notes, sentinel untouched, single-step undo
     select_pair(&mut app);
-    click_widget(&mut app, 1920, 1080, piano_roll::ID_PR_SELBAR_DELETE, 0.40);
+    click_widget(&mut app, 1920, 1080, piano_roll::ID_PR_SELBAR_DELETE, 0.65);
     let after_del = snapshot_notes(&app);
     assert_eq!(
         after_del,
@@ -432,6 +719,89 @@ fn pv6_02_transport_capsule_follows_all_7_themes_and_custom_json_with_aa_contras
 }
 
 #[test]
+fn comp_empty_track_has_no_clip_edit_targets() {
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+    assert!(!app.vm().clips.is_empty());
+    app.dispatch_actions(&[V2Action::AddTrack {
+        kind: TrackKindVm::AudioOrInstrument,
+        name: Some("空轨".to_owned()),
+    }]);
+    let tid = app.vm().selected_track_id;
+    app.dispatch_actions(&[V2Action::SelectTrack(tid)]);
+    click_widget(&mut app, 1920, 1080, footer::ID_TOGGLE_COMP, 0.1);
+    assert_eq!(app.vm().view_mode, ViewMode::Comp);
+    assert_eq!(app.vm().selected_track_id, tid);
+    assert_eq!(inspector::inspector_header_texts(app.vm()).0, "空轨");
+    let _ = app.workbench_mut().frame(1920, 1080, 1.0, 1.0 / 60.0, &[]);
+    let hits = app.workbench().hit_stack();
+    assert!(hits.get(comping::ID_COMP_SCRUB_XFADE).is_some());
+    for id in [
+        inspector::ID_INSP_CLIP_LOOP,
+        inspector::ID_INSP_CLIP_GAIN,
+        inspector::ID_INSP_CLIP_TRANSPOSE,
+        comping::ID_COMP_SCRUB_GAIN,
+        comping::ID_COMP_SCRUB_FADE_IN,
+        comping::ID_COMP_SCRUB_FADE_OUT,
+    ] {
+        assert!(
+            hits.get(id).is_none(),
+            "empty track offers clip control {id:?}"
+        );
+    }
+    assert!(app.vm().effective_selected_clip_ids().is_empty());
+    click_widget(&mut app, 1920, 1080, footer::ID_TOGGLE_BOTTOM, 0.2);
+    click_widget(&mut app, 1920, 1080, device_dock::ID_TAB_CLIP, 0.3);
+    let workspace = &app.workbench().workspace;
+    assert_eq!(workspace.bottom_tab, purloom_ui_core::BottomTab::Clip);
+    let dock = device_dock::layout_dock(Rect::new(0.0, 0.0, 1200.0, 264.0), app.vm(), workspace);
+    assert!(dock.clip_editor.is_none());
+    let _ = app.workbench_mut().frame(1920, 1080, 1.0, 1.0 / 60.0, &[]);
+    assert!(app
+        .workbench()
+        .hit_stack()
+        .get(device_dock::ID_CLIP_DOCK_LOOP)
+        .is_none());
+}
+
+#[test]
+fn comp_does_not_offer_audio_controls_for_midi_only_tracks() {
+    let mut app = piano_with_selection();
+    let track = app.vm().selected_track_id;
+    click_widget(&mut app, 1920, 1080, footer::ID_TOGGLE_COMP, 0.1);
+    assert_eq!(app.vm().view_mode, ViewMode::Comp);
+    assert_eq!(app.vm().selected_track_id, track);
+    assert!(app
+        .workbench()
+        .hit_stack()
+        .get(inspector::ID_INSP_CLIP_LOOP)
+        .is_none());
+    assert!(app
+        .workbench()
+        .hit_stack()
+        .get(comping::ID_COMP_SCRUB_GAIN)
+        .is_none());
+    assert_eq!(app.vm().selected_clip_id, 0);
+    let revision = app.studio().revision();
+    let _ = app.tick(
+        1920,
+        1080,
+        1.0,
+        1.0 / 60.0,
+        &[InputEvent::Key {
+            key: Key::Delete,
+            mods: Modifiers::default(),
+        }],
+        0.2,
+    );
+    assert_eq!(app.studio().revision(), revision);
+    assert!(app
+        .studio()
+        .project()
+        .track(purloom_core::TrackId(track))
+        .is_some());
+}
+
+#[test]
 fn v19_comp_view_inspector_title_matches_selected_comp_track() {
     let tmp = std::env::temp_dir().join(format!("purloom_wp1e_v19_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -483,5 +853,101 @@ fn v19_comp_view_inspector_title_matches_selected_comp_track() {
         subtitle.contains(&comp_track_name),
         "Comp view inspector subtitle '{subtitle}' must reference comp track '{comp_track_name}'"
     );
+
+    let target = ctrl.studio().take_lanes(purloom_core::TrackId(comp_tid))[0]
+        .source_clip
+        .unwrap();
+    let insert = ctrl.vm().selected_track().unwrap().insert_states[0].0;
+    ctrl.dispatch_actions(&[V2Action::SelectClip(other_clip.id)]);
+    click_control(&mut ctrl, 1920, 1080, footer::ID_VIEW_MIX, 0.1);
+    assert_eq!(ctrl.vm().view_mode, ViewMode::Mix);
+    click_control(
+        &mut ctrl,
+        1920,
+        1080,
+        mixer::ID_MIX_INSERT_BASE.child(insert),
+        0.2,
+    );
+    assert_eq!(ctrl.vm().selected_track_id, comp_tid);
+    click_control(&mut ctrl, 1920, 1080, footer::ID_TOGGLE_COMP, 0.3);
+    assert_eq!(ctrl.vm().view_mode, ViewMode::Comp);
+    let target_title = &ctrl
+        .vm()
+        .clips
+        .iter()
+        .find(|c| c.id == target.0)
+        .unwrap()
+        .title;
+    assert_eq!(
+        &inspector::inspector_header_texts(ctrl.vm()).0,
+        target_title
+    );
+    let loops = |app: &V2Controller| {
+        (
+            app.studio()
+                .clip_mix_props(ClipId(other_clip.id))
+                .loop_enabled,
+            app.studio().clip_mix_props(target).loop_enabled,
+        )
+    };
+    let before = loops(&ctrl);
+    click_control(&mut ctrl, 1920, 1080, inspector::ID_INSP_CLIP_LOOP, 0.4);
+    assert_eq!(loops(&ctrl), (before.0, !before.1));
+    assert_eq!(ctrl.vm().selected_clip_id, target.0);
+    ctrl.dispatch_actions(&[V2Action::Undo]);
+    assert_eq!(loops(&ctrl), before);
+
+    let second = ctrl.studio().take_lanes(purloom_core::TrackId(comp_tid))[1]
+        .source_clip
+        .unwrap();
+    ctrl.dispatch_actions(&[V2Action::SelectClip(second.0)]);
+    let _ = ctrl.poll_and_sync(0.5);
+    assert_eq!(ctrl.vm().selected_clip_id, second.0);
+    let _ = ctrl.workbench_mut().frame(1920, 1080, 1.0, 1.0 / 60.0, &[]);
+    let pos = ctrl
+        .workbench()
+        .hit_stack()
+        .get(comping::ID_COMP_SCRUB_GAIN)
+        .unwrap()
+        .rect
+        .center();
+    let gain = |app: &V2Controller, id| app.studio().clip_mix_props(id).gain_db;
+    let gains = (gain(&ctrl, target), gain(&ctrl, second));
+    let _ = ctrl.step_logical(
+        1920,
+        1080,
+        1.0,
+        1.0 / 60.0,
+        &[InputEvent::Wheel {
+            pos,
+            delta: Point::new(0.0, 1.0),
+            mods: Modifiers::default(),
+        }],
+        0.6,
+    );
+    let _ = ctrl.poll_and_sync(0.7);
+    assert_eq!(gain(&ctrl, target), gains.0);
+    assert_ne!(gain(&ctrl, second), gains.1);
+    assert_eq!(ctrl.vm().comp_clip_gain_db, gain(&ctrl, second));
+
+    click_control(&mut ctrl, 1920, 1080, footer::ID_VIEW_ARRANGE, 0.8);
+    ctrl.dispatch_actions(&[V2Action::CreateClip {
+        track_id: comp_tid,
+        start_tick: 38400.0,
+        length_ticks: 3840.0,
+    }]);
+    let _ = ctrl.poll_and_sync(0.9);
+    let midi = ctrl.vm().selected_clip().unwrap();
+    assert_eq!((midi.kind, midi.track_id), (ClipKindVm::Midi, comp_tid));
+    let midi_id = ClipId(midi.id);
+    let midi_props = ctrl.studio().clip_mix_props(midi_id);
+    let before = loops(&ctrl);
+    click_control(&mut ctrl, 1920, 1080, footer::ID_TOGGLE_COMP, 1.0);
+    click_control(&mut ctrl, 1920, 1080, inspector::ID_INSP_CLIP_LOOP, 1.1);
+    assert_eq!(ctrl.studio().clip_mix_props(midi_id), midi_props);
+    assert_eq!(loops(&ctrl), (before.0, !before.1));
+    assert_eq!(ctrl.vm().selected_clip_id, target.0);
+    ctrl.dispatch_actions(&[V2Action::Undo]);
+    assert_eq!(loops(&ctrl), before);
     let _ = std::fs::remove_dir_all(&tmp);
 }

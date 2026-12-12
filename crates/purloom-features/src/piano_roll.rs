@@ -48,28 +48,20 @@ pub const ID_PR_SELBAR_OCT_DOWN: WidgetId = WidgetId::named("pr.selbar.oct_down"
 pub const ID_PR_SELBAR_OCT_UP: WidgetId = WidgetId::named("pr.selbar.oct_up");
 pub const ID_PR_SELBAR_HUMANIZE: WidgetId = WidgetId::named("pr.selbar.humanize");
 pub const ID_PR_SELBAR_HALF_TIME: WidgetId = WidgetId::named("pr.selbar.half_time");
+pub const ID_PR_SELBAR_DOUBLE_TIME: WidgetId = WidgetId::named("pr.selbar.double_time");
 pub const ID_PR_SELBAR_DELETE: WidgetId = WidgetId::named("pr.selbar.delete");
 pub const ID_PR_SELBAR_MORE: WidgetId = WidgetId::named("pr.selbar.more");
 
-thread_local! {
-    static PR_SELBAR_OVERFLOW_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub fn is_selbar_overflow_open() -> bool {
-    PR_SELBAR_OVERFLOW_OPEN.with(std::cell::Cell::get)
-}
-
-pub fn set_selbar_overflow_open(open: bool) {
-    PR_SELBAR_OVERFLOW_OPEN.with(|c| c.set(open));
-}
-
-pub fn toggle_selbar_overflow() -> bool {
-    PR_SELBAR_OVERFLOW_OPEN.with(|c| {
-        let next = !c.get();
-        c.set(next);
-        next
-    })
-}
+const NOTE_ACTIONS: [(WidgetId, &str, f32); 8] = [
+    (ID_PR_SELBAR_QUANTIZE, "量化", 40.0),
+    (ID_PR_SELBAR_LEGATO, "连奏", 40.0),
+    (ID_PR_SELBAR_OCT_DOWN, "-12", 34.0),
+    (ID_PR_SELBAR_OCT_UP, "+12", 36.0),
+    (ID_PR_SELBAR_HUMANIZE, "人性化", 50.0),
+    (ID_PR_SELBAR_HALF_TIME, "半速", 40.0),
+    (ID_PR_SELBAR_DOUBLE_TIME, "倍速", 40.0),
+    (ID_PR_SELBAR_DELETE, "删除", 40.0),
+];
 
 const KEY_COL_W: f32 = 48.0;
 
@@ -123,6 +115,32 @@ pub struct PianoRollLayout {
 }
 
 impl PianoRollLayout {
+    pub(crate) fn expand_note_menu(&mut self) {
+        let folded = &NOTE_ACTIONS[self.note_selbar_btns.len()..];
+        let row_width =
+            |row: &[(WidgetId, &str, f32)]| row.iter().map(|(_, _, w)| w + 3.0).sum::<f32>() - 3.0;
+        let cols = if row_width(folded) + 16.0 <= self.upper_sheet.width {
+            folded.len()
+        } else {
+            folded.len().div_ceil(2)
+        };
+        let rows = folded.chunks(cols);
+        let width = rows.clone().map(row_width).fold(0.0, f32::max) + 8.0;
+        let height = 2.0 + 24.0 * rows.len() as f32;
+        let x = self.note_selbar_rect.right() - width;
+        let y = self.note_selbar_rect.bottom();
+        self.note_selbar_overflow_rect = Rect::new(x, y, width, height);
+        for (i, row) in rows.enumerate() {
+            let mut bx = x + 4.0;
+            let by = y + 2.0 + i as f32 * 24.0;
+            for &(id, label, w) in row {
+                self.note_selbar_overflow_btns
+                    .push((id, label, Rect::new(bx, by, w, 22.0)));
+                bx += w + 3.0;
+            }
+        }
+    }
+
     pub fn row_count(&self) -> usize {
         if !self.visible_pitches.is_empty() {
             self.visible_pitches.len()
@@ -556,28 +574,14 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
     let mut note_selbar_rect = Rect::ZERO;
     let mut note_selbar_btns = Vec::new();
     let mut note_selbar_more_rect = Rect::ZERO;
-    let mut note_selbar_overflow_rect = Rect::ZERO;
-    let mut note_selbar_overflow_btns = Vec::new();
-    if !has_sel_notes {
-        set_selbar_overflow_open(false);
-    }
     if has_sel_notes && upper_sheet.width >= 180.0 && upper_sheet.height >= 40.0 {
-        const SPECS: [(WidgetId, &str, f32); 7] = [
-            (ID_PR_SELBAR_QUANTIZE, "量化", 40.0),
-            (ID_PR_SELBAR_LEGATO, "连奏", 40.0),
-            (ID_PR_SELBAR_OCT_DOWN, "-12", 34.0),
-            (ID_PR_SELBAR_OCT_UP, "+12", 36.0),
-            (ID_PR_SELBAR_HUMANIZE, "人性化", 50.0),
-            (ID_PR_SELBAR_HALF_TIME, "半速", 40.0),
-            (ID_PR_SELBAR_DELETE, "删除", 40.0),
-        ];
         let pad_x = selbar_pad_x;
         let badge_w = selbar_badge_w;
         let gap = selbar_gap;
         let bh = 22.0;
         let bar_h = 28.0;
-        let btns_w: f32 =
-            SPECS.iter().map(|(_, _, w)| *w).sum::<f32>() + gap * (SPECS.len() as f32 - 1.0);
+        let btns_w: f32 = NOTE_ACTIONS.iter().map(|(_, _, w)| *w).sum::<f32>()
+            + gap * (NOTE_ACTIONS.len() as f32 - 1.0);
         let ideal_w = pad_x * 2.0 + badge_w + 6.0 + btns_w;
 
         let tb_left = toggle_rects
@@ -607,54 +611,14 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
 
             let mut bx = note_selbar_rect.x + pad_x + badge_w + 6.0;
             let by = note_selbar_rect.y + (bar_h - bh) * 0.5;
-            if bar_w >= ideal_w - 0.5 {
-                for (id, label, w) in SPECS {
-                    note_selbar_btns.push((id, label, Rect::new(bx, by, w, bh)));
-                    bx += w + gap;
-                }
-                set_selbar_overflow_open(false);
-            } else {
-                let more_x = (note_selbar_rect.right() - pad_x - selbar_more_w)
-                    .max(note_selbar_rect.x + pad_x);
-                let btn_limit = more_x - gap;
-                let mut folded = Vec::new();
-                for (id, label, w) in SPECS {
-                    if folded.is_empty() && bx + w <= btn_limit + 0.5 {
-                        note_selbar_btns.push((id, label, Rect::new(bx, by, w, bh)));
-                        bx += w + gap;
-                    } else {
-                        folded.push((id, label));
-                    }
-                }
-                if !folded.is_empty() {
+            let more_x = note_selbar_rect.right() - pad_x - selbar_more_w;
+            for (id, label, w) in NOTE_ACTIONS {
+                if bar_w < ideal_w - 0.5 && bx + w > more_x - gap + 0.5 {
                     note_selbar_more_rect = Rect::new(more_x, by, selbar_more_w, bh);
-                    if is_selbar_overflow_open() {
-                        let pop_w = 104.0_f32;
-                        let item_h = 24.0_f32;
-                        let item_gap = 3.0_f32;
-                        let pop_pad = 4.0_f32;
-                        let pop_h = pop_pad * 2.0
-                            + folded.len() as f32 * item_h
-                            + (folded.len().saturating_sub(1)) as f32 * item_gap;
-                        let pop_x = (note_selbar_rect.right() - pop_w).clamp(
-                            upper_sheet.x + 6.0,
-                            (upper_sheet.right() - pop_w - 6.0).max(upper_sheet.x + 6.0),
-                        );
-                        let pop_y = note_selbar_rect.bottom() + 4.0;
-                        note_selbar_overflow_rect = Rect::new(pop_x, pop_y, pop_w, pop_h);
-                        let mut iy = pop_y + pop_pad;
-                        for (id, label) in folded {
-                            note_selbar_overflow_btns.push((
-                                id,
-                                label,
-                                Rect::new(pop_x + pop_pad, iy, pop_w - pop_pad * 2.0, item_h),
-                            ));
-                            iy += item_h + item_gap;
-                        }
-                    }
-                } else {
-                    set_selbar_overflow_open(false);
+                    break;
                 }
+                note_selbar_btns.push((id, label, Rect::new(bx, by, w, bh)));
+                bx += w + gap;
             }
         }
     }
@@ -683,8 +647,8 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
         note_selbar_rect,
         note_selbar_btns,
         note_selbar_more_rect,
-        note_selbar_overflow_rect,
-        note_selbar_overflow_btns,
+        note_selbar_overflow_rect: Rect::ZERO,
+        note_selbar_overflow_btns: Vec::new(),
     }
 }
 
@@ -752,6 +716,16 @@ pub fn register_piano_roll_hits(layout: &PianoRollLayout, hits: &mut HitStack) {
             )
             .layer(ZLayer::Dock)
             .cursor(CursorIcon::Pointer),
+        );
+    }
+    if !layout.note_selbar_overflow_rect.is_empty() {
+        hits.add(
+            HitRegion::new(
+                crate::shell::ID_POPOVER_BG,
+                layout.note_selbar_overflow_rect,
+                Sense::CLICK | Sense::SCROLL,
+            )
+            .layer(ZLayer::Popover),
         );
     }
     for &(id, _, r) in &layout.note_selbar_overflow_btns {
@@ -855,17 +829,6 @@ pub fn paint_piano_roll_with_overlay(
             push_rect(ctx.cmds, ph_rect, 0.0, pal.playhead);
         }
     }
-    if is_selbar_overflow_open()
-        && input.captured().is_some_and(|aid| {
-            aid != ID_PR_SELBAR_MORE
-                && !layout
-                    .note_selbar_overflow_btns
-                    .iter()
-                    .any(|(bid, _, _)| *bid == aid)
-        })
-    {
-        set_selbar_overflow_open(false);
-    }
     if !layout.note_selbar_rect.is_empty()
         && (!layout.note_selbar_btns.is_empty() || !layout.note_selbar_more_rect.is_empty())
     {
@@ -964,7 +927,7 @@ fn paint_note_selection_bar(
     }
 
     if !layout.note_selbar_more_rect.is_empty() {
-        let open = is_selbar_overflow_open();
+        let open = !layout.note_selbar_overflow_rect.is_empty();
         draw_pill_button(
             ctx,
             layout.note_selbar_more_rect,

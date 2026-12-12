@@ -195,11 +195,7 @@ impl V2Workbench {
         } else if id == inspector::ID_CLIP_SWATCH {
             self.vm.color_picker_open = !self.vm.color_picker_open;
         } else if id == inspector::ID_INSP_CLIP_LOOP || id == device_dock::ID_CLIP_DOCK_LOOP {
-            let cid = self
-                .vm
-                .selected_clip()
-                .or_else(|| self.vm.clips.first())
-                .map_or(0, |c| c.id);
+            let cid = self.vm.clip_edit_target().map_or(0, |c| c.id);
             if let Some(c) = self.vm.clips.iter_mut().find(|c| c.id == cid) {
                 c.loop_enabled = !c.loop_enabled;
                 let loop_enabled = c.loop_enabled;
@@ -218,11 +214,7 @@ impl V2Workbench {
         } else if (id == inspector::ID_INSP_CLIP_GAIN || id == device_dock::ID_CLIP_DOCK_GAIN)
             && click_count >= 2
         {
-            let cid = self
-                .vm
-                .selected_clip()
-                .or_else(|| self.vm.clips.first())
-                .map_or(0, |c| c.id);
+            let cid = self.vm.clip_edit_target().map_or(0, |c| c.id);
             if let Some(c) = self.vm.clips.iter_mut().find(|c| c.id == cid) {
                 c.gain_db = 0.0;
                 actions.push(V2Action::SetClipProperties {
@@ -241,11 +233,7 @@ impl V2Workbench {
             || id == device_dock::ID_CLIP_DOCK_TRANSPOSE)
             && click_count >= 2
         {
-            let cid = self
-                .vm
-                .selected_clip()
-                .or_else(|| self.vm.clips.first())
-                .map_or(0, |c| c.id);
+            let cid = self.vm.clip_edit_target().map_or(0, |c| c.id);
             if let Some(c) = self.vm.clips.iter_mut().find(|c| c.id == cid) {
                 c.transpose = 0;
                 actions.push(V2Action::SetClipProperties {
