@@ -1,0 +1,634 @@
+use crate::e2e_r2_support::{read_wav_f32, walk_files, without_next_id, TempDir, MS, WATCHDOG};
+use crate::sim;
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use purloom_app::studio::{
+    InputChannels, InputFactory, InputRoute, NoticeKind, PlaybackFactory, RecordedClip,
+    RecordingActivity, RecordingError, Request, Services, Studio, StudioEvent,
+};
+use purloom_app::{
+    BackendError, DeviceListing, DeviceReport, EventSink, InputBackend, LiveConfig, LivePlayback,
+    PlaybackPort, PlaybackState, PlaybackStatus, RunningStream,
+};
+use purloom_audio_io::Pcm;
+use purloom_core::{save_to_string, Command, Project, Tick, TrackId};
+use purloom_devices::StereoEffect;
+use purloom_engine::{
+    BufferCaps, CapRange, CaptureInput, Choice, Clock, DeviceCaps, DeviceFormat, ManualClock,
+    PlanBus, PlanClip, RenderPlan,
+};
+
+const INPUT_ID: &str = "sim:q6-ramp";
+const BLOCK_NS: u64 = 10 * MS;
+const BLOCK_PACE: Duration = Duration::from_micros(400);
+const RAMP_SCALE: f32 = 16_777_216.0;
+const SALVAGE_NOTICE: &str = "录音在故障处中断，已保留前半段录音";
+
+fn ramp_frame(index: u64) -> [f32; 2] {
+    let value = index as f32 / RAMP_SCALE;
+    [value, -value]
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct RampStream;
+
+impl RunningStream for RampStream {
+    fn released(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone)]
+struct RampRig {
+    rate: u32,
+    capture: Arc<Mutex<Option<CaptureInput>>>,
+}
+
+impl RampRig {
+    fn new(rate: u32) -> Self {
+        Self {
+            rate,
+            capture: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn caps(&self) -> DeviceCaps {
+        DeviceCaps {
+            default_rate: Some(self.rate),
+            ranges: vec![CapRange {
+                channels: 2,
+                rate_min: self.rate,
+                rate_max: self.rate,
+                format: Some(DeviceFormat::F32),
+                buffer: BufferCaps::Range { min: 64, max: 4096 },
+            }],
+        }
+    }
+
+    fn factory(&self) -> InputFactory {
+        let rig = self.clone();
+        Box::new(move || Ok(Box::new(rig.clone())))
+    }
+
+    fn deliver(&self, time_ns: u64, first: u64, frames: u64) {
+        let mut samples = Vec::with_capacity(frames as usize * 2);
+        for index in first..first + frames {
+            samples.extend(ramp_frame(index));
+        }
+        let mut guard = locked(&self.capture);
+        let input = guard.as_mut().expect("the take opened the input");
+        input.push(time_ns, &samples, |sample| sample);
+    }
+}
+
+impl InputBackend for RampRig {
+    fn devices(&mut self) -> DeviceListing {
+        DeviceListing::Devices(vec![DeviceReport {
+            id: INPUT_ID.to_owned(),
+            description: "Q6 ramp input".to_owned(),
+            is_default: true,
+            default_config: None,
+            caps: Ok(self.caps()),
+        }])
+    }
+
+    fn probe_input(&mut self, device_id: &str) -> Result<DeviceCaps, BackendError> {
+        if device_id != INPUT_ID {
+            return Err(BackendError::DeviceMissing);
+        }
+        Ok(self.caps())
+    }
+
+    fn open_input(
+        &mut self,
+        device_id: &str,
+        _choice: &Choice,
+        input: CaptureInput,
+        _events: EventSink,
+    ) -> Result<Box<dyn RunningStream>, BackendError> {
+        if device_id != INPUT_ID {
+            return Err(BackendError::DeviceMissing);
+        }
+        *locked(&self.capture) = Some(input);
+        Ok(Box::new(RampStream))
+    }
+}
+
+/// An effect that panics on the next audio callback once `armed` is set to true.
+struct TriggeredBomb {
+    armed: Arc<AtomicBool>,
+    fires_left: Arc<AtomicUsize>,
+}
+
+impl StereoEffect for TriggeredBomb {
+    fn process(&mut self, _left: &mut [f32], _right: &mut [f32]) {
+        if self.armed.load(Ordering::Acquire) {
+            let left = self.fires_left.load(Ordering::Acquire);
+            if left > 0
+                && self
+                    .fires_left
+                    .compare_exchange(left, left - 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                self.armed.store(false, Ordering::Release);
+                panic!("q6 mid-recording audio callback bomb");
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BombPortHandle {
+    live: Rc<RefCell<LivePlayback>>,
+    sim: sim::Sim,
+    clock: Arc<ManualClock>,
+    bomb_armed: Arc<AtomicBool>,
+}
+
+impl BombPortHandle {
+    fn factory(
+        rate: u32,
+        fires: usize,
+        holder: Rc<RefCell<Option<BombPortHandle>>>,
+    ) -> PlaybackFactory {
+        let bomb_armed = Arc::new(AtomicBool::new(false));
+        let fires_left = Arc::new(AtomicUsize::new(fires));
+        Box::new(move |folder: &Path, project: &Project| {
+            let clock = Arc::new(ManualClock::new(0));
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let sim_out = sim::Sim::new(Arc::clone(&clock), log, rate);
+            let backend_sim = sim_out.clone();
+            let clock_trait: Arc<dyn Clock> = Arc::clone(&clock) as Arc<dyn Clock>;
+            let mut config = LiveConfig::new(
+                Box::new(move || Ok(backend_sim.backend())),
+                clock_trait,
+                folder.to_path_buf(),
+            );
+            let armed = Arc::clone(&bomb_armed);
+            let left = Arc::clone(&fires_left);
+            config.source = Some(Box::new(move |published, reported| {
+                let armed = Arc::clone(&armed);
+                let left = Arc::clone(&left);
+                purloom_app::compile_published(published, reported, move |_project, sample_rate| {
+                    let frames = u64::from(sample_rate) * 10;
+                    let pcm = Arc::new(Pcm {
+                        channels: 1,
+                        frames,
+                        samples: vec![0.25_f32; frames as usize].into(),
+                    });
+                    let clip = PlanClip {
+                        pcm,
+                        start: 0,
+                        pcm_start: 0,
+                        frames,
+                        fade_in: 0,
+                        fade_out: 0,
+                        gain: 1.0,
+                        fade_in_curve: 0.0,
+                        fade_out_curve: 0.0,
+                        reverse: false,
+                        loop_frames: None,
+                        pitch_semitones: 0.0,
+                    };
+                    let effects: Vec<Box<dyn StereoEffect>> = vec![Box::new(TriggeredBomb {
+                        armed: Arc::clone(&armed),
+                        fires_left: Arc::clone(&left),
+                    })];
+                    let bus = PlanBus::new(1, vec![clip], effects, [0.5, 0.5]).unwrap();
+                    let plan = RenderPlan::empty()
+                        .with_buses(sample_rate, vec![bus])
+                        .unwrap();
+                    Ok((plan, Vec::new()))
+                })
+            }));
+            let live = Rc::new(RefCell::new(LivePlayback::start(config, project)));
+            let handle = BombPortHandle {
+                live,
+                sim: sim_out,
+                clock,
+                bomb_armed: Arc::clone(&bomb_armed),
+            };
+            *holder.borrow_mut() = Some(handle.clone());
+            Box::new(BombPortAdapter(handle))
+        })
+    }
+
+    fn advance(&self, ns: u64) {
+        self.clock.advance(ns);
+    }
+
+    fn render(&self, frames: usize) -> Vec<f32> {
+        self.sim.render(frames).unwrap_or_default()
+    }
+
+    fn trigger_panic(&self, frames: usize) {
+        self.bomb_armed.store(true, Ordering::Release);
+        let _ = self.sim.render(frames);
+    }
+}
+
+struct BombPortAdapter(BombPortHandle);
+
+impl PlaybackPort for BombPortAdapter {
+    fn play_from(&mut self, tick: Tick) {
+        self.0.live.borrow_mut().play_from(tick);
+    }
+    fn stop(&mut self) -> Tick {
+        self.0.live.borrow_mut().stop()
+    }
+    fn seek(&mut self, tick: Tick) {
+        self.0.live.borrow_mut().seek(tick);
+    }
+    fn set_loop(&mut self, range: Option<purloom_core::LoopRange>) {
+        self.0.live.borrow_mut().set_loop(range);
+    }
+    fn project_changed(&mut self, project: &Project, changes: &purloom_core::ChangeSet) {
+        self.0.live.borrow_mut().project_changed(project, changes);
+    }
+    fn poll(&mut self) {
+        self.0.live.borrow_mut().poll();
+    }
+    fn status(&mut self) -> PlaybackStatus {
+        self.0.live.borrow_mut().status()
+    }
+    fn take_peaks(&mut self) -> [f32; 2] {
+        self.0.live.borrow_mut().take_peaks()
+    }
+    fn recording_clock(&self) -> Option<purloom_app::PlaybackClock> {
+        self.0.live.borrow().recording_clock()
+    }
+    fn track_peaks(&self) -> Vec<(TrackId, [f32; 2])> {
+        self.0.live.borrow().track_peaks()
+    }
+    fn restart(&mut self) {
+        self.0.live.borrow_mut().restart();
+    }
+    fn restart_pending(&self) -> bool {
+        self.0.live.borrow().restart_pending()
+    }
+}
+
+struct SalvageRig {
+    studio: Studio,
+    temp: TempDir,
+    playback: Rc<RefCell<Option<BombPortHandle>>>,
+    input: RampRig,
+    rate: u32,
+    now: f64,
+    next_frame: u64,
+    track: TrackId,
+    events: Vec<StudioEvent>,
+}
+
+impl SalvageRig {
+    fn open(tag: &str, rate: u32, bomb_fires: usize) -> Self {
+        let temp = TempDir::new(tag);
+        let playback = Rc::new(RefCell::new(None));
+        let input = RampRig::new(rate);
+        let mut services = Services::headless();
+        services.playback = Some(BombPortHandle::factory(
+            rate,
+            bomb_fires,
+            Rc::clone(&playback),
+        ));
+        services.input = Some(input.factory());
+        let mut rig = Self {
+            studio: Studio::empty(services),
+            temp,
+            playback,
+            input,
+            rate,
+            now: 0.0,
+            next_frame: 0,
+            track: TrackId(0),
+            events: Vec::new(),
+        };
+        let folder = rig.temp.join("song");
+        rig.studio.request(Request::New { folder });
+        rig.until("project open", |studio| {
+            let jobs = studio.jobs();
+            studio.is_open() && !jobs.saving && !jobs.opening && jobs.importing == 0
+        });
+        let applied = rig.studio.commit(Command::AddTrack {
+            name: "Vox".to_owned(),
+        });
+        assert!(applied.changed, "{applied:?}");
+        rig.track = TrackId(applied.changes.created[0]);
+        rig.settle_audio();
+        rig.events.clear();
+        rig
+    }
+
+    fn poll(&mut self) {
+        self.now += 0.125;
+        self.studio.poll(self.now);
+        self.events.extend(self.studio.take_events());
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Studio) -> bool) {
+        let deadline = Instant::now() + WATCHDOG;
+        loop {
+            self.poll();
+            if done(&self.studio) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "stalled: {what}");
+            thread::yield_now();
+        }
+    }
+
+    fn port(&self) -> BombPortHandle {
+        self.playback
+            .borrow()
+            .clone()
+            .expect("playback port initialized")
+    }
+
+    fn settle_audio(&mut self) {
+        let port = self.port();
+        port.advance(60 * MS);
+        self.until("audio running", |studio| {
+            studio
+                .audio()
+                .is_some_and(|audio| audio.state == PlaybackState::Running && !audio.compiling)
+        });
+        port.render(512);
+        self.until("audio settled", |studio| {
+            studio.audio().is_some_and(|audio| !audio.compiling)
+        });
+    }
+
+    fn block_frames(&self) -> u64 {
+        u64::from(self.rate / 100)
+    }
+
+    fn begin_take(&mut self) {
+        let route = InputRoute {
+            device_id: INPUT_ID.to_owned(),
+            channels: InputChannels::Stereo([0, 1]),
+        };
+        let generation = self.studio.generation();
+        self.studio
+            .start_recording(generation, self.track, route)
+            .expect("start_recording");
+        let port = self.port();
+        port.advance(BLOCK_NS);
+        port.render(self.block_frames() as usize);
+    }
+
+    fn deliver_blocks(&mut self, blocks: u64) {
+        let port = self.port();
+        let frames = self.block_frames();
+        for _ in 0..blocks {
+            self.input
+                .deliver(port.clock.now_ns(), self.next_frame, frames);
+            self.next_frame += frames;
+            port.advance(BLOCK_NS);
+            port.render(frames as usize);
+            thread::sleep(BLOCK_PACE);
+        }
+    }
+
+    fn align(&mut self) {
+        self.until("take aligned", |studio| {
+            studio.recording_activity() == RecordingActivity::Idle
+                || studio
+                    .recording_status()
+                    .is_some_and(|status| status.start.is_some())
+        });
+        assert_ne!(
+            self.studio.recording_activity(),
+            RecordingActivity::Idle,
+            "take ended before aligning: {:?}",
+            self.events
+        );
+    }
+
+    fn finished_results(&self) -> Vec<Result<RecordedClip, RecordingError>> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                StudioEvent::RecordingFinished { result, .. } => Some(result.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn notices(&self) -> Vec<(NoticeKind, String)> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                StudioEvent::Notice { kind, text } => Some((*kind, text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn recorded_samples(&self, clip: &RecordedClip) -> Vec<f32> {
+        let asset = &self.studio.project().assets()[&clip.asset];
+        let (spec, samples) = read_wav_f32(&self.temp.join("song").join(&asset.rel_path));
+        assert_eq!((spec.channels, spec.sample_rate), (2, self.rate));
+        samples
+    }
+}
+
+fn max_abs_diff_from_ramp(samples: &[f32], first_index: u64) -> f32 {
+    samples
+        .chunks_exact(2)
+        .enumerate()
+        .map(|(offset, frame)| {
+            let want = ramp_frame(first_index + offset as u64);
+            (frame[0] - want[0]).abs().max((frame[1] - want[1]).abs())
+        })
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn q6_mid_recording_audio_panic_salvages_captured_take_and_is_single_step_undoable() {
+    let mut rig = SalvageRig::open("q6-salvage", 48_000, 1);
+    let before_project = without_next_id(&save_to_string(rig.studio.project()));
+
+    rig.begin_take();
+    rig.deliver_blocks(2);
+    rig.align();
+    rig.deliver_blocks(20);
+    let captured_frames = rig.next_frame;
+    assert!(captured_frames > 0);
+
+    // Wait until the capture drain thread has written pre-fault frames.
+    rig.until("pre-fault frames written", |studio| {
+        studio
+            .recording_status()
+            .is_some_and(|status| status.frames == captured_frames)
+    });
+
+    // Trigger an audio-thread callback panic mid-recording.
+    let port = rig.port();
+    port.trigger_panic(rig.block_frames() as usize);
+
+    // Poll until recording finishes salvaging and audio finishes rebuilding.
+    rig.until("salvaged take committed", |studio| {
+        studio.recording_activity() == RecordingActivity::Idle
+    });
+    rig.until("audio rebuilt after panic", |studio| {
+        studio
+            .audio()
+            .is_some_and(|audio| audio.state == PlaybackState::Running)
+    });
+
+    let results = rig.finished_results();
+    assert_eq!(
+        results.len(),
+        1,
+        "expected one RecordingFinished event: {results:?}"
+    );
+    let clip = results[0]
+        .as_ref()
+        .expect("pre-fault captured frames must be salvaged into a valid clip");
+    assert_eq!(clip.frames, captured_frames);
+    assert_eq!(rig.studio.project().clips().len(), 1);
+    let placed = &rig.studio.project().clips()[&clip.clip];
+    assert_eq!(placed.track, rig.track);
+    assert_eq!(placed.source_frames, captured_frames as i64);
+
+    // Verify finalized WAV file on disk is intact and matches pre-fault ramp samples.
+    let samples = rig.recorded_samples(clip);
+    assert_eq!(samples.len() as u64, captured_frames * 2);
+    assert_eq!(max_abs_diff_from_ramp(&samples, 0), 0.0);
+
+    // Verify required Chinese notice was emitted.
+    let notices = rig.notices();
+    assert!(
+        notices.iter().any(|(_, text)| text == SALVAGE_NOTICE),
+        "expected Chinese salvage notice {SALVAGE_NOTICE:?}, got: {notices:?}"
+    );
+
+    // Verify single-step undo removes both clip and asset cleanly.
+    assert!(rig.studio.undo().changed);
+    assert!(rig.studio.project().clips().is_empty());
+    assert!(rig.studio.project().assets().is_empty());
+    assert_eq!(
+        without_next_id(&save_to_string(rig.studio.project())),
+        before_project
+    );
+}
+
+#[test]
+fn q6_mid_recording_audio_panic_discards_when_zero_frames_captured() {
+    let mut rig = SalvageRig::open("q6-zero-frames", 48_000, 1);
+    let files_before = walk_files(&rig.temp.join("song"));
+
+    rig.begin_take();
+    // Deliver 0 input frames before the audio callback panics.
+    let port = rig.port();
+    port.trigger_panic(rig.block_frames() as usize);
+
+    rig.until("empty take discarded", |studio| {
+        studio.recording_activity() == RecordingActivity::Idle
+    });
+
+    let results = rig.finished_results();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0], Err(RecordingError::TransportChanged));
+    assert!(rig.studio.project().clips().is_empty());
+    assert!(rig.studio.project().assets().is_empty());
+    assert!(
+        !rig.notices().iter().any(|(_, text)| text == SALVAGE_NOTICE),
+        "0-frame fault must not emit salvage notice"
+    );
+    assert_eq!(walk_files(&rig.temp.join("song")), files_before);
+}
+
+#[test]
+fn q6_fast_rebuild_before_recording_poll_still_salvages_captured_take() {
+    let mut rig = SalvageRig::open("q6-fast-rebuild", 48_000, 1);
+
+    rig.begin_take();
+    rig.deliver_blocks(2);
+    rig.align();
+    rig.deliver_blocks(15);
+    let captured_frames = rig.next_frame;
+
+    rig.until("pre-fault frames written", |studio| {
+        studio
+            .recording_status()
+            .is_some_and(|status| status.frames == captured_frames)
+    });
+
+    // Trigger panic AND let LivePlayback finish its 0ms auto-rebuild BEFORE Studio::poll runs poll_recording.
+    let port = rig.port();
+    port.trigger_panic(rig.block_frames() as usize);
+    let deadline = Instant::now() + WATCHDOG;
+    loop {
+        port.live.borrow_mut().poll();
+        let status = port.live.borrow_mut().status();
+        let stats = port.live.borrow().stats();
+        if status.state == PlaybackState::Running && stats.counters.rebuilds >= 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "rebuild stalled");
+        thread::yield_now();
+    }
+
+    // Now poll Studio: recording_clock() is Some(..) with rebuilds incremented.
+    rig.until("salvaged after fast rebuild", |studio| {
+        studio.recording_activity() == RecordingActivity::Idle
+    });
+
+    let results = rig.finished_results();
+    assert_eq!(results.len(), 1);
+    let clip = results[0]
+        .as_ref()
+        .expect("captured frames must be salvaged even when rebuild completes before poll");
+    assert_eq!(clip.frames, captured_frames);
+    let samples = rig.recorded_samples(clip);
+    assert_eq!(max_abs_diff_from_ramp(&samples, 0), 0.0);
+    assert!(
+        rig.notices().iter().any(|(_, text)| text == SALVAGE_NOTICE),
+        "expected salvage notice, got {:?}",
+        rig.notices()
+    );
+    assert!(rig.studio.undo().changed);
+    assert!(rig.studio.project().clips().is_empty());
+    assert!(rig.studio.project().assets().is_empty());
+}
+
+#[test]
+fn q6_mid_recording_audio_panic_discards_when_only_lead_in_frames_arrived() {
+    let mut rig = SalvageRig::open("q6-lead-in-only", 48_000, 1);
+    let files_before = walk_files(&rig.temp.join("song"));
+
+    rig.begin_take();
+    // Deliver one block strictly inside the lead-in (timestamp 0), so after `skip` 0 frames remain.
+    let frames = rig.block_frames();
+    rig.input.deliver(0, 0, frames);
+    rig.align();
+
+    let port = rig.port();
+    port.trigger_panic(frames as usize);
+
+    rig.until("lead-in-only take discarded on fault", |studio| {
+        studio.recording_activity() == RecordingActivity::Idle
+    });
+
+    let results = rig.finished_results();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0], Err(RecordingError::TransportChanged));
+    assert!(rig.studio.project().clips().is_empty());
+    assert!(rig.studio.project().assets().is_empty());
+    assert!(
+        !rig.notices().iter().any(|(_, text)| text == SALVAGE_NOTICE),
+        "0 post-skip frames must not emit salvage notice"
+    );
+    assert_eq!(walk_files(&rig.temp.join("song")), files_before);
+}

@@ -521,6 +521,9 @@ impl HostedPluginSlot {
             return;
         }
         self.latency_frames = clamped;
+        self.monitor
+            .latency_frames
+            .store(clamped, Ordering::Release);
         self.dry_delay
             .set_delay_crossfaded(clamped, self.crossfade_frames);
     }
@@ -760,23 +763,27 @@ impl HostedPluginSlot {
             return;
         }
 
-        let process_result = {
+        let (process_result, live_latency) = {
             let Some(instance) = self.inner.instance_mut() else {
                 self.record_fault(PluginFault::Crashed);
                 self.write_fault_bypass(left, right, frames);
                 return;
             };
             let (audio_in, mut audio_out) = self.buffers.as_process_pair(frames);
-            instance.process(
+            let res = instance.process(
                 &audio_in,
                 &mut audio_out,
                 &self.staged_events,
                 &self.staged_mods,
-            )
+            );
+            (res, instance.latency_frames())
         };
 
         match process_result {
             Ok(()) => {
+                if live_latency.min(MAX_PDC_FRAMES) != self.latency_frames {
+                    self.set_latency_samples(live_latency);
+                }
                 for i in 0..frames {
                     let wl = sanitize_sample(self.buffers.wet_left[i]);
                     let wr = sanitize_sample(self.buffers.wet_right[i]);

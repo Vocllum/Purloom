@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -182,21 +182,53 @@ impl Studio {
             slot.enqueue_state_restore(saved);
             let _ = slot.flush_state_restores();
         }
+        let fence = self.attach_external_plugin_slot(track, slot);
+        Ok(fence)
+    }
+
+    pub fn attach_external_plugin_slot(
+        &mut self,
+        track: TrackId,
+        slot: HostedPluginSlot,
+    ) -> WorkerFence {
+        let slot_id = slot.slot_id();
+        let descriptor = slot.descriptor().clone();
         let fence = slot.fence();
         let monitor = slot.monitor();
+        let stale: Vec<u64> = self
+            .plugin_records
+            .iter()
+            .filter(|(&id, rec)| id != slot_id && rec.track_id == track)
+            .map(|(&id, _)| id)
+            .collect();
+        for old_id in stale {
+            self.plugin_records.remove(&old_id);
+            self.plugin_monitors.remove(&old_id);
+        }
         self.plugin_monitors.insert(slot_id, monitor);
         self.plugin_records.insert(
             slot_id,
             HostedPluginRecord {
                 track_id: track,
                 descriptor,
-                generation,
+                generation: fence.worker_generation,
             },
         );
         if self.audio.attached() {
             let _ = self.audio.set_bus_plugins(track.0, vec![slot]);
         }
-        Ok(fence)
+        fence
+    }
+
+    pub fn remove_external_plugin(&mut self, slot_id: u64) -> bool {
+        let Some(record) = self.plugin_records.remove(&slot_id) else {
+            return false;
+        };
+        self.plugin_monitors.remove(&slot_id);
+        if self.audio.attached() {
+            let _ = self.audio.set_bus_plugins(record.track_id.0, Vec::new());
+        }
+        true
     }
 
     pub fn save_external_plugin_state(&mut self, slot_id: u64, state: PluginOpaqueState) {
@@ -234,16 +266,41 @@ impl Studio {
         } else {
             Vec::new()
         };
-        let fence = slot.fence();
-        let monitor = slot.monitor();
-        self.plugin_monitors.insert(slot_id, monitor);
-        if let Some(entry) = self.plugin_records.get_mut(&slot_id) {
-            entry.generation = next_gen;
-        }
-        if self.audio.attached() {
-            let _ = self.audio.set_bus_plugins(record.track_id.0, vec![slot]);
-        }
+        let fence = self.attach_external_plugin_slot(record.track_id, slot);
         Ok((fence, outcomes))
+    }
+
+    /// Returns summed active external hosted plugin latencies per bus (`track_id.0 -> latency_frames`).
+    pub fn external_plugin_latencies(&self) -> BTreeMap<u64, u32> {
+        let mut latencies = BTreeMap::new();
+        for (&slot_id, record) in &self.plugin_records {
+            let frames = self
+                .plugin_monitors
+                .get(&slot_id)
+                .map_or(record.descriptor.default_latency_frames, |m| {
+                    m.latency_frames()
+                });
+            if frames > 0 {
+                let entry = latencies.entry(record.track_id.0).or_insert(0_u32);
+                *entry = entry.saturating_add(frames);
+            }
+        }
+        latencies
+    }
+
+    /// Returns per-slot active external hosted plugin latencies (`slot_id -> (track_id, latency_frames)`).
+    pub fn external_plugin_slot_latencies(&self) -> BTreeMap<u64, (TrackId, u32)> {
+        let mut out = BTreeMap::new();
+        for (&slot_id, record) in &self.plugin_records {
+            let frames = self
+                .plugin_monitors
+                .get(&slot_id)
+                .map_or(record.descriptor.default_latency_frames, |m| {
+                    m.latency_frames()
+                });
+            out.insert(slot_id, (record.track_id, frames));
+        }
+        out
     }
 
     pub fn external_plugin_monitor(&self, slot_id: u64) -> Option<&Arc<HostedPluginMonitor>> {

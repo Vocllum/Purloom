@@ -1,5 +1,8 @@
 use super::session::{SessionState, MAX_RENEGOTIATIONS, MAX_REOPENS, REOPEN_INTERVAL_NS};
 
+const PUMP_PANIC_BUDGET: u32 = 3;
+const PUMP_PANIC_WINDOW_NS: u64 = 60_000_000_000;
+
 /// Configures attempt limits and retry spacing for startup renegotiation and stream recovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RecoveryPolicy {
@@ -8,6 +11,8 @@ pub(crate) struct RecoveryPolicy {
     pub backoff_multiplier: u32,
     pub max_reopens: u32,
     pub max_renegotiations: u32,
+    pub pump_panic_budget: u32,
+    pub pump_panic_window_ns: u64,
 }
 
 impl Default for RecoveryPolicy {
@@ -18,6 +23,8 @@ impl Default for RecoveryPolicy {
             backoff_multiplier: 1,
             max_reopens: MAX_REOPENS,
             max_renegotiations: MAX_RENEGOTIATIONS,
+            pump_panic_budget: PUMP_PANIC_BUDGET,
+            pump_panic_window_ns: PUMP_PANIC_WINDOW_NS,
         }
     }
 }
@@ -30,6 +37,8 @@ impl RecoveryPolicy {
             backoff_multiplier: 2,
             max_reopens,
             max_renegotiations: MAX_RENEGOTIATIONS,
+            pump_panic_budget: PUMP_PANIC_BUDGET,
+            pump_panic_window_ns: PUMP_PANIC_WINDOW_NS,
         }
     }
 }
@@ -52,6 +61,14 @@ pub(crate) enum LostOutcome {
     NoReopensSilent,
 }
 
+/// What the session does after a panic in the audio callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanicOutcome {
+    Rebuild { used: u32, budget: u32 },
+    Exhausted { budget: u32 },
+    NoReopens,
+}
+
 /// Deterministic, clock-driven state machine for audio session lifecycle & recovery transitions.
 #[derive(Clone, Debug)]
 pub(crate) struct RecoveryMachine {
@@ -61,6 +78,7 @@ pub(crate) struct RecoveryMachine {
     spacing_ns: u64,
     retry_at: Option<u64>,
     policy: RecoveryPolicy,
+    panics: Vec<u64>,
 }
 
 impl RecoveryMachine {
@@ -72,6 +90,7 @@ impl RecoveryMachine {
             spacing_ns: 0,
             retry_at: None,
             policy,
+            panics: Vec::new(),
         }
     }
 
@@ -193,6 +212,29 @@ impl RecoveryMachine {
         self.recovering = false;
         self.retry_at = None;
         self.assert_invariants();
+    }
+
+    pub(crate) fn pump_panic_window_ns(&self) -> u64 {
+        self.policy.pump_panic_window_ns
+    }
+
+    /// A panic inside the audio callback: rebuild at once while fewer than the budget happened within the window.
+    pub(crate) fn on_pump_panic(&mut self, now_ns: u64) -> PanicOutcome {
+        let window = self.policy.pump_panic_window_ns;
+        self.panics.retain(|&at| now_ns.saturating_sub(at) < window);
+        let budget = self.policy.pump_panic_budget;
+        if self.panics.len() >= budget as usize {
+            self.on_faulted();
+            return PanicOutcome::Exhausted { budget };
+        }
+        if !self.on_recover(now_ns, Some(0)) {
+            return PanicOutcome::NoReopens;
+        }
+        self.panics.push(now_ns);
+        PanicOutcome::Rebuild {
+            used: u32::try_from(self.panics.len()).unwrap_or(u32::MAX),
+            budget,
+        }
     }
 
     pub(crate) fn on_fatal_error(&mut self) -> bool {
@@ -333,5 +375,91 @@ mod tests {
         assert!(!machine.on_fatal_error());
         assert_eq!(machine.state(), SessionState::Failed);
         assert_eq!(machine.retry_at(), None);
+    }
+
+    const WINDOW: u64 = 60 * SEC;
+
+    fn panicked_three_times(machine: &mut RecoveryMachine, at: u64) {
+        for used in 1..=3 {
+            assert_eq!(
+                machine.on_pump_panic(at),
+                PanicOutcome::Rebuild { used, budget: 3 }
+            );
+            assert_eq!(machine.state(), SessionState::Rebuilding);
+            assert_eq!(machine.retry_at(), Some(at));
+            assert!(machine.begin_attempt());
+            machine.on_open_ok();
+        }
+    }
+
+    #[test]
+    fn three_panics_in_one_window_are_rebuilt_and_the_fourth_ends_in_faulted() {
+        let mut machine = RecoveryMachine::new(RecoveryPolicy::default());
+        machine.on_open_ok();
+        panicked_three_times(&mut machine, 100 * SEC);
+        assert_eq!(
+            machine.on_pump_panic(100 * SEC),
+            PanicOutcome::Exhausted { budget: 3 }
+        );
+        assert_eq!(machine.state(), SessionState::Faulted);
+        assert_eq!(machine.retry_at(), None);
+    }
+
+    #[test]
+    fn a_panic_exactly_one_window_after_the_first_does_not_count_the_first() {
+        let mut inside = RecoveryMachine::new(RecoveryPolicy::default());
+        inside.on_open_ok();
+        panicked_three_times(&mut inside, 10 * SEC);
+        assert_eq!(
+            inside.on_pump_panic(10 * SEC + WINDOW - 1_000_000),
+            PanicOutcome::Exhausted { budget: 3 },
+            "59.999 seconds after the three panics they all count"
+        );
+
+        let mut edge = RecoveryMachine::new(RecoveryPolicy::default());
+        edge.on_open_ok();
+        panicked_three_times(&mut edge, 10 * SEC);
+        assert_eq!(
+            edge.on_pump_panic(10 * SEC + WINDOW),
+            PanicOutcome::Rebuild { used: 1, budget: 3 },
+            "exactly 60 seconds after them none counts"
+        );
+    }
+
+    #[test]
+    fn panics_spaced_by_more_than_the_window_never_use_up_the_budget() {
+        let mut machine = RecoveryMachine::new(RecoveryPolicy::default());
+        machine.on_open_ok();
+        for round in 0..10_u64 {
+            assert_eq!(
+                machine.on_pump_panic(round * (WINDOW + SEC)),
+                PanicOutcome::Rebuild { used: 1, budget: 3 }
+            );
+            assert!(machine.begin_attempt());
+            machine.on_open_ok();
+        }
+    }
+
+    #[test]
+    fn a_budget_of_zero_ends_in_faulted_at_once_and_no_reopens_ends_in_silent() {
+        let mut none = RecoveryMachine::new(RecoveryPolicy {
+            pump_panic_budget: 0,
+            ..RecoveryPolicy::default()
+        });
+        none.on_open_ok();
+        assert_eq!(
+            none.on_pump_panic(5 * SEC),
+            PanicOutcome::Exhausted { budget: 0 }
+        );
+        assert_eq!(none.state(), SessionState::Faulted);
+
+        let mut closed = RecoveryMachine::new(RecoveryPolicy {
+            max_reopens: 0,
+            ..RecoveryPolicy::default()
+        });
+        closed.on_open_ok();
+        assert_eq!(closed.on_pump_panic(5 * SEC), PanicOutcome::NoReopens);
+        assert_eq!(closed.state(), SessionState::Silent);
+        assert_eq!(closed.retry_at(), None);
     }
 }

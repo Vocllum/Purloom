@@ -40,7 +40,8 @@ pub use flatten::{
 pub use graph::Budget;
 pub use lanes::{compile_lanes, LanePlan};
 pub use pass::{
-    compile, compile_live, compile_track, compile_with_plugin_latencies, compile_with_policy,
+    compile, compile_live, compile_live_with_plugin_latencies, compile_track,
+    compile_with_plugin_latencies, compile_with_policy,
 };
 #[doc(hidden)]
 pub use pass::{compile_with_edge_fade, compile_with_event_limit};

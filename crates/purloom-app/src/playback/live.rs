@@ -1,16 +1,18 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use purloom_audio_io::Pcm;
 use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, Tick, TrackId};
 use purloom_engine::{
-    Clock, EngineError, HostedPluginSlot, Preference, PreviewStream, MAX_DAG_WORKERS,
-    MAX_PLAN_FRAMES,
+    Clock, EngineError, HostedPluginMonitor, HostedPluginSlot, Preference, PreviewStream,
+    MAX_DAG_WORKERS, MAX_PLAN_FRAMES,
 };
 
 use super::route::{apply_pending_live, route, route_params, settle, PendingLive, Routed};
-use super::source::{live_compile, live_position, publish, Published};
+use super::source::{
+    live_compile_with_plugin_latencies, live_position, publish, PluginLatencies, Published,
+};
 use super::tables::{table_builder, EVENT_LIMIT};
 use super::time_map::TimeMap;
 use super::transport::{clamp_tick, Step, Wanted};
@@ -124,6 +126,8 @@ pub struct LivePlayback {
     stats: LiveStats,
     dag_workers: usize,
     muted: bool,
+    plugin_latencies: PluginLatencies,
+    plugin_monitors: BTreeMap<u64, Vec<Arc<HostedPluginMonitor>>>,
 }
 
 impl LivePlayback {
@@ -175,6 +179,8 @@ impl LivePlayback {
             stats: LiveStats::default(),
             dag_workers: dag_workers.clamp(1, MAX_DAG_WORKERS),
             muted,
+            plugin_latencies: Arc::default(),
+            plugin_monitors: BTreeMap::new(),
         };
         live.begin();
         live
@@ -213,7 +219,12 @@ impl LivePlayback {
                     (Arc::clone(&self.published), Arc::clone(&self.reported));
                 let mut compile = match self.source.as_mut() {
                     Some(source) => source(published, reported),
-                    None => live_compile(published, reported, self.media_root.clone()),
+                    None => live_compile_with_plugin_latencies(
+                        published,
+                        reported,
+                        self.media_root.clone(),
+                        Arc::clone(&self.plugin_latencies),
+                    ),
                 };
                 let pending = Arc::clone(&self.pending_live);
                 let compile: CompileFn = Box::new(move |rate| {
@@ -407,6 +418,25 @@ impl LivePlayback {
             self.begin();
         }
     }
+
+    fn sync_plugin_latencies(&self) -> bool {
+        let mut next = BTreeMap::new();
+        for (&bus, monitors) in &self.plugin_monitors {
+            let total = monitors
+                .iter()
+                .fold(0_u32, |acc, m| acc.saturating_add(m.latency_frames()));
+            if total > 0 {
+                next.insert(bus, total);
+            }
+        }
+        let mut current = lock(&self.plugin_latencies);
+        if *current != next {
+            *current = next;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl PlaybackPort for LivePlayback {
@@ -511,6 +541,9 @@ impl PlaybackPort for LivePlayback {
     }
 
     fn poll(&mut self) {
+        if self.sync_plugin_latencies() {
+            self.edit_pending = true;
+        }
         if let Some(session) = self.session.as_mut() {
             session.tick();
             self.edit_pending |= settle(&self.published, session);
@@ -677,12 +710,25 @@ impl PlaybackPort for LivePlayback {
     }
 
     fn set_bus_plugins(&mut self, bus: u64, slots: Vec<HostedPluginSlot>) -> Result<(), String> {
+        let monitors: Vec<Arc<HostedPluginMonitor>> =
+            slots.iter().map(HostedPluginSlot::monitor).collect();
+        if monitors.is_empty() {
+            self.plugin_monitors.remove(&bus);
+        } else {
+            self.plugin_monitors.insert(bus, monitors);
+        }
+        let latencies_changed = self.sync_plugin_latencies();
         let Some(session) = self.session.as_mut() else {
             return Err(NO_OUTPUT.to_owned());
         };
         session
             .set_bus_plugins(bus, slots)
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        if latencies_changed {
+            self.edit_pending = true;
+            self.send_pending_request();
+        }
+        Ok(())
     }
 
     fn midi_routing(&self) -> MidiRouting {

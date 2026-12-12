@@ -9,7 +9,7 @@ use purloom_core::{
 };
 use purloom_engine::OutputAnchor;
 
-use super::{Studio, StudioEvent};
+use super::{NoticeKind, Studio, StudioEvent};
 use crate::audio::{
     recording_channels, BackendError, BackendEvent, Capture, DeviceListing, InputBackend,
 };
@@ -19,6 +19,7 @@ use crate::PlaybackClock;
 
 const TIMEOUT_NS: u64 = 2_000_000_000;
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
+const RECORDING_SALVAGED_NOTICE: &str = "录音在故障处中断，已保留前半段录音";
 
 pub type InputFactory = Box<dyn FnMut() -> Result<Box<dyn InputBackend>, String>>;
 
@@ -170,7 +171,14 @@ pub(super) struct Recorder {
 struct Take {
     status: RecordingStatus,
     tempo: TempoMap,
+    salvaged_on_fault: bool,
     job: Job,
+}
+
+enum CaptureStep {
+    Continue,
+    Finish,
+    SalvageOnFault,
 }
 
 enum Job {
@@ -326,6 +334,7 @@ impl Studio {
         self.recorder.take = Some(Take {
             status,
             tempo: self.project.tempo_map().clone(),
+            salvaged_on_fault: false,
             job,
         });
         if let Some(marker) = marker {
@@ -349,6 +358,32 @@ impl Studio {
 
     pub fn stop_recording(&mut self) -> Result<(), RecordingError> {
         let clock = self.recording_clock();
+        let stream_fault_or_rebuild = {
+            let take = self
+                .recorder
+                .take
+                .as_ref()
+                .ok_or(RecordingError::NoRecording)?;
+            match &take.job {
+                Job::Capture(active) => match clock {
+                    Some(c) => {
+                        c.rebuilds != active.clock.rebuilds
+                            || c.sample_rate != active.clock.sample_rate
+                    }
+                    None => true,
+                },
+                _ => return Ok(()),
+            }
+        };
+        if stream_fault_or_rebuild {
+            self.poll_recording();
+            return if self.recorder.take.is_some() {
+                (self.exec.wake)();
+                Ok(())
+            } else {
+                Err(RecordingError::TransportChanged)
+            };
+        }
         let take = self
             .recorder
             .take
@@ -422,17 +457,23 @@ impl Studio {
         let advanced = match take.job {
             Job::Capture(mut active) => self
                 .advance_capture(&mut active, &mut take.status, &take.tempo)
-                .and_then(|ended| {
-                    if !ended {
-                        return Ok(Job::Capture(active));
+                .and_then(|step| match step {
+                    CaptureStep::Continue => Ok(Job::Capture(active)),
+                    CaptureStep::Finish | CaptureStep::SalvageOnFault => {
+                        if matches!(step, CaptureStep::SalvageOnFault) {
+                            take.salvaged_on_fault = true;
+                        }
+                        take.status.frames = active.capture.frames();
+                        take.status.phase = RecordingPhase::Finalizing;
+                        let (receive, thread) = active.capture.finish()?;
+                        Ok(Job::Finalize(Finalizer { receive, thread }))
                     }
-                    take.status.frames = active.capture.frames();
-                    take.status.phase = RecordingPhase::Finalizing;
-                    let (receive, thread) = active.capture.finish()?;
-                    Ok(Job::Finalize(Finalizer { receive, thread }))
                 }),
             Job::Finalize(job) => match job.receive.try_recv() {
                 Ok(Ok(media)) => Ok(Job::Ready(media)),
+                Ok(Err(RecordingError::NoAudio)) if take.salvaged_on_fault => {
+                    Err(RecordingError::TransportChanged)
+                }
                 Ok(Err(error)) => Err(error),
                 Err(TryRecvError::Empty) => Ok(Job::Finalize(job)),
                 Err(TryRecvError::Disconnected) => {
@@ -447,6 +488,12 @@ impl Studio {
                 match take.job {
                     Job::Ready(media) if !self.editor.busy() => {
                         let result = self.commit_recording(take.status, media);
+                        if take.salvaged_on_fault && result.is_ok() {
+                            self.events.push(StudioEvent::Notice {
+                                kind: NoticeKind::Warning,
+                                text: RECORDING_SALVAGED_NOTICE.to_owned(),
+                            });
+                        }
                         self.recording_event(take.status, result);
                     }
                     _ => self.recorder.take = Some(take),
@@ -461,19 +508,34 @@ impl Studio {
         active: &mut Active,
         status: &mut RecordingStatus,
         tempo: &TempoMap,
-    ) -> Result<bool, RecordingError> {
-        let clock = self
-            .recording_clock()
-            .ok_or(RecordingError::TransportChanged)?;
-        active.check_clock(clock)?;
+    ) -> Result<CaptureStep, RecordingError> {
         active.capture.check()?;
+        let clock = match self.recording_clock() {
+            Some(clock)
+                if clock.rebuilds == active.clock.rebuilds
+                    && clock.sample_rate == active.clock.sample_rate =>
+            {
+                clock
+            }
+            _ => {
+                if status.start.is_none() && active.start_anchor.or(active.last_anchor).is_some() {
+                    let _ = active.align(status, tempo, active.clock);
+                }
+                if status.start.is_some() {
+                    active.capture.arm(active.skip);
+                    return Ok(CaptureStep::SalvageOnFault);
+                }
+                return Err(RecordingError::TransportChanged);
+            }
+        };
+        active.check_clock(clock)?;
         active.align(status, tempo, clock)?;
         if active.capture.ended() {
             if status.start.is_none() {
                 return Err(RecordingError::NoAudio);
             }
             active.capture.arm(active.skip);
-            return Ok(true);
+            return Ok(CaptureStep::Finish);
         }
         active.check_progress(clock)?;
         if status.start.is_some() {
@@ -483,7 +545,7 @@ impl Studio {
                 status.phase = RecordingPhase::Recording;
             }
         }
-        Ok(false)
+        Ok(CaptureStep::Continue)
     }
 
     fn recording_target_matches(&self, take: &Take) -> bool {

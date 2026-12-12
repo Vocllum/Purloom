@@ -8,7 +8,7 @@ use purloom_features::{StudioViewModel, TrackKindVm};
 use crate::playback::PlaybackState;
 use crate::studio::{RecordingActivity, Studio, TrackMeterSnapshot};
 
-use super::devices::refresh_pdc_summary;
+use super::devices::{apply_track_pdc_labels, frames_to_ms, refresh_pdc_summary};
 use super::V2SyncState;
 
 pub(super) const METER_FLOOR_DB: f32 = -60.0;
@@ -415,8 +415,12 @@ fn sync_live_state_inner(
         .and_then(|s| s.rate)
         .unwrap_or_else(|| studio.project().preferred_sample_rate())
         .max(1);
-    if studio.is_open() && sync.pdc_sample_rate != live_rate {
+    let cur_plugin_latencies = studio.external_plugin_latencies();
+    if studio.is_open()
+        && (sync.pdc_sample_rate != live_rate || sync.last_plugin_latencies != cur_plugin_latencies)
+    {
         refresh_pdc_summary(studio, sync);
+        apply_track_pdc_labels(vm, sync);
     }
     let pdc_ms = sync.total_pdc_latency_ms();
 
@@ -427,7 +431,10 @@ fn sync_live_state_inner(
         vm.playing = status.playing || sync.play_pending;
         vm.playhead_tick = studio.playhead_tick().0 as f64;
         vm.buffer_frames = status.buffer_frames;
-        vm.latency_ms = status.latency_ms + pdc_ms;
+        let buffer_ms = status
+            .buffer_frames
+            .map_or(0.0, |frames| frames_to_ms(frames, live_rate));
+        vm.latency_ms = status.latency_ms.max(buffer_ms + pdc_ms);
 
         let active_audio = status.buffer_frames.is_some()
             && matches!(

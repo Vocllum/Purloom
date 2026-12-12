@@ -12,15 +12,16 @@ use purloom_audio_io::Pcm;
 use purloom_core::TempoMap;
 use purloom_engine::{
     host_with_midi, BufferChoice, BusMix, Choice, Clock, DeviceCaps, DriverEvent, DspProbeConsumer,
-    EngineConfig, EngineError, HostControl, HostedPluginSlot, LaunchTiming, LauncherAction,
-    LauncherState, Preference, PreviewError, PreviewPhase, PreviewStream, PumpConfig, Telemetry,
-    MAX_DAG_WORKERS, MAX_PLAN_FRAMES,
+    EngineConfig, EngineError, FaultCause, HostControl, HostedPluginSlot, LaunchTiming,
+    LauncherAction, LauncherState, PanicLocation, Preference, PreviewError, PreviewPhase,
+    PreviewStream, PumpConfig, Telemetry, MAX_DAG_WORKERS, MAX_PLAN_FRAMES,
 };
 
 use super::backend::{driver_bits, Backend, BackendError, EventSink, RunningStream};
 use super::banks::{Accepted, Banks, Built, MixUpdates};
 use super::negotiate::{caps_equal, negotiate_with_fallback};
-use super::recovery::{AttemptOutcome, RecoveryMachine, RecoveryPolicy};
+use super::panic_text::{rebuild_notice, stderr_line, swallowed_notice};
+use super::recovery::{AttemptOutcome, PanicOutcome, RecoveryMachine, RecoveryPolicy};
 use super::selector::DeviceSelector;
 use super::telemetry::CallbackTelemetry;
 use crate::midi_inputs::{MidiBackend, MidiInputs};
@@ -87,6 +88,7 @@ pub struct SessionCounters {
     pub swaps: u64,
     pub refused_swaps: u64,
     pub rebuilds: u64,
+    pub pump_panics: u64,
     pub reopen_attempts: u64,
     pub open_failures: u64,
     pub compile_errors: u64,
@@ -172,7 +174,18 @@ struct Host {
     arm_refused_at: Option<u64>,
     prev_deadline_misses: u64,
     prev_late_callbacks: u64,
+    prev_panics: u64,
 }
+
+/// What `poll_host` learned about panics in the callback guard of the current pump.
+struct PanicSeen {
+    cause: Option<FaultCause>,
+    fresh: bool,
+    location: Option<PanicLocation>,
+    message: String,
+}
+
+const SWALLOWED_NOTICE_NS: u64 = 10_000_000_000;
 
 enum ProbeOrNegotiateError {
     Fatal(BackendError),
@@ -216,6 +229,7 @@ pub struct Session {
     callback_telemetry: Arc<CallbackTelemetry>,
     notices: Vec<String>,
     notices_total: u64,
+    swallowed_notice: Option<(String, u32, u64)>,
     dag_workers: usize,
     pending_plugins: Vec<(u64, Vec<HostedPluginSlot>)>,
 }
@@ -275,6 +289,7 @@ impl Session {
             callback_telemetry: Arc::new(CallbackTelemetry::new()),
             notices: Vec::new(),
             notices_total: 0,
+            swallowed_notice: None,
             dag_workers: 1,
             pending_plugins: Vec::new(),
         };
@@ -965,6 +980,7 @@ impl Session {
                     arm_refused_at: None,
                     prev_deadline_misses: 0,
                     prev_late_callbacks: 0,
+                    prev_panics: 0,
                 });
                 self.flush_midi_arm();
                 self.send_fixes(fixes);
@@ -1059,7 +1075,7 @@ impl Session {
         if self.state() == SessionState::Faulted {
             return;
         }
-        let (report, released, denied, max_cb, dl, late) = match self.host.as_mut() {
+        let (report, released, denied, max_cb, dl, late, panics) = match self.host.as_mut() {
             Some(host) => {
                 let report = host.control.poll();
                 let released = host.stream.released();
@@ -1071,7 +1087,26 @@ impl Session {
                 let late_delta = late.saturating_sub(host.prev_late_callbacks);
                 host.prev_deadline_misses = dl;
                 host.prev_late_callbacks = late;
-                (report, released, denied, max_cb, dl_delta, late_delta)
+                let count = host.telemetry.panic_count();
+                let fresh = count > host.prev_panics;
+                host.prev_panics = count;
+                let panics = PanicSeen {
+                    cause: host.telemetry.fault_cause(),
+                    fresh,
+                    location: if report.faulted || fresh {
+                        host.telemetry.panic_location()
+                    } else {
+                        None
+                    },
+                    message: if fresh {
+                        host.telemetry.panic_message()
+                    } else {
+                        String::new()
+                    },
+                };
+                (
+                    report, released, denied, max_cb, dl_delta, late_delta, panics,
+                )
             }
             None => return,
         };
@@ -1080,10 +1115,20 @@ impl Session {
         if denied {
             self.note("the driver refused real-time priority to the audio thread".to_owned());
         }
+        if panics.fresh {
+            eprintln!("{}", stderr_line(panics.location.as_ref(), &panics.message));
+        }
         if report.faulted {
-            self.recovery.on_faulted();
-            self.note("the audio callback failed and stays silent".to_owned());
+            if panics.cause == Some(FaultCause::Panic) {
+                self.pump_panicked(&panics.location);
+            } else {
+                self.recovery.on_faulted();
+                self.note("the audio callback failed and stays silent".to_owned());
+            }
             return;
+        }
+        if panics.fresh {
+            self.panic_swallowed(&panics.location);
         }
         let events = report.events | if released { DriverEvent::LOST } else { 0 };
         if events & DriverEvent::XRUN != 0 {
@@ -1100,6 +1145,42 @@ impl Session {
         } else if events & DriverEvent::REROUTED != 0 {
             self.rerouted();
         }
+    }
+
+    /// A panic faulted the pump: rebuild within the budget, or end in `Faulted`.
+    fn pump_panicked(&mut self, location: &Option<PanicLocation>) {
+        self.counters.pump_panics += 1;
+        match self.recovery.on_pump_panic(self.clock.now_ns()) {
+            PanicOutcome::Rebuild { used, budget } => {
+                self.close_host();
+                self.building = None;
+                self.rejected_configs.clear();
+                self.rejected_caps = None;
+                self.last_attempted_choice = None;
+                let seconds = self.recovery.pump_panic_window_ns() / 1_000_000_000;
+                self.note(rebuild_notice(location.as_ref(), used, budget, seconds));
+            }
+            PanicOutcome::Exhausted { .. } | PanicOutcome::NoReopens => {
+                self.note("the audio callback failed and stays silent".to_owned());
+            }
+        }
+    }
+
+    /// The DAG scheduler caught a panic of a node on the audio thread: the pump lives on, say so once per place and 10 seconds.
+    fn panic_swallowed(&mut self, location: &Option<PanicLocation>) {
+        let now = self.clock.now_ns();
+        let key = location
+            .as_ref()
+            .map_or((String::new(), 0), |at| (at.file.clone(), at.line));
+        if let Some((file, line, at)) = &self.swallowed_notice {
+            if (file.as_str(), *line) == (key.0.as_str(), key.1)
+                && now.saturating_sub(*at) < SWALLOWED_NOTICE_NS
+            {
+                return;
+            }
+        }
+        self.swallowed_notice = Some((key.0, key.1, now));
+        self.note(swallowed_notice(location.as_ref()));
     }
 
     fn lost(&mut self) {

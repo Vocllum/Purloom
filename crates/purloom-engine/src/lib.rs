@@ -28,8 +28,8 @@ pub use bus::ClipMap;
 pub use compile::compile as compile_with_project_fades;
 pub use compile::{
     check_connection, compile, compile_events, compile_events_within, compile_lanes, compile_live,
-    compile_sidechain_plan, compile_sidechain_plan_with_taps, compile_track,
-    compile_with_edge_fade, compile_with_event_limit, compile_with_plugin_latencies,
+    compile_live_with_plugin_latencies, compile_sidechain_plan, compile_sidechain_plan_with_taps,
+    compile_track, compile_with_edge_fade, compile_with_event_limit, compile_with_plugin_latencies,
     compile_with_policy, compute_flat_pdc, flatten, flatten_with_cross_mod, place_clip,
     prepare_assets, Budget, CompileError, Compiled, CompiledMixerMod, CompiledSidechainPlan,
     CompiledSidechainRoute, CrossDeviceModRoute, CrossModFlattenResult, Diagnostic, DiagnosticKind,
@@ -115,6 +115,7 @@ mod clock;
 mod dsp_probe;
 mod host;
 mod negotiate;
+mod panic_hook;
 mod preview;
 mod telemetry;
 
@@ -135,11 +136,12 @@ pub use negotiate::{
     negotiate, open_with_default_fallback, BufferCaps, BufferChoice, CapRange, Choice, DeviceCaps,
     NegotiateError, Preference, DEFAULT_BUFFER_TARGET,
 };
+pub use panic_hook::{install_audio_panic_hook, PanicLocation};
 pub use preview::{
     preview_channel, preview_stream, PreviewError, PreviewPhase, PreviewReceiver, PreviewSender,
     PreviewStream, PreviewStreamWriter, PREVIEW_IN_FLIGHT,
 };
-pub use telemetry::{HostState, OutputAnchor, Telemetry};
+pub use telemetry::{FaultCause, HostState, OutputAnchor, Telemetry};
 
 #[cfg(test)]
 mod tests {

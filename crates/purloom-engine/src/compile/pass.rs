@@ -96,6 +96,18 @@ pub fn compile_live(
     registry: &ModuleRegistry,
     rate: u32,
 ) -> Result<Compiled, CompileError> {
+    compile_live_with_plugin_latencies(project, store, registry, rate, &BTreeMap::new())
+}
+
+/// Compiles a live render plan (including launcher slots and prepared assets) while
+/// incorporating external hosted plugin latencies per bus into the mixer DAG PDC solver.
+pub fn compile_live_with_plugin_latencies(
+    project: &Project,
+    store: &mut AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    plugin_latencies: &BTreeMap<u64, u32>,
+) -> Result<Compiled, CompileError> {
     prepare(project, store, rate, true)?;
     compile_limited(
         project,
@@ -106,7 +118,7 @@ pub fn compile_live(
         MAX_TABLE_EVENTS,
         true,
         BypassPolicy::LatencyPreservingBypass,
-        &BTreeMap::new(),
+        plugin_latencies,
     )
 }
 

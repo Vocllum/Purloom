@@ -36,6 +36,8 @@ pub struct V2SyncState {
     pdc_total_latency_frames: u32,
     pdc_track_latency_frames: BTreeMap<u64, (u32, u32)>,
     pdc_device_latency_frames: BTreeMap<u64, u32>,
+    pdc_plugin_latency_frames: BTreeMap<u64, u32>,
+    last_plugin_latencies: BTreeMap<u64, u32>,
     track_meter_db: BTreeMap<u64, [f32; 2]>,
     track_clip: BTreeMap<u64, [bool; 2]>,
     master_meter_db: [f32; 2],
@@ -80,6 +82,8 @@ impl Default for V2SyncState {
             pdc_total_latency_frames: 0,
             pdc_track_latency_frames: BTreeMap::new(),
             pdc_device_latency_frames: BTreeMap::new(),
+            pdc_plugin_latency_frames: BTreeMap::new(),
+            last_plugin_latencies: BTreeMap::new(),
             track_meter_db: BTreeMap::new(),
             track_clip: BTreeMap::new(),
             master_meter_db: [METER_FLOOR_DB; 2],
@@ -112,6 +116,8 @@ impl V2SyncState {
         self.pdc_total_latency_frames = 0;
         self.pdc_track_latency_frames.clear();
         self.pdc_device_latency_frames.clear();
+        self.pdc_plugin_latency_frames.clear();
+        self.last_plugin_latencies.clear();
         self.track_meter_db.clear();
         self.master_meter_db = [METER_FLOOR_DB; 2];
         self.last_meter_time = None;
@@ -161,6 +167,13 @@ impl V2SyncState {
             .copied()
             .unwrap_or(0)
     }
+
+    pub fn plugin_pdc_frames(&self, slot_id: u64) -> u32 {
+        self.pdc_plugin_latency_frames
+            .get(&slot_id)
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 pub fn sync_from_studio(
@@ -184,6 +197,8 @@ pub fn sync_from_studio(
         sync.pdc_total_latency_frames = 0;
         sync.pdc_track_latency_frames.clear();
         sync.pdc_device_latency_frames.clear();
+        sync.pdc_plugin_latency_frames.clear();
+        sync.last_plugin_latencies.clear();
         sync.track_meter_db.clear();
         sync.master_meter_db = [METER_FLOOR_DB; 2];
         sync.last_meter_time = None;

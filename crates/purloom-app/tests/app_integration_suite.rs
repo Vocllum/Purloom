@@ -15,6 +15,12 @@ mod table_support;
 
 #[path = "app_cases/a3_recording_take.rs"]
 mod a3_recording_take;
+#[path = "app_cases/a6_panic_stderr.rs"]
+mod a6_panic_stderr;
+#[path = "app_cases/a6_pump_recovery.rs"]
+mod a6_pump_recovery;
+#[path = "app_cases/a6_swallowed_notice.rs"]
+mod a6_swallowed_notice;
 #[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
 #[path = "app_cases/audio_cpal.rs"]
 mod audio_cpal;
@@ -62,6 +68,8 @@ mod lifecycle_paths;
 mod lifecycle_texts;
 #[path = "app_cases/lifecycle_worker.rs"]
 mod lifecycle_worker;
+#[path = "app_cases/live_plugin_pdc.rs"]
+mod live_plugin_pdc;
 #[path = "app_cases/m3_studio_ops.rs"]
 mod m3_studio_ops;
 #[path = "app_cases/midi_inputs.rs"]
@@ -93,6 +101,8 @@ mod playback_scale;
 mod playback_time;
 #[path = "app_cases/playback_transport.rs"]
 mod playback_transport;
+#[path = "app_cases/q6_recording_panic_salvage.rs"]
+mod q6_recording_panic_salvage;
 #[path = "app_cases/r3_interchange_recovery.rs"]
 mod r3_interchange_recovery;
 #[path = "app_cases/r3_loom_workflow.rs"]
