@@ -2348,15 +2348,56 @@ pub fn export_project_smf(
     Ok(report)
 }
 
+enum SmfDestination {
+    NewProject,
+    ExistingProject,
+}
+
 pub fn import_project_smf(
     path: &Path,
     options: &SmfImportOptions,
+) -> Result<(Project, LossReport), InterchangeStudioError> {
+    read_smf_project(path, options, SmfDestination::NewProject)
+}
+
+pub(crate) fn import_smf_for_insert(
+    path: &Path,
+) -> Result<(Project, LossReport), InterchangeStudioError> {
+    read_smf_project(
+        path,
+        &SmfImportOptions::default(),
+        SmfDestination::ExistingProject,
+    )
+}
+
+fn read_smf_project(
+    path: &Path,
+    options: &SmfImportOptions,
+    destination: SmfDestination,
 ) -> Result<(Project, LossReport), InterchangeStudioError> {
     let bytes = fs::read(path).map_err(|source| InterchangeStudioError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let (ir, mut report) = import_smf(&bytes, options)?;
+    let (mut ir, mut report) = import_smf(&bytes, options)?;
+    if matches!(destination, SmfDestination::ExistingProject) {
+        for (present, locator) in [
+            (!ir.transport.tempo_points.is_empty(), "Transport.Tempo"),
+            (!ir.transport.time_signatures.is_empty(), "Transport.Meter"),
+        ] {
+            if present {
+                report.push(
+                    LossSeverity::Dropped,
+                    LossDomain::Timebase,
+                    locator,
+                    "MIDI track insertion preserves the current project timing",
+                    "kept the existing project map",
+                );
+            }
+        }
+        ir.transport.tempo_points.clear();
+        ir.transport.time_signatures.clear();
+    }
     let (project, map_report) = interchange_to_project(&ir)?;
     report.merge(map_report);
     Ok((project, report))
@@ -2463,6 +2504,21 @@ pub(crate) fn loss_summary_zh(report: &LossReport) -> Option<String> {
     let mut summary = format!("已丢弃 {dropped}，降级 {degraded}");
     if warnings > 0 {
         summary.push_str(&format!("，警告 {warnings}"));
+    }
+    let ignored: Vec<_> = report
+        .items
+        .iter()
+        .filter(|item| {
+            item.domain == LossDomain::Timebase && item.severity == LossSeverity::Dropped
+        })
+        .filter_map(|item| match item.source_locator.as_str() {
+            "Transport.Tempo" => Some("速度"),
+            "Transport.Meter" => Some("拍号"),
+            _ => None,
+        })
+        .collect();
+    if !ignored.is_empty() {
+        summary.push_str(&format!("，沿用工程{}", ignored.join("和")));
     }
     Some(summary)
 }

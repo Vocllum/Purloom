@@ -305,6 +305,32 @@ fn closing_without_answering_the_recovery_prompt_preserves_the_checkpoint() {
 }
 
 #[test]
+fn escape_then_close_does_not_discard_the_offered_session() {
+    let dir = TempDir::new("escape-prompt");
+    let (mut app, crashed) = open_crashed(&dir);
+    app.tick(
+        1280,
+        720,
+        1.0,
+        1.0 / 60.0,
+        &[InputEvent::Key {
+            key: purloom_ui_core::Key::Escape,
+            mods: Modifiers::default(),
+        }],
+        1.0,
+    );
+    app.dispatch_actions(&[V2Action::CloseWindow]);
+    assert!(app.controller().should_close());
+    drop(app);
+    let restored = Studio::recover_from_journal(&crashed).unwrap();
+    assert!(restored
+        .project
+        .tracks()
+        .iter()
+        .any(|t| t.name == "Recovered Pad"));
+}
+
+#[test]
 fn project_directories_with_a_purloom_suffix_keep_separate_checkpoints() {
     let dir = TempDir::new("folder-suffix");
     let parent = folder_with_dirty_journal(&dir, "parent");
@@ -981,6 +1007,13 @@ fn the_startup_toggle_silences_the_prompt() {
     assert!(!ctrl.vm().crash_recovery.open);
     assert!(matches!(
         ctrl.probe_crash_recovery(&crashed),
+        RecoveryProbe::Available(_)
+    ));
+    ctrl.dispatch_actions(&[V2Action::CloseWindow]);
+    assert!(ctrl.should_close());
+    drop(ctrl);
+    assert!(matches!(
+        Studio::probe_recovery(&crashed),
         RecoveryProbe::Available(_)
     ));
 }

@@ -367,8 +367,11 @@ impl Studio {
         }
     }
 
-    pub(crate) fn recovery_probe_pending(&self) -> bool {
-        self.checkpoint.generation == self.lifecycle.generation() && self.checkpoint.probing
+    pub(crate) fn has_session_checkpoint(&self) -> bool {
+        self.checkpoint.generation == self.lifecycle.generation()
+            && (self.checkpoint.in_flight
+                || self.checkpoint.written_revision.is_some()
+                || self.recovery_folder_override().is_some())
     }
 
     pub fn request_recovery_probe(&mut self) {

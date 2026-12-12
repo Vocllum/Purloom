@@ -106,7 +106,42 @@ fn interchange_export_notice_reports_missing_audio_in_the_archive() {
     assert!(path.is_file());
     let toast = &app.workbench().active_toast().unwrap().message;
     assert!(
-        toast.contains("已导出 DAWproject") && toast.contains("警告 1"),
+        toast.contains("已导出 DAWproject")
+            && toast.contains("警告 1")
+            && toast.contains("音频")
+            && toast.contains("mix.dawproject"),
+        "{toast}"
+    );
+}
+
+#[test]
+fn interchange_midi_insert_discloses_ignored_tempo_and_meter_without_changing_the_song() {
+    let dir = TempDir::new("midi-map");
+    let path = dir.child("piano.mid");
+    let mut bytes = b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x03\xc0MTrk".to_vec();
+    let track = b"\x00\xff\x51\x03\x09\x27\xc0\x00\xff\x58\x04\x03\x02\x18\x08\x00\x90\x3c\x64\x87\x40\x80\x3c\x00\x00\xff\x2f\x00";
+    bytes.extend((track.len() as u32).to_be_bytes());
+    bytes.extend(track);
+    fs::write(&path, bytes).unwrap();
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+    let before = app.studio().project();
+    let (tempo, meter, clips) = (
+        before.tempo_map().clone(),
+        before.meter_map().clone(),
+        before.note_clips().len(),
+    );
+    app.dispatch_actions(&[V2Action::ImportMidi { path: Some(path) }]);
+    let project = app.studio().project();
+    assert_eq!(project.note_clips().len(), clips + 1);
+    assert_eq!(project.tempo_map(), &tempo);
+    assert_eq!(project.meter_map(), &meter);
+    let toast = &app
+        .workbench()
+        .active_toast()
+        .expect("missing import report")
+        .message;
+    assert!(
+        toast.contains("速度") && toast.contains("拍号") && toast.contains("已丢弃 2"),
         "{toast}"
     );
 }
