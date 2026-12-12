@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 use purloom_audio_io::ImportedWav;
 use purloom_core::{path_key, AssetId, AssetStatus, History};
@@ -46,8 +47,9 @@ impl Studio {
             }
         };
         let discarded = self.folder.clone().filter(|left| {
-            *left != folder && (self.history.is_dirty() || self.file_ahead.is_some())
+            !same_folder(left, &folder) && (self.history.is_dirty() || self.file_ahead.is_some())
         });
+        let discarded_unsaved_slot = self.recovery_folder_override().map(Path::to_path_buf);
         self.set_midi_arm(None);
         self.project = project;
         self.revision = self.revision.saturating_add(1);
@@ -58,6 +60,9 @@ impl Studio {
         self.folder = Some(folder.clone());
         if let Some(left) = discarded {
             let _ = Self::clear_recovery(&left);
+        }
+        if let Some(slot) = discarded_unsaved_slot {
+            let _ = crate::lifecycle::recovery::remove_unsaved_recovery_slot(&slot);
         }
         self.waves = None;
         self.retained_peaks.clear();
@@ -170,13 +175,17 @@ impl Studio {
             .map_err(|e| format!("cannot save {}: {e}", target_file.display()))?;
 
         self.settle_checkpoint();
+        let unsaved_slot = self.recovery_folder_override().map(Path::to_path_buf);
         let left = self.folder.replace(folder.clone());
         self.file_ahead = None;
         self.history.mark_saved();
         self.lifecycle.replace_open();
         let _ = Self::clear_recovery(&folder);
-        if let Some(left) = left.filter(|left| *left != folder) {
+        if let Some(left) = left.filter(|left| !same_folder(left, &folder)) {
             let _ = Self::clear_recovery(&left);
+        }
+        if let Some(slot) = unsaved_slot {
+            let _ = crate::lifecycle::recovery::remove_unsaved_recovery_slot(&slot);
         }
         self.revision = self.revision.saturating_add(1);
         self.seed_library_roots();
@@ -238,5 +247,84 @@ impl Studio {
             }
         }
         added
+    }
+}
+
+fn same_folder(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::same_folder;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "purloom-same-folder-{label}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_folder_is_the_same_as_itself_and_unlike_another() {
+        let scratch = Scratch::new("plain");
+        let one = scratch.0.join("one");
+        let two = scratch.0.join("two");
+        fs::create_dir(&one).unwrap();
+        fs::create_dir(&two).unwrap();
+
+        assert!(same_folder(&one, &one));
+        assert!(!same_folder(&one, &two));
+    }
+
+    #[test]
+    fn two_spellings_of_one_folder_are_the_same() {
+        let scratch = Scratch::new("spellings");
+        let one = scratch.0.join("one");
+        fs::create_dir(&one).unwrap();
+        let roundabout = scratch.0.join("one").join("..").join("one");
+
+        assert!(same_folder(&one, &roundabout));
+        assert!(same_folder(&roundabout, &one));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_and_the_folder_it_points_to_are_the_same() {
+        let scratch = Scratch::new("link");
+        let real = scratch.0.join("real");
+        fs::create_dir(&real).unwrap();
+        let link = scratch.0.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(same_folder(&real, &link));
+        assert!(same_folder(&link, &real));
+    }
+
+    #[test]
+    fn folders_that_cannot_be_resolved_are_compared_by_their_text() {
+        let gone = Path::new("/purloom/no/such/folder");
+
+        assert!(same_folder(gone, gone));
+        assert!(!same_folder(gone, Path::new("/purloom/no/such/other")));
     }
 }

@@ -1,4 +1,3 @@
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
@@ -6,11 +5,12 @@ use std::path::{Path, PathBuf};
 
 use purloom_audio_io::{atomic_write_bytes, import_wav, ContentDigest};
 use purloom_core::{
-    validate_track_name, Addr, AssetId, AssetStatus, ClipId, Command, Device, DeviceId, History,
-    LanePoint, LauncherClip, LauncherSlot, LoopRange as CoreLoopRange, Meter as CoreMeter,
-    MeterMap, ModuleKind, NewNote, Panel, PanelId, ParamKey, Project, SendSpec,
+    validate_track_name, Addr, AssetId, AssetStatus, ClipId, ClipMixProps, ClipWarpSpec, Command,
+    Device, DeviceId, History, LanePoint, LauncherClip, LauncherSlot, LoopRange as CoreLoopRange,
+    Meter as CoreMeter, MeterMap, ModuleKind, NewNote, Panel, PanelId, ParamKey, Project, SendSpec,
     SendTap as CoreSendTap, Shape, Suite, SuiteInit, Target, Tempo, TempoMap, Tick as CoreTick,
-    TrackId, TrackKind as CoreTrackKind, TrackMix, MAX_GAIN, MAX_TEMPO_CHANGES, SUITE_KIND,
+    TrackId, TrackKind as CoreTrackKind, TrackMix, WarpPin, WarpStretchMode, CLIP_GAIN_MAX_DB,
+    CLIP_GAIN_MIN_DB, MAX_GAIN, MAX_TEMPO_CHANGES, SUITE_KIND,
 };
 use purloom_devices::ModuleRegistry;
 use purloom_interchange::ump::{scale_16_to_7_velocity, scale_7_to_16};
@@ -24,7 +24,7 @@ use purloom_interchange::{
     Meter as IrMeter, MilliBpm, MissingPluginPlaceholder, NoteIr, PluginFormat, PluginParamBinding,
     PluginResolver, ProjectMetadata, SceneIr, SendIr, SendTap as IrSendTap, SmfExportOptions,
     SmfImportOptions, TempoPoint, Tick as IrTick, TimeSigPoint, TimeUnit, TrackIr,
-    TrackKind as IrTrackKind, TransportIr, UmpEvent,
+    TrackKind as IrTrackKind, TransportIr, UmpEvent, WarpMarkerIr,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -198,7 +198,7 @@ fn sanitize_track_name(raw: &str, index: usize, report: &mut LossReport) -> Stri
         format!("Track {}", index + 1)
     };
     report.push(
-        LossSeverity::Approximated,
+        LossSeverity::Degraded,
         LossDomain::Metadata,
         format!("Track[{index}].name"),
         format!("track name '{raw}' violated Purloom naming rules"),
@@ -228,7 +228,7 @@ fn insert_missing_plugin_placeholder_with_report(
         placeholder.opaque_state.as_slice()
     } else {
         report.push(
-            LossSeverity::Warning,
+            LossSeverity::Degraded,
             LossDomain::PluginState,
             format!("Device[{}]", placeholder.id),
             format!(
@@ -594,6 +594,24 @@ pub fn project_to_interchange(
                 } else {
                     (None, None, 0.0, 0.0, format!("asset_{}", clip.asset.0))
                 };
+            let gain_db = project
+                .clip_mix_props(clip.id)
+                .map_or(0.0, |p| f64::from(p.gain_db));
+            let sr = f64::from(sample_rate.unwrap_or(48_000).max(1));
+            let warp_markers: Vec<WarpMarkerIr> = project
+                .clip_warp_spec(clip.id)
+                .filter(|w| !w.is_default())
+                .map(|w| {
+                    w.pins
+                        .iter()
+                        .map(|pin| WarpMarkerIr {
+                            source_time: pin.source_frame as f64 / sr,
+                            beat_time: pin.song_tick.0 as f64 / purloom_core::PPQ as f64,
+                            time_unit: TimeUnit::Beats,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             clips.push(ClipIr {
                 id: format!("aclip_{}", clip.id.0),
                 name: None,
@@ -610,10 +628,10 @@ pub fn project_to_interchange(
                     channels,
                     source_offset_seconds: src_off_sec,
                     duration_seconds: dur_sec,
-                    gain_db: 0.0,
+                    gain_db,
                     time_unit: TimeUnit::Seconds,
                 }),
-                warp_markers: Vec::new(),
+                warp_markers,
             });
         }
 
@@ -830,6 +848,24 @@ pub fn project_to_interchange(
                     } else {
                         (None, None, 0.0, 0.0, format!("asset_{}", aclip.asset.0))
                     };
+                let gain_db = project
+                    .clip_mix_props(aclip.id)
+                    .map_or(0.0, |p| f64::from(p.gain_db));
+                let sr = f64::from(sample_rate.unwrap_or(48_000).max(1));
+                let warp_markers: Vec<WarpMarkerIr> = project
+                    .clip_warp_spec(aclip.id)
+                    .filter(|w| !w.is_default())
+                    .map(|w| {
+                        w.pins
+                            .iter()
+                            .map(|pin| WarpMarkerIr {
+                                source_time: pin.source_frame as f64 / sr,
+                                beat_time: pin.song_tick.0 as f64 / purloom_core::PPQ as f64,
+                                time_unit: TimeUnit::Beats,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 ClipIr {
                     id: format!("lclip_{}", aclip.id.0),
                     name: None,
@@ -850,10 +886,10 @@ pub fn project_to_interchange(
                         channels,
                         source_offset_seconds: src_off_sec,
                         duration_seconds: dur_sec,
-                        gain_db: 0.0,
+                        gain_db,
                         time_unit: TimeUnit::Seconds,
                     }),
-                    warp_markers: Vec::new(),
+                    warp_markers,
                 }
             }
         };
@@ -890,9 +926,12 @@ pub fn project_to_interchange(
     (ir, report)
 }
 
-fn clamp_tempo(milli_bpm: u32) -> Tempo {
+fn clamp_tempo(milli_bpm: u32) -> (Tempo, bool) {
     let clamped = milli_bpm.clamp(Tempo::MIN_MILLI_BPM, Tempo::MAX_MILLI_BPM);
-    Tempo::from_milli_bpm(clamped).unwrap_or(Tempo::DEFAULT)
+    (
+        Tempo::from_milli_bpm(clamped).unwrap_or(Tempo::DEFAULT),
+        clamped != milli_bpm,
+    )
 }
 
 fn map_ir_track_kind(
@@ -907,7 +946,7 @@ fn map_ir_track_kind(
         IrTrackKind::Master => {
             if *has_master {
                 report.push(
-                    LossSeverity::Warning,
+                    LossSeverity::Degraded,
                     LossDomain::Routing,
                     format!("Track[{id}]"),
                     "multiple Master tracks in interchange input",
@@ -922,7 +961,7 @@ fn map_ir_track_kind(
         IrTrackKind::Audio | IrTrackKind::Notes | IrTrackKind::Hybrid | IrTrackKind::Vca => {
             if matches!(kind, IrTrackKind::Vca) {
                 report.push(
-                    LossSeverity::Approximated,
+                    LossSeverity::Degraded,
                     LossDomain::Routing,
                     format!("Track[{id}]"),
                     "VCA track kind not directly modeled in Purloom",
@@ -997,7 +1036,7 @@ fn interchange_to_project_inner(
             }
             if let Err(source) = atomic_write_bytes(&dest, &asset_ir.bytes) {
                 report.push(
-                    LossSeverity::Warning,
+                    LossSeverity::Dropped,
                     LossDomain::Asset,
                     format!("Asset[{}]({})", asset_ir.id, asset_ir.original_name),
                     format!("failed to write audio asset: {source}"),
@@ -1020,7 +1059,7 @@ fn interchange_to_project_inner(
                 Err(err) => {
                     let _ = fs::remove_file(&dest);
                     report.push(
-                        LossSeverity::Warning,
+                        LossSeverity::Dropped,
                         LossDomain::Asset,
                         format!("Asset[{}]({})", asset_ir.id, asset_ir.original_name),
                         format!("unsupported or corrupt audio asset: {err}"),
@@ -1036,7 +1075,26 @@ fn interchange_to_project_inner(
         let mut by_tick: BTreeMap<i64, Tempo> = BTreeMap::new();
         for pt in &ir.transport.tempo_points {
             let tick = pt.tick.0.clamp(0, purloom_core::MAX_TIME);
-            by_tick.insert(tick, clamp_tempo(pt.tempo.0));
+            if tick != pt.tick.0 {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Timebase,
+                    format!("Transport.Tempo@{}", pt.tick.0),
+                    format!("tempo point tick {} out of range", pt.tick.0),
+                    format!("clamped tick to {tick}"),
+                );
+            }
+            let (tempo, tempo_clamped) = clamp_tempo(pt.tempo.0);
+            if tempo_clamped {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Timebase,
+                    format!("Transport.Tempo@{tick}"),
+                    format!("tempo {} milli-BPM out of range", pt.tempo.0),
+                    format!("clamped tempo to {} milli-BPM", tempo.milli_bpm()),
+                );
+            }
+            by_tick.insert(tick, tempo);
         }
         let initial = by_tick.remove(&0).unwrap_or(Tempo::DEFAULT);
         let mut changes: Vec<(CoreTick, Tempo)> = by_tick
@@ -1046,7 +1104,7 @@ fn interchange_to_project_inner(
         if changes.len() > MAX_TEMPO_CHANGES {
             changes.truncate(MAX_TEMPO_CHANGES);
             report.push(
-                LossSeverity::Warning,
+                LossSeverity::Degraded,
                 LossDomain::Timebase,
                 "Transport.TempoAutomation",
                 "tempo change count exceeded Purloom cap",
@@ -1062,11 +1120,21 @@ fn interchange_to_project_inner(
         let mut by_tick: BTreeMap<i64, CoreMeter> = BTreeMap::new();
         for ts in &ir.transport.time_signatures {
             let tick = ts.tick.0.clamp(0, purloom_core::MAX_TIME);
-            let den = if matches!(ts.meter.denominator, 1 | 2 | 4 | 8 | 16 | 32) {
+            if tick != ts.tick.0 {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Timebase,
+                    format!("Transport.TimeSignature@{}", ts.tick.0),
+                    format!("time signature tick {} out of range", ts.tick.0),
+                    format!("clamped tick to {tick}"),
+                );
+            }
+            let den_valid = matches!(ts.meter.denominator, 1 | 2 | 4 | 8 | 16 | 32);
+            let den = if den_valid {
                 ts.meter.denominator
             } else {
                 report.push(
-                    LossSeverity::Approximated,
+                    LossSeverity::Degraded,
                     LossDomain::Timebase,
                     format!("Transport.TimeSignature@{tick}"),
                     format!(
@@ -1077,7 +1145,36 @@ fn interchange_to_project_inner(
                 );
                 4
             };
-            let meter = CoreMeter::new(ts.meter.numerator.max(1), den).unwrap_or(CoreMeter::COMMON);
+            let meter = if ts.meter.numerator == 0 {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Timebase,
+                    format!("Transport.TimeSignature@{tick}"),
+                    format!(
+                        "invalid time signature {}/{}",
+                        ts.meter.numerator, ts.meter.denominator
+                    ),
+                    "fell back to 4/4",
+                );
+                CoreMeter::COMMON
+            } else {
+                match CoreMeter::new(ts.meter.numerator, den) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        report.push(
+                            LossSeverity::Degraded,
+                            LossDomain::Timebase,
+                            format!("Transport.TimeSignature@{tick}"),
+                            format!(
+                                "invalid time signature {}/{}",
+                                ts.meter.numerator, ts.meter.denominator
+                            ),
+                            "fell back to 4/4",
+                        );
+                        CoreMeter::COMMON
+                    }
+                }
+            };
             by_tick.insert(tick, meter);
         }
         by_tick.entry(0).or_insert(CoreMeter::COMMON);
@@ -1094,6 +1191,14 @@ fn interchange_to_project_inner(
                 start: CoreTick(lr.start.0),
                 end: CoreTick(lr.end.0),
             })))?;
+        } else {
+            report.push(
+                LossSeverity::Dropped,
+                LossDomain::Timebase,
+                "Transport.LoopRange",
+                format!("invalid loop range {}..{}", lr.start.0, lr.end.0),
+                "ignored invalid loop range",
+            );
         }
     }
 
@@ -1112,14 +1217,51 @@ fn interchange_to_project_inner(
         }
         let raw_gain = trk.channel.volume as f32;
         let gain = if raw_gain.is_finite() {
-            raw_gain.clamp(0.0, MAX_GAIN)
+            let clamped = raw_gain.clamp(0.0, MAX_GAIN);
+            if clamped != raw_gain {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Routing,
+                    format!("Track[{}].volume", trk.id),
+                    format!(
+                        "track gain {} out of range 0.0..={MAX_GAIN}",
+                        trk.channel.volume
+                    ),
+                    format!("clamped gain to {clamped}"),
+                );
+            }
+            clamped
         } else {
+            report.push(
+                LossSeverity::Degraded,
+                LossDomain::Routing,
+                format!("Track[{}].volume", trk.id),
+                "non-finite track gain value",
+                "defaulted gain to 1.0",
+            );
             1.0
         };
         let raw_pan = trk.channel.pan as f32;
         let pan = if raw_pan.is_finite() {
-            raw_pan.clamp(-1.0, 1.0)
+            let clamped = raw_pan.clamp(-1.0, 1.0);
+            if clamped != raw_pan {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Routing,
+                    format!("Track[{}].pan", trk.id),
+                    format!("track pan {} out of range -1.0..=1.0", trk.channel.pan),
+                    format!("clamped pan to {clamped}"),
+                );
+            }
+            clamped
         } else {
+            report.push(
+                LossSeverity::Degraded,
+                LossDomain::Routing,
+                format!("Track[{}].pan", trk.id),
+                "non-finite track pan value",
+                "defaulted pan to 0.0",
+            );
             0.0
         };
         project.apply(Command::SetTrackMix {
@@ -1159,14 +1301,41 @@ fn interchange_to_project_inner(
                         parent: Some(pid),
                     }) {
                         report.push(
-                            LossSeverity::Warning,
+                            LossSeverity::Degraded,
                             LossDomain::Routing,
                             format!("Track[{}].parent={pref}", trk.id),
                             format!("could not assign parent group: {err}"),
                             "kept track at root level",
                         );
                     }
+                } else if pid == tid {
+                    report.push(
+                        LossSeverity::Degraded,
+                        LossDomain::Routing,
+                        format!("Track[{}].parent={pref}", trk.id),
+                        "track referenced itself as parent group",
+                        "kept track at root level",
+                    );
+                } else if project
+                    .track(pid)
+                    .is_some_and(|p| p.kind != CoreTrackKind::Master)
+                {
+                    report.push(
+                        LossSeverity::Degraded,
+                        LossDomain::Routing,
+                        format!("Track[{}].parent={pref}", trk.id),
+                        format!("parent target '{pref}' is not a Group track"),
+                        "kept track at root level",
+                    );
                 }
+            } else {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Routing,
+                    format!("Track[{}].parent={pref}", trk.id),
+                    format!("missing parent group '{pref}'"),
+                    "kept track at root level",
+                );
             }
         }
     }
@@ -1181,11 +1350,36 @@ fn interchange_to_project_inner(
         for s in &trk.channel.sends {
             if let Some(&target) = track_id_by_ref.get(&s.destination_id) {
                 if target == tid {
+                    report.push(
+                        LossSeverity::Dropped,
+                        LossDomain::Routing,
+                        format!("Track[{}].Send[{}]", trk.id, s.id),
+                        "self-send routing is not allowed",
+                        "omitted self-send",
+                    );
                     continue;
                 }
-                let gain = if s.gain.is_finite() {
-                    (s.gain as f32).clamp(0.0, MAX_GAIN)
+                let raw_send_gain = s.gain as f32;
+                let gain = if raw_send_gain.is_finite() {
+                    let clamped = raw_send_gain.clamp(0.0, MAX_GAIN);
+                    if clamped != raw_send_gain {
+                        report.push(
+                            LossSeverity::Degraded,
+                            LossDomain::Routing,
+                            format!("Track[{}].Send[{}].gain", trk.id, s.id),
+                            format!("send gain {} out of range 0.0..={MAX_GAIN}", s.gain),
+                            format!("clamped send gain to {clamped}"),
+                        );
+                    }
+                    clamped
                 } else {
+                    report.push(
+                        LossSeverity::Degraded,
+                        LossDomain::Routing,
+                        format!("Track[{}].Send[{}].gain", trk.id, s.id),
+                        "non-finite send gain value",
+                        "defaulted send gain to 1.0",
+                    );
                     1.0
                 };
                 sends.push(SendSpec {
@@ -1199,7 +1393,7 @@ fn interchange_to_project_inner(
                 });
             } else {
                 report.push(
-                    LossSeverity::Warning,
+                    LossSeverity::Dropped,
                     LossDomain::Routing,
                     format!("Track[{}].Send[{}]", trk.id, s.id),
                     format!("unresolved send destination '{}'", s.destination_id),
@@ -1210,7 +1404,7 @@ fn interchange_to_project_inner(
         if !sends.is_empty() {
             if let Err(err) = project.apply(Command::SetTrackSends { id: tid, sends }) {
                 report.push(
-                    LossSeverity::Warning,
+                    LossSeverity::Dropped,
                     LossDomain::Routing,
                     format!("Track[{}].Sends", trk.id),
                     format!("routing invariant rejected sends: {err}"),
@@ -1245,7 +1439,7 @@ fn interchange_to_project_inner(
                     if let Ok(kind) = ModuleKind::new(b.kind.clone()) {
                         if kind.as_str() == SUITE_KIND {
                             report.push(
-                                LossSeverity::Warning,
+                                LossSeverity::Dropped,
                                 LossDomain::Device,
                                 format!("Track[{}].Device[{}]", trk.id, b.id),
                                 "generic Suite stub without graph nodes skipped",
@@ -1257,22 +1451,64 @@ fn interchange_to_project_inner(
                         let position = project.track(tid).map_or(0, |t| t.devices.len());
                         let device_id = DeviceId(project.next_id());
                         for p in &b.params {
-                            if let (Ok(key), Some(val)) = (ParamKey::new(p.name.clone()), p.value) {
-                                if val.is_finite() {
-                                    params.insert(key.clone(), val.clamp(0.0, 1.0));
-                                    param_target_by_id.insert(
-                                        p.id.clone(),
-                                        Addr {
-                                            device: device_id,
-                                            key,
-                                        },
+                            let key = match ParamKey::new(p.name.clone()) {
+                                Ok(key) => key,
+                                Err(_) => {
+                                    report.push(
+                                        LossSeverity::Dropped,
+                                        LossDomain::Device,
+                                        format!(
+                                            "Track[{}].Device[{}].Param[{}]",
+                                            trk.id, b.id, p.name
+                                        ),
+                                        format!("invalid device parameter name '{}'", p.name),
+                                        "omitted device parameter",
                                     );
+                                    continue;
                                 }
+                            };
+                            let Some(val) = p.value else {
+                                report.push(
+                                    LossSeverity::Dropped,
+                                    LossDomain::Device,
+                                    format!("Track[{}].Device[{}].Param[{}]", trk.id, b.id, p.name),
+                                    "device parameter value missing",
+                                    "omitted device parameter",
+                                );
+                                continue;
+                            };
+                            if !val.is_finite() {
+                                report.push(
+                                    LossSeverity::Dropped,
+                                    LossDomain::Device,
+                                    format!("Track[{}].Device[{}].Param[{}]", trk.id, b.id, p.name),
+                                    "device parameter value is non-finite",
+                                    "omitted device parameter",
+                                );
+                                continue;
                             }
+                            let clamped = val.clamp(0.0, 1.0);
+                            if clamped != val {
+                                report.push(
+                                    LossSeverity::Degraded,
+                                    LossDomain::Device,
+                                    format!("Track[{}].Device[{}].Param[{}]", trk.id, b.id, p.name),
+                                    format!("device parameter value {val} out of range 0.0..=1.0"),
+                                    format!("clamped parameter value to {clamped}"),
+                                );
+                            }
+                            params.insert(key.clone(), clamped);
+                            param_target_by_id.insert(
+                                p.id.clone(),
+                                Addr {
+                                    device: device_id,
+                                    key,
+                                },
+                            );
                         }
                         if !is_registered {
                             report.push(
-                                LossSeverity::Warning,
+                                LossSeverity::Degraded,
                                 LossDomain::Device,
                                 format!("Track[{}].Device[{}]", trk.id, b.id),
                                 format!(
@@ -1292,7 +1528,7 @@ fn interchange_to_project_inner(
                         })?;
                     } else {
                         report.push(
-                            LossSeverity::Warning,
+                            LossSeverity::Degraded,
                             LossDomain::Device,
                             format!("Track[{}].Device[{}]", trk.id, b.id),
                             format!("invalid module kind '{}'", b.kind),
@@ -1361,28 +1597,42 @@ fn interchange_to_project_inner(
             };
             let mut by_tick: BTreeMap<i64, LanePoint> = BTreeMap::new();
             let mut non_finite = 0usize;
+            let mut duplicate_ticks = 0usize;
+            let mut clamped_times = 0usize;
+            let mut clamped_values = 0usize;
             for pt in &lane.points {
                 if !pt.value.is_finite() {
                     non_finite += 1;
                     continue;
                 }
                 let tick = pt.time.0.clamp(0, purloom_core::MAX_TIME);
+                if tick != pt.time.0 {
+                    clamped_times += 1;
+                }
                 let value = match target {
                     Target::Gain(_) => pt.value.clamp(0.0, f64::from(MAX_GAIN)),
                     Target::Pan(_) => pt.value.clamp(-1.0, 1.0),
                     Target::Param(_) => pt.value.clamp(0.0, 1.0),
                 };
-                by_tick.insert(
-                    tick,
-                    LanePoint {
-                        tick: CoreTick(tick),
-                        value,
-                        shape: match pt.shape {
-                            AutomationCurveShape::Hold => Shape::Hold,
-                            AutomationCurveShape::Linear => Shape::Linear,
+                if value != pt.value {
+                    clamped_values += 1;
+                }
+                if by_tick
+                    .insert(
+                        tick,
+                        LanePoint {
+                            tick: CoreTick(tick),
+                            value,
+                            shape: match pt.shape {
+                                AutomationCurveShape::Hold => Shape::Hold,
+                                AutomationCurveShape::Linear => Shape::Linear,
+                            },
                         },
-                    },
-                );
+                    )
+                    .is_some()
+                {
+                    duplicate_ticks += 1;
+                }
             }
             let points: Vec<LanePoint> = by_tick.into_values().collect();
             if non_finite > 0 {
@@ -1396,6 +1646,27 @@ fn interchange_to_project_inner(
                     } else {
                         "points skipped, the rest of the lane kept"
                     },
+                );
+            }
+            if duplicate_ticks > 0 {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Automation,
+                    locator.clone(),
+                    format!("{duplicate_ticks} automation point(s) shared a duplicate timestamp"),
+                    "later point overwrote earlier point at the same tick",
+                );
+            }
+            if clamped_times > 0 || clamped_values > 0 {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Automation,
+                    locator.clone(),
+                    format!(
+                        "{} point(s) had out-of-range time/value",
+                        clamped_times + clamped_values
+                    ),
+                    "clamped to valid range",
                 );
             }
             if !points.is_empty() {
@@ -1417,33 +1688,137 @@ fn interchange_to_project_inner(
         ir.scenes.iter().map(|s| (s.id.as_str(), s.index)).collect();
     for slot_ir in &ir.launcher_slots {
         let Some(&tid) = track_id_by_ref.get(&slot_ir.track_id) else {
+            report.push(
+                LossSeverity::Dropped,
+                LossDomain::Routing,
+                format!("LauncherSlot[{}]", slot_ir.id),
+                format!(
+                    "launcher slot references missing track '{}'",
+                    slot_ir.track_id
+                ),
+                "omitted launcher slot",
+            );
             continue;
         };
-        let scene = scene_index_by_id
-            .get(slot_ir.scene_id.as_str())
-            .copied()
-            .unwrap_or(0);
-        if let ClipContent::Notes { notes, .. } = &slot_ir.clip.content {
-            let length = CoreTick(slot_ir.clip.length.0.max(1));
-            let temp_id = ClipId(project.next_id());
-            project.apply(Command::AddNoteClip {
-                track: tid,
-                start: CoreTick::ZERO,
-                length,
-            })?;
-            let new_notes = convert_notes(notes);
-            if !new_notes.is_empty() {
-                project.apply(Command::AddNotes {
-                    clip: temp_id,
-                    notes: new_notes,
-                })?;
+        let scene = match scene_index_by_id.get(slot_ir.scene_id.as_str()).copied() {
+            Some(idx) => idx,
+            None => {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Routing,
+                    format!("LauncherSlot[{}]", slot_ir.id),
+                    format!(
+                        "launcher slot references unknown scene '{}'",
+                        slot_ir.scene_id
+                    ),
+                    "placed launcher clip into scene 0",
+                );
+                0
             }
-            let slot = LauncherSlot { track: tid, scene };
-            project.apply(Command::CopyToLauncher {
-                clip: temp_id,
-                slot,
-            })?;
-            project.apply(Command::RemoveNoteClip { id: temp_id })?;
+        };
+        let slot = LauncherSlot { track: tid, scene };
+        report_clip_common_metadata(&slot_ir.clip, &mut report);
+        match &slot_ir.clip.content {
+            ClipContent::Notes { notes, automation } => {
+                if !automation.is_empty() {
+                    report.push(
+                        LossSeverity::Dropped,
+                        LossDomain::Automation,
+                        format!("Clip[{}].Automation", slot_ir.clip.id),
+                        format!(
+                            "{} clip-local automation curve(s) are not supported",
+                            automation.len()
+                        ),
+                        "omitted clip-local automation curves",
+                    );
+                }
+                let raw_len = slot_ir.clip.length.0;
+                let length = CoreTick(raw_len.clamp(1, purloom_core::MAX_TIME));
+                if length.0 != raw_len {
+                    report.push(
+                        LossSeverity::Degraded,
+                        LossDomain::Note,
+                        format!("Clip[{}].length", slot_ir.clip.id),
+                        format!("launcher clip length {raw_len} out of range"),
+                        format!("clamped length to {}", length.0),
+                    );
+                }
+                let temp_id = ClipId(project.next_id());
+                project.apply(Command::AddNoteClip {
+                    track: tid,
+                    start: CoreTick::ZERO,
+                    length,
+                })?;
+                let new_notes = convert_notes(notes, &slot_ir.clip.id, &mut report);
+                if !new_notes.is_empty() {
+                    project.apply(Command::AddNotes {
+                        clip: temp_id,
+                        notes: new_notes,
+                    })?;
+                }
+                project.apply(Command::CopyToLauncher {
+                    clip: temp_id,
+                    slot,
+                })?;
+                project.apply(Command::RemoveNoteClip { id: temp_id })?;
+            }
+            ClipContent::Audio(aud) => {
+                if let Some(temp_id) = materialize_audio_clip(
+                    &mut project,
+                    tid,
+                    CoreTick::ZERO,
+                    &slot_ir.clip,
+                    aud,
+                    &audio_assets,
+                    &mut report,
+                )? {
+                    let temp_props = project.clip_mix_props(temp_id).copied();
+                    let temp_warp = project.clip_warp_spec(temp_id).cloned();
+                    match project.apply(Command::CopyToLauncher {
+                        clip: temp_id,
+                        slot,
+                    }) {
+                        Ok(_) => {
+                            if let Some(launcher_id) =
+                                project.launcher_slots().get(&slot).map(|lc| lc.id())
+                            {
+                                if let Some(props) = temp_props {
+                                    let _ = project.apply(Command::SetClipMixProps {
+                                        clip: launcher_id,
+                                        props: Some(props),
+                                    });
+                                }
+                                if let Some(warp) = temp_warp {
+                                    let _ = project.apply(Command::SetClipWarpSpec {
+                                        clip: launcher_id,
+                                        warp: Some(warp),
+                                    });
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            report.push(
+                                LossSeverity::Dropped,
+                                LossDomain::Asset,
+                                format!("LauncherSlot[{}]", slot_ir.id),
+                                format!("could not place audio clip into launcher slot: {err}"),
+                                "omitted audio launcher clip",
+                            );
+                        }
+                    }
+                    project.apply(Command::RemoveClip { id: temp_id })?;
+                }
+            }
+            ClipContent::Container(_) => {
+                report.push(
+                    LossSeverity::Dropped,
+                    LossDomain::Metadata,
+                    format!("LauncherSlot[{}]", slot_ir.id),
+                    "container clip in launcher slot is not supported",
+                    "omitted container launcher clip",
+                );
+            }
+            ClipContent::Empty => {}
         }
     }
 
@@ -1462,16 +1837,268 @@ fn unmapped_lane_reason(target: &AutomationTargetIr) -> String {
     }
 }
 
-fn convert_notes(notes: &[NoteIr]) -> Vec<NewNote> {
-    notes
+fn report_clip_common_metadata(clip: &ClipIr, report: &mut LossReport) {
+    let domain = match clip.content {
+        ClipContent::Audio(_) => LossDomain::Asset,
+        ClipContent::Notes { .. } => LossDomain::Note,
+        ClipContent::Container(_) | ClipContent::Empty => LossDomain::Metadata,
+    };
+    if clip.loop_start.is_some() || clip.loop_end.is_some() {
+        report.push(
+            LossSeverity::Degraded,
+            domain,
+            format!("Clip[{}].Loop", clip.id),
+            "clip loop start/end markers are not mapped",
+            "imported clip without loop markers",
+        );
+    }
+    if clip.reference_clip_id.is_some() && clip.link_id.is_none() {
+        report.push(
+            LossSeverity::Degraded,
+            LossDomain::Metadata,
+            format!("Clip[{}].Reference", clip.id),
+            "clip reference_clip_id was not resolved to a clip link",
+            "imported clip as independent",
+        );
+    }
+    if !clip.warp_markers.is_empty() && !matches!(clip.content, ClipContent::Audio(_)) {
+        report.push(
+            LossSeverity::Degraded,
+            domain,
+            format!("Clip[{}].Warp", clip.id),
+            "warp markers on non-audio clip are not supported",
+            "imported clip without warp markers",
+        );
+    }
+}
+
+fn convert_notes(notes: &[NoteIr], clip_id: &str, report: &mut LossReport) -> Vec<NewNote> {
+    let mut clamped_count = 0usize;
+    let converted = notes
         .iter()
-        .map(|n| NewNote {
-            start: CoreTick(n.start.0.clamp(0, purloom_core::MAX_TIME - 1)),
-            length: CoreTick(n.length.0.max(1)),
-            key: n.key.min(purloom_core::MAX_NOTE_KEY),
-            velocity: scale_16_to_7_velocity(n.velocity_u16).min(purloom_core::MAX_NOTE_VELOCITY),
+        .map(|n| {
+            let start = n.start.0.clamp(0, purloom_core::MAX_TIME - 1);
+            let length = n.length.0.max(1);
+            let key = n.key.min(purloom_core::MAX_NOTE_KEY);
+            let velocity =
+                scale_16_to_7_velocity(n.velocity_u16).min(purloom_core::MAX_NOTE_VELOCITY);
+            if start != n.start.0 || length != n.length.0 || key != n.key {
+                clamped_count += 1;
+            }
+            NewNote {
+                start: CoreTick(start),
+                length: CoreTick(length),
+                key,
+                velocity,
+            }
         })
-        .collect()
+        .collect();
+    if clamped_count > 0 {
+        report.push(
+            LossSeverity::Degraded,
+            LossDomain::Note,
+            format!("Clip[{clip_id}].Notes"),
+            format!("{clamped_count} note(s) had out-of-range start/length/key"),
+            "clamped note fields to valid range",
+        );
+    }
+    converted
+}
+
+fn materialize_audio_clip(
+    project: &mut Project,
+    track: TrackId,
+    start: CoreTick,
+    clip: &ClipIr,
+    aud: &AudioClipIr,
+    audio_assets: &HashMap<String, (AssetId, i64)>,
+    report: &mut LossReport,
+) -> Result<Option<ClipId>, InterchangeStudioError> {
+    if let Some(&(asset_id, total_frames)) = audio_assets.get(&aud.asset_id) {
+        if total_frames > 0 {
+            let rate = project
+                .assets()
+                .get(&asset_id)
+                .map_or(48_000, |a| a.sample_rate);
+            let raw_offset =
+                if aud.source_offset_seconds.is_finite() && aud.source_offset_seconds >= 0.0 {
+                    (aud.source_offset_seconds * f64::from(rate)).round() as i64
+                } else {
+                    report.push(
+                        LossSeverity::Degraded,
+                        LossDomain::Asset,
+                        format!("Clip[{}].source_offset", clip.id),
+                        format!(
+                            "audio clip source offset {} is negative or non-finite",
+                            aud.source_offset_seconds
+                        ),
+                        "defaulted source offset to 0",
+                    );
+                    0
+                };
+            let source_offset = if raw_offset >= 0 && raw_offset < total_frames {
+                raw_offset
+            } else {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Asset,
+                    format!("Clip[{}].source_offset", clip.id),
+                    format!("audio clip source offset {raw_offset} frames exceeds asset length {total_frames}"),
+                    "defaulted source offset to 0",
+                );
+                0
+            };
+            let available = total_frames - source_offset;
+            let raw_frames = if !aud.duration_seconds.is_finite() || aud.duration_seconds < 0.0 {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Asset,
+                    format!("Clip[{}].duration", clip.id),
+                    format!(
+                        "audio clip duration {} is negative or non-finite",
+                        aud.duration_seconds
+                    ),
+                    "defaulted duration to available asset frames",
+                );
+                available
+            } else if aud.duration_seconds > 0.0 {
+                (aud.duration_seconds * f64::from(rate)).round() as i64
+            } else {
+                available
+            };
+            let source_frames = raw_frames.clamp(1, available);
+            if source_frames != raw_frames {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Asset,
+                    format!("Clip[{}].duration", clip.id),
+                    format!("audio clip duration {raw_frames} frames out of range 1..={available}"),
+                    format!("clamped duration to {source_frames} frames"),
+                );
+            }
+            let clip_id = ClipId(project.next_id());
+            project.apply(Command::AddClip {
+                track,
+                asset: asset_id,
+                start,
+                source_offset,
+                source_frames,
+            })?;
+
+            // Preserve audio clip gain (clamped/defaulted with loss reporting when invalid)
+            let gain_db = if aud.gain_db.is_finite() {
+                let raw = aud.gain_db as f32;
+                let clamped = raw.clamp(CLIP_GAIN_MIN_DB, CLIP_GAIN_MAX_DB);
+                if clamped != raw {
+                    report.push(
+                        LossSeverity::Degraded,
+                        LossDomain::Asset,
+                        format!("Clip[{}].gain_db", clip.id),
+                        format!(
+                            "audio clip gain {} dB out of range {CLIP_GAIN_MIN_DB}..={CLIP_GAIN_MAX_DB}",
+                            aud.gain_db
+                        ),
+                        format!("clamped clip gain to {clamped} dB"),
+                    );
+                }
+                clamped
+            } else {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Asset,
+                    format!("Clip[{}].gain_db", clip.id),
+                    "audio clip gain is non-finite",
+                    "defaulted clip gain to 0.0 dB",
+                );
+                0.0
+            };
+            if gain_db != 0.0 {
+                project.apply(Command::SetClipMixProps {
+                    clip: clip_id,
+                    props: Some(ClipMixProps {
+                        gain_db,
+                        ..ClipMixProps::default()
+                    }),
+                })?;
+            }
+
+            // Preserve audio clip stretch / warp markers
+            if !clip.warp_markers.is_empty() {
+                let mut pins: Vec<WarpPin> = Vec::with_capacity(clip.warp_markers.len());
+                let mut skipped_warps = 0usize;
+                for w in &clip.warp_markers {
+                    if !w.source_time.is_finite()
+                        || !w.beat_time.is_finite()
+                        || w.source_time < 0.0
+                        || w.beat_time < 0.0
+                    {
+                        skipped_warps += 1;
+                        continue;
+                    }
+                    let source_frame = (w.source_time * f64::from(rate)).round() as u64;
+                    let song_tick =
+                        CoreTick((w.beat_time * purloom_core::PPQ as f64).round() as i64);
+                    if song_tick.0 < 0
+                        || song_tick.0 > purloom_core::MAX_TIME
+                        || source_frame > purloom_core::MAX_TIME as u64
+                    {
+                        skipped_warps += 1;
+                        continue;
+                    }
+                    if let Some(last) = pins.last() {
+                        if source_frame <= last.source_frame || song_tick <= last.song_tick {
+                            skipped_warps += 1;
+                            continue;
+                        }
+                    }
+                    pins.push(WarpPin {
+                        source_frame,
+                        song_tick,
+                        locked: true,
+                    });
+                }
+                if skipped_warps > 0 {
+                    report.push(
+                        LossSeverity::Degraded,
+                        LossDomain::Asset,
+                        format!("Clip[{}].Warp", clip.id),
+                        format!(
+                            "{skipped_warps} warp marker(s) were non-finite, out-of-range, or non-monotonic"
+                        ),
+                        "omitted invalid warp markers and kept valid pins",
+                    );
+                }
+                if !pins.is_empty() {
+                    let warp = ClipWarpSpec {
+                        mode: WarpStretchMode::Beats,
+                        pins,
+                    };
+                    if let Err(err) = project.apply(Command::SetClipWarpSpec {
+                        clip: clip_id,
+                        warp: Some(warp),
+                    }) {
+                        report.push(
+                            LossSeverity::Degraded,
+                            LossDomain::Asset,
+                            format!("Clip[{}].Warp", clip.id),
+                            format!("project rejected warp specification: {err}"),
+                            "imported audio clip without warp markers",
+                        );
+                    }
+                }
+            }
+
+            return Ok(Some(clip_id));
+        }
+    }
+    report.push(
+        LossSeverity::Dropped,
+        LossDomain::Asset,
+        format!("Clip[{}]({})", clip.id, aud.asset_id),
+        "audio clip could not be imported without materialized project media",
+        "omitted audio clip",
+    );
+    Ok(None)
 }
 
 fn import_clip_into_track(
@@ -1482,17 +2109,48 @@ fn import_clip_into_track(
     linked_clip_head: &mut HashMap<ClipLinkId, ClipId>,
     report: &mut LossReport,
 ) -> Result<(), InterchangeStudioError> {
+    report_clip_common_metadata(clip, report);
     match &clip.content {
-        ClipContent::Notes { notes, .. } => {
+        ClipContent::Notes { notes, automation } => {
+            if !automation.is_empty() {
+                report.push(
+                    LossSeverity::Dropped,
+                    LossDomain::Automation,
+                    format!("Clip[{}].Automation", clip.id),
+                    format!(
+                        "{} clip-local automation curve(s) are not supported",
+                        automation.len()
+                    ),
+                    "omitted clip-local automation curves",
+                );
+            }
             let start = CoreTick(clip.start.0.clamp(0, purloom_core::MAX_TIME - 1));
+            if start.0 != clip.start.0 {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Note,
+                    format!("Clip[{}].start", clip.id),
+                    format!("note clip start {} out of range", clip.start.0),
+                    format!("clamped start to {}", start.0),
+                );
+            }
             let length = CoreTick(clip.length.0.max(1));
+            if length.0 != clip.length.0 {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Note,
+                    format!("Clip[{}].length", clip.id),
+                    format!("note clip length {} out of range", clip.length.0),
+                    format!("clamped length to {}", length.0),
+                );
+            }
             let clip_id = ClipId(project.next_id());
             project.apply(Command::AddNoteClip {
                 track,
                 start,
                 length,
             })?;
-            let new_notes = convert_notes(notes);
+            let new_notes = convert_notes(notes, &clip.id, report);
             if !new_notes.is_empty() {
                 project.apply(Command::AddNotes {
                     clip: clip_id,
@@ -1519,66 +2177,47 @@ fn import_clip_into_track(
             }
         }
         ClipContent::Audio(aud) => {
-            if let Some(&(asset_id, total_frames)) = audio_assets.get(&aud.asset_id) {
-                if total_frames > 0 {
-                    let rate = project
-                        .assets()
-                        .get(&asset_id)
-                        .map_or(48_000, |a| a.sample_rate);
-                    let raw_offset = if aud.source_offset_seconds.is_finite()
-                        && aud.source_offset_seconds > 0.0
-                    {
-                        (aud.source_offset_seconds * f64::from(rate)).round() as i64
-                    } else {
-                        0
-                    };
-                    let source_offset = if raw_offset >= 0 && raw_offset < total_frames {
-                        raw_offset
-                    } else {
-                        0
-                    };
-                    let available = total_frames - source_offset;
-                    let raw_frames =
-                        if aud.duration_seconds.is_finite() && aud.duration_seconds > 0.0 {
-                            (aud.duration_seconds * f64::from(rate)).round() as i64
-                        } else {
-                            available
-                        };
-                    let source_frames = raw_frames.clamp(1, available);
-                    let start = CoreTick(clip.start.0.clamp(0, purloom_core::MAX_TIME - 1));
-                    let clip_id = ClipId(project.next_id());
-                    project.apply(Command::AddClip {
-                        track,
-                        asset: asset_id,
-                        start,
-                        source_offset,
-                        source_frames,
-                    })?;
-                    if let Some(link) = clip.link_id {
-                        if let Entry::Vacant(head) = linked_clip_head.entry(link) {
-                            head.insert(clip_id);
-                        } else {
+            let start = CoreTick(clip.start.0.clamp(0, purloom_core::MAX_TIME - 1));
+            if start.0 != clip.start.0 {
+                report.push(
+                    LossSeverity::Degraded,
+                    LossDomain::Asset,
+                    format!("Clip[{}].start", clip.id),
+                    format!("audio clip start {} out of range", clip.start.0),
+                    format!("clamped start to {}", start.0),
+                );
+            }
+            if let Some(clip_id) =
+                materialize_audio_clip(project, track, start, clip, aud, audio_assets, report)?
+            {
+                if let Some(link) = clip.link_id {
+                    if let Some(&head) = linked_clip_head.get(&link) {
+                        if let Err(err) = project.apply(Command::LinkClips {
+                            source: head,
+                            target: clip_id,
+                        }) {
                             report.push(
                                 LossSeverity::Degraded,
                                 LossDomain::Asset,
                                 format!("Clip[{}].Link", clip.id),
-                                "audio clip links are not restored",
+                                format!("the project refused the audio clip link: {err}"),
                                 "clip kept as an independent copy",
                             );
                         }
+                    } else {
+                        linked_clip_head.insert(link, clip_id);
                     }
-                    return Ok(());
                 }
             }
-            report.push(
-                LossSeverity::Info,
-                LossDomain::Asset,
-                format!("Clip[{}]({})", clip.id, aud.asset_id),
-                "audio clip imported without on-disk project media extraction",
-                "skipped audio clip materialization; metadata logged",
-            );
         }
         ClipContent::Container(children) => {
+            report.push(
+                LossSeverity::Degraded,
+                LossDomain::Metadata,
+                format!("Clip[{}].Container", clip.id),
+                "nested clip container was flattened onto the track",
+                "discarded container start/length bounds and imported child clips",
+            );
             for child in children {
                 import_clip_into_track(
                     project,
@@ -1754,6 +2393,41 @@ pub fn loss_report_to_json(report: &LossReport) -> Value {
         },
         "items": items,
     })
+}
+
+pub fn format_loss_report_text_lines(report: &LossReport, max_items: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for item in report.items.iter().take(max_items) {
+        lines.push(format!(
+            "  - [{} / {:?}] {}: {} ({})",
+            item.severity.zh_label(),
+            item.severity,
+            item.source_locator,
+            item.reason,
+            item.fallback_applied
+        ));
+    }
+    if report.items.len() > max_items {
+        lines.push(format!(
+            "  ... and {} more item(s)",
+            report.items.len() - max_items
+        ));
+    }
+    lines
+}
+
+pub fn format_loss_report_notice_zh(kind: &str, report: &LossReport) -> Option<String> {
+    if report.is_lossless() {
+        return None;
+    }
+    let dropped = report.count_by_severity(LossSeverity::Dropped);
+    let degraded = report.count_by_severity(LossSeverity::Degraded)
+        + report.count_by_severity(LossSeverity::Approximated)
+        + report.count_by_severity(LossSeverity::Warning);
+    let total = dropped + degraded;
+    Some(format!(
+        "已导入 {kind}：共 {total} 项未完整保留（已丢弃 {dropped}，降级 {degraded}）"
+    ))
 }
 
 pub fn project_summary_counts(project: &Project) -> (usize, usize, usize) {

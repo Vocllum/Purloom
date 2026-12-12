@@ -360,6 +360,46 @@ fn symlinks_escaping_the_project_directory_are_refused_as_unreadable() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn opening_via_symlinked_folder_allows_internal_assets_and_blocks_escaping_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TestDirectory::new();
+    let real_dir = directory.path().join("real_project");
+    let outside_dir = directory.path().join("outside");
+    fs::create_dir_all(real_dir.join("media")).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    let matching_hash = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85";
+    fs::write(real_dir.join("media/ok.wav"), b"abc").unwrap();
+    let outside_file = outside_dir.join("secret.wav");
+    fs::write(&outside_file, b"abc").unwrap();
+    symlink(&outside_file, real_dir.join("media/hop1.wav")).unwrap();
+    symlink("hop1.wav", real_dir.join("media/chained_escape.wav")).unwrap();
+
+    let mut project = Project::new();
+    let ok = project
+        .add_asset("media/ok.wav", matching_hash, 1, 48_000, 100)
+        .unwrap();
+    let chained = project
+        .add_asset("media/chained_escape.wav", matching_hash, 1, 48_000, 100)
+        .unwrap();
+    project
+        .save_atomic(real_dir.join("project.purloom"))
+        .unwrap();
+
+    let folder_alias = directory.path().join("folder_alias");
+    symlink(&real_dir, &folder_alias).unwrap();
+
+    let opened = open_project(&folder_alias.join("project.purloom")).unwrap();
+    assert_eq!(opened.asset_statuses[&ok], AssetStatus::Ok);
+    assert!(matches!(
+        &opened.asset_statuses[&chained],
+        AssetStatus::Unreadable(reason) if reason.contains("escapes project directory")
+    ));
+}
+
 #[cfg(windows)]
 #[test]
 fn symlinks_escaping_the_project_directory_are_refused_as_unreadable_when_permitted() {

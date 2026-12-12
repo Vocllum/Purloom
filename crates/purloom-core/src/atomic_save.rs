@@ -1064,6 +1064,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_sweep_leaves_a_directory_with_a_temporary_name_alone() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("project.purloom");
+        let dead = dead_pid();
+        let folder = suffixed_path(&path, &format!(".{dead}-1-0.data.tmp"));
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("inner"), b"untouched").unwrap();
+        let stale = suffixed_path(&path, &format!(".{dead}-1-0.backup.tmp"));
+        fs::write(&stale, b"leftover").unwrap();
+
+        save_atomic(&Project::new(), &path).unwrap();
+
+        assert!(!stale.exists(), "the sweep did not run");
+        assert_eq!(fs::read(folder.join("inner")).unwrap(), b"untouched");
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_sweep_leaves_a_link_with_a_temporary_name_alone() {
@@ -1134,5 +1151,36 @@ mod tests {
         drop(held);
         assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
         waiting.join().unwrap();
+    }
+
+    #[test]
+    fn concurrent_saves_serialize_cleanly_without_corrupting_or_leaking_locks() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("project.purloom");
+        save_atomic(&Project::new(), &path).unwrap();
+
+        let mut handles = Vec::new();
+        for worker in 0..4_u32 {
+            let target = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..8_u32 {
+                    let mut project = Project::new();
+                    project.add_track(format!("W{worker}-I{iter}")).unwrap();
+                    save_atomic(&project, &target).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let reopened = crate::open_project(&path).unwrap().project;
+        assert_eq!(reopened.tracks().len(), 1);
+        assert!(!suffixed_path(&path, ".lock").exists());
+        for entry in directory.entries() {
+            let name = entry.to_string_lossy();
+            assert!(!name.ends_with(".tmp"), "leaked temp file: {name}");
+            assert!(!name.ends_with(".lock"), "leaked lock file: {name}");
+        }
     }
 }

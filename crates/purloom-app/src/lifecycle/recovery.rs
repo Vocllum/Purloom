@@ -1,7 +1,9 @@
+use std::env;
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use purloom_audio_io::{
@@ -457,5 +459,168 @@ pub fn clear(project_path: &Path) -> Result<(), JournalError> {
             path: recovery_dir,
             source,
         }),
+    }
+}
+
+pub const UNSAVED_RECOVERY_DIR_NAME: &str = "unsaved-recovery";
+
+fn absolute_env_path(name: &str) -> Option<PathBuf> {
+    env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+pub fn unsaved_recovery_root_from(
+    xdg_config_home: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    appdata: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let (base, app) = if cfg!(windows) {
+        (appdata.filter(|p| p.is_absolute()), "Purloom")
+    } else if cfg!(target_os = "macos") {
+        (
+            home.filter(|p| p.is_absolute())
+                .map(|p| p.join("Library/Application Support")),
+            "Purloom",
+        )
+    } else {
+        let base = xdg_config_home
+            .filter(|p| p.is_absolute())
+            .or_else(|| xdg_data_home.filter(|p| p.is_absolute()))
+            .or_else(|| home.filter(|p| p.is_absolute()).map(|p| p.join(".config")));
+        (base, "purloom")
+    };
+    Some(base?.join(app).join(UNSAVED_RECOVERY_DIR_NAME))
+}
+
+pub fn unsaved_recovery_root() -> Option<PathBuf> {
+    unsaved_recovery_root_from(
+        absolute_env_path("XDG_CONFIG_HOME"),
+        absolute_env_path("XDG_DATA_HOME"),
+        absolute_env_path("APPDATA"),
+        absolute_env_path("HOME"),
+    )
+}
+
+pub fn next_unsaved_recovery_slot(root: &Path) -> PathBuf {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    root.join(format!(
+        "session-{}-{}-{serial}",
+        std::process::id(),
+        now_epoch_ms()
+    ))
+}
+
+pub fn probe_latest_unsaved_recovery(
+    root: &Path,
+    exclude_slot: Option<&Path>,
+) -> Option<(PathBuf, RecoveryProbe)> {
+    let entries = fs::read_dir(root).ok()?;
+    let exclude_canon = exclude_slot.and_then(|p| fs::canonicalize(p).ok());
+    let mut best_available: Option<(PathBuf, RecoverySnapshotInfo)> = None;
+    let mut first_corrupted: Option<(PathBuf, RecoveryProbe)> = None;
+
+    for entry in entries.flatten() {
+        let slot_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&slot_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if let Some(excluded) = exclude_slot {
+            if slot_path == excluded {
+                continue;
+            }
+            if let (Some(ex), Ok(cur)) = (&exclude_canon, fs::canonicalize(&slot_path)) {
+                if cur == *ex {
+                    continue;
+                }
+            }
+        }
+        match probe(&slot_path) {
+            RecoveryProbe::Available(info) => {
+                let replace = best_available.as_ref().is_none_or(|(_, best)| {
+                    (info.timestamp_ms, info.revision) > (best.timestamp_ms, best.revision)
+                });
+                if replace {
+                    best_available = Some((slot_path, info));
+                }
+            }
+            RecoveryProbe::Corrupted {
+                reason,
+                journal_path,
+            } => {
+                if first_corrupted.is_none() {
+                    first_corrupted = Some((
+                        slot_path,
+                        RecoveryProbe::Corrupted {
+                            reason,
+                            journal_path,
+                        },
+                    ));
+                }
+            }
+            RecoveryProbe::Clean | RecoveryProbe::None => {}
+        }
+    }
+
+    if let Some((slot, info)) = best_available {
+        Some((slot, RecoveryProbe::Available(info)))
+    } else {
+        first_corrupted
+    }
+}
+
+pub fn remove_unsaved_recovery_slot(slot_dir: &Path) -> Result<(), JournalError> {
+    clear(slot_dir)?;
+    match fs::symlink_metadata(slot_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Ok(());
+            }
+            let _ = fs::remove_dir(slot_dir);
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(JournalError::Io {
+            path: slot_dir.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsaved_recovery_root_prefers_xdg_config_then_xdg_data_then_home_on_unix() {
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let cfg = PathBuf::from("/tmp/xdg-cfg");
+            let data = PathBuf::from("/tmp/xdg-data");
+            let home = PathBuf::from("/tmp/home");
+
+            assert_eq!(
+                unsaved_recovery_root_from(
+                    Some(cfg.clone()),
+                    Some(data.clone()),
+                    None,
+                    Some(home.clone())
+                ),
+                Some(cfg.join("purloom").join(UNSAVED_RECOVERY_DIR_NAME))
+            );
+            assert_eq!(
+                unsaved_recovery_root_from(None, Some(data.clone()), None, Some(home.clone())),
+                Some(data.join("purloom").join(UNSAVED_RECOVERY_DIR_NAME))
+            );
+            assert_eq!(
+                unsaved_recovery_root_from(None, None, None, Some(home.clone())),
+                Some(home.join(".config/purloom").join(UNSAVED_RECOVERY_DIR_NAME))
+            );
+        }
     }
 }

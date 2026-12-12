@@ -902,7 +902,7 @@ fn import_dawproject_cli_command(
             }),
         )
     } else {
-        let written = writeln!(
+        let mut written = writeln!(
             stdout,
             "imported {} -> {} ({tracks} tracks, {note_clips} note clips, {notes} notes, {} loss items, {} missing-plugin placeholders)",
             input_path.display(),
@@ -910,6 +910,15 @@ fn import_dawproject_cli_command(
             report.items.len(),
             placeholders.len(),
         );
+        if written.is_ok() {
+            for line in purloom_app::studio::interchange::format_loss_report_text_lines(&report, 10)
+            {
+                written = writeln!(stdout, "{line}");
+                if written.is_err() {
+                    break;
+                }
+            }
+        }
         u8::from(written.is_err())
     }
 }
@@ -1247,13 +1256,22 @@ fn import_midi_cli_command(args: &[String], stdout: &mut dyn Write, stderr: &mut
             }),
         )
     } else {
-        let written = writeln!(
+        let mut written = writeln!(
             stdout,
             "imported MIDI ({format_label}) {} -> {} ({tracks} tracks, {note_clips} note clips, {notes} notes, {} loss items)",
             input_path.display(),
             output_file.display(),
             report.items.len(),
         );
+        if written.is_ok() {
+            for line in purloom_app::studio::interchange::format_loss_report_text_lines(&report, 10)
+            {
+                written = writeln!(stdout, "{line}");
+                if written.is_err() {
+                    break;
+                }
+            }
+        }
         u8::from(written.is_err())
     }
 }
