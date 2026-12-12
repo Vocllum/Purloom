@@ -736,7 +736,9 @@ fn t3_p18_starter_edit_mix_save_close_reopen_cli_export_all() {
 #[test]
 fn arrange_track_name_edit_is_local_until_commit_and_undoes_once() {
     use purloom_ui_core::Key;
-    let mut app = SilentE2eApp::new();
+    let dir = TempDir::new("track-title");
+    let song = dir.child("song");
+    let mut app = SilentE2eApp::new_in(song.clone(), None);
     let id = app
         .vm()
         .tracks
@@ -775,4 +777,9 @@ fn arrange_track_name_edit_is_local_until_commit_and_undoes_once() {
     assert_eq!(name(&app), "Keys");
     app.dispatch(&[V2Action::Redo]);
     assert_eq!(name(&app), "主旋律 A");
+    app.dispatch(&[V2Action::Save]);
+    assert!(app.pump_until(Duration::from_secs(3), |a| !a.vm().is_dirty));
+    drop(app);
+    let reopened = SilentE2eApp::open_folder(&song).unwrap();
+    assert_eq!(name(&reopened), "主旋律 A");
 }
