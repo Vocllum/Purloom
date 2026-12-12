@@ -587,7 +587,7 @@ pub fn build_reference_project(
         project.apply(Command::SetTrackMix {
             id: room_return,
             mix: TrackMix {
-                gain: 0.72,
+                gain: 0.36,
                 pan: 0.0,
                 mute: false,
                 solo: false,
@@ -597,6 +597,15 @@ pub fn build_reference_project(
 
         // Group 1: Drums
         let drums_group = add_typed_track(&mut project, "Drums", TrackKind::Group, None)?;
+        project.apply(Command::SetTrackMix {
+            id: drums_group,
+            mix: TrackMix {
+                gain: 0.85,
+                pan: 0.0,
+                mute: false,
+                solo: false,
+            },
+        })?;
         add_factory_suite(&mut project, drums_group, 0, "purloom.compressor")?;
 
         // Track 1: Kick (2-bar multi-hit groove across 8 bars)
@@ -606,6 +615,15 @@ pub fn build_reference_project(
             TrackKind::AudioOrInstrument,
             Some(drums_group),
         )?;
+        project.apply(Command::SetTrackMix {
+            id: kick_tr,
+            mix: TrackMix {
+                gain: 0.48,
+                pan: 0.0,
+                mute: false,
+                solo: false,
+            },
+        })?;
         let mut kick_clips = Vec::new();
         for pair in 0..4 {
             let c = project.add_clip(
@@ -628,7 +646,7 @@ pub fn build_reference_project(
         project.apply(Command::SetTrackMix {
             id: snare_tr,
             mix: TrackMix {
-                gain: 0.86,
+                gain: 0.42,
                 pan: -0.08,
                 mute: false,
                 solo: false,
@@ -665,7 +683,7 @@ pub fn build_reference_project(
         project.apply(Command::SetTrackMix {
             id: vocal_tr,
             mix: TrackMix {
-                gain: 0.88,
+                gain: 0.44,
                 pan: 0.06,
                 mute: false,
                 solo: false,
@@ -719,6 +737,15 @@ pub fn build_reference_project(
 
         // Group 2: Instruments
         let inst_group = add_typed_track(&mut project, "Instruments", TrackKind::Group, None)?;
+        project.apply(Command::SetTrackMix {
+            id: inst_group,
+            mix: TrackMix {
+                gain: 0.85,
+                pan: 0.0,
+                mute: false,
+                solo: false,
+            },
+        })?;
 
         // Track 4: Guitar (plucked/strummed stereo stem across 8 bars)
         let guitar_tr = add_typed_track(
@@ -730,7 +757,7 @@ pub fn build_reference_project(
         project.apply(Command::SetTrackMix {
             id: guitar_tr,
             mix: TrackMix {
-                gain: 0.84,
+                gain: 0.42,
                 pan: 0.18,
                 mute: false,
                 solo: false,
@@ -767,7 +794,7 @@ pub fn build_reference_project(
         project.apply(Command::SetTrackMix {
             id: bass_tr,
             mix: TrackMix {
-                gain: 0.90,
+                gain: 0.44,
                 pan: -0.05,
                 mute: false,
                 solo: false,
@@ -863,7 +890,7 @@ pub fn build_reference_project(
         project.apply(Command::SetTrackMix {
             id: keys_tr,
             mix: TrackMix {
-                gain: 0.84,
+                gain: 0.42,
                 pan: 0.14,
                 mute: false,
                 solo: false,
@@ -1027,7 +1054,7 @@ pub fn build_reference_project(
         project.apply(Command::SetTrackMix {
             id: lead_tr,
             mix: TrackMix {
-                gain: 0.82,
+                gain: 0.40,
                 pan: -0.12,
                 mute: false,
                 solo: false,
@@ -1158,27 +1185,27 @@ pub fn build_reference_project(
             points: vec![
                 LanePoint {
                     tick: Tick(0),
-                    value: 0.72,
+                    value: 0.36,
                     shape: Shape::Linear,
                 },
                 LanePoint {
                     tick: Tick(2 * BAR_TICKS),
-                    value: 0.84,
+                    value: 0.42,
                     shape: Shape::Linear,
                 },
                 LanePoint {
                     tick: Tick(4 * BAR_TICKS),
-                    value: 0.94,
+                    value: 0.46,
                     shape: Shape::Linear,
                 },
                 LanePoint {
                     tick: Tick(6 * BAR_TICKS),
-                    value: 0.80,
+                    value: 0.40,
                     shape: Shape::Linear,
                 },
                 LanePoint {
                     tick: Tick(8 * BAR_TICKS),
-                    value: 0.86,
+                    value: 0.43,
                     shape: Shape::Linear,
                 },
             ],
@@ -1434,5 +1461,122 @@ mod tests {
             .collect();
         assert_eq!(lead_clips.len(), 2);
         assert!(lead_clips.iter().all(|nc| nc.notes().len() >= 12));
+    }
+
+    #[test]
+    fn reference_project_headroom_has_zero_clipping_in_bar2_window_and_full_export() {
+        let dir = TempRefDir::new("v07-ref-headroom");
+        let mut studio = Studio::create_reference(dir.0.clone(), Services::headless())
+            .expect("create_reference");
+        let rate = studio.project().preferred_sample_rate();
+
+        // 1. Bar-2 0.5s cold-start snapshot window (identical to prime_real_project_metering).
+        let mut store = purloom_audio_io::AssetStore::new(
+            dir.0.clone(),
+            purloom_audio_io::DEFAULT_BUDGET_BYTES,
+        );
+        let reg = purloom_devices::ModuleRegistry::builtin();
+        purloom_engine::prepare_assets(studio.project(), &mut store, rate).unwrap();
+        let compiled =
+            purloom_engine::compile_with_project_fades(studio.project(), &store, &reg, rate)
+                .unwrap();
+        let start = studio
+            .project()
+            .tempo_map()
+            .at_rate(rate)
+            .unwrap()
+            .frame_at(Tick(2 * BAR_TICKS));
+        let frames = u64::from(rate / 2);
+        let mut stereo = Vec::with_capacity(frames as usize * 2);
+        purloom_engine::render_blocks::<std::convert::Infallible>(
+            purloom_engine::EngineConfig::new(rate),
+            compiled.plan,
+            start,
+            frames,
+            512,
+            |block| {
+                stereo.extend_from_slice(block);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let win_peak = stereo.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        let win_clipped = stereo.iter().filter(|&&s| s.abs() > 1.0).count();
+        studio.analyze_master_stereo_block(&stereo, rate);
+
+        let mut sync = V2SyncState::default();
+        let mut vm = StudioViewModel::empty(None);
+        sync_from_studio(&mut studio, &mut vm, &mut sync, 0.0);
+
+        assert!(
+            (0.25..=0.95).contains(&win_peak) && win_clipped == 0,
+            "bar-2 window must sit in [0.25, 0.95] with 0 clipped samples: peak={win_peak:.4}, clipped={win_clipped}, true_peak_db={:.2}",
+            vm.true_peak_db
+        );
+        assert!(
+            !vm.master_clip_l && !vm.master_clip_r && vm.true_peak_db < 0.0,
+            "bar-2 window must not latch master clip: clip_l={}, clip_r={}, true_peak_db={:.2}",
+            vm.master_clip_l,
+            vm.master_clip_r,
+            vm.true_peak_db
+        );
+
+        // 2. Full project export across all 8 bars + tail.
+        let mut wav_bytes = Vec::new();
+        let report = purloom_engine::export_project(
+            studio.project(),
+            &mut store,
+            &reg,
+            rate,
+            &purloom_engine::ExportSettings {
+                rate: purloom_engine::ExportRate::Current,
+                format: OutputFormat::Float32,
+                dither: None,
+                range: purloom_engine::ExportRange::Arrangement,
+                tail: purloom_engine::Tail::Auto,
+            },
+            &mut wav_bytes,
+        )
+        .unwrap();
+        assert!(
+            (0.25..=0.95).contains(&report.peak) && report.clipped == 0,
+            "full reference export must sit in [0.25, 0.95] with 0 clipped samples: peak={:.4}, clipped={}",
+            report.peak,
+            report.clipped
+        );
+    }
+
+    #[test]
+    fn starter_project_headroom_has_zero_clipping_in_full_export() {
+        let dir = TempRefDir::new("v07-starter-headroom");
+        let (project, _) = build_starter_project(&dir.0).expect("build_starter_project");
+        let rate = project.preferred_sample_rate();
+        let mut store = purloom_audio_io::AssetStore::new(
+            dir.0.clone(),
+            purloom_audio_io::DEFAULT_BUDGET_BYTES,
+        );
+        let reg = purloom_devices::ModuleRegistry::builtin();
+        let mut wav_bytes = Vec::new();
+        let report = purloom_engine::export_project(
+            &project,
+            &mut store,
+            &reg,
+            rate,
+            &purloom_engine::ExportSettings {
+                rate: purloom_engine::ExportRate::Current,
+                format: OutputFormat::Float32,
+                dither: None,
+                range: purloom_engine::ExportRange::Arrangement,
+                tail: purloom_engine::Tail::Auto,
+            },
+            &mut wav_bytes,
+        )
+        .unwrap();
+        assert!(
+            (0.25..=0.95).contains(&report.peak) && report.clipped == 0,
+            "full starter export must sit in [0.25, 0.95] with 0 clipped samples: peak={:.4}, clipped={}",
+            report.peak,
+            report.clipped
+        );
     }
 }
