@@ -51,7 +51,6 @@ impl Studio {
         let discarded = self.folder.clone().filter(|left| {
             !same_folder(left, &folder) && (self.history.is_dirty() || self.file_ahead.is_some())
         });
-        let discarded_unsaved_slot = self.recovery_folder_override().map(Path::to_path_buf);
         self.set_midi_arm(None);
         self.project = project;
         self.revision = self.revision.saturating_add(1);
@@ -60,12 +59,7 @@ impl Studio {
         self.editor = Editor::default();
         self.statuses = statuses;
         self.folder = Some(folder.clone());
-        if let Some(left) = discarded {
-            let _ = Self::clear_recovery(&left);
-        }
-        if let Some(slot) = discarded_unsaved_slot {
-            let _ = crate::lifecycle::recovery::remove_unsaved_recovery_slot(&slot);
-        }
+        self.retire_previous_recovery(discarded);
         self.waves = None;
         self.retained_peaks.clear();
         self.opened_wave_keys.clear();
@@ -150,19 +144,12 @@ impl Studio {
         self.publish_project_copy(&folder)
             .map_err(|error| format!("另存工程到 {} 时出错，{error}", folder.display()))?;
 
-        self.settle_checkpoint();
-        let unsaved_slot = self.recovery_folder_override().map(Path::to_path_buf);
         let left = self.folder.replace(folder.clone());
         self.file_ahead = None;
         self.history.mark_saved();
         self.lifecycle.replace_open();
         let _ = Self::clear_recovery(&folder);
-        if let Some(left) = left.filter(|left| !same_folder(left, &folder)) {
-            let _ = Self::clear_recovery(&left);
-        }
-        if let Some(slot) = unsaved_slot {
-            let _ = crate::lifecycle::recovery::remove_unsaved_recovery_slot(&slot);
-        }
+        self.retire_previous_recovery(left.filter(|left| !same_folder(left, &folder)));
         self.revision = self.revision.saturating_add(1);
         self.seed_library_roots();
         self.start_waveforms();
