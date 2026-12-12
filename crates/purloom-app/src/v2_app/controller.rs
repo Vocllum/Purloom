@@ -192,7 +192,9 @@ impl V2Controller {
     }
 
     pub fn poll_and_sync(&mut self, now_s: f64) -> Polled {
-        if std::mem::take(&mut self.startup_probe) {
+        if std::mem::take(&mut self.startup_probe)
+            && self.settings_runtime.profile.auto_recovery_enabled
+        {
             self.studio.request_recovery_probe();
         }
         let mut polled = self.studio.poll(now_s);

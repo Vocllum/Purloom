@@ -3,7 +3,7 @@ use purloom_audio_io::{Dither, OutputFormat};
 use purloom_core::{ClipId, TrackId};
 use purloom_engine::{ExportRange, ExportRate};
 use purloom_features::{snapshot::UnsavedChoice, V2Action};
-use purloom_interchange::SmfImportOptions;
+use purloom_interchange::{LossDomain, LossSeverity};
 
 use crate::export_job::ExportRequest;
 use crate::studio::{Request, Studio};
@@ -88,10 +88,7 @@ impl V2Controller {
         request: &Request,
     ) {
         if matches!(request, Request::Close) && !self.studio.is_open() {
-            if !self.startup_probe
-                && !self.studio.recovery_probe_pending()
-                && !self.workbench.vm.crash_recovery.open
-            {
+            if self.studio.has_session_checkpoint() {
                 let _ = self.studio.mark_recovery_clean_shutdown();
             }
             self.should_close = true;
@@ -300,7 +297,7 @@ impl V2Controller {
                 let res = if is_ump {
                     Studio::import_ump(&file)
                 } else {
-                    Studio::import_smf(&file, &SmfImportOptions::default())
+                    crate::studio::interchange::import_smf_for_insert(&file)
                 };
                 match res {
                     Ok((imported, report)) => {
@@ -476,8 +473,22 @@ impl V2Controller {
                 };
                 match self.studio.export_new_interchange(&out_path) {
                     Ok(report) => {
-                        let detail = crate::studio::interchange::loss_summary_zh(&report)
-                            .unwrap_or_else(|| out_path.display().to_string());
+                        let detail = match crate::studio::interchange::loss_summary_zh(&report) {
+                            Some(summary) => {
+                                let name =
+                                    out_path.file_name().unwrap_or_default().to_string_lossy();
+                                let audio = if report.items.iter().any(|item| {
+                                    item.domain == LossDomain::Asset
+                                        && item.severity == LossSeverity::Warning
+                                }) {
+                                    "，部分音频未嵌入"
+                                } else {
+                                    ""
+                                };
+                                format!("{name}{audio}，{summary}")
+                            }
+                            None => out_path.display().to_string(),
+                        };
                         self.record_notice(format!("已导出 {format}：{detail}"));
                     }
                     Err(err) => self.record_error(err.to_string()),
