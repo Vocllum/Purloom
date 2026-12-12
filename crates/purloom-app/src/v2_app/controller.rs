@@ -27,6 +27,9 @@ const MIN_CHECKPOINT_INTERVAL_SECS: u32 = 15;
 impl Drop for V2Controller {
     fn drop(&mut self) {
         self.finish_active_gesture();
+        if self.owned_starter_dir.is_some() && !self.studio.is_dirty() {
+            let _ = self.studio.mark_recovery_clean_shutdown();
+        }
         self.studio = Studio::empty(Services::headless());
         if let Some(dir) = self.owned_starter_dir.take() {
             let _ = std::fs::remove_dir_all(dir);
@@ -61,8 +64,14 @@ impl V2Controller {
         } else {
             super::actions_settings::V2SettingsRuntime::default()
         };
-        let startup_probe =
-            owned_starter_dir.is_none() && studio.is_open() && studio.folder().is_some();
+        if owned_starter_dir.is_some() && !bundled_text {
+            if let Some(root) = crate::studio::recovery::unsaved_recovery_root() {
+                studio.enable_unsaved_recovery_in(root);
+            }
+        }
+        let startup_probe = studio.is_open()
+            && ((owned_starter_dir.is_none() && studio.folder().is_some())
+                || (owned_starter_dir.is_some() && studio.unsaved_recovery_root().is_some()));
         let mut controller = Self {
             studio,
             workbench,
@@ -114,6 +123,11 @@ impl V2Controller {
     pub fn set_settings_runtime(&mut self, runtime: super::actions_settings::V2SettingsRuntime) {
         self.apply_settings_profile_to_runtime(&runtime);
         self.settings_runtime = runtime;
+    }
+
+    pub fn enable_unsaved_recovery_in(&mut self, root: PathBuf) {
+        self.studio.enable_unsaved_recovery_in(root);
+        self.startup_probe = self.studio.is_open();
     }
 
     pub fn dialogs_mut(&mut self) -> &mut dyn V2FileDialogs {
@@ -216,7 +230,7 @@ impl V2Controller {
         let profile = &self.settings_runtime.profile;
         if !profile.autosave_enabled
             || !profile.auto_recovery_enabled
-            || self.owned_starter_dir.is_some()
+            || (self.owned_starter_dir.is_some() && self.studio.recovery_folder_override().is_none())
             || self.workbench.vm.crash_recovery.open
         {
             return None;

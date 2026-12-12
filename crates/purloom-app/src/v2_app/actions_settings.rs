@@ -970,12 +970,18 @@ impl V2Controller {
                 self.settings_runtime = rt;
             }
             V2Action::RecoverLastSession => {
-                if let Some(folder) = self.studio.folder().map(PathBuf::from) {
+                let target = (!self.workbench.vm.crash_recovery.project_path.is_empty())
+                    .then(|| PathBuf::from(&self.workbench.vm.crash_recovery.project_path))
+                    .or_else(|| self.studio.folder().map(PathBuf::from));
+                if let Some(folder) = target {
                     let _ = self.recover_session_from_journal(&folder);
                 }
             }
             V2Action::DiscardRecovery => {
-                if let Some(folder) = self.studio.folder().map(PathBuf::from) {
+                let target = (!self.workbench.vm.crash_recovery.project_path.is_empty())
+                    .then(|| PathBuf::from(&self.workbench.vm.crash_recovery.project_path))
+                    .or_else(|| self.studio.folder().map(PathBuf::from));
+                if let Some(folder) = target {
                     let _ = self.discard_crash_recovery(&folder);
                 }
             }
@@ -1169,12 +1175,21 @@ impl V2Controller {
             msg
         })?;
         let project_dir = resolve_project_dir(project_path);
+        let is_unsaved_slot =
+            !crate::lifecycle::project_file(&project_dir).is_file() && self.owned_starter_dir.is_some();
+        let working_dir = if is_unsaved_slot {
+            self.owned_starter_dir
+                .clone()
+                .unwrap_or_else(|| project_dir.clone())
+        } else {
+            project_dir.clone()
+        };
         let statuses: BTreeMap<purloom_core::AssetId, AssetStatus> = recovered
             .project
             .assets()
             .iter()
             .map(|(&id, asset)| {
-                let st = if project_dir.join(&asset.rel_path).is_file() {
+                let st = if working_dir.join(&asset.rel_path).is_file() {
                     AssetStatus::Ok
                 } else {
                     AssetStatus::Missing
@@ -1187,9 +1202,13 @@ impl V2Controller {
         self.auto_record.clear();
         self.was_playing = false;
         self.studio
-            .load_imported_project(recovered.project, statuses, project_dir, "");
+            .load_imported_project(recovered.project, statuses, working_dir, "");
+        if is_unsaved_slot {
+            self.studio.set_recovery_folder_override(Some(project_dir));
+        } else {
+            self.replace_owned_dir(None);
+        }
         self.studio.mark_unsaved();
-        self.replace_owned_dir(None);
         self.record_notice(format!(
             "已恢复未保存的更改：{}（修订 {}）",
             recovered.info.project_identity, recovered.info.revision
@@ -1198,7 +1217,14 @@ impl V2Controller {
     }
 
     pub fn discard_crash_recovery(&mut self, project_path: &Path) -> Result<(), String> {
-        Studio::clear_recovery(project_path).map_err(|e| {
+        let project_dir = resolve_project_dir(project_path);
+        let clear_res = if !crate::lifecycle::project_file(&project_dir).is_file() {
+            crate::lifecycle::recovery::remove_unsaved_recovery_slot(&project_dir)
+                .map_err(|e| e.to_string())
+        } else {
+            Studio::clear_recovery(project_path).map_err(|e| e.to_string())
+        };
+        clear_res.map_err(|e| {
             let msg = format!("丢弃失败：{e}");
             self.record_error(msg.clone());
             msg

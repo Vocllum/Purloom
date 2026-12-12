@@ -1495,3 +1495,149 @@ fn a_finished_save_forgets_the_checkpoint_it_removed() {
         "a finished save queues more work for the project worker than the save itself"
     );
 }
+
+#[test]
+fn unsaved_starter_session_writes_checkpoint_and_recovers_on_next_startup_then_cleans_up_on_save_as()
+{
+    let dir = TempDir::new("unsaved-starter-recover");
+    let unsaved_root = dir.0.join("unsaved-recovery");
+    let starter_a = dir.0.join("starter_a");
+    fs::create_dir_all(&starter_a).unwrap();
+
+    let studio_a = Studio::create_starter(starter_a.clone(), Services::headless()).unwrap();
+    let mut ctrl_a = V2Controller::new(
+        studio_a,
+        Some(starter_a.clone()),
+        true,
+        Box::new(QueuedV2Dialogs::default()),
+    );
+    ctrl_a.enable_unsaved_recovery_in(unsaved_root.clone());
+    ctrl_a.set_settings_runtime(runtime(true, true));
+    pump_for(&mut ctrl_a, 0.0, SETTLE);
+
+    add_track(&mut ctrl_a, "Unsaved Idea");
+    let slot = ctrl_a
+        .studio()
+        .recovery_folder_override()
+        .expect("starter recovery slot allocated")
+        .to_path_buf();
+    assert!(
+        pump_until(&mut ctrl_a, 0.0, |ctrl| {
+            checkpoint_revision(ctrl, &slot).is_some()
+        }),
+        "unsaved starter session never wrote a checkpoint"
+    );
+
+    // Drop while dirty to simulate a crash (ephemeral starter dir is wiped, unsaved slot survives).
+    drop(ctrl_a);
+    assert!(!starter_a.exists());
+    assert!(matches!(
+        Studio::probe_recovery(&slot),
+        RecoveryProbe::Available(_)
+    ));
+
+    // Next startup launches a fresh starter session and detects the dirty unsaved checkpoint.
+    let starter_b = dir.0.join("starter_b");
+    fs::create_dir_all(&starter_b).unwrap();
+    let studio_b = Studio::create_starter(starter_b.clone(), Services::headless()).unwrap();
+    let mut ctrl_b = V2Controller::new(
+        studio_b,
+        Some(starter_b),
+        true,
+        Box::new(QueuedV2Dialogs::default()),
+    );
+    ctrl_b.enable_unsaved_recovery_in(unsaved_root.clone());
+    ctrl_b.set_settings_runtime(runtime(true, true));
+
+    assert!(
+        pump_until(&mut ctrl_b, 0.0, |ctrl| ctrl.vm().crash_recovery.open),
+        "startup did not offer unsaved starter checkpoint"
+    );
+
+    ctrl_b.apply_action(&V2Action::RecoverLastSession);
+    assert!(
+        ctrl_b
+            .studio()
+            .project()
+            .tracks()
+            .iter()
+            .any(|t| t.name == "Unsaved Idea"),
+        "recovered starter session missing edited track"
+    );
+    assert!(ctrl_b.studio().is_dirty());
+    assert!(
+        ctrl_b
+            .notices()
+            .iter()
+            .any(|n| n.contains("已恢复未保存的更改")),
+        "expected Chinese recovery notice, got {:?}",
+        ctrl_b.notices()
+    );
+
+    let saved_dest = dir.0.join("saved_song");
+    ctrl_b.studio_mut().save_as(saved_dest).unwrap();
+    assert!(
+        purloom_app::studio::recovery::probe_latest_unsaved_recovery(&unsaved_root, None).is_none(),
+        "unsaved recovery slot should be removed after Save As"
+    );
+    assert!(!slot.exists(), "unsaved recovery slot directory leaked");
+}
+
+#[test]
+fn unsaved_starter_checkpoint_is_cleaned_up_on_discard_and_on_clean_close() {
+    let dir = TempDir::new("unsaved-starter-discard");
+    let unsaved_root = dir.0.join("unsaved-recovery");
+
+    // 1) Crash with dirty unsaved checkpoint, then discard from prompt on next startup.
+    let starter_a = dir.0.join("starter_a");
+    fs::create_dir_all(&starter_a).unwrap();
+    let studio_a = Studio::create_starter(starter_a.clone(), Services::headless()).unwrap();
+    let mut ctrl_a = V2Controller::new(
+        studio_a,
+        Some(starter_a),
+        true,
+        Box::new(QueuedV2Dialogs::default()),
+    );
+    ctrl_a.enable_unsaved_recovery_in(unsaved_root.clone());
+    ctrl_a.set_settings_runtime(runtime(true, true));
+    pump_for(&mut ctrl_a, 0.0, SETTLE);
+    add_track(&mut ctrl_a, "Discard Me");
+    let slot_a = ctrl_a
+        .studio()
+        .recovery_folder_override()
+        .unwrap()
+        .to_path_buf();
+    assert!(pump_until(&mut ctrl_a, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, &slot_a).is_some()
+    }));
+    drop(ctrl_a);
+
+    let starter_b = dir.0.join("starter_b");
+    fs::create_dir_all(&starter_b).unwrap();
+    let studio_b = Studio::create_starter(starter_b.clone(), Services::headless()).unwrap();
+    let mut ctrl_b = V2Controller::new(
+        studio_b,
+        Some(starter_b),
+        true,
+        Box::new(QueuedV2Dialogs::default()),
+    );
+    ctrl_b.enable_unsaved_recovery_in(unsaved_root.clone());
+    ctrl_b.set_settings_runtime(runtime(true, true));
+    assert!(pump_until(&mut ctrl_b, 0.0, |ctrl| {
+        ctrl.vm().crash_recovery.open
+    }));
+    ctrl_b.apply_action(&V2Action::DiscardRecovery);
+    assert!(!slot_a.exists(), "discard should remove unsaved slot dir");
+    assert!(
+        purloom_app::studio::recovery::probe_latest_unsaved_recovery(&unsaved_root, None).is_none()
+    );
+
+    // 2) Clean close without unsaved changes (edit -> undo -> drop) leaves no dirty checkpoint.
+    add_track(&mut ctrl_b, "Temporary");
+    assert!(ctrl_b.studio_mut().undo().changed);
+    assert!(!ctrl_b.studio().is_dirty());
+    drop(ctrl_b);
+    assert!(
+        purloom_app::studio::recovery::probe_latest_unsaved_recovery(&unsaved_root, None).is_none()
+    );
+}
