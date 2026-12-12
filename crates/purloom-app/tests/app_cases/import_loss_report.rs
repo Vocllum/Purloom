@@ -411,7 +411,7 @@ fn a_note_clip_link_the_project_refuses_is_reported_and_both_clips_stay() {
 }
 
 #[test]
-fn audio_clips_that_share_a_link_are_reported_and_both_clips_stay() {
+fn audio_clips_that_share_a_link_are_restored_as_linked_clips_losslessly() {
     let dir = TempDir::new("audio-link");
     let clips = vec![audio_clip("ac1", 0, 7), audio_clip("ac2", PPQ * 4, 7)];
     let mut ir = interchange_of(vec![track("t1", Vec::new(), clips, Vec::new())]);
@@ -425,15 +425,10 @@ fn audio_clips_that_share_a_link_are_reported_and_both_clips_stay() {
 
     let (project, _statuses, report) = interchange_to_project_in_folder(&ir, &dir.0).unwrap();
 
-    assert_eq!(report.items.len(), 1, "{:#?}", report.items);
-    let item = &report.items[0];
-    assert_eq!(item.severity, LossSeverity::Degraded);
-    assert_eq!(item.domain, LossDomain::Asset);
-    assert_eq!(item.source_locator, "Clip[ac2].Link");
-    assert!(item.reason.contains("not restored"), "{item:?}");
+    assert!(report.items.is_empty(), "{:#?}", report.items);
+    assert!(report.is_lossless());
     assert_eq!(project.clips().len(), 2);
-    assert!(project.clip_links().is_empty());
-    assert!(!report.is_lossless());
+    assert_eq!(project.clip_links().len(), 2);
 }
 
 fn project_with_lanes_and_a_link() -> Project {
@@ -841,7 +836,10 @@ fn note_clips_after_an_audio_clip_still_link_to_the_first_note_clip() {
     assert_eq!(item.severity, LossSeverity::Degraded);
     assert_eq!(item.domain, LossDomain::Asset);
     assert_eq!(item.source_locator, "Clip[ac].Link");
-    assert!(item.reason.contains("not restored"), "{item:?}");
+    assert!(
+        item.reason.contains("refused the audio clip link"),
+        "{item:?}"
+    );
 }
 
 #[test]
@@ -880,4 +878,240 @@ fn a_link_across_the_two_clip_kinds_is_reported_for_the_clips_that_cannot_join_i
         .iter()
         .all(|item| item.severity == LossSeverity::Degraded && item.domain == LossDomain::Note));
     assert!(project.clip_links().is_empty());
+}
+
+#[test]
+fn audio_launcher_clips_gain_and_warp_markers_are_preserved_across_import_and_export() {
+    let dir = TempDir::new("audio-fidelity");
+    let mut aclip = audio_clip("ac_main", 0, 11);
+    if let ClipContent::Audio(ref mut aud) = aclip.content {
+        aud.gain_db = -4.5;
+    }
+    aclip.warp_markers = vec![
+        purloom_interchange::WarpMarkerIr {
+            source_time: 0.0,
+            beat_time: 0.0,
+            time_unit: TimeUnit::Beats,
+        },
+        purloom_interchange::WarpMarkerIr {
+            source_time: 0.025,
+            beat_time: 1.0,
+            time_unit: TimeUnit::Beats,
+        },
+    ];
+
+    let mut lclip = audio_clip("ac_launch", 0, 12);
+    lclip.link_id = None;
+    if let ClipContent::Audio(ref mut aud) = lclip.content {
+        aud.gain_db = 3.0;
+    }
+
+    let mut ir = interchange_of(vec![track("t1", Vec::new(), vec![aclip], Vec::new())]);
+    ir.scenes.push(purloom_interchange::SceneIr {
+        id: "sc0".to_owned(),
+        name: "Scene 1".to_owned(),
+        index: 0,
+    });
+    ir.launcher_slots.push(purloom_interchange::LauncherSlotIr {
+        id: "slot0".to_owned(),
+        track_id: "t1".to_owned(),
+        scene_id: "sc0".to_owned(),
+        clip: lclip,
+    });
+    ir.assets.push(AssetIr::new(
+        "a1",
+        "audio/loop.wav",
+        "loop.wav",
+        None,
+        encode_wav(&vec![0.25_f32; 4_800 * 2], 48_000),
+    ));
+
+    let (project, _statuses, report) = interchange_to_project_in_folder(&ir, &dir.0).unwrap();
+    assert!(report.is_lossless(), "{:#?}", report.items);
+
+    // Arrangement audio clip preserves gain_db and warp markers
+    let main_clip_id = *project.clips().keys().next().expect("arrangement clip");
+    let props = project
+        .clip_mix_props(main_clip_id)
+        .expect("gain_db preserved");
+    assert!((props.gain_db - (-4.5)).abs() < 1e-4);
+    let warp = project
+        .clip_warp_spec(main_clip_id)
+        .expect("warp markers preserved");
+    assert_eq!(warp.mode, purloom_core::WarpStretchMode::Beats);
+    assert_eq!(warp.pins.len(), 2);
+    assert_eq!(warp.pins[1].song_tick, Tick(PPQ));
+
+    // Audio launcher clip is materialized into launcher slot with gain preserved
+    assert_eq!(project.launcher_slots().len(), 1);
+    let launcher_clip = project.launcher_slots().values().next().unwrap();
+    let purloom_core::LauncherClip::Audio(laudio) = launcher_clip else {
+        panic!("expected audio launcher clip");
+    };
+    let lprops = project
+        .clip_mix_props(laudio.id)
+        .expect("launcher audio gain_db preserved");
+    assert!((lprops.gain_db - 3.0).abs() < 1e-4);
+}
+
+#[test]
+fn q9_report_covers_all_degraded_and_dropped_categories_with_unified_severity() {
+    let mut t1 = track(
+        "t1",
+        vec![lane(
+            "vol_dup",
+            target_of(AutomationTargetKind::Volume),
+            &[(0, 0.5), (0, 0.75), (-10, 50.0)],
+        )],
+        vec![
+            ClipIr {
+                id: "c_loop".to_owned(),
+                name: None,
+                track_id: "t1".to_owned(),
+                link_id: None,
+                reference_clip_id: Some("ref_x".to_owned()),
+                start: IrTick(0),
+                length: IrTick(PPQ),
+                loop_start: Some(IrTick(0)),
+                loop_end: Some(IrTick(PPQ / 2)),
+                content: ClipContent::Notes {
+                    notes: vec![NoteIr::new("n0", IrTick(0), IrTick(PPQ / 2), 60, 0x8000)],
+                    automation: vec![lane(
+                        "clip_auto",
+                        target_of(AutomationTargetKind::Volume),
+                        &[(0, 0.5)],
+                    )],
+                },
+                warp_markers: Vec::new(),
+            },
+            ClipIr {
+                id: "c_cont".to_owned(),
+                name: None,
+                track_id: "t1".to_owned(),
+                link_id: None,
+                reference_clip_id: None,
+                start: IrTick(0),
+                length: IrTick(PPQ * 4),
+                loop_start: None,
+                loop_end: None,
+                content: ClipContent::Container(vec![note_clip("c_child", PPQ, PPQ, None)]),
+                warp_markers: Vec::new(),
+            },
+            audio_clip("ac_missing_media", PPQ * 8, 99),
+        ],
+        vec![DeviceIr::Builtin(purloom_interchange::BuiltinDeviceIr {
+            id: "d1".to_owned(),
+            kind: "purloom.gain".to_owned(),
+            dawproject_role: "Gain".to_owned(),
+            name: "Gain".to_owned(),
+            enabled: true,
+            params: vec![
+                PluginParamBinding {
+                    id: "p_nan".to_owned(),
+                    name: "gain_db".to_owned(),
+                    value: Some(f64::NAN),
+                    min: Some(0.0),
+                    max: Some(1.0),
+                    unit: None,
+                },
+                PluginParamBinding {
+                    id: "p_badname".to_owned(),
+                    name: "".to_owned(),
+                    value: Some(0.5),
+                    min: None,
+                    max: None,
+                    unit: None,
+                },
+            ],
+        })],
+    );
+    t1.parent_id = Some("missing_group".to_owned());
+    t1.channel.volume = f64::NAN;
+    t1.channel.pan = 9.0;
+    t1.channel.sends.push(purloom_interchange::SendIr {
+        id: "self_send".to_owned(),
+        destination_id: "t1".to_owned(),
+        gain: 1.0,
+        pan: None,
+        tap: purloom_interchange::SendTap::PostFader,
+        enabled: true,
+    });
+
+    let mut ir = interchange_of(vec![t1]);
+    ir.transport.loop_range = Some(purloom_interchange::LoopRange {
+        start: IrTick(100),
+        end: IrTick(50),
+        enabled: true,
+    });
+    ir.transport
+        .time_signatures
+        .push(purloom_interchange::TimeSigPoint {
+            tick: IrTick(0),
+            meter: purloom_interchange::Meter {
+                numerator: 0,
+                denominator: 4,
+            },
+        });
+    ir.launcher_slots.push(purloom_interchange::LauncherSlotIr {
+        id: "slot_bad_track".to_owned(),
+        track_id: "no_such_track".to_owned(),
+        scene_id: "sc0".to_owned(),
+        clip: note_clip("lc1", 0, PPQ, None),
+    });
+    ir.launcher_slots.push(purloom_interchange::LauncherSlotIr {
+        id: "slot_bad_scene".to_owned(),
+        track_id: "t1".to_owned(),
+        scene_id: "no_such_scene".to_owned(),
+        clip: note_clip("lc2", 0, PPQ, None),
+    });
+
+    let (_project, report) = interchange_to_project(&ir).unwrap();
+    assert!(!report.is_lossless());
+    // Every non-Info item uses unified Dropped or Degraded severity (no Warning/Approximated)
+    assert!(
+        report
+            .items
+            .iter()
+            .all(|i| matches!(i.severity, LossSeverity::Dropped | LossSeverity::Degraded)),
+        "expected unified Dropped/Degraded severities, got {:#?}",
+        report.items
+    );
+
+    let has = |needle: &str, sev: LossSeverity| {
+        report
+            .items
+            .iter()
+            .any(|i| i.source_locator.contains(needle) && i.severity == sev)
+    };
+    assert!(has("Transport.LoopRange", LossSeverity::Dropped));
+    assert!(has("Transport.TimeSignature", LossSeverity::Degraded));
+    assert!(has("Track[t1].volume", LossSeverity::Degraded));
+    assert!(has("Track[t1].pan", LossSeverity::Degraded));
+    assert!(has(
+        "Track[t1].parent=missing_group",
+        LossSeverity::Degraded
+    ));
+    assert!(has("Track[t1].Send[self_send]", LossSeverity::Dropped));
+    assert!(has(
+        "Track[t1].Device[d1].Param[gain_db]",
+        LossSeverity::Dropped
+    ));
+    assert!(has("Track[t1].Lane[vol_dup]", LossSeverity::Degraded));
+    assert!(has("Clip[c_loop].Loop", LossSeverity::Degraded));
+    assert!(has("Clip[c_loop].Reference", LossSeverity::Degraded));
+    assert!(has("Clip[c_loop].Automation", LossSeverity::Dropped));
+    assert!(has("Clip[c_cont].Container", LossSeverity::Degraded));
+    assert!(has("Clip[ac_missing_media]", LossSeverity::Dropped));
+    assert!(has("LauncherSlot[slot_bad_track]", LossSeverity::Dropped));
+    assert!(has("LauncherSlot[slot_bad_scene]", LossSeverity::Degraded));
+
+    // Text summary truncates at 10 items + "... and N more item(s)"
+    let lines = purloom_app::studio::interchange::format_loss_report_text_lines(&report, 10);
+    assert_eq!(lines.len(), 11);
+    assert!(lines[10].contains("more item(s)"));
+
+    // Chinese GUI summary notice distinguishes 已丢弃 and 降级
+    let zh = purloom_app::studio::interchange::format_loss_report_notice_zh("MIDI", &report)
+        .expect("non-lossless report produces Chinese notice");
+    assert!(zh.contains("已丢弃") && zh.contains("降级"), "{zh}");
 }

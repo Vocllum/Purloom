@@ -1175,8 +1175,8 @@ impl V2Controller {
             msg
         })?;
         let project_dir = resolve_project_dir(project_path);
-        let is_unsaved_slot =
-            !crate::lifecycle::project_file(&project_dir).is_file() && self.owned_starter_dir.is_some();
+        let is_unsaved_slot = !crate::lifecycle::project_file(&project_dir).is_file()
+            && self.owned_starter_dir.is_some();
         let working_dir = if is_unsaved_slot {
             self.owned_starter_dir
                 .clone()

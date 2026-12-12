@@ -9,6 +9,17 @@ pub enum LossSeverity {
     Dropped,
 }
 
+impl LossSeverity {
+    pub fn zh_label(self) -> &'static str {
+        match self {
+            Self::Dropped => "已丢弃",
+            Self::Degraded | Self::Approximated => "降级",
+            Self::Warning => "警告",
+            Self::Info => "信息",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum LossDomain {
     Timebase,

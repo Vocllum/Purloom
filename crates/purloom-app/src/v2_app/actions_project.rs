@@ -116,10 +116,17 @@ impl V2Controller {
                     Studio::import_smf(&file, &SmfImportOptions::default())
                 };
                 match res {
-                    Ok((imported, _report)) => {
+                    Ok((imported, report)) => {
                         let start = self.studio.playhead_tick();
                         let applied = self.studio.import_midi_tracks(&imported, start);
                         self.record_applied_message(applied.message);
+                        if let Some(summary) =
+                            crate::studio::interchange::format_loss_report_notice_zh(
+                                "MIDI", &report,
+                            )
+                        {
+                            self.record_notice(summary);
+                        }
                         if applied.changed {
                             if let Some(&new_tid) = applied
                                 .changes
@@ -173,11 +180,13 @@ impl V2Controller {
                             label,
                         );
                         self.replace_owned_dir(Some(target_dir));
-                        if !report.is_lossless() {
-                            self.record_notice(format!(
-                                "DAWproject imported with {} loss note(s)",
-                                report.items.len()
-                            ));
+                        if let Some(summary) =
+                            crate::studio::interchange::format_loss_report_notice_zh(
+                                "DAWproject",
+                                &report,
+                            )
+                        {
+                            self.record_notice(summary);
                         }
                     }
                     Err(err) => {

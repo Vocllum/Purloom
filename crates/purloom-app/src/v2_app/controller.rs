@@ -230,7 +230,8 @@ impl V2Controller {
         let profile = &self.settings_runtime.profile;
         if !profile.autosave_enabled
             || !profile.auto_recovery_enabled
-            || (self.owned_starter_dir.is_some() && self.studio.recovery_folder_override().is_none())
+            || (self.owned_starter_dir.is_some()
+                && self.studio.recovery_folder_override().is_none())
             || self.workbench.vm.crash_recovery.open
         {
             return None;

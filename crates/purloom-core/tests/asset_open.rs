@@ -385,7 +385,9 @@ fn opening_via_symlinked_folder_allows_internal_assets_and_blocks_escaping_symli
     let chained = project
         .add_asset("media/chained_escape.wav", matching_hash, 1, 48_000, 100)
         .unwrap();
-    project.save_atomic(real_dir.join("project.purloom")).unwrap();
+    project
+        .save_atomic(real_dir.join("project.purloom"))
+        .unwrap();
 
     let folder_alias = directory.path().join("folder_alias");
     symlink(&real_dir, &folder_alias).unwrap();
