@@ -1161,6 +1161,7 @@ impl V2Controller {
         project_path: &Path,
     ) -> Result<RecoverySnapshotInfo, String> {
         if self.studio.is_dirty()
+            || self.auto_record.has_pending_target(|_| true)
             || self.active_gesture.is_some()
             || !matches!(
                 self.studio.recording_activity(),

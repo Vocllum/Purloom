@@ -5757,6 +5757,16 @@ fn rv1_automation_touch_retries_after_curve_conflict() {
     assert!(ctrl.last_error().is_some_and(|s| s.contains("曲线")));
     assert_eq!(ctrl.studio().history().undo_len(), history);
     assert_eq!(ctrl.studio().project().lanes(), &original);
+    let temp = crate::harness::TempDir::new("pending-touch");
+    let destination = temp.child("replacement");
+    let generation = ctrl.studio().generation();
+    ctrl.set_unsaved_choice(purloom_app::lifecycle::Choice::Discard);
+    ctrl.dispatch_actions(&[V2Action::NewProject {
+        folder: Some(destination.clone()),
+    }]);
+    assert_eq!(ctrl.studio().generation(), generation);
+    assert!(!destination.exists());
+    assert_eq!(ctrl.studio().history().undo_len(), history);
     assert!(ctrl.studio_mut().undo().changed);
     assert!(ctrl.flush_auto_record_session());
     let project = ctrl.studio().project();

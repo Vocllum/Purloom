@@ -37,7 +37,9 @@ impl V2Controller {
             self.record_notice("请先停止播放，完成本次自动化录制");
             return false;
         }
-        self.flush_auto_record_session();
+        if !self.flush_auto_record_session() {
+            return false;
+        }
         if self.studio.audio().is_some_and(|s| s.playing) {
             self.auto_record
                 .start_transport(self.studio.playhead_tick());
