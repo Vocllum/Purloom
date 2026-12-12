@@ -19,10 +19,10 @@ mod bridge;
 mod process;
 
 pub use backend::WorkerSupervisorBackend;
-pub use bridge::WorkerBridgeInstance;
+pub use bridge::{decode_midi_channel_message, DecodedMidiMessage, WorkerBridgeInstance};
 pub use process::resolve_worker_binary;
 
-use bridge::BRIDGE_MAX_PARAM_CHANGES;
+use bridge::{BRIDGE_MAX_EVENTS, BRIDGE_MAX_PARAM_CHANGES};
 
 pub const WORKER_BINARY_NAME: &str = "purloom-plugin-worker";
 
@@ -213,9 +213,25 @@ impl PluginWorkerSupervisor {
         output: &mut [f32],
         param_changes: &[ParamChange],
     ) -> ProcessOutcome {
+        self.process_stereo_block_with_events(input, output, param_changes, &[])
+    }
+
+    pub fn process_stereo_block_with_events(
+        &mut self,
+        input: &[f32],
+        output: &mut [f32],
+        param_changes: &[ParamChange],
+        midi_events: &[Event],
+    ) -> ProcessOutcome {
         let block_index = self.next_block_index;
         self.next_block_index = self.next_block_index.saturating_add(1);
-        self.process_stereo_block_at(block_index, input, output, param_changes)
+        self.process_stereo_block_at_with_events(
+            block_index,
+            input,
+            output,
+            param_changes,
+            midi_events,
+        )
     }
 
     pub fn process_stereo_block_at(
@@ -224,6 +240,17 @@ impl PluginWorkerSupervisor {
         input: &[f32],
         output: &mut [f32],
         param_changes: &[ParamChange],
+    ) -> ProcessOutcome {
+        self.process_stereo_block_at_with_events(block_index, input, output, param_changes, &[])
+    }
+
+    pub fn process_stereo_block_at_with_events(
+        &mut self,
+        block_index: u64,
+        input: &[f32],
+        output: &mut [f32],
+        param_changes: &[ParamChange],
+        midi_events: &[Event],
     ) -> ProcessOutcome {
         if input.len() != output.len() || input.len() % 2 != 0 {
             let fault = SupervisorFault::ProtocolError {
@@ -282,6 +309,7 @@ impl PluginWorkerSupervisor {
             num_frames,
             stereo_f32_samples: input.to_vec(),
             param_changes: param_changes.to_vec(),
+            midi_events: midi_events.to_vec(),
         };
 
         match self.send_and_recv(&cmd, self.config.process_timeout) {
@@ -500,29 +528,42 @@ impl PluginInstance for PluginWorkerSupervisor {
             value: 0.0,
         }; BRIDGE_MAX_PARAM_CHANGES];
         let mut param_count = 0usize;
+        let mut midi_events = [Event {
+            sample_offset: 0,
+            flags: 0,
+            kind: EventKind::AllNotesOff,
+        }; BRIDGE_MAX_EVENTS];
+        let mut midi_count = 0usize;
         for event in events {
-            if param_count >= BRIDGE_MAX_PARAM_CHANGES {
-                break;
-            }
-            if let EventKind::ParamValue {
-                param_id, value, ..
-            } = event.kind
-            {
-                param_changes[param_count] = ParamChange {
-                    sample_offset: event.sample_offset,
-                    param_id,
-                    value,
-                };
-                param_count += 1;
+            match event.kind {
+                EventKind::ParamValue {
+                    param_id, value, ..
+                } => {
+                    if param_count < BRIDGE_MAX_PARAM_CHANGES {
+                        param_changes[param_count] = ParamChange {
+                            sample_offset: event.sample_offset,
+                            param_id,
+                            value,
+                        };
+                        param_count += 1;
+                    }
+                }
+                _ => {
+                    if midi_count < BRIDGE_MAX_EVENTS {
+                        midi_events[midi_count] = *event;
+                        midi_count += 1;
+                    }
+                }
             }
         }
 
         let input_buf = std::mem::take(&mut self.planar_scratch);
         let mut output_buf = std::mem::take(&mut self.planar_out_scratch);
-        let outcome = self.process_stereo_block(
+        let outcome = self.process_stereo_block_with_events(
             &input_buf[..sample_count],
             &mut output_buf[..sample_count],
             &param_changes[..param_count],
+            &midi_events[..midi_count],
         );
 
         for frame in 0..frames {

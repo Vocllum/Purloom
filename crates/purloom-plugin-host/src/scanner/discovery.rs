@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::clap::loader::resolve_clap_binary_path;
+use crate::vst3::loader::resolve_vst3_binary_path;
 
 use super::{FileFingerprint, ScanError};
 
@@ -69,6 +70,66 @@ pub fn default_clap_search_paths_for_target(
     dedup_preserve_order(paths)
 }
 
+#[must_use]
+pub fn default_vst3_search_paths() -> Vec<PathBuf> {
+    let common_program_files = std::env::var("COMMONPROGRAMFILES").ok();
+    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+    let home = std::env::var("HOME").ok();
+    default_vst3_search_paths_for_target(
+        std::env::consts::OS,
+        common_program_files.as_deref(),
+        local_app_data.as_deref(),
+        home.as_deref(),
+    )
+}
+
+#[must_use]
+pub fn default_vst3_search_paths_for_target(
+    target_os: &str,
+    common_program_files: Option<&str>,
+    local_app_data: Option<&str>,
+    home: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    match target_os {
+        "windows" => {
+            if let Some(common) = common_program_files.filter(|v| !v.is_empty()) {
+                paths.push(PathBuf::from(common).join("VST3"));
+            } else {
+                paths.push(PathBuf::from(r"C:\Program Files\Common Files\VST3"));
+            }
+            if let Some(local) = local_app_data.filter(|v| !v.is_empty()) {
+                paths.push(
+                    PathBuf::from(local)
+                        .join("Programs")
+                        .join("Common")
+                        .join("VST3"),
+                );
+            }
+        }
+        "macos" => {
+            paths.push(PathBuf::from("/Library/Audio/Plug-Ins/VST3"));
+            if let Some(home_dir) = home.filter(|v| !v.is_empty()) {
+                paths.push(
+                    PathBuf::from(home_dir)
+                        .join("Library")
+                        .join("Audio")
+                        .join("Plug-Ins")
+                        .join("VST3"),
+                );
+            }
+        }
+        _ => {
+            paths.push(PathBuf::from("/usr/lib/vst3"));
+            paths.push(PathBuf::from("/usr/local/lib/vst3"));
+            if let Some(home_dir) = home.filter(|v| !v.is_empty()) {
+                paths.push(PathBuf::from(home_dir).join(".vst3"));
+            }
+        }
+    }
+    dedup_preserve_order(paths)
+}
+
 pub(super) fn dedup_preserve_order(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(paths.len());
@@ -82,6 +143,15 @@ pub(super) fn dedup_preserve_order(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 
 #[must_use]
 pub fn discover_clap_candidates(roots: &[PathBuf]) -> Vec<PathBuf> {
+    discover_candidates_with_ext(roots, "clap")
+}
+
+#[must_use]
+pub fn discover_vst3_candidates(roots: &[PathBuf]) -> Vec<PathBuf> {
+    discover_candidates_with_ext(roots, "vst3")
+}
+
+fn discover_candidates_with_ext(roots: &[PathBuf], ext: &str) -> Vec<PathBuf> {
     let mut visited_dirs = HashSet::new();
     let mut seen_candidates = HashSet::new();
     let mut candidates = Vec::new();
@@ -90,13 +160,14 @@ pub fn discover_clap_candidates(roots: &[PathBuf]) -> Vec<PathBuf> {
         if !root.exists() {
             continue;
         }
-        if is_clap_path(root) {
+        if has_extension_ci(root, ext) {
             push_unique_candidate(root.clone(), &mut seen_candidates, &mut candidates);
             continue;
         }
         if root.is_dir() {
-            walk_clap_dir(
+            walk_plugin_dir(
                 root,
+                ext,
                 0,
                 &mut visited_dirs,
                 &mut seen_candidates,
@@ -109,10 +180,10 @@ pub fn discover_clap_candidates(roots: &[PathBuf]) -> Vec<PathBuf> {
     candidates
 }
 
-fn is_clap_path(path: &Path) -> bool {
+fn has_extension_ci(path: &Path, target_ext: &str) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(target_ext))
 }
 
 fn push_unique_candidate(path: PathBuf, seen: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
@@ -122,8 +193,9 @@ fn push_unique_candidate(path: PathBuf, seen: &mut HashSet<PathBuf>, out: &mut V
     }
 }
 
-fn walk_clap_dir(
+fn walk_plugin_dir(
     dir: &Path,
+    ext: &str,
     depth: usize,
     visited_dirs: &mut HashSet<PathBuf>,
     seen_candidates: &mut HashSet<PathBuf>,
@@ -152,17 +224,28 @@ fn walk_clap_dir(
         let Ok(meta) = fs::metadata(&child) else {
             continue;
         };
-        if is_clap_path(&child) {
+        if has_extension_ci(&child, ext) {
             push_unique_candidate(child, seen_candidates, out);
             continue;
         }
         if meta.is_dir() {
-            walk_clap_dir(&child, depth + 1, visited_dirs, seen_candidates, out);
+            walk_plugin_dir(&child, ext, depth + 1, visited_dirs, seen_candidates, out);
         }
     }
 }
 
 pub fn fingerprint_clap_candidate(path: &Path) -> Result<FileFingerprint, ScanError> {
+    fingerprint_candidate_with_resolver(path, resolve_clap_binary_path)
+}
+
+pub fn fingerprint_vst3_candidate(path: &Path) -> Result<FileFingerprint, ScanError> {
+    fingerprint_candidate_with_resolver(path, resolve_vst3_binary_path)
+}
+
+fn fingerprint_candidate_with_resolver(
+    path: &Path,
+    resolve_bin: fn(&Path) -> PathBuf,
+) -> Result<FileFingerprint, ScanError> {
     let meta = fs::metadata(path).map_err(|source| ScanError::Io {
         path: path.to_path_buf(),
         source,
@@ -171,7 +254,7 @@ pub fn fingerprint_clap_candidate(path: &Path) -> Result<FileFingerprint, ScanEr
         return fingerprint_regular_file(path, &meta);
     }
     if meta.is_dir() {
-        let resolved = resolve_clap_binary_path(path);
+        let resolved = resolve_bin(path);
         if resolved != path && resolved.is_file() {
             let bin_meta = fs::metadata(&resolved).map_err(|source| ScanError::Io {
                 path: resolved.clone(),

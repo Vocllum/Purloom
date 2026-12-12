@@ -25,11 +25,12 @@ pub use mock::{
     SimulatedPlatform,
 };
 pub use scanner::{
-    default_clap_search_paths, default_clap_search_paths_for_target, discover_clap_candidates,
-    fingerprint_clap_candidate, plugin_format_status, CacheEntry, FileFingerprint,
-    OutOfProcessWorkerProbe, PluginFormatStatus, PluginProbeBackend, PluginScanCache,
-    PluginScanRecord, PluginScanner, ProbeOutcome, QuarantineReason, QuarantinedPlugin, ScanError,
-    ScanReport, ScannerConfig, DEFAULT_PROBE_TIMEOUT,
+    default_clap_search_paths, default_clap_search_paths_for_target, default_vst3_search_paths,
+    default_vst3_search_paths_for_target, discover_clap_candidates, discover_vst3_candidates,
+    fingerprint_clap_candidate, fingerprint_vst3_candidate, plugin_format_status, CacheEntry,
+    FileFingerprint, OutOfProcessWorkerProbe, PluginFormatStatus, PluginProbeBackend,
+    PluginScanCache, PluginScanRecord, PluginScanner, ProbeOutcome, QuarantineReason,
+    QuarantinedPlugin, ScanError, ScanReport, ScannerConfig, DEFAULT_PROBE_TIMEOUT,
 };
 pub use supervisor::{
     resolve_worker_binary, PluginWorkerSupervisor, ProcessOutcome, SupervisorConfig,
@@ -42,9 +43,9 @@ pub use types::{
     WorkerGeneration,
 };
 pub use vst3::{
-    merge_vst3_param_points, restore_vst3_state, Vst3EditDisposition, Vst3EditEvent, Vst3EditGuard,
-    Vst3Endpoint, Vst3HostBackend, Vst3HostCallback, Vst3ParamPoint, Vst3StateEnvelope,
-    Vst3StateTarget,
+    merge_vst3_param_points, resolve_vst3_binary_path, restore_vst3_state, Vst3EditDisposition,
+    Vst3EditEvent, Vst3EditGuard, Vst3Endpoint, Vst3HostBackend, Vst3HostCallback, Vst3Library,
+    Vst3ParamPoint, Vst3PluginInstance, Vst3StateEnvelope, Vst3StateTarget,
 };
 pub use worker::{
     BypassOnFaultPolicy, ControlCommand, ControlResponse, FaultReason, HostedPluginSlot,

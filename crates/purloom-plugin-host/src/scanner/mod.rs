@@ -15,11 +15,13 @@ mod probe;
 pub use cache::{CacheEntry, PluginScanCache};
 pub use codec::{decode_probe_wire_output, encode_probe_wire_output};
 pub use discovery::{
-    default_clap_search_paths, default_clap_search_paths_for_target, discover_clap_candidates,
-    fingerprint_clap_candidate,
+    default_clap_search_paths, default_clap_search_paths_for_target, default_vst3_search_paths,
+    default_vst3_search_paths_for_target, discover_clap_candidates, discover_vst3_candidates,
+    fingerprint_clap_candidate, fingerprint_vst3_candidate,
 };
 pub use probe::{
-    run_in_worker_clap_probe, OutOfProcessWorkerProbe, PluginProbeBackend, ProbeOutcome,
+    run_in_worker_clap_probe, run_in_worker_vst3_probe, OutOfProcessWorkerProbe,
+    PluginProbeBackend, ProbeOutcome,
 };
 
 use discovery::{dedup_preserve_order, now_unix_secs};
@@ -57,9 +59,11 @@ pub fn plugin_format_status(format: PluginFormat) -> PluginFormatStatus {
             detail: "out-of-process CLAP 1.2 scanner with BLAKE3+mtime cache and crash quarantine"
                 .to_owned(),
         },
-        PluginFormat::Vst3 => PluginFormatStatus::UnimplementedStub {
-            detail: "VST3 binary scanning is unimplemented; no VST3 plugins are discovered"
-                .to_owned(),
+        PluginFormat::Vst3 => PluginFormatStatus::Supported {
+            out_of_process: true,
+            detail:
+                "out-of-process VST3 C/COM scanner with BLAKE3+mtime cache and crash quarantine"
+                    .to_owned(),
         },
     }
 }
@@ -133,6 +137,7 @@ pub struct ScannerConfig {
     pub cache_path: Option<PathBuf>,
     pub probe_timeout: Duration,
     pub include_default_paths: bool,
+    pub include_default_vst3_paths: bool,
 }
 
 impl Default for ScannerConfig {
@@ -142,6 +147,7 @@ impl Default for ScannerConfig {
             cache_path: None,
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
             include_default_paths: true,
+            include_default_vst3_paths: true,
         }
     }
 }
@@ -154,6 +160,7 @@ impl ScannerConfig {
             cache_path: None,
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
             include_default_paths: false,
+            include_default_vst3_paths: false,
         }
     }
 
@@ -166,6 +173,13 @@ impl ScannerConfig {
     #[must_use]
     pub const fn with_include_default_paths(mut self, include: bool) -> Self {
         self.include_default_paths = include;
+        self.include_default_vst3_paths = include;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_include_default_vst3_paths(mut self, include: bool) -> Self {
+        self.include_default_vst3_paths = include;
         self
     }
 
@@ -265,14 +279,30 @@ impl<P: PluginProbeBackend> PluginScanner<P> {
     }
 
     pub fn scan(&mut self) -> Result<ScanReport, ScanError> {
-        let mut roots = Vec::new();
+        let mut clap_roots = Vec::new();
         if self.config.include_default_paths {
-            roots.extend(default_clap_search_paths());
+            clap_roots.extend(default_clap_search_paths());
         }
-        roots.extend(self.config.search_paths.iter().cloned());
-        let roots = dedup_preserve_order(roots);
+        clap_roots.extend(self.config.search_paths.iter().cloned());
+        let clap_roots = dedup_preserve_order(clap_roots);
 
-        let candidates = discover_clap_candidates(&roots);
+        let mut vst3_roots = Vec::new();
+        if self.config.include_default_vst3_paths {
+            vst3_roots.extend(default_vst3_search_paths());
+        }
+        vst3_roots.extend(self.config.search_paths.iter().cloned());
+        let vst3_roots = dedup_preserve_order(vst3_roots);
+
+        let mut candidates: Vec<(PluginFormat, PathBuf)> = discover_clap_candidates(&clap_roots)
+            .into_iter()
+            .map(|p| (PluginFormat::Clap, p))
+            .collect();
+        candidates.extend(
+            discover_vst3_candidates(&vst3_roots)
+                .into_iter()
+                .map(|p| (PluginFormat::Vst3, p)),
+        );
+
         let mut verified = Vec::new();
         let mut quarantined = Vec::new();
         let mut cache_hits_verified = 0_usize;
@@ -280,8 +310,11 @@ impl<P: PluginProbeBackend> PluginScanner<P> {
         let mut probed_count = 0_usize;
         let mut cache_dirty = false;
 
-        for candidate in &candidates {
-            let fingerprint = fingerprint_clap_candidate(candidate)?;
+        for (format, candidate) in &candidates {
+            let fingerprint = match format {
+                PluginFormat::Clap => fingerprint_clap_candidate(candidate)?,
+                PluginFormat::Vst3 => fingerprint_vst3_candidate(candidate)?,
+            };
 
             if let Some(existing) = self.cache.get(candidate) {
                 if existing.matches_fingerprint(&fingerprint) {
@@ -312,7 +345,11 @@ impl<P: PluginProbeBackend> PluginScanner<P> {
 
             probed_count += 1;
             let now = now_unix_secs();
-            match self.probe.probe_clap(candidate)? {
+            let outcome = match format {
+                PluginFormat::Clap => self.probe.probe_clap(candidate)?,
+                PluginFormat::Vst3 => self.probe.probe_vst3(candidate)?,
+            };
+            match outcome {
                 ProbeOutcome::Verified(mut descriptors) if !descriptors.is_empty() => {
                     sort_descriptors(&mut descriptors);
                     verified.extend(descriptors.iter().cloned());

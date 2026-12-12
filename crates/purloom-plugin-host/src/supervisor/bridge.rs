@@ -318,6 +318,7 @@ fn run_bridge_thread(
     let mut block_in = vec![0.0_f32; cap];
     let mut block_out = vec![0.0_f32; cap];
     let mut events = [EMPTY_EVENT; BRIDGE_MAX_EVENTS];
+    let mut midi_events = [EMPTY_EVENT; BRIDGE_MAX_EVENTS];
     let mut param_mods = [EMPTY_PARAM_MOD; BRIDGE_MAX_PARAM_MODS];
     let mut params = [ParamChange {
         sample_offset: 0,
@@ -457,27 +458,61 @@ fn run_bridge_thread(
             match &mut worker {
                 BridgeWorker::Supervisor(supervisor) => {
                     let mut param_count = 0usize;
-                    for event in &events[..event_count] {
-                        if param_count >= BRIDGE_MAX_PARAM_CHANGES {
-                            break;
-                        }
-                        if let EventKind::ParamValue {
-                            param_id, value, ..
-                        } = event.kind
-                        {
+                    let mut midi_count = 0usize;
+                    if param_mod_count > 0 {
+                        let merged = crate::vst3::merge_vst3_param_points(
+                            &events[..event_count],
+                            &param_mods[..param_mod_count],
+                        );
+                        for pt in merged {
+                            if param_count >= BRIDGE_MAX_PARAM_CHANGES {
+                                break;
+                            }
                             params[param_count] = ParamChange {
-                                sample_offset: event.sample_offset,
-                                param_id,
-                                value,
+                                sample_offset: pt.sample_offset,
+                                param_id: pt.param_id,
+                                value: pt.value,
                             };
                             param_count += 1;
                         }
+                        for event in &events[..event_count] {
+                            if !matches!(event.kind, EventKind::ParamValue { .. })
+                                && midi_count < BRIDGE_MAX_EVENTS
+                            {
+                                midi_events[midi_count] = *event;
+                                midi_count += 1;
+                            }
+                        }
+                    } else {
+                        for event in &events[..event_count] {
+                            match event.kind {
+                                EventKind::ParamValue {
+                                    param_id, value, ..
+                                } => {
+                                    if param_count < BRIDGE_MAX_PARAM_CHANGES {
+                                        params[param_count] = ParamChange {
+                                            sample_offset: event.sample_offset,
+                                            param_id,
+                                            value,
+                                        };
+                                        param_count += 1;
+                                    }
+                                }
+                                _ => {
+                                    if midi_count < BRIDGE_MAX_EVENTS {
+                                        midi_events[midi_count] = *event;
+                                        midi_count += 1;
+                                    }
+                                }
+                            }
+                        }
                     }
 
-                    let outcome = supervisor.process_stereo_block(
+                    let outcome = supervisor.process_stereo_block_with_events(
                         &block_in[..sample_count],
                         &mut block_out[..sample_count],
                         &params[..param_count],
+                        &midi_events[..midi_count],
                     );
                     shared
                         .latency_samples
