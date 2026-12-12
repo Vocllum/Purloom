@@ -555,6 +555,7 @@ pub(crate) fn test_fixture_vm() -> StudioViewModel {
         open_device_graph_id: None,
         clip_warps: Vec::new(),
         mixer_scroll_x: 0.0,
+        dock_scroll_x: 0.0,
         mixer_show_inserts: true,
         mixer_show_sends: true,
         mixer_show_io: true,

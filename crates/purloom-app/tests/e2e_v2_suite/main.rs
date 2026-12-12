@@ -9,6 +9,7 @@
 //! All tests enforce `PURLOOM_AUDIO=null` / `Services::null` (zero audible sound per D25)
 //! and clean up temporary directories on drop.
 
+mod dock_scroll;
 mod harness;
 mod multi_clip;
 mod phase2_loops;
@@ -18,3 +19,4 @@ mod tier1;
 mod tier2;
 mod tier3;
 mod tier4;
+mod wp1d_responsive_and_containers;

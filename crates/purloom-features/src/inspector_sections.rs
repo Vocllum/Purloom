@@ -574,14 +574,9 @@ pub(crate) fn paint_lower_sections(
             .map(|t| t.auto_label.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("未启用");
-        let auto_state = tr.map_or("关闭", |t| if t.auto_open { "读取" } else { "关闭" });
-        let auto_mode = if vm.automation_arm {
-            "锁存"
-        } else {
-            "只读"
-        };
+        let auto_mode = crate::topbar::TopBarAutoMode::from_vm(vm).label();
         ctx.text.draw_label(
-            auto_lbl,
+            "目标",
             &type_scale::CAPTION_10,
             Rect::new(rect.x + pad, fy, half, 13.0),
             TextAlign::Start,
@@ -591,7 +586,7 @@ pub(crate) fn paint_lower_sections(
         draw_select_chip(
             ctx,
             Rect::new(rect.x + pad, fy + 14.0, half, 22.0),
-            auto_state,
+            auto_lbl,
             WidgetState::from_input(ID_INSP_AUTO_TARGET, input),
         );
         ctx.text.draw_label(

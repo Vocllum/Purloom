@@ -33,9 +33,57 @@ impl Studio {
         self.start_export_with_options(request, asset_budget_bytes, ExportPublication::Replace)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn start_new_export(&mut self, request: ExportRequest) -> Applied {
         self.start_export_with_options(request, DEFAULT_BUDGET_BYTES, ExportPublication::CreateNew)
+    }
+
+    /// A desktop bounce is a new delivery, not permission to replace another take.
+    pub(crate) fn export_new_interchange(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<purloom_interchange::LossReport, super::interchange::InterchangeStudioError> {
+        use super::interchange::{
+            encode_ump_events_bytes, project_to_interchange, InterchangeStudioError, NoteTimingMode,
+        };
+        if !self.is_open() {
+            return Err(InterchangeStudioError::NoProject);
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let (bytes, report) = match ext.as_str() {
+            "ump" => {
+                let (events, report) = self.export_ump_events(false)?;
+                (encode_ump_events_bytes(&events), report)
+            }
+            "mid" | "midi" => {
+                let (ir, mut report) =
+                    project_to_interchange(self.project(), None, NoteTimingMode::SongAbsolute);
+                let (bytes, loss) = purloom_interchange::export_smf(&ir, &Default::default())?;
+                report.merge(loss);
+                (bytes, report)
+            }
+            "dawproject" => {
+                let (ir, mut report) = project_to_interchange(
+                    self.project(),
+                    self.folder(),
+                    NoteTimingMode::ClipRelative,
+                );
+                let (bytes, loss) = purloom_interchange::export_dawproject_bytes(&ir)?;
+                report.merge(loss);
+                (bytes, report)
+            }
+            _ => return Err(InterchangeStudioError::Mapping("未识别的导出格式".into())),
+        };
+        crate::export::PendingFile::write_new(path, &bytes).map_err(|source| {
+            InterchangeStudioError::Io {
+                path: path.to_owned(),
+                source,
+            }
+        })?;
+        Ok(report)
     }
 
     fn start_export_with_options(

@@ -85,10 +85,26 @@ impl V2Workbench {
                 start_readout,
                 ..
             } => {
+                let mut restored = false;
                 if let Some(dev) = self.vm.devices.iter_mut().find(|d| d.id == device_id) {
                     if let Some(p) = dev.params.iter_mut().find(|p| p.id == param_id) {
                         p.value = start_val;
                         p.readout = start_readout;
+                        restored = true;
+                    }
+                }
+                if !restored {
+                    for dev in &mut self.vm.devices {
+                        if let Some(cont) = dev.container.as_mut() {
+                            if let Some(layer) = cont
+                                .layers
+                                .iter_mut()
+                                .find(|l| l.gain_node_id == Some(device_id))
+                            {
+                                layer.gain_norm = start_val;
+                                break;
+                            }
+                        }
                     }
                 }
                 actions.push(V2Action::SetDeviceParam {
@@ -365,6 +381,7 @@ impl V2Workbench {
             | ActiveDrag::ClipDraw { .. }
             | ActiveDrag::CompSwipe { .. }
             | ActiveDrag::NoteDraw { .. }
+            | ActiveDrag::DockThumb { .. }
             | ActiveDrag::BrowserItem { .. } => {}
         }
     }

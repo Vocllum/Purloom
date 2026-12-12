@@ -327,6 +327,16 @@ pub(crate) fn run_export(
         pending.writer(),
         pace,
     )?;
+    finish_render(project, assets, pending, pace, report)
+}
+
+pub(crate) fn finish_render(
+    project: &Project,
+    assets: ExportAssets,
+    pending: PendingFile,
+    pace: Pace<'_>,
+    report: ExportReport,
+) -> Result<Rendered, Failure> {
     if pace.gauge.is_cancelled() {
         return Err(Failure::Cancelled);
     }
@@ -625,7 +635,13 @@ impl PendingFile {
         self.target = absolute(&self.target);
     }
 
-    fn writer(&mut self) -> &mut BufWriter<File> {
+    pub(crate) fn write_new(target: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut pending = Self::create(target, ExportPublication::CreateNew)?;
+        pending.writer().write_all(bytes)?;
+        pending.commit()
+    }
+
+    pub(crate) fn writer(&mut self) -> &mut BufWriter<File> {
         self.writer
             .as_mut()
             .expect("the writer is present until commit")

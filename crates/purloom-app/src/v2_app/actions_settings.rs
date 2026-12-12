@@ -26,7 +26,6 @@ use crate::audio::{enumerate_output_devices, DeviceListing};
 use crate::editor::{
     shortcut_path, ActionChord, ActionId, ActionKey, ActionRegistry, ActionScope, ActionTrigger,
 };
-use crate::lifecycle::Choice;
 use crate::preferences::{
     preferences_path, AmbientBackdropModePreference, ControlStylePreference, Preferences,
     ThemePresetPreference,
@@ -775,22 +774,11 @@ impl V2Controller {
                 self.maximize_toggled = Some(self.maximized);
             }
             V2Action::CloseWindow => {
+                if !self.prepare_recording_for_project_io() {
+                    return;
+                }
                 self.finish_active_gesture();
-                let was_dirty = self.studio.is_dirty();
-                let applied = self.studio.request(Request::Close);
-                let mut answered_cancel = false;
-                if self.studio.question().is_some() {
-                    if self.unsaved_choice == Choice::Cancel {
-                        answered_cancel = true;
-                    }
-                    let ans = self.studio.answer(self.unsaved_choice);
-                    self.record_applied_message(ans.message);
-                }
-                self.record_applied_message(applied.message);
-                if !answered_cancel && (!was_dirty || self.unsaved_choice != Choice::Save) {
-                    let _ = self.studio.mark_recovery_clean_shutdown();
-                    self.should_close = true;
-                }
+                self.request_project_transition(Request::Close);
             }
 
             V2Action::OpenSettings(tab) => {
@@ -1116,29 +1104,33 @@ impl V2Controller {
                 let _ = self.create_theme_from_current();
             }
             V2Action::TogglePinnedAction(action_id) => {
-                if self.settings_runtime.profile.pinned_actions.is_empty() {
-                    self.settings_runtime.profile.pinned_actions =
-                        purloom_ui_core::workspace::default_pinned_actions();
-                }
-                if let Some(pos) = self
-                    .settings_runtime
-                    .profile
-                    .pinned_actions
-                    .iter()
-                    .position(|k| k == action_id)
-                {
-                    self.settings_runtime.profile.pinned_actions.remove(pos);
-                } else {
-                    self.settings_runtime
-                        .profile
-                        .pinned_actions
-                        .push(action_id.clone());
+                use purloom_features::{actions_menu, topbar};
+                let ws = &self.workbench.workspace;
+                if !ws.pinned_actions.contains(action_id) {
+                    if !actions_menu::can_pin(action_id) {
+                        self.workbench.show_notice("此操作没有可固定的位置", false);
+                        return;
+                    }
+                    if ws.pinned_actions.len() >= 12 {
+                        self.workbench
+                            .show_notice("已固定 12 项，请先取消一项", false);
+                        return;
+                    }
+                    if topbar::is_topbar_pin_domain(action_id)
+                        && topbar::topbar_pinned_actions(ws).len() >= topbar::MAX_TOPBAR_PINNED
+                    {
+                        self.workbench
+                            .show_notice("顶栏已固定 6 项，请先取消一项", false);
+                        return;
+                    }
                 }
                 self.workbench
                     .workspace
-                    .update(WorkspaceMsg::SetPinnedActions(
-                        self.settings_runtime.profile.pinned_actions.clone(),
-                    ));
+                    .update(WorkspaceMsg::TogglePinnedAction(action_id.clone()));
+                self.settings_runtime
+                    .profile
+                    .pinned_actions
+                    .clone_from(&self.workbench.workspace.pinned_actions);
                 let _ = self.settings_runtime.persist_profile();
             }
 

@@ -30,6 +30,30 @@ use crate::snapshot::{
 };
 use crate::topbar::{self, TOPBAR_H};
 
+fn assert_every_card_can_be_scrolled_into_view(dock_l: &device_dock::DockLayout, what: &str) {
+    for pair in dock_l.cards.windows(2) {
+        assert!(
+            pair[1].rect.x >= pair[0].rect.right(),
+            "cards overlap at {what}"
+        );
+    }
+    for card in &dock_l.cards {
+        assert!(
+            card.rect.width <= dock_l.body.width + 0.01,
+            "card {} is wider than the dock at {what}",
+            card.device_id
+        );
+        let offset =
+            device_dock::dock_scroll_to_reveal(dock_l, card.rect).unwrap_or(dock_l.scroll_x);
+        let x = card.rect.x + dock_l.scroll_x - offset;
+        assert!(
+            x >= dock_l.body.x - 0.01 && x + card.rect.width <= dock_l.body.right() + 0.01,
+            "card {} cannot be scrolled fully into view at {what}",
+            card.device_id
+        );
+    }
+}
+
 fn click_at(pos: Point) -> [InputEvent; 2] {
     [
         InputEvent::PointerDown {
@@ -209,10 +233,7 @@ fn parallel_rack_1440_has_disjoint_labels_and_fits_dock() {
             let dock_r = Rect::new(8.0 + left_w + 8.0, 0.0, mid_w, wb.workspace.bottom_height);
             let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
             assert_eq!(dock_l.cards.len(), 4);
-            assert!(
-                dock_l.cards.last().unwrap().rect.right() <= dock_l.body.right() + 0.01,
-                "cards overflow body at {w}x{h} scale={scale}"
-            );
+            assert_every_card_can_be_scrolled_into_view(&dock_l, &format!("{w}x{h} scale={scale}"));
             for card in &dock_l.cards {
                 for &(_, kr) in &card.knob_rects {
                     assert!(
@@ -840,7 +861,7 @@ fn device_rack_and_browser_search_emit_actions() {
     });
 
     let mut wb = V2Workbench::bundled_for_tests(vm);
-    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    let _ = wb.frame(2600, 900, 1.0, 1.0 / 60.0, &[]);
 
     // AddDevice popover -> pick purloom.reverb
     let insp_r = Rect::new(
@@ -851,7 +872,7 @@ fn device_rack_and_browser_search_emit_actions() {
     );
     let insp_l = inspector::layout_inspector(insp_r, &wb.vm);
     let _ = wb.frame(
-        1440,
+        2600,
         900,
         1.0,
         1.0 / 60.0,
@@ -865,7 +886,7 @@ fn device_rack_and_browser_search_emit_actions() {
         insp_l.add_device.right() + 40.0,
         insp_l.add_device.y + 6.0 + rev_idx as f32 * 26.0 + 13.0,
     );
-    let out_add_dev = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(rev_pt));
+    let out_add_dev = wb.frame(2600, 900, 1.0, 1.0 / 60.0, &click_at(rev_pt));
     assert!(out_add_dev.actions.contains(&V2Action::AddDevice {
         track_id: wb.vm.selected_track_id,
         kind: "purloom.reverb".into(),
@@ -877,13 +898,13 @@ fn device_rack_and_browser_search_emit_actions() {
     let dock_r = Rect::new(
         8.0 + left_w + 8.0,
         900.0 - FOOTER_H - 8.0 - wb.workspace.bottom_height,
-        1440.0 - 16.0 - 16.0 - left_w - right_w,
+        2600.0 - 16.0 - 16.0 - left_w - right_w,
         wb.workspace.bottom_height,
     );
     let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
     let card2 = dock_l.cards.iter().find(|c| c.device_id == 2).unwrap();
     let out_peek = wb.frame(
-        1440,
+        2600,
         900,
         1.0,
         1.0 / 60.0,
@@ -896,7 +917,7 @@ fn device_rack_and_browser_search_emit_actions() {
         .iter()
         .any(|p| p.target == PeekTarget::Device(2)));
     let _ = wb.frame(
-        1440,
+        2600,
         900,
         1.0,
         1.0 / 60.0,
@@ -906,7 +927,7 @@ fn device_rack_and_browser_search_emit_actions() {
     // Non-1 PolySynth wave button & TiltEq mode button
     let poly42 = dock_l.cards.iter().find(|c| c.device_id == 42).unwrap();
     let out_wave = wb.frame(
-        1440,
+        2600,
         900,
         1.0,
         1.0 / 60.0,
@@ -916,7 +937,7 @@ fn device_rack_and_browser_search_emit_actions() {
 
     let tilt = dock_l.cards.iter().find(|c| c.device_id == 4).unwrap();
     let out_tilt = wb.frame(
-        1440,
+        2600,
         900,
         1.0,
         1.0 / 60.0,
@@ -927,7 +948,7 @@ fn device_rack_and_browser_search_emit_actions() {
     // Wheel scroll on knob
     let &(pid, kr) = &card2.knob_rects[0];
     let out_wheel = wb.frame(
-        1440,
+        2600,
         900,
         1.0,
         1.0 / 60.0,
@@ -941,7 +962,7 @@ fn device_rack_and_browser_search_emit_actions() {
 
     // Browser search focus, typing Space/1/Backspace, live filtering, clear, category, trigger item
     let side_r = crate::shell::compute_shell_regions_for_vm(
-        Rect::new(0.0, 0.0, 1440.0, 900.0),
+        Rect::new(0.0, 0.0, 2600.0, 900.0),
         &wb.workspace,
         &wb.vm,
     )
@@ -949,7 +970,7 @@ fn device_rack_and_browser_search_emit_actions() {
     .expect("right sidebar");
     let side_l = sidebar::layout_sidebar(side_r, &wb.vm);
     let _ = wb.frame(
-        1440,
+        2600,
         900,
         1.0,
         1.0 / 60.0,
@@ -962,7 +983,7 @@ fn device_rack_and_browser_search_emit_actions() {
         Key::Space,
         Key::Char('1'),
     ] {
-        let o = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(k, Modifiers::default()));
+        let o = wb.frame(2600, 900, 1.0, 1.0 / 60.0, &key_ev(k, Modifiers::default()));
         assert!(!o.actions.contains(&V2Action::TogglePlay));
         assert!(!o
             .actions
@@ -970,7 +991,7 @@ fn device_rack_and_browser_search_emit_actions() {
     }
     assert_eq!(wb.vm.browser_query, "rev 1");
     let o_bs = wb.frame(
-        1440,
+        2600,
         900,
         1.0,
         1.0 / 60.0,
@@ -982,7 +1003,7 @@ fn device_rack_and_browser_search_emit_actions() {
         .contains(&V2Action::SetBrowserQuery("rev ".into())));
     // Filter for "Reverb"
     let _ = wb.frame(
-        1440,
+        2600,
         900,
         1.0,
         1.0 / 60.0,
@@ -993,7 +1014,7 @@ fn device_rack_and_browser_search_emit_actions() {
     // Search clear button
     let side_l2 = sidebar::layout_sidebar(side_r, &wb.vm);
     let clear_pt = side_l2.search_clear.expect("search clear").center();
-    let o_clr = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(clear_pt));
+    let o_clr = wb.frame(2600, 900, 1.0, 1.0 / 60.0, &click_at(clear_pt));
     assert_eq!(wb.vm.browser_query, "");
     assert!(o_clr
         .actions
@@ -1001,7 +1022,7 @@ fn device_rack_and_browser_search_emit_actions() {
 
     // Category click
     let o_cat = wb.frame(
-        1440,
+        2600,
         900,
         1.0,
         1.0 / 60.0,
@@ -1014,7 +1035,7 @@ fn device_rack_and_browser_search_emit_actions() {
     // Item double-click -> TriggerBrowserItem
     let side_l3 = sidebar::layout_sidebar(side_r, &wb.vm);
     let &(item_id, item_r) = side_l3.item_rects.first().unwrap();
-    let o_trig = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &dbl_click_at(item_r.center()));
+    let o_trig = wb.frame(2600, 900, 1.0, 1.0 / 60.0, &dbl_click_at(item_r.center()));
     assert!(o_trig
         .actions
         .contains(&V2Action::TriggerBrowserItem(item_id)));
@@ -1136,11 +1157,10 @@ fn device_dock_eight_generic_devices_never_overflow_at_1280() {
         let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
         assert_eq!(dock_l.cards.len(), 8);
 
+        assert_every_card_can_be_scrolled_into_view(&dock_l, &format!("bh={bottom_h}"));
         for card in &dock_l.cards {
             assert!(
-                card.rect.x >= dock_l.body.x - 0.01
-                    && card.rect.right() <= dock_l.body.right() + 0.01
-                    && card.rect.y >= dock_l.body.y - 0.01
+                card.rect.y >= dock_l.body.y - 0.01
                     && card.rect.bottom() <= dock_l.body.bottom() + 0.01,
                 "card {} overflowed dock body at bh={bottom_h}: {:?} vs {:?}",
                 card.device_id,
@@ -1323,11 +1343,13 @@ fn parallel_rack_narrow_chains_5_6_8_never_panic_or_overflow_at_1280() {
             let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
             assert_eq!(dock_l.cards.len(), dev_count);
 
+            assert_every_card_can_be_scrolled_into_view(
+                &dock_l,
+                &format!("devs={dev_count} {w}x{h} bh={bottom_h}"),
+            );
             for card in &dock_l.cards {
                 assert!(
-                    card.rect.x >= dock_l.body.x - 0.01
-                        && card.rect.right() <= dock_l.body.right() + 0.01
-                        && card.rect.y >= dock_l.body.y - 0.01
+                    card.rect.y >= dock_l.body.y - 0.01
                         && card.rect.bottom() <= dock_l.body.bottom() + 0.01,
                     "card {} overflowed body (devs={dev_count} {w}x{h} bh={bottom_h}): {:?} vs {:?}",
                     card.device_id,
@@ -2279,6 +2301,7 @@ fn topbar_and_inspector_auto_mode_sync_without_clobbering_auto_source_or_truncat
         &None,
         &None,
         &None,
+        &None,
         &wb.vm,
         &wb.workspace,
     )
@@ -2344,7 +2367,6 @@ fn topbar_and_inspector_auto_mode_sync_without_clobbering_auto_source_or_truncat
         topbar::TopBarAutoMode::Latch
     );
 
-    // Inspector AutoModeMenu "只读" syncs SetAutoWriteMode(Read), "锁存" when Read syncs SetAutoWriteMode(Touch)
     let insp_am = wb
         .hits
         .get(inspector::ID_INSP_AUTO_MODE)
@@ -2370,7 +2392,7 @@ fn topbar_and_inspector_auto_mode_sync_without_clobbering_auto_source_or_truncat
     let arm_r = wb
         .hits
         .get(ID_MENU_ITEM_BASE.child(1))
-        .expect("Write armed item")
+        .expect("Touch item")
         .rect;
     let out_arm = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(arm_r.center()));
     assert!(out_arm

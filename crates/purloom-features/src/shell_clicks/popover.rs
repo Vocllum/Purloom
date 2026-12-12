@@ -24,10 +24,10 @@ use crate::piano_roll::{self, PianoRollLayout};
 use crate::shell::dispatch::format_param_readout;
 use crate::shell::{
     color_picker_swatch_color, inspector_auto_targets, inspector_output_options, ActivePopover,
-    V2Workbench, ADD_DEVICE_MENU_ITEMS, ENGINE_BUFFER_SIZES, ENGINE_SAMPLE_RATES,
-    HYBRID_AUDIO_OPTIONS, HYBRID_MIDI_OPTIONS, ID_COLOR_APPLY_TRACK, ID_COLOR_DEFAULT,
-    ID_COLOR_SWATCH_BASE, ID_MENU_ITEM_BASE, ID_PEEK_XFADE_LEN, ID_POPOVER_BG, INPUT_OPTIONS,
-    INSP_AUTO_MODE_OPTIONS, THEME_MENU_ITEMS, TOPBAR_AUTO_MODE_OPTIONS,
+    V2Workbench, ADD_DEVICE_MENU_ITEMS, AUTO_MODE_OPTIONS, ENGINE_BUFFER_SIZES,
+    ENGINE_SAMPLE_RATES, HYBRID_AUDIO_OPTIONS, HYBRID_MIDI_OPTIONS, ID_COLOR_APPLY_TRACK,
+    ID_COLOR_DEFAULT, ID_COLOR_SWATCH_BASE, ID_MENU_ITEM_BASE, ID_PEEK_XFADE_LEN, ID_POPOVER_BG,
+    INPUT_OPTIONS, THEME_MENU_ITEMS,
 };
 use crate::snapshot::{
     format_hybrid_input_label, split_hybrid_input_labels, ControlPhase, CrossfadeCurve,
@@ -44,9 +44,48 @@ pub(crate) const ID_CONTEXT_MENU_ITEM_BASE: WidgetId = WidgetId::named("shell.co
 #[allow(dead_code)]
 pub(crate) const ID_INLINE_NUMERIC_EDIT: WidgetId = WidgetId::named("shell.inline_numeric_edit");
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayerCellRef {
+    owner_id: u64,
+    layer_index: usize,
+    gain_node_id: u64,
+    stage_index: usize,
+    node_id: u64,
+}
+
+impl LayerCellRef {
+    fn id(self) -> WidgetId {
+        device_dock::ID_CONTAINER_CELL_BASE.child((self.owner_id << 24) ^ self.node_id)
+    }
+
+    fn resolve(
+        self,
+        vm: &crate::snapshot::StudioViewModel,
+    ) -> Option<(
+        &crate::snapshot::DeviceVm,
+        &crate::snapshot::ContainerCellVm,
+    )> {
+        let dev = vm.devices.iter().find(|dev| dev.id == self.owner_id)?;
+        let layer = dev.container.as_ref()?.layers.get(self.layer_index)?;
+        let cell = layer.cells.get(self.stage_index)?;
+        (layer.effect_target == Some(self.gain_node_id) && cell.node_id == self.node_id)
+            .then_some((dev, cell))
+    }
+}
+
 /// Target entity for right-click context menus (`[B5]`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ContextTarget {
+    InstrumentVoice {
+        owner_id: u64,
+        target: crate::snapshot::InstrumentVoiceTarget,
+    },
+    LayerFx {
+        owner_id: u64,
+        layer_index: usize,
+        gain_node_id: u64,
+    },
+    LayerCell(LayerCellRef),
     DeviceParam {
         device_id: u64,
         param_id: u64,
@@ -89,6 +128,11 @@ pub(crate) enum ContextTarget {
 /// Action identifiers rendered inside a `ZLayer::Popover` context menu (`[B5]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ContextMenuActionId {
+    AddVoice(purloom_widgets::OscWave),
+    AppendEffect(&'static str),
+    ToggleLayerCell,
+    EditLayerParam(&'static str),
+    RemoveLayerCell,
     Automate,
     Modulate,
     ResetToDefault,
@@ -125,12 +169,24 @@ pub(crate) struct ContextMenuLayout {
     pub rect: Rect,
     pub anchor: Rect,
     pub items: Vec<(Rect, ContextMenuItem)>,
+    pub layer_label: Option<String>,
 }
 
 /// Target control bound to an inline direct keyboard numeric edit session (`[B4]`).
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum NumericEditTarget {
+    LayerParam {
+        cell: LayerCellRef,
+        key: &'static str,
+        label: &'static str,
+        caption: String,
+        initial_norm: f32,
+    },
+    LayerGain {
+        owner_id: u64,
+        gain_node_id: u64,
+    },
     DeviceParam {
         device_id: u64,
         param_id: u64,
@@ -274,7 +330,20 @@ fn param_unit_tag(p: &DeviceParamVm) -> &'static str {
     }
 }
 
-#[allow(dead_code)]
+fn layer_param_domain(p: &DeviceParamVm, key: &str) -> (NumericDomain, f32, bool) {
+    if key == "q" && p.min > 0.0 && p.max > p.min {
+        return (
+            NumericDomain::Unitless {
+                min: p.min,
+                max: p.max,
+            },
+            p.min * (p.max / p.min).powf(p.value),
+            true,
+        );
+    }
+    device_param_domain_and_value(p)
+}
+
 fn device_param_domain_and_value(p: &DeviceParamVm) -> (NumericDomain, f32, bool) {
     let unit = param_unit_tag(p);
     let t = p.value.clamp(0.0, 1.0);
@@ -451,14 +520,14 @@ fn device_param_domain_and_value(p: &DeviceParamVm) -> (NumericDomain, f32, bool
 fn device_param_value_to_norm(
     p: &DeviceParamVm,
     parsed: f32,
-    is_log_hz: bool,
+    is_log: bool,
     domain: NumericDomain,
 ) -> f32 {
     let has_real_range =
         p.min.is_finite() && p.max.is_finite() && p.max > p.min && (p.min != 0.0 || p.max != 1.0);
     match domain {
-        NumericDomain::FrequencyHz { min, max } => {
-            if is_log_hz && min > 0.0 && max > min {
+        NumericDomain::FrequencyHz { min, max } | NumericDomain::Unitless { min, max } => {
+            if is_log && min > 0.0 && max > min {
                 ((parsed.clamp(min, max) / min).ln() / (max / min).ln()).clamp(0.0, 1.0)
             } else if max > min {
                 ((parsed - min) / (max - min)).clamp(0.0, 1.0)
@@ -519,6 +588,18 @@ pub(crate) fn layout_context_menu(menu: &ContextMenuState, win: Rect) -> Context
         overlay_id: OVL_CONTEXT_MENU,
         rect: placed.rect,
         anchor: menu.anchor,
+        layer_label: match menu.target {
+            ContextTarget::InstrumentVoice { .. } => Some("选择波形".to_owned()),
+            ContextTarget::LayerFx { layer_index, .. } => {
+                Some(format!("L{} 追加", layer_index + 1))
+            }
+            ContextTarget::LayerCell(cell) => Some(format!(
+                "L{} · 第 {} 格",
+                cell.layer_index + 1,
+                cell.stage_index + 1
+            )),
+            _ => None,
+        },
         items,
     }
 }
@@ -561,22 +642,33 @@ pub(crate) fn paint_context_menu(
     for (idx, (ir, item)) in layout.items.iter().enumerate() {
         let wid = ID_CONTEXT_MENU_ITEM_BASE.child(idx as u64);
         let hovered = item.enabled && input.hovered() == Some(wid);
+        let focused = item.enabled && layout.layer_label.is_some() && input.focus() == Some(wid);
         let pressed = item.enabled && input.is_pressed(wid);
-        if hovered || pressed {
+        if hovered || pressed || focused {
             ctx.cmds.push(Command::RoundedRect {
                 rect: *ir,
                 radii: [radius::CONTROL; 4],
                 fill: if pressed {
                     pal.sheet_3
-                } else {
+                } else if hovered {
                     pal.select.with_alpha(0.16)
+                } else {
+                    Color::TRANSPARENT
                 },
-                border_width: 0.0,
-                border_color: Color::TRANSPARENT,
+                border_width: if focused { 1.0 } else { 0.0 },
+                border_color: if focused {
+                    pal.select
+                } else {
+                    Color::TRANSPARENT
+                },
             });
         }
         let fg = if item.enabled {
-            if item.action == ContextMenuActionId::Delete && hovered {
+            if matches!(
+                item.action,
+                ContextMenuActionId::Delete | ContextMenuActionId::RemoveLayerCell
+            ) && (hovered || focused)
+            {
                 pal.record
             } else {
                 pal.ink
@@ -589,8 +681,12 @@ pub(crate) fn paint_context_menu(
         } else {
             (ir.width * 0.62).max(40.0)
         };
+        let label = layout
+            .layer_label
+            .as_ref()
+            .map(|prefix| format!("{prefix} · {}", item.label));
         ctx.text.draw_label(
-            item.label,
+            label.as_deref().unwrap_or(item.label),
             &type_scale::BODY_12,
             Rect::new(ir.x + 8.0, ir.y, text_w, ir.height),
             TextAlign::Start,
@@ -651,9 +747,190 @@ pub(crate) fn register_inline_numeric_hits(session: &InlineNumericSession, hits:
 #[allow(dead_code)]
 pub(crate) fn paint_inline_numeric_session(ctx: &mut PaintCtx<'_>, session: &InlineNumericSession) {
     draw_inline_numeric_edit(ctx, session.rect, &session.edit);
+    if let NumericEditTarget::LayerParam { label, caption, .. } = &session.target {
+        let typed = ctx
+            .text
+            .measure(&session.edit.buffer, &type_scale::READOUT_11)
+            .0;
+        let available = session.rect.width - typed - 24.0;
+        if let Some(text) = [caption.as_str(), *label]
+            .into_iter()
+            .find(|s| ctx.text.measure(s, &type_scale::CAPTION_10).0 <= available)
+        {
+            ctx.text.draw_label(
+                text,
+                &type_scale::CAPTION_10,
+                session.rect.inflate_xy(-7.0, -2.0),
+                TextAlign::End,
+                ctx.palette.muted,
+                ctx.cmds,
+            );
+        }
+    }
 }
 
 impl V2Workbench {
+    /// The badge is visible and keyboard-accessible; secondary + is a shortcut to the same menu.
+    fn layer_fx_target(
+        id: WidgetId,
+        dock: &DockLayout,
+        secondary: bool,
+    ) -> Option<(ContextTarget, Rect)> {
+        for card in &dock.cards {
+            let Some(matrix) = &card.container_matrix else {
+                continue;
+            };
+            if id == device_dock::ID_CONTAINER_ADD_LAYER_BASE.child(card.device_id) {
+                return Some((
+                    ContextTarget::InstrumentVoice {
+                        owner_id: card.device_id,
+                        target: matrix.voice_target?,
+                    },
+                    matrix.add_layer_btn,
+                ));
+            }
+            for row in &matrix.rows {
+                let Some((badge, gain_node_id)) = row.effect_menu else {
+                    continue;
+                };
+                let layer_index = row.layer_index;
+                let owner_id = card.device_id;
+                let plus = device_dock::ID_CONTAINER_ADD_STAGE_BASE
+                    .child((owner_id << 8) | layer_index as u64);
+                if secondary {
+                    if let Some(cell) = matrix.cells.iter().find(|cell| {
+                        cell.layer_index == layer_index
+                            && id
+                                == device_dock::ID_CONTAINER_CELL_BASE
+                                    .child((owner_id << 24) ^ cell.node_id)
+                    }) {
+                        return Some((
+                            ContextTarget::LayerCell(LayerCellRef {
+                                owner_id,
+                                layer_index,
+                                gain_node_id,
+                                stage_index: cell.stage_index,
+                                node_id: cell.node_id,
+                            }),
+                            cell.rect,
+                        ));
+                    }
+                }
+                if id == badge || (secondary && id == plus) {
+                    let anchor = if id == badge {
+                        row.badge_rect
+                    } else {
+                        row.add_stage_btn
+                    };
+                    return Some((
+                        ContextTarget::LayerFx {
+                            owner_id,
+                            layer_index,
+                            gain_node_id,
+                        },
+                        anchor,
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn show_layer_effect_menu(
+        &mut self,
+        id: WidgetId,
+        dock: &DockLayout,
+        keyboard: bool,
+    ) -> bool {
+        let Some((target, anchor)) = Self::layer_fx_target(id, dock, keyboard) else {
+            return false;
+        };
+        self.popover = ActivePopover::None;
+        self.context_menu = Some(self.build_context_menu(target, anchor, false));
+        self.input
+            .set_focus(Some(ID_CONTEXT_MENU_ITEM_BASE.child(0)), &mut Vec::new());
+        true
+    }
+
+    fn layer_menu_origin(target: &ContextTarget) -> Option<(WidgetId, WidgetId)> {
+        Some(match *target {
+            ContextTarget::InstrumentVoice { owner_id, .. } => {
+                let button = device_dock::ID_CONTAINER_ADD_LAYER_BASE.child(owner_id);
+                (button, button)
+            }
+            ContextTarget::LayerFx {
+                owner_id,
+                gain_node_id,
+                ..
+            } => {
+                let badge =
+                    device_dock::ID_CONTAINER_LAYER_FX_BASE.child((owner_id << 24) ^ gain_node_id);
+                (badge, badge)
+            }
+            ContextTarget::LayerCell(cell) => (
+                device_dock::ID_CONTAINER_LAYER_FX_BASE
+                    .child((cell.owner_id << 24) ^ cell.gain_node_id),
+                cell.id(),
+            ),
+            _ => return None,
+        })
+    }
+
+    fn finish_layer_menu(&mut self, act: ContextMenuActionId, badge: WidgetId, origin: WidgetId) {
+        let next = if self.inline_edit.is_some() {
+            ID_INLINE_NUMERIC_EDIT
+        } else if act == ContextMenuActionId::RemoveLayerCell {
+            badge
+        } else {
+            origin
+        };
+        self.input.set_focus(Some(next), &mut Vec::new());
+    }
+
+    pub(crate) fn handle_layer_effect_key(
+        &mut self,
+        key: Key,
+        mods: Modifiers,
+        actions: &mut Vec<V2Action>,
+    ) -> bool {
+        let Some(menu) = self.context_menu.as_ref() else {
+            return false;
+        };
+        let Some((badge, origin)) = Self::layer_menu_origin(&menu.target) else {
+            return false;
+        };
+        let id = |idx: usize| ID_CONTEXT_MENU_ITEM_BASE.child(idx as u64);
+        let len = menu.items.len();
+        let focused = (0..len).find(|&i| self.input.focus() == Some(id(i)));
+        match key {
+            Key::Up | Key::Down | Key::Tab => {
+                let backwards = key == Key::Up || (key == Key::Tab && mods.shift);
+                let i = match focused {
+                    Some(current) if backwards => (current + len - 1) % len,
+                    Some(current) => (current + 1) % len,
+                    None if backwards => len - 1,
+                    None => 0,
+                };
+                self.input.set_focus(Some(id(i)), &mut Vec::new());
+            }
+            Key::Enter | Key::Space => {
+                if let Some(i) = focused {
+                    let target = menu.target.clone();
+                    let act = menu.items[i].action;
+                    self.context_menu = None;
+                    self.execute_context_menu_action(&target, act, &mut None, actions);
+                    self.finish_layer_menu(act, badge, origin);
+                }
+            }
+            Key::Escape => {
+                self.context_menu = None;
+                self.input.set_focus(Some(origin), &mut Vec::new());
+            }
+            _ => {}
+        }
+        true
+    }
+
     pub(crate) fn resolve_press_context_target(
         &self,
         id: WidgetId,
@@ -662,6 +939,12 @@ impl V2Workbench {
         pr_l: &Option<PianoRollLayout>,
         dock_l: &Option<DockLayout>,
     ) -> Option<(ContextTarget, Rect)> {
+        if let Some(target) = dock_l
+            .as_ref()
+            .and_then(|dock| Self::layer_fx_target(id, dock, true))
+        {
+            return Some(target);
+        }
         let hit_rect = |wid: WidgetId| -> Rect {
             self.hits
                 .get(wid)
@@ -878,6 +1161,66 @@ impl V2Workbench {
         has_clipboard: bool,
     ) -> ContextMenuState {
         let items = match &target {
+            ContextTarget::InstrumentVoice { .. } => {
+                use purloom_widgets::OscWave;
+                [
+                    (OscWave::Sine, "正弦波"),
+                    (OscWave::Triangle, "三角波"),
+                    (OscWave::Saw, "锯齿波"),
+                    (OscWave::Square, "方波"),
+                ]
+                .into_iter()
+                .map(|(wave, label)| ContextMenuItem {
+                    action: ContextMenuActionId::AddVoice(wave),
+                    label,
+                    shortcut: "",
+                    enabled: true,
+                })
+                .collect()
+            }
+            ContextTarget::LayerCell(cell) => {
+                let resolved = cell.resolve(&self.vm);
+                let enabled = resolved.is_some_and(|(_, c)| c.enabled);
+                let mut items = vec![ContextMenuItem {
+                    action: ContextMenuActionId::ToggleLayerCell,
+                    label: if enabled { "旁通" } else { "启用" },
+                    shortcut: "",
+                    enabled: true,
+                }];
+                if let Some((dev, c)) = resolved {
+                    for control in &c.controls {
+                        if c.parameter(dev, control.key).is_some() {
+                            items.push(ContextMenuItem {
+                                action: ContextMenuActionId::EditLayerParam(control.key),
+                                label: control.label,
+                                shortcut: "",
+                                enabled: true,
+                            });
+                        }
+                    }
+                }
+                items.push(ContextMenuItem {
+                    action: ContextMenuActionId::RemoveLayerCell,
+                    label: "移除",
+                    shortcut: "",
+                    enabled: true,
+                });
+                items
+            }
+            ContextTarget::LayerFx { .. } => vec![
+                ContextMenuItem {
+                    action: ContextMenuActionId::AppendEffect("purloom.lowpass"),
+                    label: "低通（转单声道）",
+                    shortcut: "",
+                    enabled: true,
+                },
+                ContextMenuItem {
+                    action: ContextMenuActionId::AppendEffect("purloom.peq"),
+                    label: "均衡 Peak EQ",
+                    shortcut: "",
+                    enabled: true,
+                },
+            ],
             ContextTarget::DeviceParam { .. } => vec![
                 ContextMenuItem {
                     action: ContextMenuActionId::Automate,
@@ -1091,6 +1434,100 @@ impl V2Workbench {
         actions: &mut Vec<V2Action>,
     ) -> bool {
         match action {
+            ContextMenuActionId::AddVoice(wave) => {
+                let ContextTarget::InstrumentVoice { owner_id, target } = *target else {
+                    return false;
+                };
+                actions.push(V2Action::AddContainerVoice {
+                    owner_id,
+                    target,
+                    wave,
+                });
+                true
+            }
+            ContextMenuActionId::EditLayerParam(key) => {
+                let ContextTarget::LayerCell(cell) = *target else {
+                    return false;
+                };
+                let Some((dev, c)) = cell.resolve(&self.vm) else {
+                    return false;
+                };
+                let Some(p) = c.parameter(dev, key) else {
+                    return false;
+                };
+                let Some(hit) = self.hits.get(cell.id()) else {
+                    return false;
+                };
+                let (domain, orig, _) = layer_param_domain(p, key);
+                let rect = Rect::new(
+                    hit.rect.x,
+                    hit.rect.y,
+                    hit.rect.width.max(88.0),
+                    hit.rect.height,
+                );
+                let label = c
+                    .controls
+                    .iter()
+                    .find(|ctrl| ctrl.key == key)
+                    .map_or("", |ctrl| ctrl.label.trim_end_matches('…'));
+                self.inline_edit = Some(InlineNumericSession {
+                    target: NumericEditTarget::LayerParam {
+                        cell,
+                        key,
+                        label,
+                        caption: format!("{} · {label}", c.label),
+                        initial_norm: p.value,
+                    },
+                    rect,
+                    edit: InlineNumericEdit::new(format!("{orig:.3}"), orig, domain),
+                });
+                true
+            }
+            ContextMenuActionId::ToggleLayerCell | ContextMenuActionId::RemoveLayerCell => {
+                let ContextTarget::LayerCell(cell) = *target else {
+                    return false;
+                };
+                if cell.resolve(&self.vm).is_none() {
+                    return false;
+                }
+                let LayerCellRef {
+                    owner_id, node_id, ..
+                } = cell;
+                actions.push(if action == ContextMenuActionId::RemoveLayerCell {
+                    V2Action::RemoveContainerCell { owner_id, node_id }
+                } else {
+                    V2Action::ToggleContainerCellBypass { owner_id, node_id }
+                });
+                true
+            }
+            ContextMenuActionId::AppendEffect(module_kind) => {
+                let ContextTarget::LayerFx {
+                    owner_id,
+                    layer_index,
+                    gain_node_id,
+                } = *target
+                else {
+                    return false;
+                };
+                if self
+                    .vm
+                    .devices
+                    .iter()
+                    .find(|dev| dev.id == owner_id)
+                    .and_then(|dev| dev.container.as_ref())
+                    .and_then(|rack| rack.layers.get(layer_index))
+                    .is_none_or(|layer| layer.effect_target != Some(gain_node_id))
+                {
+                    return false;
+                }
+                actions.push(V2Action::AppendLayerEffect {
+                    owner_id,
+                    layer_index,
+                    gain_node_id,
+                    module_kind,
+                });
+                true
+            }
             ContextMenuActionId::Automate => match target {
                 ContextTarget::DeviceParam {
                     param_key, label, ..
@@ -1644,10 +2081,73 @@ impl V2Workbench {
                 let act = item.action;
                 *menu = None;
                 self.execute_context_menu_action(&target, act, clipboard, actions);
+                if let Some((badge, origin)) = Self::layer_menu_origin(&target) {
+                    self.finish_layer_menu(act, badge, origin);
+                }
                 return true;
             }
         }
         false
+    }
+
+    /// A gain belongs to a leaf node inside the rack, not a parameter on the rack itself.
+    pub(crate) fn edit_layer_gain(&mut self, id: WidgetId) -> bool {
+        let Some(hit) = self.hits.get(id) else {
+            return false;
+        };
+        if hit.rect.width < 24.0 || hit.rect.height < 12.0 {
+            return false;
+        }
+        for dev in &self.vm.devices {
+            let Some(rack) = &dev.container else {
+                continue;
+            };
+            for layer in &rack.layers {
+                let Some(gain_node_id) = layer.gain_node_id else {
+                    continue;
+                };
+                if id
+                    != device_dock::ID_CONTAINER_LAYER_GAIN_BASE
+                        .child((dev.id << 24) ^ gain_node_id)
+                {
+                    continue;
+                }
+                let db = layer.gain_norm * 144.0 - 120.0;
+                let rect = Rect::new(hit.rect.right() - 88.0, hit.rect.y, 88.0, hit.rect.height);
+                self.inline_edit = Some(InlineNumericSession {
+                    target: NumericEditTarget::LayerGain {
+                        owner_id: dev.id,
+                        gain_node_id,
+                    },
+                    rect,
+                    edit: InlineNumericEdit::new(
+                        format!("{db:.2}"),
+                        db,
+                        NumericDomain::Decibels {
+                            min: -120.0,
+                            max: 24.0,
+                        },
+                    ),
+                });
+                self.input
+                    .set_focus(Some(ID_INLINE_NUMERIC_EDIT), &mut Vec::new());
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn restore_layer_focus(&mut self, session: &InlineNumericSession) {
+        let id = match session.target {
+            NumericEditTarget::LayerGain {
+                owner_id,
+                gain_node_id,
+            } => device_dock::ID_CONTAINER_LAYER_GAIN_BASE.child((owner_id << 24) ^ gain_node_id),
+            NumericEditTarget::LayerParam { cell, .. } => cell.id(),
+            _ => return,
+        };
+        self.input
+            .set_focus(self.hits.get(id).map(|_| id), &mut Vec::new());
     }
 
     /// Starts inline direct keyboard numeric entry (`[B4]`) on double-click of a numeric control.
@@ -1920,6 +2420,71 @@ impl V2Workbench {
             return false;
         };
         match &session.target {
+            NumericEditTarget::LayerParam {
+                cell,
+                key,
+                initial_norm,
+                ..
+            } => {
+                let Some((dev, c)) = cell.resolve(&self.vm) else {
+                    return true;
+                };
+                let Some(p) = c.parameter(dev, key) else {
+                    return true;
+                };
+                let (domain, _, log) = layer_param_domain(p, key);
+                if p.value != *initial_norm
+                    || domain != session.edit.domain
+                    || session.edit.buffer.trim() == format!("{:.3}", session.edit.original_value)
+                {
+                    return true;
+                }
+                let value = device_param_value_to_norm(p, parsed, log, domain);
+                if (value - p.value).abs() > f32::EPSILON {
+                    actions.push(V2Action::SetDeviceParam {
+                        device_id: cell.node_id,
+                        param_id: 0,
+                        param_key: (*key).to_owned(),
+                        value,
+                        phase: ControlPhase::End,
+                    });
+                }
+                true
+            }
+            NumericEditTarget::LayerGain {
+                owner_id,
+                gain_node_id,
+            } => {
+                let Some(layer) = self
+                    .vm
+                    .devices
+                    .iter_mut()
+                    .find(|d| d.id == *owner_id)
+                    .and_then(|d| d.container.as_mut())
+                    .and_then(|rack| {
+                        rack.layers
+                            .iter_mut()
+                            .find(|l| l.gain_node_id == Some(*gain_node_id))
+                    })
+                else {
+                    return true;
+                };
+                let value = ((parsed + 120.0) / 144.0).clamp(0.0, 1.0);
+                if session.edit.buffer.trim() == format!("{:.2}", session.edit.original_value)
+                    || (layer.gain_norm - value).abs() <= f32::EPSILON
+                {
+                    return true;
+                }
+                layer.gain_norm = value;
+                actions.push(V2Action::SetDeviceParam {
+                    device_id: *gain_node_id,
+                    param_id: 0,
+                    param_key: "gain_db".to_owned(),
+                    value,
+                    phase: ControlPhase::End,
+                });
+                true
+            }
             NumericEditTarget::DeviceParam {
                 device_id,
                 param_id,
@@ -1929,7 +2494,11 @@ impl V2Workbench {
                 ..
             } => {
                 if let Some(dev) = self.vm.devices.iter_mut().find(|d| d.id == *device_id) {
-                    if let Some(p) = dev.params.iter_mut().find(|p| p.id == *param_id) {
+                    if let Some(p) = dev
+                        .params
+                        .iter_mut()
+                        .find(|p| p.id == *param_id && p.key == *param_key)
+                    {
                         let norm = device_param_value_to_norm(p, parsed, *is_log_hz, *domain);
                         p.value = norm;
                         p.readout = format_param_readout(p, norm);
@@ -2124,12 +2693,14 @@ impl V2Workbench {
             Key::Enter => {
                 let snapshot = active.clone();
                 if self.commit_inline_numeric_edit(&snapshot, actions) {
+                    self.restore_layer_focus(&snapshot);
                     *session = None;
                 }
                 true
             }
             Key::Escape => {
                 let _ = active.edit.cancel();
+                self.restore_layer_focus(active);
                 *session = None;
                 true
             }
@@ -2170,6 +2741,7 @@ impl V2Workbench {
     pub(super) fn handle_popover_click(
         &mut self,
         id: WidgetId,
+        arr_l: &Option<crate::arranger::ArrangerLayout>,
         actions: &mut Vec<V2Action>,
     ) -> bool {
         if id == ID_POPOVER_BG || id == ID_CONTEXT_MENU_BG {
@@ -2501,37 +3073,28 @@ impl V2Workbench {
                     }
                 }
             }
-            ActivePopover::AutoModeMenu => {
-                for (idx, &(_, _, armed)) in INSP_AUTO_MODE_OPTIONS.iter().enumerate() {
-                    if id == ID_MENU_ITEM_BASE.child(idx as u64) {
-                        self.popover = ActivePopover::None;
-                        if !armed {
-                            if self.vm.automation_arm
-                                || self.vm.auto_write_mode != topbar::TopBarAutoMode::Read
-                            {
-                                self.vm.automation_arm = false;
-                                self.vm.auto_write_mode = topbar::TopBarAutoMode::Read;
-                                actions
-                                    .push(V2Action::SetAutoWriteMode(topbar::TopBarAutoMode::Read));
-                            }
-                        } else if !self.vm.automation_arm
-                            || self.vm.auto_write_mode == topbar::TopBarAutoMode::Read
-                        {
-                            self.vm.automation_arm = true;
-                            self.vm.auto_write_mode = topbar::TopBarAutoMode::Touch;
-                            actions.push(V2Action::SetAutoWriteMode(topbar::TopBarAutoMode::Touch));
-                        }
-                        return true;
-                    }
-                }
-            }
-            ActivePopover::TopBarAutoModeMenu => {
-                for (idx, &(mode, _, _)) in TOPBAR_AUTO_MODE_OPTIONS.iter().enumerate() {
+            ActivePopover::AutoModeMenu | ActivePopover::TopBarAutoModeMenu => {
+                for (idx, &(mode, _, _)) in AUTO_MODE_OPTIONS.iter().enumerate() {
                     if id == ID_MENU_ITEM_BASE.child(idx as u64) {
                         self.popover = ActivePopover::None;
                         self.vm.auto_write_mode = mode;
                         self.vm.automation_arm = mode != topbar::TopBarAutoMode::Read;
                         actions.push(V2Action::SetAutoWriteMode(mode));
+                        return true;
+                    }
+                }
+            }
+            ActivePopover::SelectionBarMore => {
+                for (idx, item) in self.selbar_folded_items.clone().into_iter().enumerate() {
+                    if id == ID_MENU_ITEM_BASE.child(idx as u64) {
+                        self.popover = ActivePopover::None;
+                        self.selbar_more_ctx = None;
+                        self.handle_arranger_toolbar_click(
+                            item.id,
+                            purloom_ui_core::PointerButton::Primary,
+                            arr_l,
+                            actions,
+                        );
                         return true;
                     }
                 }

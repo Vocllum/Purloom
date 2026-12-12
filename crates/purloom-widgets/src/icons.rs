@@ -65,6 +65,7 @@ pub enum Icon {
     Range,
     Layers,
     Reverse,
+    Normalize,
 }
 
 impl Icon {
@@ -79,7 +80,7 @@ impl Icon {
         Self::Quantize, Self::Bounce, Self::Pointer, Self::Draw, Self::Slice, Self::Pin,
         Self::Check, Self::DotsHorizontal, Self::TrackAudio, Self::TrackMidi, Self::WaveSaw,
         Self::WaveSquare, Self::WaveTriangle, Self::WaveSine, Self::SkipBack, Self::Minimize,
-        Self::Maximize, Self::Grid, Self::Range, Self::Layers, Self::Reverse,
+        Self::Maximize, Self::Grid, Self::Range, Self::Layers, Self::Reverse, Self::Normalize,
     ];
 }
 
@@ -372,9 +373,11 @@ fn draw_icon_impl(icon: Icon, g: &mut Canvas<'_>) {
             g.outline_box(0.38, 0.38, 0.46, 0.46, 0.08);
         }
         Icon::Consolidate => {
-            g.outline_box(0.14, 0.26, 0.32, 0.48, 0.06);
-            g.outline_box(0.54, 0.26, 0.32, 0.48, 0.06);
-            g.line(0.46, 0.50, 0.54, 0.50);
+            g.line(0.12, 0.50, 0.36, 0.50);
+            g.poly_stroke(&[(0.24, 0.34), (0.38, 0.50), (0.24, 0.66)], false);
+            g.line(0.88, 0.50, 0.64, 0.50);
+            g.poly_stroke(&[(0.76, 0.34), (0.62, 0.50), (0.76, 0.66)], false);
+            g.fill_box(0.45, 0.22, 0.10, 0.56, 0.03);
         }
         Icon::Quantize => {
             g.line(0.24, 0.20, 0.24, 0.80);
@@ -384,9 +387,12 @@ fn draw_icon_impl(icon: Icon, g: &mut Canvas<'_>) {
             g.fill_box(0.50, 0.54, 0.22, 0.14, 0.04);
         }
         Icon::Bounce => {
-            g.line(0.18, 0.78, 0.82, 0.78);
-            g.line(0.50, 0.18, 0.50, 0.64);
-            g.poly_stroke(&[(0.34, 0.48), (0.50, 0.64), (0.66, 0.48)], false);
+            g.line(0.50, 0.16, 0.50, 0.60);
+            g.poly_stroke(&[(0.34, 0.44), (0.50, 0.60), (0.66, 0.44)], false);
+            g.poly_stroke(
+                &[(0.18, 0.64), (0.18, 0.82), (0.82, 0.82), (0.82, 0.64)],
+                false,
+            );
         }
         Icon::Pointer => g.poly_stroke(
             &[
@@ -519,6 +525,14 @@ fn draw_icon_impl(icon: Icon, g: &mut Canvas<'_>) {
         Icon::Reverse => {
             g.poly_stroke(&[(0.80, 0.34), (0.24, 0.34), (0.40, 0.18)], false);
             g.poly_stroke(&[(0.20, 0.66), (0.76, 0.66), (0.60, 0.82)], false);
+        }
+        Icon::Normalize => {
+            g.line(0.16, 0.20, 0.84, 0.20);
+            g.line(0.16, 0.82, 0.84, 0.82);
+            g.line(0.50, 0.76, 0.50, 0.30);
+            g.poly_stroke(&[(0.34, 0.44), (0.50, 0.28), (0.66, 0.44)], false);
+            g.line(0.26, 0.58, 0.26, 0.82);
+            g.line(0.74, 0.52, 0.74, 0.82);
         }
     }
 }

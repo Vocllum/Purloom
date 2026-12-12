@@ -572,6 +572,8 @@ var t_atlas_rgba: texture_2d<f32>;
 var s_linear: sampler;
 @group(1) @binding(3)
 var s_nearest: sampler;
+@group(1) @binding(4)
+var t_atlas_rgba_nearest: texture_2d<f32>;
 
 struct AtlasQuadIn {
     @location(0) bounds: vec4<f32>,      // screen rect (x, y, w, h) in device px
@@ -663,7 +665,7 @@ fn fs_atlas_quad(in: AtlasQuadOut) -> @location(0) vec4<f32> {
     let uv = in.uv_rect.xy + in.local_uv * in.uv_rect.zw;
     let texel = select(
         textureSample(t_atlas_rgba, s_linear, uv),
-        textureSample(t_atlas_rgba, s_nearest, uv),
+        textureSample(t_atlas_rgba_nearest, s_nearest, uv),
         mode == 3u,
     );
     return texel * p_tint * clip_a;

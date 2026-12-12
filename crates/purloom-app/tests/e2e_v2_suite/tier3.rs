@@ -52,6 +52,9 @@ fn t3_p01_search_insert_device_select_dock_adjust_knob_verify_studio() {
         .find(|d| d.name.contains("Delay"))
         .expect("Delay inserted")
         .clone();
+    for _ in 0..30 {
+        app.tick_dt(0.1);
+    }
     app.click_widget(device_dock::ID_DEV_CARD_BASE.child(delay_dev.id));
     assert_eq!(app.vm().selected_device_id, delay_dev.id);
 

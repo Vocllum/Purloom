@@ -37,6 +37,14 @@ impl Drop for V2Controller {
     }
 }
 
+fn project_auto_mode(studio: &Studio) -> AutoWriteMode {
+    if studio.automation_write_enabled() {
+        AutoWriteMode::Touch
+    } else {
+        AutoWriteMode::Read
+    }
+}
+
 impl V2Controller {
     pub fn new(
         mut studio: Studio,
@@ -46,11 +54,7 @@ impl V2Controller {
     ) -> Self {
         studio.start_waveforms();
         let initial_gen = studio.generation().0;
-        let auto_mode = if studio.automation_write_enabled() {
-            AutoWriteMode::Touch
-        } else {
-            AutoWriteMode::Read
-        };
+        let auto_mode = project_auto_mode(&studio);
         let mut sync = V2SyncState::default();
         let mut vm = StudioViewModel::empty(None);
         v2_sync::sync_from_studio(&mut studio, &mut vm, &mut sync, 0.0);
@@ -96,7 +100,8 @@ impl V2Controller {
             maximize_toggled: None,
             last_error: None,
             notices: Vec::new(),
-            unsaved_choice: Choice::Discard,
+            unsaved_choice: None,
+            pending_project: None,
             startup_probe,
         };
         controller.reconcile_vm_with_studio();
@@ -117,7 +122,7 @@ impl V2Controller {
     }
 
     pub fn set_unsaved_choice(&mut self, choice: Choice) {
-        self.unsaved_choice = choice;
+        self.unsaved_choice = Some(choice);
     }
 
     pub fn set_settings_runtime(&mut self, runtime: super::actions_settings::V2SettingsRuntime) {
@@ -187,20 +192,29 @@ impl V2Controller {
     }
 
     pub fn poll_and_sync(&mut self, now_s: f64) -> Polled {
+        if std::mem::take(&mut self.startup_probe) {
+            self.studio.request_recovery_probe();
+        }
+        let mut polled = self.studio.poll(now_s);
         let cur_gen = self.studio.generation().0;
         let same_gen = self.last_controller_gen == Some(cur_gen);
         let ui_local = same_gen.then(|| UiLocalVmSnapshot::capture(&self.workbench.vm));
         if !same_gen {
             self.last_controller_gen = Some(cur_gen);
+            self.workbench.clear_project_transients();
+            if self.pending_project.take().is_some() {
+                self.workbench.close_dialog();
+            }
+            self.active_gesture = None;
+            self.history_group_open = false;
             self.param_mod_overrides.clear();
-            self.auto_record.clear();
+            self.auto_record = AutoRecordSession::with_config(
+                project_auto_mode(&self.studio),
+                self.auto_record.config(),
+            );
             self.was_playing = false;
         }
 
-        if std::mem::take(&mut self.startup_probe) {
-            self.studio.request_recovery_probe();
-        }
-        let mut polled = self.studio.poll(now_s);
         self.drain_studio_events();
         let checkpoint_wake = self.run_autosave(now_s);
         self.drain_studio_events();
@@ -279,9 +293,7 @@ impl V2Controller {
                 }
             }
         } else if self.was_playing {
-            self.auto_record.stop_transport(tick);
-            let flushed = self.studio.flush_auto_record(&mut self.auto_record);
-            self.record_applied_message(flushed.message);
+            self.flush_auto_record_session();
         }
         self.was_playing = playing_now;
     }
@@ -521,6 +533,14 @@ impl V2Controller {
     pub fn dispatch_actions(&mut self, actions: &[V2Action]) {
         let mut idx = 0;
         while idx < actions.len() {
+            if self.pending_project.is_some()
+                && !(matches!(actions[idx], V2Action::AnswerUnsaved(_))
+                    || (matches!(actions[idx], V2Action::SaveAs { .. })
+                        && self.needs_project_destination()))
+            {
+                idx += 1;
+                continue;
+            }
             // Coalesce contiguous `RemoveNote` actions targeting the same clip into one atomic
             // `RemoveNotes` command so multi-note Delete produces a single undo step.
             if let V2Action::RemoveNote { clip_id, note_id } = actions[idx] {
@@ -563,7 +583,17 @@ impl V2Controller {
                     self.notices.push(text.clone());
                     self.workbench.show_notice(text, is_error);
                 }
-                StudioEvent::Opened { .. } => {
+                StudioEvent::Opened { folder } => {
+                    // Open can finish on a later poll. Keep the demo alive until the new
+                    // song actually loads, then allow its own recovery journal to run.
+                    if self.studio.folder() == Some(folder.as_path())
+                        && self
+                            .owned_starter_dir
+                            .as_ref()
+                            .is_some_and(|root| !folder.starts_with(root))
+                    {
+                        self.replace_owned_dir(None);
+                    }
                     self.studio.start_waveforms();
                 }
                 StudioEvent::Saved => {
@@ -617,6 +647,31 @@ impl V2Controller {
             self.last_error = Some(m.clone());
             self.notices.push(m.clone());
             self.workbench.show_notice(m, true);
+        }
+    }
+
+    pub(super) fn release_touch_preview(&mut self) {
+        if self.auto_record.mode() != AutoWriteMode::Touch {
+            return;
+        }
+        let target = match self.active_gesture.as_ref() {
+            Some(ActiveGesture::TrackGain(id)) => Target::Gain(TrackId(*id)),
+            Some(ActiveGesture::TrackPan(id)) => Target::Pan(TrackId(*id)),
+            Some(ActiveGesture::DeviceParam { device, key }) => Target::Param(purloom_core::Addr {
+                device: *device,
+                key: key.clone(),
+            }),
+            _ => return,
+        };
+        if self.auto_record.is_touched(&target) {
+            self.active_gesture = None;
+            self.workbench.release_automation_drag();
+            if self.studio.editor().busy() {
+                let reverted = self
+                    .studio
+                    .perform(crate::AppAction::Escape, super::default_view_ctx());
+                self.record_applied_message(reverted.message);
+            }
         }
     }
 
@@ -708,28 +763,31 @@ impl V2Controller {
         self.run_grouped_gesture(tag, phase, |studio| studio.commit(command));
     }
 
+    fn recording_mode(&self) -> Option<AutoWriteMode> {
+        if !self.studio.audio().is_some_and(|s| s.playing) && !self.workbench.vm.playing {
+            return None;
+        }
+        match self.auto_record.mode() {
+            AutoWriteMode::Off | AutoWriteMode::Read => self
+                .studio
+                .automation_write_enabled()
+                .then_some(AutoWriteMode::Touch),
+            mode => Some(mode),
+        }
+    }
+
     pub(super) fn feed_auto_record_target(
         &mut self,
         target: Target,
         value: f32,
         phase: ControlPhase,
     ) {
-        let is_playing =
-            self.studio.audio().is_some_and(|s| s.playing) || self.workbench.vm.playing;
-        let write_active = self.studio.automation_write_enabled()
-            || !matches!(
-                self.auto_record.mode(),
-                AutoWriteMode::Off | AutoWriteMode::Read
-            );
-        if !write_active || !is_playing {
+        let Some(mode) = self.recording_mode() else {
             return;
-        }
+        };
         let tick = self.studio.playhead_tick();
-        if matches!(
-            self.auto_record.mode(),
-            AutoWriteMode::Off | AutoWriteMode::Read
-        ) {
-            self.auto_record.set_mode(AutoWriteMode::Touch);
+        if self.auto_record.mode() != mode {
+            self.auto_record.set_mode(mode);
             self.auto_record.start_transport(tick);
         }
         self.record_automation_gesture(target, tick, value, phase);
@@ -748,8 +806,8 @@ impl V2Controller {
         &mut self,
         tag: ActiveGesture,
         phase: ControlPhase,
-    ) -> UiControlPhase {
-        match phase {
+    ) -> Option<UiControlPhase> {
+        let editor_phase = match phase {
             ControlPhase::Begin => {
                 self.finish_if_different_gesture(&tag);
                 self.active_gesture = Some(tag);
@@ -780,7 +838,16 @@ impl V2Controller {
                 }
                 UiControlPhase::Cancel
             }
+        };
+        // In Touch the editor is only a live preview. Roll it back before the take captures its return value.
+        if self.recording_mode() == Some(AutoWriteMode::Touch) {
+            match editor_phase {
+                UiControlPhase::End => return Some(UiControlPhase::Cancel),
+                UiControlPhase::Instant => return None,
+                _ => {}
+            }
         }
+        Some(editor_phase)
     }
 
     pub(super) fn unique_peek_id(&self, base: u64, offset: u64) -> u64 {
@@ -798,9 +865,39 @@ impl V2Controller {
     }
 
     pub(super) fn apply_action(&mut self, action: &V2Action) {
+        if let V2Action::SelectClip(id) | V2Action::SelectClipForCommand(id) = action {
+            if self.workbench.arranger_range.is_some()
+                && (matches!(action, V2Action::SelectClip(_))
+                    || !self.workbench.vm.effective_selected_clip_ids().contains(id))
+                && self.workbench.vm.clips.iter().any(|clip| clip.id == *id)
+            {
+                self.workbench.arranger_range = None;
+            }
+        }
+        if matches!(
+            action,
+            V2Action::SplitSelectedClip
+                | V2Action::DuplicateSelectedClip
+                | V2Action::ConsolidateSelectedClips
+                | V2Action::QuantizeSelection
+                | V2Action::BounceSelectionOrTrack
+                | V2Action::DeleteSelectedClip
+        ) {
+            if let Some(ids) = self.workbench.arranger_range_clip_ids() {
+                let Some(&first) = ids.first() else {
+                    self.record_notice("所选区间没有片段");
+                    return;
+                };
+                self.studio
+                    .select_v2_clips(&ids.iter().copied().map(ClipId).collect::<Vec<_>>());
+                self.workbench.vm.selected_clip_id = first;
+                self.workbench.vm.selected_clip_ids = ids;
+            }
+        }
         match action {
             // A. Project Lifecycle & Interchange (11 variants), C. History (2), H. Assistant (1)
             V2Action::NewProject { .. }
+            | V2Action::AnswerUnsaved(_)
             | V2Action::OpenProject { .. }
             | V2Action::Save
             | V2Action::SaveAs { .. }
@@ -849,6 +946,22 @@ impl V2Controller {
 
             // E. Clips, Arranger Ops & Comping, F. Piano Roll Notes & Expression,
             // D. Track Automation, A7/A8/A9 extensions
+            V2Action::SetRangeClipSelection(ids) => {
+                self.finish_active_gesture();
+                if ids.is_empty() {
+                    self.studio.apply(
+                        crate::legacy_domain::views::ArrangementAction::ClickEmpty {
+                            track: None,
+                            tick: 0.0,
+                            modifiers: Default::default(),
+                        },
+                        super::default_view_ctx(),
+                    );
+                } else {
+                    self.studio
+                        .select_v2_clips(&ids.iter().copied().map(ClipId).collect::<Vec<_>>());
+                }
+            }
             V2Action::SelectClip(_)
             | V2Action::SelectClipForCommand(_)
             | V2Action::MoveClip { .. }
@@ -943,6 +1056,8 @@ impl V2Controller {
             | V2Action::RemoveGraphNode { .. }
             | V2Action::MoveGraphNode { .. }
             | V2Action::AppendContainerSerialStage { .. }
+            | V2Action::AppendLayerEffect { .. }
+            | V2Action::AddContainerVoice { .. }
             | V2Action::AddContainerParallelLayer { .. }
             | V2Action::ToggleContainerCellBypass { .. }
             | V2Action::RemoveContainerCell { .. }

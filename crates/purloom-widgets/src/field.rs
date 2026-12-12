@@ -485,8 +485,10 @@ pub fn draw_color_picker_popover(
 /// Target semantic domain for direct keyboard numeric entry (`[B4]`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NumericDomain {
-    /// Dimensionless scalar clamped to `[min, max]`.
+    /// Generic scalar supporting unit and metric suffixes.
     Scalar { min: f32, max: f32 },
+    /// Plain number without a unit or metric suffix (e.g. filter Q).
+    Unitless { min: f32, max: f32 },
     /// Normalized `[0.0, 1.0]` parameter (`"75%"` -> `0.75`).
     Normalized,
     /// Percentage value (`"75%"` -> `75.0`, `"75"` -> `75.0`) clamped to `[min, max]`.
@@ -534,6 +536,7 @@ impl NumericDomain {
             Self::Normalized => value.clamp(0.0, 1.0),
             Self::MidiNote => value.clamp(0.0, 127.0),
             Self::Scalar { min, max }
+            | Self::Unitless { min, max }
             | Self::Percent { min, max }
             | Self::FrequencyHz { min, max }
             | Self::Decibels { min, max }
@@ -658,6 +661,10 @@ pub fn parse_numeric_entry(input: &str, domain: NumericDomain) -> Option<f32> {
         return None;
     }
 
+    if matches!(domain, NumericDomain::Unitless { .. }) {
+        let value = trimmed.parse::<f32>().ok()?;
+        return value.is_finite().then(|| domain.clamp(value));
+    }
     let lower = trimmed.to_ascii_lowercase();
     if matches!(domain, NumericDomain::Decibels { .. })
         && matches!(lower.as_str(), "-inf" | "-inf db" | "-∞" | "-∞ db" | "-oo")
@@ -1004,6 +1011,19 @@ pub fn draw_inline_numeric_edit(ctx: &mut PaintCtx<'_>, rect: Rect, edit: &Inlin
 mod tests {
     use super::*;
     use purloom_ui_core::{TextEngine, ThemeCraft};
+
+    #[test]
+    fn unitless_fields_only_accept_finite_plain_numbers() {
+        let q = NumericDomain::Unitless {
+            min: 0.1,
+            max: 40.0,
+        };
+        assert_eq!(parse_numeric_entry(" 0.707 ", q), Some(0.707));
+        assert_eq!(parse_numeric_entry("41", q), Some(40.0));
+        for input in ["2 kHz", "2k", "2 dB", "NaN", "1e999", "2%"] {
+            assert_eq!(parse_numeric_entry(input, q), None, "{input}");
+        }
+    }
 
     #[test]
     fn parse_si_suffixes_and_frequencies() {

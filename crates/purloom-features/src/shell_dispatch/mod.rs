@@ -1,6 +1,7 @@
 //! Press, drag, scroll, hover-hint, and key dispatch for `V2Workbench`
 //! (clicks live in `shell_clicks`).
 
+mod dock_scroll;
 mod drag;
 mod hints;
 mod keys_scroll;
@@ -215,6 +216,12 @@ pub(crate) enum ActiveDrag {
     SplitBottom {
         start_h: f32,
     },
+    DockThumb {
+        grab_dx: f32,
+        track_x: f32,
+        travel: f32,
+        max_scroll: f32,
+    },
 }
 
 impl V2Workbench {
@@ -232,6 +239,27 @@ impl V2Workbench {
             }),
             _ => None,
         }
+    }
+
+    pub fn release_automation_drag(&mut self) {
+        if !matches!(
+            self.drag,
+            Some(
+                ActiveDrag::Fader { .. }
+                    | ActiveDrag::TrackGain { .. }
+                    | ActiveDrag::TrackPan { .. }
+                    | ActiveDrag::Knob { .. }
+                    | ActiveDrag::EqBand { .. }
+            )
+        ) {
+            return;
+        }
+        self.input.release_capture();
+        self.drag = None;
+        self.eq_interactive.dragging = None;
+        self.drag_active = false;
+        self.workspace.hover_hint = None;
+        self.release_press_spring();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -255,8 +283,8 @@ impl V2Workbench {
                     self.handle_hover_leave();
                 }
                 UiEvent::Escape => {
-                    if self.inline_edit.is_some() {
-                        self.inline_edit = None;
+                    if let Some(edit) = self.inline_edit.take() {
+                        self.restore_layer_focus(&edit);
                     } else if self.context_menu.is_some() {
                         self.context_menu = None;
                     } else if self.popover != ActivePopover::None {
@@ -330,7 +358,17 @@ impl V2Workbench {
                     self.finish_drag(true, None, arr_l, comp_l, dock_l, actions);
                 }
                 UiEvent::Scroll { id, delta, mods } => {
-                    self.handle_scroll_event(id, delta, mods, arr_l, side_l, actions);
+                    if self.drag_active
+                        && matches!(self.drag.as_ref(), Some(ActiveDrag::Knob { .. }))
+                    {
+                        continue;
+                    }
+                    if !self.wheel_scrolls_dock(id, delta, dock_l) {
+                        self.handle_scroll_event(id, delta, mods, arr_l, side_l, actions);
+                    }
+                }
+                UiEvent::FocusChanged(Some(id)) => {
+                    self.follow_dock_focus(id, dock_l);
                 }
                 _ => {}
             }

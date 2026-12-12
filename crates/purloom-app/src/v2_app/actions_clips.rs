@@ -1225,16 +1225,10 @@ impl V2Controller {
     }
 
     pub fn set_auto_write_mode(&mut self, mode: AutoWriteMode) {
+        self.release_touch_preview();
         self.finish_active_gesture();
         if self.auto_record.mode() != mode {
-            let tick = self.studio.playhead_tick();
-            if self.studio.is_open() {
-                self.auto_record.stop_transport(tick);
-                let flushed = self.studio.flush_auto_record(&mut self.auto_record);
-                self.record_applied_message(flushed.message);
-            } else {
-                self.auto_record.clear();
-            }
+            self.flush_auto_record_session();
             self.auto_record.set_mode(mode);
         }
 
@@ -1308,7 +1302,9 @@ impl V2Controller {
                 self.record_applied_message(applied.message);
             }
             ControlPhase::Cancel => {
-                if self.auto_record.is_touched(&target) {
+                if mode == AutoWriteMode::Touch {
+                    self.auto_record.discard_touch(&target);
+                } else if self.auto_record.is_touched(&target) {
                     let applied = self.auto_record.end_touch(&mut self.studio, &target, tick);
                     self.record_applied_message(applied.message);
                 }
@@ -1321,6 +1317,7 @@ impl V2Controller {
             self.auto_record.clear();
             return;
         }
+        self.release_touch_preview();
         let tick = self.studio.playhead_tick();
         self.auto_record.stop_transport(tick);
         let flushed = self.studio.flush_auto_record(&mut self.auto_record);

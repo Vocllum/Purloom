@@ -71,6 +71,24 @@ pub struct GpuAtlas {
     uploads_this_frame: u32,
 }
 
+fn atlas_bindings<'a>(
+    mask: &'a wgpu::TextureView,
+    rgba: &'a wgpu::TextureView,
+    linear: &'a wgpu::Sampler,
+    nearest: &'a wgpu::Sampler,
+) -> [wgpu::BindGroupEntry<'a>; 5] {
+    use wgpu::BindingResource::{Sampler, TextureView};
+    [
+        (0, TextureView(mask)),
+        (1, TextureView(rgba)),
+        (2, Sampler(linear)),
+        (3, Sampler(nearest)),
+        // GLSL requires a distinct texture binding for each sampler, not a second upload.
+        (4, TextureView(rgba)),
+    ]
+    .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
+}
+
 impl GpuAtlas {
     pub fn new(
         device: &wgpu::Device,
@@ -114,24 +132,7 @@ impl GpuAtlas {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("purloom_atlas_bind_group"),
             layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&r8_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&rgba_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&linear_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&nearest_sampler),
-                },
-            ],
+            entries: &atlas_bindings(&r8_view, &rgba_view, &linear_sampler, &nearest_sampler),
         });
 
         Self {
@@ -249,24 +250,7 @@ impl GpuAtlas {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("purloom_backdrop_bind_group"),
             layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&self.r8_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
-                },
-            ],
+            entries: &atlas_bindings(&self.r8_view, &view, sampler, &self.nearest_sampler),
         });
 
         let new_entry = DedicatedBackdropEntry {

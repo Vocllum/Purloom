@@ -772,6 +772,33 @@ fn a_lane_without_points_on_a_target_the_project_carries_adds_nothing() {
 }
 
 #[test]
+fn importing_an_archive_keeps_the_loss_summary_visible_on_the_unsaved_copy() {
+    use purloom_app::{studio::Services, V2HeadlessApp};
+    use purloom_features::V2Action;
+
+    let dir = TempDir::new("archive-notice");
+    let path = dir.0.join("合成器.dawproject");
+    let lanes = vec![lane(
+        "cutoff",
+        AutomationTargetIr::parameter("pm1"),
+        &[(0, 0.7)],
+    )];
+    let ir = interchange_of(vec![track("t1", lanes, Vec::new(), vec![missing_synth()])]);
+    let (bytes, _) = export_dawproject_bytes(&ir).unwrap();
+    fs::write(&path, bytes).unwrap();
+
+    let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+    app.dispatch_actions(&[V2Action::ImportDawproject { path: Some(path) }]);
+    let toast = &app.workbench().active_toast().unwrap().message;
+    assert!(
+        toast.contains("已导入 DAWproject") && toast.contains("已丢弃 1"),
+        "{toast}"
+    );
+    assert_eq!(app.vm().project_title, "合成器");
+    assert!(app.vm().is_dirty);
+}
+
+#[test]
 fn an_empty_points_element_in_a_dawproject_file_is_not_reported_as_a_lost_lane() {
     let lanes = vec![lane("cutoff", AutomationTargetIr::parameter("pm1"), &[])];
     let ir = interchange_of(vec![track("t1", lanes, Vec::new(), vec![missing_synth()])]);

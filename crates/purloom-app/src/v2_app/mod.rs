@@ -192,7 +192,8 @@ pub struct V2Controller {
     pub(crate) maximize_toggled: Option<bool>,
     pub(crate) last_error: Option<String>,
     pub(crate) notices: Vec<String>,
-    pub(crate) unsaved_choice: Choice,
+    pub(crate) unsaved_choice: Option<Choice>,
+    pub(crate) pending_project: Option<crate::studio::Request>,
     pub(crate) startup_probe: bool,
 }
 

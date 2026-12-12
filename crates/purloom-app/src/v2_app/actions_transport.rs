@@ -23,9 +23,7 @@ impl V2Controller {
                         self.studio.audio().is_some_and(|s| s.playing) || self.sync.play_pending;
                     let tick = self.studio.playhead_tick();
                     if was_playing {
-                        self.auto_record.stop_transport(tick);
-                        let flushed = self.studio.flush_auto_record(&mut self.auto_record);
-                        self.record_applied_message(flushed.message);
+                        self.flush_auto_record_session();
                     }
                     let applied = self.studio.perform(AppAction::PlayStop, default_view_ctx());
                     if applied.message.is_none() {
@@ -50,10 +48,7 @@ impl V2Controller {
             }
             V2Action::Stop => {
                 if self.studio.is_open() {
-                    let tick = self.studio.playhead_tick();
-                    self.auto_record.stop_transport(tick);
-                    let flushed = self.studio.flush_auto_record(&mut self.auto_record);
-                    self.record_applied_message(flushed.message);
+                    self.flush_auto_record_session();
                     let applied = self
                         .studio
                         .perform(AppAction::StopOrHome, default_view_ctx());
@@ -160,6 +155,7 @@ impl V2Controller {
                 self.record_applied_message(applied.message);
             }
             V2Action::ToggleAutomationArm => {
+                self.release_touch_preview();
                 self.finish_active_gesture();
                 let next = !self.studio.automation_write_enabled();
                 let applied = self.studio.set_automation_write_enabled(next);
@@ -179,10 +175,7 @@ impl V2Controller {
                             .start_transport(self.studio.playhead_tick());
                     }
                 } else {
-                    let tick = self.studio.playhead_tick();
-                    self.auto_record.stop_transport(tick);
-                    let flushed = self.studio.flush_auto_record(&mut self.auto_record);
-                    self.record_applied_message(flushed.message);
+                    self.flush_auto_record_session();
                     self.auto_record.set_mode(AutoWriteMode::Read);
                 }
                 self.workbench.vm.automation_arm = next;

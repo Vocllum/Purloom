@@ -18,7 +18,7 @@ use winit::keyboard::{Key as WinitKey, NamedKey};
 use winit::window::{CursorIcon as WinitCursor, Window, WindowId};
 
 use crate::legacy_domain::{blit_image_full, xrgb};
-use crate::lifecycle::{NativeV2Dialogs, V2FileDialogs};
+use crate::lifecycle::NativeV2Dialogs;
 use crate::studio::{Services, Studio};
 use crate::window::WindowArgs;
 
@@ -90,11 +90,26 @@ enum V2Target {
 enum DialogResponse {
     Action(V2Action),
     Cancelled,
+    Failed(String),
+}
+
+impl DialogResponse {
+    fn picked_path(
+        result: Result<Option<PathBuf>, String>,
+        action: impl FnOnce(PathBuf) -> V2Action,
+    ) -> Self {
+        match result {
+            Ok(Some(path)) => Self::Action(action(path)),
+            Ok(None) => Self::Cancelled,
+            Err(err) => Self::Failed(err),
+        }
+    }
 }
 
 struct V2App {
     controller: V2Controller,
     window: Option<Arc<Window>>,
+    window_project_title: String,
     target: Option<V2Target>,
     gpu_ctx: Option<Arc<GpuContext>>,
     events: Vec<InputEvent>,
@@ -111,7 +126,8 @@ struct V2App {
     wake: Arc<dyn Fn() + Send + Sync>,
     dialog_tx: Sender<DialogResponse>,
     dialog_rx: Receiver<DialogResponse>,
-    dialog_in_flight: bool,
+    dialog_in_flight: Option<(crate::lifecycle::Generation, Option<crate::studio::Request>)>,
+    close_after_frame: bool,
     next_wake_at: Option<f64>,
 }
 
@@ -127,6 +143,7 @@ impl V2App {
         let (dialog_tx, dialog_rx) = mpsc::channel();
         let now = Instant::now();
         Self {
+            window_project_title: controller.vm().project_title.clone(),
             controller,
             window: None,
             target: None,
@@ -145,22 +162,29 @@ impl V2App {
             wake,
             dialog_tx,
             dialog_rx,
-            dialog_in_flight: false,
+            dialog_in_flight: None,
+            close_after_frame: false,
             next_wake_at: None,
         }
     }
 
     fn drain_dialog_responses(&mut self) {
-        let mut resolved = Vec::new();
         while let Ok(resp) = self.dialog_rx.try_recv() {
-            self.dialog_in_flight = false;
-            if let DialogResponse::Action(act) = resp {
-                resolved.push(act);
-            }
-        }
-        if !resolved.is_empty() {
-            self.controller.dispatch_actions(&resolved);
+            let Some((generation, pending)) = self.dialog_in_flight.take() else {
+                continue;
+            };
+            self.events.clear();
             self.dirty = true;
+            if self.controller.studio().generation() != generation
+                || self.controller.pending_project != pending
+            {
+                continue;
+            }
+            match resp {
+                DialogResponse::Action(act) => self.controller.dispatch_actions(&[act]),
+                DialogResponse::Failed(message) => self.controller.record_error(message),
+                DialogResponse::Cancelled => {}
+            }
         }
     }
 
@@ -182,7 +206,7 @@ impl V2App {
             V2Action::NewProject { folder: None } => DialogKind::NewProject,
             V2Action::OpenProject { folder: None } => DialogKind::OpenProject,
             V2Action::SaveAs { folder: None } => DialogKind::SaveAs,
-            V2Action::Save if self.controller.studio().folder().is_none() => DialogKind::SaveAs,
+            V2Action::Save if self.controller.needs_project_destination() => DialogKind::SaveAs,
             V2Action::ImportAudio { files } if files.is_empty() => DialogKind::ImportAudio,
             V2Action::ImportMidi { path: None } => DialogKind::ImportMidi,
             V2Action::ImportDawproject { path: None } => DialogKind::ImportDawproject,
@@ -193,75 +217,75 @@ impl V2App {
             V2Action::SetCustomBackdropImage { path: None } => DialogKind::BackdropImage,
             _ => return false,
         };
-        if self.dialog_in_flight {
+        if self.dialog_in_flight.is_some() {
             return true;
         }
-        self.dialog_in_flight = true;
+        if !matches!(kind, DialogKind::ImportTheme | DialogKind::BackdropImage)
+            && !self.controller.prepare_recording_for_project_io()
+        {
+            self.dirty = true;
+            return true;
+        }
+        if matches!(kind, DialogKind::ImportDawproject) && !self.controller.allow_archive_import() {
+            return true;
+        }
+        self.dialog_in_flight = Some((
+            self.controller.studio().generation(),
+            self.controller.pending_project.clone(),
+        ));
         let tx = self.dialog_tx.clone();
         let wake = Arc::clone(&self.wake);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("purloom-v2-dialog".to_owned())
             .spawn(move || {
-                let mut dialogs = NativeV2Dialogs;
                 let resp = match kind {
-                    DialogKind::NewProject => dialogs.pick_new_project_folder().map_or(
-                        DialogResponse::Cancelled,
-                        |folder| {
-                            DialogResponse::Action(V2Action::NewProject {
-                                folder: Some(folder),
-                            })
+                    DialogKind::NewProject => DialogResponse::picked_path(
+                        NativeV2Dialogs::new_project_folder(),
+                        |folder| V2Action::NewProject {
+                            folder: Some(folder),
                         },
                     ),
-                    DialogKind::OpenProject => dialogs.pick_open_project_folder().map_or(
-                        DialogResponse::Cancelled,
-                        |folder| {
-                            DialogResponse::Action(V2Action::OpenProject {
-                                folder: Some(folder),
-                            })
+                    DialogKind::OpenProject => DialogResponse::picked_path(
+                        NativeV2Dialogs::open_project_folder(),
+                        |folder| V2Action::OpenProject {
+                            folder: Some(folder),
                         },
                     ),
                     DialogKind::SaveAs => {
-                        dialogs
-                            .pick_save_as_folder()
-                            .map_or(DialogResponse::Cancelled, |folder| {
-                                DialogResponse::Action(V2Action::SaveAs {
-                                    folder: Some(folder),
-                                })
-                            })
+                        DialogResponse::picked_path(NativeV2Dialogs::save_as_folder(), |folder| {
+                            V2Action::SaveAs {
+                                folder: Some(folder),
+                            }
+                        })
                     }
-                    DialogKind::ImportAudio => {
-                        let files = dialogs.pick_import_audio_files();
-                        if files.is_empty() {
-                            DialogResponse::Cancelled
-                        } else {
-                            DialogResponse::Action(V2Action::ImportAudio { files })
-                        }
+                    DialogKind::ImportAudio => match NativeV2Dialogs::import_audio_files() {
+                        Ok(files) if files.is_empty() => DialogResponse::Cancelled,
+                        Ok(files) => DialogResponse::Action(V2Action::ImportAudio { files }),
+                        Err(err) => DialogResponse::Failed(err),
+                    },
+                    DialogKind::ImportMidi => {
+                        DialogResponse::picked_path(NativeV2Dialogs::import_midi_file(), |p| {
+                            V2Action::ImportMidi { path: Some(p) }
+                        })
                     }
-                    DialogKind::ImportMidi => dialogs
-                        .pick_import_midi_file()
-                        .map_or(DialogResponse::Cancelled, |p| {
-                            DialogResponse::Action(V2Action::ImportMidi { path: Some(p) })
-                        }),
-                    DialogKind::ImportDawproject => dialogs
-                        .pick_import_dawproject_file()
-                        .map_or(DialogResponse::Cancelled, |p| {
-                            DialogResponse::Action(V2Action::ImportDawproject { path: Some(p) })
-                        }),
-                    DialogKind::ExportWav => dialogs
-                        .pick_export_wav_path()
-                        .map_or(DialogResponse::Cancelled, |p| {
-                            DialogResponse::Action(V2Action::ExportWav { path: Some(p) })
-                        }),
-                    DialogKind::ExportMidi => dialogs
-                        .pick_export_midi_path()
-                        .map_or(DialogResponse::Cancelled, |p| {
-                            DialogResponse::Action(V2Action::ExportMidi { path: Some(p) })
-                        }),
-                    DialogKind::ExportDawproject => dialogs
-                        .pick_export_dawproject_path()
-                        .map_or(DialogResponse::Cancelled, |p| {
-                            DialogResponse::Action(V2Action::ExportDawproject { path: Some(p) })
-                        }),
+                    DialogKind::ImportDawproject => DialogResponse::picked_path(
+                        NativeV2Dialogs::import_dawproject_file(),
+                        |p| V2Action::ImportDawproject { path: Some(p) },
+                    ),
+                    DialogKind::ExportWav => {
+                        DialogResponse::picked_path(NativeV2Dialogs::export_wav_path(), |p| {
+                            V2Action::ExportWav { path: Some(p) }
+                        })
+                    }
+                    DialogKind::ExportMidi => {
+                        DialogResponse::picked_path(NativeV2Dialogs::export_midi_path(), |p| {
+                            V2Action::ExportMidi { path: Some(p) }
+                        })
+                    }
+                    DialogKind::ExportDawproject => DialogResponse::picked_path(
+                        NativeV2Dialogs::export_dawproject_path(),
+                        |p| V2Action::ExportDawproject { path: Some(p) },
+                    ),
                     DialogKind::ImportTheme => pick_open_file_dialog(
                         "导入主题 JSON",
                         "Theme JSON (*.json)|*.json|All Files (*.*)|*.*",
@@ -279,8 +303,13 @@ impl V2App {
                 };
                 let _ = tx.send(resp);
                 wake();
-            })
-            .ok();
+            });
+        if let Err(err) = spawned {
+            self.dialog_in_flight = None;
+            self.controller
+                .record_error(format!("无法打开选择对话框：{err}"));
+            self.dirty = true;
+        }
         true
     }
 
@@ -304,6 +333,9 @@ impl V2App {
         let now_s = self.started.elapsed().as_secs_f64();
 
         let mut polled = self.controller.poll_and_sync(now_s);
+        if self.dialog_in_flight.is_some() {
+            self.events.clear();
+        }
         let events = std::mem::take(&mut self.events);
         let compose_start = Instant::now();
         let mut out =
@@ -313,12 +345,22 @@ impl V2App {
         self.controller.sync_browser_audition();
 
         let mut immediate_dispatched = false;
+        if std::mem::take(&mut self.close_after_frame)
+            && self.dialog_in_flight.is_none()
+            && self.controller.pending_project.is_none()
+            && !out.actions.contains(&V2Action::CloseWindow)
+        {
+            out.actions.push(V2Action::CloseWindow);
+        }
         if !out.actions.is_empty() {
             let mut immediate = Vec::new();
             for act in &out.actions {
-                if !self.spawn_dialog_for_action(act) {
-                    immediate.push(act.clone());
+                if self.spawn_dialog_for_action(act) {
+                    // A blocked action can post a notice instead of opening a picker.
+                    immediate_dispatched = true;
+                    break;
                 }
+                immediate.push(act.clone());
             }
             if !immediate.is_empty() {
                 let prev_ghosts = out.frame.overlay.drag_ghosts.clone();
@@ -343,6 +385,11 @@ impl V2App {
         let compose_us = compose_start.elapsed().as_micros() as u64;
         self.next_wake_at = polled.wake_at;
 
+        let title = &self.controller.vm().project_title;
+        if title != &self.window_project_title {
+            window.set_title(&format!("Purloom Studio — {title}"));
+            self.window_project_title.clone_from(title);
+        }
         if self.controller.minimize_requested {
             self.controller.minimize_requested = false;
             window.set_minimized(true);
@@ -465,10 +512,7 @@ impl ApplicationHandler<V2UserEvent> for V2App {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title(format!(
-                "Purloom Studio — {}",
-                self.controller.vm().project_title
-            ))
+            .with_title(format!("Purloom Studio — {}", self.window_project_title))
             .with_inner_size(LogicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT))
             .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
         let window = match event_loop.create_window(attrs) {
@@ -554,9 +598,9 @@ impl ApplicationHandler<V2UserEvent> for V2App {
         let t = self.started.elapsed().as_secs_f64();
         match event {
             WindowEvent::CloseRequested => {
-                self.controller.dispatch_actions(&[V2Action::CloseWindow]);
-                if self.controller.should_close() {
-                    event_loop.exit();
+                if self.dialog_in_flight.is_none() && self.controller.pending_project.is_none() {
+                    self.close_after_frame = true;
+                    self.dirty = true;
                 }
             }
             WindowEvent::Resized(sz) => {

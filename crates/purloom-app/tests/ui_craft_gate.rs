@@ -27,8 +27,8 @@ use purloom_features::{
 };
 use purloom_gfx::{Color, Command, PathVerb, Point, Rect, Scene};
 use purloom_ui_core::{
-    type_scale, BottomTab, CursorIcon, HitRegion, Locale, Palette, TextEngine, ThemeId, TypeStyle,
-    UiStr, WidgetId,
+    type_scale, BottomTab, CursorIcon, HitRegion, HitStack, Locale, Palette, TextEngine, ThemeId,
+    TypeStyle, UiStr, WidgetId,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -1155,15 +1155,24 @@ fn verify_zero_missing_glyphs_for_vm(
     }
 }
 
+fn sideways_scroll_clips(hits: &HitStack) -> Vec<Rect> {
+    hits.get(device_dock::ID_DOCK_SCROLL_AREA)
+        .map(|region| region.rect)
+        .into_iter()
+        .collect()
+}
+
 fn verify_masks_clip_containment_and_notdef(
     scene: &Scene,
     notdef_sigs: &HashSet<(u32, u32, Vec<u8>)>,
+    sideways_scroll_clips: &[Rect],
     context: &str,
     failures: &mut Vec<String>,
 ) {
     let scale = scene.scale();
     let viewport_phys = Rect::new(0.0, 0.0, scene.width() as f32, scene.height() as f32);
     let mut clip_stack: Vec<Rect> = Vec::new();
+    let mut sideways_stack: Vec<bool> = Vec::new();
     let mut mask_count = 0usize;
     let mut notdef_hits = 0usize;
     let mut escape_samples: Vec<String> = Vec::new();
@@ -1175,9 +1184,16 @@ fn verify_masks_clip_containment_and_notdef(
                     .last()
                     .map_or(*rect, |outer| outer.intersect(*rect));
                 clip_stack.push(next);
+                let scrolls_sideways = sideways_scroll_clips.iter().any(|viewport| {
+                    rect_contains_with_tol(*viewport, *rect, 0.5)
+                        && rect_contains_with_tol(*rect, *viewport, 0.5)
+                });
+                sideways_stack
+                    .push(scrolls_sideways || sideways_stack.last().copied().unwrap_or(false));
             }
             Command::PopClip => {
                 clip_stack.pop();
+                sideways_stack.pop();
             }
             Command::Mask { x, y, mask, .. } => {
                 mask_count += 1;
@@ -1229,10 +1245,9 @@ fn verify_masks_clip_containment_and_notdef(
                 };
 
                 let tol = CLIP_TOLERANCE_PX;
-                if (m_left < bound_left - tol
-                    || m_top < bound_top - tol
-                    || m_right > bound_right + tol
-                    || m_bottom > bound_bottom + tol)
+                let crosses_sides = !sideways_stack.last().copied().unwrap_or(false)
+                    && (m_left < bound_left - tol || m_right > bound_right + tol);
+                if (crosses_sides || m_top < bound_top - tol || m_bottom > bound_bottom + tol)
                     && escape_samples.len() < 8
                 {
                     escape_samples.push(format!(
@@ -1405,7 +1420,13 @@ fn craft_gate_6_canonical_views_x_3_resolutions() {
                 .or_insert_with(|| collect_notdef_signatures(&mut te, flat.scale()));
 
             verify_zero_missing_glyphs_for_vm(&mut te, ctrl.vm(), &context, &mut failures);
-            verify_masks_clip_containment_and_notdef(&flat, notdef_sigs, &context, &mut failures);
+            verify_masks_clip_containment_and_notdef(
+                &flat,
+                notdef_sigs,
+                &sideways_scroll_clips(ctrl.workbench().hit_stack()),
+                &context,
+                &mut failures,
+            );
             verify_sibling_control_overlaps(
                 ctrl.workbench().hit_stack().regions(),
                 ctrl.vm(),
@@ -1545,6 +1566,7 @@ fn craft_gate_all_7_themes_craft_closure() {
                 verify_masks_clip_containment_and_notdef(
                     &flat,
                     notdef_sigs,
+                    &sideways_scroll_clips(ctrl.workbench().hit_stack()),
                     &context,
                     &mut failures,
                 );
@@ -2134,7 +2156,13 @@ fn craft_gate_v5_actions_menu_selection_bar_card_settings_and_2d_containers() {
             .entry(scale_bits)
             .or_insert_with(|| collect_notdef_signatures(&mut te, flat.scale()));
         verify_zero_missing_glyphs_for_vm(&mut te, ctrl.vm(), ctx, &mut failures);
-        verify_masks_clip_containment_and_notdef(&flat, notdef_sigs, ctx, &mut failures);
+        verify_masks_clip_containment_and_notdef(
+            &flat,
+            notdef_sigs,
+            &sideways_scroll_clips(ctrl.workbench().hit_stack()),
+            ctx,
+            &mut failures,
+        );
         verify_sibling_control_overlaps(
             ctrl.workbench().hit_stack().regions(),
             ctrl.vm(),

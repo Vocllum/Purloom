@@ -170,7 +170,14 @@ impl V2Workbench {
             self.switch_mode(ViewMode::Edit, actions);
         } else if id == footer::ID_TOGGLE_LEFT {
             self.popover = ActivePopover::None;
-            self.workspace.update(WorkspaceMsg::ToggleLeft);
+            if self.launcher_in_left_slot {
+                self.set_launcher_open(false);
+                if !self.workspace.left_open {
+                    self.workspace.update(WorkspaceMsg::ToggleLeft);
+                }
+            } else {
+                self.workspace.update(WorkspaceMsg::ToggleLeft);
+            }
         } else if id == footer::ID_TOGGLE_BOTTOM {
             self.popover = ActivePopover::None;
             self.workspace.update(WorkspaceMsg::ToggleBottom);
@@ -343,10 +350,9 @@ impl V2Workbench {
                     return true;
                 }
                 if id == actions_menu::ID_ACTION_PIN_BASE.child(idx as u64) {
-                    let action_id = def.id.to_owned();
-                    self.workspace
-                        .update(WorkspaceMsg::TogglePinnedAction(action_id.clone()));
-                    actions.push(V2Action::TogglePinnedAction(action_id));
+                    if actions_menu::can_pin(def.id) {
+                        actions.push(V2Action::TogglePinnedAction(def.id.to_owned()));
+                    }
                     return true;
                 }
             }
@@ -449,6 +455,10 @@ impl V2Workbench {
                 .map(|i| (i.id, i.name.clone(), i.subtitle.clone(), i.category))
             {
                 let audition_btn = id == sidebar::ID_ITEM_AUDITION_BASE.child(item_id);
+                if audition_btn {
+                    self.input
+                        .set_focus(Some(sidebar::ID_ITEM_BASE.child(item_id)), &mut Vec::new());
+                }
                 for it in &mut self.vm.browser_items {
                     it.selected = it.id == item_id;
                 }

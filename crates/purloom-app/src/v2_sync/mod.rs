@@ -261,6 +261,12 @@ pub fn sync_from_studio(
         peaks::sync_chords_and_pr_auto(studio, vm, &mut next, gen_changed);
         browser::sync_browser_items(studio, &mut next, sync, selected_browser_id);
 
+        next.dock_scroll_x =
+            if !gen_changed && next.selected_track_id == sync.last_selected_track_id {
+                vm.dock_scroll_x
+            } else {
+                0.0
+            };
         *vm = next;
         sync.last_revision = Some(cur_rev);
         sync.last_generation = Some(cur_gen);
@@ -361,6 +367,9 @@ pub(crate) fn reproject_and_enrich(
     };
 
     vm.reproject_selection(studio.project());
+    if !same_track {
+        vm.dock_scroll_x = 0.0;
+    }
     for dev in &mut vm.devices {
         if let Some(&(page, show_all)) = prev_device_ui.get(&dev.id) {
             dev.active_param_page = page;

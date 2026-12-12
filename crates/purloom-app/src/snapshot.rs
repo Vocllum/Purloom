@@ -58,6 +58,10 @@ pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
             actions_arrange: false,
             container: false,
             two_lane: false,
+            all_devices: false,
+            dock_scroll: None,
+            selection: None,
+            bar_more: false,
             settings_tab: None,
             width: SNAPSHOT_WIDTH,
             height: SNAPSHOT_HEIGHT,
@@ -67,6 +71,15 @@ pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
         &mut sink,
     )?;
     Ok(out_path)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotSelectionKind {
+    Midi,
+    Audio,
+    Multi,
+    Range,
+    None,
 }
 
 struct V2SnapshotOpts {
@@ -80,6 +93,10 @@ struct V2SnapshotOpts {
     actions_arrange: bool,
     container: bool,
     two_lane: bool,
+    all_devices: bool,
+    dock_scroll: Option<f32>,
+    selection: Option<SnapshotSelectionKind>,
+    bar_more: bool,
     settings_tab: Option<purloom_features::SettingsTab>,
     width: u32,
     height: u32,
@@ -494,6 +511,22 @@ fn prime_real_project_metering(studio: &mut crate::studio::Studio, folder: &Path
     }
 }
 
+fn snapshot_controller(
+    studio: crate::studio::Studio,
+    owned: Option<PathBuf>,
+) -> crate::v2_app::V2Controller {
+    let mut controller = crate::v2_app::V2Controller::new(
+        studio,
+        owned,
+        true,
+        Box::new(crate::QueuedV2Dialogs::default()),
+    );
+    controller.startup_probe = false;
+    controller.settings_runtime.profile.autosave_enabled = false;
+    controller.settings_runtime.profile.auto_recovery_enabled = false;
+    controller
+}
+
 fn write_v2_snapshot(
     target: &Path,
     project: Option<&Path>,
@@ -668,12 +701,7 @@ fn write_v2_snapshot(
         };
     }
     if opts.container {
-        let mut ctrl = crate::v2_app::V2Controller::new(
-            studio,
-            owned_temp_dir.take(),
-            false,
-            Box::new(crate::QueuedV2Dialogs::default()),
-        );
+        let mut ctrl = snapshot_controller(studio, owned_temp_dir.take());
         let tid = ctrl.vm().selected_track_id;
         ctrl.dispatch_actions(&[purloom_features::V2Action::AddDevice {
             track_id: tid,
@@ -701,11 +729,89 @@ fn write_v2_snapshot(
         wb.workspace.bottom_open = true;
         wb.workspace.bottom_tab = purloom_ui_core::BottomTab::Devices;
         wb.workspace.bottom_height = wb.workspace.bottom_height.max(264.0);
+    } else if opts.all_devices {
+        let mut ctrl = snapshot_controller(studio, owned_temp_dir.take());
+        ctrl.dispatch_actions(&[purloom_features::V2Action::AddTrack {
+            kind: purloom_features::TrackKindVm::Midi,
+            name: Some("SoundDesign".to_owned()),
+        }]);
+        let tid = ctrl.vm().selected_track_id;
+        for template in purloom_devices::factory::TEMPLATES {
+            ctrl.dispatch_actions(&[purloom_features::V2Action::AddDevice {
+                track_id: tid,
+                kind: template.kind.to_owned(),
+            }]);
+        }
+        let _ = ctrl.poll_and_sync(0.0);
+        wb = purloom_features::V2Workbench::new(ctrl.vm().clone());
+        wb.workspace.reduced_motion = true;
+        wb.set_theme(opts.theme);
+        if let Some(pack) = &opts.custom_theme {
+            wb.set_theme_pack(Some(pack.clone()));
+        }
+        wb.workspace.bottom_open = true;
+        wb.workspace.bottom_tab = purloom_ui_core::BottomTab::Devices;
+        wb.workspace.bottom_height = wb.workspace.bottom_height.max(264.0);
     }
     if opts.two_lane {
         wb.workspace.bottom_open = true;
         wb.workspace.bottom_tab = purloom_ui_core::BottomTab::Devices;
         wb.workspace.bottom_height = 412.0;
+    }
+    if let Some(sel) = opts.selection {
+        wb.arranger_range = None;
+        match sel {
+            SnapshotSelectionKind::None => {
+                wb.vm.selected_clip_id = 0;
+                wb.vm.selected_clip_ids.clear();
+            }
+            SnapshotSelectionKind::Midi => {
+                if let Some(c) = wb
+                    .vm
+                    .clips
+                    .iter()
+                    .find(|c| c.kind == purloom_features::ClipKindVm::Midi)
+                    .cloned()
+                {
+                    wb.vm.selected_track_id = c.track_id;
+                    wb.vm.selected_clip_id = c.id;
+                    wb.vm.selected_clip_ids = vec![c.id];
+                }
+            }
+            SnapshotSelectionKind::Audio => {
+                if let Some(c) = wb
+                    .vm
+                    .clips
+                    .iter()
+                    .find(|c| c.kind == purloom_features::ClipKindVm::Audio)
+                    .cloned()
+                {
+                    wb.vm.selected_track_id = c.track_id;
+                    wb.vm.selected_clip_id = c.id;
+                    wb.vm.selected_clip_ids = vec![c.id];
+                }
+            }
+            SnapshotSelectionKind::Multi => {
+                let ids: Vec<u64> = wb.vm.clips.iter().take(2).map(|c| c.id).collect();
+                if let Some(&first) = ids.first() {
+                    wb.vm.selected_clip_id = first;
+                    wb.vm.selected_clip_ids = ids;
+                }
+            }
+            SnapshotSelectionKind::Range => {
+                let tid = wb.vm.selected_track_id;
+                let bar = wb.vm.bar_ticks();
+                wb.arranger_range = Some((tid, 0.0, bar * 2.0));
+            }
+        }
+    }
+    if opts.bar_more {
+        wb.open_selection_bar_more();
+    }
+    if let Some(offset) = opts.dock_scroll {
+        wb.workspace.reduced_motion = true;
+        let _ = wb.frame(opts.width, opts.height, opts.scale, 1.0 / 60.0, &[]);
+        wb.vm.dock_scroll_x = offset;
     }
     wb.workspace.reduced_motion = false;
     let out = wb.frame(opts.width, opts.height, opts.scale, 1.0 / 60.0, &[]);
@@ -800,6 +906,10 @@ pub fn snapshot_command(
     let mut actions_arrange = false;
     let mut container = false;
     let mut two_lane = false;
+    let mut all_devices = false;
+    let mut dock_scroll: Option<f32> = None;
+    let mut selection: Option<SnapshotSelectionKind> = None;
+    let mut bar_more = false;
     let mut settings_tab: Option<purloom_features::SettingsTab> = None;
     let mut width = V2_SNAPSHOT_WIDTH;
     let mut height = V2_SNAPSHOT_HEIGHT;
@@ -819,6 +929,39 @@ pub fn snapshot_command(
             Some("--actions-arrange") => actions_arrange = true,
             Some("--container") => container = true,
             Some("--two-lane") => two_lane = true,
+            Some("--all-devices") => all_devices = true,
+            Some("--bar-more") => bar_more = true,
+            Some("--selection") => {
+                i += 1;
+                let Some(kind) = args.get(i).and_then(|s| s.to_str()).and_then(|s| {
+                    match s.to_ascii_lowercase().as_str() {
+                        "midi" => Some(SnapshotSelectionKind::Midi),
+                        "audio" => Some(SnapshotSelectionKind::Audio),
+                        "multi" => Some(SnapshotSelectionKind::Multi),
+                        "range" => Some(SnapshotSelectionKind::Range),
+                        "none" => Some(SnapshotSelectionKind::None),
+                        _ => None,
+                    }
+                }) else {
+                    let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
+                    return 2;
+                };
+                selection = Some(kind);
+            }
+            Some("--dock-scroll") => {
+                i += 1;
+                let Some(offset) = args.get(i).and_then(|s| s.to_str()).and_then(|s| {
+                    if s.eq_ignore_ascii_case("end") {
+                        Some(f32::MAX)
+                    } else {
+                        s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+                    }
+                }) else {
+                    let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
+                    return 2;
+                };
+                dock_scroll = Some(offset);
+            }
             Some("--settings") => {
                 if let Some(next_str) = args
                     .get(i + 1)
@@ -1010,6 +1153,10 @@ pub fn snapshot_command(
             actions_arrange,
             container,
             two_lane,
+            all_devices,
+            dock_scroll,
+            selection,
+            bar_more,
             settings_tab,
             width,
             height,
@@ -1168,6 +1315,10 @@ mod tests {
                 actions_arrange: false,
                 container: false,
                 two_lane: false,
+                all_devices: false,
+                dock_scroll: None,
+                selection: None,
+                bar_more: false,
                 settings_tab: None,
                 width: 800,
                 height: 500,
@@ -1308,5 +1459,42 @@ mod tests {
             let bytes = std::fs::read(&png).expect("read rendered png");
             assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
         }
+    }
+
+    #[test]
+    fn snapshot_shows_all_devices_and_scrolls_the_dock() {
+        let scratch = TestScratch::new("dock-scroll");
+        let render = |name: &str, extra: &[&str]| {
+            let png = scratch.0.join(name);
+            let mut args = vec![
+                png.to_str().unwrap(),
+                "--v2",
+                "--cpu",
+                "--width",
+                "1280",
+                "--height",
+                "720",
+            ];
+            args.extend_from_slice(extra);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let rc = snapshot_command(&args, &mut out, &mut err);
+            (
+                rc,
+                String::from_utf8_lossy(&err).into_owned(),
+                std::fs::read(&png).ok(),
+            )
+        };
+
+        let (rc, err, start) = render("start.png", &["--all-devices", "--dock-scroll", "0"]);
+        assert_eq!(rc, 0, "{err}");
+        let (rc, err, end) = render("end.png", &["--all-devices", "--dock-scroll", "end"]);
+        assert_eq!(rc, 0, "{err}");
+        let (rc, err, plain) = render("plain.png", &[]);
+        assert_eq!(rc, 0, "{err}");
+        assert_ne!(start, end, "scrolling the dock changed nothing");
+        assert_ne!(start, plain, "--all-devices changed nothing");
+        let (rc, _, _) = render("bad.png", &["--dock-scroll", "sideways"]);
+        assert_eq!(rc, 2);
     }
 }
