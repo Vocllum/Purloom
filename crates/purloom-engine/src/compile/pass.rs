@@ -316,7 +316,8 @@ fn compile_limited(
         || has_sidechains
         || mixer_pdc.delay_plan.has_delays()
         || !cue_routing.cued_tracks.is_empty();
-    let mix_plan = if needs_mix_plan && !buses.is_empty() {
+    // Prebuild flat routes so the audio thread can fade out the last PDC tap without allocating.
+    let mix_plan = if !buses.is_empty() {
         let mut sc_diags = Vec::new();
         let sc_plan = if has_sidechains {
             compile_sidechain_plan(project, registry, bypass_policy, &mut sc_diags).ok()
@@ -535,7 +536,11 @@ fn compile_limited(
     plan.delay_plan = mixer_pdc.delay_plan;
     plan.summary = project_summary.clone();
     plan.cue_plan = cue_plan;
-    plan.mix_plan = mix_plan;
+    if needs_mix_plan {
+        plan.mix_plan = mix_plan;
+    } else {
+        plan.flat_routes = mix_plan;
+    }
     if launcher {
         plan.launcher_grid = Some(LaunchGrid {
             rate: pass.view,

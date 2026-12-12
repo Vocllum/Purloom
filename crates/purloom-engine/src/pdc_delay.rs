@@ -11,6 +11,7 @@ pub(crate) struct PdcDelay {
     max_delay: usize,
     mask: usize,
     write_pos: usize,
+    history_frames: usize,
     fade_pos: u32,
     fade_len: u32,
     pending_fade: Option<(usize, u32)>,
@@ -32,6 +33,7 @@ impl PdcDelay {
                 max_delay: 0,
                 mask: 0,
                 write_pos: 0,
+                history_frames: 0,
                 fade_pos: 0,
                 fade_len: 0,
                 pending_fade: None,
@@ -48,6 +50,7 @@ impl PdcDelay {
             max_delay,
             mask: max_delay,
             write_pos: 0,
+            history_frames: max_delay,
             fade_pos: 0,
             fade_len: 0,
             pending_fade: None,
@@ -64,7 +67,6 @@ impl PdcDelay {
         cap * 2 * std::mem::size_of::<f32>() as u64
     }
 
-    #[allow(dead_code)]
     pub(crate) fn delay_frames(&self) -> u32 {
         self.delay as u32
     }
@@ -83,6 +85,7 @@ impl PdcDelay {
         self.left.fill(0.0);
         self.right.fill(0.0);
         self.write_pos = 0;
+        self.history_frames = self.max_delay;
         self.prev_delay = self.delay;
         self.fade_pos = 0;
         self.fade_len = 0;
@@ -93,6 +96,10 @@ impl PdcDelay {
     /// and preserves all ring-buffer audio history without heap allocation.
     pub(crate) fn set_delay_crossfaded(&mut self, delay_frames: u32, fade_frames: u32) {
         let target = (delay_frames as usize).min(self.max_delay);
+        if self.history_frames < self.delay && target != self.delay {
+            self.delay = self.prev_delay;
+            self.fade_len = 0;
+        }
         if self.is_crossfading() {
             if target == self.delay {
                 self.pending_fade = None;
@@ -130,6 +137,7 @@ impl PdcDelay {
             return;
         }
         self.prev_delay = 0;
+        self.history_frames = 0;
         self.fade_pos = 0;
         self.fade_len = fade_frames;
         self.pending_fade = None;
@@ -145,57 +153,14 @@ impl PdcDelay {
     /// Allocates and frees nothing on the audio thread (`previous` retains the swapped
     /// storage for control-thread retirement).
     pub(crate) fn adopt_with_fade(&mut self, previous: &mut Self, fade_frames: u32) -> bool {
-        if self.delay == previous.delay
-            && self.left.len() == previous.left.len()
-            && !previous.is_crossfading()
-        {
-            std::mem::swap(&mut self.left, &mut previous.left);
-            std::mem::swap(&mut self.right, &mut previous.right);
-            self.write_pos = previous.write_pos;
-            previous.write_pos = 0;
-            self.prev_delay = self.delay;
-            self.fade_pos = 0;
-            self.fade_len = 0;
-            self.pending_fade = None;
-            return true;
-        }
-
-        if previous.left.is_empty() {
-            if self.delay > 0 && fade_frames > 0 {
-                self.start_fade_from_zero(fade_frames);
-            }
-            return true;
-        }
-
+        let target = self.delay_frames();
         if previous.left.len() >= self.left.len() {
-            let new_delay = self.delay;
-            let old_delay = previous.delay;
-            std::mem::swap(&mut self.left, &mut previous.left);
-            std::mem::swap(&mut self.right, &mut previous.right);
-            self.mask = previous.mask;
-            self.max_delay = previous.max_delay;
-            self.write_pos = previous.write_pos;
-            previous.mask = previous.left.len().saturating_sub(1);
-            previous.max_delay = previous.mask;
-            previous.write_pos = 0;
-            if old_delay == new_delay {
-                self.prev_delay = previous.prev_delay;
-                self.fade_pos = previous.fade_pos;
-                self.fade_len = previous.fade_len;
-                self.pending_fade = previous.pending_fade;
-            } else if fade_frames == 0 {
-                self.delay = new_delay.min(self.max_delay);
-                self.prev_delay = self.delay;
-                self.fade_pos = 0;
-                self.fade_len = 0;
-                self.pending_fade = None;
-            } else {
-                self.prev_delay = old_delay.min(self.max_delay);
-                self.delay = new_delay.min(self.max_delay);
-                self.fade_pos = 0;
-                self.fade_len = fade_frames;
-                self.pending_fade = None;
-            }
+            std::mem::swap(self, previous);
+            self.set_delay_crossfaded(target, fade_frames);
+            return true;
+        }
+        if previous.left.is_empty() {
+            self.start_fade_from_zero(fade_frames);
             return true;
         }
 
@@ -211,16 +176,12 @@ impl PdcDelay {
             self.left[dst] = previous.left[src];
             self.right[dst] = previous.right[src];
         }
-        self.prev_delay = previous.delay.min(self.max_delay);
-        if self.prev_delay != self.delay && fade_frames > 0 {
-            self.fade_pos = 0;
-            self.fade_len = fade_frames;
-        } else {
-            self.prev_delay = self.delay;
-            self.fade_pos = 0;
-            self.fade_len = 0;
-        }
-        self.pending_fade = None;
+        self.delay = previous.delay;
+        self.prev_delay = previous.prev_delay;
+        self.fade_pos = previous.fade_pos;
+        self.fade_len = previous.fade_len;
+        self.history_frames = previous.history_frames;
+        self.set_delay_crossfaded(target, fade_frames);
         true
     }
 
@@ -234,6 +195,14 @@ impl PdcDelay {
         let cap = self.left.len();
         self.left[self.write_pos] = xl;
         self.right[self.write_pos] = xr;
+        // Keep playing the old tap until the new one has actual history.
+        let history = self.history_frames;
+        self.history_frames = (history + 1).min(self.max_delay);
+        if history < self.delay && self.is_crossfading() {
+            let old_pos = (self.write_pos + cap - self.prev_delay) & self.mask;
+            self.write_pos = (self.write_pos + 1) & self.mask;
+            return [self.left[old_pos], self.right[old_pos]];
+        }
         let cur_pos = (self.write_pos + cap - self.delay) & self.mask;
         let cur_l = self.left[cur_pos];
         let cur_r = self.right[cur_pos];
