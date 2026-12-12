@@ -982,6 +982,16 @@ impl V2Workbench {
             return;
         }
         match drag {
+            ActiveDrag::RangeSelect { .. } => {
+                if let Some(ids) = self.arranger_range_clip_ids() {
+                    self.vm.selected_clip_id = ids.first().copied().unwrap_or(0);
+                    actions.push(V2Action::SetRangeClipSelection(ids.clone()));
+                    self.vm.selected_clip_ids = ids;
+                    self.vm.refresh_multi_select_summary();
+                    self.delete_key_removes_track = false;
+                    self.input.set_focus(None, &mut Vec::new());
+                }
+            }
             ActiveDrag::NoteDraw {
                 clip_id,
                 start_tick,
@@ -1562,30 +1572,17 @@ impl V2Workbench {
                     };
                     let lo = anchor_tick.min(cur_tick);
                     let hi = anchor_tick.max(cur_tick);
-                    if (hi - lo) >= 1.0 {
+                    if (hi - lo) > 1.0 {
                         self.arranger_range = Some((track_id, lo, hi));
-                        let overlapping: Vec<u64> = self
-                            .vm
-                            .clips
-                            .iter()
-                            .filter(|c| {
-                                c.track_id == track_id
-                                    && c.start_tick < hi
-                                    && c.start_tick + c.length_ticks > lo
-                            })
-                            .map(|c| c.id)
-                            .collect();
-                        if !overlapping.is_empty() {
-                            self.vm.selected_clip_id = overlapping[0];
-                            self.vm.selected_clip_ids = overlapping;
-                            self.vm.refresh_multi_select_summary();
-                        }
                         let bar_ticks = self.vm.bar_ticks().max(1.0);
                         self.workspace.hover_hint = Some(format!(
                             "区间选择 › 小节 {:.2} – {:.2}",
                             lo / bar_ticks + 1.0,
                             hi / bar_ticks + 1.0
                         ));
+                    } else {
+                        self.arranger_range = None;
+                        self.workspace.hover_hint = None;
                     }
                 }
             }
@@ -1682,6 +1679,7 @@ impl V2Workbench {
                 ..
             }) => {
                 let next = (cur_val + knob_drag_delta(delta.y, fine)).clamp(0.0, 1.0);
+                let mut updated = false;
                 if let Some(dev) = self.vm.devices.iter_mut().find(|d| d.id == device_id) {
                     if let Some(p) = dev.params.iter_mut().find(|p| p.id == param_id) {
                         p.value = next;
@@ -1690,6 +1688,26 @@ impl V2Workbench {
                             "{} › {}  {} · Shift 精调 / Esc 取消",
                             dev.name, p.label, p.readout
                         ));
+                        updated = true;
+                    }
+                }
+                if !updated {
+                    for dev in &mut self.vm.devices {
+                        if let Some(cont) = dev.container.as_mut() {
+                            if let Some(layer) = cont
+                                .layers
+                                .iter_mut()
+                                .find(|l| l.gain_node_id == Some(device_id))
+                            {
+                                layer.gain_norm = next;
+                                let db = crate::snapshot::format_container_layer_gain_db(next);
+                                self.workspace.hover_hint = Some(format!(
+                                    "{} › {} 增益  {db} · Shift 精调 / Esc 取消",
+                                    dev.name, layer.name
+                                ));
+                                break;
+                            }
+                        }
                     }
                 }
                 if let Some(ActiveDrag::Knob { cur_val: cv, .. }) = &mut self.drag {

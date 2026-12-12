@@ -118,6 +118,56 @@ pub fn project_surface_def(
     }
 }
 
+/// Normalized `gain_db` value corresponding to `0.0 dB` on `purloom.gain` (`[-120, +24] dB`).
+pub const CONTAINER_UNITY_GAIN_NORM: f32 = 120.0 / 144.0;
+
+/// Formats a normalized `purloom.gain` `gain_db` parameter (`0.0..=1.0` -> `[-120, +24] dB`)
+/// for container per-layer gain readouts.
+pub fn format_container_layer_gain_db(norm: f32) -> String {
+    let db = -120.0 + norm.clamp(0.0, 1.0) * 144.0;
+    if db <= -119.5 {
+        "-∞ dB".to_owned()
+    } else if db.abs() < 0.05 {
+        "0.0 dB".to_owned()
+    } else {
+        format!("{db:+.1} dB")
+    }
+}
+
+fn instrument_voice_target(
+    suite: &purloom_core::Suite,
+) -> Option<super::types::InstrumentVoiceTarget> {
+    use purloom_core::{DeviceId, Wire};
+    let incoming = |to: Option<DeviceId>, port: &str| {
+        let mut wires = suite
+            .wires
+            .iter()
+            .filter(|w| w.to.node == to && w.to.key.as_str() == port);
+        let wire = wires.next()?;
+        wires.next().is_none().then_some(wire)
+    };
+    let source = |wire: &Wire, kind: &str, port: &str| {
+        let id = wire.from.node?;
+        let node = suite.nodes.iter().find(|n| n.id == id)?;
+        (node.enabled && node.kind.as_str() == kind && wire.from.key.as_str() == port).then_some(id)
+    };
+    let sum = source(incoming(None, "audio_out")?, "purloom.voice-sum", "out")?;
+    let amp = source(incoming(Some(sum), "in")?, "purloom.vca", "out")?;
+    let env = source(incoming(Some(amp), "gain")?, "purloom.adsr", "env")?;
+    let note = source(incoming(Some(env), "gate")?, "purloom.note", "gate")?;
+    let notes = incoming(Some(note), "events")?;
+    if notes.from.node.is_some() || notes.from.key.as_str() != "notes" {
+        return None;
+    }
+    let filter = source(incoming(Some(amp), "in")?, "purloom.lowpass", "out")?;
+    let feed = incoming(Some(filter), "in")?;
+    source(feed, "purloom.audio-math", "out")?;
+    Some(super::types::InstrumentVoiceTarget {
+        note_id: note.0,
+        feed_wire_id: feed.id.0,
+    })
+}
+
 pub fn project_suite_container(
     owner_device_id: u64,
     suite: &purloom_core::Suite,
@@ -132,6 +182,32 @@ pub fn project_suite_container(
                 && w.to.node.is_some()
         })
         .collect();
+    let mix_rack = suite
+        .exposed
+        .iter()
+        .any(|p| matches!(p.key.as_str(), "mix" | "wet_mix"));
+    let direct_fx_tail = |id: u64| {
+        let node = Some(purloom_core::DeviceId(id));
+        let mut inputs = suite
+            .wires
+            .iter()
+            .filter(|w| w.to.node == node && w.to.key.as_str() == "in");
+        let mut outputs = suite
+            .wires
+            .iter()
+            .filter(|w| w.from.node == node && w.from.key.as_str() == "out");
+        match (inputs.next(), outputs.next()) {
+            (Some(input), Some(output)) => {
+                origin_kind == "purloom.fx-layer"
+                    && inputs.next().is_none()
+                    && outputs.next().is_none()
+                    && output.to.node.is_none()
+                    && output.to.key.as_str() == "audio_out"
+                    && !(mix_rack && input.from.node.is_none())
+            }
+            _ => false,
+        }
+    };
     let is_named_container = matches!(
         origin_kind,
         "purloom.fx-layer" | "purloom.instrument-layer" | "purloom.fx-selector" | "purloom.note-fx"
@@ -148,6 +224,7 @@ pub fn project_suite_container(
             }
         }
     }
+    let mut voice_target = None;
     if distinct_entry_nodes.len() == 1 {
         let first_id = distinct_entry_nodes[0];
         let is_note_splitter = suite
@@ -166,6 +243,10 @@ pub fn project_suite_container(
                 }
             }
             if !fanout.is_empty() {
+                if origin_kind == "purloom.instrument-layer" {
+                    voice_target = instrument_voice_target(suite)
+                        .filter(|target| target.note_id == first_id.0);
+                }
                 distinct_entry_nodes = fanout;
             }
         }
@@ -199,7 +280,7 @@ pub fn project_suite_container(
 
     let mut layers = Vec::new();
     for (idx, &start_id) in distinct_entry_nodes.iter().enumerate() {
-        let mut cells = Vec::new();
+        let mut chain_nodes: Vec<&purloom_core::Device> = Vec::new();
         let mut cur = Some(start_id);
         let mut visited = std::collections::BTreeSet::new();
         while let Some(nid) = cur {
@@ -209,8 +290,70 @@ pub fn project_suite_container(
             let Some(node) = suite.nodes.iter().find(|n| n.id == nid) else {
                 break;
             };
+            chain_nodes.push(node);
+            cur = suite
+                .wires
+                .iter()
+                .find(|w| {
+                    w.from.node == Some(nid)
+                        && matches!(w.from.key.as_str(), "out" | "notes" | "audio_out")
+                        && w.to.node.is_some()
+                })
+                .and_then(|w| w.to.node);
+        }
+
+        // If a layer ends with a leaf `purloom.gain` node, that node owns the per-layer
+        // output level knob (`0 dB` = `CONTAINER_UNITY_GAIN_NORM` by default). For legacy
+        // nested-suite layers (`fx-layer-1.json`), inspect the inner suite's tail `purloom.gain`.
+        let mut gain_node_id: Option<u64> = None;
+        let mut gain_norm: f32 = CONTAINER_UNITY_GAIN_NORM;
+        let mut cell_nodes: &[&purloom_core::Device] = &chain_nodes;
+        if let Some(&tail) = chain_nodes.last() {
+            if tail.inner.is_none() && tail.kind.as_str() == "purloom.gain" {
+                gain_node_id = Some(tail.id.0);
+                gain_norm = tail
+                    .params
+                    .iter()
+                    .find(|(k, _)| k.as_str() == "gain_db")
+                    .map_or(CONTAINER_UNITY_GAIN_NORM, |(_, &v)| {
+                        (v as f32).clamp(0.0, 1.0)
+                    });
+                cell_nodes = &chain_nodes[..chain_nodes.len() - 1];
+            } else if let Some(inner_suite) = tail.inner.as_deref() {
+                if let Some(inner_gain) = inner_suite
+                    .nodes
+                    .iter()
+                    .rev()
+                    .find(|n| n.inner.is_none() && n.kind.as_str() == "purloom.gain")
+                {
+                    gain_node_id = Some(inner_gain.id.0);
+                    gain_norm = inner_gain
+                        .params
+                        .iter()
+                        .find(|(k, _)| k.as_str() == "gain_db")
+                        .map_or(CONTAINER_UNITY_GAIN_NORM, |(_, &v)| {
+                            (v as f32).clamp(0.0, 1.0)
+                        });
+                }
+            }
+        }
+
+        let mut cells = Vec::with_capacity(cell_nodes.len());
+        for &node in cell_nodes {
             let kind_str = node.kind.as_str();
-            let domain_badge = if kind_str.contains("synth")
+            let is_gain = node.inner.is_none() && kind_str == "purloom.gain";
+            let is_passthrough_slot = is_gain
+                && node.def == 0
+                && node
+                    .params
+                    .iter()
+                    .find(|(key, _)| key.as_str() == "gain_db")
+                    .is_none_or(|(_, norm)| {
+                        (*norm as f32 - CONTAINER_UNITY_GAIN_NORM).abs() < 1e-6
+                    });
+            let domain_badge = if is_passthrough_slot {
+                "PASS"
+            } else if kind_str.contains("synth")
                 || kind_str.contains("osc")
                 || kind_str.contains("drum")
             {
@@ -223,41 +366,124 @@ pub fn project_suite_container(
             } else {
                 "FX"
             };
-            let primary_readout = node
-                .params
-                .iter()
-                .next()
-                .map(|(k, v)| {
-                    format!(
-                        "{} {:.0}%",
-                        short_kind_name(k.as_str()),
-                        v.clamp(0.0, 1.0) * 100.0
+            let (label, primary_readout) =
+                if kind_str == "purloom.osc" && origin_kind == "purloom.instrument-layer" {
+                    let wave = node
+                        .params
+                        .iter()
+                        .find(|(k, _)| k.as_str() == "wave")
+                        .map_or(0, |(_, v)| (v.clamp(0.0, 1.0) * 3.0).round() as u8);
+                    let label = match wave {
+                        1 => "锯齿波",
+                        2 => "方波",
+                        3 => "三角波",
+                        _ => "正弦波",
+                    };
+                    (label.to_owned(), "OSC".to_owned())
+                } else if is_gain {
+                    let norm = node
+                        .params
+                        .iter()
+                        .find(|(k, _)| k.as_str() == "gain_db")
+                        .map_or(CONTAINER_UNITY_GAIN_NORM, |(_, &v)| {
+                            (v as f32).clamp(0.0, 1.0)
+                        });
+                    (
+                        if is_passthrough_slot {
+                            "空直通槽"
+                        } else {
+                            "增益"
+                        }
+                        .to_owned(),
+                        format_container_layer_gain_db(norm),
                     )
+                } else {
+                    let readout = node
+                        .params
+                        .iter()
+                        .next()
+                        .map(|(k, v)| {
+                            format!(
+                                "{} {:.0}%",
+                                short_kind_name(k.as_str()),
+                                v.clamp(0.0, 1.0) * 100.0
+                            )
+                        })
+                        .unwrap_or_else(|| "Active".to_owned());
+                    let name = if kind_str == "purloom.lowpass" {
+                        "单声道低通".to_owned()
+                    } else if kind_str == "purloom.peq" {
+                        "Peak EQ".to_owned()
+                    } else {
+                        short_kind_name(kind_str)
+                    };
+                    (name, readout)
+                };
+            let editable: &[(&str, &str)] = match (origin_kind, kind_str, node.inner.is_none()) {
+                ("purloom.fx-layer", "purloom.lowpass", true) => {
+                    &[("cutoff", "截止频率 Hz…"), ("q", "共振 Q…")]
+                }
+                ("purloom.fx-layer", "purloom.peq", true) => &[
+                    ("freq", "中心频率 Hz…"),
+                    ("gain_db", "增益 dB…"),
+                    ("q", "带宽 Q…"),
+                ],
+                _ => &[],
+            };
+            let controls = editable
+                .iter()
+                .filter_map(|&(key, label)| {
+                    let binding = if let Some(exp) = suite
+                        .exposed
+                        .iter()
+                        .find(|e| e.node == node.id && e.target.as_str() == key)
+                    {
+                        exp.key.as_str().to_owned()
+                    } else {
+                        let qualified = format!("{}.{}", node.id.0, key);
+                        if suite.exposed.iter().any(|e| e.key.as_str() == qualified) {
+                            return None;
+                        }
+                        qualified
+                    };
+                    Some(super::types::LayerControlVm {
+                        key,
+                        label,
+                        binding,
+                    })
                 })
-                .unwrap_or_else(|| "Active".to_owned());
+                .collect();
             cells.push(ContainerCellVm {
                 node_id: node.id.0,
                 kind: kind_str.to_owned(),
-                label: short_kind_name(kind_str),
+                label,
                 enabled: node.enabled,
                 domain_badge,
                 primary_readout,
+                controls,
             });
-            cur = suite
-                .wires
-                .iter()
-                .find(|w| {
-                    w.from.node == Some(nid)
-                        && matches!(w.from.key.as_str(), "out" | "notes")
-                        && w.to.node.is_some()
-                })
-                .and_then(|w| w.to.node);
         }
-        if !cells.is_empty() {
+        if !cells.is_empty() || gain_node_id.is_some() {
             layers.push(ContainerLayerVm {
                 index: idx,
                 name: format!("L{}", idx + 1),
                 cells,
+                gain_node_id,
+                gain_norm,
+                effect_target: gain_node_id.filter(|&id| {
+                    direct_fx_tail(id)
+                        && cell_nodes.iter().all(|n| {
+                            incoming_audio_count.get(&n.id.0) == Some(&1)
+                                && suite
+                                    .wires
+                                    .iter()
+                                    .filter(|w| {
+                                        w.from.node == Some(n.id) && w.from.key.as_str() == "out"
+                                    })
+                                    .count()
+                                    == 1
+                        })
+                }),
             });
         }
     }
@@ -274,6 +500,7 @@ pub fn project_suite_container(
                 enabled: node.enabled,
                 domain_badge: "FX",
                 primary_readout: "Active".to_owned(),
+                controls: Vec::new(),
             })
             .collect();
         if !fallback_cells.is_empty() {
@@ -281,11 +508,57 @@ pub fn project_suite_container(
                 index: 0,
                 name: "L1".to_owned(),
                 cells: fallback_cells,
+                gain_node_id: None,
+                gain_norm: CONTAINER_UNITY_GAIN_NORM,
+                effect_target: None,
             });
         }
     }
     if layers.is_empty() {
         return None;
+    }
+
+    if origin_kind == "purloom.fx-layer" && layers.len() > 1 {
+        let output_order: std::collections::BTreeMap<_, _> = suite
+            .wires
+            .iter()
+            .filter(|w| w.to.node.is_none() && w.to.key.as_str() == "audio_out")
+            .enumerate()
+            .filter_map(|(index, w)| Some((w.from.node?.0, index)))
+            .collect();
+        let output_index = |l: &ContainerLayerVm| {
+            l.gain_node_id
+                .and_then(|id| output_order.get(&id).copied())
+                .or_else(|| output_order.get(&l.cells.last()?.node_id).copied())
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut shared = std::collections::BTreeSet::new();
+        for layer in &layers {
+            for node in layer
+                .cells
+                .iter()
+                .map(|c| c.node_id)
+                .chain(layer.gain_node_id)
+            {
+                if !seen.insert(node) {
+                    shared.insert(node);
+                }
+            }
+        }
+        if shared.is_empty() && layers.iter().all(|l| output_index(l).is_some()) {
+            layers.sort_by_key(output_index);
+            for (index, layer) in layers.iter_mut().enumerate() {
+                layer.index = index;
+                layer.name = format!("L{}", index + 1);
+            }
+        } else {
+            for layer in &mut layers {
+                layer.effect_target = None;
+                if layer.gain_node_id.is_some_and(|id| shared.contains(&id)) {
+                    layer.gain_node_id = None;
+                }
+            }
+        }
     }
 
     let mode_label = match origin_kind {
@@ -298,6 +571,7 @@ pub fn project_suite_container(
         owner_device_id,
         mode_label,
         is_instrument,
+        voice_target,
         layers,
         selected_node_id: None,
     })

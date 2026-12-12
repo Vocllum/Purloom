@@ -640,6 +640,98 @@ pub(crate) fn resolve_context_hint(
             "单击 打开 Actions 菜单，用图钉选择快捷栏上显示的操作",
         ));
     }
+    if id == device_dock::ID_DOCK_LANES_TOGGLE {
+        return Some(
+            ContextHint::new("设备栏", "展开并行").modifiers("单击 展开或收起设备栏的第二条通路"),
+        );
+    }
+    for dev in &vm.devices {
+        if let Some(cont) = &dev.container {
+            if id == device_dock::ID_CONTAINER_ADD_LAYER_BASE.child(dev.id) {
+                let hint = if cont.is_instrument {
+                    "选择波形，新声部共用滤波器和包络"
+                } else {
+                    "单击 添加 0 dB 直通层，信号会与现有层相加"
+                };
+                return Some(ContextHint::new(dev.name.clone(), "添加并行层").modifiers(hint));
+            }
+            if id == device_dock::ID_CONTAINER_PREV_LAYERS_BASE.child(dev.id)
+                || id == device_dock::ID_CONTAINER_NEXT_LAYERS_BASE.child(dev.id)
+            {
+                return Some(
+                    ContextHint::new(dev.name.clone(), "翻看并行层")
+                        .value(format!("共 {} 层", cont.layers.len())),
+                );
+            }
+            for (li, layer) in cont.layers.iter().enumerate() {
+                let key = (dev.id << 8) | li as u64;
+                if id == device_dock::ID_CONTAINER_ADD_STAGE_BASE.child(key) {
+                    let hint = if layer.effect_target.is_some() {
+                        "单击 添加空直通槽 · 右键 选择效果"
+                    } else {
+                        "单击 在层末尾添加空直通槽"
+                    };
+                    return Some(
+                        ContextHint::new(dev.name.clone(), format!("{} 串行槽", layer.name))
+                            .modifiers(hint),
+                    );
+                }
+                if layer.effect_target.is_some_and(|gid| {
+                    id == device_dock::ID_CONTAINER_LAYER_FX_BASE.child((dev.id << 24) ^ gid)
+                }) {
+                    return Some(
+                        ContextHint::new(dev.name.clone(), format!("{} 追加效果", layer.name))
+                            .modifiers("选择低通或均衡，在本层增益之前串联"),
+                    );
+                }
+                for cell in &layer.cells {
+                    if id
+                        == device_dock::ID_CONTAINER_CELL_BASE.child((dev.id << 24) ^ cell.node_id)
+                    {
+                        let status = if cell.enabled {
+                            "单击 旁通"
+                        } else {
+                            "已旁通 · 单击 启用"
+                        };
+                        let hint = if layer.effect_target.is_some() {
+                            format!("{status} · 右键或 Enter 管理")
+                        } else {
+                            status.to_owned()
+                        };
+                        return Some(
+                            ContextHint::new(
+                                dev.name.clone(),
+                                format!("{} · {}", layer.name, cell.label),
+                            )
+                            .value(cell.readout(dev, |_| true))
+                            .modifiers(hint),
+                        );
+                    }
+                }
+                if id == device_dock::ID_CONTAINER_PREV_STAGES_BASE.child(key)
+                    || id == device_dock::ID_CONTAINER_NEXT_STAGES_BASE.child(key)
+                {
+                    return Some(
+                        ContextHint::new(dev.name.clone(), format!("{} 串行槽", layer.name))
+                            .value(format!("共 {} 格", layer.cells.len())),
+                    );
+                }
+                if let Some(gid) = layer.gain_node_id {
+                    if id == device_dock::ID_CONTAINER_LAYER_GAIN_BASE.child((dev.id << 24) ^ gid) {
+                        return Some(
+                            ContextHint::new(dev.name.clone(), format!("{} 增益", layer.name))
+                                .value(crate::snapshot::format_container_layer_gain_db(
+                                    layer.gain_norm,
+                                ))
+                                .modifiers(
+                                    "上下拖拽 · Shift 精调 · Ctrl/Cmd 单击输入 dB · 双击复位",
+                                ),
+                        );
+                    }
+                }
+            }
+        }
+    }
     if id == arranger::ID_FOLLOW {
         return Some(
             ContextHint::new("Arranger", "跟随播放头")
@@ -925,6 +1017,12 @@ pub(crate) fn resolve_context_hint(
                         "精选面板"
                     })
                     .modifiers("Click Toggle All Params"),
+            );
+        }
+        if id == device_dock::ID_DEV_WRAP_CONTAINER_BASE.child(dev.id) {
+            return Some(
+                ContextHint::new(dev.name.clone(), "封装为 FX Layer")
+                    .modifiers("保留原声 · 调高 L2 音量可混入干声"),
             );
         }
         if id == device_dock::ID_DEV_GRAPH_TOGGLE_BASE.child(dev.id) {
@@ -1542,7 +1640,7 @@ pub(crate) fn resolve_context_hint(
 }
 
 impl V2Workbench {
-    pub(super) fn handle_hover_enter(&mut self, id: WidgetId) {
+    pub(crate) fn handle_hover_enter(&mut self, id: WidgetId) {
         if !self.drag_active {
             self.workspace.hover_hint = self.hover_hint_for_widget(id);
         }
@@ -1555,7 +1653,26 @@ impl V2Workbench {
     }
 
     fn hover_hint_for_widget(&self, id: WidgetId) -> Option<String> {
+        if id == footer::ID_TOGGLE_LEFT && self.launcher_in_left_slot {
+            return Some("左侧检查器 › 单击切回检查器并收起启动台".to_owned());
+        }
         let clip_rect = self.hits.get(id).map(|r| r.rect);
+        if id == selection_bar::ID_SELBAR_MORE {
+            let n = self.selbar_folded_items.len();
+            return Some(
+                ContextHint::new("编排快捷栏", format!("更多操作 · {n} 项"))
+                    .modifiers("单击 展开被收起的操作")
+                    .format_display(),
+            );
+        }
+        if self.popover == crate::shell::ActivePopover::SelectionBarMore {
+            for (idx, item) in self.selbar_folded_items.iter().enumerate() {
+                if id == crate::shell::ID_MENU_ITEM_BASE.child(idx as u64) {
+                    return resolve_context_hint(&self.vm, item.id, self.input.pointer, clip_rect)
+                        .map(|hint| hint.format_display());
+                }
+            }
+        }
         resolve_context_hint(&self.vm, id, self.input.pointer, clip_rect)
             .map(|hint| hint.format_display())
     }

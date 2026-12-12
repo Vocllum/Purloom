@@ -263,24 +263,17 @@ impl V2Workbench {
                 ViewMode::Comp
             };
             self.switch_mode(target, actions);
-        } else if id == device_dock::ID_TAB_DEVICES {
-            self.workspace
-                .update(WorkspaceMsg::SetBottomTab(BottomTab::Devices));
+        } else if let Some(tab) = device_dock::dock_tab(id) {
+            self.workspace.update(WorkspaceMsg::SetBottomTab(tab));
         } else if id == device_dock::ID_DOCK_LANES_TOGGLE {
-            self.workspace.bottom_open = true;
-            self.workspace.bottom_tab = BottomTab::Devices;
-            let next_h = if self.workspace.bottom_height >= 352.0 {
-                264.0
-            } else {
-                412.0
-            };
-            self.workspace.update(WorkspaceMsg::ResizeBottom(next_h));
+            self.workspace.update(WorkspaceMsg::ToggleBottomLanesExpand);
         } else if id == device_dock::ID_DOCK_ADD_PARALLEL_LANE {
             let tid = self.vm.selected_track_id;
             if let Some(cont_dev) = self.vm.devices.iter().find(|d| d.container.is_some()) {
+                // D42: append an empty pass-through parallel layer at unity gain.
                 actions.push(V2Action::AddContainerParallelLayer {
                     owner_id: cont_dev.id,
-                    module_kind: "purloom.chorus".to_owned(),
+                    module_kind: String::new(),
                 });
             } else if let Some(target_dev) = self
                 .vm
@@ -298,12 +291,6 @@ impl V2Workbench {
                     kind: "purloom.fx-layer".to_owned(),
                 });
             }
-        } else if id == device_dock::ID_TAB_CLIP {
-            self.workspace
-                .update(WorkspaceMsg::SetBottomTab(BottomTab::Clip));
-        } else if id == device_dock::ID_TAB_MIXER {
-            self.workspace
-                .update(WorkspaceMsg::SetBottomTab(BottomTab::Mixer));
         } else if id == device_dock::ID_MIX_TOGGLE_IO {
             self.vm.mixer_show_io = !self.vm.mixer_show_io;
         } else if id == device_dock::ID_MIX_TOGGLE_SENDS {
@@ -410,6 +397,20 @@ impl V2Workbench {
         true
     }
 
+    pub(crate) fn show_inspected_device(&mut self, did: u64, actions: &mut Vec<V2Action>) {
+        if !self.workspace.bottom_open || self.workspace.bottom_tab != BottomTab::Devices {
+            self.workspace
+                .update(WorkspaceMsg::SetBottomTab(BottomTab::Devices));
+        }
+        if self.vm.open_device_graph_id.take().is_some() {
+            self.graph_interaction = Default::default();
+            actions.push(V2Action::SetDeviceGraphView(None));
+        }
+        self.vm.selected_device_id = did;
+        self.reveal_selected_device();
+        actions.push(V2Action::SelectDevice(did));
+    }
+
     pub(super) fn handle_device_click(
         &mut self,
         id: WidgetId,
@@ -417,6 +418,17 @@ impl V2Workbench {
         dock_l: &Option<DockLayout>,
         actions: &mut Vec<V2Action>,
     ) {
+        if click_count < 2 && !self.input.mods.shift {
+            if let Some(device) = self
+                .vm
+                .devices
+                .iter()
+                .find(|d| id == inspector::ID_DEVICE_ROW_BASE.child(d.id))
+            {
+                self.show_inspected_device(device.id, actions);
+                return;
+            }
+        }
         for dev in &mut self.vm.devices {
             let did = dev.id;
             if id == device_dock::ID_DEV_CARD_BASE.child(did)

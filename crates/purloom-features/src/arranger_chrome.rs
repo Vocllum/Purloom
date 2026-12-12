@@ -9,7 +9,7 @@ use purloom_widgets::{
 use crate::arranger::{
     ArrangerLayout, ID_ADD_TRACK, ID_DEL_TRACK, ID_FOLLOW, ID_GRID_CYCLE, ID_LAUNCHER_TOGGLE,
     ID_SNAP_TOGGLE, ID_TOOL_DRAW, ID_TOOL_PTR, ID_TOOL_RANGE, ID_TOOL_SLICE, ID_ZOOM_IN,
-    ID_ZOOM_OUT, RULER_H, TRACK_HEADER_W,
+    ID_ZOOM_OUT, RULER_H, TOOLBAR_COMPACT_W, TRACK_HEADER_W,
 };
 use crate::snapshot::{EditTool, StudioViewModel};
 
@@ -65,8 +65,8 @@ pub(crate) fn paint_toolbar(
         );
     }
 
-    let compact = tb.width < 760.0;
-    let sx = layout.tool_rects[3].right() + if compact { 6.0 } else { 10.0 };
+    let compact = tb.width < TOOLBAR_COMPACT_W;
+    let sx = layout.tool_rects[3].right() + if compact { 4.0 } else { 10.0 };
     let snap_lbl = if vm.arr_snap_enabled {
         vm.snap_label.as_str()
     } else {
@@ -118,10 +118,11 @@ pub(crate) fn paint_toolbar(
         pill_ideal_width(ctx.text, Some("跟随"), true, layout.follow_btn.height) + 2.0;
     let follow_text_ideal =
         pill_ideal_width(ctx.text, Some("跟随"), false, layout.follow_btn.height);
-    let follow_icon = (layout.follow_btn.width >= follow_icon_ideal).then_some(Icon::Follow);
     let follow_lbl = (layout.follow_btn.width + 0.5 >= follow_text_ideal
         || layout.follow_btn.width >= 34.0)
         .then_some("跟随");
+    let follow_icon = (layout.follow_btn.width >= follow_icon_ideal || follow_lbl.is_none())
+        .then_some(Icon::Follow);
     draw_pill_button(
         ctx,
         layout.follow_btn,
@@ -138,16 +139,18 @@ pub(crate) fn paint_toolbar(
         PillVariant::Ghost,
         WidgetState::from_input(ID_ZOOM_OUT, input),
     );
-    let z = format!("{} 小节", vm.visible_bars);
     let zoom_lbl_w = (layout.zoom_in.x - layout.zoom_out.right()).max(0.0);
-    ctx.text.draw_label(
-        &z,
-        &type_scale::MONO_10_5,
-        Rect::new(layout.zoom_out.right(), tb.y, zoom_lbl_w, tb.height),
-        TextAlign::Center,
-        pal.sub,
-        ctx.cmds,
-    );
+    if zoom_lbl_w >= 28.0 {
+        let z = format!("{} 小节", vm.visible_bars);
+        ctx.text.draw_label(
+            &z,
+            &type_scale::MONO_10_5,
+            Rect::new(layout.zoom_out.right(), tb.y, zoom_lbl_w, tb.height),
+            TextAlign::Center,
+            pal.sub,
+            ctx.cmds,
+        );
+    }
     draw_pill_button(
         ctx,
         layout.zoom_in,
@@ -156,6 +159,19 @@ pub(crate) fn paint_toolbar(
         PillVariant::Ghost,
         WidgetState::from_input(ID_ZOOM_IN, input),
     );
+}
+
+/// Smallest power-of-two bar label step (`1, 2, 4, 8, ...`) ensuring adjacent bar numbers
+/// have at least `max_label_w + 4.0` px of horizontal pitch.
+pub(crate) fn ruler_bar_label_step(px_per_bar: f32, max_label_w: f32) -> i32 {
+    let min_pitch = max_label_w + 4.0;
+    let mut step = 1_i32;
+    if px_per_bar > 0.0 {
+        while px_per_bar * (step as f32) < min_pitch && step < 1024 {
+            step *= 2;
+        }
+    }
+    step
 }
 
 pub(crate) fn paint_ruler_and_sections(
@@ -217,6 +233,13 @@ pub(crate) fn paint_ruler_and_sections(
 
     let bar = vm.bar_ticks();
     let start_bar = (layout.viewport.origin_tick / bar).floor() as i32;
+    let end_bar = start_bar + vm.visible_bars as i32 + 2;
+    let px_per_bar = (layout.viewport.px_per_tick * bar) as f32;
+    let max_bar_num = end_bar.max(1);
+    let max_lbl = format!("{max_bar_num}");
+    let (max_label_w, _) = ctx.text.measure(&max_lbl, &type_scale::MONO_10_5);
+    let bar_step = ruler_bar_label_step(px_per_bar, max_label_w);
+
     let px = layout.viewport.tick_to_x(vm.playhead_tick);
     let playhead_pill = (px >= r.x && px <= r.right()).then(|| {
         let beats = (vm.playhead_tick / vm.beat_ticks()).max(0.0);
@@ -231,8 +254,11 @@ pub(crate) fn paint_ruler_and_sections(
         let pill_x =
             (px - pill_w * 0.5).clamp(r.x + 2.0, (r.right() - pill_w - 2.0).max(r.x + 2.0));
         let mut pill = Rect::new(pill_x, r.y + 23.0, pill_w, 16.0);
-        // Avoid overlapping bar labels (especially bar "1" at tick 0) on the lower ruler row.
-        let overlaps_bar_label = (start_bar..(start_bar + vm.visible_bars as i32 + 2)).any(|b| {
+        // Avoid overlapping drawn bar labels on the lower ruler row (thinned-out bars are ignored).
+        let overlaps_bar_label = (start_bar..end_bar).any(|b| {
+            if b.rem_euclid(bar_step) != 0 {
+                return false;
+            }
             let bx = layout.viewport.tick_to_x(f64::from(b) * bar);
             if bx < r.x - 4.0 || bx > r.right() {
                 return false;
@@ -311,7 +337,7 @@ pub(crate) fn paint_ruler_and_sections(
         }
     }
 
-    for b in start_bar..(start_bar + vm.visible_bars as i32 + 2) {
+    for b in start_bar..end_bar {
         let bx = layout.viewport.tick_to_x(f64::from(b) * bar);
         if bx < r.x - 4.0 || bx > r.right() {
             continue;
@@ -323,6 +349,9 @@ pub(crate) fn paint_ruler_and_sections(
             width: 1.0,
             color: if major { pal.line_strong } else { pal.line },
         });
+        if b.rem_euclid(bar_step) != 0 {
+            continue;
+        }
         let lbl = format!("{}", b + 1);
         let lbl_x = bx + 4.0;
         let avail_w = r.right() - lbl_x - 2.0;

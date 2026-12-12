@@ -103,6 +103,19 @@ impl V2Workbench {
             }
         }
 
+        if matches!(key, Key::Enter | Key::Delete) {
+            if let Some(device) = self
+                .vm
+                .devices
+                .iter()
+                .find(|d| focus == Some(inspector::ID_DEVICE_ROW_BASE.child(d.id)))
+            {
+                if key == Key::Enter && mods == Modifiers::default() {
+                    self.show_inspected_device(device.id, actions);
+                }
+                return;
+            }
+        }
         if focus == Some(sidebar::ID_SEARCH) && !mods.ctrl && !mods.alt && !mods.meta {
             match key {
                 Key::Delete | Key::Char('\u{8}') => {
@@ -167,6 +180,10 @@ impl V2Workbench {
                 if self.vm.view_mode == ViewMode::Edit && self.delete_selected_notes(actions) {
                     return;
                 }
+                if self.arranger_range_clip_ids().is_some() {
+                    actions.push(V2Action::DeleteSelectedClip);
+                    return;
+                }
                 let track_focused = focus.is_some_and(|fid| {
                     self.vm.tracks.iter().any(|t| {
                         fid == arranger::ID_TRACK_BASE.child(t.id)
@@ -182,12 +199,10 @@ impl V2Workbench {
                 }
             }
             Key::Enter => {
-                if let Some(item) = self
-                    .vm
-                    .browser_items
-                    .iter()
-                    .find(|i| focus == Some(sidebar::ID_ITEM_BASE.child(i.id)) || i.selected)
-                {
+                if let Some(item) = self.vm.browser_items.iter().find(|i| {
+                    let id = sidebar::ID_ITEM_BASE.child(i.id);
+                    focus == Some(id) && self.hits.get(id).is_some()
+                }) {
                     actions.push(V2Action::TriggerBrowserItem(item.id));
                 }
             }
@@ -297,7 +312,9 @@ impl V2Workbench {
                 (self.vm.browser_scroll_y - delta.y * 32.0).clamp(0.0, max_y);
             return;
         }
-        self.handle_param_wheel(id, delta.y, mods.shift, actions);
+        if delta.y.abs() >= delta.x.abs() && delta.y != 0.0 {
+            self.handle_param_wheel(id, delta.y, mods.shift, actions);
+        }
     }
 
     fn handle_param_wheel(
@@ -308,6 +325,35 @@ impl V2Workbench {
         actions: &mut Vec<V2Action>,
     ) {
         for dev in &mut self.vm.devices {
+            if let Some(cont) = dev.container.as_mut() {
+                for layer in &mut cont.layers {
+                    if let Some(gid) = layer.gain_node_id {
+                        if id
+                            == device_dock::ID_CONTAINER_LAYER_GAIN_BASE.child((dev.id << 24) ^ gid)
+                        {
+                            // The host converts one wheel notch to 24 px; a layer spans 144 dB.
+                            let db_per_notch = if fine { 0.1 } else { 1.0 };
+                            let next = (layer.gain_norm + wheel_y / 24.0 * db_per_notch / 144.0)
+                                .clamp(0.0, 1.0);
+                            if next == layer.gain_norm {
+                                return;
+                            }
+                            layer.gain_norm = next;
+                            actions.push(V2Action::SetDeviceParam {
+                                device_id: gid,
+                                param_id: 0,
+                                param_key: "gain_db".to_owned(),
+                                value: next,
+                                phase: ControlPhase::End,
+                            });
+                            if self.input.hovered() == Some(id) {
+                                self.handle_hover_enter(id);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
             if id == device_dock::ID_EQ_CURVE_BASE.child(dev.id)
                 || (0..16_u64).any(|b| id == device_dock::ID_EQ_NODE_BASE.child(dev.id * 16 + b))
             {

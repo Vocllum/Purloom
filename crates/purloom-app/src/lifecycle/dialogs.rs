@@ -43,6 +43,9 @@ impl FileDialogs for ScriptedDialogs {
 }
 
 pub trait V2FileDialogs: Send {
+    fn scripted_unsaved_choice(&self) -> Option<super::Choice> {
+        None
+    }
     fn pick_new_project_folder(&mut self) -> Option<PathBuf>;
     fn pick_open_project_folder(&mut self) -> Option<PathBuf>;
     fn pick_save_as_folder(&mut self) -> Option<PathBuf>;
@@ -106,6 +109,9 @@ impl QueuedV2Dialogs {
 }
 
 impl V2FileDialogs for QueuedV2Dialogs {
+    fn scripted_unsaved_choice(&self) -> Option<super::Choice> {
+        Some(super::Choice::Discard)
+    }
     fn pick_new_project_folder(&mut self) -> Option<PathBuf> {
         self.new_folders.pop_front().flatten()
     }
@@ -229,95 +235,300 @@ mod win_picker {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_picker {
+    use super::PathBuf;
+    use std::os::unix::ffi::OsStringExt;
+
+    // GTK owns its event loop in a short-lived helper, never in the audio or winit thread.
+    // File names are returned as NUL-delimited OS bytes (newlines are valid in Linux paths).
+    const CHOOSE: &str = r#"import os, sys, gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import GLib, Gtk, Gdk, Gio
+Gtk.init()
+if not Gdk.Display.get_default():
+    sys.exit(2)
+title, mode, *extensions = sys.argv[1:]
+action = {"folder": Gtk.FileChooserAction.SELECT_FOLDER,
+          "open": Gtk.FileChooserAction.OPEN,
+          "many": Gtk.FileChooserAction.OPEN,
+          "save": Gtk.FileChooserAction.SAVE}[mode]
+accept = {"folder": "选择", "save": "导出"}.get(mode, "导入")
+dialog = Gtk.FileChooserNative.new(title, None, action, accept, "取消")
+dialog.set_current_folder(Gio.File.new_for_path(GLib.get_home_dir()))
+if mode in ("folder", "save"):
+    dialog.set_create_folders(True)
+if mode == "many":
+    dialog.set_select_multiple(True)
+if extensions:
+    allowed = Gtk.FileFilter()
+    allowed.set_name(" / ".join("*." + ext for ext in extensions))
+    for ext in extensions:
+        allowed.add_suffix(ext)
+    dialog.add_filter(allowed)
+    dialog.set_filter(allowed)
+if mode == "save":
+    ext = extensions[0]
+    dialog.set_current_name({"wav":"混音", "mid":"演奏", "dawproject":"编曲"}[ext] + "." + ext)
+loop = GLib.MainLoop()
+chosen = []
+def response(dialog, result):
+    global chosen
+    try:
+        if result != Gtk.ResponseType.ACCEPT:
+            return
+        chosen = None
+        if mode == "many":
+            model = dialog.get_files()
+            files = [model.get_item(i) for i in range(model.get_n_items())]
+        else:
+            files = [dialog.get_file()]
+        paths = [item.get_path() if item else None for item in files]
+        if paths and all(paths):
+            chosen = [os.fsencode(path) for path in paths]
+    finally:
+        loop.quit()
+dialog.connect("response", response)
+dialog.show()
+loop.run()
+dialog.destroy()
+if chosen is None:
+    sys.exit(3)
+sys.stdout.buffer.write(b"\0".join(chosen))"#;
+
+    pub(super) fn choose(
+        title: &str,
+        mode: &str,
+        extensions: &[&str],
+    ) -> Result<Vec<PathBuf>, String> {
+        let output = std::process::Command::new("/usr/bin/python3")
+            .args(["-I", "-c", CHOOSE, title, mode])
+            .args(extensions)
+            .output()
+            .map_err(|e| format!("无法启动系统文件选择器：{e}"))?;
+        if output.status.code() == Some(3) {
+            return Err("请选择本地文件或文件夹".into());
+        }
+        if !output.status.success() {
+            return Err("无法打开文件选择器，请检查桌面会话和 GTK 4 的 Python 绑定".into());
+        }
+        if output.stdout.is_empty() {
+            return Ok(Vec::new());
+        }
+        let files: Vec<_> = output
+            .stdout
+            .split(|byte| *byte == 0)
+            .map(|path| PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())))
+            .collect();
+        if (mode != "many" && files.len() != 1)
+            || files.iter().any(|path| {
+                !path.is_absolute()
+                    || match mode {
+                        "folder" => !path.is_dir(),
+                        "save" => !path.parent().is_some_and(|dir| dir.is_dir()),
+                        _ => !path.is_file(),
+                    }
+            })
+        {
+            return Err("请选择有效的本地路径".into());
+        }
+        Ok(files)
+    }
+
+    pub(super) fn one(
+        title: &str,
+        mode: &str,
+        extensions: &[&str],
+    ) -> Result<Option<PathBuf>, String> {
+        choose(title, mode, extensions).map(|mut paths| paths.pop())
+    }
+}
+
+impl NativeV2Dialogs {
+    fn project_folder(title: &str) -> Result<Option<PathBuf>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            Ok(win_picker::pick_folder(title))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_picker::one(title, "folder", &[])
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Err(format!("此系统暂不支持：{title}"))
+        }
+    }
+
+    pub(crate) fn new_project_folder() -> Result<Option<PathBuf>, String> {
+        Self::project_folder("选择新建工程的空文件夹")
+    }
+
+    pub(crate) fn open_project_folder() -> Result<Option<PathBuf>, String> {
+        Self::project_folder("选择要打开的 Purloom Studio 工程文件夹")
+    }
+
+    pub(crate) fn save_as_folder() -> Result<Option<PathBuf>, String> {
+        Self::project_folder("选择另存为工程文件夹")
+    }
+
+    pub(crate) fn import_audio_files() -> Result<Vec<PathBuf>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            Ok(win_picker::pick_open_files(
+                "导入音频文件",
+                "WAV Audio (*.wav)|*.wav|All Files (*.*)|*.*",
+                true,
+            ))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_picker::choose("导入音频文件", "many", &["wav"])
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Err("此系统暂不支持导入音频文件".into())
+        }
+    }
+
+    pub(crate) fn import_midi_file() -> Result<Option<PathBuf>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            Ok(win_picker::pick_open_files(
+                "导入 MIDI / UMP 文件",
+                "MIDI Files (*.mid;*.midi;*.ump)|*.mid;*.midi;*.ump|All Files (*.*)|*.*",
+                false,
+            )
+            .into_iter()
+            .next())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_picker::one("导入 MIDI / UMP 文件", "open", &["mid", "midi", "ump"])
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Err("此系统暂不支持导入 MIDI / UMP 文件".into())
+        }
+    }
+
+    pub(crate) fn import_dawproject_file() -> Result<Option<PathBuf>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            Ok(win_picker::pick_open_files(
+                "导入 DAWproject 文件",
+                "DAWproject (*.dawproject)|*.dawproject|All Files (*.*)|*.*",
+                false,
+            )
+            .into_iter()
+            .next())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_picker::one("导入 DAWproject 文件", "open", &["dawproject"])
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Err("此系统暂不支持导入 DAWproject 文件".into())
+        }
+    }
+
+    pub(crate) fn export_wav_path() -> Result<Option<PathBuf>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            Ok(win_picker::pick_save_file(
+                "导出 WAV 音频",
+                "WAV Audio (*.wav)|*.wav|All Files (*.*)|*.*",
+                "wav",
+            ))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_picker::one("导出 WAV 音频（请使用新文件名）", "save", &["wav"])
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Err("此系统暂不支持导出 WAV 音频".into())
+        }
+    }
+
+    pub(crate) fn export_midi_path() -> Result<Option<PathBuf>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            Ok(win_picker::pick_save_file(
+                "导出 MIDI 文件",
+                "Standard MIDI (*.mid)|*.mid|MIDI 2.0 UMP (*.ump)|*.ump|All Files (*.*)|*.*",
+                "mid",
+            ))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_picker::one(
+                "导出 MIDI 文件（请使用新文件名）",
+                "save",
+                &["mid", "midi", "ump"],
+            )
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Err("此系统暂不支持导出 MIDI 文件".into())
+        }
+    }
+
+    pub(crate) fn export_dawproject_path() -> Result<Option<PathBuf>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            Ok(win_picker::pick_save_file(
+                "导出 DAWproject",
+                "DAWproject (*.dawproject)|*.dawproject|All Files (*.*)|*.*",
+                "dawproject",
+            ))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_picker::one("导出 DAWproject（请使用新文件名）", "save", &["dawproject"])
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Err("此系统暂不支持导出 DAWproject".into())
+        }
+    }
+}
+
 impl V2FileDialogs for NativeV2Dialogs {
     fn pick_new_project_folder(&mut self) -> Option<PathBuf> {
-        #[cfg(target_os = "windows")]
-        return win_picker::pick_folder("选择新建工程的空文件夹");
-        #[cfg(not(target_os = "windows"))]
-        None
+        Self::new_project_folder().ok().flatten()
     }
 
     fn pick_open_project_folder(&mut self) -> Option<PathBuf> {
-        #[cfg(target_os = "windows")]
-        return win_picker::pick_folder("选择要打开的 Purloom Studio 工程文件夹");
-        #[cfg(not(target_os = "windows"))]
-        None
+        Self::open_project_folder().ok().flatten()
     }
 
     fn pick_save_as_folder(&mut self) -> Option<PathBuf> {
-        #[cfg(target_os = "windows")]
-        return win_picker::pick_folder("选择另存为工程文件夹");
-        #[cfg(not(target_os = "windows"))]
-        None
+        Self::save_as_folder().ok().flatten()
     }
 
     fn pick_import_audio_files(&mut self) -> Vec<PathBuf> {
-        #[cfg(target_os = "windows")]
-        return win_picker::pick_open_files(
-            "导入音频文件",
-            "WAV Audio (*.wav)|*.wav|All Files (*.*)|*.*",
-            true,
-        );
-        #[cfg(not(target_os = "windows"))]
-        Vec::new()
+        Self::import_audio_files().unwrap_or_default()
     }
 
     fn pick_import_midi_file(&mut self) -> Option<PathBuf> {
-        #[cfg(target_os = "windows")]
-        return win_picker::pick_open_files(
-            "导入 MIDI / UMP 文件",
-            "MIDI Files (*.mid;*.midi;*.ump)|*.mid;*.midi;*.ump|All Files (*.*)|*.*",
-            false,
-        )
-        .into_iter()
-        .next();
-        #[cfg(not(target_os = "windows"))]
-        None
+        Self::import_midi_file().unwrap_or_default()
     }
 
     fn pick_import_dawproject_file(&mut self) -> Option<PathBuf> {
-        #[cfg(target_os = "windows")]
-        return win_picker::pick_open_files(
-            "导入 DAWproject 文件",
-            "DAWproject (*.dawproject)|*.dawproject|All Files (*.*)|*.*",
-            false,
-        )
-        .into_iter()
-        .next();
-        #[cfg(not(target_os = "windows"))]
-        None
+        Self::import_dawproject_file().unwrap_or_default()
     }
 
     fn pick_export_wav_path(&mut self) -> Option<PathBuf> {
-        #[cfg(target_os = "windows")]
-        return win_picker::pick_save_file(
-            "导出 WAV 音频",
-            "WAV Audio (*.wav)|*.wav|All Files (*.*)|*.*",
-            "wav",
-        );
-        #[cfg(not(target_os = "windows"))]
-        None
+        Self::export_wav_path().unwrap_or_default()
     }
 
     fn pick_export_midi_path(&mut self) -> Option<PathBuf> {
-        #[cfg(target_os = "windows")]
-        return win_picker::pick_save_file(
-            "导出 MIDI 文件",
-            "Standard MIDI (*.mid)|*.mid|MIDI 2.0 UMP (*.ump)|*.ump|All Files (*.*)|*.*",
-            "mid",
-        );
-        #[cfg(not(target_os = "windows"))]
-        None
+        Self::export_midi_path().unwrap_or_default()
     }
 
     fn pick_export_dawproject_path(&mut self) -> Option<PathBuf> {
-        #[cfg(target_os = "windows")]
-        return win_picker::pick_save_file(
-            "导出 DAWproject",
-            "DAWproject (*.dawproject)|*.dawproject|All Files (*.*)|*.*",
-            "dawproject",
-        );
-        #[cfg(not(target_os = "windows"))]
-        None
+        Self::export_dawproject_path().unwrap_or_default()
     }
 }

@@ -2301,6 +2301,7 @@ fn topbar_and_inspector_auto_mode_sync_without_clobbering_auto_source_or_truncat
         &None,
         &None,
         &None,
+        &None,
         &wb.vm,
         &wb.workspace,
     )
@@ -2366,7 +2367,6 @@ fn topbar_and_inspector_auto_mode_sync_without_clobbering_auto_source_or_truncat
         topbar::TopBarAutoMode::Latch
     );
 
-    // Inspector AutoModeMenu "只读" syncs SetAutoWriteMode(Read), "锁存" when Read syncs SetAutoWriteMode(Touch)
     let insp_am = wb
         .hits
         .get(inspector::ID_INSP_AUTO_MODE)
@@ -2392,7 +2392,7 @@ fn topbar_and_inspector_auto_mode_sync_without_clobbering_auto_source_or_truncat
     let arm_r = wb
         .hits
         .get(ID_MENU_ITEM_BASE.child(1))
-        .expect("Write armed item")
+        .expect("Touch item")
         .rect;
     let out_arm = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(arm_r.center()));
     assert!(out_arm

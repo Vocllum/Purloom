@@ -1391,8 +1391,17 @@ fn expandable_2d_device_container_serial_parallel_bypass_wrap_and_undo() {
         .and_then(|d| d.container.clone())
         .expect("FX Layer projects DeviceContainerVm");
     assert_eq!(initial_cont.layers.len(), 2);
+    // D42: fresh FX Layer starts with empty pass-through parallel layers at unity (0 dB).
+    assert!(initial_cont.layers[0].cells.is_empty());
+    assert!(initial_cont.layers[1].cells.is_empty());
+    assert!(initial_cont.layers[0].gain_node_id.is_some());
+    assert!(initial_cont.layers[1].gain_node_id.is_some());
+    assert!(
+        (initial_cont.layers[0].gain_norm - purloom_features::snapshot::CONTAINER_UNITY_GAIN_NORM)
+            .abs()
+            < 1e-4
+    );
     let orig_l0_len = initial_cont.layers[0].cells.len();
-    let first_node_id = initial_cont.layers[0].cells[0].node_id;
 
     app.dispatch_actions(&[V2Action::AppendContainerSerialStage {
         owner_id,
@@ -1408,10 +1417,12 @@ fn expandable_2d_device_container_serial_parallel_bypass_wrap_and_undo() {
         .and_then(|d| d.container.clone())
         .expect("container after serial append");
     assert_eq!(after_serial.layers[0].cells.len(), orig_l0_len + 1);
+    let first_node_id = after_serial.layers[0].cells[0].node_id;
 
+    // D42: adding a parallel layer with empty module_kind creates an empty pass-through layer.
     app.dispatch_actions(&[V2Action::AddContainerParallelLayer {
         owner_id,
-        module_kind: "purloom.chorus".to_owned(),
+        module_kind: String::new(),
     }]);
     assert!(purloom_core::validate_project(app.studio().project()).is_ok());
     let after_parallel = app
@@ -1422,6 +1433,8 @@ fn expandable_2d_device_container_serial_parallel_bypass_wrap_and_undo() {
         .and_then(|d| d.container.clone())
         .expect("container after parallel add");
     assert_eq!(after_parallel.layers.len(), 3);
+    assert!(after_parallel.layers[2].cells.is_empty());
+    assert!(after_parallel.layers[2].gain_node_id.is_some());
 
     app.dispatch_actions(&[V2Action::ToggleContainerCellBypass {
         owner_id,
@@ -1469,10 +1482,14 @@ fn expandable_2d_device_container_serial_parallel_bypass_wrap_and_undo() {
         .devices
         .iter()
         .find(|d| d.id == wrapped_id)
-        .and_then(|d| d.container.clone());
+        .and_then(|d| d.container.clone())
+        .expect("wrapped device must become a 2D container");
+    assert_eq!(wrapped.layers.len(), 2);
+    assert_eq!(wrapped.layers[0].cells.len(), 1);
+    assert_eq!(wrapped.layers[0].cells[0].kind, "purloom.lowpass");
     assert!(
-        wrapped.is_some(),
-        "wrapped device must become a 2D container"
+        wrapped.layers[1].cells.is_empty(),
+        "D42: wrapped parallel layer 2 must start empty pass-through"
     );
     assert!(purloom_core::validate_project(app.studio().project()).is_ok());
 }

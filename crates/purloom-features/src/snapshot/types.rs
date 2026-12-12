@@ -405,6 +405,55 @@ pub struct ContainerCellVm {
     pub enabled: bool,
     pub domain_badge: &'static str,
     pub primary_readout: String,
+    pub(crate) controls: Vec<LayerControlVm>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LayerControlVm {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub binding: String,
+}
+
+impl ContainerCellVm {
+    pub(crate) fn parameter<'a>(
+        &self,
+        device: &'a DeviceVm,
+        key: &str,
+    ) -> Option<&'a DeviceParamVm> {
+        let control = self.controls.iter().find(|c| c.key == key)?;
+        device.params.iter().find(|p| p.key == control.binding)
+    }
+
+    pub(crate) fn readout<'a>(
+        &'a self,
+        device: &'a DeviceVm,
+        mut fits: impl FnMut(&str) -> bool,
+    ) -> std::borrow::Cow<'a, str> {
+        use std::borrow::Cow;
+        let Some(primary) = self
+            .controls
+            .first()
+            .filter(|c| matches!(c.key, "cutoff" | "freq"))
+            .and_then(|c| self.parameter(device, c.key))
+            .filter(|p| !p.readout.is_empty())
+        else {
+            return Cow::Borrowed(&self.primary_readout);
+        };
+        let mut result = Cow::Borrowed(primary.readout.as_str());
+        for ctrl in self.controls.iter().skip(1) {
+            let Some(p) = self.parameter(device, ctrl.key) else {
+                continue;
+            };
+            let prefix = if ctrl.key == "q" { "Q " } else { "" };
+            let candidate = format!("{result} · {prefix}{}", p.readout);
+            if !fits(&candidate) {
+                break;
+            }
+            result = Cow::Owned(candidate);
+        }
+        result
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -412,6 +461,16 @@ pub struct ContainerLayerVm {
     pub index: usize,
     pub name: String,
     pub cells: Vec<ContainerCellVm>,
+    pub gain_node_id: Option<u64>,
+    pub gain_norm: f32,
+    /// The unique root-level FX layer tail we can safely insert a processor before.
+    pub effect_target: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstrumentVoiceTarget {
+    pub note_id: u64,
+    pub feed_wire_id: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -419,6 +478,7 @@ pub struct DeviceContainerVm {
     pub owner_device_id: u64,
     pub mode_label: String,
     pub is_instrument: bool,
+    pub voice_target: Option<InstrumentVoiceTarget>,
     pub layers: Vec<ContainerLayerVm>,
     pub selected_node_id: Option<u64>,
 }
@@ -990,6 +1050,13 @@ pub enum ControlPhase {
     Cancel,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsavedChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
 /// Actions emitted by `V2Workbench` to mutate the real `Studio` / `Project`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum V2Action {
@@ -1001,6 +1068,7 @@ pub enum V2Action {
         folder: Option<PathBuf>,
     },
     Save,
+    AnswerUnsaved(UnsavedChoice),
     SaveAs {
         folder: Option<PathBuf>,
     },
@@ -1117,6 +1185,7 @@ pub enum V2Action {
     // Clips, Arranger Ops & Comping (R2, M4)
     SelectClip(u64),
     SelectClipForCommand(u64),
+    SetRangeClipSelection(Vec<u64>),
     MoveClip {
         clip_id: u64,
         start_tick: f64,
@@ -1483,6 +1552,17 @@ pub enum V2Action {
         owner_id: u64,
         layer_index: usize,
         module_kind: String,
+    },
+    AppendLayerEffect {
+        owner_id: u64,
+        layer_index: usize,
+        gain_node_id: u64,
+        module_kind: &'static str,
+    },
+    AddContainerVoice {
+        owner_id: u64,
+        target: InstrumentVoiceTarget,
+        wave: OscWave,
     },
     AddContainerParallelLayer {
         owner_id: u64,

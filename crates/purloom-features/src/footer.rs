@@ -34,6 +34,7 @@ pub const ID_TOAST_STACK_DISMISS_BASE: WidgetId = WidgetId::named("footer.toast.
 
 #[derive(Clone, Copy, Debug)]
 pub struct FooterLayout {
+    pub launcher_in_left_slot: bool,
     pub view_seg: Rect,
     pub view_rects: [Rect; 3],
     pub toggle_left: Rect,
@@ -782,6 +783,7 @@ pub fn layout_footer(rect: Rect, _is_comp: bool) -> FooterLayout {
     };
 
     FooterLayout {
+        launcher_in_left_slot: false,
         view_seg,
         view_rects,
         toggle_left,
@@ -918,6 +920,19 @@ pub fn default_hint_for_vm(vm: &StudioViewModel) -> HintSegments {
         ViewMode::Arrange => {
             if let Some(d) = vm.selected_device() {
                 let tr_name = vm.selected_track().map_or("Track", |t| t.name.as_str());
+                if let Some(container) = &d.container {
+                    return HintSegments {
+                        target_path: format!("{tr_name} / {}", d.name),
+                        control_name: format!("{} 层", container.layers.len()),
+                        value_mod: String::new(),
+                        is_modulated: false,
+                        modifiers: if container.layers.iter().any(|l| l.gain_node_id.is_some()) {
+                            "悬停旋钮查看层增益".to_owned()
+                        } else {
+                            "单击切换旁通".to_owned()
+                        },
+                    };
+                }
                 if let Some(p) = d.params.first() {
                     let mod_str = p
                         .mod_range
@@ -1507,7 +1522,8 @@ pub fn paint_footer(
         None,
         Some(Icon::PanelLeft),
         PillVariant::Ghost,
-        WidgetState::from_input(ID_TOGGLE_LEFT, input).active(ws.left_open),
+        WidgetState::from_input(ID_TOGGLE_LEFT, input)
+            .active(ws.left_open && !layout.launcher_in_left_slot),
     );
     draw_pill_button(
         ctx,

@@ -28,6 +28,14 @@ pub struct ActionTileDef {
     pub icon: Icon,
 }
 
+pub fn can_pin(action: &str) -> bool {
+    crate::topbar::is_topbar_pin_domain(action)
+        || matches!(
+            action,
+            "split" | "duplicate" | "consolidate" | "quantize" | "reverse" | "normalize" | "bounce"
+        )
+}
+
 pub const ACTION_TILES: &[ActionTileDef] = &[
     ActionTileDef {
         id: "select",
@@ -256,14 +264,20 @@ pub fn layout_actions_menu_for_zone(
             }
             let tx = rect.x + pad + col as f32 * (eff_tile_w + gap);
             let card_rect = Rect::new(tx, y, eff_tile_w, tile_h);
-            let pin_w = 22.0;
-            let click_rect = Rect::new(
-                card_rect.x,
-                card_rect.y,
-                (card_rect.width - pin_w - 1.0).max(16.0),
-                card_rect.height,
-            );
-            let pin_rect = Rect::new(card_rect.right() - pin_w, card_rect.y, pin_w, 22.0);
+            let (click_rect, pin_rect) = if can_pin(def.id) {
+                let pin_w = 22.0;
+                (
+                    Rect::new(
+                        card_rect.x,
+                        card_rect.y,
+                        (card_rect.width - pin_w - 1.0).max(16.0),
+                        card_rect.height,
+                    ),
+                    Rect::new(card_rect.right() - pin_w, card_rect.y, pin_w, 22.0),
+                )
+            } else {
+                (card_rect, Rect::ZERO)
+            };
             tiles.push(ActionTileLayout {
                 index: idx,
                 card_rect,
@@ -304,6 +318,9 @@ pub fn register_actions_menu_hits(layout: &ActionsMenuLayout, hits: &mut HitStac
             .layer(ZLayer::Popover)
             .cursor(CursorIcon::Pointer),
         );
+        if tile.pin_rect.is_empty() {
+            continue;
+        }
         hits.add(
             HitRegion::new(
                 ID_ACTION_PIN_BASE.child(tile.index as u64),
@@ -478,6 +495,9 @@ pub fn paint_actions_menu(
             ctx.cmds,
         );
 
+        if tile.pin_rect.is_empty() {
+            continue;
+        }
         let pin_col = if pinned {
             pal.select
         } else if pin_hovered {

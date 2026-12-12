@@ -165,6 +165,46 @@ fn gpu_renders_sdf_shadows_rounded_clips_atlas_paths_and_blur() {
 }
 
 #[test]
+fn atlas_and_dedicated_images_keep_nearest_and_bilinear_in_one_frame() {
+    use purloom_gfx::ImageFilter;
+    let Some(ctx) = try_context() else {
+        eprintln!("skipping mixed texture filters: no wgpu adapter available");
+        return;
+    };
+    eprintln!(
+        "RGBA filter test: {} ({})",
+        ctx.backend_name(),
+        ctx.adapter_name()
+    );
+    let mut renderer = GpuRenderer::new(ctx);
+    let mut scene = Scene::with_scale(32, 16, 1.0, Color::rgb(0, 0, 0));
+    for (y, height) in [(0.0, 2), (8.0, 1026)] {
+        let row = [255, 0, 0, 255, 0, 0, 255, 255];
+        let image = Arc::new(Bitmap::new(2, height, row.repeat(height as usize)).unwrap());
+        for (x, filter) in [(0.0, ImageFilter::Nearest), (16.0, ImageFilter::Bilinear)] {
+            scene.push(Command::Image {
+                rect: Rect::new(x, y, 16.0, 8.0),
+                image: Arc::clone(&image),
+                filter,
+            });
+        }
+    }
+
+    let (image, timings) = renderer
+        .render_headless(&FrameScene::new(scene), 1, Color::rgb(0, 0, 0))
+        .expect("one frame with both RGBA sampling modes");
+    assert_eq!(timings.atlas_uploads, 2);
+    for y in [4, 12] {
+        assert_eq!(image.pixel(7, y), Some([255, 0, 0, 255]));
+        assert_eq!(image.pixel(8, y), Some([0, 0, 255, 255]));
+        let left = image.pixel(23, y).unwrap();
+        let right = image.pixel(24, y).unwrap();
+        assert!(left[0] > left[2] && left[2] > 90, "left {y}: {left:?}");
+        assert!(right[2] > right[0] && right[0] > 90, "right {y}: {right:?}");
+    }
+}
+
+#[test]
 fn mask_id_is_monotonic_and_preserves_content_equality() {
     let bytes = vec![180u8; 64];
     let m1 = Mask::new(8, 8, bytes.clone()).expect("valid mask 1");

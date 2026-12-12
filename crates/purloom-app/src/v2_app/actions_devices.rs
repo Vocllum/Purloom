@@ -57,6 +57,7 @@ impl V2Controller {
                 self.record_applied_message(applied.message);
                 if applied.changed {
                     if let Some(&new_id) = applied.changes.created.first() {
+                        self.workbench.arranger_range = None;
                         self.workbench.vm.selected_track_id = new_id;
                         self.studio.select_v2_track(TrackId(new_id));
                         self.workbench.vm.selected_clip_id = 0;
@@ -91,6 +92,7 @@ impl V2Controller {
                         .find(|t| t.kind != TrackKind::Master)
                         .or_else(|| self.studio.project().tracks().first())
                         .map_or(0, |t| t.id.0);
+                    self.workbench.arranger_range = None;
                     self.workbench.vm.selected_track_id = next_tid;
                     self.workbench.vm.selected_clip_id = 0;
                     self.workbench.delete_key_removes_track = false;
@@ -98,6 +100,7 @@ impl V2Controller {
             }
             V2Action::SelectTrack(id) => {
                 if self.studio.project().track(TrackId(*id)).is_some() {
+                    self.workbench.arranger_range = None;
                     self.workbench.vm.selected_track_id = *id;
                     self.workbench.delete_key_removes_track = true;
                     self.studio.select_v2_track(TrackId(*id));
@@ -176,16 +179,17 @@ impl V2Controller {
                 };
                 let gain = db_to_linear_gain(*db);
                 let tag = ActiveGesture::TrackGain(*track_id);
-                let ui_phase = self.map_editor_control_phase(tag, *phase);
-                let applied = self.studio.apply(
-                    ArrangementAction::SetGain {
-                        track: row,
-                        gain,
-                        phase: ui_phase,
-                    },
-                    default_view_ctx(),
-                );
-                self.record_applied_message(applied.message);
+                if let Some(ui_phase) = self.map_editor_control_phase(tag, *phase) {
+                    let applied = self.studio.apply(
+                        ArrangementAction::SetGain {
+                            track: row,
+                            gain,
+                            phase: ui_phase,
+                        },
+                        default_view_ctx(),
+                    );
+                    self.record_applied_message(applied.message);
+                }
                 self.feed_auto_record_target(Target::Gain(TrackId(*track_id)), gain, *phase);
             }
             V2Action::SetTrackPan {
@@ -207,16 +211,17 @@ impl V2Controller {
                 };
                 let pan = pan.clamp(-1.0, 1.0);
                 let tag = ActiveGesture::TrackPan(*track_id);
-                let ui_phase = self.map_editor_control_phase(tag, *phase);
-                let applied = self.studio.apply(
-                    ArrangementAction::SetPan {
-                        track: row,
-                        pan,
-                        phase: ui_phase,
-                    },
-                    default_view_ctx(),
-                );
-                self.record_applied_message(applied.message);
+                if let Some(ui_phase) = self.map_editor_control_phase(tag, *phase) {
+                    let applied = self.studio.apply(
+                        ArrangementAction::SetPan {
+                            track: row,
+                            pan,
+                            phase: ui_phase,
+                        },
+                        default_view_ctx(),
+                    );
+                    self.record_applied_message(applied.message);
+                }
                 self.feed_auto_record_target(Target::Pan(TrackId(*track_id)), pan, *phase);
             }
             V2Action::SetSendGainDb {
@@ -348,6 +353,9 @@ impl V2Controller {
             }
             V2Action::ToggleDeviceBypass(id) => {
                 self.finish_active_gesture();
+                if self.block_frozen_device_edit(DeviceId(*id)) {
+                    return;
+                }
                 if let Some(dev) = self.studio.project().device(DeviceId(*id)) {
                     let applied = self.studio.commit(CoreCommand::SetDeviceEnabled {
                         id: DeviceId(*id),
@@ -384,7 +392,7 @@ impl V2Controller {
                 value,
                 phase,
             } => {
-                if !value.is_finite() {
+                if !value.is_finite() || self.block_frozen_device_edit(DeviceId(*device_id)) {
                     return;
                 }
                 let dev_id = DeviceId(*device_id);
@@ -404,10 +412,33 @@ impl V2Controller {
                             device: dev_id,
                             key: key.clone(),
                         };
-                        let ui_phase = self.map_editor_control_phase(tag, *phase);
-                        let applied = self.studio.edit_device_param(addr.clone(), ui_phase, norm);
-                        self.record_applied_message(applied.message);
+                        if let Some(ui_phase) = self.map_editor_control_phase(tag, *phase) {
+                            let applied =
+                                self.studio.edit_device_param(addr.clone(), ui_phase, norm);
+                            self.record_applied_message(applied.message);
+                        }
                         self.feed_auto_record_target(Target::Param(addr), norm as f32, *phase);
+                        return;
+                    }
+                    if project_contains_suite_node(self.studio.project(), dev_id) {
+                        let tag = ActiveGesture::DeviceParam {
+                            device: dev_id,
+                            key: key.clone(),
+                        };
+                        self.commit_grouped_gesture(
+                            tag,
+                            *phase,
+                            CoreCommand::SetDeviceParam {
+                                id: dev_id,
+                                key,
+                                value: norm,
+                            },
+                        );
+                        v2_sync::reproject_and_enrich(
+                            &self.studio,
+                            &mut self.workbench.vm,
+                            &mut self.sync,
+                        );
                         return;
                     }
                     let key_str = key.as_str().to_owned();
@@ -436,6 +467,9 @@ impl V2Controller {
                 mod_range,
                 phase,
             } => {
+                if self.block_frozen_device_edit(DeviceId(*device_id)) {
+                    return;
+                }
                 self.apply_device_mod_range(
                     DeviceId(*device_id),
                     *param_id,
@@ -700,6 +734,36 @@ impl V2Controller {
             } => {
                 let _ = self.append_container_serial_stage(*owner_id, *layer_index, module_kind);
             }
+            V2Action::AppendLayerEffect {
+                owner_id,
+                layer_index,
+                gain_node_id,
+                module_kind,
+            } => {
+                if self.append_serial_stage(
+                    *owner_id,
+                    *layer_index,
+                    module_kind,
+                    Some(*gain_node_id),
+                ) {
+                    self.workbench
+                        .mod_dock
+                        .container_pages
+                        .insert((*owner_id, Some(*layer_index)), usize::MAX);
+                }
+            }
+            V2Action::AddContainerVoice {
+                owner_id,
+                target,
+                wave,
+            } => {
+                if self.add_parallel_layer(*owner_id, ParallelLayer::Voice(*target, *wave)) {
+                    self.workbench
+                        .mod_dock
+                        .container_pages
+                        .insert((*owner_id, None), usize::MAX);
+                }
+            }
             V2Action::AddContainerParallelLayer {
                 owner_id,
                 module_kind,
@@ -723,9 +787,24 @@ impl V2Controller {
         }
     }
 
+    fn block_frozen_device_edit(&mut self, id: DeviceId) -> bool {
+        if self.studio.is_open()
+            && self
+                .studio
+                .project()
+                .owner_track(id)
+                .is_some_and(|track| self.studio.is_track_frozen(track))
+        {
+            v2_sync::reproject_and_enrich(&self.studio, &mut self.workbench.vm, &mut self.sync);
+            self.record_notice("请先解冻轨道，再编辑设备");
+            return true;
+        }
+        false
+    }
+
     pub fn toggle_container_cell_bypass(&mut self, owner_id: u64, node_id: u64) -> bool {
         self.finish_active_gesture();
-        if !self.studio.is_open() {
+        if !self.studio.is_open() || self.block_frozen_device_edit(DeviceId(owner_id)) {
             return false;
         }
         let cur_enabled = self
@@ -755,8 +834,18 @@ impl V2Controller {
         layer_index: usize,
         module_kind: &str,
     ) -> bool {
+        self.append_serial_stage(owner_id, layer_index, module_kind, None)
+    }
+
+    fn append_serial_stage(
+        &mut self,
+        owner_id: u64,
+        layer_index: usize,
+        module_kind: &str,
+        expected_gain: Option<u64>,
+    ) -> bool {
         self.finish_active_gesture();
-        if !self.studio.is_open() {
+        if !self.studio.is_open() || self.block_frozen_device_edit(DeviceId(owner_id)) {
             return false;
         }
         let owner = DeviceId(owner_id);
@@ -776,19 +865,50 @@ impl V2Controller {
         let Some(layer) = container.layers.get(layer_index) else {
             return false;
         };
-        let Some(tail_cell) = layer.cells.last() else {
+        if let Some(gid) = expected_gain {
+            if layer.effect_target != Some(gid)
+                || !matches!(module_kind, "purloom.lowpass" | "purloom.peq")
+            {
+                self.record_notice("目标层已变化，请重新选择效果");
+                return false;
+            }
+        }
+        let origin = suite.origin.as_ref().map(|o| o.kind.as_str());
+        if origin == Some("purloom.note-fx") {
+            self.record_notice("音符层不能插入音频槽，请在自由模组中编辑");
             return false;
-        };
-        let tail_id = DeviceId(tail_cell.node_id);
-        let Some(out_wire) = suite
-            .wires
+        }
+        let has_mix = suite
+            .exposed
             .iter()
-            .find(|w| w.from.node == Some(tail_id) && w.from.key.as_str() == "out")
-            .cloned()
-        else {
+            .any(|p| matches!(p.key.as_str(), "mix" | "wet_mix"))
+            || self.studio.project().device(owner).is_some_and(|d| {
+                d.params
+                    .keys()
+                    .any(|k| matches!(k.as_str(), "mix" | "wet_mix"))
+            });
+        if origin == Some("purloom.fx-layer")
+            && has_mix
+            && layer.gain_node_id.is_some_and(|gid| {
+                suite
+                    .wires
+                    .iter()
+                    .any(|w| w.from.node.is_none() && w.to.node == Some(DeviceId(gid)))
+                    && suite
+                        .wires
+                        .iter()
+                        .any(|w| w.from.node == Some(DeviceId(gid)) && w.to.node.is_none())
+            })
+        {
+            self.record_notice("这是干声层，添加串行槽会改变干湿比例。请在自由模组中编辑。");
             return false;
-        };
-        let canonical_kind = match module_kind {
+        }
+        if origin == Some("purloom.fx-layer") && layer.effect_target.is_none() {
+            self.record_notice("这条通路不是独立的并行层，请在自由模组中接入效果");
+            return false;
+        }
+        let canonical_kind = match module_kind.trim() {
+            "" | "empty" | "passthrough" => "purloom.gain",
             "purloom.peak-eq" => "purloom.peq",
             "purloom.delay" => "purloom.feedback_delay",
             other => other,
@@ -800,7 +920,11 @@ impl V2Controller {
             return false;
         };
         let mut params = BTreeMap::new();
-        if canonical_kind == "purloom.lowpass" {
+        if canonical_kind == "purloom.gain" {
+            if let Ok(k) = ParamKey::new("gain_db") {
+                params.insert(k, CONTAINER_UNITY_GAIN_NORM);
+            }
+        } else if canonical_kind == "purloom.lowpass" {
             if let Ok(k) = ParamKey::new("cutoff") {
                 params.insert(k, 0.62);
             }
@@ -812,30 +936,48 @@ impl V2Controller {
                 params.insert(k, 0.62);
             }
         }
-        let Ok(_) = self.studio.begin_edit_group() else {
+
+        // Prefer splicing immediately BEFORE the layer's tail gain node so the per-layer
+        // output gain knob always remains post-FX. Fall back to splicing after the last cell
+        // for legacy containers without a direct tail gain node.
+        let splice_wire = layer
+            .gain_node_id
+            .and_then(|gid| {
+                let gain_id = DeviceId(gid);
+                suite
+                    .wires
+                    .iter()
+                    .find(|w| w.to.node == Some(gain_id) && w.to.key.as_str() == "in")
+                    .cloned()
+            })
+            .or_else(|| {
+                layer.cells.last().and_then(|tail_cell| {
+                    let tail_id = DeviceId(tail_cell.node_id);
+                    suite
+                        .wires
+                        .iter()
+                        .find(|w| w.from.node == Some(tail_id) && w.from.key.as_str() == "out")
+                        .cloned()
+                })
+            });
+        let Some(splice_wire) = splice_wire else {
+            self.record_notice("此层无法直接添加串行槽，请在自由模组中编辑");
             return false;
         };
-        let add_applied = self.studio.commit(CoreCommand::AddNode {
-            owner,
-            kind: mk,
-            module_version: 1,
-            params,
-            inner: None,
-        });
-        let Some(&new_raw_id) = add_applied.changes.created.first() else {
-            let _ = self.studio.end_edit_group();
-            self.record_applied_message(add_applied.message);
-            return false;
-        };
-        let new_id = DeviceId(new_raw_id);
+
+        let new_id = DeviceId(self.studio.project().next_id());
         let mut cmds = vec![
-            CoreCommand::Disconnect { id: out_wire.id },
+            CoreCommand::AddNode {
+                owner,
+                kind: mk,
+                module_version: 1,
+                params,
+                inner: None,
+            },
+            CoreCommand::Disconnect { id: splice_wire.id },
             CoreCommand::Connect {
                 owner,
-                from: End {
-                    node: Some(tail_id),
-                    key: k_out.clone(),
-                },
+                from: splice_wire.from,
                 to: End {
                     node: Some(new_id),
                     key: k_in,
@@ -848,8 +990,8 @@ impl V2Controller {
                     node: Some(new_id),
                     key: k_out,
                 },
-                to: out_wire.to,
-                amount: out_wire.amount,
+                to: splice_wire.to,
+                amount: splice_wire.amount,
             },
         ];
         let stage_x = 180.0 + layer.cells.len() as f32 * 150.0;
@@ -862,18 +1004,31 @@ impl V2Controller {
             });
         }
         let wire_applied = self.studio.commit(CoreCommand::Batch(cmds));
-        let _ = self.studio.end_edit_group();
         self.record_applied_message(wire_applied.message);
         if wire_applied.changed {
             v2_sync::reproject_and_enrich(&self.studio, &mut self.workbench.vm, &mut self.sync);
-            self.record_notice(format!("已在层 L{} 末尾串联新阶段", layer_index + 1));
+            let notice = if canonical_kind == "purloom.gain" {
+                format!("已在层 L{} 插入空直通槽", layer_index + 1)
+            } else {
+                let label = match canonical_kind {
+                    "purloom.lowpass" => "单声道低通",
+                    "purloom.peq" => "Peak EQ",
+                    _ => "效果器",
+                };
+                format!("L{} 已追加 {label}", layer_index + 1)
+            };
+            self.record_notice(notice);
         }
         wire_applied.changed
     }
 
     pub fn add_container_parallel_layer(&mut self, owner_id: u64, module_kind: &str) -> bool {
+        self.add_parallel_layer(owner_id, ParallelLayer::Fx(module_kind))
+    }
+
+    fn add_parallel_layer(&mut self, owner_id: u64, layer: ParallelLayer<'_>) -> bool {
         self.finish_active_gesture();
-        if !self.studio.is_open() {
+        if !self.studio.is_open() || self.block_frozen_device_edit(DeviceId(owner_id)) {
             return false;
         }
         let owner = DeviceId(owner_id);
@@ -882,199 +1037,36 @@ impl V2Controller {
             .project()
             .device(owner)
             .and_then(|d| d.inner.as_deref())
-            .cloned()
         else {
             return false;
         };
-        let is_inst = suite
-            .ports
-            .iter()
-            .any(|p| p.dir == PortDir::In && p.domain == PortDomain::Event);
-        let (Ok(k_in), Ok(k_out), Ok(k_a), Ok(k_b), Ok(k_audio_in), Ok(k_audio_out)) = (
-            ParamKey::new("in"),
-            ParamKey::new("out"),
-            ParamKey::new("a"),
-            ParamKey::new("b"),
-            ParamKey::new("audio_in"),
-            ParamKey::new("audio_out"),
-        ) else {
-            return false;
-        };
-        let Ok(math_mk) = ModuleKind::new("purloom.audio-math") else {
-            return false;
-        };
-        let mut math_params = BTreeMap::new();
-        if let Ok(k) = ParamKey::new("op") {
-            math_params.insert(k, 1.0);
-        }
-        if let Ok(k) = ParamKey::new("mix") {
-            math_params.insert(k, 0.5);
-        }
-
-        let Some(out_wire) = suite
-            .wires
-            .iter()
-            .find(|w| w.to.node.is_none() && w.to.key == k_audio_out)
-            .cloned()
+        let Some(rack) = purloom_features::snapshot::project_suite_container(owner_id, suite)
         else {
             return false;
         };
-
-        let existing_layers = purloom_features::snapshot::project_suite_container(owner_id, &suite)
-            .map_or(1, |c| c.layers.len());
-        let layer_y = 48.0 + existing_layers as f32 * 96.0;
-
-        let Ok(_) = self.studio.begin_edit_group() else {
-            return false;
-        };
-
-        let new_branch_id = if is_inst {
-            let Some(note_node) = suite
-                .nodes
-                .iter()
-                .find(|n| n.kind.as_str() == "purloom.note")
-                .map(|n| n.id)
-            else {
-                let _ = self.studio.end_edit_group();
+        let existing_layers = rack.layers.len();
+        match layer {
+            ParallelLayer::Voice(target, _) if rack.voice_target != Some(target) => {
+                self.record_notice("声部连接已变化，请在自由模组中检查");
                 return false;
-            };
-            let Ok(osc_mk) = ModuleKind::new("purloom.osc") else {
-                let _ = self.studio.end_edit_group();
-                return false;
-            };
-            let mut osc_params = BTreeMap::new();
-            if let Ok(k) = ParamKey::new("wave") {
-                osc_params.insert(k, 0.5);
             }
-            let add_osc = self.studio.commit(CoreCommand::AddNode {
-                owner,
-                kind: osc_mk,
-                module_version: 1,
-                params: osc_params,
-                inner: None,
-            });
-            let Some(&osc_raw) = add_osc.changes.created.first() else {
-                let _ = self.studio.end_edit_group();
+            ParallelLayer::Fx(_) if rack.is_instrument => {
+                self.record_notice("请先选择要添加的声部");
                 return false;
-            };
-            let osc_id = DeviceId(osc_raw);
-            if let Ok(k_pitch) = ParamKey::new("pitch") {
-                let _ = self.studio.commit(CoreCommand::Connect {
-                    owner,
-                    from: End {
-                        node: Some(note_node),
-                        key: k_pitch.clone(),
-                    },
-                    to: End {
-                        node: Some(osc_id),
-                        key: k_pitch,
-                    },
-                    amount: 1.0,
-                });
             }
-            osc_id
-        } else {
-            let canonical_kind = match module_kind {
-                "purloom.peak-eq" => "purloom.peq",
-                "purloom.delay" => "purloom.feedback_delay",
-                other => other,
-            };
-            let Ok(fx_mk) = ModuleKind::new(canonical_kind) else {
-                let _ = self.studio.end_edit_group();
-                return false;
-            };
-            let add_fx = self.studio.commit(CoreCommand::AddNode {
-                owner,
-                kind: fx_mk,
-                module_version: 1,
-                params: BTreeMap::new(),
-                inner: None,
-            });
-            let Some(&fx_raw) = add_fx.changes.created.first() else {
-                let _ = self.studio.end_edit_group();
-                return false;
-            };
-            let fx_id = DeviceId(fx_raw);
-            let _ = self.studio.commit(CoreCommand::Connect {
-                owner,
-                from: End {
-                    node: None,
-                    key: k_audio_in,
-                },
-                to: End {
-                    node: Some(fx_id),
-                    key: k_in,
-                },
-                amount: 1.0,
-            });
-            fx_id
-        };
-
-        let add_math = self.studio.commit(CoreCommand::AddNode {
+            _ => {}
+        }
+        let Some(commands) = parallel_layer_commands(
             owner,
-            kind: math_mk,
-            module_version: 1,
-            params: math_params,
-            inner: None,
-        });
-        let Some(&math_raw) = add_math.changes.created.first() else {
-            let _ = self.studio.end_edit_group();
+            suite,
+            self.studio.project().next_id(),
+            layer,
+            48.0 + existing_layers as f32 * 96.0,
+        ) else {
+            self.record_notice("无法直接添加并行层，请在自由模组中检查连接");
             return false;
         };
-        let math_id = DeviceId(math_raw);
-
-        let mut cmds = vec![
-            CoreCommand::Disconnect { id: out_wire.id },
-            CoreCommand::Connect {
-                owner,
-                from: out_wire.from,
-                to: End {
-                    node: Some(math_id),
-                    key: k_a,
-                },
-                amount: 1.0,
-            },
-            CoreCommand::Connect {
-                owner,
-                from: End {
-                    node: Some(new_branch_id),
-                    key: k_out.clone(),
-                },
-                to: End {
-                    node: Some(math_id),
-                    key: k_b,
-                },
-                amount: 1.0,
-            },
-            CoreCommand::Connect {
-                owner,
-                from: End {
-                    node: Some(math_id),
-                    key: k_out,
-                },
-                to: End {
-                    node: None,
-                    key: k_audio_out,
-                },
-                amount: 1.0,
-            },
-        ];
-        if let Ok(pos) = NodePosition::new(180.0, layer_y) {
-            cmds.push(CoreCommand::SetNodePosition {
-                owner,
-                node: new_branch_id,
-                position: Some(pos),
-            });
-        }
-        if let Ok(pos) = NodePosition::new(480.0, layer_y * 0.5) {
-            cmds.push(CoreCommand::SetNodePosition {
-                owner,
-                node: math_id,
-                position: Some(pos),
-            });
-        }
-        let applied = self.studio.commit(CoreCommand::Batch(cmds));
-        let _ = self.studio.end_edit_group();
+        let applied = self.studio.commit(CoreCommand::Batch(commands));
         self.record_applied_message(applied.message);
         if applied.changed {
             v2_sync::reproject_and_enrich(&self.studio, &mut self.workbench.vm, &mut self.sync);
@@ -1083,59 +1075,69 @@ impl V2Controller {
         applied.changed
     }
 
+    fn has_device_bindings(&self, id: DeviceId) -> bool {
+        let project = self.studio.project();
+        let meta = project.production();
+        let targets_device = |target: &Target| matches!(target, Target::Param(addr) if addr.device==id || project.resolve(addr).is_some_and(|leaf|leaf.device==id));
+        project.device_surface(id).is_some()
+            || self.auto_record.has_pending_target(targets_device)
+            || project
+                .lanes()
+                .values()
+                .any(|lane| targets_device(&lane.target))
+            || meta.curve_lanes.keys().any(targets_device)
+            || meta.track_ui.values().any(|m| {
+                m.active_automation_target
+                    .as_ref()
+                    .is_some_and(targets_device)
+            })
+            || self
+                .param_mod_overrides
+                .keys()
+                .any(|(device, _)| *device == id.0)
+            || self.workbench.mod_dock.slots.iter().any(|slot| {
+                slot.source_device_id == id.0 || slot.targets.iter().any(|t| t.device_id == id.0)
+            })
+    }
+
     pub fn remove_container_cell(&mut self, owner_id: u64, node_id: u64) -> bool {
-        self.finish_active_gesture();
         if !self.studio.is_open() {
             return false;
         }
         let owner = DeviceId(owner_id);
-        let target = DeviceId(node_id);
-        let Some(suite) = self
+        let id = DeviceId(node_id);
+        let Some(track) = self
             .studio
             .project()
-            .device(owner)
-            .and_then(|d| d.inner.as_deref())
-            .cloned()
+            .tracks()
+            .iter()
+            .find(|track| track.devices.iter().any(|d| d.id == owner))
         else {
             return false;
         };
-        let total_cells = purloom_features::snapshot::project_suite_container(owner_id, &suite)
-            .map_or(0, |c| c.layers.iter().map(|l| l.cells.len()).sum());
-        if total_cells <= 1 {
+        if self.studio.is_track_frozen(track.id) {
+            self.record_notice("先解冻轨道，再移除效果");
             return false;
         }
-        let in_wire = suite
-            .wires
-            .iter()
-            .find(|w| w.to.node == Some(target) && w.to.key.as_str() == "in")
-            .cloned();
-        let out_wire = suite
-            .wires
-            .iter()
-            .find(|w| w.from.node == Some(target) && w.from.key.as_str() == "out")
-            .cloned();
-        let Ok(_) = self.studio.begin_edit_group() else {
+        let Some(reconnect) = serial_reconnect(self.studio.project(), owner, id) else {
+            self.record_notice("无法直接移除这个格子，请在自由模组中检查连接");
             return false;
         };
-        let rem = self.studio.commit(CoreCommand::RemoveNode { id: target });
-        if rem.changed {
-            if let (Some(iw), Some(ow)) = (in_wire, out_wire) {
-                if iw.from.node != ow.to.node || iw.from.node.is_some() {
-                    let _ = self.studio.commit(CoreCommand::Connect {
-                        owner,
-                        from: iw.from,
-                        to: ow.to,
-                        amount: ow.amount,
-                    });
-                }
-            }
+        if self.has_device_bindings(id) {
+            self.record_notice("该效果已绑定自动化、调制或面板，请改用旁通");
+            return false;
         }
-        let _ = self.studio.end_edit_group();
-        self.record_applied_message(rem.message);
-        if rem.changed {
+        self.finish_active_gesture();
+        let applied = self.studio.commit(CoreCommand::Batch(vec![
+            CoreCommand::RemoveNode { id },
+            reconnect,
+        ]));
+        self.record_applied_message(applied.message);
+        if applied.changed {
             v2_sync::reproject_and_enrich(&self.studio, &mut self.workbench.vm, &mut self.sync);
+            self.record_notice("已移除串行效果，可撤销");
         }
-        rem.changed
+        applied.changed
     }
 
     pub fn wrap_device_in_container(&mut self, track_id: u64, device_id: u64) -> bool {
@@ -1154,17 +1156,40 @@ impl V2Controller {
         }) else {
             return false;
         };
-        let is_inst = orig_dev.inner.as_deref().is_some_and(|s| {
-            s.ports
+        if self.studio.is_track_frozen(tid) || self.studio.audio().is_some_and(|s| s.playing) {
+            self.record_notice("先停止播放并解冻轨道，再封装设备");
+            return false;
+        }
+        if !orig_dev.enabled {
+            self.record_notice("先启用设备，再封装");
+            return false;
+        }
+        if !is_layer_processor(&orig_dev) {
+            self.record_notice("保留原设备。请在设备链中另加 FX Layer");
+            return false;
+        }
+        let cross_modulation = self.studio.project().track(tid).is_some_and(|t| {
+            t.devices
                 .iter()
-                .any(|p| p.dir == PortDir::In && p.domain == PortDomain::Event)
-        }) || orig_dev.kind.as_str().contains("synth")
-            || orig_dev.kind.as_str().contains("drum");
-        let Some(suite_init) = build_container_suite_init(if is_inst {
-            "purloom.instrument-layer"
-        } else {
-            "purloom.fx-layer"
-        }) else {
+                .filter_map(|d| d.inner.as_deref())
+                .any(|s| {
+                    s.wires.iter().any(|w| w.to.node == Some(dev_id))
+                        || s.ports.iter().any(|p| {
+                            p.dir == PortDir::Out
+                                && p.key
+                                    .as_str()
+                                    .strip_prefix("mod.")
+                                    .and_then(|s| s.split_once('.'))
+                                    .and_then(|(id, _)| id.parse::<u64>().ok())
+                                    == Some(device_id)
+                        })
+                })
+        });
+        if cross_modulation || self.has_device_bindings(dev_id) {
+            self.record_notice("该设备带有自动化、调制或自定义面板，未封装");
+            return false;
+        }
+        let Some(suite_init) = build_wrapped_fx_container_suite_init(&orig_dev) else {
             return false;
         };
         let Ok(suite_mk) = ModuleKind::new(purloom_core::SUITE_KIND) else {
@@ -1187,7 +1212,7 @@ impl V2Controller {
                 self.workbench.vm.selected_device_id = new_id;
             }
             v2_sync::reproject_and_enrich(&self.studio, &mut self.workbench.vm, &mut self.sync);
-            self.record_notice("已封装为 2D 可扩展容器");
+            self.record_notice("已封装，L2 音量为 −∞ dB，调高即可混入");
         }
         applied.changed
     }
@@ -2478,184 +2503,409 @@ fn normalize_container_kind(kind: &str) -> Option<&'static str> {
     }
 }
 
+const CONTAINER_UNITY_GAIN_NORM: f64 = 120.0 / 144.0;
+
+fn suite_contains_node(suite: &Suite, target: DeviceId) -> bool {
+    suite.nodes.iter().any(|n| {
+        n.id == target
+            || n.inner
+                .as_deref()
+                .is_some_and(|inner| suite_contains_node(inner, target))
+    })
+}
+
+fn project_contains_suite_node(project: &purloom_core::Project, target: DeviceId) -> bool {
+    project.tracks().iter().any(|t| {
+        t.devices.iter().any(|d| {
+            d.inner
+                .as_deref()
+                .is_some_and(|s| suite_contains_node(s, target))
+        })
+    })
+}
+
+enum ParallelLayer<'a> {
+    Fx(&'a str),
+    Voice(
+        purloom_features::snapshot::InstrumentVoiceTarget,
+        purloom_widgets::OscWave,
+    ),
+}
+
+fn parallel_layer_commands(
+    owner: DeviceId,
+    suite: &Suite,
+    next_id: u64,
+    layer: ParallelLayer<'_>,
+    layer_y: f32,
+) -> Option<Vec<CoreCommand>> {
+    let leaf = |kind: &str, params| {
+        Some(CoreCommand::AddNode {
+            owner,
+            kind: ModuleKind::new(kind).ok()?,
+            module_version: 1,
+            params,
+            inner: None,
+        })
+    };
+    let wire = |from, output: &str, to, input: &str| {
+        Some(CoreCommand::Connect {
+            owner,
+            from: End {
+                node: from,
+                key: ParamKey::new(output).ok()?,
+            },
+            to: End {
+                node: to,
+                key: ParamKey::new(input).ok()?,
+            },
+            amount: 1.0,
+        })
+    };
+    let place = |node, x, y| {
+        Some(CoreCommand::SetNodePosition {
+            owner,
+            node,
+            position: Some(NodePosition::new(x, y).ok()?),
+        })
+    };
+    let gain = leaf(
+        "purloom.gain",
+        BTreeMap::from([(ParamKey::new("gain_db").ok()?, CONTAINER_UNITY_GAIN_NORM)]),
+    )?;
+    let first = DeviceId(next_id);
+    let module_kind = match layer {
+        ParallelLayer::Fx(kind) => kind,
+        ParallelLayer::Voice(target, wave) => {
+            use purloom_widgets::OscWave;
+            let previous = suite.wires.iter().find(|w| w.id.0 == target.feed_wire_id)?;
+            let note = DeviceId(target.note_id);
+            let shape = match wave {
+                OscWave::Sine => 0.0,
+                OscWave::Saw => 1.0 / 3.0,
+                OscWave::Square => 2.0 / 3.0,
+                OscWave::Triangle => 1.0,
+            };
+            let gain_id = DeviceId(next_id.checked_add(1)?);
+            let math_id = DeviceId(next_id.checked_add(2)?);
+            return Some(vec![
+                leaf(
+                    "purloom.osc",
+                    BTreeMap::from([(ParamKey::new("wave").ok()?, shape)]),
+                )?,
+                gain,
+                leaf(
+                    "purloom.audio-math",
+                    BTreeMap::from([(ParamKey::new("op").ok()?, 0.0)]),
+                )?,
+                CoreCommand::Disconnect { id: previous.id },
+                wire(Some(note), "pitch", Some(first), "pitch")?,
+                wire(Some(first), "out", Some(gain_id), "in")?,
+                CoreCommand::Connect {
+                    owner,
+                    from: previous.from.clone(),
+                    to: End {
+                        node: Some(math_id),
+                        key: ParamKey::new("a").ok()?,
+                    },
+                    amount: previous.amount,
+                },
+                wire(Some(gain_id), "out", Some(math_id), "b")?,
+                CoreCommand::Connect {
+                    owner,
+                    from: End {
+                        node: Some(math_id),
+                        key: ParamKey::new("out").ok()?,
+                    },
+                    to: previous.to.clone(),
+                    amount: 1.0,
+                },
+                place(first, 180.0, layer_y)?,
+                place(gain_id, 340.0, layer_y)?,
+                place(math_id, 480.0, layer_y * 0.5)?,
+            ]);
+        }
+    };
+    let kind = module_kind.trim();
+    let mut commands = vec![gain];
+    if kind.is_empty()
+        || kind.eq_ignore_ascii_case("empty")
+        || kind.eq_ignore_ascii_case("passthrough")
+        || kind == "purloom.gain"
+    {
+        commands.push(wire(None, "audio_in", Some(first), "in")?);
+        commands.push(place(first, 320.0, layer_y)?);
+    } else {
+        let kind = match kind {
+            "purloom.peak-eq" => "purloom.peq",
+            "purloom.delay" => "purloom.feedback_delay",
+            other => other,
+        };
+        let effect = DeviceId(next_id.checked_add(1)?);
+        commands.push(leaf(kind, BTreeMap::new())?);
+        commands.push(wire(None, "audio_in", Some(effect), "in")?);
+        commands.push(wire(Some(effect), "out", Some(first), "in")?);
+        commands.push(place(effect, 180.0, layer_y)?);
+        commands.push(place(first, 340.0, layer_y)?);
+    }
+    commands.push(wire(Some(first), "out", None, "audio_out")?);
+    Some(commands)
+}
+
+fn serial_reconnect(project: &Project, owner: DeviceId, id: DeviceId) -> Option<CoreCommand> {
+    let device = project.device(owner)?;
+    let suite = device.inner.as_deref()?;
+    let leaf = suite.nodes.iter().find(|d| d.id == id)?;
+    if !is_layer_processor(leaf)
+        || suite
+            .exposed
+            .iter()
+            .any(|e| e.node == id || matches!(e.key.as_str(), "mix" | "wet_mix"))
+        || device
+            .params
+            .keys()
+            .any(|k| matches!(k.as_str(), "mix" | "wet_mix"))
+    {
+        return None;
+    }
+    let rack = purloom_features::snapshot::project_suite_container(owner.0, suite)?;
+    let (layer, index) = rack.layers.iter().find_map(|l| {
+        l.cells
+            .iter()
+            .position(|c| c.node_id == id.0)
+            .map(|i| (l, i))
+    })?;
+    let gain = layer.effect_target?;
+    let prev = index
+        .checked_sub(1)
+        .map(|i| DeviceId(layer.cells[i].node_id));
+    let next = DeviceId(layer.cells.get(index + 1).map_or(gain, |cell| cell.node_id));
+    let mut incoming = suite.wires.iter().filter(|w| w.to.node == Some(id));
+    let mut outgoing = suite.wires.iter().filter(|w| w.from.node == Some(id));
+    let input = incoming.next()?;
+    let output = outgoing.next()?;
+    if incoming.next().is_some()
+        || outgoing.next().is_some()
+        || input.amount != 1.0
+        || input.from.node != prev
+        || output.to.node != Some(next)
+        || input.from.key.as_str() != if prev.is_some() { "out" } else { "audio_in" }
+        || input.to.key.as_str() != "in"
+        || output.from.key.as_str() != "out"
+        || output.to.key.as_str() != "in"
+    {
+        return None;
+    }
+    Some(CoreCommand::Connect {
+        owner,
+        from: input.from.clone(),
+        to: output.to.clone(),
+        amount: output.amount,
+    })
+}
+
+fn is_layer_processor(dev: &Device) -> bool {
+    dev.inner.is_none()
+        && dev.assets.is_empty()
+        && dev.module_version == 1
+        && matches!(
+            dev.kind.as_str(),
+            "purloom.lowpass" | "purloom.peq" | "purloom.gain"
+        )
+}
+
+fn layer_gain_node(id: u32, norm: f64) -> Option<Device> {
+    Some(Device {
+        id: DeviceId(u64::from(id)),
+        kind: ModuleKind::new("purloom.gain").ok()?,
+        module_version: 1,
+        enabled: true,
+        params: BTreeMap::from([(ParamKey::new("gain_db").ok()?, norm)]),
+        assets: BTreeMap::new(),
+        def: id,
+        inner: None,
+    })
+}
+
+fn build_wrapped_fx_container_suite_init(orig_dev: &Device) -> Option<SuiteInit> {
+    let mut wrapped_node = orig_dev.clone();
+    wrapped_node.id = DeviceId(1);
+    wrapped_node.def = 1;
+
+    let l1_gain = layer_gain_node(2, CONTAINER_UNITY_GAIN_NORM)?;
+    let l2_gain = layer_gain_node(3, 0.0)?;
+
+    Some(SuiteInit(Suite {
+        name: "FX Layer".to_owned(),
+        nodes: vec![wrapped_node, l1_gain, l2_gain],
+        node_positions: BTreeMap::new(),
+        wires: vec![
+            Wire {
+                id: WireId(10),
+                from: End {
+                    node: None,
+                    key: ParamKey::new("audio_in").ok()?,
+                },
+                to: End {
+                    node: Some(DeviceId(1)),
+                    key: ParamKey::new("in").ok()?,
+                },
+                amount: 1.0,
+            },
+            Wire {
+                id: WireId(11),
+                from: End {
+                    node: Some(DeviceId(1)),
+                    key: ParamKey::new("out").ok()?,
+                },
+                to: End {
+                    node: Some(DeviceId(2)),
+                    key: ParamKey::new("in").ok()?,
+                },
+                amount: 1.0,
+            },
+            Wire {
+                id: WireId(12),
+                from: End {
+                    node: Some(DeviceId(2)),
+                    key: ParamKey::new("out").ok()?,
+                },
+                to: End {
+                    node: None,
+                    key: ParamKey::new("audio_out").ok()?,
+                },
+                amount: 1.0,
+            },
+            Wire {
+                id: WireId(13),
+                from: End {
+                    node: None,
+                    key: ParamKey::new("audio_in").ok()?,
+                },
+                to: End {
+                    node: Some(DeviceId(3)),
+                    key: ParamKey::new("in").ok()?,
+                },
+                amount: 1.0,
+            },
+            Wire {
+                id: WireId(14),
+                from: End {
+                    node: Some(DeviceId(3)),
+                    key: ParamKey::new("out").ok()?,
+                },
+                to: End {
+                    node: None,
+                    key: ParamKey::new("audio_out").ok()?,
+                },
+                amount: 1.0,
+            },
+        ],
+        ports: vec![
+            SuitePort {
+                key: ParamKey::new("audio_in").ok()?,
+                domain: PortDomain::Audio,
+                dir: PortDir::In,
+                channels: 2,
+            },
+            SuitePort {
+                key: ParamKey::new("audio_out").ok()?,
+                domain: PortDomain::Audio,
+                dir: PortDir::Out,
+                channels: 2,
+            },
+        ],
+        exposed: Vec::new(),
+        panels: Vec::new(),
+        presets: Vec::new(),
+        origin: Some(SuiteRef {
+            kind: ModuleKind::new("purloom.fx-layer").ok()?,
+            version: 1,
+        }),
+    }))
+}
+
 fn build_container_suite_init(canonical_kind: &str) -> Option<SuiteInit> {
     match canonical_kind {
-        "purloom.fx-layer" => {
-            let mut peq_params = BTreeMap::new();
-            peq_params.insert(ParamKey::new("freq").ok()?, 0.56);
-            peq_params.insert(ParamKey::new("q").ok()?, 0.34);
-            peq_params.insert(ParamKey::new("gain_db").ok()?, 0.58);
-
-            let mut gain_params = BTreeMap::new();
-            gain_params.insert(ParamKey::new("gain_db").ok()?, 0.75);
-
-            let mut math_params = BTreeMap::new();
-            math_params.insert(ParamKey::new("op").ok()?, 0.0);
-            math_params.insert(ParamKey::new("mix").ok()?, 0.5);
-
-            let key_a = ParamKey::new("layer_a_gain").ok()?;
-            let key_b = ParamKey::new("layer_b_gain").ok()?;
-            let key_mix = ParamKey::new("mix").ok()?;
-            let gain_db_key = ParamKey::new("gain_db").ok()?;
-
-            Some(SuiteInit(Suite {
-                name: "FX Layer".to_owned(),
-                nodes: vec![
-                    Device {
-                        id: DeviceId(1),
-                        kind: ModuleKind::new("purloom.peq").ok()?,
-                        module_version: 1,
-                        enabled: true,
-                        params: peq_params,
-                        assets: BTreeMap::new(),
-                        def: 1,
-                        inner: None,
-                    },
-                    Device {
-                        id: DeviceId(2),
-                        kind: ModuleKind::new("purloom.gain").ok()?,
-                        module_version: 1,
-                        enabled: true,
-                        params: gain_params,
-                        assets: BTreeMap::new(),
-                        def: 2,
-                        inner: None,
-                    },
-                    Device {
-                        id: DeviceId(3),
-                        kind: ModuleKind::new("purloom.audio-math").ok()?,
-                        module_version: 1,
-                        enabled: true,
-                        params: math_params,
-                        assets: BTreeMap::new(),
-                        def: 3,
-                        inner: None,
-                    },
-                ],
-                node_positions: BTreeMap::new(),
-                wires: vec![
-                    Wire {
-                        id: WireId(10),
-                        from: End {
-                            node: None,
-                            key: ParamKey::new("audio_in").ok()?,
-                        },
-                        to: End {
-                            node: Some(DeviceId(1)),
-                            key: ParamKey::new("in").ok()?,
-                        },
-                        amount: 1.0,
-                    },
-                    Wire {
-                        id: WireId(11),
-                        from: End {
-                            node: None,
-                            key: ParamKey::new("audio_in").ok()?,
-                        },
-                        to: End {
-                            node: Some(DeviceId(2)),
-                            key: ParamKey::new("in").ok()?,
-                        },
-                        amount: 1.0,
-                    },
-                    Wire {
-                        id: WireId(12),
-                        from: End {
-                            node: Some(DeviceId(1)),
-                            key: ParamKey::new("out").ok()?,
-                        },
-                        to: End {
-                            node: Some(DeviceId(3)),
-                            key: ParamKey::new("a").ok()?,
-                        },
-                        amount: 1.0,
-                    },
-                    Wire {
-                        id: WireId(13),
-                        from: End {
-                            node: Some(DeviceId(2)),
-                            key: ParamKey::new("out").ok()?,
-                        },
-                        to: End {
-                            node: Some(DeviceId(3)),
-                            key: ParamKey::new("b").ok()?,
-                        },
-                        amount: 1.0,
-                    },
-                    Wire {
-                        id: WireId(14),
-                        from: End {
-                            node: Some(DeviceId(3)),
-                            key: ParamKey::new("out").ok()?,
-                        },
-                        to: End {
-                            node: None,
-                            key: ParamKey::new("audio_out").ok()?,
-                        },
-                        amount: 1.0,
-                    },
-                ],
-                ports: vec![
-                    SuitePort {
+        "purloom.fx-layer" => Some(SuiteInit(Suite {
+            name: "FX Layer".to_owned(),
+            nodes: vec![
+                layer_gain_node(1, CONTAINER_UNITY_GAIN_NORM)?,
+                layer_gain_node(2, CONTAINER_UNITY_GAIN_NORM)?,
+            ],
+            node_positions: BTreeMap::new(),
+            wires: vec![
+                Wire {
+                    id: WireId(10),
+                    from: End {
+                        node: None,
                         key: ParamKey::new("audio_in").ok()?,
-                        domain: PortDomain::Audio,
-                        dir: PortDir::In,
-                        channels: 2,
                     },
-                    SuitePort {
+                    to: End {
+                        node: Some(DeviceId(1)),
+                        key: ParamKey::new("in").ok()?,
+                    },
+                    amount: 1.0,
+                },
+                Wire {
+                    id: WireId(11),
+                    from: End {
+                        node: Some(DeviceId(1)),
+                        key: ParamKey::new("out").ok()?,
+                    },
+                    to: End {
+                        node: None,
                         key: ParamKey::new("audio_out").ok()?,
-                        domain: PortDomain::Audio,
-                        dir: PortDir::Out,
-                        channels: 2,
                     },
-                ],
-                exposed: vec![
-                    Exposed {
-                        key: key_a.clone(),
-                        name: "Layer A Gain".to_owned(),
-                        node: DeviceId(1),
-                        target: gain_db_key.clone(),
+                    amount: 1.0,
+                },
+                Wire {
+                    id: WireId(12),
+                    from: End {
+                        node: None,
+                        key: ParamKey::new("audio_in").ok()?,
                     },
-                    Exposed {
-                        key: key_b.clone(),
-                        name: "Layer B Gain".to_owned(),
-                        node: DeviceId(2),
-                        target: gain_db_key,
+                    to: End {
+                        node: Some(DeviceId(2)),
+                        key: ParamKey::new("in").ok()?,
                     },
-                    Exposed {
-                        key: key_mix.clone(),
-                        name: "Layer Mix".to_owned(),
-                        node: DeviceId(3),
-                        target: key_mix.clone(),
+                    amount: 1.0,
+                },
+                Wire {
+                    id: WireId(13),
+                    from: End {
+                        node: Some(DeviceId(2)),
+                        key: ParamKey::new("out").ok()?,
                     },
-                ],
-                panels: vec![Panel {
-                    id: PanelId(20),
-                    name: "FX Layer".to_owned(),
-                    schema: 1,
-                    bindings: vec![
-                        Binding {
-                            control: "layer_a_gain".to_owned(),
-                            exposed: key_a,
-                        },
-                        Binding {
-                            control: "layer_b_gain".to_owned(),
-                            exposed: key_b,
-                        },
-                        Binding {
-                            control: "mix".to_owned(),
-                            exposed: key_mix,
-                        },
-                    ],
-                    blob: serde_json::json!({"layout": "row"}),
-                }],
-                presets: Vec::new(),
-                origin: Some(SuiteRef {
-                    kind: ModuleKind::new("purloom.fx-layer").ok()?,
-                    version: 1,
-                }),
-            }))
-        }
+                    to: End {
+                        node: None,
+                        key: ParamKey::new("audio_out").ok()?,
+                    },
+                    amount: 1.0,
+                },
+            ],
+            ports: vec![
+                SuitePort {
+                    key: ParamKey::new("audio_in").ok()?,
+                    domain: PortDomain::Audio,
+                    dir: PortDir::In,
+                    channels: 2,
+                },
+                SuitePort {
+                    key: ParamKey::new("audio_out").ok()?,
+                    domain: PortDomain::Audio,
+                    dir: PortDir::Out,
+                    channels: 2,
+                },
+            ],
+            exposed: Vec::new(),
+            panels: Vec::new(),
+            presets: Vec::new(),
+            origin: Some(SuiteRef {
+                kind: ModuleKind::new("purloom.fx-layer").ok()?,
+                version: 1,
+            }),
+        })),
         "purloom.instrument-layer" => {
             let mut note_params = BTreeMap::new();
             note_params.insert(ParamKey::new("voices").ok()?, 0.111_111_11);
@@ -2667,8 +2917,7 @@ fn build_container_suite_init(canonical_kind: &str) -> Option<SuiteInit> {
             osc_b_params.insert(ParamKey::new("wave").ok()?, 0.666_666_7);
 
             let mut math_params = BTreeMap::new();
-            math_params.insert(ParamKey::new("op").ok()?, 1.0);
-            math_params.insert(ParamKey::new("mix").ok()?, 0.5);
+            math_params.insert(ParamKey::new("op").ok()?, 0.0);
 
             let mut lp_params = BTreeMap::new();
             lp_params.insert(ParamKey::new("cutoff").ok()?, 0.62);
@@ -2680,7 +2929,6 @@ fn build_container_suite_init(canonical_kind: &str) -> Option<SuiteInit> {
             adsr_params.insert(ParamKey::new("sustain").ok()?, 0.72);
             adsr_params.insert(ParamKey::new("release").ok()?, 0.42);
 
-            let mix_key = ParamKey::new("mix").ok()?;
             let cutoff_key = ParamKey::new("cutoff").ok()?;
             let attack_key = ParamKey::new("attack").ok()?;
             let release_key = ParamKey::new("release").ok()?;
@@ -2768,6 +3016,8 @@ fn build_container_suite_init(canonical_kind: &str) -> Option<SuiteInit> {
                         def: 8,
                         inner: None,
                     },
+                    layer_gain_node(21, CONTAINER_UNITY_GAIN_NORM)?,
+                    layer_gain_node(22, CONTAINER_UNITY_GAIN_NORM)?,
                 ],
                 node_positions: BTreeMap::new(),
                 wires: vec![
@@ -2822,7 +3072,7 @@ fn build_container_suite_init(canonical_kind: &str) -> Option<SuiteInit> {
                     Wire {
                         id: WireId(14),
                         from: End {
-                            node: Some(DeviceId(2)),
+                            node: Some(DeviceId(21)),
                             key: ParamKey::new("out").ok()?,
                         },
                         to: End {
@@ -2834,7 +3084,7 @@ fn build_container_suite_init(canonical_kind: &str) -> Option<SuiteInit> {
                     Wire {
                         id: WireId(15),
                         from: End {
-                            node: Some(DeviceId(3)),
+                            node: Some(DeviceId(22)),
                             key: ParamKey::new("out").ok()?,
                         },
                         to: End {
@@ -2903,6 +3153,30 @@ fn build_container_suite_init(canonical_kind: &str) -> Option<SuiteInit> {
                         },
                         amount: 1.0,
                     },
+                    Wire {
+                        id: WireId(23),
+                        from: End {
+                            node: Some(DeviceId(2)),
+                            key: ParamKey::new("out").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(21)),
+                            key: ParamKey::new("in").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(24),
+                        from: End {
+                            node: Some(DeviceId(3)),
+                            key: ParamKey::new("out").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(22)),
+                            key: ParamKey::new("in").ok()?,
+                        },
+                        amount: 1.0,
+                    },
                 ],
                 ports: vec![
                     SuitePort {
@@ -2919,12 +3193,6 @@ fn build_container_suite_init(canonical_kind: &str) -> Option<SuiteInit> {
                     },
                 ],
                 exposed: vec![
-                    Exposed {
-                        key: mix_key.clone(),
-                        name: "Layer Balance".to_owned(),
-                        node: DeviceId(4),
-                        target: mix_key.clone(),
-                    },
                     Exposed {
                         key: cutoff_key.clone(),
                         name: "Cutoff".to_owned(),
@@ -2949,10 +3217,6 @@ fn build_container_suite_init(canonical_kind: &str) -> Option<SuiteInit> {
                     name: "Instrument Layer".to_owned(),
                     schema: 1,
                     bindings: vec![
-                        Binding {
-                            control: "mix".to_owned(),
-                            exposed: mix_key,
-                        },
                         Binding {
                             control: "cutoff".to_owned(),
                             exposed: cutoff_key,

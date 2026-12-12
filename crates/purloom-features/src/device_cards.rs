@@ -1658,7 +1658,11 @@ pub(crate) fn paint_device_card_with_overlay(
     if card.preset_rect.width > 0.0 {
         let preset_id = ID_DEV_PRESET_BASE.child(dev.id);
         let preset_hovered = input.hovered() == Some(preset_id);
-        let preset_txt = format!("{} ⌄", dev.preset);
+        let preset_txt = if card.preset_rect.width < 25.0 {
+            "⌄".to_owned()
+        } else {
+            format!("{} ⌄", dev.preset)
+        };
         ctx.text.draw_label(
             &preset_txt,
             &type_scale::SMALL_10_5,
@@ -1678,7 +1682,7 @@ pub(crate) fn paint_device_card_with_overlay(
     let accent = if dev.enabled { track_color } else { pal.muted };
 
     if let (Some(cm), Some(cont)) = (&card.container_matrix, &dev.container) {
-        paint_container_matrix_body(ctx, card.device_id, cm, cont, accent, input);
+        paint_container_matrix_body(ctx, dev, cm, cont, accent, input);
     } else {
         match &dev.kind {
             DeviceKindVm::PolySynth => {
@@ -2100,12 +2104,13 @@ fn paint_ladder_body(
 
 fn paint_container_matrix_body(
     ctx: &mut PaintCtx<'_>,
-    owner_device_id: u64,
+    dev: &DeviceVm,
     cm: &super::ContainerMatrixLayout,
     cont: &crate::snapshot::DeviceContainerVm,
     accent: Color,
     input: &InputState,
 ) {
+    let owner_device_id = dev.id;
     let pal = ctx.palette;
     draw_well(
         cm.well_rect,
@@ -2119,144 +2124,227 @@ fn paint_container_matrix_body(
         radius: radius::CONTROL + 2.0,
     });
 
-    for (li, layer) in cont.layers.iter().enumerate() {
-        let layer_cells: Vec<&super::ContainerCellLayout> =
-            cm.cells.iter().filter(|c| c.layer_index == li).collect();
-        let Some(first_c) = layer_cells.first() else {
+    for row in &cm.rows {
+        let li = row.layer_index;
+        let Some(layer) = cont.layers.get(li) else {
             continue;
         };
-        let ry = first_c.rect.y;
-        let rh = first_c.rect.height;
-        let badge_r = Rect::new(
-            cm.well_rect.x + 6.0,
-            ry + (rh - 18.0).max(0.0) * 0.5,
-            24.0,
-            18.0_f32.min(rh),
-        );
-        ctx.cmds.push(Command::RoundedRect {
-            rect: badge_r,
-            radii: [4.0; 4],
-            fill: pal.sheet_2,
-            border_width: 0.75,
-            border_color: pal.line,
-        });
-        ctx.text.draw_label(
-            &layer.name,
-            &type_scale::CAPTION_10.with_weight(600),
-            badge_r,
-            TextAlign::Center,
-            pal.sub,
-            ctx.cmds,
-        );
-
-        for (ci, cl) in layer_cells.iter().enumerate() {
-            if ci > 0 {
-                let prev = layer_cells[ci - 1];
-                let ay = cl.rect.center().y;
-                ctx.cmds.push(Command::Line {
-                    from: Point::new(prev.rect.right() + 1.0, ay),
-                    to: Point::new(cl.rect.x - 2.0, ay),
-                    width: 1.5,
-                    color: accent.with_alpha(0.75),
-                });
-            }
-            let Some(cell_vm) = layer.cells.get(cl.stage_index) else {
-                continue;
-            };
-            let wid = super::ID_CONTAINER_CELL_BASE.child((owner_device_id << 24) ^ cl.node_id);
-            let hovered = input.hovered() == Some(wid);
-            let fill = if !cell_vm.enabled {
-                pal.sheet_2.with_alpha(0.65)
-            } else if hovered {
-                pal.raised
-            } else {
-                pal.sheet
-            };
+        let layer_cells: Vec<&super::ContainerCellLayout> =
+            cm.cells.iter().filter(|c| c.layer_index == li).collect();
+        if let Some((id, _)) = row.effect_menu {
+            purloom_widgets::draw_select_chip(
+                ctx,
+                row.badge_rect,
+                &layer.name,
+                WidgetState::from_input(id, input),
+            );
+        } else {
             ctx.cmds.push(Command::RoundedRect {
-                rect: cl.rect,
+                rect: row.badge_rect,
+                radii: [4.0; 4],
+                fill: pal.sheet_2,
+                border_width: 0.75,
+                border_color: pal.line,
+            });
+            ctx.text.draw_label(
+                &layer.name,
+                &type_scale::CAPTION_10.with_weight(600),
+                row.badge_rect,
+                TextAlign::Center,
+                pal.sub,
+                ctx.cmds,
+            );
+        }
+        if let Some(empty_r) = row.empty_slot_rect {
+            ctx.cmds.push(Command::RoundedRect {
+                rect: empty_r,
                 radii: [6.0; 4],
-                fill,
-                border_width: if hovered { 1.25 } else { 1.0 },
-                border_color: if hovered {
-                    pal.select
-                } else if cell_vm.enabled {
-                    pal.line_strong
+                fill: pal.sheet.with_alpha(0.42),
+                border_width: 0.75,
+                border_color: pal.line.with_alpha(0.70),
+            });
+            ctx.text.draw_label(
+                "空层 · 直通",
+                &type_scale::CAPTION_10,
+                Rect::new(
+                    empty_r.x + 8.0,
+                    empty_r.y,
+                    (empty_r.width - 16.0).max(8.0),
+                    empty_r.height,
+                ),
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+        } else {
+            for (ci, cl) in layer_cells.iter().enumerate() {
+                if ci > 0 {
+                    let prev = layer_cells[ci - 1];
+                    let ay = cl.rect.center().y;
+                    ctx.cmds.push(Command::Line {
+                        from: Point::new(prev.rect.right() + 1.0, ay),
+                        to: Point::new(cl.rect.x - 2.0, ay),
+                        width: 1.5,
+                        color: accent.with_alpha(0.75),
+                    });
+                }
+                let Some(cell_vm) = layer.cells.get(cl.stage_index) else {
+                    continue;
+                };
+                let wid = super::ID_CONTAINER_CELL_BASE.child((owner_device_id << 24) ^ cl.node_id);
+                let hovered = input.hovered() == Some(wid) || input.focus() == Some(wid);
+                let fill = if !cell_vm.enabled {
+                    pal.sheet_2.with_alpha(0.65)
+                } else if hovered {
+                    pal.raised
                 } else {
-                    pal.line
-                },
-            });
-            let led_col = if !cell_vm.enabled {
-                pal.muted.with_alpha(0.45)
-            } else if cell_vm.domain_badge == "INST" {
-                pal.playhead
-            } else if cell_vm.domain_badge == "MOD" {
-                pal.select
-            } else {
-                accent
-            };
-            ctx.cmds.push(Command::Circle {
-                center: Point::new(cl.rect.x + 8.0, cl.rect.y + 10.0),
-                radius: 3.0,
-                color: led_col,
-            });
-            let txt_x = cl.rect.x + 15.0;
-            let txt_w = (cl.rect.right() - txt_x - 4.0).max(10.0);
-            if cl.rect.height >= 30.0 {
-                ctx.text.draw_label(
-                    &cell_vm.label,
-                    &type_scale::CAPTION_10.with_weight(600),
-                    Rect::new(txt_x, cl.rect.y + 2.0, txt_w, 14.0),
-                    TextAlign::Start,
-                    if cell_vm.enabled { pal.ink } else { pal.muted },
-                    ctx.cmds,
-                );
-                ctx.text.draw_label(
-                    &cell_vm.primary_readout,
-                    &type_scale::CAPTION_10,
-                    Rect::new(txt_x, cl.rect.y + 15.0, txt_w, 13.0),
-                    TextAlign::Start,
-                    pal.muted,
-                    ctx.cmds,
-                );
-            } else {
-                ctx.text.draw_label(
-                    &cell_vm.label,
-                    &type_scale::CAPTION_10.with_weight(600),
-                    Rect::new(txt_x, cl.rect.y, txt_w, cl.rect.height),
-                    TextAlign::Start,
-                    if cell_vm.enabled { pal.ink } else { pal.muted },
-                    ctx.cmds,
-                );
+                    pal.sheet
+                };
+                ctx.cmds.push(Command::RoundedRect {
+                    rect: cl.rect,
+                    radii: [6.0; 4],
+                    fill,
+                    border_width: if hovered { 1.25 } else { 1.0 },
+                    border_color: if hovered {
+                        pal.select
+                    } else if cell_vm.enabled {
+                        pal.line_strong
+                    } else {
+                        pal.line
+                    },
+                });
+                let led_col = if !cell_vm.enabled {
+                    pal.muted.with_alpha(0.45)
+                } else if cell_vm.domain_badge == "INST" {
+                    pal.playhead
+                } else if cell_vm.domain_badge == "MOD" {
+                    pal.select
+                } else if cell_vm.domain_badge == "PASS" {
+                    pal.muted
+                } else {
+                    accent
+                };
+                ctx.cmds.push(Command::Circle {
+                    center: Point::new(cl.rect.x + 8.0, cl.rect.y + 10.0),
+                    radius: 3.0,
+                    color: led_col,
+                });
+                let txt_x = cl.rect.x + 15.0;
+                let txt_w = (cl.rect.right() - txt_x - 4.0).max(10.0);
+                if cl.rect.height >= 30.0 {
+                    ctx.text.draw_label(
+                        &cell_vm.label,
+                        &type_scale::CAPTION_10.with_weight(600),
+                        Rect::new(txt_x, cl.rect.y + 2.0, txt_w, 14.0),
+                        TextAlign::Start,
+                        if cell_vm.enabled { pal.ink } else { pal.muted },
+                        ctx.cmds,
+                    );
+                    let readout = cell_vm.readout(dev, |candidate| {
+                        ctx.text.measure(candidate, &type_scale::CAPTION_10).0 <= txt_w
+                    });
+                    ctx.text.draw_label(
+                        &readout,
+                        &type_scale::CAPTION_10,
+                        Rect::new(txt_x, cl.rect.y + 15.0, txt_w, 13.0),
+                        TextAlign::Start,
+                        pal.muted,
+                        ctx.cmds,
+                    );
+                } else {
+                    ctx.text.draw_label(
+                        &cell_vm.label,
+                        &type_scale::CAPTION_10.with_weight(600),
+                        Rect::new(txt_x, cl.rect.y, txt_w, cl.rect.height),
+                        TextAlign::Start,
+                        if cell_vm.enabled { pal.ink } else { pal.muted },
+                        ctx.cmds,
+                    );
+                }
             }
         }
-        if let Some(&(_, add_r)) = cm.add_stage_btns.iter().find(|&&(idx, _)| idx == li) {
-            if let Some(last_c) = layer_cells.last() {
-                let ay = add_r.center().y;
-                ctx.cmds.push(Command::Line {
-                    from: Point::new(last_c.rect.right() + 1.0, ay),
-                    to: Point::new(add_r.x - 1.0, ay),
-                    width: 1.0,
-                    color: pal.line_strong,
-                });
-            }
-            let wid = super::ID_CONTAINER_ADD_STAGE_BASE.child((owner_device_id << 8) | li as u64);
-            draw_pill_button(
+
+        let add_r = row.add_stage_btn;
+        if let Some(last_c) = layer_cells
+            .last()
+            .filter(|_| !cm.pagers.iter().any(|page| page.layer == Some(li)))
+        {
+            let ay = add_r.center().y;
+            ctx.cmds.push(Command::Line {
+                from: Point::new(last_c.rect.right() + 1.0, ay),
+                to: Point::new(add_r.x - 1.0, ay),
+                width: 1.0,
+                color: pal.line_strong,
+            });
+        }
+        let wid = super::ID_CONTAINER_ADD_STAGE_BASE.child((owner_device_id << 8) | li as u64);
+        draw_pill_button(
+            ctx,
+            add_r,
+            None,
+            Some(Icon::Plus),
+            PillVariant::Neutral,
+            WidgetState::from_input(wid, input),
+        );
+
+        if let Some((gid, gr)) = row.gain_knob {
+            let knob_wid = super::ID_CONTAINER_LAYER_GAIN_BASE.child((owner_device_id << 24) ^ gid);
+            let knob_size = gr.height.min(22.0);
+            let knob_r = Rect::new(gr.x, gr.center().y - knob_size * 0.5, knob_size, knob_size);
+            purloom_widgets::draw_knob(
                 ctx,
-                add_r,
-                None,
-                Some(Icon::Plus),
-                PillVariant::Neutral,
-                WidgetState::from_input(wid, input),
+                knob_r,
+                &purloom_widgets::KnobSpec::new(layer.gain_norm, accent)
+                    .default_value(crate::snapshot::CONTAINER_UNITY_GAIN_NORM)
+                    .style(purloom_widgets::KnobStyle::Mini),
+                WidgetState::from_input(knob_wid, input),
+            );
+            let db_lbl = crate::snapshot::format_container_layer_gain_db(layer.gain_norm);
+            let txt_x = knob_r.right() + 2.0;
+            let txt_w = (gr.right() - txt_x).max(8.0);
+            ctx.text.draw_label(
+                &db_lbl,
+                &type_scale::CAPTION_10,
+                Rect::new(txt_x, gr.y, txt_w, gr.height),
+                TextAlign::Start,
+                pal.sub,
+                ctx.cmds,
             );
         }
     }
 
+    for page in &cm.pagers {
+        for &(id, rect, icon, target) in &page.buttons {
+            draw_pill_button(
+                ctx,
+                rect,
+                None,
+                Some(icon),
+                PillVariant::Neutral,
+                WidgetState::from_input(id, input).disabled(target.is_none()),
+            );
+        }
+        if !page.label_rect.is_empty() {
+            ctx.text.draw_label(
+                &page.label,
+                &type_scale::CAPTION_10,
+                page.label_rect,
+                TextAlign::Center,
+                pal.sub,
+                ctx.cmds,
+            );
+        }
+    }
     if !cm.add_layer_btn.is_empty() {
         let wid = super::ID_CONTAINER_ADD_LAYER_BASE.child(owner_device_id);
         draw_pill_button(
             ctx,
             cm.add_layer_btn,
-            Some("+ 扩展并行层"),
+            Some(if cm.voice_target.is_some() {
+                "添加声部…"
+            } else {
+                "+ 扩展并行层"
+            }),
             Some(Icon::Layers),
             PillVariant::Neutral,
             WidgetState::from_input(wid, input),

@@ -336,6 +336,62 @@ fn a_stalled_ui_thread_does_not_lose_the_take_at_192_khz() {
 }
 
 #[test]
+fn active_take_survives_desktop_project_commands_and_close_while_finalizing() {
+    use purloom_app::{lifecycle::NativeV2Dialogs, V2Controller};
+    use purloom_features::V2Action;
+    let mut rig = Rig::open("a3-desktop-close", 48_000);
+    rig.begin_take().expect("start take");
+    rig.deliver_seconds(1);
+    rig.align();
+    let original = rig.studio.generation();
+    let next = rig.temp.join("different");
+    let studio = std::mem::replace(&mut rig.studio, Studio::empty(Services::headless()));
+    let mut controller = V2Controller::new(studio, None, true, Box::new(NativeV2Dialogs));
+    for action in [
+        V2Action::CloseWindow,
+        V2Action::NewProject {
+            folder: Some(next.clone()),
+        },
+        V2Action::OpenProject {
+            folder: Some(next.clone()),
+        },
+        V2Action::SaveAs {
+            folder: Some(next.clone()),
+        },
+        V2Action::Save,
+    ] {
+        controller.dispatch_actions(&[action]);
+        assert!(
+            matches!(
+                controller.studio().recording_activity(),
+                RecordingActivity::Active(_)
+            ),
+            "the request discarded a live take"
+        );
+        assert!(controller.studio().question().is_none());
+        assert_eq!(controller.studio().generation(), original);
+        assert!(!controller.should_close() && !next.exists());
+    }
+    controller.studio_mut().stop_recording().expect("stop take");
+    controller.dispatch_actions(&[V2Action::CloseWindow]);
+    assert!(!controller.should_close() && controller.studio().question().is_none());
+    std::mem::swap(controller.studio_mut(), &mut rig.studio);
+    let port = rig.port();
+    rig.input
+        .deliver(port.clock.now_ns(), rig.next_frame, rig.block_frames());
+    rig.until("finalized", |studio| {
+        studio.recording_activity() == RecordingActivity::Idle
+    });
+    let clip = rig.finished().expect("one completed take");
+    let samples = rig.recorded_samples(&clip);
+    assert!(clip.frames > 0 && samples.len() == clip.frames as usize * 2);
+    assert_eq!(clip.frames, rig.next_frame);
+    assert_eq!(max_abs_diff_from_ramp(&samples, 0), 0.0);
+    assert_eq!(rig.studio.project().clips().len(), 1);
+    assert!(rig.studio.undo().changed && rig.studio.project().clips().is_empty());
+}
+
+#[test]
 fn a_take_is_undone_in_one_step() {
     let mut rig = Rig::open("a3-undo", 48_000);
     let before = without_next_id(&save_to_string(rig.studio.project()));

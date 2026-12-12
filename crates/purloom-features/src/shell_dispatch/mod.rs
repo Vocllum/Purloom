@@ -241,6 +241,27 @@ impl V2Workbench {
         }
     }
 
+    pub fn release_automation_drag(&mut self) {
+        if !matches!(
+            self.drag,
+            Some(
+                ActiveDrag::Fader { .. }
+                    | ActiveDrag::TrackGain { .. }
+                    | ActiveDrag::TrackPan { .. }
+                    | ActiveDrag::Knob { .. }
+                    | ActiveDrag::EqBand { .. }
+            )
+        ) {
+            return;
+        }
+        self.input.release_capture();
+        self.drag = None;
+        self.eq_interactive.dragging = None;
+        self.drag_active = false;
+        self.workspace.hover_hint = None;
+        self.release_press_spring();
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn dispatch_ui_events(
         &mut self,
@@ -262,8 +283,8 @@ impl V2Workbench {
                     self.handle_hover_leave();
                 }
                 UiEvent::Escape => {
-                    if self.inline_edit.is_some() {
-                        self.inline_edit = None;
+                    if let Some(edit) = self.inline_edit.take() {
+                        self.restore_layer_focus(&edit);
                     } else if self.context_menu.is_some() {
                         self.context_menu = None;
                     } else if self.popover != ActivePopover::None {
@@ -337,6 +358,11 @@ impl V2Workbench {
                     self.finish_drag(true, None, arr_l, comp_l, dock_l, actions);
                 }
                 UiEvent::Scroll { id, delta, mods } => {
+                    if self.drag_active
+                        && matches!(self.drag.as_ref(), Some(ActiveDrag::Knob { .. }))
+                    {
+                        continue;
+                    }
                     if !self.wheel_scrolls_dock(id, delta, dock_l) {
                         self.handle_scroll_event(id, delta, mods, arr_l, side_l, actions);
                     }

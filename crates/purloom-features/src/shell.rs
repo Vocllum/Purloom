@@ -35,6 +35,7 @@ use crate::inspector::{self, InspectorHits};
 use crate::peek::{self, PeekLayout};
 use crate::piano_roll;
 use crate::sidebar;
+use crate::snapshot::UnsavedChoice;
 use crate::snapshot::{ClipKindVm, ControlPhase, StudioViewModel, TrackKindVm, V2Action, ViewMode};
 use crate::topbar::{self, TopBarAutoMode, TopBarLayout, TOPBAR_H};
 use dispatch::ActiveDrag;
@@ -52,6 +53,9 @@ pub(crate) const ID_PEEK_XFADE_LEN: WidgetId = WidgetId::named("peek.xfade.len")
 pub(crate) const ID_MOD_MAP_DONE: WidgetId = WidgetId::named("shell.mod_map.done");
 pub(crate) const ID_CLAP_BANNER_RELOAD: WidgetId = WidgetId::named("shell.clap_banner.reload");
 pub(crate) const ID_CLAP_BANNER_DISMISS: WidgetId = WidgetId::named("shell.clap_banner.dismiss");
+const UNSAVED_SAVE: WidgetId = WidgetId::named("shell.unsaved.save");
+const UNSAVED_DISCARD: WidgetId = WidgetId::named("shell.unsaved.discard");
+const UNSAVED_CANCEL: WidgetId = WidgetId::named("shell.unsaved.cancel");
 pub(crate) const ID_DIALOG_CLOSE: WidgetId = WidgetId::named("shell.dialog.close");
 pub(crate) const ID_DIALOG_PRIMARY: WidgetId = WidgetId::named("shell.dialog.primary");
 pub(crate) const ID_DIALOG_SECONDARY: WidgetId = WidgetId::named("shell.dialog.secondary");
@@ -89,6 +93,7 @@ const OVL_IO_OUT_MENU: OverlayId = OverlayId(1_000_019);
 const OVL_AUTO_TARGET_MENU: OverlayId = OverlayId(1_000_020);
 const OVL_AUTO_MODE_MENU: OverlayId = OverlayId(1_000_021);
 const OVL_TOPBAR_AUTO_MODE_MENU: OverlayId = OverlayId(1_000_022);
+const OVL_SELBAR_MORE: OverlayId = OverlayId(1_000_024);
 
 pub(crate) const ENGINE_SAMPLE_RATES: [u32; 4] = [44_100, 48_000, 88_200, 96_000];
 pub(crate) const ENGINE_BUFFER_SIZES: [u32; 5] = [64, 128, 256, 512, 1024];
@@ -114,6 +119,7 @@ pub struct ClapCrashBanner {
 pub enum ShellDialogSlot {
     Preferences { active_tab: u8 },
     CrashRecovery { journal_summary: String },
+    UnsavedChanges { save_as: bool },
     PluginScan { status: String },
 }
 
@@ -191,6 +197,7 @@ pub(crate) enum ActivePopover {
     AutoTargetMenu,
     AutoModeMenu,
     TopBarAutoModeMenu,
+    SelectionBarMore,
 }
 
 pub(crate) const ASSISTANT_QUICK_PROMPTS: &[(&str, &str)] = &[
@@ -217,10 +224,7 @@ pub(crate) const HYBRID_MIDI_OPTIONS: &[&str] =
 pub(crate) const HYBRID_AUDIO_OPTIONS: &[&str] =
     &["立体声输入 1–2", "立体声输入 3–4", "单声道输入 1", "无输入"];
 
-pub(crate) const INSP_AUTO_MODE_OPTIONS: &[(&str, &str, bool)] =
-    &[("只读", "Read only", false), ("锁存", "Write armed", true)];
-
-pub(crate) const TOPBAR_AUTO_MODE_OPTIONS: &[(TopBarAutoMode, &str, &str)] = &[
+pub(crate) const AUTO_MODE_OPTIONS: &[(TopBarAutoMode, &str, &str)] = &[
     (TopBarAutoMode::Read, "Read", "仅读取自动化"),
     (TopBarAutoMode::Touch, "Touch", "触碰写入后回弹"),
     (TopBarAutoMode::Latch, "Latch", "锁定写入当前值"),
@@ -307,6 +311,16 @@ pub struct V2FrameOutput {
     pub wants_redraw: bool,
 }
 
+#[derive(PartialEq)]
+pub(crate) struct SelectionBarContext {
+    window_width: f32,
+    center_width: f32,
+    center_x: f32,
+    clip: u64,
+    selection: Vec<u64>,
+    range: Option<(u64, f64, f64)>,
+}
+
 /// Complete Purloom Studio v2 GPU workbench state.
 pub struct V2Workbench {
     pub workspace: Workspace,
@@ -316,6 +330,7 @@ pub struct V2Workbench {
     pub clip_dock: ClipDockState,
     pub launcher_open: bool,
     pub launcher_width: f32,
+    pub(crate) launcher_in_left_slot: bool,
     pub clap_crash_banner: Option<ClapCrashBanner>,
     pub active_dialog: Option<ShellDialogSlot>,
     pub settings_state: crate::dialogs_settings::SettingsModalState,
@@ -340,6 +355,8 @@ pub struct V2Workbench {
     pub(crate) drag_active: bool,
     pub(crate) last_press_pos: Option<Point>,
     pub(crate) popover: ActivePopover,
+    pub(crate) selbar_folded_items: Vec<crate::selection_bar::SelectionBarFoldedItem>,
+    pub(crate) selbar_more_ctx: Option<SelectionBarContext>,
     pub(crate) context_menu: Option<clicks::popover::ContextMenuState>,
     pub(crate) param_clipboard: Option<f32>,
     pub(crate) inline_edit: Option<clicks::popover::InlineNumericSession>,
@@ -380,6 +397,7 @@ impl V2Workbench {
             clip_dock: ClipDockState::default(),
             launcher_open: false,
             launcher_width: 196.0,
+            launcher_in_left_slot: false,
             clap_crash_banner: None,
             active_dialog: None,
             settings_state: crate::dialogs_settings::SettingsModalState::default(),
@@ -404,6 +422,8 @@ impl V2Workbench {
             drag_active: false,
             last_press_pos: None,
             popover: ActivePopover::None,
+            selbar_folded_items: Vec::new(),
+            selbar_more_ctx: None,
             context_menu: None,
             param_clipboard: None,
             inline_edit: None,
@@ -448,6 +468,29 @@ impl V2Workbench {
 
     pub fn clear_clap_crash_banner(&mut self) {
         self.clap_crash_banner = None;
+    }
+
+    /// A menu from the previous project must never edit a reused device ID.
+    pub fn clear_project_transients(&mut self) {
+        self.context_menu = None;
+        self.inline_edit = None;
+        self.arranger_range = None;
+        self.input = InputState::new();
+        self.hits = HitStack::new();
+        self.drag = None;
+        self.dock_drag = None;
+        self.drag_active = false;
+        self.last_press_pos = None;
+        self.popover = ActivePopover::None;
+        self.selbar_more_ctx = None;
+        self.graph_interaction = Default::default();
+        self.eq_interactive = Default::default();
+        self.mod_dock = Default::default();
+        self.clip_dock = Default::default();
+        self.dock_pan = None;
+        self.dock_wheel_latch = 0.0;
+        self.dock_spring_track = 0;
+        self.reveal_selected_device();
     }
 
     pub fn open_command_bar(&mut self) {
@@ -505,6 +548,23 @@ impl V2Workbench {
             .position(|&t| t == tab)
             .unwrap_or(0) as u8;
         self.open_preferences(idx);
+    }
+
+    pub fn open_unsaved_changes(&mut self, save_as: bool) {
+        self.hits = HitStack::new();
+        self.close_dialog();
+        self.close_command_bar();
+        self.actions_menu_open = false;
+        self.context_menu = None;
+        self.vm.color_picker_open = false;
+        self.inline_edit = None;
+        self.popover = ActivePopover::None;
+        self.input = InputState::new();
+        self.drag = None;
+        self.dock_drag = None;
+        self.dock_pan = None;
+        self.drag_active = false;
+        self.active_dialog = Some(ShellDialogSlot::UnsavedChanges { save_as });
     }
 
     pub fn open_crash_recovery(&mut self, journal_summary: impl Into<String>) {
@@ -930,16 +990,18 @@ impl V2Workbench {
             .then(|| arranger::layout_arranger(regions.center, &self.vm));
         let mut sel_bar_l = arr_l.as_ref().and_then(|al| {
             if self.active_dialog.is_none() && self.vm.view_mode == ViewMode::Arrange {
-                crate::selection_bar::layout_selection_bar_with_pins(
+                crate::selection_bar::layout_selection_bar_measured(
                     al,
                     &self.vm,
                     self.arranger_range,
                     Some(&self.workspace.pinned_actions),
+                    &mut self.text,
                 )
             } else {
                 None
             }
         });
+        self.sync_selection_bar_more_state(&regions, &sel_bar_l);
         let mut pr_l = (self.vm.view_mode == ViewMode::Edit)
             .then(|| piano_roll::layout_piano_roll(regions.center, &self.vm));
         let mut comp_l = (self.vm.view_mode == ViewMode::Comp)
@@ -977,6 +1039,7 @@ impl V2Workbench {
             &top_l,
             &foot_l,
             &arr_l,
+            &sel_bar_l,
             &insp_l,
             &dock_l,
             &self.vm,
@@ -1020,10 +1083,17 @@ impl V2Workbench {
             .context_menu
             .as_ref()
             .map(|cm| clicks::popover::layout_context_menu(cm, win));
-        let mut toast_rect = self
-            .toast
-            .as_ref()
-            .map(|t| layout_toast_rect(win, regions.footer, &t.message, &mut self.text, 1.0));
+        let mut toast_rect = self.toast.as_ref().map(|t| {
+            layout_toast_rect(
+                win,
+                regions.footer,
+                foot_l.hint_rect,
+                dock_l.as_ref(),
+                &t.message,
+                &mut self.text,
+                1.0,
+            )
+        });
         let mut command_bar_l = self
             .command_bar_open
             .then(|| layout_command_bar(win, &self.vm, &mut self.text));
@@ -1039,6 +1109,7 @@ impl V2Workbench {
             command_bar_l.as_ref().map(|c| c.rect),
             dialog_l.as_ref().map(ActiveDialogLayout::rect),
         );
+        let prompt_was_visible = self.hits.get(UNSAVED_SAVE).is_some();
         self.rebuild_hits(&ShellFrameLayouts {
             regions: &regions,
             top_l: &top_l,
@@ -1064,11 +1135,85 @@ impl V2Workbench {
 
         let mut actions = Vec::new();
         let mut ui_events = Vec::new();
+        let mut pending_file_menu = false;
         for &ev in events {
-            if self.pan_dock_with_middle_button(ev, &dock_l) {
+            if let Some(ActiveDialogLayout::Unsaved { save_as, .. }) = &dialog_l {
+                if !prompt_was_visible {
+                    break;
+                }
+                if matches!(ev,InputEvent::PointerDown {button,..}|InputEvent::PointerUp {button,..} if button != purloom_ui_core::PointerButton::Primary)
+                {
+                    continue;
+                }
+                let choice = self
+                    .input
+                    .handle(ev, &self.hits)
+                    .into_iter()
+                    .find_map(|event| match event {
+                        UiEvent::Escape => Some(UNSAVED_CANCEL),
+                        UiEvent::Key {
+                            key: Key::Enter,
+                            focus,
+                            ..
+                        } => Some(focus.unwrap_or(UNSAVED_SAVE)),
+                        UiEvent::Key {
+                            key: Key::Space,
+                            focus,
+                            ..
+                        } => focus,
+                        UiEvent::Click {
+                            id,
+                            button: purloom_ui_core::PointerButton::Primary,
+                            ..
+                        } => Some(id),
+                        _ => None,
+                    });
+                match choice {
+                    Some(UNSAVED_CANCEL) => {
+                        actions.push(V2Action::AnswerUnsaved(UnsavedChoice::Cancel))
+                    }
+                    Some(UNSAVED_DISCARD) => {
+                        actions.push(V2Action::AnswerUnsaved(UnsavedChoice::Discard))
+                    }
+                    Some(UNSAVED_SAVE) if *save_as => {
+                        actions.push(V2Action::SaveAs { folder: None })
+                    }
+                    Some(UNSAVED_SAVE) => {
+                        actions.push(V2Action::AnswerUnsaved(UnsavedChoice::Save))
+                    }
+                    _ => continue,
+                }
+                break;
+            }
+            let press = matches!(ev, InputEvent::PointerDown { .. });
+            // Clicks dispatch below. A menu opened in this input batch has no painted hit regions yet.
+            if press && std::mem::take(&mut pending_file_menu) {
+                ui_events.push(UiEvent::Escape);
+                continue;
+            }
+            if !(press && self.overlays.is_open(OVL_FILE_MENU))
+                && self.pan_dock_with_middle_button(ev, &dock_l)
+            {
+                continue;
+            }
+            if self.inline_edit.is_some() && matches!(ev, InputEvent::Wheel { .. }) {
                 continue;
             }
             if let InputEvent::Key { key, mods } = ev {
+                if key == Key::Tab {
+                    if let Some(edit) = self.inline_edit.take() {
+                        self.restore_layer_focus(&edit);
+                    }
+                }
+                if self.handle_layer_effect_key(key, mods, &mut actions) {
+                    continue;
+                }
+                if self.is_selection_bar_more_open()
+                    && matches!(key, Key::Enter | Key::Space)
+                    && mods == Default::default()
+                {
+                    continue;
+                }
                 if matches!(
                     self.active_dialog,
                     Some(ShellDialogSlot::Preferences { .. })
@@ -1099,7 +1244,15 @@ impl V2Workbench {
                         self.close_dialog();
                     } else if self.actions_menu_open {
                         self.actions_menu_open = false;
-                    } else if self.arranger_range.is_some() {
+                    } else if self.inline_edit.is_some()
+                        || self.context_menu.is_some()
+                        || self.popover != ActivePopover::None
+                        || self.vm.color_picker_open
+                        || self.command_bar_open
+                    {
+                        // Let UiEvent::Escape close the active overlay/popover first
+                        // without clearing arranger_range (V-01 T19).
+                    } else if self.arranger_range.is_some() && self.input.captured().is_none() {
                         self.arranger_range = None;
                     } else if self.mod_dock.mapping_slot.is_some() {
                         self.mod_dock.mapping_slot = None;
@@ -1133,7 +1286,9 @@ impl V2Workbench {
                 {
                     self.inline_edit = None;
                 }
-                for closed in self.overlays.click_outside(pos) {
+                let dismissed = self.overlays.click_outside(pos);
+                let dismiss_only = dismissed.contains(&OVL_FILE_MENU);
+                for closed in dismissed {
                     if matches!(
                         closed,
                         OVL_FILE_MENU
@@ -1152,8 +1307,10 @@ impl V2Workbench {
                             | OVL_AUTO_TARGET_MENU
                             | OVL_AUTO_MODE_MENU
                             | OVL_TOPBAR_AUTO_MODE_MENU
+                            | OVL_SELBAR_MORE
                     ) {
                         self.popover = ActivePopover::None;
+                        self.selbar_more_ctx = None;
                     } else if closed == crate::actions_menu::OVL_ACTIONS_MENU {
                         self.actions_menu_open = false;
                     } else if closed == OVL_COMMAND_BAR {
@@ -1166,8 +1323,29 @@ impl V2Workbench {
                         self.workspace.update(WorkspaceMsg::ClosePeek(closed.0));
                     }
                 }
+                if dismiss_only {
+                    continue;
+                }
             }
-            ui_events.extend(self.input.handle(ev, &self.hits));
+            for event in self.input.handle(ev, &self.hits) {
+                match event {
+                    UiEvent::Click {
+                        id: topbar::ID_MENU,
+                        button: purloom_ui_core::PointerButton::Primary,
+                        ..
+                    } => {
+                        pending_file_menu = !self.overlays.close(OVL_FILE_MENU);
+                    }
+                    UiEvent::Escape
+                        if self.inline_edit.is_none() && self.context_menu.is_none() =>
+                    {
+                        self.overlays.close(OVL_FILE_MENU);
+                        pending_file_menu = false;
+                    }
+                    _ => {}
+                }
+                ui_events.push(event);
+            }
         }
         self.input.refresh_hover(&self.hits, &mut ui_events);
         let remaining_events =
@@ -1268,16 +1446,18 @@ impl V2Workbench {
                 .then(|| arranger::layout_arranger(regions.center, &self.vm));
             sel_bar_l = arr_l.as_ref().and_then(|al| {
                 if self.active_dialog.is_none() && self.vm.view_mode == ViewMode::Arrange {
-                    crate::selection_bar::layout_selection_bar_with_pins(
+                    crate::selection_bar::layout_selection_bar_measured(
                         al,
                         &self.vm,
                         self.arranger_range,
                         Some(&self.workspace.pinned_actions),
+                        &mut self.text,
                     )
                 } else {
                     None
                 }
             });
+            self.sync_selection_bar_more_state(&regions, &sel_bar_l);
             pr_l = (self.vm.view_mode == ViewMode::Edit)
                 .then(|| piano_roll::layout_piano_roll(regions.center, &self.vm));
             comp_l = (self.vm.view_mode == ViewMode::Comp)
@@ -1312,6 +1492,7 @@ impl V2Workbench {
                 &top_l,
                 &foot_l,
                 &arr_l,
+                &sel_bar_l,
                 &insp_l,
                 &dock_l,
                 &self.vm,
@@ -1361,7 +1542,15 @@ impl V2Workbench {
                 .map(|cm| clicks::popover::layout_context_menu(cm, win));
             let toast_t = self.springs.get(ANIM_TOAST).unwrap_or(1.0);
             toast_rect = self.toast.as_ref().map(|t| {
-                layout_toast_rect(win, regions.footer, &t.message, &mut self.text, toast_t)
+                layout_toast_rect(
+                    win,
+                    regions.footer,
+                    foot_l.hint_rect,
+                    dock_l.as_ref(),
+                    &t.message,
+                    &mut self.text,
+                    toast_t,
+                )
             });
             command_bar_l = self
                 .command_bar_open
@@ -1562,6 +1751,10 @@ impl V2Workbench {
             }
             if let (Some(r), Some(l)) = (regions.right, &side_l) {
                 sidebar::paint_sidebar(&mut ctx, r, l, &self.vm, &self.workspace, &self.input);
+            }
+            foot_l.launcher_in_left_slot = self.launcher_in_left_slot;
+            if toast_rect.is_some_and(|r| foot_l.hint_rect.contains(r.center())) {
+                foot_l.hint_rect = Rect::ZERO;
             }
             footer::paint_footer(
                 &mut ctx,
@@ -1767,6 +1960,12 @@ impl V2Workbench {
             effective_pal.playhead
         };
 
+        if let Some(i) = actions
+            .iter()
+            .position(|action| matches!(action, V2Action::CloseWindow))
+        {
+            actions.truncate(i + 1);
+        }
         V2FrameOutput {
             frame,
             playhead_color,
@@ -1783,7 +1982,12 @@ impl V2Workbench {
     }
 
     fn rebuild_hits(&mut self, l: &ShellFrameLayouts<'_>) {
+        self.launcher_in_left_slot = l.regions.launcher_in_left_slot;
         self.hits.begin_frame();
+        if let Some(dl @ ActiveDialogLayout::Unsaved { .. }) = l.dialog_l {
+            register_active_dialog_hits(dl, &mut self.hits);
+            return;
+        }
         if let Some(floor) = self.overlays.modal_floor() {
             self.hits.set_floor(floor);
         }
@@ -1851,6 +2055,67 @@ impl V2Workbench {
                     .layer(ZLayer::Toast)
                     .cursor(CursorIcon::Pointer),
             );
+        }
+    }
+
+    /// None means no time selection; Some([]) is a real interval with no clips to edit.
+    pub fn arranger_range_clip_ids(&self) -> Option<Vec<u64>> {
+        let (track, a, b) = self.arranger_range?;
+        if self.vm.view_mode != ViewMode::Arrange || (a - b).abs() <= 1.0 {
+            return None;
+        }
+        let (lo, hi) = (a.min(b), a.max(b));
+        Some(
+            self.vm
+                .clips
+                .iter()
+                .filter(|c| {
+                    c.track_id == track && c.start_tick < hi && c.start_tick + c.length_ticks > lo
+                })
+                .map(|c| c.id)
+                .collect(),
+        )
+    }
+
+    pub fn open_selection_bar_more(&mut self) {
+        self.popover = ActivePopover::SelectionBarMore;
+        self.selbar_more_ctx = None;
+    }
+
+    pub fn is_selection_bar_more_open(&self) -> bool {
+        self.popover == ActivePopover::SelectionBarMore
+    }
+
+    fn sync_selection_bar_more_state(
+        &mut self,
+        regions: &ShellRegions,
+        sel_bar_l: &Option<crate::selection_bar::SelectionBarLayout>,
+    ) {
+        self.selbar_folded_items = sel_bar_l
+            .as_ref()
+            .map(|sb| sb.folded.clone())
+            .unwrap_or_default();
+        if self.popover == ActivePopover::SelectionBarMore {
+            let cur_ctx = SelectionBarContext {
+                window_width: regions.topbar.width,
+                center_width: regions.center.width,
+                center_x: regions.center.x,
+                clip: self.vm.selected_clip_id,
+                selection: self.vm.effective_selected_clip_ids(),
+                range: self.arranger_range,
+            };
+            let ctx_changed = self
+                .selbar_more_ctx
+                .as_ref()
+                .is_some_and(|prev| *prev != cur_ctx);
+            if ctx_changed || self.selbar_folded_items.is_empty() {
+                self.popover = ActivePopover::None;
+                self.selbar_more_ctx = None;
+            } else if self.selbar_more_ctx.is_none() {
+                self.selbar_more_ctx = Some(cur_ctx);
+            }
+        } else {
+            self.selbar_more_ctx = None;
         }
     }
 
@@ -1966,6 +2231,7 @@ fn layout_active_popover(
     top_l: &TopBarLayout,
     foot_l: &FooterLayout,
     arr_l: &Option<arranger::ArrangerLayout>,
+    sel_bar_l: &Option<crate::selection_bar::SelectionBarLayout>,
     insp_l: &Option<InspectorHits>,
     dock_l: &Option<DockLayout>,
     vm: &StudioViewModel,
@@ -2250,35 +2516,56 @@ fn layout_active_popover(
                 .collect();
             (OVL_AUTO_TARGET_MENU, anchor, items, 176.0_f32, Side::Right)
         }
-        ActivePopover::AutoModeMenu => {
-            let anchor = insp_l.as_ref().map(|i| i.auto_mode)?;
-            let items = INSP_AUTO_MODE_OPTIONS
-                .iter()
-                .map(|&(lbl, sub, armed)| {
-                    (lbl.to_owned(), sub.to_owned(), vm.automation_arm == armed)
-                })
-                .collect();
-            (OVL_AUTO_MODE_MENU, anchor, items, 168.0_f32, Side::Right)
-        }
-        ActivePopover::TopBarAutoModeMenu => {
+        ActivePopover::AutoModeMenu | ActivePopover::TopBarAutoModeMenu => {
             let cur = TopBarAutoMode::from_vm(vm);
-            let items = TOPBAR_AUTO_MODE_OPTIONS
+            let items = AUTO_MODE_OPTIONS
                 .iter()
                 .map(|&(mode, lbl, sub)| (lbl.to_owned(), sub.to_owned(), cur == mode))
                 .collect();
-            (
-                OVL_TOPBAR_AUTO_MODE_MENU,
-                top_l.auto_mode,
-                items,
-                280.0_f32,
-                Side::Below,
-            )
+            if popover == ActivePopover::AutoModeMenu {
+                (
+                    OVL_AUTO_MODE_MENU,
+                    insp_l.as_ref()?.auto_mode,
+                    items,
+                    280.0_f32,
+                    Side::Right,
+                )
+            } else {
+                (
+                    OVL_TOPBAR_AUTO_MODE_MENU,
+                    top_l.auto_mode,
+                    items,
+                    280.0_f32,
+                    Side::Below,
+                )
+            }
+        }
+        ActivePopover::SelectionBarMore => {
+            let sb = sel_bar_l.as_ref()?;
+            if sb.folded.is_empty() {
+                return None;
+            }
+            let anchor = sb.more_button_rect()?;
+            let items = sb
+                .folded
+                .iter()
+                .map(|it| (it.label.to_owned(), String::new(), false))
+                .collect();
+            (OVL_SELBAR_MORE, anchor, items, 132.0_f32, Side::Below)
         }
     };
     let row_h = 26.0;
     let pad = 6.0;
     let h = pad * 2.0 + raw_items.len() as f32 * row_h;
-    let placed = place_popover(anchor, (width, h), win, side, 6.0, 8.0);
+    let mut placed = place_popover(anchor, (width, h), win, side, 6.0, 8.0);
+    if popover == ActivePopover::SelectionBarMore {
+        if let Some(cust_r) = sel_bar_l.as_ref().and_then(|sb| sb.customize_button_rect()) {
+            let max_right = cust_r.right().min(win.right() - 8.0);
+            if placed.rect.right() > max_right {
+                placed.rect.x = (max_right - placed.rect.width).max(win.x + 8.0);
+            }
+        }
+    }
     let mut items = Vec::with_capacity(raw_items.len());
     for (idx, (lbl, sub, active)) in raw_items.into_iter().enumerate() {
         let ir = Rect::new(
@@ -2300,12 +2587,29 @@ fn layout_active_popover(
 fn layout_toast_rect(
     win: Rect,
     footer: Rect,
+    hint: Rect,
+    dock: Option<&DockLayout>,
     message: &str,
     text: &mut TextEngine,
     anim_t: f32,
 ) -> Rect {
     let text_w = text.measure(message, &type_scale::BODY_12).0.ceil();
     let w = (text_w + 54.0).clamp(160.0, (win.width - 32.0).clamp(160.0, 440.0));
+    if hint.width >= 160.0
+        && hint.height >= 22.0
+        && dock.is_some_and(|dock| {
+            dock.mixer.is_some()
+                || dock.cards.iter().any(|card| {
+                    card.container_matrix
+                        .as_ref()
+                        .is_some_and(|cm| cm.well_rect.intersects(dock.body))
+                })
+        })
+    {
+        let w = w.min(hint.width);
+        let h = (hint.height - 2.0).min(24.0);
+        return Rect::new(hint.center().x - w * 0.5, hint.center().y - h * 0.5, w, h);
+    }
     let h = 30.0;
     let x = win.center().x - w * 0.5;
     let slide = (1.0 - anim_t.clamp(0.0, 1.0)) * 12.0;
@@ -2420,7 +2724,8 @@ fn paint_popover_menu(
         let wid = ID_MENU_ITEM_BASE.child(idx as u64);
         let hovered = input.hovered() == Some(wid);
         let pressed = input.is_pressed(wid);
-        if hovered || pressed || *active {
+        let focused = input.focus() == Some(wid);
+        if hovered || pressed || *active || focused {
             ctx.cmds.push(Command::RoundedRect {
                 rect: *ir,
                 radii: [radius::CONTROL; 4],
@@ -2431,8 +2736,12 @@ fn paint_popover_menu(
                 } else {
                     pal.select.with_alpha(0.10)
                 },
-                border_width: 0.0,
-                border_color: Color::TRANSPARENT,
+                border_width: if focused { 1.0 } else { 0.0 },
+                border_color: if focused {
+                    pal.select
+                } else {
+                    Color::TRANSPARENT
+                },
             });
         }
         let text_w = if sub.is_empty() {
@@ -2547,6 +2856,7 @@ pub struct ShellRegions {
     pub topbar: Rect,
     pub left: Option<Rect>,
     pub launcher: Option<Rect>,
+    pub launcher_in_left_slot: bool,
     pub clap_banner: Option<Rect>,
     pub center: Rect,
     pub bottom: Option<Rect>,
@@ -2598,6 +2908,19 @@ fn compute_shell_regions(tree: &mut LayoutTree, win: Rect, ws: &Workspace) -> Sh
     compute_shell_regions_for(tree, win, ws, false, 196.0, false, false)
 }
 
+fn launcher_shares_left_slot(width: f32, ws: &Workspace, launcher_width: f32) -> bool {
+    let gutter = space::DESK_GUTTER;
+    let right = if ws.right_open {
+        ws.right_width.min(width * 0.28) + gutter
+    } else {
+        0.0
+    };
+    let left = ws.left_width.min(width * 0.28);
+    let launcher = launcher_width.clamp(140.0, (width * 0.28).max(140.0));
+    let center = width - 4.0 * gutter - left - right - launcher;
+    arranger::selection_bar_monotonic_budget(center) < 7.0 * 64.0 + 84.0
+}
+
 fn compute_shell_regions_for(
     tree: &mut LayoutTree,
     win: Rect,
@@ -2611,7 +2934,8 @@ fn compute_shell_regions_for(
     let g = space::DESK_GUTTER;
     let topbar_n = tree.leaf(sty::basis(TOPBAR_H)).expect("taffy leaf");
     let footer_n = tree.leaf(sty::basis(FOOTER_H)).expect("taffy leaf");
-    let left_n = ws.left_open.then(|| {
+    let shared_slot = launcher_open && launcher_shares_left_slot(win.width, ws, launcher_width);
+    let left_n = (ws.left_open && !shared_slot).then(|| {
         tree.leaf(sty::basis(ws.left_width.min(win.width * 0.28)))
             .expect("left")
     });
@@ -2621,10 +2945,15 @@ fn compute_shell_regions_for(
     });
     let clap_banner_n = clap_banner_open.then(|| tree.leaf(sty::basis(32.0)).expect("clap_banner"));
     let launcher_n = launcher_open.then(|| {
-        tree.leaf(sty::basis(
-            launcher_width.clamp(140.0, (win.width * 0.28).max(140.0)),
-        ))
-        .expect("launcher")
+        let right = if ws.right_open {
+            ws.right_width.min(win.width * 0.28) + g
+        } else {
+            0.0
+        };
+        let available = win.width - 3.0 * g - right - arranger::TOOLBAR_HIDE_LAUNCHER_W;
+        let max_width = (win.width * 0.28).min(available).max(140.0);
+        tree.leaf(sty::basis(launcher_width.clamp(140.0, max_width)))
+            .expect("launcher")
     });
     let center_top_n = tree.leaf(sty::grow()).expect("center");
     let center_row_n = if let Some(ln) = launcher_n {
@@ -2636,10 +2965,16 @@ fn compute_shell_regions_for(
     } else {
         center_top_n
     };
+    const MIN_ARRANGER_VISIBLE_H: f32 = 250.0;
+    let clap_h = if clap_banner_open { 32.0 + g } else { 0.0 };
+    let avail_mid_h = (win.height - TOPBAR_H - FOOTER_H - g * 3.0 - clap_h).max(0.0);
+    let floor_max_bottom = (avail_mid_h - MIN_ARRANGER_VISIBLE_H).max(160.0);
     let bottom_h = if bottom_collapsed {
         COLLAPSED_BOTTOM_DOCK_H
     } else {
-        ws.bottom_height.min(win.height * 0.56)
+        ws.bottom_height
+            .min(win.height * 0.56)
+            .min(floor_max_bottom)
     };
     let bottom_n = ws
         .bottom_open
@@ -2700,6 +3035,7 @@ fn compute_shell_regions_for(
         topbar: tree.rect(topbar_n),
         left,
         launcher,
+        launcher_in_left_slot: shared_slot,
         clap_banner,
         center,
         bottom,
@@ -2724,6 +3060,11 @@ struct ShellDialogLayout {
 enum ActiveDialogLayout {
     Settings(crate::dialogs_settings::SettingsModalLayout),
     CrashRecovery(crate::dialogs_settings::CrashRecoveryModalLayout),
+    Unsaved {
+        rect: Rect,
+        buttons: [(WidgetId, Rect); 3],
+        save_as: bool,
+    },
     PluginScan(ShellDialogLayout),
 }
 
@@ -2732,6 +3073,7 @@ impl ActiveDialogLayout {
         match self {
             Self::Settings(l) => l.rect,
             Self::CrashRecovery(l) => l.rect,
+            Self::Unsaved { rect, .. } => *rect,
             Self::PluginScan(l) => l.rect,
         }
     }
@@ -2896,6 +3238,25 @@ fn layout_active_dialog(
         ShellDialogSlot::Preferences { .. } => ActiveDialogLayout::Settings(
             crate::dialogs_settings::layout_settings_modal(win, settings_state, &vm.settings),
         ),
+        ShellDialogSlot::UnsavedChanges { save_as } => {
+            let w = (win.width - 40.0).clamp(260.0, 416.0);
+            let h = 154.0;
+            let rect = Rect::new(win.center().x - w * 0.5, win.center().y - h * 0.5, w, h);
+            let bw = ((w - 48.0) / 3.0).min(88.0);
+            let by = rect.bottom() - 46.0;
+            let save = Rect::new(rect.right() - 16.0 - bw, by, bw, 30.0);
+            let cancel = Rect::new(save.x - bw - 8.0, by, bw, 30.0);
+            let discard = Rect::new(rect.x + 16.0, by, bw, 30.0);
+            ActiveDialogLayout::Unsaved {
+                rect,
+                buttons: [
+                    (UNSAVED_SAVE, save),
+                    (UNSAVED_CANCEL, cancel),
+                    (UNSAVED_DISCARD, discard),
+                ],
+                save_as: *save_as,
+            }
+        }
         ShellDialogSlot::CrashRecovery { .. } => ActiveDialogLayout::CrashRecovery(
             crate::dialogs_settings::layout_crash_recovery_modal(win, &vm.crash_recovery),
         ),
@@ -2923,6 +3284,15 @@ fn register_active_dialog_hits(dl: &ActiveDialogLayout, hits: &mut HitStack) {
         }
         ActiveDialogLayout::CrashRecovery(l) => {
             crate::dialogs_settings::register_crash_recovery_hits(l, hits);
+        }
+        ActiveDialogLayout::Unsaved { buttons, .. } => {
+            for &(id, rect) in buttons {
+                hits.add(
+                    HitRegion::new(id, rect, Sense::CLICK | Sense::FOCUS)
+                        .layer(ZLayer::Modal)
+                        .cursor(CursorIcon::Pointer),
+                );
+            }
         }
         ActiveDialogLayout::PluginScan(dl) => {
             hits.add(HitRegion::new(ID_POPOVER_BG, dl.rect, Sense::CLICK).layer(ZLayer::Modal));
@@ -2969,6 +3339,74 @@ fn paint_active_dialog(
         }
         ActiveDialogLayout::CrashRecovery(l) => {
             crate::dialogs_settings::paint_crash_recovery_modal(ctx, l, &vm.crash_recovery, input);
+        }
+        ActiveDialogLayout::Unsaved {
+            rect,
+            buttons,
+            save_as,
+        } => {
+            let pal = ctx.palette;
+            ctx.cmds.push(Command::Rect {
+                rect: win,
+                radius: 0.0,
+                color: pal.shade_2.with_alpha(0.38),
+            });
+            draw_sheet(
+                *rect,
+                radius::FLOAT,
+                Some(pal.sheet),
+                pal,
+                ctx.craft,
+                ctx.cmds,
+            );
+            let line = |y| Rect::new(rect.x + 18.0, rect.y + y, rect.width - 36.0, 22.0);
+            ctx.text.draw_label(
+                "要保存当前工程的更改吗？",
+                &type_scale::TITLE_15,
+                line(15.0),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+            ctx.text.draw_label(
+                &vm.project_title,
+                &type_scale::BODY_12,
+                line(43.0),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+            let detail = if *save_as {
+                "请另存到空文件夹。不保存会丢失本次更改。"
+            } else {
+                "如果不保存，上次保存后的更改会丢失。"
+            };
+            ctx.text.draw_label(
+                detail,
+                &type_scale::BODY_12,
+                line(65.0),
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+            for &(id, button) in buttons {
+                let (label, tone) = match id {
+                    UNSAVED_SAVE => (
+                        if *save_as { "另存为…" } else { "保存" },
+                        PillVariant::Primary,
+                    ),
+                    UNSAVED_CANCEL => ("取消", PillVariant::Neutral),
+                    _ => ("不保存", PillVariant::Ghost),
+                };
+                draw_pill_button(
+                    ctx,
+                    button,
+                    Some(label),
+                    None,
+                    tone,
+                    WidgetState::from_input(id, input),
+                );
+            }
         }
         ActiveDialogLayout::PluginScan(dl) => {
             let pal = ctx.palette;
@@ -3264,6 +3702,7 @@ impl V2Workbench {
                             }
                             return true;
                         }
+                        ActiveDialogLayout::Unsaved { .. } => return true,
                         ActiveDialogLayout::PluginScan(_) => {
                             if id == ID_DIALOG_CLOSE || id == ID_DIALOG_SECONDARY {
                                 self.close_dialog();
@@ -3355,6 +3794,34 @@ impl V2Workbench {
         }
     }
 
+    fn activate_container_pager(&mut self, dock: &DockLayout, id: WidgetId) -> bool {
+        for card in &dock.cards {
+            let Some(matrix) = &card.container_matrix else {
+                continue;
+            };
+            for page in &matrix.pagers {
+                for (i, &(button, _, _, target)) in page.buttons.iter().enumerate() {
+                    if id != button {
+                        continue;
+                    }
+                    if let Some(start) = target {
+                        self.mod_dock
+                            .container_pages
+                            .insert((card.device_id, page.layer), start);
+                        if (start == 0 || start == page.last_start)
+                            && self.input.focus() == Some(id)
+                        {
+                            self.input
+                                .set_focus(Some(page.buttons[1 - i].0), &mut Vec::new());
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn try_handle_dock_w2_4_event(
         &mut self,
         ev: UiEvent,
@@ -3362,9 +3829,34 @@ impl V2Workbench {
         actions: &mut Vec<V2Action>,
     ) -> bool {
         match ev {
+            UiEvent::Key {
+                focus: Some(id),
+                key: Key::Delete,
+                ..
+            } if device_dock::dock_focus_target(dock, id).is_some() => true,
+            UiEvent::Key {
+                focus: Some(id),
+                key: Key::Enter,
+                mods,
+            } if mods == Default::default() => {
+                if let Some(tab) = device_dock::dock_tab(id) {
+                    self.workspace.update(WorkspaceMsg::SetBottomTab(tab));
+                    return true;
+                }
+                self.activate_container_pager(dock, id)
+                    || self.show_layer_effect_menu(id, dock, true)
+                    || self.edit_layer_gain(id)
+            }
             UiEvent::Click {
-                id, click_count, ..
+                id,
+                click_count,
+                button: purloom_ui_core::PointerButton::Primary,
             } => {
+                if self.activate_container_pager(dock, id)
+                    || self.show_layer_effect_menu(id, dock, false)
+                {
+                    return true;
+                }
                 if id == device_dock::ID_MOD_DOCK_TOGGLE {
                     let dev_id = self.vm.selected_device_id;
                     if dev_id != 0 {
@@ -3588,37 +4080,67 @@ impl V2Workbench {
                                 == device_dock::ID_CONTAINER_ADD_STAGE_BASE
                                     .child((card.device_id << 8) | li as u64)
                             {
-                                let stage_cycle = [
-                                    "purloom.peq",
-                                    "purloom.chorus",
-                                    "purloom.feedback_delay",
-                                    "purloom.lowpass",
-                                ];
-                                let existing_in_layer =
-                                    cm.cells.iter().filter(|c| c.layer_index == li).count();
-                                let kind = stage_cycle[existing_in_layer % stage_cycle.len()];
+                                self.mod_dock
+                                    .container_pages
+                                    .insert((card.device_id, Some(li)), usize::MAX);
                                 actions.push(V2Action::AppendContainerSerialStage {
                                     owner_id: card.device_id,
                                     layer_index: li,
-                                    module_kind: kind.to_owned(),
+                                    module_kind: String::new(),
                                 });
                                 return true;
                             }
                         }
                         if id == device_dock::ID_CONTAINER_ADD_LAYER_BASE.child(card.device_id) {
-                            let layer_cycle = [
-                                "purloom.lowpass",
-                                "purloom.chorus",
-                                "purloom.peq",
-                                "purloom.feedback_delay",
-                            ];
-                            let layer_count = cm.add_stage_btns.len();
-                            let kind = layer_cycle[layer_count % layer_cycle.len()];
+                            self.mod_dock
+                                .container_pages
+                                .insert((card.device_id, None), usize::MAX);
                             actions.push(V2Action::AddContainerParallelLayer {
                                 owner_id: card.device_id,
-                                module_kind: kind.to_owned(),
+                                module_kind: String::new(),
                             });
                             return true;
+                        }
+                        if click_count >= 2 && !self.input.mods.ctrl && !self.input.mods.meta {
+                            for row in &cm.rows {
+                                if let Some((gid, _)) = row.gain_knob {
+                                    if id
+                                        == device_dock::ID_CONTAINER_LAYER_GAIN_BASE
+                                            .child((card.device_id << 24) ^ gid)
+                                    {
+                                        let unity = crate::snapshot::CONTAINER_UNITY_GAIN_NORM;
+                                        let Some(layer) = self
+                                            .vm
+                                            .devices
+                                            .iter_mut()
+                                            .find(|d| d.id == card.device_id)
+                                            .and_then(|dev| dev.container.as_mut())
+                                            .and_then(|cont| {
+                                                cont.layers
+                                                    .iter_mut()
+                                                    .find(|l| l.gain_node_id == Some(gid))
+                                            })
+                                        else {
+                                            return true;
+                                        };
+                                        if layer.gain_norm == unity {
+                                            return true;
+                                        }
+                                        layer.gain_norm = unity;
+                                        if self.input.hovered() == Some(id) {
+                                            self.handle_hover_enter(id);
+                                        }
+                                        actions.push(V2Action::SetDeviceParam {
+                                            device_id: gid,
+                                            param_id: 0,
+                                            param_key: "gain_db".to_owned(),
+                                            value: unity,
+                                            phase: ControlPhase::End,
+                                        });
+                                        return true;
+                                    }
+                                }
+                            }
                         }
                     }
                     if id == device_dock::ID_DEV_ALL_PARAMS_BASE.child(card.device_id) {

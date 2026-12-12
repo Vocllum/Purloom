@@ -93,6 +93,9 @@ impl V2Workbench {
                 || id == crate::shell::ID_PEEK_XFADE_LEN);
         let is_ctrl_entry = self.input.mods.ctrl || self.input.mods.meta;
         if button == PointerButton::Primary && (is_ctrl_entry || is_field_dblclick) {
+            if is_ctrl_entry && self.edit_layer_gain(id) {
+                return;
+            }
             let rect = self.hits.get(id).map(|h| h.rect).unwrap_or_default();
             if !rect.is_empty() {
                 if let Some(session) = self.begin_inline_numeric_edit(id, rect) {
@@ -104,12 +107,15 @@ impl V2Workbench {
                 }
             }
         }
-        if self.handle_popover_click(id, actions) {
+        if self.handle_popover_click(id, arr_l, actions) {
             return;
         }
         if self.handle_chrome_click(id, click_count, actions)
             || self.handle_peek_click(id, peek_ls, actions)
         {
+            return;
+        }
+        if button != PointerButton::Primary && id == crate::device_dock::ID_DOCK_ADD_PARALLEL_LANE {
             return;
         }
         if self.handle_piano_roll_click(id, button, click_count, pr_l, actions)
@@ -123,7 +129,9 @@ impl V2Workbench {
         {
             return;
         }
-        self.handle_device_click(id, click_count, dock_l, actions);
+        if button == PointerButton::Primary {
+            self.handle_device_click(id, click_count, dock_l, actions);
+        }
     }
 
     pub(crate) fn upsert_piano_roll_auto_point(&mut self, tick: f64, value: f32) {

@@ -158,6 +158,10 @@ impl Studio {
     }
 
     fn checkpoint_wanted(&mut self) -> bool {
+        // A held control may be auditioning an edit that Escape will roll back.
+        if self.editor.busy() {
+            return false;
+        }
         let needed = self.is_open()
             && self.is_dirty()
             && self.folder.is_some()

@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use purloom_core::{
-    Command, LaneId, LanePoint, Project, Shape, Target, Tick, MAX_GAIN, MAX_TIME, PPQ,
+    Command, Lane, LaneId, LanePoint, Project, SegmentCurve, Shape, Target, Tick, MAX_GAIN,
+    MAX_TIME, PPQ,
 };
 
 use super::{refused, Studio};
@@ -185,26 +186,80 @@ fn lane_for_target(project: &Project, target: &Target) -> Option<LaneId> {
         .find(|&id| project.lane_leaf(id).as_ref() == Some(&leaf))
 }
 
-fn underlying_value_at(studio: &Studio, target: &Target, tick: Tick) -> Option<f64> {
+const CUSTOM_CURVE: &str = "未写入此段：录制会改变原有曲线。请在直线段内录制。";
+
+fn touch_boundary(
+    studio: &Studio,
+    target: &Target,
+    lane: Option<&Lane>,
+    tick: Tick,
+) -> Result<LanePoint, &'static str> {
     let project = studio.project();
-    if let Some(lane_id) = lane_for_target(project, target) {
-        if let Some(val) = project.lane(lane_id).and_then(|lane| lane.value_at(tick)) {
-            return Some(normalize_f64(val));
+    let point = |value: f64, shape: Shape| LanePoint {
+        tick,
+        value: normalize_f64(value),
+        shape,
+    };
+    let Some(lane) = lane.filter(|l| !l.points().is_empty()) else {
+        let value = match target {
+            Target::Gain(id) => project.track(*id).map(|t| f64::from(t.mix.gain)),
+            Target::Pan(id) => project.track(*id).map(|t| f64::from(t.mix.pan)),
+            Target::Param(addr) => studio.device_param_value(addr),
         }
+        .ok_or("自动化目标不可用，未写入此段。")?;
+        return Ok(point(value, Shape::Linear));
+    };
+    let existing = lane.points();
+    let next = existing.partition_point(|p| p.tick <= tick);
+    if next == 0 {
+        return Ok(point(existing[0].value, Shape::Linear));
     }
-    match target {
-        Target::Gain(track_id) => project
-            .tracks()
-            .iter()
-            .find(|track| track.id == *track_id)
-            .map(|track| normalize_f64(f64::from(track.mix.gain))),
-        Target::Pan(track_id) => project
-            .tracks()
-            .iter()
-            .find(|track| track.id == *track_id)
-            .map(|track| normalize_f64(f64::from(track.mix.pan))),
-        Target::Param(addr) => studio.device_param_value(addr).map(normalize_f64),
+    let left = existing[next - 1];
+    if left.tick == tick {
+        return Ok(left);
     }
+    let Some(right) = existing.get(next) else {
+        return Ok(point(left.value, Shape::Linear));
+    };
+    let curve = project
+        .segment_curve(&lane.target, left.tick)
+        .unwrap_or_default();
+    if left.shape == Shape::Hold || curve == SegmentCurve::Hold {
+        return Ok(point(left.value, Shape::Hold));
+    }
+    if curve.tension().abs() > 1.0e-6 && left.value != right.value {
+        return Err(CUSTOM_CURVE);
+    }
+    // Audio ramps interpolate in frames, not ticks, even across tempo changes.
+    let rate = studio
+        .audio()
+        .and_then(|s| s.rate)
+        .unwrap_or_else(|| project.preferred_sample_rate());
+    let rates = project
+        .tempo_map()
+        .at_rate(rate)
+        .map_err(|_| "采样率不可用，未写入此段。")?;
+    let first = rates.frame_at(left.tick);
+    let duration = rates.frame_at(right.tick) - first;
+    if duration <= 0 {
+        return Ok(point(left.value, Shape::Linear));
+    }
+    let progress = (rates.frame_at(tick) - first) as f64 / duration as f64;
+    Ok(point(
+        left.value + (right.value - left.value) * progress,
+        Shape::Linear,
+    ))
+}
+
+fn recorded_points(stream: &TargetStream, epsilon: f64) -> Vec<LanePoint> {
+    rdp_thin(&stream.samples, epsilon)
+        .into_iter()
+        .map(|(tick, value)| LanePoint {
+            tick,
+            value: normalize_f64(value),
+            shape: Shape::Linear,
+        })
+        .collect()
 }
 
 fn build_lane_command(
@@ -212,20 +267,11 @@ fn build_lane_command(
     target: Target,
     splice_start: Tick,
     splice_end: Tick,
-    points: Vec<(Tick, f64)>,
+    mut lane_points: Vec<LanePoint>,
 ) -> Option<Command> {
-    let cleaned = dedup_sorted_samples(&points);
-    if cleaned.is_empty() {
+    if lane_points.is_empty() {
         return None;
     }
-    let mut lane_points: Vec<LanePoint> = cleaned
-        .into_iter()
-        .map(|(tick, value)| LanePoint {
-            tick,
-            value: normalize_f64(value),
-            shape: Shape::Linear,
-        })
-        .collect();
 
     if let Some(lane_id) = lane_for_target(project, &target) {
         if let Some(lane) = project.lane(lane_id) {
@@ -233,7 +279,7 @@ fn build_lane_command(
             let remove_start = existing.partition_point(|p| p.tick < splice_start);
             let remove_end = existing.partition_point(|p| p.tick <= splice_end);
 
-            if remove_start > 0 && splice_start.0 > 0 {
+            if remove_start > 0 && splice_start.0 > 0 && lane_points[0].tick >= splice_start {
                 let anchor_tick = Tick(splice_start.0 - 1);
                 let prev = existing[remove_start - 1];
                 if prev.tick < anchor_tick {
@@ -364,10 +410,18 @@ impl AutoRecordSession {
             .is_some_and(|stream| stream.touched)
     }
 
+    pub(crate) fn discard_touch(&mut self, target: &Target) {
+        self.streams.remove(target);
+    }
+
     pub fn is_latched(&self, target: &Target) -> bool {
         self.streams
             .get(target)
             .is_some_and(|stream| stream.latched)
+    }
+
+    pub(crate) fn has_pending_target(&self, matches: impl Fn(&Target) -> bool) -> bool {
+        self.streams.keys().any(matches)
     }
 
     pub fn pending_sample_count(&self, target: &Target) -> usize {
@@ -521,12 +575,11 @@ impl AutoRecordSession {
                 if end_tick > stream.last_tick {
                     stream.push(end_tick, stream.last_value);
                 }
-                let Some(command) =
-                    self.build_touch_command(studio, target.clone(), &stream, end_tick)
-                else {
-                    return Applied::default();
-                };
-                studio.commit(Command::Batch(vec![command]))
+                match self.build_touch_command(studio, target.clone(), &stream, end_tick) {
+                    Ok(Some(command)) => studio.commit(Command::Batch(vec![command])),
+                    Ok(None) => Applied::default(),
+                    Err(error) => Applied::failed(&error),
+                }
             }
         }
     }
@@ -562,6 +615,7 @@ impl AutoRecordSession {
         }
 
         let mut commands = Vec::with_capacity(pending.len());
+        let mut skipped = None;
         for (target, mut stream) in pending {
             let cmd = match self.mode {
                 AutoWriteMode::Off | AutoWriteMode::Read => None,
@@ -570,14 +624,20 @@ impl AutoRecordSession {
                     if end_tick > stream.last_tick {
                         stream.push(end_tick, stream.last_value);
                     }
-                    self.build_touch_command(studio, target, &stream, end_tick)
+                    match self.build_touch_command(studio, target, &stream, end_tick) {
+                        Ok(command) => command,
+                        Err(error) => {
+                            skipped = Some(error);
+                            continue;
+                        }
+                    }
                 }
                 AutoWriteMode::Latch | AutoWriteMode::Write => {
                     let end_tick = stop_tick.max(stream.last_tick);
                     if end_tick > stream.last_tick {
                         stream.push(end_tick, stream.last_value);
                     }
-                    let thinned = rdp_thin(&stream.samples, self.config.rdp_epsilon);
+                    let thinned = recorded_points(&stream, self.config.rdp_epsilon);
                     build_lane_command(
                         studio.project(),
                         target,
@@ -592,10 +652,17 @@ impl AutoRecordSession {
             }
         }
 
-        if commands.is_empty() {
-            return Applied::default();
+        let mut applied = if commands.is_empty() {
+            Applied::default()
+        } else {
+            studio.commit(Command::Batch(commands))
+        };
+        if applied.message.is_none() {
+            if let Some(error) = skipped {
+                applied.message = Applied::failed(&error).message;
+            }
         }
-        studio.commit(Command::Batch(commands))
+        applied
     }
 
     fn effective_stop_tick(&self) -> Tick {
@@ -610,34 +677,43 @@ impl AutoRecordSession {
         target: Target,
         stream: &TargetStream,
         end_tick: Tick,
-    ) -> Option<Command> {
-        let mut thinned = rdp_thin(&stream.samples, self.config.rdp_epsilon);
-        if thinned.is_empty() {
-            return None;
+    ) -> Result<Option<Command>, &'static str> {
+        let mut points = recorded_points(stream, self.config.rdp_epsilon);
+        if points.is_empty() {
+            return Ok(None);
         }
-        let return_tick = Tick(
+        let project = studio.project();
+        let lane = lane_for_target(project, &target).and_then(|id| project.lane(id));
+        let start = stream.start_tick;
+        let end = Tick(
             end_tick
                 .0
                 .saturating_add(self.config.touch_return_ticks)
                 .min(MAX_TIME),
         );
-        let splice_end = if return_tick > end_tick {
-            if let Some(baseline) = underlying_value_at(studio, &target, return_tick) {
-                thinned.push((return_tick, baseline));
-                return_tick
-            } else {
-                end_tick
+        let effective = lane.map_or(&target, |l| &l.target);
+        if project.curve_lane(effective).is_some_and(|ext| {
+            ext.segments
+                .range(start..end)
+                .any(|(_, curve)| *curve != SegmentCurve::Linear)
+        }) {
+            return Err(CUSTOM_CURVE);
+        }
+        if start.0 > 0 {
+            let anchor = Tick(start.0 - 1);
+            let exists = lane.is_some_and(|lane| {
+                lane.points()
+                    .binary_search_by_key(&anchor, |p| p.tick)
+                    .is_ok()
+            });
+            if !exists {
+                points.insert(0, touch_boundary(studio, &target, lane, anchor)?);
             }
-        } else {
-            end_tick
-        };
-        build_lane_command(
-            studio.project(),
-            target,
-            stream.start_tick,
-            splice_end,
-            thinned,
-        )
+        }
+        if end > end_tick {
+            points.push(touch_boundary(studio, &target, lane, end)?);
+        }
+        Ok(build_lane_command(project, target, start, end, points))
     }
 }
 

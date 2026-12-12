@@ -160,6 +160,8 @@ pub struct Workspace {
     pub left_tab: LeftTab,
     pub bottom_open: bool,
     pub bottom_height: f32,
+    #[serde(default)]
+    pub bottom_height_before_lanes_expand: Option<f32>,
     pub bottom_tab: BottomTab,
     pub right_open: bool,
     pub right_width: f32,
@@ -187,6 +189,7 @@ pub fn default_pinned_actions() -> Vec<String> {
         "normalize".to_owned(),
         "quantize".to_owned(),
         "bounce".to_owned(),
+        "consolidate".to_owned(),
     ]
 }
 
@@ -205,6 +208,7 @@ impl Default for Workspace {
             left_tab: LeftTab::Inspector,
             bottom_open: true,
             bottom_height: BOTTOM_HEIGHT.1,
+            bottom_height_before_lanes_expand: None,
             bottom_tab: BottomTab::Devices,
             right_open: true,
             right_width: RIGHT_WIDTH.1,
@@ -241,6 +245,8 @@ pub enum WorkspaceMsg {
     ToggleBottom,
     SetBottomTab(BottomTab),
     ResizeBottom(f32),
+    /// Toggles 2-lane device dock height (`412.0`), remembering and restoring the prior height.
+    ToggleBottomLanesExpand,
     ToggleRight,
     SetRightTab(RightTab),
     ResizeRight(f32),
@@ -416,7 +422,27 @@ impl Workspace {
                 self.bottom_open = !(self.bottom_open && self.bottom_tab == tab);
                 self.bottom_tab = tab;
             }
-            M::ResizeBottom(h) => self.bottom_height = h.clamp(BOTTOM_HEIGHT.0, BOTTOM_HEIGHT.2),
+            M::ResizeBottom(h) => {
+                let clamped = h.clamp(BOTTOM_HEIGHT.0, BOTTOM_HEIGHT.2);
+                self.bottom_height = clamped;
+                if clamped < 352.0 {
+                    self.bottom_height_before_lanes_expand = None;
+                }
+            }
+            M::ToggleBottomLanesExpand => {
+                self.bottom_open = true;
+                self.bottom_tab = BottomTab::Devices;
+                if self.bottom_height >= 352.0 {
+                    let restore = self
+                        .bottom_height_before_lanes_expand
+                        .take()
+                        .unwrap_or(BOTTOM_HEIGHT.1);
+                    self.bottom_height = restore.clamp(BOTTOM_HEIGHT.0, BOTTOM_HEIGHT.2);
+                } else {
+                    self.bottom_height_before_lanes_expand = Some(self.bottom_height);
+                    self.bottom_height = 412.0;
+                }
+            }
             M::ToggleRight => self.right_open = !self.right_open,
             M::SetRightTab(tab) => {
                 self.right_open = !(self.right_open && self.right_tab == tab);

@@ -176,7 +176,7 @@ pub struct InputState {
     capture: Option<Capture>,
     focus: Option<WidgetId>,
     velocity: VelocityTracker,
-    last_click: Option<(WidgetId, Point, f64, u8)>,
+    last_click: Option<(WidgetId, PointerButton, Point, f64, u8)>,
     /// Mouse precision: DAW drags commit after 3 px (Apple's 10 px is for touch).
     pub drag_threshold: f32,
     pub double_click_time: f64,
@@ -215,6 +215,12 @@ impl InputState {
 
     pub fn captured(&self) -> Option<WidgetId> {
         self.capture.map(|c| c.id)
+    }
+
+    /// Drop a capture already resolved by the host without synthesizing a second edit on release.
+    pub fn release_capture(&mut self) {
+        self.capture = None;
+        self.last_click = None;
     }
 
     pub fn is_pressed(&self, id: WidgetId) -> bool {
@@ -368,8 +374,9 @@ impl InputState {
             return;
         };
         let click_count = match self.last_click {
-            Some((id, p, t, n))
+            Some((id, last_button, p, t, n))
                 if id == region.id
+                    && last_button == button
                     && time - t <= self.double_click_time
                     && dist2(p, pos).sqrt() <= self.double_click_distance =>
             {
@@ -377,7 +384,7 @@ impl InputState {
             }
             _ => 1,
         };
-        self.last_click = Some((region.id, pos, time, click_count));
+        self.last_click = Some((region.id, button, pos, time, click_count));
         self.capture = Some(Capture {
             id: region.id,
             button,

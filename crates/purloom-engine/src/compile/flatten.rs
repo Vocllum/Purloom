@@ -1028,12 +1028,12 @@ impl<'a> Flattener<'a> {
 
     fn expand_instrument_layer(&mut self, owner: u64, suite: &Suite, level: usize) {
         let mut present = BTreeSet::new();
-        let mut active_instruments: Vec<(u64, Iface)> = Vec::new();
+        let mut active_instruments = Vec::new();
         for node in &suite.nodes {
             present.insert(node.id.0);
             if let Some(iface) = self.device(node, level) {
-                if !iface.audio_out.is_empty() {
-                    active_instruments.push((node.id.0, iface));
+                if !iface.audio_out.is_empty() && !iface.event_in.is_empty() {
+                    active_instruments.push((node, iface));
                 }
             }
         }
@@ -1055,12 +1055,15 @@ impl<'a> Flattener<'a> {
                 });
             }
         }
-        // Auto-synthesize parallel MIDI split + audio sum for any wired-less instrument layers.
-        for (child_id, child_iface) in &active_instruments {
-            let has_event_in = suite
-                .wires
-                .iter()
-                .any(|w| w.to.node.map(|n| n.0) == Some(*child_id));
+        for (node, child_iface) in active_instruments {
+            let child = Some(node.id);
+            let has_event_in = suite.wires.iter().chain(added).any(|w| {
+                w.to.node == child
+                    && child_iface
+                        .event_in
+                        .iter()
+                        .any(|key| key == w.to.key.as_str())
+            });
             if !has_event_in {
                 if let Some(ev_key) = child_iface
                     .event_in
@@ -1070,18 +1073,24 @@ impl<'a> Flattener<'a> {
                 {
                     self.link(
                         Point::Joint(owner, ROOT_NOTES.to_owned()),
-                        self.point(*child_id, ev_key),
+                        self.point(node.id.0, ev_key),
                     );
                 }
             }
-            let has_audio_out = suite
-                .wires
-                .iter()
-                .any(|w| w.from.node.map(|n| n.0) == Some(*child_id) && w.to.node.is_none());
+            if node.kind.as_str() == "purloom.note" {
+                continue;
+            }
+            let has_audio_out = suite.wires.iter().chain(added).any(|w| {
+                w.from.node == child
+                    && child_iface
+                        .audio_out
+                        .iter()
+                        .any(|key| key == w.from.key.as_str())
+            });
             if !has_audio_out {
                 if let Some(out_key) = child_iface.audio_out.first() {
                     self.link(
-                        self.point(*child_id, out_key),
+                        self.point(node.id.0, out_key),
                         Point::Joint(owner, ROOT_AUDIO_OUT.to_owned()),
                     );
                 }
@@ -2531,8 +2540,25 @@ mod tests {
             def: sid as u32,
             inner: Some(Box::new(Suite {
                 name: format!("Synth {sid}"),
-                nodes: vec![leaf_device(nid, "purloom.note", &[])],
-                wires: vec![wire(sid * 10, (None, "notes"), (Some(nid), "events"), 1.0)],
+                nodes: vec![
+                    leaf_device(nid, "purloom.note", &[]),
+                    leaf_device(nid + 10, "purloom.osc", &[]),
+                ],
+                wires: vec![
+                    wire(sid * 10, (None, "notes"), (Some(nid), "events"), 1.0),
+                    wire(
+                        sid * 10 + 1,
+                        (Some(nid), "pitch"),
+                        (Some(nid + 10), "pitch"),
+                        1.0,
+                    ),
+                    wire(
+                        sid * 10 + 2,
+                        (Some(nid + 10), "out"),
+                        (None, "audio_out"),
+                        1.0,
+                    ),
+                ],
                 ports: vec![
                     purloom_core::SuitePort {
                         key: mk_key("notes"),
@@ -2583,7 +2609,7 @@ mod tests {
             })),
         };
 
-        let track = dummy_track(3, vec![outer_nfx, inst_layer]);
+        let mut track = dummy_track(3, vec![outer_nfx, inst_layer]);
         let mut diags = Vec::new();
         let flat = flatten(&track, &registry, &mut diags);
         assert!(diags.is_empty());
@@ -2600,6 +2626,41 @@ mod tests {
             .wires
             .iter()
             .any(|w| w.from.node == Some(302) && w.to.node == Some(322)));
+        let outputs = |graph: &FlatGraph| {
+            graph
+                .wires
+                .iter()
+                .filter(|w| w.to.node.is_none() && w.to.key == ROOT_AUDIO_OUT)
+                .filter_map(|w| w.from.node)
+                .collect::<Vec<_>>()
+        };
+        let mut bare = outputs(&flat);
+        bare.sort_unstable();
+        assert_eq!(bare, [331, 332]);
+
+        let layer = track.devices[1].inner.as_mut().unwrap();
+        layer
+            .nodes
+            .push(leaf_device(340, "purloom.gain", &[("gain_db", 0.5)]));
+        layer.nodes.push(leaf_device(341, "purloom.note", &[]));
+        layer.wires.extend([
+            wire(352, (None, "notes"), (Some(341), "events"), 1.0),
+            wire(350, (Some(311), "audio_out"), (Some(340), "in"), 1.0),
+            wire(351, (Some(340), "out"), (None, "audio_out"), 1.0),
+        ]);
+        let routed = flatten(&track, &registry, &mut diags);
+        assert!(diags.is_empty());
+        let mut explicit = outputs(&routed);
+        explicit.sort_unstable();
+        assert_eq!(
+            explicit,
+            [332, 340],
+            "an explicitly routed synth must not also feed the output directly"
+        );
+        assert!(routed
+            .wires
+            .iter()
+            .any(|w| w.from.node == Some(331) && w.to.node == Some(340)));
     }
 
     #[test]

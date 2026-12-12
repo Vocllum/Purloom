@@ -415,6 +415,27 @@ impl V2Workbench {
             }
         }
         for dev in &self.vm.devices {
+            if let Some(cont) = &dev.container {
+                for layer in &cont.layers {
+                    if let Some(gid) = layer.gain_node_id {
+                        if id
+                            == device_dock::ID_CONTAINER_LAYER_GAIN_BASE.child((dev.id << 24) ^ gid)
+                        {
+                            self.drag = Some(ActiveDrag::Knob {
+                                device_id: gid,
+                                param_id: 0,
+                                param_key: "gain_db".to_owned(),
+                                start_val: layer.gain_norm,
+                                cur_val: layer.gain_norm,
+                                start_readout: crate::snapshot::format_container_layer_gain_db(
+                                    layer.gain_norm,
+                                ),
+                            });
+                            return;
+                        }
+                    }
+                }
+            }
             for p in &dev.params {
                 if id == device_dock::ID_DEV_PARAM_BASE.child(p.id)
                     || id == peek::ID_PEEK_KNOB_BASE.child(p.id)

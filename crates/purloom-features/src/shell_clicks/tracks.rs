@@ -78,6 +78,13 @@ impl V2Workbench {
                     end_tick: e,
                 });
             }
+        } else if id == crate::selection_bar::ID_SELBAR_MORE {
+            if self.popover == ActivePopover::SelectionBarMore {
+                self.popover = ActivePopover::None;
+                self.selbar_more_ctx = None;
+            } else if !self.selbar_folded_items.is_empty() {
+                self.open_selection_bar_more();
+            }
         } else if id == crate::selection_bar::ID_SELBAR_CUSTOMIZE {
             self.toggle_actions_menu_zone(crate::actions_menu::ActionsMenuZone::Arrange);
         } else if id == crate::selection_bar::ID_SELBAR_REVERSE {

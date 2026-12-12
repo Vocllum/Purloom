@@ -596,15 +596,70 @@ fn t2_f08_pinned_peek_survives_escape_and_click_outside() {
     assert_eq!(app.workbench().workspace.peeks.len(), 1);
 }
 
+fn menu_click_batch(pos: Point, t: f64) -> [purloom_ui_core::InputEvent; 3] {
+    use purloom_ui_core::{InputEvent, PointerButton};
+    [
+        InputEvent::PointerMove { pos, time: t },
+        InputEvent::PointerDown {
+            pos,
+            button: PointerButton::Primary,
+            mods: Modifiers::default(),
+            time: t + 0.002,
+        },
+        InputEvent::PointerUp {
+            pos,
+            button: PointerButton::Primary,
+            time: t + 0.006,
+        },
+    ]
+}
+
 #[test]
-#[ignore = "Known shell.rs bug: FileMenu is ZLayer::Popover without modal floor; click_outside in shell.rs:738-763 closes popover and falls through to ID_PLAY"]
+fn t2_f08_file_menu_and_play_in_the_same_frame_do_not_start_transport() {
+    let mut app = SilentE2eApp::new();
+    let mut events = menu_click_batch(app.require_hit(topbar::ID_MENU).center(), 1.0).to_vec();
+    events.extend(menu_click_batch(
+        app.require_hit(topbar::ID_PLAY).center(),
+        1.008,
+    ));
+    app.tick_events(&events);
+    assert!(!app.vm().playing);
+    assert!(app.hit_rect(WidgetId::named("shell.popover.bg")).is_none());
+}
+
+#[test]
+fn t2_f08_file_menu_escape_then_play_in_one_frame_starts_transport() {
+    let mut app = SilentE2eApp::new();
+    app.click_widget(topbar::ID_MENU);
+    let mut events = vec![purloom_ui_core::InputEvent::Key {
+        key: Key::Escape,
+        mods: Modifiers::default(),
+    }];
+    events.extend(menu_click_batch(
+        app.require_hit(topbar::ID_PLAY).center(),
+        1.008,
+    ));
+    app.tick_events(&events);
+    assert!(app.vm().playing);
+    assert!(app.hit_rect(WidgetId::named("shell.popover.bg")).is_none());
+}
+
+#[test]
 fn t2_f08_modal_popover_blocks_background_clicks() {
     let mut app = SilentE2eApp::new();
-    app.click_widget(topbar::ID_MENU); // Opens FileMenu modal popover
+    let popup = WidgetId::named("shell.popover.bg");
+    app.click_widget(topbar::ID_MENU);
+    assert!(app.hit_rect(popup).is_some());
     assert!(!app.vm().playing);
-    // Click ID_PLAY while FileMenu is open: click_outside dismisses popover, must NOT start playback!
     app.click_widget(topbar::ID_PLAY);
     assert!(!app.vm().playing);
+    assert!(app.hit_rect(popup).is_none());
+    app.click_widget(topbar::ID_PLAY);
+    assert!(app.vm().playing);
+    app.click_widget(topbar::ID_STOP);
+    app.click_widget(topbar::ID_MENU);
+    app.click_widget(topbar::ID_MENU);
+    assert!(app.hit_rect(popup).is_none());
 }
 
 #[test]

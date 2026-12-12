@@ -16,6 +16,10 @@ use crate::snapshot::{StudioViewModel, TrackKindVm};
 
 pub const TRACK_HEADER_W: f32 = 224.0;
 const TOOLBAR_H: f32 = 36.0;
+pub(crate) const TOOLBAR_HIDE_LAUNCHER_W: f32 = 430.0;
+pub(crate) const TOOLBAR_HIDE_ZOOM_LABEL_W: f32 = 520.0;
+pub(crate) const TOOLBAR_COMPACT_W: f32 = 791.0;
+pub(crate) const TOOLBAR_LAUNCHER_TEXT_W: f32 = 843.0;
 pub(crate) const RULER_H: f32 = 42.0;
 const MASTER_H: f32 = 34.0;
 const MINIMAP_H: f32 = 26.0;
@@ -98,27 +102,55 @@ pub struct ArrangerLayout {
     pub clip_rects: Vec<(u64, Rect)>,
 }
 
+/// Monotonic non-decreasing selection-bar width budget derived from the arranger toolbar width.
+/// Guarantees `budget(w) <= actual_inline_avail(w)` and `0 <= budget(w + 1) - budget(w) <= 1`
+/// across all toolbar chrome transitions (`430`, `520`, `791`, `843`).
+pub(crate) fn selection_bar_monotonic_budget(toolbar_w: f32) -> f32 {
+    let raw = if toolbar_w < TOOLBAR_HIDE_LAUNCHER_W {
+        (toolbar_w - 293.0).min(109.0)
+    } else if toolbar_w < TOOLBAR_HIDE_ZOOM_LABEL_W {
+        (toolbar_w - 321.0).min(135.0)
+    } else if toolbar_w < TOOLBAR_COMPACT_W {
+        (toolbar_w - 385.0).min(281.0)
+    } else if toolbar_w < TOOLBAR_LAUNCHER_TEXT_W {
+        (toolbar_w - 510.0).min(281.0)
+    } else {
+        toolbar_w - 562.0
+    };
+    raw.max(0.0)
+}
+
 pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
     let toolbar = Rect::new(rect.x, rect.y, rect.width, TOOLBAR_H);
     let bh = 22.0;
     let by = toolbar.center().y - bh * 0.5;
-    let x = toolbar.x + 10.0;
+    let compact = toolbar.width < TOOLBAR_COMPACT_W;
+    let x = toolbar.x + if compact { 8.0 } else { 10.0 };
     let tool_rects = [
         Rect::new(x, by, 24.0, bh),
         Rect::new(x + 26.0, by, 24.0, bh),
         Rect::new(x + 52.0, by, 24.0, bh),
         Rect::new(x + 78.0, by, 24.0, bh),
     ];
-    let compact = toolbar.width < 760.0;
     let (snap_btn, grid_btn, launcher_btn, zoom_in, zoom_out, follow_btn) = if compact {
-        let sx = tool_rects[3].right() + 6.0;
+        let sx = tool_rects[3].right() + 4.0;
         let snap_btn = Rect::new(sx, by, 44.0, bh);
         let grid_btn = Rect::new(snap_btn.right() + 4.0, by, 51.0, bh);
-        let zoom_in = Rect::new(toolbar.right() - 26.0, by, 20.0, bh);
-        let zoom_out = Rect::new(zoom_in.x - 62.0, by, 20.0, bh);
-        let follow_btn = Rect::new(zoom_out.x - 48.0, by, 42.0, bh);
-        let launcher_x = grid_btn.right() + 6.0;
-        let launcher_btn = if launcher_x + 24.0 <= follow_btn.x - 6.0 {
+        let (zoom_in, zoom_out, follow_btn) = if toolbar.width < TOOLBAR_HIDE_ZOOM_LABEL_W {
+            let zoom_in = Rect::new(toolbar.right() - 22.0, by, 20.0, bh);
+            let zoom_out = Rect::new(zoom_in.x - 22.0, by, 20.0, bh);
+            let follow_btn = Rect::new(zoom_out.x - 28.0, by, 24.0, bh);
+            (zoom_in, zoom_out, follow_btn)
+        } else {
+            let zoom_in = Rect::new(toolbar.right() - 26.0, by, 20.0, bh);
+            let zoom_out = Rect::new(zoom_in.x - 62.0, by, 20.0, bh);
+            let follow_btn = Rect::new(zoom_out.x - 48.0, by, 42.0, bh);
+            (zoom_in, zoom_out, follow_btn)
+        };
+        let launcher_x = grid_btn.right() + 4.0;
+        let launcher_btn = if toolbar.width >= TOOLBAR_HIDE_LAUNCHER_W
+            && launcher_x + 24.0 <= follow_btn.x - 6.0
+        {
             Rect::new(launcher_x, by, 24.0, bh)
         } else {
             Rect::ZERO
@@ -139,7 +171,9 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         let zoom_out = Rect::new(zoom_in.x - 70.0, by, 22.0, bh);
         let follow_btn = Rect::new(zoom_out.x - 72.0, by, 64.0, bh);
         let launcher_x = grid_btn.right() + 10.0;
-        let launcher_btn = if launcher_x + 78.0 <= follow_btn.x - 8.0 {
+        let launcher_btn = if toolbar.width >= TOOLBAR_LAUNCHER_TEXT_W
+            && launcher_x + 78.0 <= follow_btn.x - 8.0
+        {
             Rect::new(launcher_x, by, 78.0, bh)
         } else if launcher_x + 26.0 <= follow_btn.x - 8.0 {
             Rect::new(launcher_x, by, 26.0, bh)

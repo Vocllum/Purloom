@@ -44,6 +44,12 @@ pub const ID_DEV_WRAP_CONTAINER_BASE: WidgetId = WidgetId::named("dock.dev.wrap_
 pub const ID_CONTAINER_CELL_BASE: WidgetId = WidgetId::named("dock.container.cell");
 pub const ID_CONTAINER_ADD_STAGE_BASE: WidgetId = WidgetId::named("dock.container.add_stage");
 pub const ID_CONTAINER_ADD_LAYER_BASE: WidgetId = WidgetId::named("dock.container.add_layer");
+pub const ID_CONTAINER_PREV_LAYERS_BASE: WidgetId = WidgetId::named("dock.container.prev_layers");
+pub const ID_CONTAINER_NEXT_LAYERS_BASE: WidgetId = WidgetId::named("dock.container.next_layers");
+pub const ID_CONTAINER_PREV_STAGES_BASE: WidgetId = WidgetId::named("dock.container.prev_stages");
+pub const ID_CONTAINER_NEXT_STAGES_BASE: WidgetId = WidgetId::named("dock.container.next_stages");
+pub const ID_CONTAINER_LAYER_GAIN_BASE: WidgetId = WidgetId::named("dock.container.layer_gain");
+pub const ID_CONTAINER_LAYER_FX_BASE: WidgetId = WidgetId::named("dock.container.layer_fx");
 pub const ID_DOCK_LANES_TOGGLE: WidgetId = WidgetId::named("dock.lanes_toggle");
 pub const ID_DOCK_ADD_PARALLEL_LANE: WidgetId = WidgetId::named("dock.lanes.add_parallel");
 pub const ID_DOCK_SCROLL_AREA: WidgetId = WidgetId::named("dock.scroll_area");
@@ -197,6 +203,7 @@ pub struct ModulatorSlotVm {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModulatorDockState {
+    pub container_pages: std::collections::BTreeMap<(u64, Option<usize>), usize>,
     pub expanded_devices: Vec<u64>,
     pub slots: Vec<ModulatorSlotVm>,
     /// Active `(source_device_id, slot_id)` when in Modulate-Map mode.
@@ -324,6 +331,13 @@ impl ModulatorDockState {
     }
 
     pub fn sync_from_vm(&mut self, vm: &StudioViewModel) {
+        self.container_pages.retain(|&(owner, layer), _| {
+            vm.devices
+                .iter()
+                .find(|d| d.id == owner)
+                .and_then(|d| d.container.as_ref())
+                .is_some_and(|c| layer.is_none_or(|i| i < c.layers.len()))
+        });
         for dev in &vm.devices {
             for p in &dev.params {
                 if let Some(depth) = p.mod_range {
@@ -496,11 +510,109 @@ pub struct ContainerCellLayout {
 }
 
 #[derive(Clone, Debug)]
+pub struct ContainerLayerRowLayout {
+    pub layer_index: usize,
+    pub row_rect: Rect,
+    pub badge_rect: Rect,
+    pub effect_menu: Option<(WidgetId, u64)>,
+    pub empty_slot_rect: Option<Rect>,
+    pub add_stage_btn: Rect,
+    pub gain_knob: Option<(u64, Rect)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContainerPager {
+    pub layer: Option<usize>,
+    pub last_start: usize,
+    pub buttons: [(WidgetId, Rect, Icon, Option<usize>); 2],
+    pub label_rect: Rect,
+    pub label: String,
+}
+
+fn container_page(
+    owner: u64,
+    layer: Option<usize>,
+    count: usize,
+    capacity: usize,
+    area: &mut Rect,
+    state: &ModulatorDockState,
+    pagers: &mut Vec<ContainerPager>,
+) -> std::ops::Range<usize> {
+    if count <= capacity {
+        return 0..count;
+    }
+    let last = count - capacity;
+    let first = state
+        .container_pages
+        .get(&(owner, layer))
+        .copied()
+        .unwrap_or(0)
+        .min(last);
+    let (prev, next, back, forward) = if let Some(li) = layer {
+        let key = (owner << 8) | li as u64;
+        (
+            ID_CONTAINER_PREV_STAGES_BASE.child(key),
+            ID_CONTAINER_NEXT_STAGES_BASE.child(key),
+            Icon::ChevronLeft,
+            Icon::Expand,
+        )
+    } else {
+        (
+            ID_CONTAINER_PREV_LAYERS_BASE.child(owner),
+            ID_CONTAINER_NEXT_LAYERS_BASE.child(owner),
+            Icon::ChevronUp,
+            Icon::Collapse,
+        )
+    };
+    let y = area.center().y - 11.0;
+    let pager_width = if layer.is_some() && area.width < MIN_STAGE_W + CONTAINER_PAGER_W + 4.0 {
+        COMPACT_PAGER_W
+    } else {
+        CONTAINER_PAGER_W
+    };
+    let x = area.right() - pager_width;
+    let end = first + capacity;
+    pagers.push(ContainerPager {
+        layer,
+        last_start: last,
+        buttons: [
+            (
+                prev,
+                Rect::new(x, y, 22.0, 22.0),
+                back,
+                (first > 0).then_some(first.saturating_sub(capacity)),
+            ),
+            (
+                next,
+                Rect::new(area.right() - 22.0, y, 22.0, 22.0),
+                forward,
+                (first < last).then_some(end.min(last)),
+            ),
+        ],
+        label_rect: Rect::new(x + 22.0, y, pager_width - COMPACT_PAGER_W, 22.0),
+        label: if capacity == 1 {
+            format!("{end} / {count}")
+        } else {
+            format!("{}–{} / {count}", first + 1, end)
+        },
+    });
+    area.width -= pager_width + 4.0;
+    first..end
+}
+
+const MIN_STAGE_W: f32 = 60.0;
+const COMPACT_PAGER_W: f32 = 44.0;
+const CONTAINER_PAGER_W: f32 = 100.0;
+
+#[derive(Clone, Debug)]
 pub struct ContainerMatrixLayout {
+    pub pagers: Vec<ContainerPager>,
     pub well_rect: Rect,
+    pub rows: Vec<ContainerLayerRowLayout>,
     pub cells: Vec<ContainerCellLayout>,
     pub add_stage_btns: Vec<(usize, Rect)>,
     pub add_layer_btn: Rect,
+    pub voice_target: Option<crate::snapshot::InstrumentVoiceTarget>,
 }
 
 #[derive(Clone, Debug)]
@@ -603,6 +715,16 @@ pub struct DockScrollbar {
     pub hit: Rect,
 }
 
+fn container_gain_rect(card: &DeviceCardLayout, id: WidgetId) -> Option<Rect> {
+    card.container_matrix
+        .as_ref()?
+        .rows
+        .iter()
+        .filter_map(|r| r.gain_knob)
+        .find(|(gid, _)| id == ID_CONTAINER_LAYER_GAIN_BASE.child((card.device_id << 24) ^ gid))
+        .map(|(_, rect)| rect)
+}
+
 pub fn dock_owns_wheel(layout: &DockLayout, id: WidgetId) -> bool {
     id == ID_DOCK_SCROLL_AREA
         || id == ID_DOCK_SCROLLBAR
@@ -610,6 +732,7 @@ pub fn dock_owns_wheel(layout: &DockLayout, id: WidgetId) -> bool {
             card.knob_rects
                 .iter()
                 .any(|&(pid, _)| id == ID_DEV_PARAM_BASE.child(pid))
+                || container_gain_rect(card, id).is_some()
                 || id == ID_EQ_CURVE_BASE.child(card.device_id)
                 || card.eq_node_rects.iter().any(|&(band, _)| {
                     id == ID_EQ_NODE_BASE.child(card.device_id * 16 + band as u64)
@@ -623,6 +746,15 @@ pub fn dock_owns_wheel(layout: &DockLayout, id: WidgetId) -> bool {
         })
 }
 
+pub(crate) fn dock_tab(id: WidgetId) -> Option<BottomTab> {
+    match id {
+        ID_TAB_DEVICES => Some(BottomTab::Devices),
+        ID_TAB_CLIP => Some(BottomTab::Clip),
+        ID_TAB_MIXER => Some(BottomTab::Mixer),
+        _ => None,
+    }
+}
+
 pub fn dock_focus_target(layout: &DockLayout, id: WidgetId) -> Option<(Rect, Rect)> {
     layout.cards.iter().find_map(|card| {
         let control = card
@@ -630,6 +762,38 @@ pub fn dock_focus_target(layout: &DockLayout, id: WidgetId) -> Option<(Rect, Rec
             .iter()
             .find(|&&(pid, _)| id == ID_DEV_PARAM_BASE.child(pid))
             .map(|&(_, rect)| rect)
+            .or_else(|| container_gain_rect(card, id))
+            .or_else(|| {
+                let matrix = card.container_matrix.as_ref()?;
+                if matrix.voice_target.is_some()
+                    && id == ID_CONTAINER_ADD_LAYER_BASE.child(card.device_id)
+                {
+                    return Some(matrix.add_layer_btn);
+                }
+                matrix
+                    .cells
+                    .iter()
+                    .find(|c| {
+                        id == ID_CONTAINER_CELL_BASE.child((card.device_id << 24) ^ c.node_id)
+                    })
+                    .map(|c| c.rect)
+                    .or_else(|| {
+                        matrix
+                            .rows
+                            .iter()
+                            .find(|r| r.effect_menu.is_some_and(|(badge, _)| badge == id))
+                            .map(|r| r.badge_rect)
+                    })
+            })
+            .or_else(|| {
+                card.container_matrix
+                    .as_ref()?
+                    .pagers
+                    .iter()
+                    .flat_map(|page| &page.buttons)
+                    .find(|(button, _, _, target)| *button == id && target.is_some())
+                    .map(|&(_, rect, _, _)| rect)
+            })
             .or_else(|| {
                 card.eq_curve_rect
                     .filter(|_| id == ID_EQ_CURVE_BASE.child(card.device_id))
@@ -737,6 +901,7 @@ pub(crate) fn card_header_right_bound(card: &DeviceCardLayout) -> f32 {
         card.preset_rect,
         card.all_params_rect,
         card.graph_toggle_rect,
+        card.wrap_container_rect,
         card.mod_toggle_rect,
     ]
     .iter()
@@ -1045,6 +1210,17 @@ pub fn layout_dock_with_state(
             header.right() - 10.0
         };
         Rect::new(right_x - 86.0, header.y + 6.0, 86.0, 22.0)
+    } else if header.width >= 260.0 {
+        let right_x = if !mod_header_btn.is_empty() {
+            mod_header_btn.x - 6.0
+        } else {
+            header.right() - 10.0
+        };
+        if right_x - 28.0 >= tab_bar.right() + 8.0 {
+            Rect::new(right_x - 28.0, header.y + 6.0, 28.0, 22.0)
+        } else {
+            Rect::ZERO
+        }
     } else {
         Rect::ZERO
     };
@@ -1091,7 +1267,7 @@ pub fn layout_dock_with_state(
             lane1_h
         };
         let expanded = mod_state.is_expanded(dev.id) && target_card_h >= 150.0 && card_w >= 84.0;
-        let (mod_strip, card_r) = if expanded {
+        let (mod_strip, outer_card) = if expanded {
             let strip_r = Rect::new(card_x, body.y, card_w, MOD_STRIP_H);
             let cr = Rect::new(
                 card_x,
@@ -1102,6 +1278,23 @@ pub fn layout_dock_with_state(
             (Some(layout_mod_strip(dev.id, strip_r, mod_state)), cr)
         } else {
             (None, Rect::new(card_x, body.y, card_w, target_card_h))
+        };
+        let card_r = if outer_card.width > body.width
+            && dev
+                .container
+                .as_ref()
+                .is_some_and(|c| c.layers.iter().any(|l| l.gain_node_id.is_some()))
+        {
+            let width = (body.width - DOCK_CHAIN_TRAILING_W)
+                .max(330.0)
+                .min(outer_card.width);
+            let x = body
+                .x
+                .max(outer_card.x)
+                .min((outer_card.right() - width).max(outer_card.x));
+            Rect::new(x, outer_card.y, width, outer_card.height)
+        } else {
+            outer_card
         };
         let bypass_dot = Rect::new(
             (card_r.x + 10.0).min(card_r.right()),
@@ -1114,22 +1307,28 @@ pub fn layout_dock_with_state(
         } else {
             Rect::ZERO
         };
-        let wrap_container_rect =
-            if dev.container.is_none() && card_r.width >= 240.0 && card_r.height >= 30.0 {
-                let right_edge = if mod_toggle_rect.width > 0.0 {
-                    mod_toggle_rect.x - 4.0
-                } else {
-                    card_r.right() - 6.0
-                };
-                if right_edge - 18.0 >= card_r.x + 88.0 {
-                    Rect::new(right_edge - 18.0, card_r.y + 7.0, 18.0, 18.0)
-                } else {
-                    Rect::ZERO
-                }
+        let has_suite_graph = vm.device_graph(dev.id).is_some();
+        let audio_leaf = matches!(dev.kind, DeviceKindVm::Gain | DeviceKindVm::PeakEq)
+            || matches!(&dev.kind,DeviceKindVm::Generic{suite_id,..} if suite_id=="purloom.lowpass");
+        let wrap_container_rect = if audio_leaf
+            && !has_suite_graph
+            && dev.container.is_none()
+            && card_r.width >= 104.0
+            && card_r.height >= 30.0
+        {
+            let right_edge = if mod_toggle_rect.width > 0.0 {
+                mod_toggle_rect.x - 4.0
+            } else {
+                card_r.right() - 6.0
+            };
+            if right_edge - 18.0 >= card_r.x + 76.0 {
+                Rect::new(right_edge - 18.0, card_r.y + 7.0, 18.0, 18.0)
             } else {
                 Rect::ZERO
-            };
-        let has_suite_graph = vm.device_graph(dev.id).is_some();
+            }
+        } else {
+            Rect::ZERO
+        };
         let graph_toggle_rect = if has_suite_graph && card_r.width >= 110.0 && card_r.height >= 30.0
         {
             let right_edge = [mod_toggle_rect, wrap_container_rect]
@@ -1192,13 +1391,21 @@ pub fn layout_dock_with_state(
             } else {
                 card_r.center().x + SMALL_TARGET_SLOP + 2.0
             };
-            let px = if has_extra_btns {
+            let px = if card_r.width < 135.0 && !wrap_container_rect.is_empty() {
+                right_lim - 18.0
+            } else if has_extra_btns {
                 (right_lim - 56.0).max(min_px)
             } else {
                 (card_r.x + card_r.width * 0.58).max(min_px)
             };
             let pw = (right_lim - px).max(0.0);
-            let min_pw = if has_extra_btns { 34.0 } else { 22.0 };
+            let min_pw = if has_extra_btns {
+                34.0
+            } else if !wrap_container_rect.is_empty() {
+                18.0
+            } else {
+                22.0
+            };
             if pw >= min_pw {
                 Rect::new(px, card_r.y + 5.0, pw, 22.0)
             } else {
@@ -1222,9 +1429,16 @@ pub fn layout_dock_with_state(
         if let Some(cont) = &dev.container {
             let body_top = card_r.y + 30.0;
             let body_h = (card_r.bottom() - body_top - 8.0).max(24.0);
-            let has_macros = !display_ids.is_empty() && card_r.width >= 240.0;
+            let has_inline_layer_gains = cont.layers.iter().any(|l| l.gain_node_id.is_some());
+            let has_macros = (!has_inline_layer_gains || cont.voice_target.is_some())
+                && !display_ids.is_empty()
+                && card_r.width >= 240.0;
             let macro_w = if has_macros {
-                (card_r.width * 0.25).clamp(68.0, 94.0)
+                let min_stage_area = MIN_STAGE_W + COMPACT_PAGER_W + 4.0;
+                let row_controls_and_padding = 148.0;
+                let max_macro =
+                    (card_r.width - min_stage_area - row_controls_and_padding).clamp(68.0, 94.0);
+                (card_r.width * 0.25).clamp(68.0, max_macro)
             } else {
                 0.0
             };
@@ -1242,8 +1456,8 @@ pub fn layout_dock_with_state(
             let well_x = card_r.x + if has_macros { macro_w + 6.0 } else { 8.0 };
             let well_w = (card_r.right() - 8.0 - well_x).max(60.0);
             let well_rect = Rect::new(well_x, body_top, well_w, body_h);
-            let add_layer_h = 20.0_f32.min((body_h * 0.24).max(16.0));
-            let add_layer_btn = Rect::new(
+            let add_layer_h = 22.0;
+            let mut add_layer_btn = Rect::new(
                 well_rect.x + 6.0,
                 well_rect.bottom() - add_layer_h - 5.0,
                 (well_rect.width - 12.0).max(24.0),
@@ -1251,53 +1465,144 @@ pub fn layout_dock_with_state(
             );
             let rows_top = well_rect.y + 6.0;
             let rows_avail_h = (add_layer_btn.y - rows_top - 6.0).max(16.0);
-            let vis_layers = cont.layers.len().clamp(1, 4);
-            let row_gap = if card_r.height >= 300.0 { 7.0 } else { 5.0 };
+            let row_gap = if card_r.height >= 300.0 { 7.0 } else { 4.0 };
+            let row_capacity = ((rows_avail_h + row_gap) / (22.0 + row_gap))
+                .floor()
+                .max(1.0) as usize;
+            let mut pagers = Vec::new();
+            let visible = container_page(
+                dev.id,
+                None,
+                cont.layers.len(),
+                row_capacity,
+                &mut add_layer_btn,
+                mod_state,
+                &mut pagers,
+            );
+            let vis_layers = visible.len().max(1);
             let max_row_h = if card_r.height >= 300.0 { 68.0 } else { 42.0 };
             let row_h = ((rows_avail_h - row_gap * vis_layers.saturating_sub(1) as f32)
                 / vis_layers as f32)
                 .clamp(22.0, max_row_h);
+            let mut rows = Vec::with_capacity(vis_layers);
             let mut cells = Vec::new();
             let mut add_stage_btns = Vec::new();
-            for (li, layer) in cont.layers.iter().take(vis_layers).enumerate() {
-                let ry = rows_top + li as f32 * (row_h + row_gap);
+            for (row_index, li) in visible.enumerate() {
+                let layer = &cont.layers[li];
+                let ry = rows_top + row_index as f32 * (row_h + row_gap);
                 if ry + row_h > add_layer_btn.y - 2.0 {
                     break;
                 }
-                let badge_w = 24.0;
-                let plus_w = 20.0;
-                let inner_x = well_rect.x + 6.0 + badge_w + 4.0;
-                let plus_x = (well_rect.right() - 6.0 - plus_w).max(inner_x + 24.0);
+                let row_rect = Rect::new(
+                    well_rect.x + 4.0,
+                    ry,
+                    (well_rect.width - 8.0).max(24.0),
+                    row_h,
+                );
+                let effect_menu = layer
+                    .effect_target
+                    .map(|gid| (ID_CONTAINER_LAYER_FX_BASE.child((dev.id << 24) ^ gid), gid));
+                let (badge_w, badge_h) = if effect_menu.is_some() {
+                    (40.0, 22.0)
+                } else {
+                    (24.0, 18.0)
+                };
+                let badge_rect = Rect::new(
+                    well_rect.x + 6.0,
+                    ry + (row_h - badge_h).max(0.0) * 0.5,
+                    badge_w,
+                    badge_h,
+                );
+                let gain_w = if layer.gain_node_id.is_some() && well_rect.width >= 160.0 {
+                    62.0
+                } else {
+                    0.0
+                };
+                let gain_knob = layer.gain_node_id.filter(|_| gain_w > 0.0).map(|gid| {
+                    let gh = row_h.clamp(20.0, 26.0);
+                    let gy = ry + (row_h - gh).max(0.0) * 0.5;
+                    (
+                        gid,
+                        Rect::new(well_rect.right() - 6.0 - gain_w, gy, gain_w, gh),
+                    )
+                });
+                let plus_w = 22.0;
+                let right_before_gain = if let Some((_, gr)) = gain_knob {
+                    gr.x - 4.0
+                } else {
+                    well_rect.right() - 6.0
+                };
+                let inner_x = badge_rect.right() + 4.0;
+                let plus_x = (right_before_gain - plus_w).max(inner_x + 24.0);
                 let stage_area_w = (plus_x - 6.0 - inner_x).max(24.0);
-                let stage_count = layer.cells.len().clamp(1, 4);
-                let arrow_gap = 10.0;
-                let cell_w = ((stage_area_w - arrow_gap * stage_count.saturating_sub(1) as f32)
-                    / stage_count as f32)
-                    .max(20.0);
-                for (si, cell) in layer.cells.iter().take(stage_count).enumerate() {
-                    let cx = inner_x + si as f32 * (cell_w + arrow_gap);
-                    cells.push(ContainerCellLayout {
-                        node_id: cell.node_id,
-                        rect: Rect::new(cx, ry, cell_w, row_h),
-                        layer_index: li,
-                        stage_index: si,
-                    });
-                }
-                add_stage_btns.push((
-                    li,
-                    Rect::new(
-                        plus_x,
-                        ry + (row_h - 20.0).max(0.0) * 0.5,
-                        plus_w,
-                        20.0_f32.min(row_h),
-                    ),
-                ));
+                let empty_slot_rect = if layer.cells.is_empty() {
+                    Some(Rect::new(inner_x, ry, stage_area_w, row_h))
+                } else {
+                    let arrow_gap = 10.0;
+                    let mut area = Rect::new(inner_x, ry, stage_area_w, row_h);
+                    let cell_capacity = |width: f32| {
+                        ((width + arrow_gap) / (MIN_STAGE_W + arrow_gap))
+                            .floor()
+                            .max(1.0) as usize
+                    };
+                    let capacity = if layer.cells.len() > cell_capacity(area.width) {
+                        cell_capacity(area.width - CONTAINER_PAGER_W - 4.0)
+                    } else {
+                        layer.cells.len()
+                    };
+                    let stages = container_page(
+                        dev.id,
+                        Some(li),
+                        layer.cells.len(),
+                        capacity,
+                        &mut area,
+                        mod_state,
+                        &mut pagers,
+                    );
+                    let stage_count = stages.len();
+                    let cell_w = (area.width - arrow_gap * stage_count.saturating_sub(1) as f32)
+                        / stage_count as f32;
+                    for (column, si) in stages.enumerate() {
+                        let cell = &layer.cells[si];
+                        let cx = inner_x + column as f32 * (cell_w + arrow_gap);
+                        cells.push(ContainerCellLayout {
+                            node_id: cell.node_id,
+                            rect: Rect::new(cx, ry, cell_w, row_h),
+                            layer_index: li,
+                            stage_index: si,
+                        });
+                    }
+                    None
+                };
+                let add_stage_btn = Rect::new(
+                    plus_x,
+                    ry + (row_h - plus_w).max(0.0) * 0.5,
+                    plus_w,
+                    plus_w.min(row_h),
+                );
+                add_stage_btns.push((li, add_stage_btn));
+                rows.push(ContainerLayerRowLayout {
+                    layer_index: li,
+                    row_rect,
+                    badge_rect,
+                    effect_menu,
+                    empty_slot_rect,
+                    add_stage_btn,
+                    gain_knob,
+                });
             }
             container_matrix = Some(ContainerMatrixLayout {
+                pagers,
                 well_rect,
+                rows,
                 cells,
                 add_stage_btns,
-                add_layer_btn,
+                add_layer_btn: if cont.is_instrument && cont.voice_target.is_none() {
+                    Rect::ZERO
+                } else {
+                    add_layer_btn
+                },
+                voice_target: cont.voice_target,
             });
         } else {
             match &dev.kind {
@@ -1536,7 +1841,7 @@ pub fn layout_dock_with_state(
         };
         cards_out.push(DeviceCardLayout {
             device_id: dev.id,
-            rect: card_r,
+            rect: outer_card,
             bypass_dot,
             preset_rect,
             all_params_rect,
@@ -1554,10 +1859,10 @@ pub fn layout_dock_with_state(
         });
         if show_chain_slots {
             if idx + 1 < vm.devices.len() {
-                let slot_x = card_r.right() + 2.0;
+                let slot_x = outer_card.right() + 2.0;
                 chain_insert_slots.push((idx + 1, Rect::new(slot_x, lane1_cy - 13.0, 14.0, 26.0)));
             } else {
-                let slot_x = card_r.right() + 3.0;
+                let slot_x = outer_card.right() + 3.0;
                 chain_insert_slots.push((
                     vm.devices.len(),
                     Rect::new(slot_x, lane1_cy - 13.0, 19.0, 26.0),
@@ -1953,16 +2258,45 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
             );
         }
         if let Some(cm) = &card.container_matrix {
+            for page in &cm.pagers {
+                for &(id, rect, _, target) in &page.buttons {
+                    if target.is_some() {
+                        add_focusable(
+                            hits,
+                            HitRegion::new(id, rect, Sense::CLICK | Sense::FOCUS)
+                                .layer(ZLayer::Base)
+                                .cursor(CursorIcon::Pointer),
+                            layout.body,
+                            &mut anchors,
+                        );
+                    } else {
+                        hits.add(
+                            HitRegion::new(id.child(0), rect, Sense::CLICK).layer(ZLayer::Base),
+                        );
+                    }
+                }
+            }
             for cell in &cm.cells {
-                hits.add(
-                    HitRegion::new(
-                        ID_CONTAINER_CELL_BASE.child((card.device_id << 24) ^ cell.node_id),
-                        cell.rect,
-                        Sense::CLICK,
-                    )
-                    .layer(ZLayer::Base)
-                    .cursor(CursorIcon::Pointer),
-                );
+                let id = ID_CONTAINER_CELL_BASE.child((card.device_id << 24) ^ cell.node_id);
+                let has_menu = cm
+                    .rows
+                    .iter()
+                    .any(|r| r.layer_index == cell.layer_index && r.effect_menu.is_some());
+                let region = |sense| {
+                    HitRegion::new(id, cell.rect, sense)
+                        .layer(ZLayer::Base)
+                        .cursor(CursorIcon::Pointer)
+                };
+                if has_menu {
+                    add_focusable(
+                        hits,
+                        region(Sense::CLICK | Sense::FOCUS),
+                        layout.body,
+                        &mut anchors,
+                    );
+                } else {
+                    hits.add(region(Sense::CLICK));
+                }
             }
             for &(li, sr) in &cm.add_stage_btns {
                 hits.add(
@@ -1975,16 +2309,50 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                     .cursor(CursorIcon::Pointer),
                 );
             }
+            for row in &cm.rows {
+                if let Some((id, _)) = row.effect_menu {
+                    add_focusable(
+                        hits,
+                        HitRegion::new(id, row.badge_rect, Sense::CLICK | Sense::FOCUS)
+                            .layer(ZLayer::Base)
+                            .cursor(CursorIcon::Pointer),
+                        layout.body,
+                        &mut anchors,
+                    );
+                }
+                if let Some((gid, gr)) = row.gain_knob {
+                    add_focusable(
+                        hits,
+                        HitRegion::new(
+                            ID_CONTAINER_LAYER_GAIN_BASE.child((card.device_id << 24) ^ gid),
+                            gr,
+                            Sense::CLICK | Sense::DRAG | Sense::SCROLL | Sense::FOCUS,
+                        )
+                        .layer(ZLayer::Base)
+                        .cursor(CursorIcon::ResizeNs)
+                        .auto_slop(),
+                        layout.body,
+                        &mut anchors,
+                    );
+                }
+            }
             if !cm.add_layer_btn.is_empty() {
-                hits.add(
-                    HitRegion::new(
-                        ID_CONTAINER_ADD_LAYER_BASE.child(card.device_id),
-                        cm.add_layer_btn,
-                        Sense::CLICK,
-                    )
-                    .layer(ZLayer::Base)
-                    .cursor(CursorIcon::Pointer),
-                );
+                let id = ID_CONTAINER_ADD_LAYER_BASE.child(card.device_id);
+                let region = |sense| {
+                    HitRegion::new(id, cm.add_layer_btn, sense)
+                        .layer(ZLayer::Base)
+                        .cursor(CursorIcon::Pointer)
+                };
+                if cm.voice_target.is_some() {
+                    add_focusable(
+                        hits,
+                        region(Sense::CLICK | Sense::FOCUS),
+                        layout.body,
+                        &mut anchors,
+                    );
+                } else {
+                    hits.add(region(Sense::CLICK));
+                }
             }
         }
         if card.graph_toggle_rect.width > 0.0 {
@@ -2243,66 +2611,93 @@ pub fn paint_dock_full(
             ctx.cmds,
         );
     } else {
-        let dot_x = layout.tab_bar.right() + 14.0;
-        ctx.cmds.push(Command::Circle {
-            center: Point::new(dot_x, layout.header.center().y),
-            radius: 3.0,
-            color: track_color,
-        });
-        let tr_name = vm
-            .selected_track()
-            .map_or("未选择轨道", |t| t.name.as_str());
-        let name_w = ctx
-            .text
-            .measure(tr_name, &type_scale::LABEL_12)
-            .0
-            .ceil()
-            .clamp(24.0, 140.0);
-        ctx.text.draw_label(
-            tr_name,
-            &type_scale::LABEL_12,
-            Rect::new(dot_x + 8.0, layout.header.y, name_w, layout.header.height),
-            TextAlign::Start,
-            pal.ink,
-            ctx.cmds,
-        );
-        let grid_mode_lbl = if layout.body.height >= MULTI_LANE_BODY_MIN_H {
-            format!("{} 个模块 · 2× 并行流", vm.devices.len())
-        } else {
-            format!("{} 个模块 · 固定网格", vm.devices.len())
-        };
-        ctx.text.draw_label(
-            &grid_mode_lbl,
-            &type_scale::SMALL_10_5,
-            Rect::new(
-                dot_x + 16.0 + name_w,
-                layout.header.y,
-                136.0,
-                layout.header.height,
-            ),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
+        let right_bound = [layout.lanes_toggle_btn, layout.mod_header_btn]
+            .iter()
+            .filter(|r| !r.is_empty())
+            .map(|r| r.x - 8.0)
+            .fold(layout.header.right() - 10.0, f32::min);
+        let dot_x = layout.tab_bar.right() + 10.0;
+        let name_x = dot_x + 8.0;
+        let max_title_w = (right_bound - name_x).max(0.0);
+        if max_title_w >= 20.0 {
+            ctx.cmds.push(Command::Circle {
+                center: Point::new(dot_x, layout.header.center().y),
+                radius: 3.0,
+                color: track_color,
+            });
+            let tr_name = vm
+                .selected_track()
+                .map_or("未选择轨道", |t| t.name.as_str());
+            let name_w = ctx
+                .text
+                .measure(tr_name, &type_scale::LABEL_12)
+                .0
+                .ceil()
+                .clamp(24.0, 140.0)
+                .min(max_title_w);
+            ctx.text.draw_label(
+                tr_name,
+                &type_scale::LABEL_12,
+                Rect::new(name_x, layout.header.y, name_w, layout.header.height),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+            let mode_x = name_x + name_w + 8.0;
+            let mode_avail = (right_bound - mode_x).max(0.0);
+            if mode_avail >= 48.0 {
+                let grid_mode_lbl = if layout.body.height >= MULTI_LANE_BODY_MIN_H {
+                    format!("{} 个模块 · 2× 并行流", vm.devices.len())
+                } else {
+                    format!("{} 个模块 · 固定网格", vm.devices.len())
+                };
+                ctx.text.draw_label(
+                    &grid_mode_lbl,
+                    &type_scale::SMALL_10_5,
+                    Rect::new(
+                        mode_x,
+                        layout.header.y,
+                        mode_avail.min(136.0),
+                        layout.header.height,
+                    ),
+                    TextAlign::Start,
+                    pal.muted,
+                    ctx.cmds,
+                );
+            }
+        }
         if !layout.lanes_toggle_btn.is_empty() {
             let multi_active = layout.body.height >= MULTI_LANE_BODY_MIN_H;
-            let lanes_lbl = if multi_active {
-                "⇕ 2× 并行流"
+            let variant = if multi_active {
+                PillVariant::Tinted(track_color)
             } else {
-                "⇕ 展开并行"
+                PillVariant::Ghost
             };
-            draw_pill_button(
-                ctx,
-                layout.lanes_toggle_btn,
-                Some(lanes_lbl),
-                None,
-                if multi_active {
-                    PillVariant::Tinted(track_color)
+            let state = WidgetState::from_input(ID_DOCK_LANES_TOGGLE, input).active(multi_active);
+            if layout.lanes_toggle_btn.width < 48.0 {
+                draw_pill_button(
+                    ctx,
+                    layout.lanes_toggle_btn,
+                    None,
+                    Some(Icon::Layers),
+                    variant,
+                    state,
+                );
+            } else {
+                let lanes_lbl = if multi_active {
+                    "⇕ 2× 并行流"
                 } else {
-                    PillVariant::Ghost
-                },
-                WidgetState::from_input(ID_DOCK_LANES_TOGGLE, input).active(multi_active),
-            );
+                    "⇕ 展开并行"
+                };
+                draw_pill_button(
+                    ctx,
+                    layout.lanes_toggle_btn,
+                    Some(lanes_lbl),
+                    None,
+                    variant,
+                    state,
+                );
+            }
         }
         if !layout.mod_header_btn.is_empty() {
             let sel_dev_id = vm

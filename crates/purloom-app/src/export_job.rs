@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use purloom_audio_io::{AssetFailure, AssetStore, Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
+use purloom_audio_io::{AssetStore, Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
 use purloom_core::Project;
 use purloom_engine::{
-    audible_errors, export_project_with_dag_workers, DiagnosticKind, ExportRange, ExportRate,
-    ExportSettings, ModuleRegistry, MAX_DAG_WORKERS,
+    export_project_with_dag_workers, ExportRange, ExportRate, ExportSettings, ModuleRegistry,
+    MAX_DAG_WORKERS,
 };
 
 use crate::export::{
@@ -416,13 +416,10 @@ fn render_with_workers(
     }
     end_of(run_guarded(|| {
         let out: Result<ExportSummary, Failure> = (|| {
-            drop(pending);
-            let target = absolute(&request.output);
-            let temp_path = target.with_extension("wav.tmp");
-            let file = std::fs::File::create(&temp_path).map_err(|err| {
-                Failure::Run(format!("cannot create {}: {err}", temp_path.display()))
-            })?;
-            let mut writer = std::io::BufWriter::new(file);
+            if pace.gauge.is_cancelled() {
+                return Err(Failure::Cancelled);
+            }
+            let mut pending = pending;
             let registry = ModuleRegistry::builtin();
             let mut store = AssetStore::new(media_root.to_path_buf(), assets.budget_bytes);
             let report = export_project_with_dag_workers(
@@ -432,52 +429,10 @@ fn render_with_workers(
                 request.engine_rate,
                 &settings,
                 dag_workers,
-                &mut writer,
+                pending.writer(),
             )
-            .map_err(|err| {
-                let _ = std::fs::remove_file(&temp_path);
-                Failure::Run(err.to_string())
-            })?;
-            if pace.gauge.is_cancelled() {
-                drop(writer);
-                let _ = std::fs::remove_file(&temp_path);
-                return Err(Failure::Cancelled);
-            }
-            let heard = audible_errors(project, &report.diagnostics);
-            if !assets.allow_unavailable {
-                let reasons: Vec<_> = heard
-                    .iter()
-                    .filter(|diagnostic| {
-                        matches!(
-                            diagnostic.kind,
-                            DiagnosticKind::AssetUnavailable(AssetFailure::TooLarge { .. })
-                                | DiagnosticKind::SampleUnavailable {
-                                    failure: AssetFailure::TooLarge { .. },
-                                    ..
-                                }
-                        )
-                    })
-                    .map(|diagnostic| describe(project, diagnostic))
-                    .collect();
-                if !reasons.is_empty() {
-                    drop(writer);
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(Failure::AssetBudget(reasons));
-                }
-            }
-            let inner = writer
-                .into_inner()
-                .map_err(|err| Failure::Run(format!("cannot flush export: {}", err.error())))?;
-            inner
-                .sync_all()
-                .map_err(|err| Failure::Run(format!("cannot sync export: {err}")))?;
-            drop(inner);
-            std::fs::rename(&temp_path, &target)
-                .map_err(|err| Failure::Run(format!("cannot write {}: {err}", target.display())))?;
-            let rendered = Rendered {
-                audible_errors: heard.len(),
-                report,
-            };
+            .map_err(|err| Failure::Run(err.to_string()))?;
+            let rendered = crate::export::finish_render(project, assets, pending, pace, report)?;
             Ok(summarize(
                 project,
                 &request.output,
@@ -612,6 +567,55 @@ mod tests {
         );
         pace.gauge.cancel();
         rendered
+    }
+
+    #[test]
+    fn dag_export_keeps_unrelated_tmp_files_and_honours_create_new_at_publish() {
+        for other_won in [false, true] {
+            let dir = scratch(if other_won { "dag-new-race" } else { "dag-new" });
+            let file = dir.0.join("song.purloom");
+            let project = audible_project(&dir.0);
+            let request = request_in(&dir);
+            let other = request.output.with_extension("wav.tmp");
+            fs::write(&other, b"other session").unwrap();
+            let pending = begin_with_publication(
+                &request.output,
+                &file,
+                &project,
+                ExportPublication::CreateNew,
+            )
+            .unwrap();
+            if other_won {
+                fs::write(&request.output, b"already delivered").unwrap();
+            }
+            let gauge = Gauge::default();
+            let end = render_with_workers(
+                &project,
+                &file,
+                &request,
+                DEFAULT_BUDGET_BYTES,
+                false,
+                pending,
+                quiet(&gauge),
+                run_export,
+                2,
+            );
+            if other_won {
+                assert!(matches!(end, ExportEnd::Failed(_)), "{end:?}");
+                assert_eq!(fs::read(&request.output).unwrap(), b"already delivered");
+            } else {
+                assert!(matches!(end, ExportEnd::Finished(_)), "{end:?}");
+                assert!(fs::read(&request.output).unwrap().starts_with(b"RIFF"));
+            }
+            assert_eq!(fs::read(other).unwrap(), b"other session");
+            assert!(!fs::read_dir(&dir.0).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".partial")
+            }));
+        }
     }
 
     #[test]
