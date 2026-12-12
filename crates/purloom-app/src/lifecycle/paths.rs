@@ -3,7 +3,7 @@ use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
-use purloom_core::{save_atomic, Command, EdgeFadeMode, EdgeFades, Project};
+use purloom_core::{save_new_atomic, Command, EdgeFadeMode, EdgeFades, Project};
 
 use super::texts::{file_label, save_error_text, short};
 
@@ -101,16 +101,20 @@ pub fn fresh_project() -> Project {
 }
 
 pub fn create_project(folder: &Path) -> Result<Project, LifecycleError> {
-    let project = fresh_project();
     let created = prepare_folder(folder)?;
-    if let Err(source) = save_atomic(&project, project_file(folder)) {
-        remove_created(&created);
-        return Err(LifecycleError::Save {
+    write_fresh_project(folder).inspect_err(|_| remove_created(&created))
+}
+
+fn write_fresh_project(folder: &Path) -> Result<Project, LifecycleError> {
+    let project = fresh_project();
+    match save_new_atomic(&project, project_file(folder)) {
+        Ok(true) => Ok(project),
+        Ok(false) => Err(LifecycleError::ProjectExists(folder.to_path_buf())),
+        Err(source) => Err(LifecycleError::Save {
             folder: folder.to_path_buf(),
             source,
-        });
+        }),
     }
-    Ok(project)
 }
 
 pub fn open_folder(folder: &Path) -> Result<PathBuf, LifecycleError> {
@@ -199,5 +203,50 @@ fn create_missing(folder: &Path) -> Result<Vec<PathBuf>, LifecycleError> {
 fn remove_created(created: &[PathBuf]) {
     for path in created.iter().rev() {
         let _ = fs::remove_dir(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studio::{Services, Studio};
+
+    #[test]
+    fn new_project_cannot_replace_a_save_as_published_after_folder_preparation() {
+        const SOURCE: &str = "PURLOOM_TEST_NEW_VS_SAVE_AS";
+        if let Some(path) = std::env::var_os(SOURCE) {
+            let source = PathBuf::from(path);
+            let mut studio = Studio::open_folder(&source, Services::headless()).unwrap();
+            studio.save_as(source.with_file_name("target")).unwrap();
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("purloom-create-copy-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("source");
+        let target = root.join("target");
+        let mut project = create_project(&source).unwrap();
+        project.add_track("Recorded piano").unwrap();
+        purloom_core::save_atomic(&project, project_file(&source)).unwrap();
+
+        prepare_folder(&target).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(SOURCE, &source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let file = project_file(&target);
+        let published = fs::read(&file).unwrap();
+        assert_eq!(purloom_core::open_project(&file).unwrap().project, project);
+        let result = write_fresh_project(&target);
+        let unchanged = fs::read(&file).unwrap() == published;
+        fs::remove_dir_all(root).unwrap();
+        assert!(unchanged, "new project overwrote the published copy");
+        assert!(matches!(result, Err(LifecycleError::ProjectExists(_))));
     }
 }

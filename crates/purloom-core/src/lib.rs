@@ -90,7 +90,7 @@ pub use production::{
 };
 pub(crate) use project_file::{load_from_str, read_project_source};
 pub use project_file::{
-    required_reader, save_atomic, save_atomic_overwriting_newer, save_to_string,
+    required_reader, save_atomic, save_atomic_overwriting_newer, save_new_atomic, save_to_string,
     PRODUCTION_EXTENSIONS_READER_VERSION, STUDIO_STATE_READER_VERSION,
 };
 pub use project_open::{hash_file, open_project, AssetStatus, OpenedProject};
