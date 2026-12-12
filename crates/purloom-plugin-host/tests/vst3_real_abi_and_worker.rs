@@ -99,6 +99,17 @@ const CTRL_CID: Tuid = tuid_unix(0x5055524C, 0x53594E54, 0x48435452, 0x4C303031)
 
 static MODULE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+fn fault(kind: &str) -> bool {
+    std::fs::read_to_string(concat!(file!(), ".fault")).ok().as_deref() == Some(kind)
+}
+
+fn trace(action: &str) {
+    use std::io::Write;
+    if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(concat!(file!(), ".trace")) {
+        let _ = write!(log, "{action} ");
+    }
+}
+
 fn write_ascii<const N: usize>(dst: &mut [c_char; N], src: &str) {
     dst.fill(0);
     let bytes = src.as_bytes();
@@ -264,6 +275,10 @@ struct NoteOffEvent {
 union EventData {
     note_on: NoteOnEvent,
     note_off: NoteOffEvent,
+    #[cfg(target_pointer_width = "64")]
+    storage: [u64; 3],
+    #[cfg(target_pointer_width = "32")]
+    expression_value: f64,
 }
 
 #[repr(C)]
@@ -276,6 +291,12 @@ struct VstEvent {
     r#type: u16,
     data: EventData,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::offset_of!(VstEvent, data) == 24);
+    assert!(std::mem::size_of::<VstEvent>() == 48);
+};
 
 #[repr(C)]
 struct IEventListVtbl {
@@ -421,7 +442,8 @@ struct SynthComponent {
     ref_count: AtomicU32,
     gain: f32,
     note_active: bool,
-    note_velocity: f32,
+    voices: Vec<NoteOnEvent>,
+    instrument: bool,
     connected: bool,
     active: bool,
     processing: bool,
@@ -436,7 +458,8 @@ impl SynthComponent {
             ref_count: AtomicU32::new(1),
             gain: 0.5,
             note_active: false,
-            note_velocity: 0.0,
+            voices: Vec::new(),
+            instrument: fault("instrument"),
             connected: false,
             active: false,
             processing: false,
@@ -467,7 +490,7 @@ unsafe fn comp_qi_inner(self_ptr: *mut SynthComponent, iid: *const Tuid, obj: *m
         (*self_ptr).ref_count.fetch_add(1, Ordering::Relaxed);
         *obj = std::ptr::addr_of_mut!((*self_ptr).proc_vtbl).cast();
         K_RESULT_OK
-    } else if want == IID_ICONNECTION_POINT {
+    } else if want == IID_ICONNECTION_POINT && !fault("no-points") {
         (*self_ptr).ref_count.fetch_add(1, Ordering::Relaxed);
         *obj = std::ptr::addr_of_mut!((*self_ptr).conn_vtbl).cast();
         K_RESULT_OK
@@ -504,9 +527,11 @@ unsafe extern "C" fn comp_init(_this: *mut c_void, _ctx: *mut c_void) -> TResult
     K_RESULT_OK
 }
 unsafe extern "C" fn comp_term(_this: *mut c_void) -> TResult {
+    trace("component");
     K_RESULT_OK
 }
 unsafe extern "C" fn comp_get_ctrl_cid(_this: *mut c_void, cid: *mut Tuid) -> TResult {
+    if fault("no-controller") { return K_RESULT_FALSE; }
     if cid.is_null() {
         return K_INVALID_ARGUMENT;
     }
@@ -517,6 +542,9 @@ unsafe extern "C" fn comp_set_io_mode(_this: *mut c_void, _mode: i32) -> TResult
     K_RESULT_OK
 }
 unsafe extern "C" fn comp_get_bus_count(_this: *mut c_void, media_type: i32, dir: i32) -> i32 {
+    if media_type == K_AUDIO && dir == K_OUTPUT && fault("extra-output") { return 2; }
+    if media_type == K_AUDIO && dir == K_OUTPUT && fault("zero-output") { return 0; }
+    if media_type == K_AUDIO && dir == K_INPUT && fault("instrument") { return 0; }
     match (media_type, dir) {
         (K_AUDIO, K_INPUT) | (K_AUDIO, K_OUTPUT) | (K_EVENT, K_INPUT) => 1,
         _ => 0,
@@ -534,7 +562,7 @@ unsafe extern "C" fn comp_get_bus_info(
     }
     (*bus).media_type = media_type;
     (*bus).direction = dir;
-    (*bus).channel_count = if media_type == K_AUDIO { 2 } else { 16 };
+    (*bus).channel_count = if media_type == K_EVENT { 16 } else if fault("bad-channel-count") { 1 } else { 2 };
     write_utf16(&mut (*bus).name, "Main");
     (*bus).bus_type = K_MAIN;
     (*bus).flags = 1;
@@ -543,14 +571,21 @@ unsafe extern "C" fn comp_get_bus_info(
 unsafe extern "C" fn comp_get_routing(_this: *mut c_void, _i: *mut RoutingInfo, _o: *mut RoutingInfo) -> TResult {
     K_NOT_IMPLEMENTED
 }
-unsafe extern "C" fn comp_activate_bus(_this: *mut c_void, _m: i32, _d: i32, _i: i32, _s: TBool) -> TResult {
+unsafe extern "C" fn comp_activate_bus(_this: *mut c_void, media: i32, dir: i32, _i: i32, state: TBool) -> TResult {
+    if state == 0 {
+        trace(if media == K_EVENT { "bus-events" } else if dir == K_INPUT { "bus-in" } else { "bus-out" });
+    } else if (dir == K_OUTPUT && fault("reject-audio")) || (media == K_EVENT && fault("reject-events")) {
+        return K_RESULT_FALSE;
+    }
     K_RESULT_OK
 }
 unsafe extern "C" fn comp_set_active(this: *mut c_void, state: TBool) -> TResult {
+    trace("active");
     (*this.cast::<SynthComponent>()).active = state != 0;
     K_RESULT_OK
 }
 unsafe extern "C" fn comp_get_state(this: *mut c_void, stream_ptr: *mut c_void) -> TResult {
+    if fault("get-component-state") { return K_NOT_IMPLEMENTED; }
     if stream_ptr.is_null() {
         return K_INVALID_ARGUMENT;
     }
@@ -564,6 +599,7 @@ unsafe extern "C" fn comp_get_state(this: *mut c_void, stream_ptr: *mut c_void) 
     ((*(*stream).vtbl).write)(stream_ptr, payload.as_ptr().cast(), payload.len() as i32, &mut written)
 }
 unsafe extern "C" fn comp_set_state(this: *mut c_void, stream_ptr: *mut c_void) -> TResult {
+    if fault("set-component-state") { return K_NOT_IMPLEMENTED; }
     if stream_ptr.is_null() {
         return K_INVALID_ARGUMENT;
     }
@@ -577,6 +613,7 @@ unsafe extern "C" fn comp_set_state(this: *mut c_void, stream_ptr: *mut c_void) 
     }
     comp.gain = f32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
     comp.note_active = payload[8] != 0;
+    comp.voices.clear();
     K_RESULT_OK
 }
 
@@ -590,11 +627,13 @@ unsafe extern "C" fn proc_release(this: *mut c_void) -> u32 {
     comp_release_inner(SynthComponent::from_proc(this))
 }
 unsafe extern "C" fn proc_set_bus_arr(_this: *mut c_void, _i: *mut u64, _ni: i32, _o: *mut u64, _no: i32) -> TResult {
+    if fault("reject-stereo") { return K_RESULT_FALSE; }
+    if fault("instrument") && (!_i.is_null() || _ni != 0) { return K_INVALID_ARGUMENT; }
     K_RESULT_OK
 }
 unsafe extern "C" fn proc_get_bus_arr(_this: *mut c_void, _d: i32, _i: i32, arr: *mut u64) -> TResult {
     if !arr.is_null() {
-        *arr = 0x3;
+        *arr = if fault("mono") { 1 << 19 } else { 0x3 };
     }
     K_RESULT_OK
 }
@@ -608,6 +647,7 @@ unsafe extern "C" fn proc_setup(_this: *mut c_void, _setup: *mut ProcessSetup) -
     K_RESULT_OK
 }
 unsafe extern "C" fn proc_set_processing(this: *mut c_void, state: TBool) -> TResult {
+    trace("processing");
     (*SynthComponent::from_proc(this)).processing = state != 0;
     K_RESULT_OK
 }
@@ -617,6 +657,9 @@ unsafe extern "C" fn proc_process(this: *mut c_void, data_ptr: *mut ProcessData)
     }
     let comp = &mut *SynthComponent::from_proc(this);
     let data = &*data_ptr;
+    if comp.instrument && (data.num_inputs != 0 || !data.inputs.is_null()) {
+        return K_INVALID_ARGUMENT;
+    }
 
     if !data.input_parameter_changes.is_null() {
         let changes = data.input_parameter_changes.cast::<IParameterChanges>();
@@ -640,19 +683,14 @@ unsafe extern "C" fn proc_process(this: *mut c_void, data_ptr: *mut ProcessData)
         }
     }
 
+    let mut notes = Vec::new();
     if !data.input_events.is_null() {
         let evs = data.input_events.cast::<IEventList>();
         let count = ((*(*evs).vtbl).get_event_count)(data.input_events);
         for idx in 0..count {
             let mut ev = std::mem::zeroed::<VstEvent>();
             if ((*(*evs).vtbl).get_event)(data.input_events, idx, &mut ev) == K_RESULT_OK {
-                if ev.r#type == K_NOTE_ON_EVENT {
-                    comp.note_active = true;
-                    comp.note_velocity = ev.data.note_on.velocity;
-                } else if ev.r#type == K_NOTE_OFF_EVENT {
-                    comp.note_active = false;
-                    comp.note_velocity = 0.0;
-                }
+                notes.push(ev);
             }
         }
     }
@@ -674,8 +712,21 @@ unsafe extern "C" fn proc_process(this: *mut c_void, data_ptr: *mut ProcessData)
                 (std::ptr::null_mut(), std::ptr::null_mut())
             };
 
-            let voice = if comp.note_active { comp.gain * comp.note_velocity } else { 0.0 };
+            let mut notes = notes.into_iter().peekable();
             for i in 0..frames {
+                while let Some(ev) = notes.next_if(|ev| ev.sample_offset == i as i32) {
+                    if ev.r#type == K_NOTE_ON_EVENT {
+                        comp.voices.push(ev.data.note_on);
+                    } else if ev.r#type == K_NOTE_OFF_EVENT {
+                        let off = ev.data.note_off;
+                        let Some(idx) = comp.voices.iter().position(|on| {
+                            (on.channel, on.pitch, on.note_id) == (off.channel, off.pitch, off.note_id)
+                        }) else { return K_INVALID_ARGUMENT; };
+                        comp.voices.remove(idx);
+                    }
+                    comp.note_active = !comp.voices.is_empty();
+                }
+                let voice = comp.gain * comp.voices.iter().map(|on| on.velocity).sum::<f32>();
                 let il = if in_l.is_null() { 0.0 } else { *in_l.add(i) };
                 let ir = if in_r.is_null() { 0.0 } else { *in_r.add(i) };
                 *out_l.add(i) = il * comp.gain + voice;
@@ -699,11 +750,13 @@ unsafe extern "C" fn comp_conn_release(this: *mut c_void) -> u32 {
     comp_release_inner(SynthComponent::from_conn(this))
 }
 unsafe extern "C" fn comp_conn_connect(this: *mut c_void, other: *mut c_void) -> TResult {
+    if fault("connect-component") { return K_RESULT_FALSE; }
     if other.is_null() { return K_INVALID_ARGUMENT; }
     (*SynthComponent::from_conn(this)).connected = true;
     K_RESULT_OK
 }
 unsafe extern "C" fn comp_conn_disconnect(this: *mut c_void, _other: *mut c_void) -> TResult {
+    trace("disconnect-component");
     (*SynthComponent::from_conn(this)).connected = false;
     K_RESULT_OK
 }
@@ -802,7 +855,7 @@ unsafe fn ctrl_qi_inner(self_ptr: *mut SynthController, iid: *const Tuid, obj: *
         (*self_ptr).ref_count.fetch_add(1, Ordering::Relaxed);
         *obj = self_ptr.cast();
         K_RESULT_OK
-    } else if want == IID_ICONNECTION_POINT {
+    } else if want == IID_ICONNECTION_POINT && !fault("no-points") {
         (*self_ptr).ref_count.fetch_add(1, Ordering::Relaxed);
         *obj = std::ptr::addr_of_mut!((*self_ptr).conn_vtbl).cast();
         K_RESULT_OK
@@ -839,8 +892,13 @@ unsafe extern "C" fn ctrl_add_ref(this: *mut c_void) -> u32 {
 unsafe extern "C" fn ctrl_release(this: *mut c_void) -> u32 {
     ctrl_release_inner(this.cast())
 }
-unsafe extern "C" fn ctrl_init(_this: *mut c_void, _ctx: *mut c_void) -> TResult { K_RESULT_OK }
-unsafe extern "C" fn ctrl_term(_this: *mut c_void) -> TResult { K_RESULT_OK }
+unsafe extern "C" fn ctrl_init(_this: *mut c_void, _ctx: *mut c_void) -> TResult {
+    if fault("initialize") { K_RESULT_FALSE } else { K_RESULT_OK }
+}
+unsafe extern "C" fn ctrl_term(_this: *mut c_void) -> TResult {
+    trace("controller");
+    K_RESULT_OK
+}
 unsafe extern "C" fn ctrl_set_comp_state(this: *mut c_void, stream_ptr: *mut c_void) -> TResult {
     if stream_ptr.is_null() { return K_INVALID_ARGUMENT; }
     let ctrl = &mut *this.cast::<SynthController>();
@@ -861,6 +919,7 @@ unsafe extern "C" fn ctrl_set_comp_state(this: *mut c_void, stream_ptr: *mut c_v
     K_RESULT_OK
 }
 unsafe extern "C" fn ctrl_get_state(this: *mut c_void, stream_ptr: *mut c_void) -> TResult {
+    if fault("get-controller-state") { return K_NOT_IMPLEMENTED; }
     if stream_ptr.is_null() { return K_INVALID_ARGUMENT; }
     let ctrl = &*this.cast::<SynthController>();
     let stream = stream_ptr.cast::<IBStream>();
@@ -871,6 +930,7 @@ unsafe extern "C" fn ctrl_get_state(this: *mut c_void, stream_ptr: *mut c_void) 
     ((*(*stream).vtbl).write)(stream_ptr, payload.as_ptr().cast(), 8, &mut written)
 }
 unsafe extern "C" fn ctrl_set_state(this: *mut c_void, stream_ptr: *mut c_void) -> TResult {
+    if fault("set-controller-state") { return K_NOT_IMPLEMENTED; }
     if stream_ptr.is_null() { return K_INVALID_ARGUMENT; }
     let ctrl = &mut *this.cast::<SynthController>();
     let stream = stream_ptr.cast::<IBStream>();
@@ -881,6 +941,7 @@ unsafe extern "C" fn ctrl_set_state(this: *mut c_void, stream_ptr: *mut c_void) 
         return K_RESULT_FALSE;
     }
     ctrl.ctrl_tag = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    if fault("reject-after-write") && ctrl.ctrl_tag == 0x42ABCDEF { return K_RESULT_FALSE; }
     K_RESULT_OK
 }
 unsafe extern "C" fn ctrl_get_param_count(_this: *mut c_void) -> i32 { 1 }
@@ -907,6 +968,7 @@ unsafe extern "C" fn ctrl_set_param_norm(this: *mut c_void, id: ParamId, v: Para
     if id == 0 { (*this.cast::<SynthController>()).gain = v; K_RESULT_OK } else { K_INVALID_ARGUMENT }
 }
 unsafe extern "C" fn ctrl_set_handler(this: *mut c_void, handler_ptr: *mut c_void) -> TResult {
+    if fault("handler") && !handler_ptr.is_null() { return K_RESULT_FALSE; }
     let ctrl = &mut *this.cast::<SynthController>();
     if !ctrl.handler.is_null() {
         let old = ctrl.handler;
@@ -934,11 +996,13 @@ unsafe extern "C" fn ctrl_conn_release(this: *mut c_void) -> u32 {
     ctrl_release_inner(SynthController::from_conn(this))
 }
 unsafe extern "C" fn ctrl_conn_connect(this: *mut c_void, other: *mut c_void) -> TResult {
+    if fault("connect-controller") { return K_RESULT_FALSE; }
     if other.is_null() { return K_INVALID_ARGUMENT; }
     (*SynthController::from_conn(this)).connected = true;
     K_RESULT_OK
 }
 unsafe extern "C" fn ctrl_conn_disconnect(this: *mut c_void, _other: *mut c_void) -> TResult {
+    trace("disconnect-controller");
     (*SynthController::from_conn(this)).connected = false;
     K_RESULT_OK
 }
@@ -1102,6 +1166,7 @@ unsafe extern "C" fn fac_create_instance(
         comp_release_inner(comp);
         res
     } else if cid == CTRL_CID {
+        if fault("create") { return K_NO_INTERFACE; }
         let ctrl = SynthController::new_boxed();
         let res = ctrl_qi_inner(ctrl, &iid, obj);
         ctrl_release_inner(ctrl);
@@ -1127,13 +1192,45 @@ static FAC_VTBL: IPluginFactory3Vtbl = IPluginFactory3Vtbl {
     set_host_context: fac_set_host_ctx,
 };
 
+#[cfg(target_os = "linux")]
+#[link(name = "dl")]
+extern "C" {
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+#[cfg(target_os = "linux")]
 #[no_mangle]
-pub unsafe extern "C" fn ModuleEntry(_handle: *mut c_void) -> bool {
+pub unsafe extern "C" fn ModuleEntry(handle: *mut c_void) -> bool {
+    if handle.is_null() || dlsym(handle, c"GetPluginFactory".as_ptr()) != GetPluginFactory as *mut c_void {
+        return false;
+    }
     MODULE_ACTIVE.store(true, Ordering::Release);
     true
 }
 
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFBundleGetIdentifier(bundle: *const c_void) -> *const c_void;
+    fn CFStringGetCString(text: *const c_void, buf: *mut c_char, capacity: isize, encoding: u32) -> u8;
+}
+
+#[cfg(target_os = "macos")]
 #[no_mangle]
+pub unsafe extern "C" fn bundleEntry(bundle: *mut c_void) -> bool {
+    if bundle.is_null() { return false; }
+    let id = CFBundleGetIdentifier(bundle);
+    let mut buf = [0 as c_char; 128];
+    if id.is_null() || CFStringGetCString(id, buf.as_mut_ptr(), 128, 0x08000100) == 0 ||
+        std::ffi::CStr::from_ptr(buf.as_ptr()) != c"org.purloom.TestSynth" {
+        return false;
+    }
+    MODULE_ACTIVE.store(true, Ordering::Release);
+    true
+}
+
+#[cfg_attr(target_os = "macos", export_name = "bundleExit")]
+#[cfg_attr(target_os = "linux", no_mangle)]
 pub unsafe extern "C" fn ModuleExit() -> bool {
     MODULE_ACTIVE.store(false, Ordering::Release);
     true
@@ -1157,10 +1254,26 @@ fn build_test_vst3_bundle(root: &Path) -> PathBuf {
     fs::write(&src_path, TEST_SYNTH_PLUGIN_SRC).expect("write test synth vst3 source");
 
     let bundle_dir = root.join("TestSynth.vst3");
-    let arch_dir = format!("{}-linux", std::env::consts::ARCH);
-    let bin_dir = bundle_dir.join("Contents").join(&arch_dir);
+    let (arch_dir, binary) = if cfg!(target_os = "macos") {
+        ("MacOS".to_owned(), "TestSynth")
+    } else {
+        (format!("{}-linux", std::env::consts::ARCH), "TestSynth.so")
+    };
+    let contents = bundle_dir.join("Contents");
+    let bin_dir = contents.join(arch_dir);
     fs::create_dir_all(&bin_dir).expect("create vst3 bundle dirs");
-    let so_path = bin_dir.join("TestSynth.so");
+    #[cfg(target_os = "macos")]
+    fs::write(
+        contents.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.purloom.TestSynth</string>
+<key>CFBundleExecutable</key><string>TestSynth</string>
+<key>CFBundlePackageType</key><string>BNDL</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+    let so_path = bin_dir.join(binary);
 
     let status = Command::new("rustc")
         .args([
@@ -1176,6 +1289,378 @@ fn build_test_vst3_bundle(root: &Path) -> PathBuf {
         .expect("invoke rustc for test vst3 cdylib");
     assert!(status.success(), "rustc failed compiling TestSynth.so");
     bundle_dir
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bundle_entry_receives_the_plugins_bundle() {
+    let root = TempDirGuard::new("bundle");
+    let bundle = build_test_vst3_bundle(root.path());
+    let library = Vst3Library::load(&bundle).unwrap();
+    assert_eq!(library.descriptors(&bundle).unwrap()[0].name, "TestSynth");
+}
+
+#[cfg(target_os = "linux")]
+mod faults {
+    use super::*;
+    use purloom_plugin_host::{PluginError, Vst3PluginInstance};
+
+    struct Fixture {
+        root: TempDirGuard,
+        bundle: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(label: &str) -> Self {
+            let root = TempDirGuard::new(label);
+            let bundle = build_test_vst3_bundle(root.path());
+            Self { root, bundle }
+        }
+
+        fn instantiate(&self, fault: &str) -> Result<Vst3PluginInstance, PluginError> {
+            fs::write(self.root.path().join("test_synth_vst3.rs.fault"), fault).unwrap();
+            fs::write(self.root.path().join("test_synth_vst3.rs.trace"), "").unwrap();
+            let library = std::sync::Arc::new(Vst3Library::load(&self.bundle)?);
+            let desc = library.descriptors(&self.bundle)?.remove(0);
+            Vst3PluginInstance::instantiate_from_library(library, &desc, 48_000, 64)
+        }
+
+        fn trace(&self) -> String {
+            fs::read_to_string(self.root.path().join("test_synth_vst3.rs.trace")).unwrap()
+        }
+    }
+
+    #[test]
+    fn emergency_events_release_held_notes_at_their_sample_offset() {
+        let fixture = Fixture::new("notes");
+        let mut synth = fixture.instantiate("").unwrap();
+        let mut worker = PluginWorkerSupervisor::spawn(
+            SupervisorConfig::default()
+                .with_worker_binary(worker_bin())
+                .with_audio_format(48_000, 64)
+                .with_process_timeout(Duration::from_secs(3)),
+            WorkerPluginSpec::Vst3 {
+                path: fixture.bundle.clone(),
+                stable_id: synth.endpoint().component_id.clone(),
+            },
+        )
+        .unwrap();
+        check_note_releases(&mut worker);
+        worker.shutdown();
+        check_note_releases(&mut synth);
+    }
+
+    fn check_note_releases(synth: &mut dyn PluginInstance) {
+        let mut render = |events: &[Event]| {
+            let mut left = [0.0; 8];
+            synth
+                .process(&[], &mut [&mut left, &mut [0.0; 8]], events, &[])
+                .unwrap();
+            left
+        };
+        let event = |sample_offset, kind| Event {
+            sample_offset,
+            flags: 0,
+            kind,
+        };
+        let on = |key, note_id, velocity| EventKind::NoteOn {
+            channel: 3,
+            key,
+            note_id,
+            velocity,
+        };
+        let off = |key, note_id| EventKind::NoteOff {
+            channel: 3,
+            key,
+            note_id,
+            velocity: 0.0,
+        };
+        for emergency in [EventKind::AllNotesOff, EventKind::AllSoundOff] {
+            let before = render(&[
+                event(0, on(60, 41, 0.5)),
+                event(0, on(60, 42, 0.25)),
+                event(1, on(72, 43, 0.125)),
+                event(2, off(60, 41)),
+            ]);
+            assert_eq!(before[0], 0.375);
+            assert_eq!(before[1], 0.4375);
+            assert_eq!(before[2..], [0.1875; 6]);
+            assert_eq!(render(&[]), [0.1875; 8]);
+            let after = render(&[
+                event(6, on(48, 44, 0.5)),
+                event(4, emergency),
+                event(
+                    2,
+                    EventKind::Midi {
+                        port_index: 0,
+                        data: [0x94, 80, 127],
+                    },
+                ),
+            ]);
+            assert_eq!(
+                after,
+                [0.1875, 0.1875, 0.6875, 0.6875, 0.0, 0.0, 0.25, 0.25]
+            );
+            assert_eq!(
+                render(&[event(0, off(48, 44)), event(1, emergency)]),
+                [0.0; 8]
+            );
+        }
+        for controller in [120, 123] {
+            let scoped = render(&[
+                event(0, on(60, 45, 0.25)),
+                event(
+                    1,
+                    EventKind::Midi {
+                        port_index: 0,
+                        data: [0x94, 80, 127],
+                    },
+                ),
+                event(
+                    2,
+                    EventKind::Midi {
+                        port_index: 0,
+                        data: [0xb4, controller, 0],
+                    },
+                ),
+                event(
+                    3,
+                    EventKind::NoteChoke {
+                        channel: 3,
+                        key: 60,
+                        note_id: 45,
+                    },
+                ),
+                event(4, EventKind::AllNotesOff),
+            ]);
+            assert_eq!(scoped, [0.125, 0.625, 0.125, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn emergency_release_does_not_repeat_after_restore_or_a_late_note_off() {
+        let fixture = Fixture::new("late-note");
+        let mut missed = Vec::new();
+        for (restore, other_channel) in [(false, false), (true, false), (false, true)] {
+            let mut instance = fixture.instantiate("").unwrap();
+            let silent = instance.save_opaque_state().unwrap();
+            let event = |kind| Event {
+                sample_offset: 0,
+                flags: 0,
+                kind,
+            };
+            let on = event(EventKind::NoteOn {
+                channel: 0,
+                key: 60,
+                note_id: 42,
+                velocity: 1.0,
+            });
+            let off = event(EventKind::NoteOff {
+                channel: 0,
+                key: 60,
+                note_id: 42,
+                velocity: 0.0,
+            });
+            let release = event(EventKind::AllNotesOff);
+            let mut output = [0.0; 4];
+            instance
+                .process(&[], &mut [&mut output], &[on], &[])
+                .unwrap();
+            assert_eq!(output, [0.5; 4]);
+            if restore {
+                instance.load_opaque_state(&silent).unwrap();
+            } else {
+                instance
+                    .process(&[], &mut [&mut output], &[release], &[])
+                    .unwrap();
+            }
+            if other_channel {
+                let other = event(EventKind::NoteOn {
+                    channel: 1,
+                    key: 60,
+                    note_id: 43,
+                    velocity: 0.5,
+                });
+                instance
+                    .process(&[], &mut [&mut output], &[other], &[])
+                    .unwrap();
+                assert_eq!(output, [0.25; 4]);
+                instance
+                    .process(&[], &mut [&mut output], &[release], &[])
+                    .unwrap();
+            }
+            let next = if restore { release } else { off };
+            if instance
+                .process(&[], &mut [&mut output], &[next], &[])
+                .is_err()
+            {
+                missed.push(if restore {
+                    "after restore"
+                } else if other_channel {
+                    "after another channel released"
+                } else {
+                    "late note off"
+                });
+            } else {
+                assert_eq!(output, [0.0; 4]);
+            }
+        }
+        assert!(missed.is_empty(), "repeated note off {missed:?}");
+    }
+
+    #[test]
+    fn split_controller_failures_unwind_only_completed_steps() {
+        let fixture = Fixture::new("split");
+        let mut accepted = Vec::new();
+        for (fault, teardown) in [
+            ("create", "component "),
+            ("initialize", "component "),
+            ("handler", "controller component "),
+            ("connect-component", "controller component "),
+            (
+                "connect-controller",
+                "disconnect-component controller component ",
+            ),
+        ] {
+            let result = fixture.instantiate(fault);
+            if !matches!(result, Err(PluginError::InitFailed(_))) {
+                accepted.push(fault);
+                continue;
+            }
+            assert_eq!(fixture.trace(), teardown, "{fault}");
+        }
+        assert!(accepted.is_empty(), "missing InitFailed for {accepted:?}");
+        let instance = fixture.instantiate("no-points").unwrap();
+        assert!(!instance.endpoint().connected);
+        drop(instance);
+        let instance = fixture.instantiate("").unwrap();
+        assert!(instance.endpoint().connected);
+        drop(instance);
+        let trace = fixture.trace();
+        for action in [
+            "disconnect-controller",
+            "disconnect-component",
+            "controller",
+            "component",
+        ] {
+            assert_eq!(
+                trace
+                    .split_whitespace()
+                    .filter(|part| *part == action)
+                    .count(),
+                1,
+                "{trace}"
+            );
+        }
+    }
+
+    #[test]
+    fn nonempty_state_must_be_restorable_and_resavable() {
+        let fixture = Fixture::new("state");
+        let mut first = fixture.instantiate("").unwrap();
+        let mut envelope = Vst3StateEnvelope::decode(&first.save_opaque_state().unwrap()).unwrap();
+        drop(first);
+        envelope.component_state[4..8].copy_from_slice(&0.75_f32.to_le_bytes());
+        envelope.controller_state[4..8].copy_from_slice(&0x42ABCDEF_u32.to_le_bytes());
+        let saved = envelope.encode();
+        let mut accepted = Vec::new();
+        for fault in [
+            "no-controller",
+            "set-controller-state",
+            "set-component-state",
+            "reject-after-write",
+        ] {
+            let mut instance = fixture.instantiate(fault).unwrap();
+            let original = instance.save_opaque_state().unwrap();
+            if !matches!(
+                instance.load_opaque_state(&saved),
+                Err(PluginError::StateLoadFailed(_))
+            ) {
+                accepted.push(fault);
+            }
+            assert!(!instance.edit_guard().is_restoring_state());
+            if instance.save_opaque_state().unwrap() != original {
+                accepted.push(fault);
+            }
+        }
+        for fault in ["get-controller-state", "get-component-state"] {
+            let mut reader = fixture.instantiate(fault).unwrap();
+            reader.load_opaque_state(&saved).unwrap();
+            if !matches!(
+                reader.save_opaque_state(),
+                Err(PluginError::StateSaveFailed(_))
+            ) {
+                accepted.push(fault);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "unexpected state result or mutation for {accepted:?}"
+        );
+        let mut reopened = fixture.instantiate("").unwrap();
+        reopened.load_opaque_state(&saved).unwrap();
+        assert_eq!(reopened.save_opaque_state().unwrap(), saved);
+    }
+
+    #[test]
+    fn reject_incompatible_buses_before_starting_processing() {
+        let fixture = Fixture::new("buses");
+        let mut accepted = Vec::new();
+        for fault in [
+            "reject-stereo",
+            "mono",
+            "bad-channel-count",
+            "extra-output",
+            "zero-output",
+            "reject-audio",
+            "reject-events",
+        ] {
+            let result = fixture.instantiate(fault);
+            if !matches!(result, Err(PluginError::ActivationFailed { .. })) {
+                accepted.push(fault);
+                continue;
+            }
+            let trace = fixture.trace();
+            assert!(
+                !trace.contains("processing") && !trace.contains("active"),
+                "{fault}: {trace}"
+            );
+            let released: Vec<_> = trace
+                .split_whitespace()
+                .filter(|s| s.starts_with("bus-"))
+                .collect();
+            let expected = match fault {
+                "reject-audio" => vec!["bus-in"],
+                "reject-events" => vec!["bus-out", "bus-in"],
+                _ => vec![],
+            };
+            assert_eq!(released, expected, "{fault}");
+        }
+        assert!(
+            accepted.is_empty(),
+            "missing ActivationFailed for {accepted:?}"
+        );
+        let mut instrument = fixture.instantiate("instrument").unwrap();
+        instrument
+            .process(&[], &mut [&mut [0.0; 8], &mut [0.0; 8]], &[], &[])
+            .unwrap();
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn vst3_event_matches_the_64_bit_sdk_layout() {
+    use purloom_plugin_host::vst3::abi::{Vst3Event, Vst3EventData};
+    use std::mem::{align_of, offset_of, size_of};
+
+    assert_eq!(
+        (
+            offset_of!(Vst3Event, data),
+            size_of::<Vst3Event>(),
+            align_of::<Vst3EventData>()
+        ),
+        (24, 48, 8)
+    );
 }
 
 #[test]

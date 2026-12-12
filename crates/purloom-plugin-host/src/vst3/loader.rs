@@ -12,14 +12,15 @@ use crate::types::{
     PluginHostBackend, PluginId, PluginInstance, RawWindowHandle,
 };
 use crate::vst3::abi::{
-    tuid_from_hex, tuid_to_hex, AudioBusBuffers, AudioBusBuffersData, FUnknown, HostApplication,
-    HostBStream, HostComponentHandler, HostEventList, HostHandlerState, HostParameterChanges,
-    IAudioProcessor, IComponent, IConnectionPoint, IEditController, IPluginFactory,
-    IPluginFactory2, IPluginFactory3, PClassInfo, PClassInfo2, PFactoryInfo, ProcessContext,
-    ProcessData, ProcessSetup, Tuid, IID_IAUDIO_PROCESSOR, IID_ICOMPONENT, IID_ICONNECTION_POINT,
-    IID_IEDIT_CONTROLLER, IID_IPLUGIN_FACTORY2, IID_IPLUGIN_FACTORY3, K_AUDIO, K_EVENT, K_INPUT,
-    K_NOT_IMPLEMENTED, K_OUTPUT, K_REALTIME, K_RESULT_FALSE, K_RESULT_OK, K_SAMPLE_32,
-    SPEAKER_ARR_STEREO, VST3_AUDIO_MODULE_CLASS,
+    tuid_from_hex, tuid_to_hex, AudioBusBuffers, AudioBusBuffersData, BusDirection, BusInfo,
+    FUnknown, HostApplication, HostBStream, HostComponentHandler, HostEventList, HostHandlerState,
+    HostParameterChanges, IAudioProcessor, IComponent, IConnectionPoint, IEditController,
+    IPluginFactory, IPluginFactory2, IPluginFactory3, MediaType, PClassInfo, PClassInfo2,
+    PFactoryInfo, ProcessContext, ProcessData, ProcessSetup, Tuid, IID_IAUDIO_PROCESSOR,
+    IID_ICOMPONENT, IID_ICONNECTION_POINT, IID_IEDIT_CONTROLLER, IID_IPLUGIN_FACTORY2,
+    IID_IPLUGIN_FACTORY3, K_AUDIO, K_EVENT, K_INPUT, K_MAIN, K_NOT_IMPLEMENTED, K_OUTPUT,
+    K_REALTIME, K_RESULT_FALSE, K_RESULT_OK, K_SAMPLE_32, SPEAKER_ARR_STEREO,
+    VST3_AUDIO_MODULE_CLASS,
 };
 use crate::vst3::{
     merge_vst3_param_points, restore_vst3_state, Vst3EditGuard, Vst3Endpoint, Vst3StateEnvelope,
@@ -150,10 +151,75 @@ unsafe fn com_query_interface(ptr: *mut c_void, iid: &Tuid) -> Option<*mut c_voi
     }
 }
 
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFURLCreateFromFileSystemRepresentation(
+        allocator: *const c_void,
+        bytes: *const u8,
+        length: isize,
+        is_directory: u8,
+    ) -> *mut c_void;
+    fn CFBundleCreate(allocator: *const c_void, url: *const c_void) -> *mut c_void;
+    fn CFRelease(object: *const c_void);
+}
+
+#[cfg(target_os = "macos")]
+struct MacBundle(*mut c_void);
+
+#[cfg(target_os = "macos")]
+impl MacBundle {
+    fn from_binary(binary: &Path) -> Result<Self, PluginError> {
+        use std::os::unix::ffi::OsStrExt;
+        let invalid =
+            || PluginError::LoadFailed(format!("Invalid VST3 bundle: {}", binary.display()));
+        let root = binary
+            .parent()
+            .filter(|dir| dir.ends_with("Contents/MacOS"))
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .ok_or_else(invalid)?;
+        let root = fs::canonicalize(root).map_err(|_| invalid())?;
+        let bytes = root.as_os_str().as_bytes();
+        // SAFETY: The path bytes are live for the call. The create rule gives us one URL reference.
+        let url = unsafe {
+            CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as isize,
+                1,
+            )
+        };
+        if url.is_null() {
+            return Err(invalid());
+        }
+        // SAFETY: CFBundleCreate borrows the live URL and returns a separately owned bundle.
+        let bundle = unsafe {
+            let bundle = CFBundleCreate(std::ptr::null(), url);
+            CFRelease(url);
+            bundle
+        };
+        if bundle.is_null() {
+            return Err(invalid());
+        }
+        Ok(Self(bundle))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacBundle {
+    fn drop(&mut self) {
+        // SAFETY: Release exactly the reference returned by CFBundleCreate.
+        unsafe { CFRelease(self.0) };
+    }
+}
+
 pub struct Vst3Library {
     factory: *mut IPluginFactory,
     exit_fn: Option<Vst3ExitFn>,
     _library: Option<Library>,
+    #[cfg(target_os = "macos")]
+    _bundle: Option<MacBundle>,
 }
 
 // SAFETY: Vst3Library owns the loaded module handle and immutable factory pointer; teardown runs once on Drop.
@@ -169,7 +235,24 @@ impl Vst3Library {
         let library = unsafe { Library::new(&binary_path) }
             .map_err(|err| PluginError::LoadFailed(format!("{}: {err}", binary_path.display())))?;
 
-        let exit_fn = Self::run_platform_module_entry(&library, &binary_path)?;
+        #[cfg(target_os = "linux")]
+        let (library, handle) = {
+            use libloading::os::unix::Library as UnixLibrary;
+            let handle = UnixLibrary::from(library).into_raw();
+            // SAFETY: Transfer the same dlopen reference back to its sole owner before calling the plugin.
+            let library = Library::from(unsafe { UnixLibrary::from_raw(handle) });
+            (library, handle)
+        };
+        #[cfg(target_os = "macos")]
+        let mut bundle = None;
+        let exit_fn = Self::run_platform_module_entry(
+            &library,
+            &binary_path,
+            #[cfg(target_os = "linux")]
+            handle,
+            #[cfg(target_os = "macos")]
+            &mut bundle,
+        )?;
 
         // SAFETY: VST3 modules export `GetPluginFactory` returning an owned `IPluginFactory*`.
         let get_factory_sym = unsafe { library.get::<GetPluginFactoryFn>(b"GetPluginFactory\0") };
@@ -198,6 +281,8 @@ impl Vst3Library {
             factory,
             exit_fn,
             _library: Some(library),
+            #[cfg(target_os = "macos")]
+            _bundle: bundle,
         })
     }
 
@@ -214,6 +299,8 @@ impl Vst3Library {
             factory,
             exit_fn: None,
             _library: None,
+            #[cfg(target_os = "macos")]
+            _bundle: None,
         })
     }
 
@@ -221,13 +308,14 @@ impl Vst3Library {
     fn run_platform_module_entry(
         library: &Library,
         binary_path: &Path,
+        handle: *mut c_void,
     ) -> Result<Option<Vst3ExitFn>, PluginError> {
         type ModuleEntryFn = unsafe extern "C" fn(*mut c_void) -> bool;
         // SAFETY: Looking up optional Linux VST3 `ModuleEntry` symbol in loaded library.
         if let Ok(entry_sym) = unsafe { library.get::<ModuleEntryFn>(b"ModuleEntry\0") } {
             let entry_fn = *entry_sym;
-            // SAFETY: Invoking `ModuleEntry` once immediately after dlopen per Linux VST3 spec.
-            let ok = unsafe { entry_fn(std::ptr::null_mut()) };
+            // SAFETY: `handle` is the live dlopen handle owned by `library` until after `ModuleExit`.
+            let ok = unsafe { entry_fn(handle) };
             if !ok {
                 return Err(PluginError::InitFailed(format!(
                     "VST3 ModuleEntry returned false for {}",
@@ -247,13 +335,15 @@ impl Vst3Library {
     fn run_platform_module_entry(
         library: &Library,
         binary_path: &Path,
+        bundle: &mut Option<MacBundle>,
     ) -> Result<Option<Vst3ExitFn>, PluginError> {
         type BundleEntryFn = unsafe extern "C" fn(*mut c_void) -> bool;
         // SAFETY: Looking up optional macOS VST3 `bundleEntry` symbol in loaded library.
         if let Ok(entry_sym) = unsafe { library.get::<BundleEntryFn>(b"bundleEntry\0") } {
             let entry_fn = *entry_sym;
-            // SAFETY: Invoking `bundleEntry` once after loading macOS bundle.
-            let ok = unsafe { entry_fn(std::ptr::null_mut()) };
+            let owner = bundle.insert(MacBundle::from_binary(binary_path)?);
+            // SAFETY: The CFBundleRef stays owned by the library until after `bundleExit`.
+            let ok = unsafe { entry_fn(owner.0) };
             if !ok {
                 return Err(PluginError::InitFailed(format!(
                     "VST3 bundleEntry returned false for {}",
@@ -473,21 +563,27 @@ impl Drop for Vst3Library {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activation {
+    Inactive,
+    Active,
+    Processing,
+}
+
 pub struct Vst3PluginInstance {
     component: *mut IComponent,
     processor: *mut IAudioProcessor,
     controller: Option<*mut IEditController>,
-    controller_needs_terminate: bool,
-    comp_cp: Option<*mut IConnectionPoint>,
-    ctrl_cp: Option<*mut IConnectionPoint>,
+    connection: Option<(*mut IConnectionPoint, *mut IConnectionPoint)>,
+    component_has_state: bool,
+    controller_has_state: bool,
     host_app: *mut HostApplication,
     handler: *mut HostComponentHandler,
     handler_state: Arc<HostHandlerState>,
     edit_guard: Vst3EditGuard,
     endpoint: Vst3Endpoint,
-    num_audio_in_buses: i32,
-    num_audio_out_buses: i32,
-    num_event_in_buses: i32,
+    active_buses: Vec<(MediaType, BusDirection)>,
+    activation: Activation,
     max_frames: usize,
     cached_latency_frames: AtomicU32,
     in_ch_l: Vec<f32>,
@@ -499,7 +595,7 @@ pub struct Vst3PluginInstance {
     in_event_list: Box<HostEventList>,
     out_event_list: Box<HostEventList>,
     process_context: ProcessContext,
-    _library: Arc<Vst3Library>,
+    library: Arc<Vst3Library>,
 }
 
 // SAFETY: Vst3PluginInstance has unique ownership of its COM interfaces and host objects,
@@ -513,6 +609,14 @@ struct RawVst3StateTarget {
 }
 
 impl RawVst3StateTarget {
+    fn required_controller(&self) -> Result<*mut IEditController, PluginError> {
+        self.controller.ok_or_else(|| {
+            PluginError::StateLoadFailed(
+                "VST3 controller state requires an IEditController".to_owned(),
+            )
+        })
+    }
+
     fn drain_into_guard(&self, guard: &mut Vst3EditGuard) {
         for (event, on_main) in self.handler_state.drain_edits() {
             let _ = guard.record_edit(event, on_main);
@@ -537,7 +641,7 @@ impl Vst3StateTarget for RawVst3StateTarget {
             ((*vtbl).set_state)(self.component.cast::<c_void>(), stream.as_mut_void())
         };
         self.drain_into_guard(guard);
-        if res == K_RESULT_OK || res == K_NOT_IMPLEMENTED {
+        if res == K_RESULT_OK || (res == K_NOT_IMPLEMENTED && bytes.is_empty()) {
             Ok(())
         } else {
             Err(PluginError::StateLoadFailed(format!(
@@ -575,9 +679,7 @@ impl Vst3StateTarget for RawVst3StateTarget {
         bytes: &[u8],
         guard: &mut Vst3EditGuard,
     ) -> Result<(), PluginError> {
-        let Some(ctrl) = self.controller else {
-            return Ok(());
-        };
+        let ctrl = self.required_controller()?;
         let mut stream = HostBStream::from_bytes(bytes);
         // SAFETY: `ctrl` is a live `IEditController` and `stream` stays alive for the call.
         let res = unsafe {
@@ -585,7 +687,7 @@ impl Vst3StateTarget for RawVst3StateTarget {
             ((*vtbl).set_state)(ctrl.cast::<c_void>(), stream.as_mut_void())
         };
         self.drain_into_guard(guard);
-        if res == K_RESULT_OK || res == K_NOT_IMPLEMENTED {
+        if res == K_RESULT_OK {
             Ok(())
         } else {
             Err(PluginError::StateLoadFailed(format!(
@@ -701,333 +803,350 @@ impl Vst3PluginInstance {
         };
         let processor = proc_raw.cast::<IAudioProcessor>();
 
-        // Determine single-component effect vs split IEditController.
-        let mut controller: Option<*mut IEditController> = None;
-        let mut controller_needs_terminate = false;
-        let mut single_component_effect = false;
-        let mut controller_id_hex: Option<String> = None;
-
-        // SAFETY: Querying `IEditController` directly on `component` to detect single-component plugins.
-        if let Some(ctrl_raw) = unsafe { com_query_interface(comp_raw, &IID_IEDIT_CONTROLLER) } {
-            controller = Some(ctrl_raw.cast::<IEditController>());
-            single_component_effect = true;
-            controller_needs_terminate = false;
-        } else {
-            let mut ctrl_cid: Tuid = [0; 16];
-            // SAFETY: Calling `IComponent::getControllerClassId` on live component.
-            let cid_res =
-                unsafe { ((*(*component).vtbl).get_controller_class_id)(comp_raw, &mut ctrl_cid) };
-            if cid_res == K_RESULT_OK && ctrl_cid != [0; 16] {
-                controller_id_hex = Some(tuid_to_hex(&ctrl_cid));
-                let mut ctrl_raw = std::ptr::null_mut();
-                // SAFETY: Creating split `IEditController` via factory using returned controller CID.
-                let ctrl_create = unsafe {
-                    ((*factory_vtbl).create_instance)(
-                        factory.cast::<c_void>(),
-                        ctrl_cid.as_ptr().cast::<c_char>(),
-                        IID_IEDIT_CONTROLLER.as_ptr().cast::<c_char>(),
-                        &mut ctrl_raw,
-                    )
-                };
-                if ctrl_create == K_RESULT_OK && !ctrl_raw.is_null() {
-                    let ctrl = ctrl_raw.cast::<IEditController>();
-                    // SAFETY: Initializing split `IEditController` with `IHostApplication`.
-                    let ctrl_init = unsafe {
-                        ((*(*ctrl).vtbl).base.initialize)(ctrl_raw, host_app.cast::<c_void>())
-                    };
-                    if ctrl_init == K_RESULT_OK {
-                        controller = Some(ctrl);
-                        controller_needs_terminate = true;
-                    } else {
-                        // SAFETY: Releasing controller that failed to initialize.
-                        unsafe { com_release(ctrl_raw) };
-                    }
-                }
-            }
-        }
-
-        let mut endpoint = Vst3Endpoint::new(
-            tuid_to_hex(&comp_cid),
-            controller_id_hex,
-            single_component_effect,
-        );
-
-        // Attach IComponentHandler to controller.
-        if let Some(ctrl) = controller {
-            // SAFETY: `ctrl` is a live `IEditController` and `handler` is a live `IComponentHandler`.
-            unsafe {
-                let _ = ((*(*ctrl).vtbl).set_component_handler)(
-                    ctrl.cast::<c_void>(),
-                    handler.cast::<c_void>(),
-                );
-            }
-        }
-
-        // Bidirectional IConnectionPoint::connect for split component + controller.
-        let mut comp_cp: Option<*mut IConnectionPoint> = None;
-        let mut ctrl_cp: Option<*mut IConnectionPoint> = None;
-        if !single_component_effect {
-            if let Some(ctrl) = controller {
-                // SAFETY: Querying optional `IConnectionPoint` on component and controller.
-                let c1 = unsafe { com_query_interface(comp_raw, &IID_ICONNECTION_POINT) };
-                // SAFETY: Querying optional `IConnectionPoint` on controller.
-                let c2 =
-                    unsafe { com_query_interface(ctrl.cast::<c_void>(), &IID_ICONNECTION_POINT) };
-                if let (Some(p1), Some(p2)) = (c1, c2) {
-                    let cp1 = p1.cast::<IConnectionPoint>();
-                    let cp2 = p2.cast::<IConnectionPoint>();
-                    // SAFETY: Connecting component and controller connection points bidirectionally.
-                    unsafe {
-                        let _ = ((*(*cp1).vtbl).connect)(p1, p2);
-                        let _ = ((*(*cp2).vtbl).connect)(p2, p1);
-                    }
-                    comp_cp = Some(cp1);
-                    ctrl_cp = Some(cp2);
-                } else {
-                    if let Some(p1) = c1 {
-                        // SAFETY: Releasing unused connection point pointer.
-                        unsafe { com_release(p1) };
-                    }
-                    if let Some(p2) = c2 {
-                        // SAFETY: Releasing unused connection point pointer.
-                        unsafe { com_release(p2) };
-                    }
-                }
-            }
-            if endpoint.controller_id.is_some() {
-                let _ = endpoint.connect();
-            }
-        }
-
-        let mut edit_guard = Vst3EditGuard::new();
-
-        // Sync initial component state to controller under Vst3EditGuard echo suppression.
-        if let Some(ctrl) = controller {
-            let mut init_stream = HostBStream::new_empty();
-            // SAFETY: Reading initial component state into `HostBStream`.
-            let get_res =
-                unsafe { ((*(*component).vtbl).get_state)(comp_raw, init_stream.as_mut_void()) };
-            if get_res == K_RESULT_OK && !init_stream.bytes().is_empty() {
-                init_stream.rewind();
-                edit_guard.set_restoring(true);
-                // SAFETY: Passing initial component state stream to `IEditController::setComponentState`.
-                unsafe {
-                    let _ = ((*(*ctrl).vtbl).set_component_state)(
-                        ctrl.cast::<c_void>(),
-                        init_stream.as_mut_void(),
-                    );
-                }
-                for (ev, on_main) in handler_state.drain_edits() {
-                    let _ = edit_guard.record_edit(ev, on_main);
-                }
-                edit_guard.set_restoring(false);
-            }
-        }
-
-        // Check 32-bit float processing support.
-        // SAFETY: Querying `IAudioProcessor::canProcessSampleSize(kSample32)`.
-        let can_32 =
-            unsafe { ((*(*processor).vtbl).can_process_sample_size)(proc_raw, K_SAMPLE_32) };
-        if can_32 == K_RESULT_FALSE {
-            // Build temporary instance to reuse deterministic Drop teardown cleanly.
-            let _cleanup = Self::assemble_unstarted(
-                component,
-                processor,
-                controller,
-                controller_needs_terminate,
-                comp_cp,
-                ctrl_cp,
-                host_app,
-                handler,
-                handler_state,
-                edit_guard,
-                endpoint,
-                0,
-                0,
-                0,
-                rate,
-                max_frames as usize,
-                library,
-            );
-            return Err(PluginError::ActivationFailed {
-                rate,
-                min_frames: 1,
-                max_frames,
-                reason: "VST3 plugin does not support 32-bit float samples".to_owned(),
-            });
-        }
-
-        // Discover bus counts.
-        // SAFETY: Querying audio input, audio output, and event input bus counts.
-        let (num_audio_in_buses, num_audio_out_buses, num_event_in_buses) = unsafe {
-            let vtbl = (*component).vtbl;
-            (
-                ((*vtbl).get_bus_count)(comp_raw, K_AUDIO, K_INPUT).max(0),
-                ((*vtbl).get_bus_count)(comp_raw, K_AUDIO, K_OUTPUT).max(0),
-                ((*vtbl).get_bus_count)(comp_raw, K_EVENT, K_INPUT).max(0),
-            )
-        };
-
-        // Best-effort stereo bus arrangement negotiation.
-        let mut in_arr = [SPEAKER_ARR_STEREO];
-        let mut out_arr = [SPEAKER_ARR_STEREO];
-        let in_arr_ptr = if num_audio_in_buses > 0 {
-            in_arr.as_mut_ptr()
-        } else {
-            std::ptr::null_mut()
-        };
-        let out_arr_ptr = if num_audio_out_buses > 0 {
-            out_arr.as_mut_ptr()
-        } else {
-            std::ptr::null_mut()
-        };
-        // SAFETY: Passing stack-allocated arrangement arrays matching counts (0 or 1).
-        unsafe {
-            let _ = ((*(*processor).vtbl).set_bus_arrangements)(
-                proc_raw,
-                in_arr_ptr,
-                i32::from(num_audio_in_buses > 0),
-                out_arr_ptr,
-                i32::from(num_audio_out_buses > 0),
-            );
-        }
-
-        let instance = Self::assemble_unstarted(
+        let frames = max_frames as usize;
+        let mut instance = Self {
             component,
             processor,
-            controller,
-            controller_needs_terminate,
-            comp_cp,
-            ctrl_cp,
+            controller: None,
+            connection: None,
+            component_has_state: false,
+            controller_has_state: false,
             host_app,
             handler,
             handler_state,
-            edit_guard,
-            endpoint,
-            num_audio_in_buses,
-            num_audio_out_buses,
-            num_event_in_buses,
-            rate,
-            max_frames as usize,
+            edit_guard: Vst3EditGuard::new(),
+            endpoint: Vst3Endpoint::new(tuid_to_hex(&comp_cid), None, false),
+            active_buses: Vec::with_capacity(3),
+            activation: Activation::Inactive,
+            max_frames: frames,
+            cached_latency_frames: AtomicU32::new(0),
+            in_ch_l: vec![0.0; frames],
+            in_ch_r: vec![0.0; frames],
+            out_ch_l: vec![0.0; frames],
+            out_ch_r: vec![0.0; frames],
+            in_param_changes: HostParameterChanges::new(),
+            out_param_changes: HostParameterChanges::new(),
+            in_event_list: HostEventList::new(),
+            out_event_list: HostEventList::new(),
+            process_context: ProcessContext::new(f64::from(rate)),
             library,
-        );
+        };
+        instance.attach_controller()?;
+        instance.activate(rate, max_frames)?;
+        Ok(instance)
+    }
 
-        // setupProcessing -> activateBus -> setActive -> setProcessing.
+    fn attach_controller(&mut self) -> Result<(), PluginError> {
+        let comp = self.component.cast::<c_void>();
+        // SAFETY: The instance owns the initialized component and its factory.
+        let single = unsafe { com_query_interface(comp, &IID_IEDIT_CONTROLLER) };
+        let ctrl_raw = if let Some(ctrl) = single {
+            self.endpoint.single_component_effect = true;
+            ctrl
+        } else {
+            let mut cid = [0; 16];
+            // SAFETY: `cid` is a writable TUID and `comp` is a live IComponent.
+            let result =
+                unsafe { ((*(*self.component).vtbl).get_controller_class_id)(comp, &mut cid) };
+            if result == K_RESULT_FALSE || result == K_NOT_IMPLEMENTED {
+                return Ok(());
+            }
+            if result != K_RESULT_OK || cid == [0; 16] {
+                return Err(PluginError::InitFailed(format!(
+                    "IComponent::getControllerClassId failed (tresult={result})"
+                )));
+            }
+            let mut ctrl = std::ptr::null_mut();
+            let factory = self.library.factory();
+            // SAFETY: The instance owns `factory`, both TUIDs and the out-pointer are live.
+            let result = unsafe {
+                ((*(*factory).vtbl).create_instance)(
+                    factory.cast(),
+                    cid.as_ptr().cast(),
+                    IID_IEDIT_CONTROLLER.as_ptr().cast(),
+                    &mut ctrl,
+                )
+            };
+            if result != K_RESULT_OK || ctrl.is_null() {
+                return Err(PluginError::InitFailed(format!(
+                    "IPluginFactory::createInstance(IEditController) failed (tresult={result})"
+                )));
+            }
+            // SAFETY: `ctrl` is the newly created separate controller, `host_app` remains live.
+            let result = unsafe {
+                ((*(*ctrl.cast::<IEditController>()).vtbl).base.initialize)(
+                    ctrl,
+                    self.host_app.cast(),
+                )
+            };
+            if result != K_RESULT_OK {
+                // SAFETY: Initialization failed, so only release the factory reference.
+                unsafe { com_release(ctrl) };
+                return Err(PluginError::InitFailed(format!(
+                    "IEditController::initialize failed (tresult={result})"
+                )));
+            }
+            self.endpoint.controller_id = Some(tuid_to_hex(&cid));
+            ctrl
+        };
+        let ctrl = ctrl_raw.cast::<IEditController>();
+        // SAFETY: Both the initialized controller and the handler remain live until teardown.
+        let result =
+            unsafe { ((*(*ctrl).vtbl).set_component_handler)(ctrl_raw, self.handler.cast()) };
+        if result != K_RESULT_OK {
+            // SAFETY: A separate controller owns its initialization, an embedded one only a query reference.
+            unsafe {
+                if !self.endpoint.single_component_effect {
+                    ((*(*ctrl).vtbl).base.terminate)(ctrl_raw);
+                }
+                com_release(ctrl_raw);
+            }
+            return Err(PluginError::InitFailed(format!(
+                "IEditController::setComponentHandler failed (tresult={result})"
+            )));
+        }
+        self.controller = Some(ctrl);
+        if self.endpoint.single_component_effect {
+            self.endpoint.connect()?;
+        } else {
+            self.connect_pair(ctrl_raw)?;
+        }
+
+        let mut stream = HostBStream::new_empty();
+        // SAFETY: The component borrows the writable stream for this call.
+        let result = unsafe { ((*(*self.component).vtbl).get_state)(comp, stream.as_mut_void()) };
+        if result == K_RESULT_OK && !stream.bytes().is_empty() {
+            stream.rewind();
+            self.edit_guard.set_restoring(true);
+            // SAFETY: The controller borrows the rewound component stream for this call.
+            let result =
+                unsafe { ((*(*ctrl).vtbl).set_component_state)(ctrl_raw, stream.as_mut_void()) };
+            for (event, on_main) in self.handler_state.drain_edits() {
+                let _ = self.edit_guard.record_edit(event, on_main);
+            }
+            self.edit_guard.set_restoring(false);
+            if result != K_RESULT_OK && result != K_NOT_IMPLEMENTED {
+                return Err(PluginError::InitFailed(format!(
+                    "IEditController::setComponentState failed (tresult={result})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn connect_pair(&mut self, controller: *mut c_void) -> Result<(), PluginError> {
+        // SAFETY: Both COM objects are initialized and owned by this instance.
+        let (component_point, controller_point) = unsafe {
+            (
+                com_query_interface(self.component.cast(), &IID_ICONNECTION_POINT),
+                com_query_interface(controller, &IID_ICONNECTION_POINT),
+            )
+        };
+        let (Some(first), Some(second)) = (component_point, controller_point) else {
+            if let Some(point) = component_point.or(controller_point) {
+                // SAFETY: Release the unpaired query reference.
+                unsafe { com_release(point) };
+            }
+            return Ok(());
+        };
+        let cp = first.cast::<IConnectionPoint>();
+        let ctrl = second.cast::<IConnectionPoint>();
+        // SAFETY: Both query references remain held throughout connection and any rollback.
+        let result = unsafe {
+            let forward = ((*(*cp).vtbl).connect)(first, second);
+            if forward == K_RESULT_OK {
+                let reverse = ((*(*ctrl).vtbl).connect)(second, first);
+                if reverse != K_RESULT_OK {
+                    ((*(*cp).vtbl).disconnect)(first, second);
+                }
+                reverse
+            } else {
+                forward
+            }
+        };
+        if result != K_RESULT_OK {
+            // SAFETY: Any successful connection has been undone, and both references are ours.
+            unsafe {
+                com_release(first);
+                com_release(second);
+            }
+            return Err(PluginError::InitFailed(format!(
+                "IConnectionPoint::connect failed (tresult={result})"
+            )));
+        }
+        self.connection = Some((cp, ctrl));
+        self.endpoint.connect()
+    }
+
+    fn activate(&mut self, rate: u32, max_frames: u32) -> Result<(), PluginError> {
+        let failed = |reason| PluginError::ActivationFailed {
+            rate,
+            min_frames: 1,
+            max_frames,
+            reason,
+        };
+        let comp = self.component.cast::<c_void>();
+        let proc = self.processor.cast::<c_void>();
+        // SAFETY: Both interfaces are initialized and owned for the lifetime of the instance.
+        let (component, processor) =
+            unsafe { (&*(*self.component).vtbl, &*(*self.processor).vtbl) };
+        // SAFETY: `proc` is a live IAudioProcessor.
+        if unsafe { (processor.can_process_sample_size)(proc, K_SAMPLE_32) } != K_RESULT_OK {
+            return Err(failed(
+                "VST3 plugin does not support 32-bit float samples".to_owned(),
+            ));
+        }
+        let bus_count = |media, direction| {
+            // SAFETY: `comp` is a live IComponent queried with a VST3 media type and direction.
+            unsafe { (component.get_bus_count)(comp, media, direction) }
+        };
+        let inputs = bus_count(K_AUDIO, K_INPUT);
+        let outputs = bus_count(K_AUDIO, K_OUTPUT);
+        if !(0..=1).contains(&inputs) || outputs != 1 {
+            return Err(failed(format!(
+                "Unsupported VST3 audio bus count: {inputs} inputs, {outputs} outputs"
+            )));
+        }
+        let mut input = SPEAKER_ARR_STEREO;
+        let mut output = SPEAKER_ARR_STEREO;
+        // SAFETY: Each nonempty direction has exactly one writable speaker arrangement.
+        let result = unsafe {
+            (processor.set_bus_arrangements)(
+                proc,
+                if inputs == 1 {
+                    &mut input
+                } else {
+                    std::ptr::null_mut()
+                },
+                inputs,
+                &mut output,
+                outputs,
+            )
+        };
+        if result != K_RESULT_OK {
+            return Err(failed(format!(
+                "IAudioProcessor::setBusArrangements rejected stereo (tresult={result})"
+            )));
+        }
+        for (direction, count) in [(K_INPUT, inputs), (K_OUTPUT, outputs)] {
+            if bus_count(K_AUDIO, direction) != count {
+                return Err(failed(
+                    "VST3 bus count changed during stereo negotiation".to_owned(),
+                ));
+            }
+            if count == 0 {
+                continue;
+            }
+            let mut arrangement = 0;
+            let mut info = BusInfo::default();
+            // SAFETY: Bus 0 exists and both out-pointers refer to initialized writable storage.
+            let (layout, details) = unsafe {
+                (
+                    (processor.get_bus_arrangement)(proc, direction, 0, &mut arrangement),
+                    (component.get_bus_info)(comp, K_AUDIO, direction, 0, &mut info),
+                )
+            };
+            if layout != K_RESULT_OK
+                || arrangement != SPEAKER_ARR_STEREO
+                || details != K_RESULT_OK
+                || info.channel_count != 2
+                || info.bus_type != K_MAIN
+                || info.direction != direction
+                || info.media_type != K_AUDIO
+            {
+                return Err(failed(format!(
+                    "VST3 bus 0 in direction {direction} is not a stereo main bus"
+                )));
+            }
+        }
         let mut setup = ProcessSetup {
             process_mode: K_REALTIME,
             symbolic_sample_size: K_SAMPLE_32,
             max_samples_per_block: max_frames as i32,
             sample_rate: f64::from(rate),
         };
-        // SAFETY: Calling `IAudioProcessor::setupProcessing` with valid `ProcessSetup`.
-        let setup_res =
-            unsafe { ((*(*instance.processor).vtbl).setup_processing)(proc_raw, &mut setup) };
-        if setup_res != K_RESULT_OK && setup_res != K_NOT_IMPLEMENTED {
-            return Err(PluginError::ActivationFailed {
-                rate,
-                min_frames: 1,
-                max_frames,
-                reason: format!("IAudioProcessor::setupProcessing failed (tresult={setup_res})"),
-            });
+        // SAFETY: `setup` remains valid throughout setupProcessing.
+        let result = unsafe { (processor.setup_processing)(proc, &mut setup) };
+        if result != K_RESULT_OK && result != K_NOT_IMPLEMENTED {
+            return Err(failed(format!(
+                "IAudioProcessor::setupProcessing failed (tresult={result})"
+            )));
         }
-
-        if instance.num_audio_in_buses > 0 {
-            // SAFETY: Activating main audio input bus 0.
-            unsafe {
-                let _ =
-                    ((*(*instance.component).vtbl).activate_bus)(comp_raw, K_AUDIO, K_INPUT, 0, 1);
+        for (media, direction, count) in [
+            (K_AUDIO, K_INPUT, inputs),
+            (K_AUDIO, K_OUTPUT, outputs),
+            (K_EVENT, K_INPUT, bus_count(K_EVENT, K_INPUT)),
+        ] {
+            if count <= 0 {
+                continue;
             }
-        }
-        if instance.num_audio_out_buses > 0 {
-            // SAFETY: Activating main audio output bus 0.
-            unsafe {
-                let _ =
-                    ((*(*instance.component).vtbl).activate_bus)(comp_raw, K_AUDIO, K_OUTPUT, 0, 1);
+            // SAFETY: Bus 0 was reported by this initialized component.
+            let result = unsafe { (component.activate_bus)(comp, media, direction, 0, 1) };
+            if result != K_RESULT_OK {
+                return Err(failed(format!(
+                    "IComponent::activateBus({media}, {direction}, 0) failed (tresult={result})"
+                )));
             }
+            self.active_buses.push((media, direction));
         }
-        if instance.num_event_in_buses > 0 {
-            // SAFETY: Activating main event input bus 0.
-            unsafe {
-                let _ =
-                    ((*(*instance.component).vtbl).activate_bus)(comp_raw, K_EVENT, K_INPUT, 0, 1);
-            }
+        // SAFETY: All requested buses have been activated on the initialized component.
+        let result = unsafe { (component.set_active)(comp, 1) };
+        if result != K_RESULT_OK {
+            return Err(failed(format!(
+                "IComponent::setActive(1) failed (tresult={result})"
+            )));
         }
-
-        // SAFETY: Calling `IComponent::setActive(true)` after bus activation.
-        let active_res = unsafe { ((*(*instance.component).vtbl).set_active)(comp_raw, 1) };
-        if active_res != K_RESULT_OK && active_res != K_NOT_IMPLEMENTED {
-            return Err(PluginError::ActivationFailed {
-                rate,
-                min_frames: 1,
-                max_frames,
-                reason: format!("IComponent::setActive(1) failed (tresult={active_res})"),
-            });
+        self.activation = Activation::Active;
+        // SAFETY: The component is active and its processor is set up.
+        match unsafe { (processor.set_processing)(proc, 1) } {
+            K_RESULT_OK => self.activation = Activation::Processing,
+            K_NOT_IMPLEMENTED => {}
+            _ => return Err(PluginError::StartProcessingFailed),
         }
-
-        // SAFETY: Calling `IAudioProcessor::setProcessing(true)` after component activation.
-        let proc_res = unsafe { ((*(*instance.processor).vtbl).set_processing)(proc_raw, 1) };
-        if proc_res != K_RESULT_OK && proc_res != K_NOT_IMPLEMENTED {
-            return Err(PluginError::StartProcessingFailed);
-        }
-
-        // Query initial latency after activation.
-        // SAFETY: Calling `IAudioProcessor::getLatencySamples` on active processor.
-        let latency = unsafe { ((*(*instance.processor).vtbl).get_latency_samples)(proc_raw) };
-        instance
-            .cached_latency_frames
-            .store(latency, Ordering::Release);
-
-        Ok(instance)
+        // SAFETY: The processor belongs to the active component.
+        let latency = unsafe { (processor.get_latency_samples)(proc) };
+        self.cached_latency_frames.store(latency, Ordering::Release);
+        Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn assemble_unstarted(
-        component: *mut IComponent,
-        processor: *mut IAudioProcessor,
-        controller: Option<*mut IEditController>,
-        controller_needs_terminate: bool,
-        comp_cp: Option<*mut IConnectionPoint>,
-        ctrl_cp: Option<*mut IConnectionPoint>,
-        host_app: *mut HostApplication,
-        handler: *mut HostComponentHandler,
-        handler_state: Arc<HostHandlerState>,
-        edit_guard: Vst3EditGuard,
-        endpoint: Vst3Endpoint,
-        num_audio_in_buses: i32,
-        num_audio_out_buses: i32,
-        num_event_in_buses: i32,
-        sample_rate: u32,
-        max_frames: usize,
-        library: Arc<Vst3Library>,
-    ) -> Self {
-        Self {
-            component,
-            processor,
-            controller,
-            controller_needs_terminate,
-            comp_cp,
-            ctrl_cp,
-            host_app,
-            handler,
-            handler_state,
-            edit_guard,
-            endpoint,
-            num_audio_in_buses,
-            num_audio_out_buses,
-            num_event_in_buses,
-            max_frames,
-            cached_latency_frames: AtomicU32::new(0),
-            in_ch_l: vec![0.0; max_frames],
-            in_ch_r: vec![0.0; max_frames],
-            out_ch_l: vec![0.0; max_frames],
-            out_ch_r: vec![0.0; max_frames],
-            in_param_changes: HostParameterChanges::new(),
-            out_param_changes: HostParameterChanges::new(),
-            in_event_list: HostEventList::new(),
-            out_event_list: HostEventList::new(),
-            process_context: ProcessContext::new(f64::from(sample_rate)),
-            _library: library,
+    fn capture_state(&self) -> Result<Vst3StateEnvelope, PluginError> {
+        let mut comp_stream = HostBStream::new_empty();
+        // SAFETY: `self.component` is a live `IComponent` and `comp_stream` stays alive for the call.
+        let comp_res = unsafe {
+            ((*(*self.component).vtbl).get_state)(
+                self.component.cast::<c_void>(),
+                comp_stream.as_mut_void(),
+            )
+        };
+        if comp_res != K_RESULT_OK && (comp_res != K_NOT_IMPLEMENTED || self.component_has_state) {
+            return Err(PluginError::StateSaveFailed(format!(
+                "IComponent::getState failed with tresult={comp_res}"
+            )));
         }
+
+        let controller_state = if let Some(ctrl) = self.controller {
+            let mut ctrl_stream = HostBStream::new_empty();
+            // SAFETY: `ctrl` is a live `IEditController` and `ctrl_stream` stays alive for the call.
+            let ctrl_res = unsafe {
+                ((*(*ctrl).vtbl).get_state)(ctrl.cast::<c_void>(), ctrl_stream.as_mut_void())
+            };
+            if ctrl_res == K_RESULT_OK {
+                ctrl_stream.into_bytes()
+            } else if ctrl_res == K_NOT_IMPLEMENTED && !self.controller_has_state {
+                Vec::new()
+            } else {
+                return Err(PluginError::StateSaveFailed(format!(
+                    "IEditController::getState failed with tresult={ctrl_res}"
+                )));
+            }
+        } else {
+            Vec::new()
+        };
+
+        Ok(Vst3StateEnvelope {
+            component_state: comp_stream.into_bytes(),
+            controller_state,
+        })
     }
 
     #[must_use]
@@ -1067,26 +1186,23 @@ impl Drop for Vst3PluginInstance {
         let comp_raw = self.component.cast::<c_void>();
         let proc_raw = self.processor.cast::<c_void>();
 
-        // SAFETY: Reverse VST3 teardown sequence while `_library` is still alive.
+        // SAFETY: Undo only completed setup steps while the library and both interfaces remain live.
         unsafe {
-            let _ = ((*(*self.processor).vtbl).set_processing)(proc_raw, 0);
-            let _ = ((*(*self.component).vtbl).set_active)(comp_raw, 0);
-
-            if self.num_audio_in_buses > 0 {
-                let _ = ((*(*self.component).vtbl).activate_bus)(comp_raw, K_AUDIO, K_INPUT, 0, 0);
+            if self.activation == Activation::Processing {
+                ((*(*self.processor).vtbl).set_processing)(proc_raw, 0);
             }
-            if self.num_audio_out_buses > 0 {
-                let _ = ((*(*self.component).vtbl).activate_bus)(comp_raw, K_AUDIO, K_OUTPUT, 0, 0);
+            if self.activation != Activation::Inactive {
+                ((*(*self.component).vtbl).set_active)(comp_raw, 0);
             }
-            if self.num_event_in_buses > 0 {
-                let _ = ((*(*self.component).vtbl).activate_bus)(comp_raw, K_EVENT, K_INPUT, 0, 0);
+            for &(media, direction) in self.active_buses.iter().rev() {
+                ((*(*self.component).vtbl).activate_bus)(comp_raw, media, direction, 0, 0);
             }
 
-            if let (Some(cp1), Some(cp2)) = (self.comp_cp.take(), self.ctrl_cp.take()) {
+            if let Some((cp1, cp2)) = self.connection.take() {
                 let p1 = cp1.cast::<c_void>();
                 let p2 = cp2.cast::<c_void>();
-                let _ = ((*(*cp1).vtbl).disconnect)(p1, p2);
                 let _ = ((*(*cp2).vtbl).disconnect)(p2, p1);
+                let _ = ((*(*cp1).vtbl).disconnect)(p1, p2);
                 com_release(p1);
                 com_release(p2);
             }
@@ -1094,7 +1210,7 @@ impl Drop for Vst3PluginInstance {
             if let Some(ctrl) = self.controller.take() {
                 let ctrl_raw = ctrl.cast::<c_void>();
                 let _ = ((*(*ctrl).vtbl).set_component_handler)(ctrl_raw, std::ptr::null_mut());
-                if self.controller_needs_terminate {
+                if !self.endpoint.single_component_effect {
                     let _ = ((*(*ctrl).vtbl).base.terminate)(ctrl_raw);
                 }
                 com_release(ctrl_raw);
@@ -1155,7 +1271,10 @@ impl PluginInstance for Vst3PluginInstance {
         let merged_params = merge_vst3_param_points(events, param_mods);
         self.in_param_changes.refill_from_points(&merged_params);
         self.out_param_changes.clear();
-        self.in_event_list.refill_from_host_events(events);
+        let has_events = self.active_buses.contains(&(K_EVENT, K_INPUT));
+        if has_events {
+            self.in_event_list.refill_from_host_events(events);
+        }
         self.out_event_list.clear();
 
         let mut in_ptrs = [self.in_ch_l.as_mut_ptr(), self.in_ch_r.as_mut_ptr()];
@@ -1176,27 +1295,26 @@ impl PluginInstance for Vst3PluginInstance {
             },
         };
 
-        let has_in = self.num_audio_in_buses > 0;
-        let has_out = self.num_audio_out_buses > 0;
+        let has_in = self.active_buses.contains(&(K_AUDIO, K_INPUT));
         let mut data = ProcessData {
             process_mode: K_REALTIME,
             symbolic_sample_size: K_SAMPLE_32,
             num_samples: frames as i32,
             num_inputs: i32::from(has_in),
-            num_outputs: i32::from(has_out),
+            num_outputs: 1,
             inputs: if has_in {
                 &mut in_bus as *mut AudioBusBuffers
             } else {
                 std::ptr::null_mut()
             },
-            outputs: if has_out {
-                &mut out_bus as *mut AudioBusBuffers
+            outputs: &mut out_bus,
+            input_parameter_changes: self.in_param_changes.as_mut_void(),
+            output_parameter_changes: self.out_param_changes.as_mut_void(),
+            input_events: if has_events {
+                self.in_event_list.as_mut_void()
             } else {
                 std::ptr::null_mut()
             },
-            input_parameter_changes: self.in_param_changes.as_mut_void(),
-            output_parameter_changes: self.out_param_changes.as_mut_void(),
-            input_events: self.in_event_list.as_mut_void(),
             output_events: self.out_event_list.as_mut_void(),
             process_context: &mut self.process_context as *mut ProcessContext,
         };
@@ -1229,43 +1347,9 @@ impl PluginInstance for Vst3PluginInstance {
     }
 
     fn save_opaque_state(&mut self) -> Result<Vec<u8>, PluginError> {
-        let mut comp_stream = HostBStream::new_empty();
-        // SAFETY: `self.component` is a live `IComponent` and `comp_stream` stays alive for the call.
-        let comp_res = unsafe {
-            ((*(*self.component).vtbl).get_state)(
-                self.component.cast::<c_void>(),
-                comp_stream.as_mut_void(),
-            )
-        };
-        if comp_res != K_RESULT_OK && comp_res != K_NOT_IMPLEMENTED {
-            return Err(PluginError::StateSaveFailed(format!(
-                "IComponent::getState failed with tresult={comp_res}"
-            )));
-        }
-
-        let controller_state = if let Some(ctrl) = self.controller {
-            let mut ctrl_stream = HostBStream::new_empty();
-            // SAFETY: `ctrl` is a live `IEditController` and `ctrl_stream` stays alive for the call.
-            let ctrl_res = unsafe {
-                ((*(*ctrl).vtbl).get_state)(ctrl.cast::<c_void>(), ctrl_stream.as_mut_void())
-            };
-            if ctrl_res == K_RESULT_OK {
-                ctrl_stream.into_bytes()
-            } else if ctrl_res == K_NOT_IMPLEMENTED {
-                Vec::new()
-            } else {
-                return Err(PluginError::StateSaveFailed(format!(
-                    "IEditController::getState failed with tresult={ctrl_res}"
-                )));
-            }
-        } else {
-            Vec::new()
-        };
-
-        let envelope = Vst3StateEnvelope {
-            component_state: comp_stream.into_bytes(),
-            controller_state,
-        };
+        let envelope = self.capture_state()?;
+        self.component_has_state = !envelope.component_state.is_empty();
+        self.controller_has_state = !envelope.controller_state.is_empty();
         Ok(envelope.encode())
     }
 
@@ -1276,7 +1360,37 @@ impl PluginInstance for Vst3PluginInstance {
             controller: self.controller,
             handler_state: Arc::clone(&self.handler_state),
         };
-        restore_vst3_state(&mut target, &mut self.edit_guard, &envelope)?;
+        if !envelope.controller_state.is_empty() {
+            target.required_controller()?;
+        }
+        if self.in_event_list.has_held_notes() {
+            let release = Event {
+                sample_offset: 0,
+                flags: 0,
+                kind: crate::types::EventKind::AllNotesOff,
+            };
+            // A zero-frame flush may ignore note events. Discard the release sample without advancing transport.
+            let context = self.process_context;
+            let result = self.process(&[], &mut [&mut [0.0; 1]], &[release], &[]);
+            self.process_context = context;
+            result.map_err(|error| PluginError::StateLoadFailed(error.to_string()))?;
+        }
+        let previous = self.controller.map(|_| self.capture_state());
+        if let Err(error) = restore_vst3_state(&mut target, &mut self.edit_guard, &envelope) {
+            if let Some(previous) = previous {
+                let rollback = previous.and_then(|saved| {
+                    restore_vst3_state(&mut target, &mut self.edit_guard, &saved)
+                });
+                if let Err(failure) = rollback {
+                    return Err(PluginError::StateLoadFailed(format!(
+                        "{error}. Could not restore previous VST3 state: {failure}"
+                    )));
+                }
+            }
+            return Err(error);
+        }
+        self.component_has_state = !envelope.component_state.is_empty();
+        self.controller_has_state = !envelope.controller_state.is_empty();
         // SAFETY: Querying latency after state restoration in case DSP latency changed.
         let latency = unsafe {
             ((*(*self.processor).vtbl).get_latency_samples)(self.processor.cast::<c_void>())
@@ -1504,12 +1618,21 @@ mod tests {
     test_vst3_cb!(
         fn single_bus_info(
             _this: *mut c_void,
-            _m: i32,
-            _d: i32,
+            media: i32,
+            direction: i32,
             _i: i32,
-            _b: *mut BusInfo,
+            bus: *mut BusInfo,
         ) -> TResult {
-            K_NOT_IMPLEMENTED
+            // SAFETY: The host supplies a writable BusInfo for bus 0.
+            unsafe {
+                *bus = BusInfo {
+                    media_type: media,
+                    direction,
+                    channel_count: 2,
+                    ..BusInfo::default()
+                }
+            };
+            K_RESULT_OK
         }
     );
     test_vst3_cb!(
@@ -1583,8 +1706,10 @@ mod tests {
         }
     );
     test_vst3_cb!(
-        fn single_get_bus_arr(_this: *mut c_void, _d: i32, _i: i32, _a: *mut u64) -> TResult {
-            K_NOT_IMPLEMENTED
+        fn single_get_bus_arr(_this: *mut c_void, _d: i32, _i: i32, arr: *mut u64) -> TResult {
+            // SAFETY: The host supplies a writable speaker arrangement for bus 0.
+            unsafe { *arr = SPEAKER_ARR_STEREO };
+            K_RESULT_OK
         }
     );
     test_vst3_cb!(
