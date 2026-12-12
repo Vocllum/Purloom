@@ -978,6 +978,7 @@ impl V2Controller {
             | V2Action::QuantizeSelection
             | V2Action::BounceSelectionOrTrack
             | V2Action::DeleteSelectedClip
+            | V2Action::DropClips { .. }
             | V2Action::OpenClipInDock(_)
             | V2Action::OpenClipPeek(_)
             | V2Action::FlattenComp

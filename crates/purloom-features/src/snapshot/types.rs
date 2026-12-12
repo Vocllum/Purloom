@@ -1217,6 +1217,12 @@ pub enum V2Action {
     },
     SplitSelectedClip,
     DuplicateSelectedClip,
+    DropClips {
+        anchor: u64,
+        track: u64,
+        delta: i64,
+        copy: bool,
+    },
     ConsolidateSelectedClips,
     QuantizeSelection,
     BounceSelectionOrTrack,

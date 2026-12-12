@@ -1888,6 +1888,9 @@ impl V2Workbench {
         if let Some((ring_r, frac)) = self.frame_mod_ring {
             overlay.push_ring(ring_r, frac, 2.0, track_color);
         }
+        if let Some(layout) = &arr_l {
+            self.paint_clip_drop(layout, &mut overlay, effective_pal.select.with_alpha(0.24));
+        }
         if let Some(ghost_r) = self.frame_drag_ghost {
             overlay.push_highlight(
                 ghost_r,

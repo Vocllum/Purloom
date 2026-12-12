@@ -285,6 +285,26 @@ impl V2Controller {
                     .perform(AppAction::SplitAtPlayStart, default_view_ctx());
                 self.record_applied_message(applied.message);
             }
+            V2Action::DropClips {
+                anchor,
+                track,
+                delta,
+                copy,
+            } => {
+                self.finish_active_gesture();
+                self.select_effective_clips_in_studio();
+                let applied =
+                    self.studio
+                        .drop_clips(ClipId(*anchor), TrackId(*track), *delta, *copy);
+                if applied.changed {
+                    if *copy {
+                        self.select_copies_in_view_model();
+                    }
+                    self.workbench.arranger_range = None;
+                    self.workbench.vm.selected_track_id = *track;
+                }
+                self.record_applied_message(applied.message);
+            }
             V2Action::DuplicateSelectedClip => {
                 self.finish_active_gesture();
                 self.select_effective_clips_in_studio();

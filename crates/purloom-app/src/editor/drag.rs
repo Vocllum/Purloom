@@ -184,11 +184,14 @@ impl Drag {
     }
 
     pub(super) fn commands(&self, scene: &Scene, input: Input) -> (Vec<Command>, bool) {
-        let plan = self.plan(scene, input);
+        self.commands_for(scene.project, self.plan(scene, input))
+    }
+
+    fn commands_for(&self, project: &Project, plan: Plan) -> (Vec<Command>, bool) {
         if !plan.copy && plan.delta == 0 && plan.rows == 0 {
             return (Vec::new(), false);
         }
-        let tracks = scene.project.tracks();
+        let tracks = project.tracks();
         let command = |m: &Moving| {
             let track = tracks.get(row_of(m, plan))?.id;
             let start = Tick(m.start + plan.delta);
@@ -217,5 +220,52 @@ impl Drag {
         };
         let commands = self.moving.iter().map(command).collect::<Option<Vec<_>>>();
         (commands.unwrap_or_default(), plan.copy)
+    }
+}
+
+impl super::Editor {
+    pub(crate) fn drop_clips(
+        &mut self,
+        project: &mut Project,
+        history: &mut purloom_core::History,
+        anchor: ClipId,
+        target: TrackId,
+        delta: i64,
+        copy: bool,
+    ) -> super::Applied {
+        let Some(drag) = Drag::begin(
+            project,
+            (&self.selection.clips, &self.selection.note_clips),
+            anchor,
+        ) else {
+            return super::Applied::failed(&"选中的片段已不可用");
+        };
+        let Some(row) = project.tracks().iter().position(|t| t.id == target) else {
+            return super::Applied::failed(&"目标轨道已不可用");
+        };
+        let source = drag
+            .moving
+            .iter()
+            .find(|m| m.id == anchor)
+            .expect("drag contains its anchor");
+        let rows = row as i64 - source.row as i64;
+        if drag.moving.iter().any(|m| {
+            let index = m.row as i64 + rows;
+            index < 0
+                || project.tracks().get(index as usize).is_none_or(|track| {
+                    matches!(
+                        track.kind,
+                        purloom_core::TrackKind::Group | purloom_core::TrackKind::Master
+                    )
+                })
+        }) {
+            return super::Applied::failed(&"目标轨道无法容纳所选片段");
+        }
+        let plan = Plan {
+            delta: drag.limit_delta(delta.clamp(-MAX_TIME, MAX_TIME)),
+            rows,
+            copy,
+        };
+        self.commit_gesture(project, history, drag.commands_for(project, plan))
     }
 }

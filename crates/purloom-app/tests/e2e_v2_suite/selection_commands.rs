@@ -827,3 +827,70 @@ fn right_click_on_a_selected_clip_leaves_the_selected_track_alone() {
         "the selection is unchanged"
     );
 }
+
+#[test]
+fn dragging_a_selection_uses_the_pointer_delta_for_move_and_copy() {
+    for copy in [true, false] {
+        let mut app = SilentE2eApp::new();
+        let selection = select_three(&mut app, Pick::Multi);
+        let before = clip_starts(&app);
+        let from = app.require_hit(clip_widget(selection.selected[1])).center();
+        let layout = arranger::layout_arranger(app.shell_regions().center, app.vm());
+        let shift = app.vm().bar_ticks();
+        let to = Point::new(
+            from.x + (shift * layout.viewport.px_per_tick) as f32,
+            from.y,
+        );
+        app.drag_from_to(
+            from,
+            to,
+            Modifiers {
+                alt: copy,
+                ..Modifiers::default()
+            },
+        );
+        let after = clip_starts(&app);
+        let mut expected: Vec<_> = selection
+            .selected
+            .iter()
+            .map(|id| (before[id] + shift).round() as i64)
+            .collect();
+        let mut actual: Vec<_> = app
+            .vm()
+            .effective_selected_clip_ids()
+            .iter()
+            .map(|id| after[id].round() as i64)
+            .collect();
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected, "copy={copy}");
+        for (id, start) in &before {
+            if copy || !selection.selected.contains(id) {
+                assert_eq!(after[id], *start);
+            }
+        }
+        app.dispatch(&[V2Action::Undo]);
+        assert_eq!(clip_starts(&app), before);
+        app.dispatch(&[V2Action::Redo]);
+        assert_eq!(clip_starts(&app), after);
+    }
+}
+
+#[test]
+fn moving_three_clips_previews_every_member_and_escape_commits_nothing() {
+    let mut app = SilentE2eApp::new();
+    let selection = select_three(&mut app, Pick::Multi);
+    let before = clip_starts(&app);
+    let edits = app.studio().edits();
+    let from = app.require_hit(clip_widget(selection.selected[1])).center();
+    let to = Point::new(from.x + 35.0, from.y);
+    let held = app.drag_hold_from_to(from, to, Modifiers::default());
+    assert_eq!(app.studio().edits(), edits);
+    assert_eq!(held.frame.frame.overlay.drag_ghosts.len(), 3);
+    assert_eq!(app.tick().frame.frame.overlay.drag_ghosts.len(), 3);
+    app.press_key(Key::Escape, Modifiers::default());
+    app.pointer_up(to);
+    assert_eq!(clip_starts(&app), before);
+    assert_eq!(app.studio().edits(), edits);
+    assert!(app.tick().frame.frame.overlay.drag_ghosts.is_empty());
+}

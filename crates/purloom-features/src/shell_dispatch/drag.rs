@@ -36,6 +36,7 @@ struct ClipDragSession {
     zone: SmartClipZone,
     is_slice: bool,
     orig_start_tick: f64,
+    group_move: bool,
     orig_length_ticks: f64,
     orig_fade_in_ticks: f64,
     orig_fade_out_ticks: f64,
@@ -219,6 +220,10 @@ fn init_clip_drag_session(
         zone,
         is_slice,
         orig_start_tick: start_tick,
+        group_move: zone == SmartClipZone::Move
+            && vm.selected_clip_ids.contains(&vm.selected_clip_id)
+            && vm.selected_clip_ids.len() > 1
+            && vm.selected_clip_ids.contains(&clip_id),
         orig_length_ticks: orig_len,
         orig_fade_in_ticks: orig_fi,
         orig_fade_out_ticks: orig_fo,
@@ -626,6 +631,69 @@ fn apply_optimistic_comp_swipe(
 }
 
 impl V2Workbench {
+    pub(crate) fn paint_clip_drop(
+        &self,
+        layout: &ArrangerLayout,
+        overlay: &mut purloom_gfx::HighFreqOverlay,
+        color: purloom_gfx::Color,
+    ) {
+        let Some(ActiveDrag::Clip {
+            clip_id,
+            start_tick,
+            cur_tick,
+            drop_track: Some(target),
+            ..
+        }) = self.drag
+        else {
+            return;
+        };
+        let Some(anchor) = self.vm.clips.iter().find(|clip| clip.id == clip_id) else {
+            return;
+        };
+        let index = |id| self.vm.tracks.iter().position(|t| t.id == id);
+        let (Some(to), Some(from)) = (index(target), index(anchor.track_id)) else {
+            return;
+        };
+        let selected = self.vm.effective_selected_clip_ids();
+        let group = selected.contains(&clip_id);
+        let shift = (cur_tick - start_tick).round();
+        for clip in self
+            .vm
+            .clips
+            .iter()
+            .filter(|c| c.id == clip_id || (group && selected.contains(&c.id)))
+        {
+            let Some(track) = index(clip.track_id)
+                .and_then(|i| i.checked_add_signed(to as isize - from as isize))
+                .and_then(|i| self.vm.tracks.get(i))
+            else {
+                continue;
+            };
+            let Some(row) = layout
+                .rows
+                .iter()
+                .find(|r| !r.is_auto_lane && r.track_id == track.id)
+            else {
+                continue;
+            };
+            let x = layout.viewport.tick_to_x(clip.start_tick + shift);
+            let end = layout
+                .viewport
+                .tick_to_x(clip.start_tick + shift + clip.length_ticks);
+            let ghost = Rect::new(
+                x,
+                row.lane.y + 3.0,
+                (end - x).max(6.0),
+                row.lane.height - 6.0,
+            );
+            overlay.push_highlight(
+                ghost.intersect(layout.timeline_rect),
+                purloom_ui_core::radius::CONTROL,
+                color,
+            );
+        }
+    }
+
     pub(super) fn emit_drag_phase(&self, phase: ControlPhase, actions: &mut Vec<V2Action>) {
         match &self.drag {
             Some(ActiveDrag::Bpm { cur_bpm, .. }) => actions.push(V2Action::SetBpm {
@@ -669,7 +737,7 @@ impl V2Workbench {
                             )
                         })
                 };
-                if !session.is_slice && !duplicate {
+                if !session.is_slice && !duplicate && !session.group_move {
                     emit_clip_zone_action(&self.vm, *clip_id, session.zone, phase, actions);
                 }
             }
@@ -947,7 +1015,7 @@ impl V2Workbench {
                     clip_id, duplicate, ..
                 } = &drag
                 {
-                    if s.is_slice || *duplicate {
+                    if s.is_slice || *duplicate || s.group_move {
                         return;
                     }
                     if s.zone == SmartClipZone::TimeSelect {
@@ -1019,7 +1087,12 @@ impl V2Workbench {
                 });
             }
             ActiveDrag::Clip {
-                clip_id, duplicate, ..
+                clip_id,
+                duplicate,
+                cur_tick,
+                start_tick,
+                drop_track,
+                ..
             } => {
                 if let Some(s) = clip_session {
                     if s.is_slice {
@@ -1044,9 +1117,14 @@ impl V2Workbench {
                             actions.push(V2Action::SelectClip(clip_id));
                             actions.push(V2Action::SetPlayheadTick(s.cur_sel_lo));
                         }
-                    } else if duplicate {
+                    } else if let Some(track) = drop_track {
                         actions.push(V2Action::SelectClipForCommand(clip_id));
-                        actions.push(V2Action::DuplicateSelectedClip);
+                        actions.push(V2Action::DropClips {
+                            anchor: clip_id,
+                            track,
+                            delta: (cur_tick - start_tick).round() as i64,
+                            copy: duplicate,
+                        });
                     } else {
                         emit_clip_zone_action(
                             &self.vm,
@@ -1056,10 +1134,7 @@ impl V2Workbench {
                             actions,
                         );
                     }
-                } else if duplicate {
-                    actions.push(V2Action::SelectClipForCommand(clip_id));
-                    actions.push(V2Action::DuplicateSelectedClip);
-                } else {
+                } else if !duplicate {
                     self.drag = Some(drag);
                     self.emit_drag_phase(ControlPhase::End, actions);
                     self.drag = None;
@@ -1315,33 +1390,58 @@ impl V2Workbench {
                                 } else {
                                     session.raw_tick
                                 };
-                                if let Some(ActiveDrag::Clip { cur_tick, .. }) = &mut self.drag {
+                                let preview = duplicate || session.group_move;
+                                let next = if session.group_move {
+                                    let earliest = self
+                                        .vm
+                                        .clips
+                                        .iter()
+                                        .filter(|c| self.vm.selected_clip_ids.contains(&c.id))
+                                        .map(|c| c.start_tick)
+                                        .fold(start_tick, f64::min);
+                                    next.max(start_tick - earliest)
+                                } else {
+                                    next
+                                };
+                                if let Some(ActiveDrag::Clip {
+                                    cur_tick,
+                                    drop_track,
+                                    ..
+                                }) = &mut self.drag
+                                {
                                     *cur_tick = next;
+                                    if preview {
+                                        *drop_track = al
+                                            .rows
+                                            .iter()
+                                            .find(|r| {
+                                                !r.is_auto_lane
+                                                    && r.lane.contains(pos)
+                                                    && self.vm.tracks.iter().any(|t| {
+                                                        t.id == r.track_id
+                                                            && !matches!(
+                                                                t.kind,
+                                                                TrackKindVm::Group
+                                                                    | TrackKindVm::Master
+                                                            )
+                                                    })
+                                            })
+                                            .map(|r| r.track_id)
+                                            .or_else(|| {
+                                                self.vm
+                                                    .clips
+                                                    .iter()
+                                                    .find(|c| c.id == clip_id)
+                                                    .map(|c| c.track_id)
+                                            });
+                                    }
                                 }
                                 let bar_num = (next / bar_ticks) + 1.0;
-                                if duplicate {
-                                    let dx = ((next - start_tick) * ppt) as f32;
-                                    let (gy, gh) = al
-                                        .rows
-                                        .iter()
-                                        .find(|r| {
-                                            !r.is_auto_lane
-                                                && pos.y >= r.lane.y
-                                                && pos.y <= r.lane.bottom()
-                                                && self
-                                                    .vm
-                                                    .tracks
-                                                    .iter()
-                                                    .find(|t| t.id == r.track_id)
-                                                    .is_some_and(|t| t.kind != TrackKindVm::Group)
-                                        })
-                                        .map_or((clip_rect.y, clip_rect.height), |r| {
-                                            (r.lane.y + 3.0, (r.lane.height - 6.0).max(6.0))
-                                        });
-                                    self.frame_drag_ghost =
-                                        Some(Rect::new(clip_rect.x + dx, gy, clip_rect.width, gh));
+                                if preview {
                                     self.workspace.hover_hint = Some(format!(
-                                        "复制片段 › 小节 {bar_num:.2} · Shift 精调 / Esc 取消"
+                                        "{}片段 › 小节 {bar_num:.2} · {:+.2} 拍 · Esc 取消",
+                                        if duplicate { "复制" } else { "移动" },
+                                        (next - start_tick) / self.vm.beat_ticks()
                                     ));
                                 } else {
                                     if let Some(c) =
@@ -2438,7 +2538,6 @@ mod tests {
             .iter()
             .any(|a| matches!(a, V2Action::SetPlayheadTick(_))));
 
-        // 5. Alt+Drag clip duplicate emits SelectClipForCommand + DuplicateSelectedClip without moving source.
         let out_dup = wb.frame(
             1440,
             900,
@@ -2457,7 +2556,7 @@ mod tests {
         assert!(out_dup
             .actions
             .contains(&V2Action::SelectClipForCommand(cid)));
-        assert!(out_dup.actions.contains(&V2Action::DuplicateSelectedClip));
+        assert!(out_dup.actions.iter().any(|a| matches!(a, V2Action::DropClips { anchor, delta, copy: true, .. } if *anchor == cid && *delta > 0)));
 
         // 6. Snapped Slice drag emits SelectClip + SetPlayheadTick + SplitSelectedClip without moving clip.
         wb.vm.edit_tool = EditTool::Slice;

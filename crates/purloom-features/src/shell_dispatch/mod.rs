@@ -32,6 +32,7 @@ pub(crate) enum ActiveDrag {
         start_tick: f64,
         cur_tick: f64,
         duplicate: bool,
+        drop_track: Option<u64>,
         clip_rect: Rect,
     },
     ClipDraw {

@@ -527,6 +527,18 @@ impl Studio {
         }
     }
 
+    pub(crate) fn drop_clips(
+        &mut self,
+        anchor: ClipId,
+        target: TrackId,
+        delta: i64,
+        copy: bool,
+    ) -> Applied {
+        self.edit(|editor, project, history| {
+            editor.drop_clips(project, history, anchor, target, delta, copy)
+        })
+    }
+
     pub fn select_v2_clips(&mut self, clips: &[ClipId]) {
         if self.is_open() {
             self.editor

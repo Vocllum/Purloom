@@ -390,6 +390,7 @@ impl V2Workbench {
                     start_tick: clip.start_tick,
                     cur_tick: clip.start_tick,
                     duplicate: mods.alt,
+                    drop_track: None,
                     clip_rect,
                 });
                 return;
