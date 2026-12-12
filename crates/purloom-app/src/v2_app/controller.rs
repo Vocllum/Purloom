@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::legacy_domain::views::ControlPhase as UiControlPhase;
 use purloom_audio_io::OutputFormat;
-use purloom_core::{ClipId, Command as CoreCommand, NoteId, Target, TrackId};
+use purloom_core::{ClipId, Command as CoreCommand, NoteId, Target, Tick, TrackId};
 use purloom_features::{
     ControlPhase, CrossfadeCurve, ExprLaneKind, StudioViewModel, V2Action, V2Workbench,
 };
@@ -896,6 +896,26 @@ impl V2Controller {
                     .select_v2_clips(&ids.iter().copied().map(ClipId).collect::<Vec<_>>());
                 self.workbench.vm.selected_clip_id = first;
                 self.workbench.vm.selected_clip_ids = ids;
+                use crate::editor::RangeEdit;
+                let edit = match action {
+                    V2Action::SplitSelectedClip => Some(RangeEdit::Split),
+                    V2Action::DeleteSelectedClip => Some(RangeEdit::Delete),
+                    V2Action::DuplicateSelectedClip => Some(RangeEdit::Duplicate),
+                    _ => None,
+                };
+                if let (Some(edit), Some((track, a, b))) = (edit, self.workbench.arranger_range) {
+                    self.finish_active_gesture();
+                    let lo = Tick(a.min(b).round() as i64);
+                    let hi = Tick(a.max(b).round() as i64);
+                    let applied = self.studio.edit_range(TrackId(track), lo, hi, edit);
+                    if applied.changed {
+                        self.workbench.arranger_range = None;
+                        self.workbench.delete_key_removes_track = false;
+                        self.sync_clip_selection();
+                    }
+                    self.record_applied_message(applied.message);
+                    return;
+                }
             }
         }
         match action {

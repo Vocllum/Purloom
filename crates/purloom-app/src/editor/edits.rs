@@ -474,7 +474,7 @@ pub(super) fn trim_warped_clip_commands(
     Some(commands)
 }
 
-fn split_commands(project: &Project, clip: &Clip, at: Tick) -> Option<Vec<Command>> {
+pub(super) fn split_commands(project: &Project, clip: &Clip, at: Tick) -> Option<Vec<Command>> {
     let mut next_id = project.next_id();
     split_commands_with_next_id(project, clip, at, &mut next_id)
 }

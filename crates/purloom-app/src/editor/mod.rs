@@ -8,6 +8,8 @@ mod loops;
 mod mix;
 mod navigate;
 mod params;
+mod range;
+pub(crate) use range::RangeEdit;
 pub mod registry;
 mod selection;
 mod shortcuts_config;

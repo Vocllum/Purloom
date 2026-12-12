@@ -298,7 +298,7 @@ impl V2Controller {
                         .drop_clips(ClipId(*anchor), TrackId(*track), *delta, *copy);
                 if applied.changed {
                     if *copy {
-                        self.select_copies_in_view_model();
+                        self.sync_clip_selection();
                     }
                     self.workbench.arranger_range = None;
                     self.workbench.vm.selected_track_id = *track;
@@ -312,7 +312,7 @@ impl V2Controller {
                     .studio
                     .perform(AppAction::DuplicateSelection, default_view_ctx());
                 if applied.changed {
-                    self.select_copies_in_view_model();
+                    self.sync_clip_selection();
                     self.workbench.arranger_range = None;
                 }
                 self.record_applied_message(applied.message);
@@ -2012,18 +2012,16 @@ impl V2Controller {
         self.studio.select_v2_clips(&clips);
     }
 
-    fn select_copies_in_view_model(&mut self) {
+    pub(super) fn sync_clip_selection(&mut self) {
         let selection = self.studio.editor().selection();
-        let copies: Vec<u64> = selection
+        let selected: Vec<u64> = selection
             .clips
             .iter()
             .chain(&selection.note_clips)
             .map(|id| id.0)
             .collect();
-        if let Some(&first) = copies.first() {
-            self.workbench.vm.selected_clip_id = first;
-            self.workbench.vm.selected_clip_ids = copies;
-        }
+        self.workbench.vm.selected_clip_id = selected.first().copied().unwrap_or(0);
+        self.workbench.vm.selected_clip_ids = selected;
     }
 
     pub(super) fn select_clip_in_app(&mut self, id: u64) {

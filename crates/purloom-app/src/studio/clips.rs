@@ -90,6 +90,18 @@ impl Studio {
             .collect()
     }
 
+    pub(crate) fn edit_range(
+        &mut self,
+        track: TrackId,
+        lo: Tick,
+        hi: Tick,
+        edit: crate::editor::RangeEdit,
+    ) -> Applied {
+        self.edit(|editor, project, history| {
+            editor.edit_range(project, history, track, lo, hi, edit)
+        })
+    }
+
     pub fn duplicate_clip_linked(&mut self, id: ClipId, track: TrackId, start: Tick) -> Applied {
         self.commit(Command::DuplicateClipLinked { id, track, start })
     }

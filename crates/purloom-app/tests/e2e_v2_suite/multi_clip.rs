@@ -63,8 +63,8 @@ pub(crate) fn range_select_first_three_kick_clips(app: &mut SilentE2eApp) -> Kic
         .find(|r| r.track_id == kick && !r.is_auto_lane)
         .expect("Kick Audio lane")
         .lane;
-    let from_tick = clips[0].1 + (clips[0].2 - clips[0].1) * 0.1;
-    let to_tick = (clips[2].1 + clips[2].2) * 0.5;
+    let from_tick = clips[0].1 + 1.0;
+    let to_tick = (clips[2].2 + clips[3].1) * 0.5;
     let from = Point::new(layout.viewport.tick_to_x(from_tick), lane.center().y);
     let to = Point::new(layout.viewport.tick_to_x(to_tick), lane.center().y);
     app.drag_from_to(from, to, Modifiers::default());
@@ -215,7 +215,7 @@ fn delete_key_removes_every_selected_clip_in_one_undo() {
 #[test]
 fn split_cuts_the_selected_clip_under_the_playhead_even_when_it_is_not_the_first() {
     let mut app = SilentE2eApp::new();
-    let selection = range_select_first_three_kick_clips(&mut app);
+    let selection = multi_select_first_three_kick_clips(&mut app);
     let before = clip_ids(&app);
     let second = selection.selected[1];
     let (start, end) = app
@@ -297,4 +297,131 @@ fn clicking_one_clip_ends_the_multi_selection() {
     app.click_widget(arranger::ID_DUP);
 
     assert_eq!(clip_ids(&app).len(), before.len() + 1);
+}
+
+#[test]
+fn partial_range_keeps_both_outside_edges_and_copies_only_the_inside() {
+    for kind in [ClipKindVm::Audio, ClipKindVm::Midi] {
+        for operation in [
+            V2Action::SplitSelectedClip,
+            V2Action::DeleteSelectedClip,
+            V2Action::DuplicateSelectedClip,
+        ] {
+            let mut app = SilentE2eApp::new();
+            let clip = app
+                .vm()
+                .clips
+                .iter()
+                .find(|c| c.kind == kind && c.length_ticks >= 24.0)
+                .unwrap();
+            let (id, track, begin, end) = (
+                clip.id,
+                clip.track_id,
+                clip.start_tick.round() as i64,
+                (clip.start_tick + clip.length_ticks).round() as i64,
+            );
+            let (lo, hi) = (begin + (end - begin) / 4, begin + (end - begin) / 2);
+            let original = app.studio().project().snapshot();
+            let before = clip_ids(&app);
+            let edits = app.studio().edits();
+            app.workbench_mut().arranger_range = Some((track, hi as f64, lo as f64));
+            app.dispatch(std::slice::from_ref(&operation));
+            app.tick();
+            let mut pieces: Vec<_> = app
+                .vm()
+                .clips
+                .iter()
+                .filter(|c| c.id == id || !before.contains(&c.id))
+                .map(|c| {
+                    (
+                        c.start_tick.round() as i64,
+                        (c.start_tick + c.length_ticks).round() as i64,
+                    )
+                })
+                .collect();
+            pieces.sort();
+            let expected = match operation {
+                V2Action::SplitSelectedClip => vec![(begin, lo), (lo, hi), (hi, end)],
+                V2Action::DeleteSelectedClip => vec![(begin, lo), (hi, end)],
+                _ => vec![(begin, end), (hi, hi + hi - lo)],
+            };
+            assert_eq!(pieces, expected, "{kind:?} {operation:?}");
+            assert_eq!(app.studio().edits(), edits + 1);
+            let edited = app.studio().project().snapshot();
+            app.dispatch(&[V2Action::Undo]);
+            let restored = app.studio().project();
+            assert_eq!(restored.clips(), original.clips());
+            assert_eq!(restored.note_clips(), original.note_clips());
+            app.dispatch(&[V2Action::Redo]);
+            assert_eq!(app.studio().project().clips(), edited.clips());
+            assert_eq!(app.studio().project().note_clips(), edited.note_clips());
+        }
+    }
+}
+
+#[test]
+fn dragged_range_delete_keeps_the_ends_outside_two_different_clips() {
+    let mut app = SilentE2eApp::new();
+    let clips = kick_clips_in_time_order(&app);
+    let track = app
+        .vm()
+        .clips
+        .iter()
+        .find(|c| c.id == clips[0].0)
+        .unwrap()
+        .track_id;
+    app.click_widget(arranger::ID_TOOL_RANGE);
+    app.workbench_mut().vm.arr_snap_enabled = false;
+    let layout = arranger::layout_arranger(app.shell_regions().center, app.vm());
+    let y = layout
+        .rows
+        .iter()
+        .find(|row| row.track_id == track && !row.is_auto_lane)
+        .unwrap()
+        .lane
+        .center()
+        .y;
+    let at = |index: usize| {
+        Point::new(
+            layout
+                .viewport
+                .tick_to_x((clips[index].1 + clips[index].2) * 0.5),
+            y,
+        )
+    };
+    app.drag_from_to(at(0), at(2), Modifiers::default());
+    let (_, lo, hi) = app.workbench().arranger_range.unwrap();
+    assert!(clips[0].1 < lo && lo < clips[0].2 && clips[2].1 < hi && hi < clips[2].2);
+    let before = app.studio().project().snapshot();
+    app.click_widget(arranger::ID_DEL_CLIP);
+    let after = kick_extents(&app, track);
+    assert_eq!(
+        after,
+        vec![
+            (clips[0].1 as i64, lo.round() as i64),
+            (hi.round() as i64, clips[2].2 as i64),
+            (clips[3].1 as i64, clips[3].2 as i64)
+        ]
+    );
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().project().clips(), before.clips());
+    app.dispatch(&[V2Action::Redo]);
+    assert_eq!(kick_extents(&app, track), after);
+}
+
+fn kick_extents(app: &SilentE2eApp, track: u64) -> Vec<(i64, i64)> {
+    let mut spans: Vec<_> = app
+        .vm()
+        .clips
+        .iter()
+        .filter(|c| c.track_id == track)
+        .map(|c| {
+            (
+                c.start_tick.round() as i64,
+                (c.start_tick + c.length_ticks).round() as i64,
+            )
+        })
+        .collect();
+    spans.sort();
+    spans
 }

@@ -1,0 +1,158 @@
+use purloom_core::{ClipId, Command, History, Project, Tick, TrackId};
+
+use super::edits::{split_commands, warped_clip_end};
+use super::{Applied, Editor};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RangeEdit {
+    Split,
+    Delete,
+    Duplicate,
+}
+
+struct RangePlan {
+    preview: Project,
+    commands: Vec<Command>,
+    selected: Vec<ClipId>,
+}
+
+impl RangePlan {
+    fn push(&mut self, command: Command) -> Result<(), String> {
+        self.preview
+            .apply(command.clone())
+            .map_err(|e| e.to_string())?;
+        self.commands.push(command);
+        Ok(())
+    }
+
+    fn create(&mut self, command: Command) -> Result<ClipId, String> {
+        let first = ClipId(self.preview.next_id());
+        self.push(command)?;
+        self.preview
+            .clips()
+            .range(first..)
+            .next()
+            .map(|(&id, _)| id)
+            .or_else(|| {
+                self.preview
+                    .note_clips()
+                    .range(first..)
+                    .next()
+                    .map(|(&id, _)| id)
+            })
+            .ok_or_else(|| "未生成区间片段".to_owned())
+    }
+
+    fn split(&mut self, id: ClipId, at: Tick) -> Result<ClipId, String> {
+        let command = if let Some(clip) = self.preview.clips().get(&id) {
+            Command::Batch(
+                split_commands(&self.preview, clip, at).ok_or("区间边界无法映射到有效的音频帧")?,
+            )
+        } else {
+            Command::SplitNoteClip { id, at }
+        };
+        self.create(command)
+    }
+
+    fn remove(&mut self, id: ClipId) -> Result<(), String> {
+        self.push(if self.preview.clips().contains_key(&id) {
+            Command::RemoveClip { id }
+        } else {
+            Command::RemoveNoteClip { id }
+        })
+    }
+
+    fn edit(
+        &mut self,
+        mut id: ClipId,
+        track: TrackId,
+        lo: Tick,
+        hi: Tick,
+        edit: RangeEdit,
+    ) -> Result<(), String> {
+        let audio = self.preview.clips().get(&id);
+        let (start, end) = if let Some(c) = audio {
+            (
+                c.start,
+                warped_clip_end(&self.preview, c).ok_or("无法确定音频长度")?,
+            )
+        } else {
+            let c = self.preview.note_clip(id).ok_or("片段已不存在")?;
+            (c.start, Tick(c.start.0 + c.length.0))
+        };
+        if start >= hi || end <= lo {
+            return Ok(());
+        }
+        let copy = edit == RangeEdit::Duplicate;
+        if copy {
+            id = self.create(if audio.is_some() {
+                Command::DuplicateAudioClip { id, track, start }
+            } else {
+                Command::DuplicateNoteClip { id, track, start }
+            })?;
+        }
+        if end > hi {
+            let right = self.split(id, hi)?;
+            if copy {
+                self.remove(right)?;
+            }
+        }
+        if start < lo {
+            let left = id;
+            id = self.split(left, lo)?;
+            if copy {
+                self.remove(left)?;
+            }
+        }
+        if edit == RangeEdit::Delete {
+            return self.remove(id);
+        }
+        if copy {
+            let start = Tick(start.max(lo).0 + (hi.0 - lo.0));
+            self.push(if self.preview.clips().contains_key(&id) {
+                Command::MoveClip { id, track, start }
+            } else {
+                Command::MoveNoteClipTo { id, track, start }
+            })?;
+        }
+        self.selected.push(id);
+        Ok(())
+    }
+}
+
+impl Editor {
+    pub(crate) fn edit_range(
+        &mut self,
+        project: &mut Project,
+        history: &mut History,
+        track: TrackId,
+        lo: Tick,
+        hi: Tick,
+        edit: RangeEdit,
+    ) -> Applied {
+        if lo.0 < 0 || hi <= lo || hi.0 > purloom_core::MAX_TIME {
+            return Applied::failed(&"所选区间超出工程时间范围");
+        }
+        let mut plan = RangePlan {
+            preview: project.snapshot(),
+            commands: Vec::new(),
+            selected: Vec::new(),
+        };
+        for &id in self
+            .selection
+            .clips
+            .iter()
+            .chain(&self.selection.note_clips)
+        {
+            if let Err(error) = plan.edit(id, track, lo, hi, edit) {
+                return Applied::failed(&error);
+            }
+        }
+        let applied = self.run(project, history, plan.commands);
+        if applied.changed {
+            self.selection.clear();
+            self.select_clips_preserving_play_start(project, &plan.selected);
+        }
+        applied
+    }
+}
