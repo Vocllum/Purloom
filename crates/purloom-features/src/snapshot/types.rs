@@ -286,6 +286,12 @@ pub struct ClipVm {
 }
 
 impl ClipVm {
+    pub(crate) fn overlaps(&self, track: u64, a: f64, b: f64) -> bool {
+        self.track_id == track
+            && self.start_tick < a.max(b)
+            && self.start_tick + self.length_ticks > a.min(b)
+    }
+
     pub fn color(&self, theme: ThemeId) -> Color {
         self.custom_color.unwrap_or_else(|| self.hue.color(theme))
     }

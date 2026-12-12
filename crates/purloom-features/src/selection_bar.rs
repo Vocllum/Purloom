@@ -168,67 +168,68 @@ pub fn layout_selection_bar_measured(
         return None;
     }
 
-    let sel_ids = vm.effective_selected_clip_ids();
-    let (badge, mut specs): (&'static str, Vec<(WidgetId, &'static str, Icon)>) =
-        if range_selection.is_some_and(|(_, a, b)| (b - a).abs() > 1.0) {
-            (
-                "区间",
-                vec![
-                    (ID_SELBAR_LOOP_RANGE, "循环", Icon::Loop),
-                    (ID_SPLIT, "分割", Icon::Split),
-                    (ID_CONSOLIDATE, "合并", Icon::Consolidate),
-                    (ID_DUP, "复制", Icon::Duplicate),
-                    (ID_QUANTIZE, "量化", Icon::Quantize),
-                    (ID_BOUNCE, "并轨", Icon::Bounce),
-                    (ID_DEL_CLIP, "删除", Icon::Close),
-                ],
-            )
-        } else if !sel_ids.is_empty() {
-            let first_clip = vm.clips.iter().find(|c| sel_ids.contains(&c.id));
-            let is_multi = sel_ids.len() > 1;
-            let is_midi = first_clip.is_some_and(|c| c.kind == ClipKindVm::Midi);
-            if is_multi {
-                (
-                    "多选",
-                    vec![
-                        (ID_CONSOLIDATE, "合并", Icon::Consolidate),
-                        (ID_DUP, "复制", Icon::Duplicate),
-                        (ID_SPLIT, "分割", Icon::Split),
-                        (ID_QUANTIZE, "量化", Icon::Quantize),
-                        (ID_BOUNCE, "并轨", Icon::Bounce),
-                        (ID_DEL_CLIP, "删除", Icon::Close),
-                    ],
-                )
-            } else if is_midi {
-                (
-                    "MIDI",
-                    vec![
-                        (ID_SELBAR_OPEN_EDITOR, "编辑", Icon::TrackMidi),
-                        (ID_SPLIT, "分割", Icon::Split),
-                        (ID_DUP, "复制", Icon::Duplicate),
-                        (ID_QUANTIZE, "量化", Icon::Quantize),
-                        (ID_SELBAR_OCTAVE_UP, "+12", Icon::ChevronUp),
-                        (ID_BOUNCE, "并轨", Icon::Bounce),
-                        (ID_DEL_CLIP, "删除", Icon::Close),
-                    ],
-                )
-            } else {
-                (
-                    "音频",
-                    vec![
-                        (ID_SELBAR_OPEN_EDITOR, "采样", Icon::TrackAudio),
-                        (ID_SPLIT, "分割", Icon::Split),
-                        (ID_DUP, "复制", Icon::Duplicate),
-                        (ID_SELBAR_REVERSE, "反转", Icon::Reverse),
-                        (ID_SELBAR_NORMALIZE, "归一", Icon::Normalize),
-                        (ID_BOUNCE, "并轨", Icon::Bounce),
-                        (ID_DEL_CLIP, "删除", Icon::Close),
-                    ],
-                )
-            }
+    let range = range_selection.filter(|(_, a, b)| (b - a).abs() > 1.0);
+    let selected = vm.effective_selected_clip_ids();
+    let mut specs = Vec::new();
+    let badge;
+    let (audio, midi) = if range.is_some() || selected.len() > 1 {
+        if range.is_some() {
+            badge = "区间";
+            specs.push((ID_SELBAR_LOOP_RANGE, "循环", Icon::Loop));
+            specs.push((ID_SPLIT, "分割", Icon::Split));
         } else {
-            return None;
-        };
+            badge = "多选";
+        }
+        specs.push((ID_CONSOLIDATE, "合并", Icon::Consolidate));
+        specs.push((ID_DUP, "复制", Icon::Duplicate));
+        if range.is_none() {
+            specs.push((ID_SPLIT, "分割", Icon::Split));
+        }
+        specs.push((ID_QUANTIZE, "量化", Icon::Quantize));
+        let ids: std::collections::BTreeSet<_> = selected.into_iter().collect();
+        let (mut audio, mut midi) = (false, false);
+        for clip in &vm.clips {
+            let included = match range {
+                Some((track, a, b)) => clip.overlaps(track, a, b),
+                None => ids.contains(&clip.id),
+            };
+            if included {
+                match clip.kind {
+                    ClipKindVm::Audio => audio = true,
+                    ClipKindVm::Midi => midi = true,
+                }
+            }
+            if audio && midi {
+                break;
+            }
+        }
+        (audio, midi)
+    } else {
+        let midi = vm.selected_clip()?.kind == ClipKindVm::Midi;
+        badge = if midi { "MIDI" } else { "音频" };
+        specs.push(if midi {
+            (ID_SELBAR_OPEN_EDITOR, "编辑", Icon::TrackMidi)
+        } else {
+            (ID_SELBAR_OPEN_EDITOR, "采样", Icon::TrackAudio)
+        });
+        specs.push((ID_SPLIT, "分割", Icon::Split));
+        specs.push((ID_DUP, "复制", Icon::Duplicate));
+        if midi {
+            specs.push((ID_QUANTIZE, "量化", Icon::Quantize));
+        }
+        (!midi, midi)
+    };
+    if audio {
+        specs.extend([
+            (ID_SELBAR_REVERSE, "反转", Icon::Reverse),
+            (ID_SELBAR_NORMALIZE, "归一", Icon::Normalize),
+        ]);
+    }
+    if midi {
+        specs.push((ID_SELBAR_OCTAVE_UP, "+12", Icon::ChevronUp));
+    }
+    specs.push((ID_BOUNCE, "并轨", Icon::Bounce));
+    specs.push((ID_DEL_CLIP, "删除", Icon::Close));
 
     if let Some(pins) = pinned_actions {
         specs.retain(|&(id, _, _)| {
@@ -259,8 +260,14 @@ pub fn layout_selection_bar_measured(
         return None;
     }
     let min_with_badge = PAD_X * 2.0 + BADGE_W + BADGE_GAP + MORE_BTN_W + GAP + CUSTOMIZE_W;
-    let show_badge = budget >= min_with_badge;
-    let budget = if show_badge { budget } else { min_no_badge };
+    let all_icons = PAD_X * 2.0 + CUSTOMIZE_W + specs.len() as f32 * (ICON_BTN_W + GAP);
+    let show_badge =
+        budget >= min_with_badge && !(all_icons..all_icons + BADGE_W + BADGE_GAP).contains(&budget);
+    let budget = if budget >= min_with_badge {
+        budget
+    } else {
+        min_no_badge
+    };
     let chrome_base =
         PAD_X * 2.0 + if show_badge { BADGE_W + BADGE_GAP } else { 0.0 } + CUSTOMIZE_W;
 

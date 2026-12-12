@@ -668,6 +668,14 @@ fn build_snapshot_suite(record: &FrozenTrackRecord) -> Result<Suite, FreezeError
 
 // --- Offline render helpers ---
 
+struct BounceRequest {
+    track_id: TrackId,
+    start_tick: Tick,
+    end_tick: Tick,
+    target: BounceTarget,
+    selected: BTreeSet<ClipId>,
+}
+
 struct RenderedWav {
     rel_path: String,
     abs_path: PathBuf,
@@ -836,6 +844,31 @@ fn isolated_track_project(project: &Project, track_id: TrackId) -> Result<Projec
         .map_err(|err| FreezeError::Render(err.to_string()))?;
 
     Ok(isolated)
+}
+
+fn keep_selected_clips(
+    project: &mut Project,
+    selected: &BTreeSet<ClipId>,
+) -> Result<(), FreezeError> {
+    let removals: Vec<_> = project
+        .clips()
+        .keys()
+        .filter(|id| !selected.contains(id))
+        .map(|&id| Command::RemoveClip { id })
+        .chain(
+            project
+                .note_clips()
+                .keys()
+                .filter(|id| !selected.contains(id))
+                .map(|&id| Command::RemoveNoteClip { id }),
+        )
+        .collect();
+    for command in removals {
+        project
+            .apply(command)
+            .map_err(|err| FreezeError::Edit(err.to_string()))?;
+    }
+    Ok(())
 }
 
 fn mask_isolated_track_to_range(
@@ -1765,6 +1798,122 @@ impl Studio {
         target: BounceTarget,
         options: FreezeOptions,
     ) -> Result<BounceReport, FreezeError> {
+        let request = BounceRequest {
+            track_id,
+            start_tick,
+            end_tick,
+            target,
+            selected: BTreeSet::new(),
+        };
+        let mut reports = self.bounce_batch([request], options)?;
+        Ok(reports.remove(0))
+    }
+
+    pub(crate) fn bounce_selected_clips(
+        &mut self,
+        ids: &[ClipId],
+        range: Option<(Tick, Tick)>,
+    ) -> Result<Vec<BounceReport>, FreezeError> {
+        let mut tracks = BTreeMap::new();
+        for &id in ids {
+            let (track_id, start_tick, end_tick) = if let Some(clip) = self.project.audio_clip(id) {
+                (
+                    clip.track,
+                    clip.start,
+                    self.project
+                        .clip_end(id)
+                        .ok_or(FreezeError::EmptyTrack(clip.track))?,
+                )
+            } else if let Some(clip) = self.project.note_clip(id) {
+                (clip.track, clip.start, Tick(clip.start.0 + clip.length.0))
+            } else {
+                return Err(FreezeError::Edit("选中的片段已不存在".into()));
+            };
+            let request = tracks.entry(track_id).or_insert_with(|| BounceRequest {
+                track_id,
+                start_tick,
+                end_tick,
+                target: BounceTarget::NewAudioTrack { name: None },
+                selected: BTreeSet::new(),
+            });
+            request.selected.insert(id);
+            request.start_tick = request.start_tick.min(start_tick);
+            request.end_tick = request.end_tick.max(end_tick);
+        }
+        if let Some((lo, hi)) = range {
+            for r in tracks.values_mut() {
+                r.start_tick = lo;
+                r.end_tick = hi;
+            }
+        }
+        self.bounce_batch(tracks.into_values(), FreezeOptions::default())
+    }
+
+    fn bounce_batch(
+        &mut self,
+        requests: impl IntoIterator<Item = BounceRequest>,
+        options: FreezeOptions,
+    ) -> Result<Vec<BounceReport>, FreezeError> {
+        let mut sim = self.project.snapshot();
+        let mut reports = Vec::new();
+        let mut commands = Vec::new();
+        let mut waves: Vec<RenderedWav> = Vec::new();
+        let result = (|| {
+            for request in requests {
+                let (report, edits, wav) = self.prepare_bounce(request, options, &mut sim)?;
+                reports.push(report);
+                commands.extend(edits);
+                waves.push(wav);
+            }
+            if commands.is_empty() {
+                return Err(FreezeError::Edit("请先选择要并轨的片段".into()));
+            }
+            let applied = self.commit(Command::Batch(commands));
+            if !applied.changed {
+                return Err(FreezeError::Edit(
+                    applied
+                        .message
+                        .unwrap_or_else(|| "工程无法提交并轨结果".into()),
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            for wav in waves {
+                let _ = fs::remove_file(wav.abs_path);
+            }
+            return Err(err);
+        }
+        self.adopt(
+            waves
+                .into_iter()
+                .map(|wav| ImportedWav {
+                    rel_path: wav.rel_path,
+                    content_hash: wav.content_hash,
+                    channels: STEREO_CHANNELS,
+                    sample_rate: wav.sample_rate,
+                    frames: wav.frames,
+                    pyramid: wav.pyramid,
+                    existing: None,
+                })
+                .collect(),
+        );
+        Ok(reports)
+    }
+
+    fn prepare_bounce(
+        &self,
+        request: BounceRequest,
+        options: FreezeOptions,
+        sim: &mut Project,
+    ) -> Result<(BounceReport, Vec<Command>, RenderedWav), FreezeError> {
+        let BounceRequest {
+            track_id,
+            start_tick,
+            end_tick,
+            target,
+            selected,
+        } = request;
         if !self.is_open() {
             return Err(FreezeError::NoProject);
         }
@@ -1814,6 +1963,9 @@ impl Studio {
         }
 
         let mut isolated = isolated_track_project(&self.project, track_id)?;
+        if !selected.is_empty() {
+            keep_selected_clips(&mut isolated, &selected)?;
+        }
         let has_audible =
             mask_isolated_track_to_range(&mut isolated, track_id, start_tick, end_tick)?;
         if !has_audible {
@@ -1843,7 +1995,6 @@ impl Studio {
             options.asset_budget_bytes,
         )?;
 
-        let mut sim = self.project.snapshot();
         let mut commands = Vec::new();
         let (target_track_id, asset_id, clip_id, replaced_clips) = match target {
             BounceTarget::NewAudioTrack { .. } => {
@@ -1924,7 +2075,7 @@ impl Studio {
                     track_id,
                     start_tick,
                     end_tick,
-                    &mut sim,
+                    sim,
                 ) {
                     Ok(res) => res,
                     Err(err) => {
@@ -1938,30 +2089,12 @@ impl Studio {
             }
         };
 
-        let applied = self.commit(Command::Batch(commands));
-        if !applied.changed {
-            let _ = fs::remove_file(&rendered.abs_path);
-            return Err(FreezeError::Edit(applied.message.unwrap_or_else(|| {
-                "project rejected bounce-in-place batch".to_owned()
-            })));
-        }
-
-        self.adopt(vec![ImportedWav {
-            rel_path: rendered.rel_path.clone(),
-            content_hash: rendered.content_hash,
-            channels: STEREO_CHANNELS,
-            sample_rate: rendered.sample_rate,
-            frames: rendered.frames,
-            pyramid: rendered.pyramid,
-            existing: None,
-        }]);
-
-        Ok(BounceReport {
+        let report = BounceReport {
             source_track_id: track_id,
             target_track_id,
             asset_id,
             clip_id,
-            rel_path: rendered.rel_path,
+            rel_path: rendered.rel_path.clone(),
             start_tick,
             end_tick,
             tail_ticks,
@@ -1969,7 +2102,8 @@ impl Studio {
             frames: rendered.frames,
             peak: rendered.peak,
             replaced_clips,
-        })
+        };
+        Ok((report, commands, rendered))
     }
 
     pub fn consolidate_clips(&mut self, clips: &[ClipId], asset_dir: Option<&Path>) -> Applied {
@@ -2138,23 +2272,8 @@ impl Studio {
             Err(err) => return Applied::failed(&err),
         };
         let selected_set: BTreeSet<ClipId> = unique_ids.iter().copied().collect();
-        let drop_audio: Vec<ClipId> = isolated
-            .clips()
-            .keys()
-            .copied()
-            .filter(|id| !selected_set.contains(id))
-            .collect();
-        for id in drop_audio {
-            let _ = isolated.apply(Command::RemoveClip { id });
-        }
-        let drop_notes: Vec<ClipId> = isolated
-            .note_clips()
-            .keys()
-            .copied()
-            .filter(|id| !selected_set.contains(id))
-            .collect();
-        for id in drop_notes {
-            let _ = isolated.apply(Command::RemoveNoteClip { id });
+        if let Err(err) = keep_selected_clips(&mut isolated, &selected_set) {
+            return Applied::failed(&err);
         }
         if let Err(err) =
             mask_isolated_track_to_range(&mut isolated, track_id, start_tick, end_tick)

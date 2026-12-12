@@ -90,7 +90,7 @@ fn expected_hint(
             "反转音频片段",
             String::new(),
             if selected >= 2 {
-                "单击 切换当前片段的倒放，再单击一次恢复正向"
+                "单击 切换所选音频片段的倒放"
             } else {
                 "单击 切换倒放，再单击一次恢复正向"
             },
@@ -100,7 +100,7 @@ fn expected_hint(
             "归一化音频片段",
             "峰值 -0.3 dBFS".to_owned(),
             if selected >= 2 {
-                "单击 调整当前片段的增益，不改动原文件"
+                "单击 分别调整所选音频片段的增益"
             } else {
                 "单击 调整片段增益，不改动原文件"
             },
@@ -110,7 +110,7 @@ fn expected_hint(
             "升高八度",
             "+12 st".to_owned(),
             if selected >= 2 {
-                "单击 转调当前片段的所选音符，没选音符时转调整个片段"
+                "单击 将所选 MIDI 片段升高八度"
             } else {
                 "单击 转调所选音符，没选音符时转调整个片段"
             },
@@ -135,7 +135,7 @@ fn expected_hint(
         };
         ("量化", value, "单击 按吸附网格量化全部选中的片段")
     } else if id == arranger::ID_BOUNCE {
-        ("并轨", String::new(), "单击 把当前片段并轨到新的音频轨")
+        ("并轨", String::new(), "单击 按源轨将所选内容并轨到新音频轨")
     } else if id == arranger::ID_DEL_CLIP {
         ("删除", count, "单击 / Delete 键 删除全部选中的片段")
     } else {
@@ -162,7 +162,27 @@ fn hovering_a_selection_bar_key_shows_what_it_does() {
                 continue;
             };
             let seg = parse_hint_line(&raw);
-            let (control, value, modifiers) = expected_hint(button.id, kind, selected);
+            let (control, value, mut modifiers) = if button.id == selection_bar::ID_SELBAR_MORE {
+                assert!(!bar.folded.is_empty());
+                (
+                    "更多操作",
+                    format!("{} 项", bar.folded.len()),
+                    "单击 展开被收起的操作",
+                )
+            } else {
+                expected_hint(button.id, kind, selected)
+            };
+            if matches!(scene, Scene::ThreeClipRange) {
+                if button.id == arranger::ID_SPLIT {
+                    modifiers = "单击 沿区间两端分割片段";
+                }
+                if button.id == arranger::ID_DUP {
+                    modifiers = "单击 复制区间内的内容和空白";
+                }
+                if button.id == arranger::ID_DEL_CLIP {
+                    modifiers = "单击 / Delete 键 只删除区间内的内容";
+                }
+            }
             let got = [
                 seg.target_path.as_str(),
                 seg.control_name.as_str(),

@@ -1031,123 +1031,52 @@ impl V2Controller {
                     self.record_applied_message(applied.message);
                 }
             }
-            V2Action::ReverseAudioClip(clip_id) => {
-                self.finish_active_gesture();
-                if !self.studio.is_open() {
-                    return;
-                }
-                let raw_id = if *clip_id != 0 {
-                    *clip_id
-                } else {
-                    self.workbench.vm.selected_clip_id
-                };
-                let cid = ClipId(raw_id);
-                if !self.studio.project().clips().contains_key(&cid) {
-                    return;
-                }
-                let mut mix = self.studio.clip_mix_props(cid);
-                mix.reverse = !mix.reverse;
-                let applied = self.studio.commit(CoreCommand::SetClipMixProps {
-                    clip: cid,
-                    props: (!mix.is_default()).then_some(mix),
-                });
-                if applied.changed {
-                    v2_sync::reproject_and_enrich(
-                        &self.studio,
-                        &mut self.workbench.vm,
-                        &mut self.sync,
-                    );
-                    self.record_notice(if mix.reverse {
-                        "音频片段已倒放"
-                    } else {
-                        "已恢复正向播放"
-                    });
-                }
-                self.record_applied_message(applied.message);
-            }
+            V2Action::ReverseAudioClip(clip_id) => self.edit_audio_selection(*clip_id, None),
             V2Action::NormalizeAudioClip { clip_id, target_db } => {
-                self.finish_active_gesture();
-                if !self.studio.is_open() || !target_db.is_finite() {
-                    return;
-                }
-                let raw_id = if *clip_id != 0 {
-                    *clip_id
-                } else {
-                    self.workbench.vm.selected_clip_id
-                };
-                let cid = ClipId(raw_id);
-                let Some(clip) = self.studio.project().clips().get(&cid).copied() else {
-                    return;
-                };
-                let mut peak = 0.0_f32;
-                for (lo, hi) in self.studio.clip_peaks(cid, 4096) {
-                    peak = peak.max(lo.abs()).max(hi.abs());
-                }
-                if peak <= 1e-5 {
-                    if let (Some(folder), Some(asset)) = (
-                        self.studio.folder(),
-                        self.studio.project().assets().get(&clip.asset),
-                    ) {
-                        let path = folder.join(&asset.rel_path);
-                        if let Ok(file) = std::fs::File::open(&path) {
-                            if let Ok(mut reader) =
-                                purloom_audio_io::WavReader::new(std::io::BufReader::new(file))
-                            {
-                                let ch = usize::from(reader.spec().channels).max(1);
-                                let start_f = clip.source_offset.max(0) as usize;
-                                let end_f =
-                                    start_f.saturating_add(clip.source_frames.max(0) as usize);
-                                let mut buf = vec![0.0_f32; 4096 * ch];
-                                let mut frame_idx = 0usize;
-                                while let Ok(n) = reader.read_frames(&mut buf) {
-                                    if n == 0 {
-                                        break;
-                                    }
-                                    let chunk_end = frame_idx.saturating_add(n);
-                                    if chunk_end > start_f && frame_idx < end_f {
-                                        let lo_f = start_f.saturating_sub(frame_idx);
-                                        let hi_f = end_f.min(chunk_end).saturating_sub(frame_idx);
-                                        for &s in &buf[lo_f * ch..hi_f * ch] {
-                                            peak = peak.max(s.abs());
-                                        }
-                                    }
-                                    frame_idx = chunk_end;
-                                    if frame_idx >= end_f {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if peak <= 1e-5 {
-                    self.record_notice("音频片段无有效峰值，跳过标准化");
-                    return;
-                }
-                let peak_db = 20.0 * peak.log10();
-                let next_gain = (target_db - peak_db).clamp(CLIP_GAIN_MIN_DB, CLIP_GAIN_MAX_DB);
-                let mut mix = self.studio.clip_mix_props(cid);
-                mix.gain_db = next_gain;
-                let applied = self.studio.commit(CoreCommand::SetClipMixProps {
-                    clip: cid,
-                    props: (!mix.is_default()).then_some(mix),
-                });
-                if applied.changed {
-                    v2_sync::reproject_and_enrich(
-                        &self.studio,
-                        &mut self.workbench.vm,
-                        &mut self.sync,
-                    );
-                    self.record_notice(format!(
-                        "已标准化至 {target_db:.1} dBFS ({next_gain:+.1} dB)"
-                    ));
-                }
-                self.record_applied_message(applied.message);
+                self.edit_audio_selection(*clip_id, Some(*target_db))
             }
             V2Action::TransposeSelectedNotes { clip_id, semitones } => {
                 let st = (*semitones).clamp(-127, 127) as i8;
-                let _ = self
-                    .apply_midi_transform(*clip_id, MidiTransformOp::Transpose { semitones: st });
+                let ids = self.clip_edit_targets(*clip_id);
+                if ids.len() == 1 {
+                    self.apply_midi_transform(
+                        ids[0].0,
+                        MidiTransformOp::Transpose { semitones: st },
+                    );
+                } else {
+                    self.finish_active_gesture();
+                    let mut commands = Vec::new();
+                    for clip in ids {
+                        let Some(nc) = self.studio.project().note_clip(clip) else {
+                            continue;
+                        };
+                        let notes: Vec<_> = nc
+                            .notes()
+                            .iter()
+                            .copied()
+                            .filter_map(|mut note| {
+                                let key = (i16::from(note.key) + i16::from(st))
+                                    .clamp(0, i16::from(MAX_NOTE_KEY))
+                                    as u8;
+                                if key == note.key {
+                                    return None;
+                                }
+                                note.key = key;
+                                Some(note)
+                            })
+                            .collect();
+                        if !notes.is_empty() {
+                            commands.push(CoreCommand::EditNotes { clip, notes });
+                        }
+                    }
+                    if !commands.is_empty() {
+                        let applied = self.studio.commit(CoreCommand::Batch(commands));
+                        if applied.changed {
+                            self.refresh_selected_clip_chords();
+                        }
+                        self.record_applied_message(applied.message);
+                    }
+                }
             }
             V2Action::LegatoNotes { clip_id } => {
                 let _ =
@@ -1506,6 +1435,31 @@ impl V2Controller {
         if !self.studio.is_open() {
             self.record_error("no project is open");
             return false;
+        }
+        if !replace_on_track && self.workbench.vm.view_mode == purloom_features::ViewMode::Arrange {
+            let ids = self.clip_edit_targets(0);
+            let range = self
+                .workbench
+                .arranger_range
+                .filter(|(_, a, b)| (a - b).abs() > 1.0)
+                .map(|(_, a, b)| (Tick(a.min(b).round() as i64), Tick(a.max(b).round() as i64)));
+            if !ids.is_empty() || range.is_some() {
+                let reports = match self.studio.bounce_selected_clips(&ids, range) {
+                    Ok(reports) => reports,
+                    Err(err) => {
+                        self.record_error(err.to_string());
+                        return false;
+                    }
+                };
+                let clips: Vec<_> = reports.iter().map(|r| r.clip_id).collect();
+                self.studio.select_v2_clips(&clips);
+                self.sync_clip_selection();
+                self.workbench.vm.selected_track_id = reports[0].target_track_id.0;
+                self.workbench.arranger_range = None;
+                self.workbench.delete_key_removes_track = false;
+                self.record_notice(format!("已并轨到 {} 条新音频轨", reports.len()));
+                return true;
+            }
         }
         let cid = ClipId(self.workbench.vm.selected_clip_id);
         let (tid, start, end) = if let Some(&ac) = self.studio.project().clips().get(&cid) {
@@ -1944,6 +1898,96 @@ impl V2Controller {
                 .device_param_value(addr)
                 .map_or(0.5, |v| v as f32),
         }
+    }
+
+    fn clip_edit_targets(&self, id: u64) -> Vec<ClipId> {
+        let vm = &self.workbench.vm;
+        if vm.view_mode == purloom_features::ViewMode::Arrange
+            && (id == 0 || id == vm.selected_clip_id)
+        {
+            return self
+                .workbench
+                .arranger_range_clip_ids()
+                .unwrap_or_else(|| vm.effective_selected_clip_ids())
+                .into_iter()
+                .map(ClipId)
+                .collect();
+        }
+        vec![ClipId(if id == 0 { vm.selected_clip_id } else { id })]
+    }
+
+    fn edit_audio_selection(&mut self, id: u64, target_db: Option<f32>) {
+        self.finish_active_gesture();
+        if !self.studio.is_open() || target_db.is_some_and(|db| !db.is_finite()) {
+            return;
+        }
+        let mut commands = Vec::new();
+        let mut skipped = 0;
+        for clip in self.clip_edit_targets(id) {
+            if !self.studio.project().clips().contains_key(&clip) {
+                continue;
+            }
+            let mut mix = self.studio.clip_mix_props(clip);
+            if let Some(db) = target_db {
+                let Some(peak) = self.source_peak(clip).filter(|&p| p > 1e-5) else {
+                    skipped += 1;
+                    continue;
+                };
+                mix.gain_db = (db - 20.0 * peak.log10()).clamp(CLIP_GAIN_MIN_DB, CLIP_GAIN_MAX_DB);
+            } else {
+                mix.reverse = !mix.reverse;
+            }
+            if mix != self.studio.clip_mix_props(clip) {
+                commands.push(CoreCommand::SetClipMixProps {
+                    clip,
+                    props: (!mix.is_default()).then_some(mix),
+                });
+            }
+        }
+        if !commands.is_empty() {
+            let applied = self.studio.commit(CoreCommand::Batch(commands));
+            if applied.changed {
+                v2_sync::reproject_and_enrich(&self.studio, &mut self.workbench.vm, &mut self.sync);
+            }
+            self.record_applied_message(applied.message);
+        }
+        if skipped > 0 {
+            self.record_notice(format!("已跳过 {skipped} 个无有效峰值的音频片段"));
+        }
+    }
+
+    fn source_peak(&self, id: ClipId) -> Option<f32> {
+        let peak = self
+            .studio
+            .clip_peaks(id, 4096)
+            .into_iter()
+            .fold(0.0_f32, |p, (lo, hi)| p.max(lo.abs()).max(hi.abs()));
+        if peak > 1e-5 {
+            return Some(peak);
+        }
+        let clip = self.studio.project().audio_clip(id)?;
+        let asset = self.studio.project().assets().get(&clip.asset)?;
+        let file = std::fs::File::open(self.studio.folder()?.join(&asset.rel_path)).ok()?;
+        let mut reader = purloom_audio_io::WavReader::new(std::io::BufReader::new(file)).ok()?;
+        let channels = usize::from(reader.spec().channels);
+        let start = clip.source_offset as usize;
+        let end = start.saturating_add(clip.source_frames as usize);
+        let mut buf = vec![0.0_f32; 4096 * channels];
+        let mut frame = 0;
+        let mut peak = 0.0_f32;
+        while frame < end {
+            let n = reader.read_frames(&mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            let lo = start.saturating_sub(frame).min(n);
+            let hi = (end - frame).min(n);
+            for sample in &buf[lo * channels..hi * channels] {
+                peak = peak.max(sample.abs());
+            }
+            frame += n;
+        }
+        Some(peak)
     }
 
     fn selected_or_track_clip_ids(&self) -> Vec<ClipId> {

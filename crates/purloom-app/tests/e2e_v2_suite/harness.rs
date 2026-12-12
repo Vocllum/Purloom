@@ -1179,21 +1179,25 @@ const BAR_MIDI_CLIP: [(&str, WidgetId); 8] = [
     ("删除", arranger::ID_DEL_CLIP),
     ("定制", selection_bar::ID_SELBAR_CUSTOMIZE),
 ];
-const BAR_MULTI_CLIP: [(&str, WidgetId); 7] = [
+const BAR_MULTI_CLIP: [(&str, WidgetId); 10] = [
     ("合并", arranger::ID_CONSOLIDATE),
     ("复制", arranger::ID_DUP),
     ("分割", arranger::ID_SPLIT),
     ("量化", arranger::ID_QUANTIZE),
+    ("反转", selection_bar::ID_SELBAR_REVERSE),
+    ("归一", selection_bar::ID_SELBAR_NORMALIZE),
+    ("+12", selection_bar::ID_SELBAR_OCTAVE_UP),
     ("并轨", arranger::ID_BOUNCE),
     ("删除", arranger::ID_DEL_CLIP),
     ("定制", selection_bar::ID_SELBAR_CUSTOMIZE),
 ];
-const BAR_RANGE: [(&str, WidgetId); 8] = [
+const BAR_RANGE: [(&str, WidgetId); 9] = [
     ("循环", selection_bar::ID_SELBAR_LOOP_RANGE),
-    ("切分", arranger::ID_SPLIT),
+    ("分割", arranger::ID_SPLIT),
     ("合并", arranger::ID_CONSOLIDATE),
     ("复制", arranger::ID_DUP),
     ("量化", arranger::ID_QUANTIZE),
+    ("+12", selection_bar::ID_SELBAR_OCTAVE_UP),
     ("并轨", arranger::ID_BOUNCE),
     ("删除", arranger::ID_DEL_CLIP),
     ("定制", selection_bar::ID_SELBAR_CUSTOMIZE),

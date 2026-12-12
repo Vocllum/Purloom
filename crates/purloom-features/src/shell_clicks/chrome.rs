@@ -512,6 +512,12 @@ impl V2Workbench {
                 }
             }
             "bounce" => actions.push(V2Action::BounceSelectionOrTrack),
+            "octave_up" if self.vm.selected_clip_id != 0 => {
+                actions.push(V2Action::TransposeSelectedNotes {
+                    clip_id: self.vm.selected_clip_id,
+                    semitones: 12,
+                })
+            }
             "reverse" => {
                 if self.vm.selected_clip_id != 0 {
                     actions.push(V2Action::ReverseAudioClip(self.vm.selected_clip_id));

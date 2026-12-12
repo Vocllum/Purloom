@@ -571,7 +571,7 @@ pub(crate) fn resolve_context_hint(
         return Some(selection_bar_hint(
             "并轨",
             "",
-            "单击 把当前片段并轨到新的音频轨",
+            "单击 按源轨将所选内容并轨到新音频轨",
         ));
     }
     if id == selection_bar::ID_SELBAR_OPEN_EDITOR {
@@ -607,7 +607,7 @@ pub(crate) fn resolve_context_hint(
             &for_the_current_clip(
                 vm,
                 "单击 切换倒放，再单击一次恢复正向",
-                "单击 切换当前片段的倒放，再单击一次恢复正向",
+                "单击 切换所选音频片段的倒放",
             ),
         ));
     }
@@ -618,7 +618,7 @@ pub(crate) fn resolve_context_hint(
             &for_the_current_clip(
                 vm,
                 "单击 调整片段增益，不改动原文件",
-                "单击 调整当前片段的增益，不改动原文件",
+                "单击 分别调整所选音频片段的增益",
             ),
         ));
     }
@@ -629,7 +629,7 @@ pub(crate) fn resolve_context_hint(
             &for_the_current_clip(
                 vm,
                 "单击 转调所选音符，没选音符时转调整个片段",
-                "单击 转调当前片段的所选音符，没选音符时转调整个片段",
+                "单击 将所选 MIDI 片段升高八度",
             ),
         ));
     }
@@ -1665,16 +1665,30 @@ impl V2Workbench {
                     .format_display(),
             );
         }
+        let mut action = id;
         if self.popover == crate::shell::ActivePopover::SelectionBarMore {
             for (idx, item) in self.selbar_folded_items.iter().enumerate() {
                 if id == crate::shell::ID_MENU_ITEM_BASE.child(idx as u64) {
-                    return resolve_context_hint(&self.vm, item.id, self.input.pointer, clip_rect)
-                        .map(|hint| hint.format_display());
+                    action = item.id;
+                    break;
                 }
             }
         }
-        resolve_context_hint(&self.vm, id, self.input.pointer, clip_rect)
-            .map(|hint| hint.format_display())
+        let mut hint = resolve_context_hint(&self.vm, action, self.input.pointer, clip_rect)?;
+        if self
+            .arranger_range
+            .is_some_and(|(_, a, b)| (b - a).abs() > 1.0)
+            && self.vm.view_mode == crate::ViewMode::Arrange
+        {
+            if action == arranger::ID_SPLIT {
+                hint.modifier_keys = "单击 沿区间两端分割片段".to_owned();
+            } else if action == arranger::ID_DUP {
+                hint.modifier_keys = "单击 复制区间内的内容和空白".to_owned();
+            } else if action == arranger::ID_DEL_CLIP {
+                hint.modifier_keys = "单击 / Delete 键 只删除区间内的内容".to_owned();
+            }
+        }
+        Some(hint.format_display())
     }
 }
 
@@ -1936,7 +1950,7 @@ mod tests {
                 "",
                 pick(
                     "单击 切换倒放，再单击一次恢复正向",
-                    "单击 切换当前片段的倒放，再单击一次恢复正向",
+                    "单击 切换所选音频片段的倒放",
                 ),
             ),
             (
@@ -1946,7 +1960,7 @@ mod tests {
                 "峰值 -0.3 dBFS",
                 pick(
                     "单击 调整片段增益，不改动原文件",
-                    "单击 调整当前片段的增益，不改动原文件",
+                    "单击 分别调整所选音频片段的增益",
                 ),
             ),
             (
@@ -1956,7 +1970,7 @@ mod tests {
                 "+12 st",
                 pick(
                     "单击 转调所选音符，没选音符时转调整个片段",
-                    "单击 转调当前片段的所选音符，没选音符时转调整个片段",
+                    "单击 将所选 MIDI 片段升高八度",
                 ),
             ),
             (
@@ -1999,7 +2013,7 @@ mod tests {
                 arranger::ID_BOUNCE,
                 "并轨",
                 "",
-                "单击 把当前片段并轨到新的音频轨",
+                "单击 按源轨将所选内容并轨到新音频轨",
             ),
             (
                 "删除",

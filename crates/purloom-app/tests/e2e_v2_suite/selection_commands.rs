@@ -971,3 +971,120 @@ fn moving_three_clips_previews_every_member_and_escape_commits_nothing() {
     assert_eq!(app.studio().edits(), edits);
     assert!(app.tick().frame.frame.overlay.drag_ghosts.is_empty());
 }
+
+fn mixed_selection(app: &mut SilentE2eApp) -> Vec<purloom_core::ClipId> {
+    let p = app.studio().project();
+    let mut ids: Vec<_> = p.clips().keys().take(2).copied().collect();
+    ids.extend(
+        p.note_clips()
+            .values()
+            .filter(|c| !c.notes().is_empty())
+            .take(2)
+            .map(|c| c.id),
+    );
+    assert_eq!(ids.len(), 4);
+    app.set_viewport(2400, 1200, 1.0);
+    let vm = &mut app.workbench_mut().vm;
+    vm.selected_clip_id = ids[2].0;
+    vm.selected_clip_ids = ids.iter().map(|c| c.0).collect();
+    vm.refresh_multi_select_summary();
+    app.tick();
+    ids
+}
+
+#[test]
+fn mixed_selection_bar_and_menu_process_only_matching_clips_in_one_undo() {
+    for menu in [true, false] {
+        for (key, button) in [
+            ("reverse", selection_bar::ID_SELBAR_REVERSE),
+            ("normalize", selection_bar::ID_SELBAR_NORMALIZE),
+            ("octave_up", selection_bar::ID_SELBAR_OCTAVE_UP),
+        ] {
+            let mut app = SilentE2eApp::new();
+            let ids = mixed_selection(&mut app);
+            let before = app.studio().project().snapshot();
+            let edits = app.studio().edits();
+            if menu {
+                click_arrange_actions_tile(&mut app, key);
+            } else {
+                app.click_widget(button);
+            }
+            assert_eq!(app.studio().edits(), edits + 1, "{key} menu={menu}");
+            for &id in before.clips().keys() {
+                let mut expected = before.clip_mix_props(id).copied().unwrap_or_default();
+                if ids.contains(&id) {
+                    match key {
+                        "reverse" => expected.reverse = !expected.reverse,
+                        "normalize" => {
+                            let peak = app
+                                .studio()
+                                .clip_peaks(id, 4096)
+                                .iter()
+                                .map(|(lo, hi)| lo.abs().max(hi.abs()))
+                                .fold(0.0f32, f32::max);
+                            assert!(peak > 0.0);
+                            expected.gain_db = -0.3 - 20.0 * peak.log10();
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(app.studio().clip_mix_props(id), expected, "{id:?} {key}");
+            }
+            for (&id, nc) in before.note_clips() {
+                let current = app.studio().project().note_clip(id).unwrap();
+                let mut notes = nc.notes().to_vec();
+                if key == "octave_up" && ids.contains(&id) {
+                    for note in &mut notes {
+                        note.key = note.key.saturating_add(12).min(127);
+                    }
+                }
+                assert_eq!(current.notes(), notes);
+            }
+            app.dispatch(&[V2Action::Undo]);
+            assert_eq!(app.studio().project().note_clips(), before.note_clips());
+            for &id in before.clips().keys() {
+                assert_eq!(
+                    app.studio().clip_mix_props(id),
+                    before.clip_mix_props(id).copied().unwrap_or_default()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_bounce_creates_one_audio_track_per_source_and_undoes_together() {
+    let mut app = SilentE2eApp::new();
+    let ids = mixed_selection(&mut app);
+    let before = app.studio().project().snapshot();
+    let mut sources = std::collections::BTreeSet::new();
+    for id in ids {
+        sources.insert(
+            before
+                .audio_clip(id)
+                .map(|c| c.track)
+                .or_else(|| before.note_clip(id).map(|c| c.track))
+                .unwrap(),
+        );
+    }
+    assert!(sources.len() > 1);
+    app.click_widget(arranger::ID_BOUNCE);
+    let p = app.studio().project();
+    assert_eq!(p.tracks().len(), before.tracks().len() + sources.len());
+    let copies = app.vm().effective_selected_clip_ids();
+    assert_eq!(copies.len(), sources.len());
+    for id in copies {
+        let ac = p.audio_clip(purloom_core::ClipId(id)).unwrap();
+        assert!(before.track(ac.track).is_none());
+        let path = app
+            .studio()
+            .folder()
+            .unwrap()
+            .join(&p.assets()[&ac.asset].rel_path);
+        assert!(std::fs::metadata(path).unwrap().len() > 44);
+    }
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().project().clips(), before.clips());
+    assert_eq!(app.studio().project().tracks(), before.tracks());
+    assert_eq!(app.studio().project().assets(), before.assets());
+}

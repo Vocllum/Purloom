@@ -95,23 +95,11 @@ impl V2Workbench {
         } else if id == crate::selection_bar::ID_SELBAR_CUSTOMIZE {
             self.toggle_actions_menu_zone(crate::actions_menu::ActionsMenuZone::Arrange);
         } else if id == crate::selection_bar::ID_SELBAR_REVERSE {
-            if self.vm.selected_clip_id != 0 {
-                actions.push(V2Action::ReverseAudioClip(self.vm.selected_clip_id));
-            }
+            self.execute_action_tile("reverse", actions);
         } else if id == crate::selection_bar::ID_SELBAR_NORMALIZE {
-            if self.vm.selected_clip_id != 0 {
-                actions.push(V2Action::NormalizeAudioClip {
-                    clip_id: self.vm.selected_clip_id,
-                    target_db: -0.3,
-                });
-            }
+            self.execute_action_tile("normalize", actions);
         } else if id == crate::selection_bar::ID_SELBAR_OCTAVE_UP {
-            if self.vm.selected_clip_id != 0 {
-                actions.push(V2Action::TransposeSelectedNotes {
-                    clip_id: self.vm.selected_clip_id,
-                    semitones: 12,
-                });
-            }
+            self.execute_action_tile("octave_up", actions);
         } else if id == arranger::ID_SNAP_TOGGLE {
             if self.input.mods.shift || button == PointerButton::Secondary {
                 let next = cycle_str(SNAP_DIVISIONS, &self.vm.snap_label);

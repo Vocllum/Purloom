@@ -2081,14 +2081,11 @@ impl V2Workbench {
         if self.vm.view_mode != ViewMode::Arrange || (a - b).abs() <= 1.0 {
             return None;
         }
-        let (lo, hi) = (a.min(b), a.max(b));
         Some(
             self.vm
                 .clips
                 .iter()
-                .filter(|c| {
-                    c.track_id == track && c.start_tick < hi && c.start_tick + c.length_ticks > lo
-                })
+                .filter(|c| c.overlaps(track, a, b))
                 .map(|c| c.id)
                 .collect(),
         )

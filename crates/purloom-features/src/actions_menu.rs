@@ -116,6 +116,12 @@ pub const ACTION_TILES: &[ActionTileDef] = &[
         icon: Icon::Bounce,
     },
     ActionTileDef {
+        id: "octave_up",
+        section: "EDIT",
+        label: "升八度 +12",
+        icon: Icon::ChevronUp,
+    },
+    ActionTileDef {
         id: "bounce",
         section: "EDIT",
         label: "并轨",
