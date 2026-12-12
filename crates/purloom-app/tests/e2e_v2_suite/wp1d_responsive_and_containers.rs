@@ -959,6 +959,59 @@ fn t31_every_pin_in_the_customize_menu_has_a_real_destination() {
 }
 
 #[test]
+fn unpinning_the_last_edit_action_keeps_only_the_requested_controls() {
+    for pins in [vec![], vec!["metronome".to_owned()]] {
+        let mut app = SilentE2eApp::new();
+        app.workbench_mut()
+            .workspace
+            .update(WorkspaceMsg::SetPinnedActions(pins));
+        select_audio_clip(&mut app);
+        let bar = current_selection_bar(&app).unwrap();
+        let ids: BTreeSet<_> = bar
+            .buttons
+            .iter()
+            .map(|b| b.id)
+            .chain(bar.folded.iter().map(|b| b.id))
+            .collect();
+        assert!(ids.contains(&selection_bar::ID_SELBAR_CUSTOMIZE));
+        for id in [
+            arranger::ID_DUP,
+            arranger::ID_SPLIT,
+            selection_bar::ID_SELBAR_REVERSE,
+            selection_bar::ID_SELBAR_NORMALIZE,
+        ] {
+            assert!(!ids.contains(&id), "unexpected pinned edit action {id:?}");
+        }
+    }
+}
+
+#[test]
+fn an_explicitly_empty_set_of_pins_survives_restart() {
+    use purloom_app::v2_app::V2SettingsRuntime;
+    let dir = crate::harness::TempDir::new("unpin-all");
+    let mut app = SilentE2eApp::new();
+    app.app_mut()
+        .controller_mut()
+        .set_settings_runtime(V2SettingsRuntime::in_directory(dir.path()));
+    let initial = app.workbench().workspace.pinned_actions.clone();
+    assert_eq!(
+        initial,
+        purloom_ui_core::workspace::default_pinned_actions()
+    );
+    for key in initial {
+        app.dispatch(&[V2Action::TogglePinnedAction(key)]);
+    }
+    assert!(app.workbench().workspace.pinned_actions.is_empty());
+    drop(app);
+    let mut reopened = SilentE2eApp::new();
+    reopened
+        .app_mut()
+        .controller_mut()
+        .set_settings_runtime(V2SettingsRuntime::in_directory(dir.path()));
+    assert!(reopened.workbench().workspace.pinned_actions.is_empty());
+}
+
+#[test]
 fn t30_rejected_pins_never_come_back_when_a_different_key_is_unpinned() {
     let mut app = SilentE2eApp::new();
     let toggle = |a: &mut SilentE2eApp, id: &str| {

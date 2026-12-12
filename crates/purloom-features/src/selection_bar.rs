@@ -231,23 +231,9 @@ pub fn layout_selection_bar_measured(
         };
 
     if let Some(pins) = pinned_actions {
-        let any_edit_pin = pins.iter().any(|p| {
-            matches!(
-                p.as_str(),
-                "split"
-                    | "duplicate"
-                    | "consolidate"
-                    | "quantize"
-                    | "reverse"
-                    | "normalize"
-                    | "bounce"
-            )
+        specs.retain(|&(id, _, _)| {
+            pin_key_for_button(id).is_none_or(|key| pins.iter().any(|p| p == key))
         });
-        if any_edit_pin {
-            specs.retain(|&(id, _, _)| {
-                pin_key_for_button(id).is_none_or(|key| pins.iter().any(|p| p == key))
-            });
-        }
     }
 
     let edge_gap = if arr.toolbar.width < TOOLBAR_COMPACT_W {

@@ -106,7 +106,7 @@ impl Default for V2SettingsProfile {
             reduce_transparency: false,
             clap_search_paths: Vec::new(),
             include_default_clap_paths: true,
-            pinned_actions: Vec::new(),
+            pinned_actions: purloom_ui_core::workspace::default_pinned_actions(),
         }
     }
 }
@@ -1279,11 +1279,9 @@ impl V2Controller {
         self.workbench
             .workspace
             .update(WorkspaceMsg::SetReduceTransparency(p.reduce_transparency));
-        if !p.pinned_actions.is_empty() {
-            self.workbench
-                .workspace
-                .update(WorkspaceMsg::SetPinnedActions(p.pinned_actions.clone()));
-        }
+        self.workbench
+            .workspace
+            .update(WorkspaceMsg::SetPinnedActions(p.pinned_actions.clone()));
         self.workbench.sync_settings_vm_from_workspace();
     }
 

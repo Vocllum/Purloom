@@ -325,10 +325,7 @@ impl V2App {
         };
         let scale = window.scale_factor().max(0.5) as f32;
         let now = Instant::now();
-        let dt = now
-            .duration_since(self.last_frame)
-            .as_secs_f32()
-            .clamp(0.001, 0.1);
+        let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
         let now_s = self.started.elapsed().as_secs_f64();
 

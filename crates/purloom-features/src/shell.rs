@@ -935,11 +935,9 @@ impl V2Workbench {
         } else {
             1.0
         };
-        let safe_dt = if dt.is_finite() && dt > 0.0 {
-            dt.min(0.1)
-        } else {
-            0.0
-        };
+        let elapsed = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        self.dock_wheel_latch = (self.dock_wheel_latch - elapsed).max(0.0);
+        let safe_dt = elapsed.min(0.1);
         let phys_w = phys_width.max(1);
         let phys_h = phys_height.max(1);
         let w = (phys_w as f32 / scale).max(320.0);
@@ -1381,7 +1379,6 @@ impl V2Workbench {
         }
         self.sync_peek_springs();
         let springs_active = self.springs.tick(safe_dt);
-        self.dock_wheel_latch = (self.dock_wheel_latch - safe_dt).max(0.0);
         let mut dock_scroll_moved = false;
         if let Some(offset) = self.springs.get(ANIM_DOCK_SCROLL) {
             if self.dock_spring_track == self.vm.selected_track_id {

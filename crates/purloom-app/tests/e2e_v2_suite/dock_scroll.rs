@@ -292,6 +292,26 @@ fn scrolling_does_not_adjust_a_knob_passing_under_the_pointer() {
 }
 
 #[test]
+fn the_first_wheel_event_after_an_idle_gap_adjusts_the_knob() {
+    let mut app = long_chain();
+    let (param_id, _) = knob_in_view(&app);
+    let before = param_value(&app, param_id);
+    let toward = wheel_that_moves(&app, param_id);
+    let header = header_point(&app);
+    app.wheel_at(header, 0.0, -NOTCH);
+    assert_eq!(scrolled_by(&dock(&app)), NOTCH_PX);
+    let wheel = InputEvent::Wheel {
+        pos: knob_rect(&app, param_id).center(),
+        delta: Point::new(0.0, toward),
+        mods: Modifiers::default(),
+    };
+    let (w, h, scale) = (app.width, app.height, app.scale);
+    app.app_mut().tick(w, h, scale, 0.4, &[wheel], 5.0);
+    assert_eq!(scrolled_by(&dock(&app)), NOTCH_PX);
+    assert_ne!(param_value(&app, param_id), before);
+}
+
+#[test]
 fn an_overflowing_dock_shows_a_draggable_scrollbar() {
     let mut app = long_chain();
     let layout = dock(&app);
