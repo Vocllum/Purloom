@@ -414,7 +414,7 @@ impl Project {
         })
     }
 
-    fn run_atomic_steps(
+    pub(crate) fn run_atomic_steps(
         &mut self,
         op: impl FnOnce(&mut Self, &mut Vec<Step>) -> Result<()>,
     ) -> Result<Vec<Step>> {

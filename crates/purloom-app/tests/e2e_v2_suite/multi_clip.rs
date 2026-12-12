@@ -425,3 +425,216 @@ fn kick_extents(app: &SilentE2eApp, track: u64) -> Vec<(i64, i64)> {
     spans.sort();
     spans
 }
+
+#[test]
+fn reverse_range_delete_and_duplicate_use_the_audible_end_of_the_source() {
+    for action in [
+        V2Action::DeleteSelectedClip,
+        V2Action::DuplicateSelectedClip,
+    ] {
+        let mut app = SilentE2eApp::new();
+        let (id, start, end) = kick_clips_in_time_order(&app)[0];
+        let cid = purloom_core::ClipId(id);
+        app.dispatch(&[V2Action::SelectClip(id), V2Action::ReverseAudioClip(id)]);
+        let before = app.studio().project().snapshot();
+        let original = before.clips()[&cid];
+        let mid = start + (end - start) * 0.25;
+        app.workbench_mut().arranger_range = Some((original.track.0, start, mid));
+        app.dispatch(std::slice::from_ref(&action));
+        let p = app.studio().project();
+        let edited = p
+            .clips()
+            .values()
+            .find(|c| {
+                c.id == cid && action == V2Action::DeleteSelectedClip
+                    || !before.clips().contains_key(&c.id)
+            })
+            .unwrap();
+        assert!(app.studio().clip_mix_props(edited.id).reverse);
+        if action == V2Action::DeleteSelectedClip {
+            assert_eq!(edited.source_offset, original.source_offset);
+            assert_eq!(edited.source_frames, original.source_frames * 3 / 4);
+        } else {
+            assert_eq!(
+                edited.source_offset,
+                original.source_offset + original.source_frames * 3 / 4
+            );
+            assert_eq!(edited.source_frames, original.source_frames / 4);
+            assert_eq!(p.clips()[&cid], original);
+        }
+        app.dispatch(&[V2Action::Undo]);
+        assert_eq!(app.studio().project().clips(), before.clips());
+    }
+}
+
+#[test]
+fn partial_midi_range_consolidates_only_the_middle_and_quantizes_only_inside() {
+    use purloom_core::{Command, NewNote, Tick};
+    for action in [
+        V2Action::ConsolidateSelectedClips,
+        V2Action::QuantizeSelection,
+        V2Action::TransposeSelectedNotes {
+            clip_id: 0,
+            semitones: 12,
+        },
+    ] {
+        let mut app = SilentE2eApp::new();
+        let nc = app
+            .studio()
+            .project()
+            .note_clips()
+            .values()
+            .find(|c| c.length.0 >= 1920)
+            .unwrap();
+        let (id, track, start, end) = (nc.id, nc.track, nc.start.0, nc.start.0 + nc.length.0);
+        let notes = [67, 513, 1503].map(|at| NewNote {
+            start: Tick(at),
+            length: Tick(45),
+            key: 64,
+            velocity: 90,
+        });
+        assert!(
+            app.studio_mut()
+                .commit(Command::SetNotes {
+                    clip: id,
+                    notes: notes.to_vec()
+                })
+                .changed
+        );
+        app.tick();
+        let before = app.studio().project().snapshot();
+        app.workbench_mut().vm.snap_label = "1/16".into();
+        app.workbench_mut().arranger_range =
+            Some((track.0, (start + 240) as f64, (start + 1200) as f64));
+        app.dispatch(std::slice::from_ref(&action));
+        let p = app.studio().project();
+        let mut spans = Vec::new();
+        let mut times = Vec::new();
+        let mut keys = Vec::new();
+        for clip in p
+            .track_note_clips(track)
+            .filter(|c| c.start.0 >= start && c.start.0 < end)
+        {
+            spans.push((clip.start.0 - start, clip.length.0));
+            for n in clip.notes() {
+                times.push(clip.start.0 + n.start.0 - start);
+                keys.push(n.key);
+            }
+        }
+        spans.sort();
+        times.sort();
+        if matches!(action, V2Action::TransposeSelectedNotes { .. }) {
+            assert_eq!(keys, [64, 76, 64]);
+            assert_eq!(times, [67, 513, 1503]);
+        } else if action == V2Action::QuantizeSelection {
+            assert_eq!(times, [67, 480, 1503]);
+        } else {
+            assert_eq!(times, [67, 513, 1503]);
+            assert_eq!(spans, [(0, 240), (240, 960), (1200, end - start - 1200)]);
+            let primary = app.vm().selected_clip().unwrap();
+            assert_eq!(primary.start_tick, (start + 240) as f64);
+        }
+        app.dispatch(&[V2Action::Undo]);
+        assert_eq!(app.studio().project().note_clips(), before.note_clips());
+    }
+}
+
+#[test]
+fn warped_copy_keeps_color_gain_and_relative_pin_times_through_undo_redo() {
+    use purloom_core::{
+        ClipId, ClipMixProps, ClipWarpSpec, Command, Tick, WarpPin, WarpStretchMode,
+    };
+    let mut app = SilentE2eApp::new();
+    let (id, start, end) = kick_clips_in_time_order(&app)[0];
+    let clip = ClipId(id);
+    let frames = app.studio().project().clips()[&clip].source_frames as u64;
+    let warp = ClipWarpSpec {
+        mode: WarpStretchMode::Beats,
+        pins: vec![
+            WarpPin {
+                song_tick: Tick(start as i64),
+                source_frame: 0,
+                locked: true,
+            },
+            WarpPin {
+                song_tick: Tick(end as i64),
+                source_frame: frames,
+                locked: true,
+            },
+        ],
+    };
+    let color = [1, 55, 219, 255];
+    assert!(
+        app.studio_mut()
+            .commit(Command::Batch(vec![
+                Command::SetClipWarpSpec {
+                    clip,
+                    warp: Some(warp.clone())
+                },
+                Command::SetClipColor {
+                    clip,
+                    color: Some(color)
+                },
+                Command::SetClipMixProps {
+                    clip,
+                    props: Some(ClipMixProps {
+                        gain_db: -4.0,
+                        reverse: true,
+                        ..Default::default()
+                    })
+                }
+            ]))
+            .changed
+    );
+    app.tick();
+    app.dispatch(&[V2Action::SelectClip(id), V2Action::DuplicateSelectedClip]);
+    let new_id = ClipId(app.vm().selected_clip_id);
+    assert_ne!(new_id, clip);
+    for redo in [false, true] {
+        if redo {
+            app.dispatch(&[V2Action::Undo]);
+            assert!(app.studio().project().audio_clip(new_id).is_none());
+            app.dispatch(&[V2Action::Redo]);
+        }
+        let p = app.studio().project();
+        assert_eq!(p.clip_color(new_id), Some(color));
+        assert_eq!(p.clip_mix_props(new_id), p.clip_mix_props(clip));
+        let copied = p.clip_warp_spec(new_id).unwrap();
+        assert_eq!(copied.pins.len(), 2);
+        assert_eq!(copied.pins[0].song_tick, p.clips()[&new_id].start);
+        assert_eq!(copied.pins[1].song_tick, p.clip_end(new_id).unwrap());
+        assert_eq!(p.clip_warp_spec(clip), Some(&warp));
+    }
+}
+
+#[test]
+fn processing_a_partial_audio_range_keeps_both_neighbors_unprocessed() {
+    for key in ["reverse", "normalize"] {
+        let mut app = SilentE2eApp::new();
+        let (id, start, end) = kick_clips_in_time_order(&app)[0];
+        let cid = purloom_core::ClipId(id);
+        app.dispatch(&[V2Action::SelectClip(id)]);
+        let before = app.studio().project().snapshot();
+        let track = before.clips()[&cid].track;
+        let lo = start + (end - start) * 0.25;
+        let hi = start + (end - start) * 0.75;
+        app.workbench_mut().arranger_range = Some((track.0, lo, hi));
+        click_arrange_actions_tile(&mut app, key);
+        let mut pieces: Vec<_> = app
+            .studio()
+            .project()
+            .clips_on_track(track)
+            .filter(|c| c.start.0 < end as i64)
+            .collect();
+        pieces.sort_by_key(|c| c.start);
+        assert_eq!(pieces.len(), 3, "{key}");
+        for (idx, clip) in pieces.iter().enumerate() {
+            let mix = app.studio().clip_mix_props(clip.id);
+            assert_eq!(mix.reverse, key == "reverse" && idx == 1);
+            assert_eq!(mix.gain_db != 0.0, key == "normalize" && idx == 1);
+        }
+        assert_eq!(app.vm().selected_clip_id, pieces[1].id.0);
+        app.dispatch(&[V2Action::Undo]);
+        assert_eq!(app.studio().project().clips(), before.clips());
+    }
+}

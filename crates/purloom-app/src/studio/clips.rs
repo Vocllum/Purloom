@@ -392,6 +392,16 @@ impl Studio {
         grid_ticks: i64,
         swing_pct: Option<u32>,
     ) -> Applied {
+        self.quantize_span(clips, grid_ticks, swing_pct, None)
+    }
+
+    pub(crate) fn quantize_span(
+        &mut self,
+        clips: &[ClipId],
+        grid_ticks: i64,
+        swing_pct: Option<u32>,
+        range: Option<(Tick, Tick)>,
+    ) -> Applied {
         if !self.is_open() {
             return refused();
         }
@@ -409,9 +419,23 @@ impl Studio {
                 let clip_max_start = note_clip.length.0.saturating_sub(1).max(0);
                 let mut edited = Vec::new();
                 for &note in note_clip.notes() {
-                    let target = swung_grid_target(note.start.0, grid_ticks, swing_ratio);
                     let max_start = clip_max_start.min(MAX_TIME.saturating_sub(note.length.0));
-                    let next_start = Tick(target.clamp(0, max_start));
+                    let next_start = if let Some((lo, hi)) = range {
+                        let origin = note_clip.start.0;
+                        let at = origin + note.start.0;
+                        if at < lo.0 || at + note.length.0 > hi.0 {
+                            continue;
+                        }
+                        let target = swung_grid_target(at, grid_ticks, swing_ratio);
+                        Tick(
+                            (target.clamp(lo.0, hi.0 - note.length.0) - origin).clamp(0, max_start),
+                        )
+                    } else {
+                        Tick(
+                            swung_grid_target(note.start.0, grid_ticks, swing_ratio)
+                                .clamp(0, max_start),
+                        )
+                    };
                     if next_start != note.start {
                         edited.push(Note {
                             start: next_start,
@@ -427,7 +451,17 @@ impl Studio {
                 }
             } else if let Some(&audio_clip) = self.project.audio_clip(clip_id) {
                 let target = swung_grid_target(audio_clip.start.0, grid_ticks, swing_ratio);
-                let next_start = Tick(target.clamp(0, MAX_TIME));
+                let next_start = if let Some((lo, hi)) = range {
+                    let Some(end) = self.project.clip_end(clip_id) else {
+                        continue;
+                    };
+                    if audio_clip.start < lo || end > hi {
+                        continue;
+                    }
+                    Tick(target.clamp(lo.0, hi.0 - (end.0 - audio_clip.start.0)))
+                } else {
+                    Tick(target.clamp(0, MAX_TIME))
+                };
                 if next_start != audio_clip.start {
                     commands.push(Command::MoveClip {
                         id: clip_id,

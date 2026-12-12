@@ -680,3 +680,34 @@ fn freeze_and_bounce_error_handling() {
         Err(FreezeError::AlreadyFrozen(inst_track))
     );
 }
+
+#[test]
+fn bounce_inside_a_sustained_note_matches_the_same_frames_of_the_full_take() {
+    let temp = TempDir::new("bounce-sustain");
+    let (mut studio, track, _, _, _) = build_instrument_studio(temp.0.clone());
+    let rate = studio.project().preferred_sample_rate();
+    let view = studio.project().tempo_map().at_rate(rate).unwrap();
+    let start = Tick(PPQ / 3);
+    let end = Tick(PPQ * 2 / 3);
+    let lo = view.frame_at(start) as usize;
+    let hi = view.frame_at(end) as usize;
+    let full = render_project_span(studio.project(), &temp.0, rate, 0, hi as u64);
+    let reference = &full[lo * 2..];
+    assert!(rms(reference) > 1e-3);
+    let report = studio
+        .bounce_range_in_place(
+            track,
+            start,
+            end,
+            BounceTarget::NewAudioTrack { name: None },
+            FreezeOptions::default().with_tail_seconds(0.0),
+        )
+        .unwrap();
+    let (_, _, _, wav) = read_wav_f32(&temp.0.join(report.rel_path));
+    assert_eq!(wav.len(), reference.len());
+    assert!(
+        max_abs_diff(&wav, reference) < 1e-5,
+        "sustain differs by {}",
+        max_abs_diff(&wav, reference)
+    );
+}

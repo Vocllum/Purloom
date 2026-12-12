@@ -23,7 +23,7 @@ use purloom_engine::{
 use serde::{Deserialize, Serialize};
 
 use super::{refused, Studio, NO_PROJECT};
-use crate::editor::Applied;
+use crate::editor::{Applied, RangeEdit, RangePlan};
 
 pub const FREEZE_SNAPSHOT_PANEL_NAME: &str = "purloom.track_freeze_snapshot";
 const FREEZE_SNAPSHOT_SCHEMA: u32 = 1;
@@ -888,107 +888,49 @@ fn mask_isolated_track_to_range(
             let _ = isolated.apply(Command::RemoveClip { id: clip.id });
             continue;
         }
-        let keep_start = clip.start.max(start_tick);
-        let keep_end = clip_end.min(end_tick);
-        if keep_start == clip.start && keep_end == clip_end {
-            has_audible = true;
-            continue;
-        }
-        if clip.stretch_length.is_some() {
+        if clip_end > end_tick {
+            let commands =
+                crate::editor::trim_warped_clip_commands(isolated, &clip, clip.start, end_tick)
+                    .ok_or_else(|| FreezeError::Render("无法裁剪并轨区间".into()))?;
             isolated
-                .apply(Command::CropStretchedClip {
-                    id: clip.id,
-                    start: keep_start,
-                    end: keep_end,
-                })
-                .map_err(|err| FreezeError::Render(err.to_string()))?;
-            has_audible = true;
-        } else if let Some(asset) = isolated.assets().get(&clip.asset) {
-            let view = isolated
-                .tempo_map()
-                .at_rate(asset.sample_rate)
-                .map_err(|err| FreezeError::Render(err.to_string()))?;
-            let orig_start_f = view.frame_at(clip.start);
-            let new_start_f = view.frame_at(keep_start);
-            let new_end_f = view.frame_at(keep_end);
-            let offset_delta = (new_start_f - orig_start_f).clamp(0, clip.source_frames);
-            let new_frames = (new_end_f - new_start_f).clamp(0, clip.source_frames - offset_delta);
-            if new_frames > 0 {
-                isolated
-                    .apply(Command::TrimClip {
-                        id: clip.id,
-                        start: keep_start,
-                        source_offset: clip.source_offset + offset_delta,
-                        source_frames: new_frames,
-                    })
-                    .map_err(|err| FreezeError::Render(err.to_string()))?;
-                has_audible = true;
-            } else {
-                let _ = isolated.apply(Command::RemoveClip { id: clip.id });
-            }
+                .apply(Command::Batch(commands))
+                .map_err(|e| FreezeError::Render(e.to_string()))?;
         }
+        has_audible = true;
     }
 
     let note_clips: Vec<NoteClip> = isolated.track_note_clips(track_id).cloned().collect();
     for nc in note_clips {
-        let nc_end = Tick(nc.start.0.saturating_add(nc.length.0));
-        if nc_end <= start_tick || nc.start >= end_tick {
-            let _ = isolated.apply(Command::RemoveNoteClip { id: nc.id });
-            continue;
-        }
-        let keep_start = nc.start.max(start_tick);
-        let keep_end = nc_end.min(end_tick);
-        let keep_len = Tick(keep_end.0 - keep_start.0);
-        let mut kept_notes = Vec::new();
-        for note in nc.notes() {
-            if note.start.0 >= nc.length.0 || note.length.0 <= 0 {
+        let mut removed = Vec::new();
+        let mut shortened = Vec::new();
+        let limit = nc.length.0.min(end_tick.0 - nc.start.0);
+        for &note in nc.notes() {
+            let end = (note.start.0 + note.length.0).min(limit);
+            if note.start.0 >= end || nc.start.0 + end <= start_tick.0 {
+                removed.push(note.id);
                 continue;
             }
-            let abs_start = nc.start.0.saturating_add(note.start.0);
-            let abs_end = abs_start.saturating_add(note.length.0).min(nc_end.0);
-            let clipped_start = abs_start.max(keep_start.0);
-            let clipped_end = abs_end.min(keep_end.0);
-            if clipped_end > clipped_start {
-                kept_notes.push(NewNote {
-                    start: Tick(clipped_start - keep_start.0),
-                    length: Tick(clipped_end - clipped_start),
-                    key: note.key,
-                    velocity: note.velocity,
+            has_audible = true;
+            if end < note.start.0 + note.length.0 {
+                shortened.push(purloom_core::Note {
+                    length: Tick(end - note.start.0),
+                    ..note
                 });
             }
         }
-        if keep_start == nc.start && keep_end == nc_end {
-            if kept_notes.is_empty() {
-                let _ = isolated.apply(Command::RemoveNoteClip { id: nc.id });
-            } else {
-                has_audible = true;
-            }
-            continue;
-        }
-        if kept_notes.is_empty() {
-            let _ = isolated.apply(Command::RemoveNoteClip { id: nc.id });
-        } else {
-            has_audible = true;
-            if keep_start != nc.start {
-                isolated
-                    .apply(Command::MoveNoteClip {
-                        id: nc.id,
-                        start: keep_start,
-                    })
-                    .map_err(|err| FreezeError::Render(err.to_string()))?;
-            }
-            if keep_len != nc.length {
-                isolated
-                    .apply(Command::ResizeNoteClip {
-                        id: nc.id,
-                        length: keep_len,
-                    })
-                    .map_err(|err| FreezeError::Render(err.to_string()))?;
-            }
+        if !removed.is_empty() {
             isolated
-                .apply(Command::SetNotes {
+                .apply(Command::RemoveNotes {
                     clip: nc.id,
-                    notes: kept_notes,
+                    ids: removed,
+                })
+                .map_err(|err| FreezeError::Render(err.to_string()))?;
+        }
+        if !shortened.is_empty() {
+            isolated
+                .apply(Command::EditNotes {
+                    clip: nc.id,
+                    notes: shortened,
                 })
                 .map_err(|err| FreezeError::Render(err.to_string()))?;
         }
@@ -1007,6 +949,7 @@ fn render_isolated_to_wav(
     start_frame: i64,
     total_frames: u64,
     budget_bytes: u64,
+    preroll: u64,
 ) -> Result<RenderedWav, FreezeError> {
     if total_frames == 0 || total_frames > MAX_RENDER_FRAMES {
         return Err(FreezeError::Render(format!(
@@ -1048,13 +991,20 @@ fn render_isolated_to_wav(
             .map_err(|err| io::Error::other(err.to_string()))?
             .with_dither_origin(start_frame.max(0) as u64);
 
+            let mut remaining = preroll;
             render_blocks(
                 config,
                 plan,
-                start_frame,
-                total_frames,
+                start_frame - preroll as i64,
+                total_frames + preroll,
                 RENDER_BLOCK_FRAMES,
                 |block| {
+                    let skip = remaining.min((block.len() / 2) as u64);
+                    remaining -= skip;
+                    let block = &block[skip as usize * 2..];
+                    if block.is_empty() {
+                        return Ok(());
+                    }
                     pyramid_builder.push(block);
                     wav.write_frames(block)
                 },
@@ -1146,263 +1096,24 @@ fn build_replace_range_commands(
     end_tick: Tick,
     sim: &mut Project,
 ) -> Result<(Vec<Command>, usize), FreezeError> {
-    let mut commands = Vec::new();
-    let mut replaced = 0usize;
-
-    let audio_clips: Vec<Clip> = project.clips_on_track(track_id).copied().collect();
-    for clip in audio_clips {
-        let Some(clip_end) = project.clip_end(clip.id) else {
-            continue;
-        };
-        if clip_end <= start_tick || clip.start >= end_tick {
-            continue;
-        }
-        replaced += 1;
-
-        if clip.start >= start_tick && clip_end <= end_tick {
-            let cmd = Command::RemoveClip { id: clip.id };
-            sim.apply(cmd.clone())
-                .map_err(|err| FreezeError::Edit(err.to_string()))?;
-            commands.push(cmd);
-            continue;
-        }
-
-        if clip.stretch_length.is_some() {
-            if clip.start < start_tick && clip_end > end_tick {
-                let split = Command::SplitStretchedClip {
-                    id: clip.id,
-                    at: end_tick,
-                };
-                sim.apply(split.clone())
-                    .map_err(|err| FreezeError::Edit(err.to_string()))?;
-                commands.push(split);
-
-                let crop = Command::CropStretchedClip {
-                    id: clip.id,
-                    start: clip.start,
-                    end: start_tick,
-                };
-                sim.apply(crop.clone())
-                    .map_err(|err| FreezeError::Edit(err.to_string()))?;
-                commands.push(crop);
-            } else if clip.start < start_tick {
-                let crop = Command::CropStretchedClip {
-                    id: clip.id,
-                    start: clip.start,
-                    end: start_tick,
-                };
-                sim.apply(crop.clone())
-                    .map_err(|err| FreezeError::Edit(err.to_string()))?;
-                commands.push(crop);
-            } else {
-                let crop = Command::CropStretchedClip {
-                    id: clip.id,
-                    start: end_tick,
-                    end: clip_end,
-                };
-                sim.apply(crop.clone())
-                    .map_err(|err| FreezeError::Edit(err.to_string()))?;
-                commands.push(crop);
-            }
-            continue;
-        }
-
-        let Some(asset) = project.assets().get(&clip.asset) else {
-            let cmd = Command::RemoveClip { id: clip.id };
-            sim.apply(cmd.clone())
-                .map_err(|err| FreezeError::Edit(err.to_string()))?;
-            commands.push(cmd);
-            continue;
-        };
-        let view = project
-            .tempo_map()
-            .at_rate(asset.sample_rate)
-            .map_err(|err| FreezeError::Edit(err.to_string()))?;
-        let orig_start_f = view.frame_at(clip.start);
-        let left_frames = if clip.start < start_tick {
-            (view.frame_at(start_tick) - orig_start_f).clamp(0, clip.source_frames)
-        } else {
-            0
-        };
-        let right_delta = if clip_end > end_tick {
-            (view.frame_at(end_tick) - orig_start_f).clamp(0, clip.source_frames)
-        } else {
-            clip.source_frames
-        };
-        let right_frames = (clip.source_frames - right_delta).max(0);
-
-        match (left_frames > 0, right_frames > 0) {
-            (true, true) => {
-                let trim_left = Command::TrimClip {
-                    id: clip.id,
-                    start: clip.start,
-                    source_offset: clip.source_offset,
-                    source_frames: left_frames,
-                };
-                sim.apply(trim_left.clone())
-                    .map_err(|err| FreezeError::Edit(err.to_string()))?;
-                commands.push(trim_left);
-
-                let add_right = Command::AddClip {
-                    track: track_id,
-                    asset: clip.asset,
-                    start: end_tick,
-                    source_offset: clip.source_offset + right_delta,
-                    source_frames: right_frames,
-                };
-                sim.apply(add_right.clone())
-                    .map_err(|err| FreezeError::Edit(err.to_string()))?;
-                commands.push(add_right);
-            }
-            (true, false) => {
-                let trim_left = Command::TrimClip {
-                    id: clip.id,
-                    start: clip.start,
-                    source_offset: clip.source_offset,
-                    source_frames: left_frames,
-                };
-                sim.apply(trim_left.clone())
-                    .map_err(|err| FreezeError::Edit(err.to_string()))?;
-                commands.push(trim_left);
-            }
-            (false, true) => {
-                let trim_right = Command::TrimClip {
-                    id: clip.id,
-                    start: end_tick,
-                    source_offset: clip.source_offset + right_delta,
-                    source_frames: right_frames,
-                };
-                sim.apply(trim_right.clone())
-                    .map_err(|err| FreezeError::Edit(err.to_string()))?;
-                commands.push(trim_right);
-            }
-            (false, false) => {
-                let cmd = Command::RemoveClip { id: clip.id };
-                sim.apply(cmd.clone())
-                    .map_err(|err| FreezeError::Edit(err.to_string()))?;
-                commands.push(cmd);
-            }
-        }
-    }
-
-    let note_clips: Vec<NoteClip> = project.track_note_clips(track_id).cloned().collect();
-    for nc in note_clips {
-        let nc_end = Tick(nc.start.0.saturating_add(nc.length.0));
-        if nc_end <= start_tick || nc.start >= end_tick {
-            continue;
-        }
-        replaced += 1;
-
-        if nc.start >= start_tick && nc_end <= end_tick {
-            let cmd = Command::RemoveNoteClip { id: nc.id };
-            sim.apply(cmd.clone())
-                .map_err(|err| FreezeError::Edit(err.to_string()))?;
-            commands.push(cmd);
-            continue;
-        }
-
-        let slice_notes = |win_start: Tick, win_end: Tick| -> Vec<NewNote> {
-            let mut out = Vec::new();
-            for note in nc.notes() {
-                if note.start.0 >= nc.length.0 || note.length.0 <= 0 {
-                    continue;
-                }
-                let abs_start = nc.start.0.saturating_add(note.start.0);
-                let abs_end = abs_start.saturating_add(note.length.0).min(nc_end.0);
-                let s = abs_start.max(win_start.0);
-                let e = abs_end.min(win_end.0);
-                if e > s {
-                    out.push(NewNote {
-                        start: Tick(s - win_start.0),
-                        length: Tick(e - s),
-                        key: note.key,
-                        velocity: note.velocity,
-                    });
-                }
-            }
-            out
-        };
-
-        if nc.start < start_tick && nc_end > end_tick {
-            let left_len = Tick(start_tick.0 - nc.start.0);
-            let left_notes = slice_notes(nc.start, start_tick);
-            for cmd in [
-                Command::ResizeNoteClip {
-                    id: nc.id,
-                    length: left_len,
-                },
-                Command::SetNotes {
-                    clip: nc.id,
-                    notes: left_notes,
-                },
-            ] {
-                sim.apply(cmd.clone())
-                    .map_err(|err| FreezeError::Edit(err.to_string()))?;
-                commands.push(cmd);
-            }
-
-            let right_len = Tick(nc_end.0 - end_tick.0);
-            let right_notes = slice_notes(end_tick, nc_end);
-            let right_clip_id = ClipId(sim.next_id());
-            let add_right = Command::AddNoteClip {
-                track: track_id,
-                start: end_tick,
-                length: right_len,
-            };
-            sim.apply(add_right.clone())
-                .map_err(|err| FreezeError::Edit(err.to_string()))?;
-            commands.push(add_right);
-
-            if !right_notes.is_empty() {
-                let add_notes = Command::AddNotes {
-                    clip: right_clip_id,
-                    notes: right_notes,
-                };
-                sim.apply(add_notes.clone())
-                    .map_err(|err| FreezeError::Edit(err.to_string()))?;
-                commands.push(add_notes);
-            }
-        } else if nc.start < start_tick {
-            let left_len = Tick(start_tick.0 - nc.start.0);
-            let left_notes = slice_notes(nc.start, start_tick);
-            for cmd in [
-                Command::ResizeNoteClip {
-                    id: nc.id,
-                    length: left_len,
-                },
-                Command::SetNotes {
-                    clip: nc.id,
-                    notes: left_notes,
-                },
-            ] {
-                sim.apply(cmd.clone())
-                    .map_err(|err| FreezeError::Edit(err.to_string()))?;
-                commands.push(cmd);
-            }
-        } else {
-            let right_len = Tick(nc_end.0 - end_tick.0);
-            let right_notes = slice_notes(end_tick, nc_end);
-            for cmd in [
-                Command::MoveNoteClip {
-                    id: nc.id,
-                    start: end_tick,
-                },
-                Command::ResizeNoteClip {
-                    id: nc.id,
-                    length: right_len,
-                },
-                Command::SetNotes {
-                    clip: nc.id,
-                    notes: right_notes,
-                },
-            ] {
-                sim.apply(cmd.clone())
-                    .map_err(|err| FreezeError::Edit(err.to_string()))?;
-                commands.push(cmd);
-            }
-        }
-    }
-
+    let ids = project
+        .clips_on_track(track_id)
+        .filter(|c| {
+            c.start < end_tick && project.clip_end(c.id).is_some_and(|end| end > start_tick)
+        })
+        .map(|c| c.id)
+        .chain(
+            project
+                .track_note_clips(track_id)
+                .filter(|c| c.start < end_tick && c.start.0 + c.length.0 > start_tick.0)
+                .map(|c| c.id),
+        )
+        .collect::<Vec<_>>();
+    let replaced = ids.len();
+    let plan = RangePlan::build(ids, sim, track_id, start_tick, end_tick, RangeEdit::Delete)
+        .map_err(FreezeError::Edit)?;
+    *sim = plan.preview;
+    let commands = plan.commands;
     Ok((commands, replaced))
 }
 
@@ -1482,6 +1193,7 @@ impl Studio {
             start_frame,
             total_frames,
             options.asset_budget_bytes,
+            0,
         )?;
 
         let original_audio_clips: Vec<FrozenAudioClip> = self
@@ -1972,6 +1684,14 @@ impl Studio {
             return Err(FreezeError::EmptyTrack(track_id));
         }
 
+        let earliest = isolated
+            .track_note_clips(track_id)
+            .flat_map(|nc| nc.notes().iter().map(move |n| Tick(nc.start.0 + n.start.0)))
+            .chain(isolated.clips_on_track(track_id).map(|c| c.start))
+            .min()
+            .unwrap_or(start_tick)
+            .min(start_tick);
+        let preroll = (start_frame - view.frame_at(earliest).max(0)) as u64;
         let content_frames = (end_frame - start_frame) as u64;
         let total_frames = content_frames.saturating_add(tail_frames);
         let end_with_tail_tick = view.ceil_tick_at(start_frame + total_frames as i64);
@@ -1993,6 +1713,7 @@ impl Studio {
             start_frame,
             total_frames,
             options.asset_budget_bytes,
+            preroll,
         )?;
 
         let mut commands = Vec::new();
@@ -2107,6 +1828,32 @@ impl Studio {
     }
 
     pub fn consolidate_clips(&mut self, clips: &[ClipId], asset_dir: Option<&Path>) -> Applied {
+        self.consolidate_span(clips, asset_dir, None)
+    }
+
+    pub(crate) fn consolidate_span(
+        &mut self,
+        clips: &[ClipId],
+        asset_dir: Option<&Path>,
+        range: Option<(TrackId, Tick, Tick)>,
+    ) -> Applied {
+        let plan;
+        let (project, clips, mut commands) = if let Some((track, lo, hi)) = range {
+            plan = match RangePlan::build(
+                clips.iter().copied(),
+                &self.project,
+                track,
+                lo,
+                hi,
+                RangeEdit::Split,
+            ) {
+                Ok(plan) => plan,
+                Err(err) => return Applied::failed(&err),
+            };
+            (&plan.preview, plan.selected.as_slice(), plan.commands)
+        } else {
+            (&self.project, clips, Vec::new())
+        };
         if !self.is_open() {
             return refused();
         }
@@ -2121,18 +1868,16 @@ impl Studio {
             }
         }
 
-        let all_notes = unique_ids
-            .iter()
-            .all(|id| self.project.note_clip(*id).is_some());
+        let all_notes = unique_ids.iter().all(|id| project.note_clip(*id).is_some());
         if all_notes {
-            let Some(first) = self.project.note_clip(unique_ids[0]) else {
+            let Some(first) = project.note_clip(unique_ids[0]) else {
                 return Applied::default();
             };
             let track = first.track;
             let mut min_start = i64::MAX;
             let mut max_end = 0_i64;
             for &id in &unique_ids {
-                let nc = self.project.note_clip(id).expect("checked");
+                let nc = project.note_clip(id).expect("checked");
                 if nc.track != track {
                     return Applied::failed(&"cannot consolidate clips across different tracks");
                 }
@@ -2144,13 +1889,12 @@ impl Studio {
 
             let mut merged_notes: Vec<(NewNote, Option<NoteExpression>)> = Vec::new();
             for &id in &unique_ids {
-                let nc = self.project.note_clip(id).expect("checked");
+                let nc = project.note_clip(id).expect("checked");
                 let offset = nc.start.0 - start_tick.0;
                 for note in nc.notes() {
                     let rel_start = note.start.0.saturating_add(offset).clamp(0, length.0 - 1);
                     let max_len = (length.0 - rel_start).max(1);
-                    let expr = self
-                        .project
+                    let expr = project
                         .note_expression(note.id)
                         .filter(|e| !e.is_default())
                         .cloned();
@@ -2167,9 +1911,8 @@ impl Studio {
             }
             merged_notes.sort_by_key(|(n, _)| (n.start, n.key));
 
-            let mut sim = self.project.snapshot();
+            let mut sim = project.snapshot();
             let new_clip_id = ClipId(sim.next_id());
-            let mut commands = Vec::new();
             let add_clip = Command::AddNoteClip {
                 track,
                 start: start_tick,
@@ -2201,7 +1944,7 @@ impl Studio {
                     }
                 }
             }
-            if let Some(color) = self.project.clip_color(unique_ids[0]) {
+            if let Some(color) = project.clip_color(unique_ids[0]) {
                 commands.push(Command::SetClipColor {
                     clip: new_clip_id,
                     color: Some(color),
@@ -2226,7 +1969,7 @@ impl Studio {
         let mut min_start = i64::MAX;
         let mut max_end = 0_i64;
         for &id in &unique_ids {
-            if let Some(ac) = self.project.audio_clip(id) {
+            if let Some(ac) = project.audio_clip(id) {
                 if let Some(t) = target_track {
                     if t != ac.track {
                         return Applied::failed(
@@ -2236,10 +1979,10 @@ impl Studio {
                 } else {
                     target_track = Some(ac.track);
                 }
-                let end = self.project.clip_end(id).unwrap_or(ac.start);
+                let end = project.clip_end(id).unwrap_or(ac.start);
                 min_start = min_start.min(ac.start.0);
                 max_end = max_end.max(end.0);
-            } else if let Some(nc) = self.project.note_clip(id) {
+            } else if let Some(nc) = project.note_clip(id) {
                 if let Some(t) = target_track {
                     if t != nc.track {
                         return Applied::failed(
@@ -2267,7 +2010,7 @@ impl Studio {
         let start_tick = Tick(min_start.max(0));
         let end_tick = Tick(max_end.min(MAX_TIME));
 
-        let mut isolated = match isolated_track_project(&self.project, track_id) {
+        let mut isolated = match isolated_track_project(project, track_id) {
             Ok(p) => p,
             Err(err) => return Applied::failed(&err),
         };
@@ -2281,8 +2024,8 @@ impl Studio {
             return Applied::failed(&err);
         }
 
-        let rate = self.project.preferred_sample_rate();
-        let Ok(view) = self.project.tempo_map().at_rate(rate) else {
+        let rate = project.preferred_sample_rate();
+        let Ok(view) = project.tempo_map().at_rate(rate) else {
             return Applied::failed(&"invalid project sample rate");
         };
         let start_frame = view.frame_at(start_tick).max(0);
@@ -2293,7 +2036,7 @@ impl Studio {
         let total_frames = (end_frame - start_frame) as u64;
         let (rel_path, abs_path) = next_media_rel_path(
             &folder,
-            &self.project,
+            project,
             "consolidate",
             track_id,
             self.revision.saturating_add(1),
@@ -2307,13 +2050,13 @@ impl Studio {
             start_frame,
             total_frames,
             DEFAULT_BUDGET_BYTES,
+            0,
         ) {
             Ok(r) => r,
             Err(err) => return Applied::failed(&err),
         };
 
-        let mut sim = self.project.snapshot();
-        let mut commands = Vec::new();
+        let mut sim = project.snapshot();
         let asset_id = AssetId(sim.next_id());
         let add_asset = Command::AddAsset {
             rel_path: rendered.rel_path.clone(),
@@ -2342,7 +2085,7 @@ impl Studio {
         }
         commands.push(add_clip);
 
-        if let Some(color) = self.project.clip_color(unique_ids[0]) {
+        if let Some(color) = project.clip_color(unique_ids[0]) {
             commands.push(Command::SetClipColor {
                 clip: new_clip_id,
                 color: Some(color),
@@ -2350,9 +2093,9 @@ impl Studio {
         }
 
         for &id in &unique_ids {
-            if self.project.audio_clip(id).is_some() {
+            if project.audio_clip(id).is_some() {
                 commands.push(Command::RemoveClip { id });
-            } else if self.project.note_clip(id).is_some() {
+            } else if project.note_clip(id).is_some() {
                 commands.push(Command::RemoveNoteClip { id });
             }
         }

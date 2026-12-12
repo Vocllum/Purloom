@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::legacy_domain::views::ControlPhase as UiControlPhase;
 use purloom_audio_io::OutputFormat;
-use purloom_core::{ClipId, Command as CoreCommand, NoteId, Target, Tick, TrackId};
+use purloom_core::{ClipId, Command as CoreCommand, NoteId, Target, TrackId};
 use purloom_features::{
     ControlPhase, CrossfadeCurve, ExprLaneKind, StudioViewModel, V2Action, V2Workbench,
 };
@@ -956,11 +956,9 @@ impl V2Controller {
                     V2Action::DuplicateSelectedClip => Some(RangeEdit::Duplicate),
                     _ => None,
                 };
-                if let (Some(edit), Some((track, a, b))) = (edit, self.workbench.arranger_range) {
+                if let (Some(edit), Some((track, lo, hi))) = (edit, self.selected_span()) {
                     self.finish_active_gesture();
-                    let lo = Tick(a.min(b).round() as i64);
-                    let hi = Tick(a.max(b).round() as i64);
-                    let applied = self.studio.edit_range(TrackId(track), lo, hi, edit);
+                    let applied = self.studio.edit_range(track, lo, hi, edit);
                     if applied.changed {
                         self.workbench.arranger_range = None;
                         self.workbench.delete_key_removes_track = false;

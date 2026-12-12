@@ -10,10 +10,10 @@ pub(crate) enum RangeEdit {
     Duplicate,
 }
 
-struct RangePlan {
-    preview: Project,
-    commands: Vec<Command>,
-    selected: Vec<ClipId>,
+pub(crate) struct RangePlan {
+    pub preview: Project,
+    pub commands: Vec<Command>,
+    pub selected: Vec<ClipId>,
 }
 
 impl RangePlan {
@@ -71,16 +71,17 @@ impl RangePlan {
         edit: RangeEdit,
     ) -> Result<(), String> {
         let audio = self.preview.clips().get(&id);
-        let (start, end) = if let Some(c) = audio {
+        let (owner, start, end) = if let Some(c) = audio {
             (
+                c.track,
                 c.start,
                 warped_clip_end(&self.preview, c).ok_or("无法确定音频长度")?,
             )
         } else {
             let c = self.preview.note_clip(id).ok_or("片段已不存在")?;
-            (c.start, Tick(c.start.0 + c.length.0))
+            (c.track, c.start, Tick(c.start.0 + c.length.0))
         };
-        if start >= hi || end <= lo {
+        if owner != track || start >= hi || end <= lo {
             return Ok(());
         }
         let copy = edit == RangeEdit::Duplicate;
@@ -130,28 +131,49 @@ impl Editor {
         hi: Tick,
         edit: RangeEdit,
     ) -> Applied {
+        let plan = match RangePlan::build(
+            self.selection
+                .clips
+                .iter()
+                .chain(&self.selection.note_clips)
+                .copied(),
+            project,
+            track,
+            lo,
+            hi,
+            edit,
+        ) {
+            Ok(plan) => plan,
+            Err(err) => return Applied::failed(&err),
+        };
+        let applied = self.run(project, history, plan.commands);
+        if applied.changed {
+            self.select_clips_preserving_play_start(project, &plan.selected);
+        }
+        applied
+    }
+}
+
+impl RangePlan {
+    pub(crate) fn build(
+        ids: impl IntoIterator<Item = ClipId>,
+        project: &Project,
+        track: TrackId,
+        lo: Tick,
+        hi: Tick,
+        edit: RangeEdit,
+    ) -> Result<RangePlan, String> {
         if lo.0 < 0 || hi <= lo || hi.0 > purloom_core::MAX_TIME {
-            return Applied::failed(&"所选区间超出工程时间范围");
+            return Err("所选区间超出工程时间范围".into());
         }
         let mut plan = RangePlan {
             preview: project.snapshot(),
             commands: Vec::new(),
             selected: Vec::new(),
         };
-        for &id in self
-            .selection
-            .clips
-            .iter()
-            .chain(&self.selection.note_clips)
-        {
-            if let Err(error) = plan.edit(id, track, lo, hi, edit) {
-                return Applied::failed(&error);
-            }
+        for id in ids {
+            plan.edit(id, track, lo, hi, edit)?;
         }
-        let applied = self.run(project, history, plan.commands);
-        if applied.changed {
-            self.select_clips_preserving_play_start(project, &plan.selected);
-        }
-        applied
+        Ok(plan)
     }
 }

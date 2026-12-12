@@ -1094,6 +1094,16 @@ impl Project {
 
     pub fn apply(&mut self, command: Command) -> Result<Applied> {
         match command {
+            cmd @ Command::DuplicateAudioClip { id, start, .. } => {
+                self.place_audio_clip(cmd, id, start)
+            }
+            cmd @ Command::MoveClip { id, start, .. }
+                if self
+                    .clip_warp_spec(id)
+                    .is_some_and(|spec| !spec.pins.is_empty()) =>
+            {
+                self.place_audio_clip(cmd, id, start)
+            }
             Command::Batch(commands) => self.apply_batch(commands),
             Command::CopyToArranger { slot, track, start } => Ok(Applied {
                 steps: self.apply_copy_to_arranger_mode(slot, track, start, ClipCopyMode::Copy)?,
@@ -1347,6 +1357,48 @@ impl Project {
                 })
             }
         }
+    }
+
+    fn place_audio_clip(&mut self, command: Command, id: ClipId, start: Tick) -> Result<Applied> {
+        let original = self.audio_clip(id).ok_or(Error::MissingClip(id))?.start;
+        let steps = self.run_atomic_steps(|project, steps| {
+            let placement = project.apply_single(command)?;
+            let clip = match &placement.forward {
+                Edit::RestoreClip { clip } => clip.id,
+                _ => id,
+            };
+            steps.push(placement);
+            if clip != id {
+                if let Some(props) = project.clip_mix_props(id).copied() {
+                    steps.push(project.apply_single(Command::SetClipMixProps {
+                        clip,
+                        props: Some(props),
+                    })?);
+                }
+                if let Some(color) = project.clip_color(id) {
+                    steps.push(project.apply_single(Command::SetClipColor {
+                        clip,
+                        color: Some(color),
+                    })?);
+                }
+            }
+            if let Some(mut warp) = project.clip_warp_spec(id).cloned() {
+                for pin in &mut warp.pins {
+                    pin.song_tick = Tick(
+                        pin.song_tick
+                            .0
+                            .checked_add(start.0 - original.0)
+                            .ok_or(Error::LimitExceeded("warp pin time"))?,
+                    );
+                }
+                steps.push(project.apply_single(Command::SetClipWarpSpec {
+                    clip,
+                    warp: Some(warp),
+                })?);
+            }
+            Ok(())
+        })?;
+        Ok(Applied { steps, key: None })
     }
 
     fn apply_batch(&mut self, commands: Vec<Command>) -> Result<Applied> {

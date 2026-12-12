@@ -349,16 +349,19 @@ impl V2Controller {
                     return;
                 }
                 let count = clips.len();
-                let applied = self.studio.consolidate_clips(&clips, None);
+                let applied = self
+                    .studio
+                    .consolidate_span(&clips, None, self.selected_span());
                 if applied.changed {
-                    if let Some(&new_id) = applied.changes.created.iter().find(|&&id| {
+                    if let Some(&new_id) = applied.changes.created.iter().rev().find(|&&id| {
                         self.studio.project().clips().contains_key(&ClipId(id))
                             || self.studio.project().note_clip(ClipId(id)).is_some()
                     }) {
                         self.select_clip_in_app(new_id);
                     }
                     self.refresh_selected_clip_chords();
-                    self.record_notice(format!("Consolidated {count} clip(s)"));
+                    self.workbench.arranger_range = None;
+                    self.record_notice(format!("已合并 {count} 个片段"));
                 }
                 self.record_applied_message(applied.message);
             }
@@ -371,9 +374,12 @@ impl V2Controller {
                 let grid_ticks =
                     snap_label_to_ticks(&self.workbench.vm.snap_label, self.studio.bar_ticks());
                 let groove = self.studio.groove_pct();
-                let applied = self
-                    .studio
-                    .quantize_selection(&clips, grid_ticks, Some(groove));
+                let applied = self.studio.quantize_span(
+                    &clips,
+                    grid_ticks,
+                    Some(groove),
+                    self.selected_span().map(|(_, lo, hi)| (lo, hi)),
+                );
                 if applied.changed {
                     v2_sync::reproject_and_enrich(
                         &self.studio,
@@ -381,11 +387,7 @@ impl V2Controller {
                         &mut self.sync,
                     );
                     self.refresh_selected_clip_chords();
-                    self.record_notice(format!(
-                        "Quantized {} clip(s) (groove {}%)",
-                        clips.len(),
-                        groove
-                    ));
+                    self.record_notice(format!("已量化 {} 个片段，律动 {}%", clips.len(), groove));
                 }
                 self.record_applied_message(applied.message);
             }
@@ -1038,7 +1040,8 @@ impl V2Controller {
             V2Action::TransposeSelectedNotes { clip_id, semitones } => {
                 let st = (*semitones).clamp(-127, 127) as i8;
                 let ids = self.clip_edit_targets(*clip_id);
-                if ids.len() == 1 {
+                let span = self.selected_span();
+                if ids.len() == 1 && span.is_none() {
                     self.apply_midi_transform(
                         ids[0].0,
                         MidiTransformOp::Transpose { semitones: st },
@@ -1055,6 +1058,14 @@ impl V2Controller {
                             .iter()
                             .copied()
                             .filter_map(|mut note| {
+                                let start = nc.start.0 + note.start.0;
+                                if span.is_some_and(|(track, lo, hi)| {
+                                    nc.track != track
+                                        || start < lo.0
+                                        || start + note.length.0 > hi.0
+                                }) {
+                                    return None;
+                                }
                                 let key = (i16::from(note.key) + i16::from(st))
                                     .clamp(0, i16::from(MAX_NOTE_KEY))
                                     as u8;
@@ -1442,11 +1453,7 @@ impl V2Controller {
         }
         if !replace_on_track && self.workbench.vm.view_mode == purloom_features::ViewMode::Arrange {
             let ids = self.clip_edit_targets(0);
-            let range = self
-                .workbench
-                .arranger_range
-                .filter(|(_, a, b)| (a - b).abs() > 1.0)
-                .map(|(_, a, b)| (Tick(a.min(b).round() as i64), Tick(a.max(b).round() as i64)));
+            let range = self.selected_span().map(|(_, lo, hi)| (lo, hi));
             if !ids.is_empty() || range.is_some() {
                 let reports = match self.studio.bounce_selected_clips(&ids, range) {
                     Ok(reports) => reports,
@@ -1904,6 +1911,22 @@ impl V2Controller {
         }
     }
 
+    pub(super) fn selected_span(&self) -> Option<(TrackId, Tick, Tick)> {
+        self.workbench
+            .arranger_range
+            .filter(|(_, a, b)| {
+                self.workbench.vm.view_mode == purloom_features::ViewMode::Arrange
+                    && (a - b).abs() > 1.0
+            })
+            .map(|(track, a, b)| {
+                (
+                    TrackId(track),
+                    Tick(a.min(b).round() as i64),
+                    Tick(a.max(b).round() as i64),
+                )
+            })
+    }
+
     fn clip_edit_targets(&self, id: u64) -> Vec<ClipId> {
         let vm = &self.workbench.vm;
         if vm.view_mode == purloom_features::ViewMode::Arrange
@@ -1925,15 +1948,38 @@ impl V2Controller {
         if !self.studio.is_open() || target_db.is_some_and(|db| !db.is_finite()) {
             return;
         }
-        let mut commands = Vec::new();
+        let mut ids = self.clip_edit_targets(id);
+        ids.retain(|cid| self.studio.project().clips().contains_key(cid));
+        if ids.is_empty() {
+            return;
+        }
+        let plan;
+        let (project, ids, mut commands) = if let Some((track, lo, hi)) = self.selected_span() {
+            plan = match crate::editor::RangePlan::build(
+                ids,
+                self.studio.project(),
+                track,
+                lo,
+                hi,
+                crate::editor::RangeEdit::Split,
+            ) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    self.record_error(err);
+                    return;
+                }
+            };
+            (&plan.preview, plan.selected, plan.commands)
+        } else {
+            (self.studio.project(), ids, Vec::new())
+        };
+        let cuts = commands.len();
         let mut skipped = 0;
-        for clip in self.clip_edit_targets(id) {
-            if !self.studio.project().clips().contains_key(&clip) {
-                continue;
-            }
-            let mut mix = self.studio.clip_mix_props(clip);
+        for &clip in &ids {
+            let original = project.clip_mix_props(clip).copied().unwrap_or_default();
+            let mut mix = original;
             if let Some(db) = target_db {
-                let Some(peak) = self.source_peak(clip).filter(|&p| p > 1e-5) else {
+                let Some(peak) = self.source_peak(project, clip).filter(|&p| p > 1e-5) else {
                     skipped += 1;
                     continue;
                 };
@@ -1941,17 +1987,19 @@ impl V2Controller {
             } else {
                 mix.reverse = !mix.reverse;
             }
-            if mix != self.studio.clip_mix_props(clip) {
+            if mix != original {
                 commands.push(CoreCommand::SetClipMixProps {
                     clip,
                     props: (!mix.is_default()).then_some(mix),
                 });
             }
         }
-        if !commands.is_empty() {
+        if commands.len() > cuts {
             let applied = self.studio.commit(CoreCommand::Batch(commands));
-            if applied.changed {
-                v2_sync::reproject_and_enrich(&self.studio, &mut self.workbench.vm, &mut self.sync);
+            if applied.changed && cuts > 0 {
+                self.studio.select_v2_clips(&ids);
+                self.sync_clip_selection();
+                self.workbench.arranger_range = None;
             }
             self.record_applied_message(applied.message);
         }
@@ -1960,16 +2008,18 @@ impl V2Controller {
         }
     }
 
-    fn source_peak(&self, id: ClipId) -> Option<f32> {
-        let peak = self
-            .studio
-            .clip_peaks(id, 4096)
-            .into_iter()
-            .fold(0.0_f32, |p, (lo, hi)| p.max(lo.abs()).max(hi.abs()));
-        if peak > 1e-5 {
-            return Some(peak);
+    fn source_peak(&self, project: &purloom_core::Project, id: ClipId) -> Option<f32> {
+        let clip = project.audio_clip(id)?;
+        if self.studio.project().audio_clip(id) == Some(clip) {
+            let peak = self
+                .studio
+                .clip_peaks(id, 4096)
+                .into_iter()
+                .fold(0.0_f32, |p, (lo, hi)| p.max(lo.abs()).max(hi.abs()));
+            if peak > 1e-5 {
+                return Some(peak);
+            }
         }
-        let clip = self.studio.project().audio_clip(id)?;
         let asset = self.studio.project().assets().get(&clip.asset)?;
         let file = std::fs::File::open(self.studio.folder()?.join(&asset.rel_path)).ok()?;
         let mut reader = purloom_audio_io::WavReader::new(std::io::BufReader::new(file)).ok()?;

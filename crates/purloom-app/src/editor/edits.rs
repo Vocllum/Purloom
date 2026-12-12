@@ -279,6 +279,17 @@ pub(super) fn warped_source_frame_at(project: &Project, clip: &Clip, at: Tick) -
     clip.source_offset.checked_add(delta)
 }
 
+fn source_window_start(project: &Project, clip: &Clip, forward_start: i64, frames: i64) -> i64 {
+    if project
+        .clip_mix_props(clip.id)
+        .is_some_and(|mix| mix.reverse)
+    {
+        clip.source_offset + (clip.source_frames - frames) - (forward_start - clip.source_offset)
+    } else {
+        forward_start
+    }
+}
+
 fn rebase_warp_spec_for_span(
     project: &Project,
     clip: &Clip,
@@ -337,6 +348,10 @@ fn rebase_warp_spec_for_span(
             rebased.push(end_pin);
         }
     }
+    let offset = source_window_start(project, clip, span_source_offset, span_source_frames) as u64;
+    for pin in &mut rebased {
+        pin.source_frame = offset + (pin.source_frame - span_src_start);
+    }
     let spec = ClipWarpSpec {
         mode,
         pins: rebased,
@@ -383,7 +398,7 @@ fn trim_mix_props(props: ClipMixProps, new_len: i64) -> ClipMixProps {
 }
 
 #[allow(dead_code)]
-pub(super) fn trim_warped_clip_commands(
+pub(crate) fn trim_warped_clip_commands(
     project: &Project,
     clip: &Clip,
     new_start: Tick,
@@ -409,8 +424,9 @@ pub(super) fn trim_warped_clip_commands(
     if has_warp_pins && project.share_mode(clip.id) != ShareMode::Independent {
         commands.push(Command::MakeClipUnique { id: clip.id });
     }
+    let source_offset = source_window_start(project, clip, new_offset, new_frames);
     if clip.stretch_length.is_some() {
-        if !has_warp_pins {
+        if !has_warp_pins && source_offset == new_offset {
             commands.push(Command::CropStretchedClip {
                 id: clip.id,
                 start: new_start,
@@ -424,7 +440,7 @@ pub(super) fn trim_warped_clip_commands(
             commands.push(Command::TrimClip {
                 id: clip.id,
                 start: new_start,
-                source_offset: new_offset,
+                source_offset,
                 source_frames: new_frames,
             });
             commands.push(Command::SetClipStretch {
@@ -444,7 +460,7 @@ pub(super) fn trim_warped_clip_commands(
         commands.push(Command::TrimClip {
             id: clip.id,
             start: new_start,
-            source_offset: new_offset,
+            source_offset,
             source_frames: new_frames,
         });
         if has_warp_pins {
@@ -500,6 +516,8 @@ fn split_commands_with_next_id(
     }
     let first = split_frame - clip.source_offset;
     let rest = source_end - split_frame;
+    let left_offset = source_window_start(project, clip, clip.source_offset, first);
+    let right_offset = source_window_start(project, clip, split_frame, rest);
     let right_id = ClipId(*next_id);
     *next_id = next_id.checked_add(1)?;
 
@@ -508,17 +526,17 @@ fn split_commands_with_next_id(
         commands.push(Command::TrimClip {
             id: clip.id,
             start: clip.start,
-            source_offset: clip.source_offset,
+            source_offset: left_offset,
             source_frames: first,
         });
         commands.push(Command::AddClip {
             track: clip.track,
             asset: clip.asset,
             start: at,
-            source_offset: split_frame,
+            source_offset: right_offset,
             source_frames: rest,
         });
-    } else if clip.stretch_length.is_some() && !has_warp_pins {
+    } else if clip.stretch_length.is_some() && !has_warp_pins && right_offset == split_frame {
         commands.push(Command::SplitStretchedClip { id: clip.id, at });
         if let Some(spec) = active_warp {
             commands.push(Command::SetClipWarpSpec {
@@ -540,7 +558,7 @@ fn split_commands_with_next_id(
         if project.share_mode(clip.id) != ShareMode::Independent {
             commands.push(Command::MakeClipUnique { id: clip.id });
         }
-        if clip.stretch_length.is_some() && clip.stretch_source_frame_at(at) == Some(split_frame) {
+        if clip.stretch_length.is_some() && clip.stretch_source_frame_at(at) == Some(right_offset) {
             commands.push(Command::SplitStretchedClip { id: clip.id, at });
         } else {
             if clip.stretch_length.is_some() {
@@ -552,7 +570,7 @@ fn split_commands_with_next_id(
             commands.push(Command::TrimClip {
                 id: clip.id,
                 start: clip.start,
-                source_offset: clip.source_offset,
+                source_offset: left_offset,
                 source_frames: first,
             });
             commands.push(Command::SetClipStretch {
@@ -563,7 +581,7 @@ fn split_commands_with_next_id(
                 track: clip.track,
                 asset: clip.asset,
                 start: at,
-                source_offset: split_frame,
+                source_offset: right_offset,
                 source_frames: rest,
             });
             commands.push(Command::SetClipStretch {
@@ -919,12 +937,12 @@ mod tests {
         let head = project.clips()[&clip_id];
         let tail = project.clips()[&next_id];
         assert_eq!(head.start, Tick(PPQ));
-        assert_eq!(head.source_offset, 0);
+        assert_eq!(head.source_offset, 36_000);
         assert_eq!(head.source_frames, 12_000);
         assert_eq!(tail.start, midpoint);
-        assert_eq!(tail.source_offset, 12_000);
+        assert_eq!(tail.source_offset, 0);
         assert_eq!(tail.source_frames, 36_000);
-        assert_eq!(head.source_offset + head.source_frames, tail.source_offset);
+        assert_eq!(tail.source_offset + tail.source_frames, head.source_offset);
         assert_eq!(project.clip_end(clip_id), Some(midpoint));
         assert_eq!(project.clip_end(next_id), Some(Tick(PPQ * 3)));
 
@@ -936,12 +954,12 @@ mod tests {
             head_warp.pins,
             vec![
                 WarpPin {
-                    source_frame: 0,
+                    source_frame: 36_000,
                     song_tick: Tick(PPQ),
                     locked: true,
                 },
                 WarpPin {
-                    source_frame: 12_000,
+                    source_frame: 48_000,
                     song_tick: midpoint,
                     locked: false,
                 },
@@ -951,25 +969,25 @@ mod tests {
             tail_warp.pins,
             vec![
                 WarpPin {
-                    source_frame: 12_000,
+                    source_frame: 0,
                     song_tick: midpoint,
                     locked: false,
                 },
                 WarpPin {
-                    source_frame: 36_000,
+                    source_frame: 24_000,
                     song_tick: Tick(PPQ * 2 + PPQ / 2),
                     locked: false,
                 },
                 WarpPin {
-                    source_frame: 48_000,
+                    source_frame: 36_000,
                     song_tick: Tick(PPQ * 3),
                     locked: true,
                 },
             ]
         );
         assert_eq!(
-            head_warp.pins.last().unwrap().source_frame,
-            tail_warp.pins.first().unwrap().source_frame
+            head_warp.pins.first().unwrap().source_frame,
+            tail_warp.pins.last().unwrap().source_frame
         );
 
         let head_mix = project.clip_mix_props(clip_id).unwrap();
@@ -1251,7 +1269,7 @@ mod tests {
         );
 
         assert_eq!(project.clips()[&right_0].source_offset, 10_000);
-        assert_eq!(project.clips()[&right_1].source_offset, 30_000);
+        assert_eq!(project.clips()[&right_1].source_offset, 0);
         assert_eq!(
             project.clip_warp_spec(right_0).unwrap().mode,
             WarpStretchMode::Beats
