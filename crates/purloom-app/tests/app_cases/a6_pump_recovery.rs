@@ -3,6 +3,9 @@ use crate::sim;
 use std::sync::Arc;
 
 use purloom_app::{DeviceSelector, SessionState};
+use purloom_engine::{
+    make_mock_descriptor, EngineError, HostedPluginSlot, MockPluginBackend, PluginFormat,
+};
 use sim::{parts, Rig, SECOND};
 
 fn is_silent(samples: &[f32]) -> bool {
@@ -35,6 +38,35 @@ fn rebuild_notices(rig: &Rig) -> usize {
         .iter()
         .filter(|notice| notice.contains("正在重建音频输出"))
         .count()
+}
+
+fn slot(bus: u64) -> HostedPluginSlot {
+    let mut backend = MockPluginBackend::new();
+    let desc = make_mock_descriptor(9, "purloom.test.fx", PluginFormat::Clap, 64);
+    backend.register_plugin(desc.clone(), 0.5);
+    HostedPluginSlot::instantiate(9, bus, 1, &mut backend, desc, 48_000, 1024).unwrap()
+}
+
+#[test]
+fn the_host_rejects_plugin_slots_for_an_absent_bus() {
+    let mut rig = rig_with_bombs(0);
+    assert_eq!(
+        rig.session.set_bus_plugins(42, vec![slot(42)]),
+        Err(EngineError::BusInvalid)
+    );
+    rig.session.set_bus_plugins(1, vec![slot(1)]).unwrap();
+}
+
+#[test]
+fn rebuilding_rejects_new_slots_without_blocking_plugin_removal() {
+    let mut rig = rig_with_bombs(1);
+    go_off(&mut rig);
+    assert_eq!(rig.session.status().state, SessionState::Rebuilding);
+    assert_eq!(
+        rig.session.set_bus_plugins(1, vec![slot(1)]),
+        Err(EngineError::QueueFull)
+    );
+    rig.session.set_bus_plugins(1, Vec::new()).unwrap();
 }
 
 #[test]

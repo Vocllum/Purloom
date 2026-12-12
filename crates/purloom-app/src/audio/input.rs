@@ -1,4 +1,4 @@
-use purloom_engine::{CaptureInput, Choice, DeviceCaps};
+use purloom_engine::{CaptureInput, Choice, DeviceCaps, OutputAnchor, Telemetry};
 
 use super::{BackendError, DeviceListing, EventSink, RunningStream};
 
@@ -48,6 +48,7 @@ const IDLE: Duration = Duration::from_millis(5);
 pub(crate) type Finished = Result<PreparedRecording, RecordingError>;
 
 struct Shared {
+    output: Option<Arc<Telemetry>>,
     skip: AtomicU64,
     armed: AtomicBool,
     finishing: AtomicBool,
@@ -73,15 +74,20 @@ impl Capture {
         route: &InputRoute,
         folder: &Path,
         preferred_rate: u32,
+        output: Option<Arc<Telemetry>>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, RecordingError> {
         let (choice, spec) = input_choice(backend, route, preferred_rate)?;
         let writer = RecordingWav::create(folder, choice.rate, spec.channels())
             .map_err(RecordingError::media)?;
         let capacity = choice.rate as usize * QUEUE_SECONDS;
-        let (producer, reader) = capture_queue(spec, choice.rate, capacity);
+        let (mut producer, reader) = capture_queue(spec, choice.rate, capacity);
+        if let Some(output) = &output {
+            producer.stop_on_output_fault(Arc::clone(output));
+        }
         let status = reader.status();
         let shared = Arc::new(Shared {
+            output,
             skip: AtomicU64::new(0),
             armed: AtomicBool::new(false),
             finishing: AtomicBool::new(false),
@@ -125,6 +131,10 @@ impl Capture {
 
     pub(crate) fn frames(&self) -> u64 {
         self.shared.written.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn anchors_before_fault(&self) -> Option<(OutputAnchor, OutputAnchor)> {
+        self.shared.output.as_ref()?.anchors_before_fault()
     }
 
     pub(crate) fn first_sample_ns(&self) -> Option<u64> {
@@ -188,10 +198,16 @@ impl Capture {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> Result<(Receiver<Finished>, JoinHandle<()>), RecordingError> {
+    pub(crate) fn close_input(&mut self) -> Result<(), RecordingError> {
         self.check()?;
         drop(self.stream.take());
-        self.check()?;
+        self.check()
+    }
+
+    pub(crate) fn finish(mut self) -> Result<(Receiver<Finished>, JoinHandle<()>), RecordingError> {
+        if self.stream.is_some() {
+            self.close_input()?;
+        }
         self.shared.finishing.store(true, Ordering::Release);
         self.unpark();
         let worker = self
@@ -234,9 +250,15 @@ fn drain(
     let Some(result) = drain_into(shared, &mut reader, &mut writer, channels) else {
         return;
     };
+    let tail = shared
+        .output
+        .as_ref()
+        .and_then(|output| output.fault_time_ns())
+        .map_or(0, |fault| reader.status().tail_frames_after(fault));
+    let frames = writer.frames().saturating_sub(tail);
     let finished = match result {
-        Ok(()) if writer.frames() == 0 => Err(RecordingError::NoAudio),
-        Ok(()) => writer.finish().map_err(RecordingError::media),
+        Ok(()) if frames == 0 => Err(RecordingError::NoAudio),
+        Ok(()) => writer.finish_prefix(frames).map_err(RecordingError::media),
         Err(error) => Err(error),
     };
     if let Err(error) = &finished {

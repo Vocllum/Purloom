@@ -231,7 +231,6 @@ pub struct Session {
     notices_total: u64,
     swallowed_notice: Option<(String, u32, u64)>,
     dag_workers: usize,
-    pending_plugins: Vec<(u64, Vec<HostedPluginSlot>)>,
 }
 
 impl Session {
@@ -291,7 +290,6 @@ impl Session {
             notices_total: 0,
             swallowed_notice: None,
             dag_workers: 1,
-            pending_plugins: Vec::new(),
         };
         match spawn_worker(compile, tables.map(|config| config.build)) {
             Ok(worker) => {
@@ -329,12 +327,15 @@ impl Session {
         bus: u64,
         slots: Vec<HostedPluginSlot>,
     ) -> Result<(), EngineError> {
-        if let Some(host) = self.host.as_mut() {
-            host.control.set_bus_plugins(bus, slots)
-        } else {
-            self.pending_plugins.retain(|(id, _)| *id != bus);
-            self.pending_plugins.push((bus, slots));
-            Ok(())
+        match self
+            .host
+            .as_mut()
+            .filter(|host| host.telemetry.fault_cause().is_none())
+        {
+            Some(host) if host.banks.has_bus(bus) => host.control.set_bus_plugins(bus, slots),
+            _ if slots.is_empty() => Ok(()),
+            Some(_) => Err(EngineError::BusInvalid),
+            None => Err(EngineError::QueueFull),
         }
     }
 
@@ -598,11 +599,14 @@ impl Session {
             .map_or_else(Vec::new, |host| host.control.bus_peaks())
     }
 
+    pub(crate) fn recording_telemetry(&self) -> Option<Arc<Telemetry>> {
+        self.host.as_ref().map(|host| Arc::clone(&host.telemetry))
+    }
+
     pub(crate) fn recording_clock(&self) -> Option<crate::playback::PlaybackClock> {
-        let host = self
-            .host
-            .as_ref()
-            .filter(|_| self.state() == SessionState::Running)?;
+        let host = self.host.as_ref().filter(|host| {
+            self.state() == SessionState::Running && host.telemetry.fault_time_ns().is_none()
+        })?;
         let anchors = host
             .telemetry
             .output_anchors()
@@ -870,14 +874,6 @@ impl Session {
                 self.plan_version = version;
                 self.flush_midi_arm();
                 self.send_fixes(fixes);
-                let pending_plugins = std::mem::take(&mut self.pending_plugins);
-                for (bus, slots) in pending_plugins {
-                    if let Some(host) = self.host.as_mut() {
-                        if let Err(err) = host.control.set_bus_plugins(bus, slots) {
-                            self.note(format!("cannot attach hosted plugin slots: {err}"));
-                        }
-                    }
-                }
                 if let Some(diagnostics) =
                     diagnostics.filter(|_| self.state() == SessionState::Running)
                 {
@@ -984,14 +980,6 @@ impl Session {
                 });
                 self.flush_midi_arm();
                 self.send_fixes(fixes);
-                let pending_plugins = std::mem::take(&mut self.pending_plugins);
-                for (bus, slots) in pending_plugins {
-                    if let Some(host) = self.host.as_mut() {
-                        if let Err(err) = host.control.set_bus_plugins(bus, slots) {
-                            self.note(format!("cannot attach hosted plugin slots: {err}"));
-                        }
-                    }
-                }
                 if let Some(midi) = self.midi.as_mut() {
                     midi.bind(ports);
                 }

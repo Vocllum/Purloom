@@ -5,6 +5,7 @@ use std::sync::Arc;
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::midi::{parse_midi, MidiParse};
+use crate::Telemetry;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CaptureSpec {
@@ -35,6 +36,7 @@ impl CaptureSpec {
 struct Status {
     first_ns: AtomicU64,
     last_ns: AtomicU64,
+    last_frames: AtomicU64,
     stop_ns: AtomicU64,
     ended: AtomicBool,
     dropped: AtomicU64,
@@ -44,6 +46,7 @@ struct Status {
 pub struct CaptureInput {
     spec: CaptureSpec,
     rate: u32,
+    output: Option<Arc<Telemetry>>,
     frames: Producer<[f32; 2]>,
     status: Arc<Status>,
 }
@@ -55,6 +58,7 @@ pub struct CaptureReader {
 
 #[derive(Clone)]
 pub struct CaptureStatus {
+    rate: u32,
     status: Arc<Status>,
 }
 
@@ -67,6 +71,7 @@ pub fn capture_queue(
     let status = Arc::new(Status {
         first_ns: AtomicU64::new(u64::MAX),
         last_ns: AtomicU64::new(0),
+        last_frames: AtomicU64::new(0),
         stop_ns: AtomicU64::new(u64::MAX),
         ended: AtomicBool::new(false),
         dropped: AtomicU64::new(0),
@@ -76,17 +81,26 @@ pub fn capture_queue(
         CaptureInput {
             spec,
             rate,
+            output: None,
             frames: producer,
             status: Arc::clone(&status),
         },
         CaptureReader {
             frames: consumer,
-            status: CaptureStatus { status },
+            status: CaptureStatus { rate, status },
         },
     )
 }
 
+fn frames_before(first_ns: u64, stop_ns: u64, rate: u32) -> u128 {
+    (u128::from(stop_ns.saturating_sub(first_ns)) * u128::from(rate)).div_ceil(1_000_000_000)
+}
+
 impl CaptureInput {
+    pub fn stop_on_output_fault(&mut self, output: Arc<Telemetry>) {
+        self.output = Some(output);
+    }
+
     pub fn push<T: Copy>(
         &mut self,
         first_sample_ns: u64,
@@ -103,11 +117,15 @@ impl CaptureInput {
         if offered == 0 || self.status.ended.load(Ordering::Relaxed) {
             return;
         }
-        let stop = self.status.stop_ns.load(Ordering::Acquire);
-        let cutoff = (stop != u64::MAX).then(|| {
-            let ns = u128::from(stop.saturating_sub(first_sample_ns));
-            (ns * u128::from(self.rate)).div_ceil(1_000_000_000)
-        });
+        let mut stop = self.status.stop_ns.load(Ordering::Acquire);
+        if let Some(fault) = self
+            .output
+            .as_ref()
+            .and_then(|output| output.fault_time_ns())
+        {
+            stop = stop.min(fault);
+        }
+        let cutoff = (stop != u64::MAX).then(|| frames_before(first_sample_ns, stop, self.rate));
         let frames = cutoff.map_or(offered, |frames| frames.min(offered as u128) as usize);
         let kept = frames.min(self.frames.slots());
         let [left, right] = self.spec.channels.map(usize::from);
@@ -116,14 +134,19 @@ impl CaptureInput {
                 .frames
                 .push([convert(frame[left]), convert(frame[right])]);
         }
-        if kept != 0 && self.status.first_ns.load(Ordering::Relaxed) == u64::MAX {
+        if kept != 0 {
+            if self.status.first_ns.load(Ordering::Relaxed) == u64::MAX {
+                self.status
+                    .first_ns
+                    .store(first_sample_ns, Ordering::Release);
+            }
             self.status
-                .first_ns
+                .last_frames
+                .store(kept as u64, Ordering::Relaxed);
+            self.status
+                .last_ns
                 .store(first_sample_ns, Ordering::Release);
         }
-        self.status
-            .last_ns
-            .store(first_sample_ns, Ordering::Release);
         if frames != kept {
             self.status
                 .dropped
@@ -136,6 +159,13 @@ impl CaptureInput {
 }
 
 impl CaptureStatus {
+    /// Number of frames past the cutoff in the last accepted block, read after the stream closes.
+    pub fn tail_frames_after(&self, stop_ns: u64) -> u64 {
+        let before = frames_before(self.last_sample_block_ns(), stop_ns, self.rate);
+        let last = self.status.last_frames.load(Ordering::Relaxed);
+        u128::from(last).saturating_sub(before) as u64
+    }
+
     pub fn first_sample_ns(&self) -> Option<u64> {
         let time = self.status.first_ns.load(Ordering::Acquire);
         (time != u64::MAX).then_some(time)

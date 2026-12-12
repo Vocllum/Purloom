@@ -619,6 +619,10 @@ impl PlaybackPort for LivePlayback {
         self.session.as_ref()?.recording_clock()
     }
 
+    fn recording_telemetry(&self) -> Option<Arc<purloom_engine::Telemetry>> {
+        self.session.as_ref()?.recording_telemetry()
+    }
+
     fn take_peaks(&mut self) -> [f32; 2] {
         self.session
             .as_ref()

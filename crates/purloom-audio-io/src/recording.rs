@@ -47,7 +47,19 @@ impl RecordingWav {
     }
 
     pub fn finish(self) -> Result<PreparedRecording> {
-        self.writer.finish()?.get_ref().sync_all()?;
+        let frames = self.frames();
+        self.finish_prefix(frames)
+    }
+
+    /// Finalizes at most `frames` frames, removing any later samples before measuring the file.
+    pub fn finish_prefix(self, frames: u64) -> Result<PreparedRecording> {
+        let truncate = frames < self.frames();
+        let (out, bytes) = self.writer.finish(frames)?;
+        if truncate {
+            out.get_ref().set_len(bytes)?;
+        }
+        out.get_ref().sync_all()?;
+        drop(out);
         let wav = measure(&self.staged.path)?;
         Ok(PreparedRecording {
             staged: self.staged,

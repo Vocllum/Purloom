@@ -82,6 +82,7 @@ pub struct RecordedClip {
     pub start: Tick,
     pub sample_rate: u32,
     pub frames: u64,
+    pub salvaged_on_fault: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,12 +307,14 @@ impl Studio {
             }
             Some(self.editor.play_start())
         };
+        let output = self.recording_telemetry();
         let backend = self.recorder.backend()?;
         let capture = Capture::open(
             backend.as_mut(),
             &route,
             folder,
             clock.sample_rate,
+            output,
             Arc::clone(&self.exec.wake),
         )?;
         let status = RecordingStatus {
@@ -487,7 +490,8 @@ impl Studio {
                 take.job = next;
                 match take.job {
                     Job::Ready(media) if !self.editor.busy() => {
-                        let result = self.commit_recording(take.status, media);
+                        let result =
+                            self.commit_recording(take.status, media, take.salvaged_on_fault);
                         if take.salvaged_on_fault && result.is_ok() {
                             self.events.push(StudioEvent::Notice {
                                 kind: NoticeKind::Warning,
@@ -509,7 +513,6 @@ impl Studio {
         status: &mut RecordingStatus,
         tempo: &TempoMap,
     ) -> Result<CaptureStep, RecordingError> {
-        active.capture.check()?;
         let clock = match self.recording_clock() {
             Some(clock)
                 if clock.rebuilds == active.clock.rebuilds
@@ -518,9 +521,13 @@ impl Studio {
                 clock
             }
             _ => {
-                if status.start.is_none() && active.start_anchor.or(active.last_anchor).is_some() {
-                    let _ = active.align(status, tempo, active.clock);
+                active.capture.close_input()?;
+                let mut original = active.clock;
+                if let Some((first, last)) = active.capture.anchors_before_fault() {
+                    original.start_anchor = Some(first);
+                    original.anchor = Some(last);
                 }
+                active.align(status, tempo, original)?;
                 if status.start.is_some() {
                     active.capture.arm(active.skip);
                     return Ok(CaptureStep::SalvageOnFault);
@@ -528,9 +535,10 @@ impl Studio {
                 return Err(RecordingError::TransportChanged);
             }
         };
+        active.capture.check()?;
         active.check_clock(clock)?;
         active.align(status, tempo, clock)?;
-        if active.capture.ended() {
+        if active.stop_at.is_some() && active.capture.ended() {
             if status.start.is_none() {
                 return Err(RecordingError::NoAudio);
             }
@@ -570,6 +578,7 @@ impl Studio {
         &mut self,
         status: RecordingStatus,
         media: PreparedRecording,
+        salvaged_on_fault: bool,
     ) -> Result<RecordedClip, RecordingError> {
         let start = status.start.ok_or(RecordingError::NoAudio)?;
         let published = media
@@ -588,6 +597,7 @@ impl Studio {
                     start: loop_range.start,
                     sample_rate: status.sample_rate,
                     frames,
+                    salvaged_on_fault,
                 });
             }
         }
@@ -614,6 +624,7 @@ impl Studio {
             start,
             sample_rate: status.sample_rate,
             frames,
+            salvaged_on_fault,
         })
     }
 

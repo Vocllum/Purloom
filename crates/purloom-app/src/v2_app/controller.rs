@@ -616,7 +616,9 @@ impl V2Controller {
                 } => {
                     self.record_error(format!("Recording error: {err:?}"));
                 }
-                StudioEvent::RecordingFinished { result: Ok(_), .. } => {
+                StudioEvent::RecordingFinished {
+                    result: Ok(clip), ..
+                } if !clip.salvaged_on_fault => {
                     self.record_notice("Recording saved");
                 }
                 StudioEvent::RecoveryOffered { folder, info } => {

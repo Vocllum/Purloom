@@ -110,6 +110,9 @@ pub trait PlaybackPort {
     fn recording_clock(&self) -> Option<PlaybackClock> {
         None
     }
+    fn recording_telemetry(&self) -> Option<Arc<purloom_engine::Telemetry>> {
+        None
+    }
     fn track_peaks(&self) -> Vec<(TrackId, [f32; 2])> {
         Vec::new()
     }
