@@ -1169,21 +1169,30 @@ impl V2Controller {
         project_path: &Path,
     ) -> Result<RecoverySnapshotInfo, String> {
         self.finish_active_gesture();
-        let recovered = Studio::recover_from_journal(project_path).map_err(|e| {
+        let project_dir = resolve_project_dir(project_path);
+        let result = if let Some(root) = self
+            .owned_starter_dir
+            .as_deref()
+            .filter(|_| !crate::lifecycle::project_file(&project_dir).is_file())
+        {
+            self.studio
+                .take_recovery_offer(&project_dir)
+                .and_then(|slot| {
+                    let starter = self
+                        .studio
+                        .folder()
+                        .ok_or(crate::studio::RecoveryError::NoFolder)?;
+                    let (project, folder, next) = slot.restore(root, starter)?;
+                    Ok((project, folder, Some(next)))
+                })
+        } else {
+            Studio::recover_from_journal(project_path).map(|project| (project, project_dir, None))
+        };
+        let (recovered, working_dir, resumed) = result.map_err(|e| {
             let msg = format!("恢复失败：{e}");
             self.record_error(msg.clone());
             msg
         })?;
-        let project_dir = resolve_project_dir(project_path);
-        let is_unsaved_slot = !crate::lifecycle::project_file(&project_dir).is_file()
-            && self.owned_starter_dir.is_some();
-        let working_dir = if is_unsaved_slot {
-            self.owned_starter_dir
-                .clone()
-                .unwrap_or_else(|| project_dir.clone())
-        } else {
-            project_dir.clone()
-        };
         let statuses: BTreeMap<purloom_core::AssetId, AssetStatus> = recovered
             .project
             .assets()
@@ -1203,8 +1212,8 @@ impl V2Controller {
         self.was_playing = false;
         self.studio
             .load_imported_project(recovered.project, statuses, working_dir, "");
-        if is_unsaved_slot {
-            self.studio.set_recovery_folder_override(Some(project_dir));
+        if let Some(slot) = resumed {
+            self.studio.resume_unsaved_slot(slot);
         } else {
             self.replace_owned_dir(None);
         }
@@ -1218,8 +1227,12 @@ impl V2Controller {
 
     pub fn discard_crash_recovery(&mut self, project_path: &Path) -> Result<(), String> {
         let project_dir = resolve_project_dir(project_path);
-        let clear_res = if !crate::lifecycle::project_file(&project_dir).is_file() {
-            crate::lifecycle::recovery::remove_unsaved_recovery_slot(&project_dir)
+        let clear_res = if !crate::lifecycle::project_file(&project_dir).is_file()
+            && self.studio.unsaved_recovery_root().is_some()
+        {
+            self.studio
+                .take_recovery_offer(&project_dir)
+                .and_then(|slot| slot.remove().map_err(Into::into))
                 .map_err(|e| e.to_string())
         } else {
             Studio::clear_recovery(project_path).map_err(|e| e.to_string())

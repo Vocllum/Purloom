@@ -4,11 +4,12 @@ use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use purloom_audio_io::{
     atomic_write_bytes, atomic_write_stream_with, hash_regular_file_bounded,
-    is_regular_non_symlink, NoopWriteHook,
+    is_regular_non_symlink, NoopWriteHook, ParentDirectory, StagedTemp,
 };
 use purloom_core::{
     open_project, save_to_string, validate_project, Project, MAX_PROJECT_FILE_BYTES,
@@ -304,13 +305,28 @@ pub fn write_checkpoint(
     revision: u64,
 ) -> Result<RecoverySnapshotInfo, JournalError> {
     let project_dir = resolve_project_dir(project_path);
+    let _lease = lease_if_slot(&project_dir)?;
+    publish_checkpoint(&project_dir, project, revision)
+}
+
+fn publish_checkpoint(
+    project_dir: &Path,
+    project: &Project,
+    revision: u64,
+) -> Result<RecoverySnapshotInfo, JournalError> {
     let recovery_dir = project_dir.join(RECOVERY_DIR_NAME);
     ensure_regular_recovery_dir(&recovery_dir)?;
 
     let serialized = save_to_string(project);
     let checkpoint_bytes = serialized.len() as u64;
-    let checkpoint_file = format!("checkpoint-rev-{revision}.purloom");
-    let checkpoint_path = recovery_dir.join(&checkpoint_file);
+    let mut checkpoint_file = format!("checkpoint-rev-{revision}.purloom");
+    let mut checkpoint_path = recovery_dir.join(&checkpoint_file);
+    let mut sequence = 0_u64;
+    while is_regular_non_symlink(&checkpoint_path).map_err(io_at(&checkpoint_path))? {
+        sequence += 1;
+        checkpoint_file = format!("checkpoint-rev-{revision}-{sequence}.purloom");
+        checkpoint_path = recovery_dir.join(&checkpoint_file);
+    }
 
     let mut hook = NoopWriteHook;
     let checkpoint_blake3 = atomic_write_stream_with(
@@ -323,7 +339,7 @@ pub fn write_checkpoint(
         source,
     })?;
 
-    let project_identity = project_identity_for(&project_dir);
+    let project_identity = project_identity_for(project_dir);
     let timestamp_ms = now_epoch_ms();
     let manifest = RecoveryJournalManifest {
         format: JOURNAL_FORMAT.to_owned(),
@@ -362,6 +378,7 @@ pub fn write_checkpoint(
 
 pub fn mark_clean_shutdown(project_path: &Path, revision: u64) -> Result<(), JournalError> {
     let project_dir = resolve_project_dir(project_path);
+    let _lease = lease_if_slot(&project_dir)?;
     let recovery_dir = project_dir.join(RECOVERY_DIR_NAME);
     if !recovery_dir.exists() {
         return Ok(());
@@ -419,7 +436,13 @@ pub fn probe(project_path: &Path) -> RecoveryProbe {
 }
 
 pub fn recover(project_path: &Path) -> Result<RecoveredProject, JournalError> {
-    let recovery_dir = recovery_dir_for(project_path);
+    let project_dir = resolve_project_dir(project_path);
+    let _lease = lease_if_slot(&project_dir)?;
+    load_checkpoint(&project_dir)
+}
+
+fn load_checkpoint(project_dir: &Path) -> Result<RecoveredProject, JournalError> {
+    let recovery_dir = project_dir.join(RECOVERY_DIR_NAME);
     let journal_path = recovery_dir.join(RECOVERY_JOURNAL_FILE);
     let manifest = match read_manifest(&journal_path) {
         Ok(Some(manifest)) => manifest,
@@ -437,7 +460,13 @@ pub fn recover(project_path: &Path) -> Result<RecoveredProject, JournalError> {
 }
 
 pub fn clear(project_path: &Path) -> Result<(), JournalError> {
-    let recovery_dir = recovery_dir_for(project_path);
+    let project_dir = resolve_project_dir(project_path);
+    let _lease = lease_if_slot(&project_dir)?;
+    clear_checkpoint(&project_dir)
+}
+
+fn clear_checkpoint(project_dir: &Path) -> Result<(), JournalError> {
+    let recovery_dir = project_dir.join(RECOVERY_DIR_NAME);
     match fs::symlink_metadata(&recovery_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -513,83 +542,344 @@ pub fn next_unsaved_recovery_slot(root: &Path) -> PathBuf {
     ))
 }
 
+#[derive(Debug)]
+pub enum Cleanup {
+    Clear(PathBuf),
+    Reset(UnsavedSlot),
+    Remove(UnsavedSlot),
+    CleanShutdown { folder: PathBuf, revision: u64 },
+}
+
+impl Cleanup {
+    pub(crate) fn run(self) -> Result<(), JournalError> {
+        match self {
+            Self::Clear(folder) => clear(&folder),
+            Self::Reset(slot) => clear_checkpoint(&slot.path),
+            Self::Remove(slot) => slot.remove(),
+            Self::CleanShutdown { folder, revision } => mark_clean_shutdown(&folder, revision),
+        }
+    }
+}
+
+const SLOT_LOCK: &str = ".purloom-session.lock";
+
+fn io_at(path: &Path) -> impl FnOnce(io::Error) -> JournalError + '_ {
+    move |source| JournalError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+fn try_lease(slot: &Path, fresh: bool) -> Result<fs::File, JournalError> {
+    let marker = slot.join(SLOT_LOCK);
+    let open = || -> io::Result<fs::File> {
+        if !fs::symlink_metadata(slot)?.is_dir() {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "恢复目录不可用"));
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true);
+        match fs::symlink_metadata(&marker) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(io::Error::new(ErrorKind::InvalidInput, "恢复锁文件不可用")),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if !fresh && !fs::symlink_metadata(slot.join(RECOVERY_DIR_NAME))?.is_dir() {
+                    return Err(io::Error::new(ErrorKind::InvalidInput, "恢复目录不可用"));
+                }
+                options.create_new(true);
+            }
+            Err(error) => return Err(error),
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(0);
+        }
+        let file = options.open(&marker)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
+            const LOCK_EX: i32 = 2;
+            const LOCK_NB: i32 = 4;
+            extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            // SAFETY: The file owns this live descriptor throughout the nonblocking flock call.
+            if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let held = file.metadata()?;
+            let current = fs::symlink_metadata(&marker)?;
+            if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+                return Err(io::Error::new(ErrorKind::WouldBlock, "恢复槽已变更"));
+            }
+        }
+        Ok(file)
+    };
+    open().map_err(io_at(&marker))
+}
+
+fn lease_if_slot(dir: &Path) -> Result<Option<fs::File>, JournalError> {
+    match fs::symlink_metadata(dir.join(SLOT_LOCK)) {
+        Ok(_) => try_lease(dir, false).map(Some),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_at(dir)(error)),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UnsavedSlot {
+    path: PathBuf,
+    lease: Arc<Mutex<Option<fs::File>>>,
+}
+
+impl UnsavedSlot {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            lease: Arc::default(),
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn claim(path: &Path) -> Result<Self, JournalError> {
+        let lease = try_lease(path, false)?;
+        Ok(Self {
+            path: path.to_owned(),
+            lease: Arc::new(Mutex::new(Some(lease))),
+        })
+    }
+
+    fn create(&self) -> Result<fs::File, JournalError> {
+        let root = self.path.parent().ok_or(JournalError::NotAvailable)?;
+        ensure_regular_recovery_dir(root)?;
+        ensure_regular_recovery_dir(&self.path)?;
+        for entry in fs::read_dir(&self.path).map_err(io_at(&self.path))? {
+            if entry.map_err(io_at(&self.path))?.file_name() != SLOT_LOCK {
+                return Err(JournalError::NotAvailable);
+            }
+        }
+        try_lease(&self.path, true)
+    }
+
+    pub(crate) fn write(
+        &self,
+        folder: &Path,
+        project: &Project,
+        revision: u64,
+    ) -> Result<RecoverySnapshotInfo, JournalError> {
+        let mut lease = self
+            .lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if lease.is_none() {
+            *lease = Some(self.create()?);
+        }
+        let recovery = self.path.join(RECOVERY_DIR_NAME);
+        ensure_regular_recovery_dir(&recovery)?;
+        let assets = recovery.join("assets");
+        ensure_regular_recovery_dir(&assets)?;
+        for asset in project.assets().values() {
+            let source = media_path(folder, &asset.rel_path, false)?;
+            let target = assets.join(&asset.content_hash);
+            copy_verified(&source, &target, &asset.content_hash).map_err(io_at(&source))?;
+        }
+        let info = publish_checkpoint(&self.path, project, revision)?;
+        let keep: std::collections::HashSet<_> = project
+            .assets()
+            .values()
+            .map(|a| a.content_hash.as_str())
+            .collect();
+        if let Ok(entries) = fs::read_dir(&assets) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if let Some(hash) = name.to_str() {
+                    if hash.len() == 64
+                        && hash.bytes().all(|ch| ch.is_ascii_hexdigit())
+                        && !keep.contains(hash)
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+        Ok(info)
+    }
+
+    pub(crate) fn restore(
+        self,
+        working_root: &Path,
+        starter: &Path,
+    ) -> Result<(RecoveredProject, PathBuf, Self), JournalError> {
+        let old = self.path.join(RECOVERY_DIR_NAME);
+        if !fs::symlink_metadata(&old).map_err(io_at(&old))?.is_dir() {
+            return Err(JournalError::NotAvailable);
+        }
+        let mut recovered = load_checkpoint(&self.path)?;
+        let assets = old.join("assets");
+        let legacy = !assets.try_exists().map_err(io_at(&assets))?;
+        if !legacy {
+            ensure_regular_recovery_dir(&assets)?;
+        }
+        let root = self.path.parent().ok_or(JournalError::NotAvailable)?;
+        let next = Self::new(next_unsaved_recovery_slot(root));
+        let new = next.path.join(RECOVERY_DIR_NAME);
+        let folder = working_root.join(next.path.file_name().ok_or(JournalError::NotAvailable)?);
+        fs::create_dir(&folder).map_err(io_at(&folder))?;
+        let prepare = || -> Result<(), JournalError> {
+            for asset in recovered.project.assets().values() {
+                let source = if legacy {
+                    media_path(starter, &asset.rel_path, false)?
+                } else {
+                    assets.join(&asset.content_hash)
+                };
+                let target = media_path(&folder, &asset.rel_path, true)?;
+                copy_verified(&source, &target, &asset.content_hash).map_err(io_at(&target))?;
+            }
+            *next
+                .lease
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next.create()?);
+            fs::rename(&old, &new).map_err(io_at(&old))
+        };
+        if let Err(error) = prepare() {
+            let _ = fs::remove_dir_all(&folder);
+            let _ = next.remove();
+            return Err(error);
+        }
+        recovered.info.journal_path = new.join(RECOVERY_JOURNAL_FILE);
+        recovered.info.checkpoint_path = new.join(&recovered.info.checkpoint_file);
+        let _ = self.remove();
+        Ok((recovered, folder, next))
+    }
+
+    pub(crate) fn remove(self) -> Result<(), JournalError> {
+        let mut lease = self
+            .lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if lease.is_none() {
+            return Ok(());
+        }
+        clear_checkpoint(&self.path)?;
+        #[cfg(windows)]
+        lease.take();
+        let marker = self.path.join(SLOT_LOCK);
+        fs::remove_file(&marker).map_err(io_at(&marker))?;
+        lease.take();
+        fs::remove_dir(&self.path).map_err(io_at(&self.path))
+    }
+}
+
+fn media_path(folder: &Path, relative: &str, create: bool) -> Result<PathBuf, JournalError> {
+    let mut path = folder.to_owned();
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if part.eq_ignore_ascii_case(RECOVERY_DIR_NAME) {
+            return Err(JournalError::Corrupted(
+                "音频素材路径指向恢复目录".to_owned(),
+            ));
+        }
+        path.push(part);
+        if parts.peek().is_some() {
+            if create {
+                ensure_regular_recovery_dir(&path)?;
+            } else if !fs::symlink_metadata(&path).map_err(io_at(&path))?.is_dir() {
+                return Err(JournalError::Corrupted("音频素材目录不可用".to_owned()));
+            }
+        }
+    }
+    Ok(path)
+}
+
+fn copy_verified(source: &Path, target: &Path, hash: &str) -> io::Result<()> {
+    const MAX_WAV_BYTES: u64 = u32::MAX as u64 + 8;
+    if is_regular_non_symlink(target)? {
+        if hash_regular_file_bounded(target, MAX_WAV_BYTES)?.1 == hash {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "同名音频素材内容不一致",
+        ));
+    }
+    if !is_regular_non_symlink(source)? || fs::metadata(source)?.len() > MAX_WAV_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "音频素材丢失或不可用",
+        ));
+    }
+    let stage_name = target.with_file_name(hash);
+    let (stage, mut output) = StagedTemp::create_for(&stage_name)?;
+    io::copy(&mut fs::File::open(source)?, &mut output)?;
+    output.sync_all()?;
+    drop(output);
+    if hash_regular_file_bounded(stage.path(), MAX_WAV_BYTES)?.1 != hash {
+        return Err(io::Error::new(ErrorKind::InvalidData, "音频素材校验失败"));
+    }
+    fs::hard_link(stage.path(), target)?;
+    ParentDirectory::open(target)?.sync()
+}
+
 pub fn probe_latest_unsaved_recovery(
     root: &Path,
     exclude_slot: Option<&Path>,
 ) -> Option<(PathBuf, RecoveryProbe)> {
+    claim_latest_unsaved(root, exclude_slot).map(|(slot, probe)| (slot.path, probe))
+}
+
+pub(crate) fn claim_latest_unsaved(
+    root: &Path,
+    exclude_slot: Option<&Path>,
+) -> Option<(UnsavedSlot, RecoveryProbe)> {
+    if !fs::symlink_metadata(root).ok()?.is_dir() {
+        return None;
+    }
     let entries = fs::read_dir(root).ok()?;
     let exclude_canon = exclude_slot.and_then(|p| fs::canonicalize(p).ok());
-    let mut best_available: Option<(PathBuf, RecoverySnapshotInfo)> = None;
-    let mut first_corrupted: Option<(PathBuf, RecoveryProbe)> = None;
-
+    let mut best: Option<(UnsavedSlot, RecoverySnapshotInfo)> = None;
+    let mut damaged = None;
     for entry in entries.flatten() {
-        let slot_path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&slot_path) else {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            || !fs::symlink_metadata(path.join(RECOVERY_DIR_NAME)).is_ok_and(|m| m.is_dir())
+            || super::project_file(&path).is_file()
+            || exclude_slot == Some(path.as_path())
+            || exclude_canon
+                .as_ref()
+                .is_some_and(|excluded| fs::canonicalize(&path).is_ok_and(|dir| dir == *excluded))
+        {
+            continue;
+        }
+        let Ok(slot) = UnsavedSlot::claim(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            continue;
-        }
-        if let Some(excluded) = exclude_slot {
-            if slot_path == excluded {
-                continue;
-            }
-            if let (Some(ex), Ok(cur)) = (&exclude_canon, fs::canonicalize(&slot_path)) {
-                if cur == *ex {
-                    continue;
-                }
-            }
-        }
-        match probe(&slot_path) {
+        match probe(&path) {
             RecoveryProbe::Available(info) => {
-                let replace = best_available.as_ref().is_none_or(|(_, best)| {
-                    (info.timestamp_ms, info.revision) > (best.timestamp_ms, best.revision)
-                });
-                if replace {
-                    best_available = Some((slot_path, info));
+                if best.as_ref().is_none_or(|(_, other)| {
+                    (info.timestamp_ms, info.revision) > (other.timestamp_ms, other.revision)
+                }) {
+                    best = Some((slot, info));
                 }
             }
-            RecoveryProbe::Corrupted {
-                reason,
-                journal_path,
-            } => {
-                if first_corrupted.is_none() {
-                    first_corrupted = Some((
-                        slot_path,
-                        RecoveryProbe::Corrupted {
-                            reason,
-                            journal_path,
-                        },
-                    ));
-                }
+            broken @ RecoveryProbe::Corrupted { .. } if damaged.is_none() => {
+                damaged = Some((slot, broken))
             }
-            RecoveryProbe::Clean | RecoveryProbe::None => {}
+            _ => {}
         }
     }
-
-    if let Some((slot, info)) = best_available {
-        Some((slot, RecoveryProbe::Available(info)))
-    } else {
-        first_corrupted
-    }
+    best.map(|(slot, info)| (slot, RecoveryProbe::Available(info)))
+        .or(damaged)
 }
 
 pub fn remove_unsaved_recovery_slot(slot_dir: &Path) -> Result<(), JournalError> {
-    clear(slot_dir)?;
-    match fs::symlink_metadata(slot_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Ok(());
-            }
-            let _ = fs::remove_dir(slot_dir);
-            Ok(())
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(JournalError::Io {
-            path: slot_dir.to_path_buf(),
-            source,
-        }),
+    if !slot_dir.try_exists().map_err(io_at(slot_dir))? {
+        return Ok(());
     }
+    UnsavedSlot::claim(slot_dir)?.remove()
 }
 
 #[cfg(test)]

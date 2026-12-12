@@ -4,7 +4,7 @@ use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use purloom_audio_io::{import_wav_into, Error as AudioError, ImportedWav};
@@ -101,14 +101,17 @@ pub enum Job {
         revision: u64,
         snapshot: Project,
         folder: PathBuf,
+        slot: Option<recovery::UnsavedSlot>,
     },
     Probe {
         generation: Generation,
         folder: PathBuf,
+        claim: Option<Arc<OnceLock<recovery::UnsavedSlot>>>,
     },
     ClearRecovery {
         generation: Generation,
-        folder: PathBuf,
+        cleanup: recovery::Cleanup,
+        completion: Option<Sender<Result<(), recovery::JournalError>>>,
     },
 }
 
@@ -302,27 +305,60 @@ fn run(job: Job) -> Done {
             revision,
             snapshot,
             folder,
+            slot,
         } => Done::Checkpointed {
             generation,
             revision,
             result: run_guarded(|| {
-                recovery::write_checkpoint(&folder, &snapshot, revision)
-                    .map_err(|error| error.to_string())
-            }),
-        },
-        Job::Probe { generation, folder } => Done::Probed {
-            generation,
-            probe: run_guarded(|| Ok(recovery::probe(&folder))).unwrap_or_else(|reason| {
-                RecoveryProbe::Corrupted {
-                    reason,
-                    journal_path: recovery::recovery_dir_for(&folder)
-                        .join(recovery::RECOVERY_JOURNAL_FILE),
+                match slot {
+                    Some(slot) => slot.write(&folder, &snapshot, revision),
+                    None => recovery::write_checkpoint(&folder, &snapshot, revision),
                 }
+                .map_err(|error| error.to_string())
             }),
         },
-        Job::ClearRecovery { generation, folder } => Done::RecoveryCleared {
+        Job::Probe {
             generation,
-            result: run_guarded(|| recovery::clear(&folder).map_err(|error| error.to_string())),
+            folder,
+            claim,
+        } => Done::Probed {
+            generation,
+            probe: run_guarded(|| {
+                let Some(claim) = claim else {
+                    return Ok(recovery::probe(&folder));
+                };
+                let Some((slot, probe)) = recovery::claim_latest_unsaved(&folder, None) else {
+                    return Ok(RecoveryProbe::None);
+                };
+                if matches!(probe, RecoveryProbe::Available(_)) {
+                    claim.set(slot).map_err(|_| "已选择恢复槽".to_owned())?;
+                }
+                Ok(probe)
+            })
+            .unwrap_or_else(|reason| RecoveryProbe::Corrupted {
+                reason,
+                journal_path: recovery::recovery_dir_for(&folder)
+                    .join(recovery::RECOVERY_JOURNAL_FILE),
+            }),
+        },
+        Job::ClearRecovery {
+            generation,
+            cleanup,
+            completion,
+        } => Done::RecoveryCleared {
+            generation,
+            result: run_guarded(|| {
+                let result = cleanup.run();
+                let result = if let Some(sender) = completion {
+                    match sender.send(result) {
+                        Ok(()) => return Ok(()),
+                        Err(unsent) => unsent.0,
+                    }
+                } else {
+                    result
+                };
+                result.map_err(|error| error.to_string())
+            }),
         },
     }
 }
