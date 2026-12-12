@@ -845,10 +845,38 @@ pub struct Vst3PolyPressureEvent {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct Vst3DataEvent {
+    pub size: u32,
+    pub r#type: u32,
+    pub bytes: *const u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Vst3NoteExpressionValueEvent {
+    pub type_id: u32,
+    pub note_id: i32,
+    pub value: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Vst3NoteExpressionTextEvent {
+    pub type_id: u32,
+    pub note_id: i32,
+    pub text_len: u32,
+    pub text: *const Char16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub union Vst3EventData {
     pub note_on: Vst3NoteOnEvent,
     pub note_off: Vst3NoteOffEvent,
+    pub data: Vst3DataEvent,
     pub poly_pressure: Vst3PolyPressureEvent,
+    pub note_expression_value: Vst3NoteExpressionValueEvent,
+    pub note_expression_text: Vst3NoteExpressionTextEvent,
 }
 
 #[repr(C)]
@@ -1778,11 +1806,30 @@ static HOST_PARAM_CHANGES_VTBL: IParameterChangesVtbl = IParameterChangesVtbl {
 // Host COM Object: IEventList
 // =========================================================================
 
+impl Vst3Event {
+    fn live(sample_offset: i32, kind: u16, data: Vst3EventData) -> Self {
+        Self {
+            bus_index: 0,
+            sample_offset,
+            ppq_position: 0.0,
+            flags: K_EVENT_IS_LIVE,
+            r#type: kind,
+            data,
+        }
+    }
+
+    fn note_off(sample_offset: i32, note_off: Vst3NoteOffEvent) -> Self {
+        Self::live(sample_offset, K_NOTE_OFF_EVENT, Vst3EventData { note_off })
+    }
+}
+
 #[repr(C)]
 pub struct HostEventList {
     vtbl: *const IEventListVtbl,
     ref_count: AtomicU32,
     events: Vec<Vst3Event>,
+    held_notes: Vec<Vst3NoteOffEvent>,
+    released_notes: Vec<Vst3NoteOffEvent>,
 }
 
 impl HostEventList {
@@ -1792,6 +1839,8 @@ impl HostEventList {
             vtbl: &HOST_EVENT_LIST_VTBL,
             ref_count: AtomicU32::new(1),
             events: Vec::with_capacity(64),
+            held_notes: Vec::with_capacity(64),
+            released_notes: Vec::with_capacity(64),
         })
     }
 
@@ -1799,10 +1848,87 @@ impl HostEventList {
         self.events.clear();
     }
 
+    pub(super) fn has_held_notes(&self) -> bool {
+        !self.held_notes.is_empty()
+    }
+
+    fn note_on(&mut self, offset: i32, channel: i16, pitch: i16, note_id: i32, velocity: f32) {
+        self.released_notes
+            .retain(|note| (note.channel, note.pitch, note.note_id) != (channel, pitch, note_id));
+        self.held_notes.push(Vst3NoteOffEvent {
+            channel,
+            pitch,
+            note_id,
+            velocity: 0.0,
+            tuning: 0.0,
+        });
+        let note_on = Vst3NoteOnEvent {
+            channel,
+            pitch,
+            note_id,
+            velocity,
+            length: 0,
+            tuning: 0.0,
+        };
+        self.events.push(Vst3Event::live(
+            offset,
+            K_NOTE_ON_EVENT,
+            Vst3EventData { note_on },
+        ));
+    }
+
+    fn note_off(&mut self, offset: i32, channel: i16, pitch: i16, note_id: i32, velocity: f32) {
+        let matches = |note: &Vst3NoteOffEvent| {
+            (note.channel, note.pitch, note.note_id) == (channel, pitch, note_id)
+        };
+        if let Some(index) = self.held_notes.iter().position(matches) {
+            self.held_notes.swap_remove(index);
+        } else if let Some(index) = self.released_notes.iter().position(matches) {
+            self.released_notes.swap_remove(index);
+            return;
+        }
+        let note_off = Vst3NoteOffEvent {
+            channel,
+            pitch,
+            note_id,
+            velocity,
+            tuning: 0.0,
+        };
+        self.events.push(Vst3Event::note_off(offset, note_off));
+    }
+
+    fn release_notes(&mut self, offset: i32, channel: Option<i16>) {
+        let selected = |note: &Vst3NoteOffEvent| channel.is_none_or(|c| c == note.channel);
+        if !self.held_notes.iter().any(selected) {
+            return;
+        }
+        self.released_notes.retain(|past| {
+            !self.held_notes.iter().any(|held| {
+                selected(held) && held.channel == past.channel && held.pitch == past.pitch
+            })
+        });
+        self.held_notes.retain(|note| {
+            if !selected(note) {
+                return true;
+            }
+            self.released_notes.push(*note);
+            self.events.push(Vst3Event::note_off(offset, *note));
+            false
+        });
+    }
+
     pub fn refill_from_host_events(&mut self, events: &[Event]) {
         self.events.clear();
+        let mut sorted;
+        let events = if events.is_sorted_by_key(|event| event.sample_offset) {
+            events
+        } else {
+            sorted = events.to_vec();
+            sorted.sort_by_key(|event| event.sample_offset);
+            &sorted
+        };
         for ev in events {
-            let sample_offset = ev.sample_offset as i32;
+            let offset = ev.sample_offset as i32;
             match ev.kind {
                 EventKind::NoteOn {
                     channel,
@@ -1810,23 +1936,13 @@ impl HostEventList {
                     note_id,
                     velocity,
                 } => {
-                    self.events.push(Vst3Event {
-                        bus_index: 0,
-                        sample_offset,
-                        ppq_position: 0.0,
-                        flags: K_EVENT_IS_LIVE,
-                        r#type: K_NOTE_ON_EVENT,
-                        data: Vst3EventData {
-                            note_on: Vst3NoteOnEvent {
-                                channel: channel as i16,
-                                pitch: key as i16,
-                                tuning: 0.0,
-                                velocity: velocity.clamp(0.0, 1.0) as f32,
-                                length: 0,
-                                note_id,
-                            },
-                        },
-                    });
+                    self.note_on(
+                        offset,
+                        channel as i16,
+                        key as i16,
+                        note_id,
+                        velocity.clamp(0.0, 1.0) as f32,
+                    );
                 }
                 EventKind::NoteOff {
                     channel,
@@ -1834,124 +1950,78 @@ impl HostEventList {
                     note_id,
                     velocity,
                 } => {
-                    self.events.push(Vst3Event {
-                        bus_index: 0,
-                        sample_offset,
-                        ppq_position: 0.0,
-                        flags: K_EVENT_IS_LIVE,
-                        r#type: K_NOTE_OFF_EVENT,
-                        data: Vst3EventData {
-                            note_off: Vst3NoteOffEvent {
-                                channel: channel as i16,
-                                pitch: key as i16,
-                                velocity: velocity.clamp(0.0, 1.0) as f32,
-                                note_id,
-                                tuning: 0.0,
-                            },
-                        },
-                    });
+                    self.note_off(
+                        offset,
+                        channel as i16,
+                        key as i16,
+                        note_id,
+                        velocity.clamp(0.0, 1.0) as f32,
+                    );
                 }
                 EventKind::NoteChoke {
                     channel,
                     key,
                     note_id,
                 } => {
-                    self.events.push(Vst3Event {
-                        bus_index: 0,
-                        sample_offset,
-                        ppq_position: 0.0,
-                        flags: K_EVENT_IS_LIVE,
-                        r#type: K_NOTE_OFF_EVENT,
-                        data: Vst3EventData {
-                            note_off: Vst3NoteOffEvent {
-                                channel: channel as i16,
-                                pitch: key as i16,
-                                velocity: 0.0,
-                                note_id,
-                                tuning: 0.0,
-                            },
-                        },
-                    });
+                    self.note_off(offset, channel as i16, key as i16, note_id, 0.0);
                 }
-                EventKind::Midi { data, .. } => {
-                    if let Some(decoded) = decode_midi_channel_message(data) {
-                        match decoded {
-                            DecodedMidiMessage::NoteOn {
-                                channel,
-                                key,
-                                velocity,
-                            } => {
-                                self.events.push(Vst3Event {
-                                    bus_index: 0,
-                                    sample_offset,
-                                    ppq_position: 0.0,
-                                    flags: K_EVENT_IS_LIVE,
-                                    r#type: K_NOTE_ON_EVENT,
-                                    data: Vst3EventData {
-                                        note_on: Vst3NoteOnEvent {
-                                            channel: i16::from(channel),
-                                            pitch: i16::from(key),
-                                            tuning: 0.0,
-                                            velocity: f32::from(velocity) / 127.0,
-                                            length: 0,
-                                            note_id: -1,
-                                        },
-                                    },
-                                });
-                            }
-                            DecodedMidiMessage::NoteOff {
-                                channel,
-                                key,
-                                velocity,
-                            } => {
-                                self.events.push(Vst3Event {
-                                    bus_index: 0,
-                                    sample_offset,
-                                    ppq_position: 0.0,
-                                    flags: K_EVENT_IS_LIVE,
-                                    r#type: K_NOTE_OFF_EVENT,
-                                    data: Vst3EventData {
-                                        note_off: Vst3NoteOffEvent {
-                                            channel: i16::from(channel),
-                                            pitch: i16::from(key),
-                                            velocity: f32::from(velocity) / 127.0,
-                                            note_id: -1,
-                                            tuning: 0.0,
-                                        },
-                                    },
-                                });
-                            }
-                            DecodedMidiMessage::PolyAftertouch {
-                                channel,
-                                key,
-                                pressure,
-                            } => {
-                                self.events.push(Vst3Event {
-                                    bus_index: 0,
-                                    sample_offset,
-                                    ppq_position: 0.0,
-                                    flags: K_EVENT_IS_LIVE,
-                                    r#type: K_POLY_PRESSURE_EVENT,
-                                    data: Vst3EventData {
-                                        poly_pressure: Vst3PolyPressureEvent {
-                                            channel: i16::from(channel),
-                                            pitch: i16::from(key),
-                                            pressure: f32::from(pressure) / 127.0,
-                                            note_id: -1,
-                                        },
-                                    },
-                                });
-                            }
-                            DecodedMidiMessage::ControlChange { .. }
-                            | DecodedMidiMessage::ChannelAftertouch { .. }
-                            | DecodedMidiMessage::PitchBend { .. } => {}
-                        }
+                EventKind::Midi { data, .. } => match decode_midi_channel_message(data) {
+                    Some(DecodedMidiMessage::NoteOn {
+                        channel,
+                        key,
+                        velocity,
+                    }) => {
+                        self.note_on(
+                            offset,
+                            channel.into(),
+                            key.into(),
+                            -1,
+                            f32::from(velocity) / 127.0,
+                        );
                     }
-                }
-                EventKind::ParamValue { .. } | EventKind::AllNotesOff | EventKind::AllSoundOff => {}
+                    Some(DecodedMidiMessage::NoteOff {
+                        channel,
+                        key,
+                        velocity,
+                    }) => {
+                        self.note_off(
+                            offset,
+                            channel.into(),
+                            key.into(),
+                            -1,
+                            f32::from(velocity) / 127.0,
+                        );
+                    }
+                    Some(DecodedMidiMessage::PolyAftertouch {
+                        channel,
+                        key,
+                        pressure,
+                    }) => {
+                        let poly_pressure = Vst3PolyPressureEvent {
+                            channel: channel.into(),
+                            pitch: key.into(),
+                            pressure: f32::from(pressure) / 127.0,
+                            note_id: -1,
+                        };
+                        self.events.push(Vst3Event::live(
+                            offset,
+                            K_POLY_PRESSURE_EVENT,
+                            Vst3EventData { poly_pressure },
+                        ));
+                    }
+                    Some(DecodedMidiMessage::ControlChange {
+                        channel,
+                        controller: 120 | 123,
+                        ..
+                    }) => {
+                        self.release_notes(offset, Some(channel.into()));
+                    }
+                    _ => {}
+                },
+                EventKind::AllNotesOff | EventKind::AllSoundOff => self.release_notes(offset, None),
+                EventKind::ParamValue { .. } => {}
             }
         }
-        self.events.sort_by_key(|e| e.sample_offset);
     }
 
     #[must_use]
