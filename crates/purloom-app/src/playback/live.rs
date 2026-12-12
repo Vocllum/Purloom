@@ -98,7 +98,7 @@ pub struct LivePlayback {
     selector: DeviceSelector,
     preference: Preference,
     midi: MidiFactory,
-    media_root: PathBuf,
+    media_root: Arc<Mutex<PathBuf>>,
     source: Option<SourceFactory>,
     throttle_ns: u64,
     event_limit: usize,
@@ -151,7 +151,7 @@ impl LivePlayback {
             selector,
             preference,
             midi,
-            media_root,
+            media_root: Arc::new(Mutex::new(media_root)),
             source,
             throttle_ns,
             event_limit,
@@ -210,6 +210,8 @@ impl LivePlayback {
 
     fn begin(&mut self) {
         drop(self.session.take());
+        self.plugin_monitors.clear();
+        self.sync_plugin_latencies();
         self.last_start = Some(self.clock.now_ns());
         self.seen_notices = 0;
         self.newest_notice = None;
@@ -219,12 +221,28 @@ impl LivePlayback {
                     (Arc::clone(&self.published), Arc::clone(&self.reported));
                 let mut compile = match self.source.as_mut() {
                     Some(source) => source(published, reported),
-                    None => live_compile_with_plugin_latencies(
-                        published,
-                        reported,
-                        self.media_root.clone(),
-                        Arc::clone(&self.plugin_latencies),
-                    ),
+                    None => {
+                        let media_root = Arc::clone(&self.media_root);
+                        let latencies = Arc::clone(&self.plugin_latencies);
+                        let build = move |folder| {
+                            live_compile_with_plugin_latencies(
+                                Arc::clone(&published),
+                                Arc::clone(&reported),
+                                folder,
+                                Arc::clone(&latencies),
+                            )
+                        };
+                        let mut root = lock(&media_root).clone();
+                        let mut compile = build(root.clone());
+                        Box::new(move |rate| {
+                            let latest = lock(&media_root).clone();
+                            if latest != root {
+                                root = latest;
+                                compile = build(root.clone());
+                            }
+                            compile(rate)
+                        })
+                    }
                 };
                 let pending = Arc::clone(&self.pending_live);
                 let compile: CompileFn = Box::new(move |rate| {
@@ -277,6 +295,10 @@ impl LivePlayback {
         self.state = status.state.into();
         self.max_callback_ns = self.max_callback_ns.max(status.snapshot.max_callback_ns);
         self.stats.plan_version = status.plan_version;
+        if self.stats.counters.rebuilds != status.counters.rebuilds {
+            self.plugin_monitors.clear();
+            self.edit_pending |= self.sync_plugin_latencies();
+        }
         self.stats.counters = status.counters;
         self.take_notices(&status);
         self.take_diagnostics();
@@ -709,22 +731,32 @@ impl PlaybackPort for LivePlayback {
         }
     }
 
+    fn rebase_media_root(&mut self, folder: &std::path::Path) {
+        *lock(&self.media_root) = folder.to_path_buf();
+        self.edit_pending = true;
+        self.send_pending_request();
+    }
+
     fn set_bus_plugins(&mut self, bus: u64, slots: Vec<HostedPluginSlot>) -> Result<(), String> {
-        let monitors: Vec<Arc<HostedPluginMonitor>> =
-            slots.iter().map(HostedPluginSlot::monitor).collect();
+        let Some(session) = self.session.as_mut() else {
+            return Err(NO_OUTPUT.to_owned());
+        };
+        let monitors: Vec<_> = slots.iter().map(HostedPluginSlot::monitor).collect();
+        session
+            .set_bus_plugins(bus, slots)
+            .map_err(|err| match err {
+                EngineError::BusInvalid => "轨道尚未就绪，请稍后重试".to_owned(),
+                EngineError::QueueFull | EngineError::PlanBacklog => {
+                    "音频输出繁忙，请稍后重试".to_owned()
+                }
+                other => other.to_string(),
+            })?;
         if monitors.is_empty() {
             self.plugin_monitors.remove(&bus);
         } else {
             self.plugin_monitors.insert(bus, monitors);
         }
-        let latencies_changed = self.sync_plugin_latencies();
-        let Some(session) = self.session.as_mut() else {
-            return Err(NO_OUTPUT.to_owned());
-        };
-        session
-            .set_bus_plugins(bus, slots)
-            .map_err(|err| err.to_string())?;
-        if latencies_changed {
+        if self.sync_plugin_latencies() {
             self.edit_pending = true;
             self.send_pending_request();
         }

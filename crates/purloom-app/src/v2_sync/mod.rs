@@ -122,7 +122,6 @@ impl V2SyncState {
         self.master_meter_db = [METER_FLOOR_DB; 2];
         self.last_meter_time = None;
         self.last_cpu_time = None;
-        self.dsp_probe_consumer = None;
         self.dsp_probe_state = meter::DspProbeTelemetry::default();
     }
 
@@ -203,7 +202,6 @@ pub fn sync_from_studio(
         sync.master_meter_db = [METER_FLOOR_DB; 2];
         sync.last_meter_time = None;
         sync.last_cpu_time = None;
-        sync.dsp_probe_consumer = None;
         sync.dsp_probe_state = meter::DspProbeTelemetry::default();
     }
 
@@ -304,6 +302,9 @@ pub fn sync_from_studio(
         }
     }
 
+    if !studio.dsp_probe_attached() && sync.dsp_probe_consumer.take().is_some() {
+        sync.dsp_probe_state = meter::DspProbeTelemetry::default();
+    }
     if sync.dsp_probe_consumer.is_none() && studio.is_open() {
         sync.dsp_probe_consumer = studio.take_dsp_probe_consumer();
     }

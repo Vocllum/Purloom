@@ -132,6 +132,7 @@ pub trait PlaybackPort {
     }
     fn arm_midi(&mut self, _track: Option<TrackId>) {}
     fn set_dag_workers(&mut self, _workers: usize) {}
+    fn rebase_media_root(&mut self, _folder: &std::path::Path) {}
     fn set_bus_plugins(&mut self, _bus: u64, _slots: Vec<HostedPluginSlot>) -> Result<(), String> {
         Err("the playback port does not support external plugins".to_owned())
     }

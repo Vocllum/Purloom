@@ -41,7 +41,7 @@ use purloom_core::{
     Project, Target, TrackId,
 };
 use purloom_engine::{
-    HostedPluginMonitor, PluginDescriptor, PluginOpaqueState, WorkerGeneration,
+    HostedPluginMonitor, HostedPluginSlot, PluginDescriptor, PluginOpaqueState,
     WorkerSupervisorBackend,
 };
 use purloom_gfx::Point;
@@ -192,11 +192,11 @@ impl Services {
     }
 }
 
-#[derive(Clone)]
 pub(super) struct HostedPluginRecord {
     pub(super) track_id: TrackId,
     pub(super) descriptor: PluginDescriptor,
-    pub(super) generation: WorkerGeneration,
+    pub(super) monitor: Arc<HostedPluginMonitor>,
+    pub(super) offline_slot: Option<Box<HostedPluginSlot>>,
 }
 
 pub struct Studio {
@@ -225,7 +225,6 @@ pub struct Studio {
     pending_graph_commits: Vec<loom_stage::PendingGraphCommit>,
     plugin_backend: WorkerSupervisorBackend,
     plugin_records: BTreeMap<u64, HostedPluginRecord>,
-    plugin_monitors: BTreeMap<u64, Arc<HostedPluginMonitor>>,
     plugin_states: BTreeMap<u64, PluginOpaqueState>,
     frozen_tracks: BTreeMap<TrackId, FrozenTrackRecord>,
     comp_audition: CompAuditionState,
@@ -284,7 +283,6 @@ impl Studio {
             pending_graph_commits: Vec::new(),
             plugin_backend: WorkerSupervisorBackend::default(),
             plugin_records: BTreeMap::new(),
-            plugin_monitors: BTreeMap::new(),
             plugin_states: BTreeMap::new(),
             frozen_tracks: BTreeMap::new(),
             comp_audition: CompAuditionState::default(),
@@ -302,6 +300,9 @@ impl Studio {
     }
 
     fn bind_audio(&mut self) {
+        self.plugin_records.clear();
+        self.plugin_states.clear();
+        self.meter_bank.rt_probe_attached = false;
         self.refresh_frozen_tracks();
         if let Some(folder) = self.folder.as_deref() {
             self.audio.create(folder, &self.project);
@@ -656,6 +657,7 @@ impl Studio {
             self.meter_bank.invalidate_mirror();
             self.audio.project_changed(&self.project, &applied.changes);
             if applied.changes.global || !applied.changes.tracks.is_empty() {
+                self.prune_track_plugins();
                 self.sync_waveforms_incremental();
             }
         }

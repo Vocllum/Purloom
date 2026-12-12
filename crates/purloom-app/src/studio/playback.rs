@@ -118,6 +118,7 @@ pub(super) struct Audio {
     play_requested: bool,
     midi_changed: bool,
     pulled: bool,
+    output_rebuilds: Option<u64>,
 }
 
 impl Audio {
@@ -211,6 +212,7 @@ impl Studio {
     pub fn attach_playback(&mut self, port: Box<dyn PlaybackPort>) {
         self.interrupt_recording_clock();
         self.audio.attach(port);
+        self.meter_bank.rt_probe_attached = false;
         self.audio.set_dag_workers(self.dag_workers);
         let whole = ChangeSet {
             global: true,
@@ -402,6 +404,10 @@ impl Studio {
         peaks
     }
 
+    pub(crate) fn dsp_probe_attached(&self) -> bool {
+        self.meter_bank.rt_probe_attached
+    }
+
     pub fn take_dsp_probe_consumer(&mut self) -> Option<purloom_engine::DspProbeConsumer> {
         let rx = self
             .audio
@@ -454,6 +460,7 @@ impl Studio {
         self.stop_preview();
         if let Some(port) = self.audio.port.as_mut() {
             port.restart();
+            self.audio.output_rebuilds = None;
             self.audio.restart_polls = RESTART_POLLS;
         }
         Applied::default()
@@ -556,6 +563,16 @@ impl Studio {
         };
         port.poll();
         let mut status = port.status();
+        let output_changed = if status.state == PlaybackState::Running && !port.restart_pending() {
+            let rebuilds = port
+                .recording_clock()
+                .map(|clock| clock.rebuilds)
+                .or(self.audio.output_rebuilds)
+                .unwrap_or_default();
+            self.audio.output_rebuilds.replace(rebuilds) != Some(rebuilds)
+        } else {
+            false
+        };
         if status.state == PlaybackState::Running {
             self.publish_preview_gain();
         }
@@ -574,6 +591,13 @@ impl Studio {
         let flush_pos = status.position;
         let flush_playing = status.playing;
         self.audio.status = Some(status);
+        if output_changed {
+            self.meter_bank.rt_probe_attached = false;
+            self.restore_output_plugins();
+        }
+        if !self.plugin_records.is_empty() {
+            self.prune_track_plugins();
+        }
         self.audio.midi_changed = before_midi != self.midi_routing();
         self.flush_pending_graph_commits(flush_pos, flush_playing);
     }
