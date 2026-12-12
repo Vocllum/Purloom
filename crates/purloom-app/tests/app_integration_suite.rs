@@ -99,6 +99,8 @@ mod playback_scale;
 mod playback_time;
 #[path = "app_cases/playback_transport.rs"]
 mod playback_transport;
+#[path = "app_cases/q6_recording_panic_salvage.rs"]
+mod q6_recording_panic_salvage;
 #[path = "app_cases/r3_interchange_recovery.rs"]
 mod r3_interchange_recovery;
 #[path = "app_cases/r3_loom_workflow.rs"]
