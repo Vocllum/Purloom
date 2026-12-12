@@ -732,3 +732,47 @@ fn t3_p18_starter_edit_mix_save_close_reopen_cli_export_all() {
     assert!(fs::metadata(&mid_out).unwrap().len() > 14);
     assert!(fs::metadata(&daw_out).unwrap().len() > 64);
 }
+
+#[test]
+fn arrange_track_name_edit_is_local_until_commit_and_undoes_once() {
+    use purloom_ui_core::Key;
+    let mut app = SilentE2eApp::new();
+    let id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Keys")
+        .unwrap()
+        .id;
+    let header = arranger::ID_TRACK_BASE.child(id);
+    let name = |app: &SilentE2eApp| {
+        app.studio()
+            .project()
+            .track(TrackId(id))
+            .unwrap()
+            .name
+            .clone()
+    };
+    let before = app.studio().revision();
+    app.dblclick_widget(header);
+    app.type_text("主旋律");
+    app.press_key(Key::Space, Modifiers::default());
+    app.type_text("A");
+    assert_eq!(name(&app), "Keys");
+    assert_eq!(app.studio().revision(), before);
+    app.press_key(Key::Enter, Modifiers::default());
+    assert_eq!(name(&app), "主旋律 A");
+    assert_eq!(
+        app.vm().tracks.iter().find(|t| t.id == id).unwrap().name,
+        "主旋律 A"
+    );
+    app.dblclick_widget(header);
+    app.press_key(Key::Delete, Modifiers::default());
+    app.type_text("discard");
+    app.press_key(Key::Escape, Modifiers::default());
+    assert_eq!(name(&app), "主旋律 A");
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(name(&app), "Keys");
+    app.dispatch(&[V2Action::Redo]);
+    assert_eq!(name(&app), "主旋律 A");
+}

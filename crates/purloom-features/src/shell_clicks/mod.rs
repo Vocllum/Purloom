@@ -123,6 +123,22 @@ impl V2Workbench {
         {
             return;
         }
+        if button == PointerButton::Primary
+            && click_count >= 2
+            && self.vm.view_mode == ViewMode::Arrange
+            && !self.input.mods.shift
+        {
+            if let Some(track) = self
+                .vm
+                .tracks
+                .iter()
+                .find(|t| crate::arranger::ID_TRACK_BASE.child(t.id) == id)
+            {
+                self.track_rename =
+                    Some(super::track_rename::TrackRename::new(track.id, &track.name));
+                return;
+            }
+        }
         if self.handle_arranger_toolbar_click(id, button, arr_l, actions)
             || self.handle_track_click(id, click_count, arr_l, actions)
             || self.handle_clip_click(id, click_count, arr_l, actions)

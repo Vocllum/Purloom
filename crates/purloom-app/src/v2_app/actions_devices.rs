@@ -98,6 +98,29 @@ impl V2Controller {
                     self.workbench.delete_key_removes_track = false;
                 }
             }
+            V2Action::RenameTrack { track_id, name } => {
+                let id = TrackId(*track_id);
+                if self
+                    .studio
+                    .project()
+                    .track(id)
+                    .is_none_or(|track| track.name == *name)
+                {
+                    return;
+                }
+                if purloom_core::validate_track_name(name).is_err() {
+                    self.record_error(
+                        "轨道名须包含 1 到 128 个字符，且不能含控制字符或零宽字符".to_owned(),
+                    );
+                    return;
+                }
+                self.finish_active_gesture();
+                let applied = self.studio.commit(CoreCommand::RenameTrack {
+                    id,
+                    name: name.clone(),
+                });
+                self.record_applied_message(applied.message);
+            }
             V2Action::SelectTrack(id) => {
                 if self.studio.project().track(TrackId(*id)).is_some() {
                     self.workbench.arranger_range = None;

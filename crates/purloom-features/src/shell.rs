@@ -5,6 +5,8 @@
 mod clicks;
 #[path = "shell_dispatch/mod.rs"]
 mod dispatch;
+#[path = "track_rename.rs"]
+mod track_rename;
 
 use std::sync::Arc;
 
@@ -359,6 +361,7 @@ pub struct V2Workbench {
     pub(crate) selbar_more_ctx: Option<SelectionBarContext>,
     pub(crate) context_menu: Option<clicks::popover::ContextMenuState>,
     pub(crate) param_clipboard: Option<f32>,
+    track_rename: Option<track_rename::TrackRename>,
     pub(crate) inline_edit: Option<clicks::popover::InlineNumericSession>,
     pub(crate) command_bar_open: bool,
     pub actions_menu_open: bool,
@@ -426,6 +429,7 @@ impl V2Workbench {
             selbar_more_ctx: None,
             context_menu: None,
             param_clipboard: None,
+            track_rename: None,
             inline_edit: None,
             command_bar_open: false,
             actions_menu_open: false,
@@ -473,6 +477,7 @@ impl V2Workbench {
     /// A menu from the previous project must never edit a reused device ID.
     pub fn clear_project_transients(&mut self) {
         self.context_menu = None;
+        self.track_rename = None;
         self.inline_edit = None;
         self.arranger_range = None;
         self.input = InputState::new();
@@ -557,6 +562,7 @@ impl V2Workbench {
         self.actions_menu_open = false;
         self.context_menu = None;
         self.vm.color_picker_open = false;
+        self.track_rename = None;
         self.inline_edit = None;
         self.popover = ActivePopover::None;
         self.input = InputState::new();
@@ -1134,7 +1140,13 @@ impl V2Workbench {
         let mut actions = Vec::new();
         let mut ui_events = Vec::new();
         let mut pending_file_menu = false;
+        if dialog_l.is_some() || self.vm.view_mode != ViewMode::Arrange {
+            self.track_rename = None;
+        }
         for &ev in events {
+            if self.handle_track_rename(ev, arr_l.as_ref(), &mut actions) {
+                continue;
+            }
             if let Some(ActiveDialogLayout::Unsaved { save_as, .. }) = &dialog_l {
                 if !prompt_was_visible {
                     break;
@@ -1670,6 +1682,11 @@ impl V2Workbench {
                     &self.input,
                 ) {
                     overlay.push_playhead(ph);
+                }
+                if let Some(edit) = &self.track_rename {
+                    if let Some(rect) = edit.rect(l) {
+                        edit.paint(&mut ctx, rect);
+                    }
                 }
                 if let Some((_tid, t0, t1)) = self
                     .arranger_range

@@ -1127,6 +1127,10 @@ pub enum V2Action {
     },
     DeleteSelectedTrack,
     SelectTrack(u64),
+    RenameTrack {
+        track_id: u64,
+        name: String,
+    },
     ToggleTrackMute(u64),
     ToggleTrackSolo(u64),
     ToggleTrackArm(u64),

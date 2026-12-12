@@ -1018,6 +1018,7 @@ impl V2Controller {
             V2Action::AddTrack { .. }
             | V2Action::DeleteSelectedTrack
             | V2Action::SelectTrack(_)
+            | V2Action::RenameTrack { .. }
             | V2Action::ToggleTrackMute(_)
             | V2Action::ToggleTrackSolo(_)
             | V2Action::ToggleTrackArm(_)
