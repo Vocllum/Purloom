@@ -6,10 +6,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use purloom_app::lifecycle::{project_file, project_folder};
+use purloom_app::studio::interchange::import_project_dawproject_in_folder;
 use purloom_app::studio::{
-    export_project_dawproject, export_project_smf, export_project_ump, import_project_dawproject,
-    import_project_smf, import_project_ump, loss_report_to_json,
-    missing_plugin_placeholder_records, project_summary_counts,
+    export_project_dawproject, export_project_smf, export_project_ump, import_project_smf,
+    import_project_ump, loss_report_to_json, missing_plugin_placeholder_records,
+    project_summary_counts,
 };
 use purloom_app::{
     devices_command, enumerate_output_devices, export_command, parse_export_args, play_command,
@@ -841,7 +842,12 @@ fn import_dawproject_cli_command(
     };
 
     let input_path = Path::new(&parsed.input);
-    let (project, report) = match import_project_dawproject(input_path, &AllPluginsUnavailable) {
+    let output_file = resolve_output_project_file(Path::new(&parsed.output));
+    let (project, _, report) = match import_project_dawproject_in_folder(
+        input_path,
+        project_folder(&output_file),
+        &AllPluginsUnavailable,
+    ) {
         Ok(res) => res,
         Err(err) => {
             return write_interchange_error(
@@ -856,7 +862,6 @@ fn import_dawproject_cli_command(
         }
     };
 
-    let output_file = resolve_output_project_file(Path::new(&parsed.output));
     if let Some(parent) = output_file.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Err(err) = fs::create_dir_all(parent) {
             return write_interchange_error(

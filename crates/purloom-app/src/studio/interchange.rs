@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use purloom_audio_io::{atomic_write_bytes, import_wav, ContentDigest};
+use purloom_audio_io::{atomic_write_bytes, import_wav_into, ContentDigest, ImportedWav};
 use purloom_core::{
     validate_track_name, Addr, AssetId, AssetStatus, ClipId, ClipMixProps, ClipWarpSpec, Command,
     Device, DeviceId, History, LanePoint, LauncherClip, LauncherSlot, LoopRange as CoreLoopRange,
@@ -799,6 +799,10 @@ pub fn project_to_interchange(
     for (slot, lclip) in project.launcher_slots() {
         let trk_id = track_ir_id(slot.track);
         let scene_id = format!("scene_{}", slot.scene);
+        let link_id = project
+            .clip_links()
+            .get(&lclip.id())
+            .map(|pool| ClipLinkId(pool.0));
         let clip_ir = match lclip {
             LauncherClip::Notes(nclip) => {
                 let notes = nclip
@@ -818,7 +822,7 @@ pub fn project_to_interchange(
                     id: format!("lclip_{}", nclip.id.0),
                     name: None,
                     track_id: trk_id.clone(),
-                    link_id: None,
+                    link_id,
                     reference_clip_id: None,
                     start: IrTick::ZERO,
                     length: IrTick(nclip.length.0),
@@ -870,7 +874,7 @@ pub fn project_to_interchange(
                     id: format!("lclip_{}", aclip.id.0),
                     name: None,
                     track_id: trk_id.clone(),
-                    link_id: None,
+                    link_id,
                     reference_clip_id: None,
                     start: IrTick::ZERO,
                     length: IrTick(
@@ -1013,6 +1017,33 @@ fn sanitize_asset_filename(asset: &AssetIr, index: usize) -> String {
     }
 }
 
+fn import_archived_wav(
+    folder: &Path,
+    project: &Project,
+    asset: &AssetIr,
+    index: usize,
+) -> purloom_audio_io::Result<ImportedWav> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let staging = loop {
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let path = folder.join(format!(".dawproject-{}-{serial}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    };
+    let source = staging.join(sanitize_asset_filename(asset, index));
+    let result = atomic_write_bytes(&source, &asset.bytes)
+        .map_err(purloom_audio_io::Error::from)
+        .and_then(|_| import_wav_into(folder, &source, project));
+    let _ = fs::remove_file(source);
+    let _ = fs::remove_dir(staging);
+    result
+}
+
 fn interchange_to_project_inner(
     ir: &InterchangeProject,
     media_folder: Option<&Path>,
@@ -1029,40 +1060,27 @@ fn interchange_to_project_inner(
             source,
         })?;
         for (idx, asset_ir) in ir.assets.iter().enumerate() {
-            let base_name = sanitize_asset_filename(asset_ir, idx);
-            let mut dest = media_dir.join(&base_name);
-            if dest.exists() {
-                dest = media_dir.join(format!("{idx}_{base_name}"));
-            }
-            if let Err(source) = atomic_write_bytes(&dest, &asset_ir.bytes) {
-                report.push(
-                    LossSeverity::Dropped,
-                    LossDomain::Asset,
-                    format!("Asset[{}]({})", asset_ir.id, asset_ir.original_name),
-                    format!("failed to write audio asset: {source}"),
-                    "skipped audio asset materialization",
-                );
-                continue;
-            }
-            match import_wav(folder, &dest) {
+            match import_archived_wav(folder, &project, asset_ir, idx) {
                 Ok(wav) => {
-                    let aid = project.add_asset(
-                        &wav.rel_path,
-                        wav.content_hash,
-                        wav.channels,
-                        wav.sample_rate,
-                        wav.frames,
-                    )?;
+                    let aid = match wav.existing {
+                        Some(id) => id,
+                        None => project.add_asset(
+                            &wav.rel_path,
+                            wav.content_hash,
+                            wav.channels,
+                            wav.sample_rate,
+                            wav.frames,
+                        )?,
+                    };
                     statuses.insert(aid, AssetStatus::Ok);
                     audio_assets.insert(asset_ir.id.clone(), (aid, wav.frames));
                 }
                 Err(err) => {
-                    let _ = fs::remove_file(&dest);
                     report.push(
                         LossSeverity::Dropped,
                         LossDomain::Asset,
                         format!("Asset[{}]({})", asset_ir.id, asset_ir.original_name),
-                        format!("unsupported or corrupt audio asset: {err}"),
+                        format!("failed to import audio asset: {err}"),
                         "skipped audio asset materialization",
                     );
                 }
@@ -1761,6 +1779,14 @@ fn interchange_to_project_inner(
                     slot,
                 })?;
                 project.apply(Command::RemoveNoteClip { id: temp_id })?;
+                let launcher_id = project.launcher_slots()[&slot].id();
+                restore_clip_link(
+                    &mut project,
+                    &slot_ir.clip,
+                    launcher_id,
+                    &mut linked_clip_head,
+                    &mut report,
+                );
             }
             ClipContent::Audio(aud) => {
                 if let Some(temp_id) = materialize_audio_clip(
@@ -1779,22 +1805,26 @@ fn interchange_to_project_inner(
                         slot,
                     }) {
                         Ok(_) => {
-                            if let Some(launcher_id) =
-                                project.launcher_slots().get(&slot).map(|lc| lc.id())
-                            {
-                                if let Some(props) = temp_props {
-                                    let _ = project.apply(Command::SetClipMixProps {
-                                        clip: launcher_id,
-                                        props: Some(props),
-                                    });
-                                }
-                                if let Some(warp) = temp_warp {
-                                    let _ = project.apply(Command::SetClipWarpSpec {
-                                        clip: launcher_id,
-                                        warp: Some(warp),
-                                    });
-                                }
+                            let launcher_id = project.launcher_slots()[&slot].id();
+                            if let Some(props) = temp_props {
+                                project.apply(Command::SetClipMixProps {
+                                    clip: launcher_id,
+                                    props: Some(props),
+                                })?;
                             }
+                            if let Some(warp) = temp_warp {
+                                project.apply(Command::SetClipWarpSpec {
+                                    clip: launcher_id,
+                                    warp: Some(warp),
+                                })?;
+                            }
+                            restore_clip_link(
+                                &mut project,
+                                &slot_ir.clip,
+                                launcher_id,
+                                &mut linked_clip_head,
+                                &mut report,
+                            );
                         }
                         Err(err) => {
                             report.push(
@@ -2101,6 +2131,42 @@ fn materialize_audio_clip(
     Ok(None)
 }
 
+fn restore_clip_link(
+    project: &mut Project,
+    clip: &ClipIr,
+    target: ClipId,
+    linked_clip_head: &mut HashMap<ClipLinkId, ClipId>,
+    report: &mut LossReport,
+) {
+    let Some(link) = clip.link_id else { return };
+    let Some(&source) = linked_clip_head.get(&link) else {
+        linked_clip_head.insert(link, target);
+        return;
+    };
+    if let Err(err) = project.apply(Command::LinkClips { source, target }) {
+        let (domain, reason, fallback) = if matches!(clip.content, ClipContent::Audio(_)) {
+            (
+                LossDomain::Asset,
+                "the project refused the audio clip link",
+                "clip kept as an independent copy",
+            )
+        } else {
+            (
+                LossDomain::Note,
+                "the project refused the clip link",
+                "clip kept, link not restored",
+            )
+        };
+        report.push(
+            LossSeverity::Degraded,
+            domain,
+            format!("Clip[{}].Link", clip.id),
+            format!("{reason}: {err}"),
+            fallback,
+        );
+    }
+}
+
 fn import_clip_into_track(
     project: &mut Project,
     track: TrackId,
@@ -2157,24 +2223,7 @@ fn import_clip_into_track(
                     notes: new_notes,
                 })?;
             }
-            if let Some(link) = clip.link_id {
-                if let Some(&head) = linked_clip_head.get(&link) {
-                    if let Err(err) = project.apply(Command::LinkClips {
-                        source: head,
-                        target: clip_id,
-                    }) {
-                        report.push(
-                            LossSeverity::Degraded,
-                            LossDomain::Note,
-                            format!("Clip[{}].Link", clip.id),
-                            format!("the project refused the clip link: {err}"),
-                            "clip kept, link not restored",
-                        );
-                    }
-                } else {
-                    linked_clip_head.insert(link, clip_id);
-                }
-            }
+            restore_clip_link(project, clip, clip_id, linked_clip_head, report);
         }
         ClipContent::Audio(aud) => {
             let start = CoreTick(clip.start.0.clamp(0, purloom_core::MAX_TIME - 1));
@@ -2190,24 +2239,7 @@ fn import_clip_into_track(
             if let Some(clip_id) =
                 materialize_audio_clip(project, track, start, clip, aud, audio_assets, report)?
             {
-                if let Some(link) = clip.link_id {
-                    if let Some(&head) = linked_clip_head.get(&link) {
-                        if let Err(err) = project.apply(Command::LinkClips {
-                            source: head,
-                            target: clip_id,
-                        }) {
-                            report.push(
-                                LossSeverity::Degraded,
-                                LossDomain::Asset,
-                                format!("Clip[{}].Link", clip.id),
-                                format!("the project refused the audio clip link: {err}"),
-                                "clip kept as an independent copy",
-                            );
-                        }
-                    } else {
-                        linked_clip_head.insert(link, clip_id);
-                    }
-                }
+                restore_clip_link(project, clip, clip_id, linked_clip_head, report);
             }
         }
         ClipContent::Container(children) => {
