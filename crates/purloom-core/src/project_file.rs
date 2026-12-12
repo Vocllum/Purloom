@@ -229,6 +229,21 @@ pub fn save_atomic(project: &Project, path: impl AsRef<Path>) -> Result<()> {
     })
 }
 
+/// Returns false if another project already occupies the destination under the save lock.
+pub fn save_new_atomic(project: &Project, path: impl AsRef<Path>) -> Result<bool> {
+    crate::validate_project(project)?;
+    let path = path.as_ref();
+    atomic_save::with_save_lock(path, |target| {
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        atomic_save::save_atomic_unlocked(project, target)?;
+        Ok(true)
+    })
+}
+
 pub fn save_atomic_overwriting_newer(project: &Project, path: impl AsRef<Path>) -> Result<()> {
     crate::validate_project(project)?;
     let path = path.as_ref();
