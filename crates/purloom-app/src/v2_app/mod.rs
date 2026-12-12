@@ -38,6 +38,10 @@ pub(super) enum ActiveGesture {
         device: DeviceId,
         key: ParamKey,
     },
+    EqBand {
+        device: DeviceId,
+        targets: Vec<purloom_core::Addr>,
+    },
     DeviceModRoute {
         device: DeviceId,
         key: String,

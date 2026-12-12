@@ -5248,3 +5248,562 @@ fn pv5_04_three_parallel_layers_sum_at_unity_gain_and_layer_gain_persists_across
         dragged_norm
     );
 }
+
+fn start_mix_recording(app: &mut SilentE2eApp, mode: purloom_app::studio::AutoWriteMode) {
+    assert!(app.pump_until(std::time::Duration::from_secs(3), |a| a
+        .studio()
+        .audio()
+        .is_some_and(|s| !s.playing)));
+    app.app_mut().controller_mut().set_auto_write_mode(mode);
+    app.dispatch(&[V2Action::TogglePlay]);
+    assert!(app.pump_until(std::time::Duration::from_secs(3), |a| a
+        .studio()
+        .audio()
+        .is_some_and(|s| s.playing)));
+}
+
+fn verify_protected_take(
+    app: &mut SilentE2eApp,
+    removal: V2Action,
+    expected: [(purloom_core::Target, f64); 2],
+) {
+    let original = app.studio().project().lanes().clone();
+    let history = app.studio().history().undo_len();
+    app.app_mut().controller_mut().take_notices();
+    app.dispatch(&[removal]);
+    let after_removal = app.studio().history().undo_len();
+    let notices = app.app_mut().controller_mut().take_notices();
+    app.dispatch(&[V2Action::Stop]);
+    for (target, value) in expected {
+        let lane = app
+            .studio()
+            .project()
+            .lanes_of_target(&target)
+            .next()
+            .unwrap_or_else(|| panic!("stopping lost {target:?}"));
+        assert!((lane.points().last().unwrap().value - value).abs() < 1e-6);
+    }
+    assert_eq!(after_removal, history);
+    assert!(notices
+        .iter()
+        .any(|s| s.contains("停止") && s.contains("自动化")));
+    assert_eq!(app.studio().history().undo_len(), history + 1);
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().project().lanes(), &original);
+}
+
+#[test]
+fn rv1_automation_latch_protects_both_tracks_but_allows_unrelated_deletion() {
+    use purloom_core::Target;
+    use purloom_features::{ControlPhase, TrackKindVm};
+    let mut app = SilentE2eApp::new();
+    let first = app.studio().project().tracks()[0].id;
+    let second = app.studio().project().tracks()[1].id;
+    app.dispatch(&[V2Action::AddTrack {
+        kind: TrackKindVm::Audio,
+        name: None,
+    }]);
+    let unrelated = purloom_core::TrackId(app.vm().selected_track_id);
+    start_mix_recording(&mut app, purloom_app::studio::AutoWriteMode::Latch);
+    app.dispatch(&[
+        V2Action::SetTrackGainDb {
+            track_id: first.0,
+            db: -6.0,
+            phase: ControlPhase::End,
+        },
+        V2Action::SetTrackPan {
+            track_id: second.0,
+            pan: 0.75,
+            phase: ControlPhase::End,
+        },
+        V2Action::DeleteSelectedTrack,
+    ]);
+    assert!(app.studio().project().track(unrelated).is_none());
+    app.dispatch(&[V2Action::SelectTrack(second.0)]);
+    verify_protected_take(
+        &mut app,
+        V2Action::DeleteSelectedTrack,
+        [
+            (Target::Gain(first), 10_f64.powf(-6.0 / 20.0)),
+            (Target::Pan(second), 0.75),
+        ],
+    );
+    assert!(app.studio().project().track(second).is_some());
+    app.dispatch(&[V2Action::DeleteSelectedTrack]);
+    assert!(app.studio().project().track(second).is_none());
+}
+
+fn write_gain_and_node_parameter(
+    app: &mut SilentE2eApp,
+    node: u64,
+    key: &str,
+) -> [(purloom_core::Target, f64); 2] {
+    use purloom_core::{Addr, DeviceId, ParamKey, Target, TrackId};
+    use purloom_features::{ControlPhase, TrackKindVm};
+    app.dispatch(&[V2Action::AddTrack {
+        kind: TrackKindVm::Audio,
+        name: None,
+    }]);
+    let other = app.vm().selected_track_id;
+    start_mix_recording(app, purloom_app::studio::AutoWriteMode::Write);
+    app.dispatch(&[
+        V2Action::SetTrackGainDb {
+            track_id: other,
+            db: -12.0,
+            phase: ControlPhase::End,
+        },
+        V2Action::SetDeviceParam {
+            device_id: node,
+            param_id: 0,
+            param_key: key.into(),
+            value: 0.625,
+            phase: ControlPhase::End,
+        },
+    ]);
+    let parameter = Target::Param(Addr {
+        device: DeviceId(node),
+        key: ParamKey::new(key).unwrap(),
+    });
+    [
+        (Target::Gain(TrackId(other)), 10_f64.powf(-12.0 / 20.0)),
+        (parameter, 0.625),
+    ]
+}
+
+#[test]
+fn rv1_automation_write_protects_track_owning_a_nested_parameter() {
+    let (mut app, owner) = fx_dock();
+    let node = add_processor(&mut app, owner, 1, "purloom.lowpass");
+    let rack_track = app.vm().selected_track_id;
+    let expected = write_gain_and_node_parameter(&mut app, node, "cutoff");
+    app.dispatch(&[V2Action::SelectTrack(rack_track)]);
+    verify_protected_take(&mut app, V2Action::DeleteSelectedTrack, expected);
+    assert!(app
+        .studio()
+        .project()
+        .track(purloom_core::TrackId(rack_track))
+        .is_some());
+}
+
+#[test]
+fn rv1_automation_write_protects_graph_node() {
+    use purloom_core::DeviceId;
+    let (mut app, owner) = fx_dock();
+    let node = add_processor(&mut app, owner, 1, "purloom.lowpass");
+    let expected = write_gain_and_node_parameter(&mut app, node, "cutoff");
+    let remove = V2Action::RemoveGraphNode {
+        owner_id: owner,
+        node_id: node,
+    };
+    verify_protected_take(&mut app, remove.clone(), expected);
+    assert!(app.studio().project().device(DeviceId(node)).is_some());
+    app.dispatch(&[remove]);
+    assert!(app.studio().project().device(DeviceId(node)).is_none());
+}
+
+#[test]
+fn rv1_automation_write_protects_modulator_slot() {
+    use purloom_core::DeviceId;
+    let mut app = SilentE2eApp::new();
+    app.dispatch(&[V2Action::AddDevice {
+        track_id: app.vm().selected_track_id,
+        kind: "purloom.peak-eq".into(),
+    }]);
+    let owner = DeviceId(app.vm().selected_device_id);
+    app.dispatch(&[V2Action::AssignModulator {
+        device_id: owner.0,
+        mod_kind: "lfo".into(),
+        param_key: "freq".into(),
+        depth: 0.5,
+    }]);
+    let node = app.studio().device_mod_routes(owner)[0].source_device;
+    let expected = write_gain_and_node_parameter(&mut app, node.0, "rate");
+    let remove = V2Action::RemoveModulatorSlot {
+        device_id: owner.0,
+        mod_node_id: node.0,
+    };
+    verify_protected_take(&mut app, remove.clone(), expected);
+    assert!(app.studio().project().device(node).is_some());
+    app.dispatch(&[remove]);
+    assert!(app.studio().project().device(node).is_none());
+}
+
+#[test]
+fn rv1_automation_write_does_not_rearm_deleted_nodes_on_a_second_pass() {
+    let (mut app, owner) = fx_dock();
+    let node = add_processor(&mut app, owner, 1, "purloom.lowpass");
+    let [(gain, _), _] = write_gain_and_node_parameter(&mut app, node, "cutoff");
+    app.dispatch(&[V2Action::Stop]);
+    assert!(app
+        .studio()
+        .project()
+        .lanes_of_target(&gain)
+        .next()
+        .is_some());
+    app.dispatch(&[
+        V2Action::Undo,
+        V2Action::RemoveGraphNode {
+            owner_id: owner,
+            node_id: node,
+        },
+    ]);
+    assert!(app
+        .studio()
+        .project()
+        .device(purloom_core::DeviceId(node))
+        .is_none());
+    assert!(app
+        .studio()
+        .project()
+        .lanes_of_target(&gain)
+        .next()
+        .is_none());
+    assert!(app.pump_until(std::time::Duration::from_secs(3), |a| a
+        .studio()
+        .audio()
+        .is_some_and(|s| !s.playing)));
+    app.dispatch(&[V2Action::TogglePlay, V2Action::Stop]);
+    assert!(app
+        .studio()
+        .project()
+        .lanes_of_target(&gain)
+        .next()
+        .is_some());
+}
+
+#[test]
+fn rv1_automation_failed_batch_retries_both_original_streams_after_undo() {
+    use purloom_core::{Target, Tick};
+    let mut app = SilentE2eApp::new_without_playback();
+    let studio = app.studio_mut();
+    let first = studio.project().tracks()[0].id;
+    let second = studio.project().tracks()[1].id;
+    let targets = [Target::Gain(first), Target::Pan(second)];
+    let mut take = studio.begin_auto_record(purloom_app::studio::AutoWriteMode::Latch);
+    take.start_transport(Tick::ZERO);
+    for target in &targets {
+        take.begin_touch(target.clone(), Tick(120), 0.25);
+        take.record_sample(target.clone(), Tick(240), 0.75);
+    }
+    take.stop_transport(Tick(480));
+    let original = studio.project().lanes().clone();
+    assert!(studio.remove_tracks(&[second]).changed);
+    let rejected = studio.flush_auto_record(&mut take);
+    assert!(!rejected.changed && rejected.message.is_some());
+    assert_eq!(studio.project().lanes(), &original);
+    assert!(studio.undo().changed);
+    assert!(studio.flush_auto_record(&mut take).changed);
+    for target in targets {
+        let lane = studio.project().lanes_of_target(&target).next().unwrap();
+        assert_eq!(lane.value_at(Tick(120)), Some(0.25));
+        assert_eq!(lane.value_at(Tick(240)), Some(0.75));
+        assert_eq!(lane.points().last().unwrap().tick, Tick(480));
+    }
+    assert!(!studio.flush_auto_record(&mut take).changed);
+    assert!(studio.undo().changed);
+    assert_eq!(studio.project().lanes(), &original);
+}
+
+fn stop_held_fader(mode: purloom_app::studio::AutoWriteMode) {
+    use purloom_app::studio::{AutoWriteMode, Services, Studio};
+    use purloom_core::{Target, TrackId};
+    use purloom_features::{footer, mixer, ControlPhase};
+    let dir = crate::harness::TempDir::new("held-take");
+    let folder = dir.child("song");
+    let mut app = SilentE2eApp::new();
+    app.click_widget(footer::ID_VIEW_MIX);
+    let first = TrackId(app.vm().tracks[0].id);
+    let second = TrackId(app.vm().tracks[1].id);
+    app.dispatch(&[V2Action::SelectTrack(first.0)]);
+    let original = app.studio().project().lanes().clone();
+    let base = app.studio().project().track(first).unwrap().mix.gain;
+    start_mix_recording(&mut app, mode);
+    app.dispatch(&[V2Action::SetTrackPan {
+        track_id: second.0,
+        pan: -0.375,
+        phase: ControlPhase::End,
+    }]);
+    let from = app
+        .require_hit(mixer::ID_MIX_FADER_BASE.child(first.0))
+        .center();
+    let to = Point::new(from.x, from.y + 30.0);
+    app.drag_hold_from_to(from, to, Modifiers::default());
+    app.tick();
+    let held = app.studio().project().track(first).unwrap().mix.gain;
+    assert!(held < base);
+    let history = app.studio().history().undo_len();
+    if mode == AutoWriteMode::Latch {
+        app.press_key(Key::Space, Modifiers::default());
+    } else {
+        app.dispatch(&[V2Action::Stop]);
+    }
+    assert!(app.pump_until(std::time::Duration::from_secs(3), |a| a
+        .studio()
+        .audio()
+        .is_some_and(|s| !s.playing)));
+    let recorded = app.studio().project().lanes().clone();
+    for (target, value) in [
+        (Target::Gain(first), f64::from(held)),
+        (Target::Pan(second), -0.375),
+    ] {
+        let lane = app
+            .studio()
+            .project()
+            .lanes_of_target(&target)
+            .next()
+            .unwrap_or_else(|| panic!("{mode:?} lost {target:?} while holding the fader"));
+        assert!((lane.points().last().unwrap().value - value).abs() < 1e-5);
+    }
+    assert_eq!(app.studio().history().undo_len(), history + 1);
+    let up = app.pointer_up(to);
+    assert!(!up
+        .frame
+        .actions
+        .iter()
+        .any(|action| matches!(action, V2Action::SetTrackGainDb { .. })));
+    assert_eq!(app.studio().project().lanes(), &recorded);
+    assert_eq!(app.studio().project().track(first).unwrap().mix.gain, held);
+    app.dispatch(&[V2Action::SaveAs {
+        folder: Some(folder.clone()),
+    }]);
+    let reopened = Studio::open_folder(&folder, Services::headless()).unwrap();
+    assert_eq!(reopened.project().lanes(), &recorded);
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().project().lanes(), &original);
+}
+
+#[test]
+fn rv1_held_fader_latch_space_saves_both_curves_before_pointer_up() {
+    stop_held_fader(purloom_app::studio::AutoWriteMode::Latch);
+}
+
+#[test]
+fn rv1_held_fader_write_stop_saves_both_curves_before_pointer_up() {
+    stop_held_fader(purloom_app::studio::AutoWriteMode::Write);
+}
+
+fn peak_eq_drag_fixture() -> (SilentE2eApp, u64, Point, Point) {
+    let mut app = SilentE2eApp::new();
+    app.set_viewport(1920, 1080, 1.0);
+    let ws = &mut app.workbench_mut().workspace;
+    ws.bottom_open = true;
+    ws.bottom_tab = purloom_ui_core::BottomTab::Devices;
+    ws.bottom_height = 264.0;
+    select_midi_clip(&mut app);
+    let id = app
+        .vm()
+        .devices
+        .iter()
+        .find(|dev| dev.name == "Peak EQ")
+        .unwrap()
+        .id;
+    let from = app
+        .require_hit(device_dock::ID_EQ_NODE_BASE.child(id * 16))
+        .center();
+    let to = Point::new(from.x + 20.0, from.y - 12.0);
+    (app, id, from, to)
+}
+
+#[test]
+fn rv1_eq_diagonal_drag_escape_restores_both_axes_and_history() {
+    use purloom_core::DeviceId;
+    let (mut app, id, from, to) = peak_eq_drag_fixture();
+    let original = app.studio().project().device(DeviceId(id)).unwrap().clone();
+    let history = app.studio().history().undo_len();
+    app.drag_hold_from_to(from, to, Modifiers::default());
+    assert_ne!(app.studio().project().device(DeviceId(id)), Some(&original));
+    app.press_key(Key::Escape, Modifiers::default());
+    app.pointer_up(to);
+    app.tick();
+    assert_eq!(app.studio().project().device(DeviceId(id)), Some(&original));
+    assert_eq!(app.studio().history().undo_len(), history);
+    app.drag_from_to(from, to, Modifiers::default());
+    assert_ne!(app.studio().project().device(DeviceId(id)), Some(&original));
+    assert_eq!(app.studio().history().undo_len(), history + 1);
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().project().device(DeviceId(id)), Some(&original));
+}
+
+#[test]
+fn rv1_eq_touch_keeps_existing_q_and_undoes_both_axes_together() {
+    use purloom_core::{Addr, Command, DeviceId, LanePoint, ParamKey, Shape, Target, Tick};
+    let (mut app, id, from, to) = peak_eq_drag_fixture();
+    let target = |key: &str| {
+        Target::Param(Addr {
+            device: DeviceId(id),
+            key: ParamKey::new(key).unwrap(),
+        })
+    };
+    let q = target("q");
+    assert!(
+        app.studio_mut()
+            .commit(Command::AddLane {
+                target: q.clone(),
+                points: vec![LanePoint {
+                    tick: Tick::ZERO,
+                    value: 0.9,
+                    shape: Shape::Linear
+                }],
+            })
+            .changed
+    );
+    let original = app.studio().project().lanes().clone();
+    let device = app.studio().project().device(DeviceId(id)).unwrap().clone();
+    let history = start_touch_playback(&mut app);
+    app.drag_hold_from_to(from, to, Modifiers::default());
+    app.pointer_up(to);
+    app.dispatch(&[V2Action::Stop]);
+    let project = app.studio().project();
+    for axis in [target("freq"), target("gain_db")] {
+        assert!(project.lanes_of_target(&axis).next().is_some(), "{axis:?}");
+    }
+    let q_lane = project.lanes_of_target(&q).next().unwrap();
+    assert_eq!(Some(q_lane), original.get(&q_lane.id));
+    assert_eq!(project.device(DeviceId(id)), Some(&device));
+    assert_eq!(app.studio().history().undo_len(), history + 1);
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().project().lanes(), &original);
+}
+
+#[test]
+fn rv1_automation_touch_retries_after_curve_conflict() {
+    use purloom_core::{Addr, Command, DeviceId, ParamKey, SegmentCurve, Shape, Target, Tick};
+    let (mut app, id) = touch_lane_fixture(0, 3840, Shape::Linear);
+    let eq = app
+        .vm()
+        .devices
+        .iter()
+        .find(|dev| dev.name == "Peak EQ")
+        .unwrap();
+    let other = Target::Param(Addr {
+        device: DeviceId(eq.id),
+        key: ParamKey::new("freq").unwrap(),
+    });
+    let original = app.studio().project().lanes().clone();
+    let target = app.studio().project().lane(id).unwrap().target.clone();
+    assert!(
+        app.studio_mut()
+            .commit(Command::SetSegmentCurve {
+                target: target.clone(),
+                tick: Tick::ZERO,
+                curve: Some(SegmentCurve::SCurve { tension: 1.0 / 3.0 }),
+            })
+            .changed
+    );
+    let ctrl = app.app_mut().controller_mut();
+    for (addr, value) in [(other.clone(), 0.625), (target, 0.25)] {
+        ctrl.record_automation_gesture(
+            addr,
+            Tick(1921),
+            value,
+            purloom_features::ControlPhase::Begin,
+        );
+    }
+    let history = ctrl.studio().history().undo_len();
+    assert!(!ctrl.flush_auto_record_session());
+    assert!(ctrl.last_error().is_some_and(|s| s.contains("曲线")));
+    assert_eq!(ctrl.studio().history().undo_len(), history);
+    assert_eq!(ctrl.studio().project().lanes(), &original);
+    assert!(ctrl.studio_mut().undo().changed);
+    assert!(ctrl.flush_auto_record_session());
+    let project = ctrl.studio().project();
+    assert_eq!(project.lane(id).unwrap().value_at(Tick(1921)), Some(0.25));
+    assert_eq!(
+        project
+            .lanes_of_target(&other)
+            .next()
+            .unwrap()
+            .value_at(Tick(1921)),
+        Some(0.625)
+    );
+    assert!(ctrl.studio_mut().undo().changed);
+    assert_eq!(ctrl.studio().project().lanes(), &original);
+}
+
+fn cancel_recorded_eq_drag(mode: purloom_app::studio::AutoWriteMode) {
+    use purloom_core::{Addr, DeviceId, ParamKey, Target};
+    use purloom_features::ControlPhase;
+    let (mut app, id, _, _) = peak_eq_drag_fixture();
+    let target = |key: &str| {
+        Target::Param(Addr {
+            device: DeviceId(id),
+            key: ParamKey::new(key).unwrap(),
+        })
+    };
+    start_mix_recording(&mut app, mode);
+    app.dispatch(&[V2Action::SetDeviceParam {
+        device_id: id,
+        param_id: 0,
+        param_key: "freq".into(),
+        value: 0.375,
+        phase: ControlPhase::End,
+    }]);
+    let from = app
+        .require_hit(device_dock::ID_EQ_NODE_BASE.child(id * 16))
+        .center();
+    let to = Point::new(from.x + 20.0, from.y - 12.0);
+    let before = app.studio().project().device(DeviceId(id)).unwrap().clone();
+    app.drag_hold_from_to(from, to, Modifiers::default());
+    assert_ne!(app.studio().project().device(DeviceId(id)), Some(&before));
+    app.press_key(Key::Escape, Modifiers::default());
+    app.pointer_up(to);
+    app.dispatch(&[V2Action::Stop]);
+    let project = app.studio().project();
+    assert_eq!(project.device(DeviceId(id)), Some(&before));
+    let freq = target("freq");
+    let lane = project.lanes_of_target(&freq).next().unwrap();
+    assert_eq!(lane.points().last().unwrap().value, 0.375);
+    assert!(project.lanes_of_target(&target("gain_db")).next().is_none());
+    if mode == purloom_app::studio::AutoWriteMode::Write {
+        assert!(app.pump_until(std::time::Duration::from_secs(3), |a| a
+            .studio()
+            .audio()
+            .is_some_and(|s| !s.playing)));
+        app.dispatch(&[V2Action::Undo, V2Action::TogglePlay, V2Action::Stop]);
+        let project = app.studio().project();
+        let lane = project.lanes_of_target(&freq).next().unwrap();
+        assert_eq!(lane.points().last().unwrap().value, 0.375);
+        assert!(project.lanes_of_target(&target("gain_db")).next().is_none());
+    }
+}
+
+#[test]
+fn rv1_eq_latch_cancel_keeps_previous_recording() {
+    cancel_recorded_eq_drag(purloom_app::studio::AutoWriteMode::Latch);
+}
+
+#[test]
+fn rv1_eq_write_cancel_keeps_previous_recording_and_arms() {
+    cancel_recorded_eq_drag(purloom_app::studio::AutoWriteMode::Write);
+}
+
+#[test]
+fn rv1_eq_touch_can_continue_with_another_control_without_stopping() {
+    use purloom_core::{Target, TrackId};
+    let (mut app, _, from, to) = peak_eq_drag_fixture();
+    let track = TrackId(app.vm().selected_track_id);
+    let history = start_touch_playback(&mut app);
+    app.drag_from_to(from, to, Modifiers::default());
+    assert_eq!(app.studio().history().undo_len(), history + 1);
+    let first = app.studio().project().lanes().clone();
+    app.dispatch(&[
+        V2Action::SetTrackPan {
+            track_id: track.0,
+            pan: 0.375,
+            phase: purloom_features::ControlPhase::End,
+        },
+        V2Action::Stop,
+    ]);
+    assert!(app
+        .studio()
+        .project()
+        .lanes_of_target(&Target::Pan(track))
+        .next()
+        .unwrap()
+        .points()
+        .iter()
+        .any(|p| p.value == 0.375));
+    assert_eq!(app.studio().history().undo_len(), history + 2);
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().project().lanes(), &first);
+}

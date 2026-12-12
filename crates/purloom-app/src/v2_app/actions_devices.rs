@@ -66,7 +66,6 @@ impl V2Controller {
                 }
             }
             V2Action::DeleteSelectedTrack => {
-                self.finish_active_gesture();
                 let tid = if self.workbench.vm.selected_track_id != 0 {
                     TrackId(self.workbench.vm.selected_track_id)
                 } else if let Some(&id) = self.studio.editor().selection().tracks.iter().next() {
@@ -81,9 +80,21 @@ impl V2Controller {
                     self.record_error("Master track cannot be deleted");
                     return;
                 }
+                if self.auto_record.has_pending_target(|target| match target {
+                    Target::Gain(id) | Target::Pan(id) => *id == tid,
+                    Target::Param(addr) => {
+                        self.studio.project().owner_track(addr.device) == Some(tid)
+                    }
+                }) {
+                    self.record_notice("请先停止播放，完成本次自动化录制后再删除轨道");
+                    return;
+                }
+                self.finish_active_gesture();
                 let applied = self.studio.remove_tracks(&[tid]);
                 self.record_applied_message(applied.message);
                 if applied.changed {
+                    self.auto_record
+                        .disarm_missing_targets(self.studio.project());
                     let next_tid = self
                         .studio
                         .project()
@@ -385,6 +396,32 @@ impl V2Controller {
                     }
                 }
             }
+            V2Action::BeginEqBandDrag(device_id) => {
+                let device = DeviceId(*device_id);
+                if !self.studio.is_open() || self.block_frozen_device_edit(device) {
+                    return;
+                }
+                self.finish_active_gesture();
+                if let Err(err) = self.studio.begin_edit_group() {
+                    self.record_error(err);
+                    return;
+                }
+                self.active_gesture = Some(ActiveGesture::EqBand {
+                    device,
+                    targets: Vec::new(),
+                });
+                self.history_group_open = true;
+            }
+            V2Action::EndEqBandDrag { device_id, cancel } => {
+                if matches!(&self.active_gesture, Some(ActiveGesture::EqBand { device, .. }) if device.0 == *device_id)
+                {
+                    if *cancel {
+                        self.cancel_active_gesture();
+                    } else {
+                        self.finish_active_gesture();
+                    }
+                }
+            }
             V2Action::SetDeviceParam {
                 device_id,
                 param_id,
@@ -407,6 +444,37 @@ impl V2Controller {
                         device: dev_id,
                         key: key.clone(),
                     };
+                    if let Some(ActiveGesture::EqBand { device, targets }) =
+                        &mut self.active_gesture
+                    {
+                        if *device == dev_id && *phase == ControlPhase::Update {
+                            let Some((leaf, current)) =
+                                crate::device_params::resolve(self.studio.project(), &addr)
+                            else {
+                                return;
+                            };
+                            if current as f32 == norm as f32 {
+                                return;
+                            }
+                            let applied = self.studio.commit(CoreCommand::SetDeviceParam {
+                                id: leaf.device,
+                                key: leaf.key,
+                                value: norm,
+                            });
+                            if applied.changed {
+                                if !targets.contains(&addr) {
+                                    targets.push(addr.clone());
+                                }
+                                self.feed_auto_record_target(
+                                    Target::Param(addr),
+                                    norm as f32,
+                                    *phase,
+                                );
+                            }
+                            self.record_applied_message(applied.message);
+                            return;
+                        }
+                    }
                     if self.studio.device_param_value(&addr).is_some() {
                         let tag = ActiveGesture::DeviceParam {
                             device: dev_id,
@@ -691,14 +759,9 @@ impl V2Controller {
                 self.record_applied_message(applied.message);
             }
             V2Action::RemoveGraphNode { node_id, .. } => {
-                self.finish_active_gesture();
-                if !self.studio.is_open() {
-                    return;
+                if self.studio.is_open() {
+                    self.remove_graph_node(DeviceId(*node_id));
                 }
-                let applied = self.studio.commit(CoreCommand::RemoveNode {
-                    id: DeviceId(*node_id),
-                });
-                self.record_applied_message(applied.message);
             }
             V2Action::MoveGraphNode {
                 owner_id,
@@ -1075,10 +1138,28 @@ impl V2Controller {
         applied.changed
     }
 
+    fn remove_graph_node(&mut self, id: DeviceId) -> bool {
+        if self
+            .auto_record
+            .has_pending_target(|target| target_uses_device(self.studio.project(), id, target))
+        {
+            self.record_notice("请先停止播放，完成本次自动化录制后再移除节点");
+            return false;
+        }
+        self.finish_active_gesture();
+        let applied = self.studio.commit(CoreCommand::RemoveNode { id });
+        self.record_applied_message(applied.message);
+        if applied.changed {
+            self.auto_record
+                .disarm_missing_targets(self.studio.project());
+        }
+        applied.changed
+    }
+
     fn has_device_bindings(&self, id: DeviceId) -> bool {
         let project = self.studio.project();
         let meta = project.production();
-        let targets_device = |target: &Target| matches!(target, Target::Param(addr) if addr.device==id || project.resolve(addr).is_some_and(|leaf|leaf.device==id));
+        let targets_device = |target: &Target| target_uses_device(project, id, target);
         project.device_surface(id).is_some()
             || self.auto_record.has_pending_target(targets_device)
             || project
@@ -1134,6 +1215,8 @@ impl V2Controller {
         ]));
         self.record_applied_message(applied.message);
         if applied.changed {
+            self.auto_record
+                .disarm_missing_targets(self.studio.project());
             v2_sync::reproject_and_enrich(&self.studio, &mut self.workbench.vm, &mut self.sync);
             self.record_notice("已移除串行效果，可撤销");
         }
@@ -1208,6 +1291,8 @@ impl V2Controller {
         ]));
         self.record_applied_message(applied.message);
         if applied.changed {
+            self.auto_record
+                .disarm_missing_targets(self.studio.project());
             if let Some(&new_id) = applied.changes.created.first() {
                 self.workbench.vm.selected_device_id = new_id;
             }
@@ -1924,7 +2009,6 @@ impl V2Controller {
         device_id: DeviceId,
         mod_node_id: DeviceId,
     ) -> bool {
-        self.finish_active_gesture();
         if !self.studio.is_open() {
             return false;
         }
@@ -1934,14 +2018,7 @@ impl V2Controller {
             .device(device_id)
             .and_then(|d| d.inner.as_deref())
             .is_some_and(|s| s.nodes.iter().any(|n| n.id == mod_node_id));
-        if !belongs {
-            return false;
-        }
-        let applied = self
-            .studio
-            .commit(CoreCommand::RemoveNode { id: mod_node_id });
-        self.record_applied_message(applied.message);
-        applied.changed
+        belongs && self.remove_graph_node(mod_node_id)
     }
 
     /// Updates modulation depth on an existing route (`wire_id`) or parameter (`param_key`).
@@ -2504,6 +2581,21 @@ fn normalize_container_kind(kind: &str) -> Option<&'static str> {
 }
 
 const CONTAINER_UNITY_GAIN_NORM: f64 = 120.0 / 144.0;
+
+fn target_uses_device(project: &Project, id: DeviceId, target: &Target) -> bool {
+    let Target::Param(addr) = target else {
+        return false;
+    };
+    let leaf = project
+        .resolve(addr)
+        .map_or(addr.device, |leaf| leaf.device);
+    addr.device == id
+        || leaf == id
+        || project
+            .device(id)
+            .and_then(|device| device.inner.as_deref())
+            .is_some_and(|suite| suite_contains_node(suite, leaf))
+}
 
 fn suite_contains_node(suite: &Suite, target: DeviceId) -> bool {
     suite.nodes.iter().any(|n| {

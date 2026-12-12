@@ -1225,10 +1225,12 @@ impl V2Controller {
     }
 
     pub fn set_auto_write_mode(&mut self, mode: AutoWriteMode) {
-        self.release_touch_preview();
+        self.release_automation_control();
         self.finish_active_gesture();
         if self.auto_record.mode() != mode {
-            self.flush_auto_record_session();
+            if !self.flush_auto_record_session() {
+                return;
+            }
             self.auto_record.set_mode(mode);
         }
 
@@ -1312,16 +1314,18 @@ impl V2Controller {
         }
     }
 
-    pub fn flush_auto_record_session(&mut self) {
+    pub fn flush_auto_record_session(&mut self) -> bool {
         if !self.studio.is_open() {
             self.auto_record.clear();
-            return;
+            return true;
         }
-        self.release_touch_preview();
+        self.release_automation_control();
         let tick = self.studio.playhead_tick();
         self.auto_record.stop_transport(tick);
         let flushed = self.studio.flush_auto_record(&mut self.auto_record);
+        let completed = flushed.changed || flushed.message.is_none();
         self.record_applied_message(flushed.message);
+        completed
     }
 
     pub fn thin_automation_lane(&mut self, target: &Target, epsilon: f64) -> bool {

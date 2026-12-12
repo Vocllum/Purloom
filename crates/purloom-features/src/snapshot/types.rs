@@ -1303,6 +1303,11 @@ pub enum V2Action {
     SelectDevice(u64),
     ToggleDeviceBypass(u64),
     OpenDevicePeek(u64),
+    BeginEqBandDrag(u64),
+    EndEqBandDrag {
+        device_id: u64,
+        cancel: bool,
+    },
     SetDeviceParam {
         device_id: u64,
         param_id: u64,

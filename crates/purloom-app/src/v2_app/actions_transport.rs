@@ -155,9 +155,12 @@ impl V2Controller {
                 self.record_applied_message(applied.message);
             }
             V2Action::ToggleAutomationArm => {
-                self.release_touch_preview();
+                self.release_automation_control();
                 self.finish_active_gesture();
                 let next = !self.studio.automation_write_enabled();
+                if !next && !self.flush_auto_record_session() {
+                    return;
+                }
                 let applied = self.studio.set_automation_write_enabled(next);
                 self.record_applied_message(applied.message);
                 if next {
@@ -175,7 +178,6 @@ impl V2Controller {
                             .start_transport(self.studio.playhead_tick());
                     }
                 } else {
-                    self.flush_auto_record_session();
                     self.auto_record.set_mode(AutoWriteMode::Read);
                 }
                 self.workbench.vm.automation_arm = next;

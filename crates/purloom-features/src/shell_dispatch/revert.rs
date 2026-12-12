@@ -117,15 +117,14 @@ impl V2Workbench {
             }
             ActiveDrag::EqBand { device_id } => {
                 if let Some(dev) = self.vm.devices.iter_mut().find(|d| d.id == device_id) {
-                    for mut act in self.eq_interactive.cancel_drag(dev) {
-                        if let V2Action::SetDeviceParam { phase, .. } = &mut act {
-                            *phase = ControlPhase::Cancel;
-                        }
-                        actions.push(act);
-                    }
+                    self.eq_interactive.cancel_drag(dev);
                 } else {
                     self.eq_interactive.dragging = None;
                 }
+                actions.push(V2Action::EndEqBandDrag {
+                    device_id,
+                    cancel: true,
+                });
             }
             ActiveDrag::KnobMod {
                 device_id,

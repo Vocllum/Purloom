@@ -635,11 +635,18 @@ impl V2Controller {
         }
     }
 
-    pub(super) fn release_touch_preview(&mut self) {
-        if self.auto_record.mode() != AutoWriteMode::Touch {
-            return;
-        }
+    pub(super) fn release_automation_control(&mut self) {
         let target = match self.active_gesture.as_ref() {
+            Some(ActiveGesture::EqBand { targets, .. }) => {
+                if targets
+                    .iter()
+                    .any(|addr| self.auto_record.is_touched(&Target::Param(addr.clone())))
+                {
+                    self.workbench.release_automation_drag();
+                    self.end_eq_band(false);
+                }
+                return;
+            }
             Some(ActiveGesture::TrackGain(id)) => Target::Gain(TrackId(*id)),
             Some(ActiveGesture::TrackPan(id)) => Target::Pan(TrackId(*id)),
             Some(ActiveGesture::DeviceParam { device, key }) => Target::Param(purloom_core::Addr {
@@ -648,19 +655,58 @@ impl V2Controller {
             }),
             _ => return,
         };
-        if self.auto_record.is_touched(&target) {
-            self.active_gesture = None;
-            self.workbench.release_automation_drag();
-            if self.studio.editor().busy() {
-                let reverted = self
-                    .studio
-                    .perform(crate::AppAction::Escape, super::default_view_ctx());
-                self.record_applied_message(reverted.message);
+        if !self.auto_record.is_touched(&target) {
+            return;
+        }
+        self.workbench.release_automation_drag();
+        self.active_gesture = None;
+        let released = if self.auto_record.mode() == AutoWriteMode::Touch {
+            if !self.studio.editor().busy() {
+                return;
+            }
+            self.studio
+                .perform(crate::AppAction::Escape, super::default_view_ctx())
+        } else {
+            self.studio.finish_held_control()
+        };
+        self.record_applied_message(released.message);
+    }
+
+    fn end_eq_band(&mut self, cancel: bool) -> bool {
+        let Some(ActiveGesture::EqBand { targets, .. }) = self.active_gesture.take() else {
+            return false;
+        };
+        self.history_group_open = false;
+        let touch = self.auto_record.mode() == AutoWriteMode::Touch
+            && targets
+                .iter()
+                .any(|addr| self.auto_record.is_touched(&Target::Param(addr.clone())));
+        if cancel || touch {
+            let reverted = self.studio.cancel_parameter_group(&targets);
+            self.record_applied_message(reverted.message);
+        } else if let Err(error) = self.studio.end_edit_group() {
+            self.record_error(error);
+        }
+        self.auto_record.finish_group_targets(cancel);
+        if !touch && !cancel {
+            let tick = self.studio.playhead_tick();
+            for addr in targets {
+                let target = Target::Param(addr);
+                if self.auto_record.is_touched(&target) {
+                    self.auto_record.end_touch(&mut self.studio, &target, tick);
+                }
             }
         }
+        touch && !cancel
     }
 
     pub(super) fn finish_active_gesture(&mut self) {
+        if matches!(self.active_gesture, Some(ActiveGesture::EqBand { .. })) {
+            if self.end_eq_band(false) {
+                self.flush_auto_record_session();
+            }
+            return;
+        }
         self.active_gesture = None;
         let _ = self.studio.finish_held_control();
         if self.history_group_open {
@@ -670,6 +716,10 @@ impl V2Controller {
     }
 
     pub(super) fn cancel_active_gesture(&mut self) {
+        if matches!(self.active_gesture, Some(ActiveGesture::EqBand { .. })) {
+            self.end_eq_band(true);
+            return;
+        }
         self.active_gesture = None;
         let _ = self.studio.finish_held_control();
         if self.history_group_open {
@@ -774,6 +824,9 @@ impl V2Controller {
         if self.auto_record.mode() != mode {
             self.auto_record.set_mode(mode);
             self.auto_record.start_transport(tick);
+        }
+        if matches!(self.active_gesture, Some(ActiveGesture::EqBand { .. })) {
+            self.auto_record.begin_group_target(&target);
         }
         self.record_automation_gesture(target, tick, value, phase);
     }
@@ -1018,6 +1071,8 @@ impl V2Controller {
             | V2Action::SelectDevice(_)
             | V2Action::ToggleDeviceBypass(_)
             | V2Action::OpenDevicePeek(_)
+            | V2Action::BeginEqBandDrag(_)
+            | V2Action::EndEqBandDrag { .. }
             | V2Action::SetDeviceParam { .. }
             | V2Action::SetDeviceParamModRange { .. }
             | V2Action::LoadDevicePreset { .. }

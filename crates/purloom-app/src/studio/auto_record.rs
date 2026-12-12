@@ -39,6 +39,12 @@ impl Default for AutoRecordConfig {
 }
 
 #[derive(Clone, Debug)]
+struct PriorRecording {
+    stream: Option<TargetStream>,
+    armed: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
 struct TargetStream {
     touched: bool,
     latched: bool,
@@ -173,7 +179,7 @@ pub fn rdp_thin(points: &[(Tick, f64)], epsilon: f64) -> Vec<(Tick, f64)> {
 fn leaf_target(project: &Project, target: &Target) -> Option<Target> {
     match target {
         Target::Param(addr) => project.resolve(addr).map(Target::Param),
-        Target::Gain(_) | Target::Pan(_) => Some(target.clone()),
+        Target::Gain(id) | Target::Pan(id) => project.track(*id).map(|_| target.clone()),
     }
 }
 
@@ -327,6 +333,7 @@ pub struct AutoRecordSession {
     current_tick: Tick,
     armed_targets: BTreeMap<Target, f64>,
     streams: BTreeMap<Target, TargetStream>,
+    prior_recordings: BTreeMap<Target, PriorRecording>,
 }
 
 impl AutoRecordSession {
@@ -351,6 +358,7 @@ impl AutoRecordSession {
             current_tick: Tick::ZERO,
             armed_targets: BTreeMap::new(),
             streams: BTreeMap::new(),
+            prior_recordings: BTreeMap::new(),
         }
     }
 
@@ -363,6 +371,7 @@ impl AutoRecordSession {
             self.mode = mode;
             if matches!(mode, AutoWriteMode::Off | AutoWriteMode::Read) {
                 self.streams.clear();
+                self.prior_recordings.clear();
             }
         }
     }
@@ -400,8 +409,45 @@ impl AutoRecordSession {
         self.armed_targets.remove(target);
     }
 
+    pub(crate) fn disarm_missing_targets(&mut self, project: &Project) {
+        self.armed_targets
+            .retain(|target, _| leaf_target(project, target).is_some());
+    }
+
     pub fn is_armed(&self, target: &Target) -> bool {
         self.armed_targets.contains_key(target)
+    }
+
+    pub(crate) fn begin_group_target(&mut self, target: &Target) {
+        self.prior_recordings
+            .entry(target.clone())
+            .or_insert_with(|| PriorRecording {
+                stream: self.streams.remove(target),
+                armed: self.armed_targets.get(target).copied(),
+            });
+    }
+
+    pub(crate) fn finish_group_targets(&mut self, cancel: bool) {
+        for (target, before) in std::mem::take(&mut self.prior_recordings) {
+            if cancel {
+                self.streams.remove(&target);
+                if let Some(value) = before.armed {
+                    self.armed_targets.insert(target.clone(), value);
+                } else {
+                    self.armed_targets.remove(&target);
+                }
+            }
+            if let Some(mut stream) = before.stream {
+                if let Some(gesture) = self.streams.remove(&target) {
+                    stream.touched = gesture.touched;
+                    stream.latched |= gesture.latched;
+                    for (tick, value) in gesture.samples {
+                        stream.push(tick, value);
+                    }
+                }
+                self.streams.insert(target, stream);
+            }
+        }
     }
 
     pub fn is_touched(&self, target: &Target) -> bool {
@@ -432,6 +478,7 @@ impl AutoRecordSession {
 
     pub fn clear(&mut self) {
         self.streams.clear();
+        self.prior_recordings.clear();
         self.transport_running = false;
         self.transport_start = None;
         self.transport_stop = None;
@@ -606,61 +653,46 @@ impl AutoRecordSession {
             }
         }
 
-        let pending = std::mem::take(&mut self.streams);
         self.transport_running = false;
         self.transport_start = None;
         self.transport_stop = None;
-        if pending.is_empty() {
-            return Applied::default();
+        for stream in self.streams.values_mut() {
+            if stop_tick > stream.last_tick {
+                stream.push(stop_tick, stream.last_value);
+            }
         }
 
-        let mut commands = Vec::with_capacity(pending.len());
-        let mut skipped = None;
-        for (target, mut stream) in pending {
+        let mut commands = Vec::with_capacity(self.streams.len());
+        for (target, stream) in &self.streams {
             let cmd = match self.mode {
                 AutoWriteMode::Off | AutoWriteMode::Read => None,
                 AutoWriteMode::Touch => {
-                    let end_tick = stop_tick.max(stream.last_tick);
-                    if end_tick > stream.last_tick {
-                        stream.push(end_tick, stream.last_value);
-                    }
-                    match self.build_touch_command(studio, target, &stream, end_tick) {
+                    match self.build_touch_command(studio, target.clone(), stream, stream.last_tick)
+                    {
                         Ok(command) => command,
-                        Err(error) => {
-                            skipped = Some(error);
-                            continue;
-                        }
+                        Err(error) => return Applied::failed(&error),
                     }
                 }
-                AutoWriteMode::Latch | AutoWriteMode::Write => {
-                    let end_tick = stop_tick.max(stream.last_tick);
-                    if end_tick > stream.last_tick {
-                        stream.push(end_tick, stream.last_value);
-                    }
-                    let thinned = recorded_points(&stream, self.config.rdp_epsilon);
-                    build_lane_command(
-                        studio.project(),
-                        target,
-                        stream.start_tick,
-                        end_tick,
-                        thinned,
-                    )
-                }
+                AutoWriteMode::Latch | AutoWriteMode::Write => build_lane_command(
+                    studio.project(),
+                    target.clone(),
+                    stream.start_tick,
+                    stream.last_tick,
+                    recorded_points(stream, self.config.rdp_epsilon),
+                ),
             };
             if let Some(command) = cmd {
                 commands.push(command);
             }
         }
 
-        let mut applied = if commands.is_empty() {
+        let applied = if commands.is_empty() {
             Applied::default()
         } else {
             studio.commit(Command::Batch(commands))
         };
-        if applied.message.is_none() {
-            if let Some(error) = skipped {
-                applied.message = Applied::failed(&error).message;
-            }
+        if applied.changed || applied.message.is_none() {
+            self.streams.clear();
         }
         applied
     }
@@ -718,6 +750,22 @@ impl AutoRecordSession {
 }
 
 impl Studio {
+    pub(crate) fn cancel_parameter_group(&mut self, targets: &[purloom_core::Addr]) -> Applied {
+        self.edit(|_, project, history| {
+            if let Err(error) = history.cancel_group(project) {
+                return Applied::failed(&error);
+            }
+            let mut result = Applied::default();
+            for addr in targets {
+                if let Some((leaf, value)) = crate::device_params::resolve(project, addr) {
+                    result.changes.params.push((Target::Param(leaf), value));
+                }
+            }
+            result.changed = !result.changes.params.is_empty();
+            result
+        })
+    }
+
     /// Creates a new automation recording session in `mode`.
     pub fn begin_auto_record(&self, mode: AutoWriteMode) -> AutoRecordSession {
         AutoRecordSession::new(mode)
