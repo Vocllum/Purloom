@@ -381,6 +381,15 @@ pub(crate) struct MixPlan {
     pub(crate) any_solo: bool,
 }
 
+impl MixPlan {
+    fn has_active_delays(&self) -> bool {
+        self.routes
+            .iter()
+            .flat_map(|route| route.root_delay.iter().chain(&route.edge_delay))
+            .any(|delay| delay.delay_frames() > 0 || delay.is_crossfading())
+    }
+}
+
 /// Per-track notes in sample frames, sorted by start, and audio buses.
 #[derive(Debug)]
 pub struct RenderPlan {
@@ -396,6 +405,7 @@ pub struct RenderPlan {
     pub(crate) summary: GraphCompileSummary,
     pub(crate) cue_plan: Option<CuePlan>,
     pub(crate) mix_plan: Option<Box<MixPlan>>,
+    pub(crate) flat_routes: Option<Box<MixPlan>>,
 }
 
 #[derive(Debug)]
@@ -435,6 +445,7 @@ impl RenderPlan {
             summary: GraphCompileSummary::default(),
             cue_plan: None,
             mix_plan: None,
+            flat_routes: None,
         }
     }
 
@@ -544,9 +555,20 @@ impl RenderPlan {
                 }
             }
         }
+        if self.mix_plan.is_none()
+            && previous
+                .mix_plan
+                .as_deref()
+                .is_some_and(MixPlan::has_active_delays)
+        {
+            self.mix_plan = self.flat_routes.take();
+        }
         if let (Some(new_mix), Some(old_mix)) = (
             self.mix_plan.as_deref_mut(),
-            previous.mix_plan.as_deref_mut(),
+            previous
+                .mix_plan
+                .as_deref_mut()
+                .or(previous.flat_routes.as_deref_mut()),
         ) {
             let (mut old_r, mut new_r) = (0, 0);
             while old_r < old_mix.route_order.len() && new_r < new_mix.route_order.len() {

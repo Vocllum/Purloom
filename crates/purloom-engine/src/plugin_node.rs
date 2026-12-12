@@ -29,7 +29,7 @@ pub use purloom_plugin_host::{
 const MAX_STAGED_EVENTS: usize = 64;
 const MAX_FAULT_EVENTS: usize = 64;
 const DEFAULT_PLUGIN_CROSSFADE_FRAMES: u32 = 64;
-const DEFAULT_MAX_PLUGIN_PDC_FRAMES: u32 = 4096;
+const DEFAULT_BUS_PDC_RESERVE: u32 = 4096;
 
 /// Fault classification reported by a hosted plugin node during RT audio processing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -267,7 +267,6 @@ impl HostedPluginSlot {
             instance,
         )
         .with_bypass_policy(BypassOnFaultPolicy::CleanBypass);
-        let max_pdc = initial_latency.max(DEFAULT_MAX_PLUGIN_PDC_FRAMES);
         let fence = WorkerFence::new(session_id, slot_id);
         let monitor = Arc::new(HostedPluginMonitor::new(
             PluginStatus::Ready,
@@ -284,7 +283,8 @@ impl HostedPluginSlot {
             fence,
             inner,
             buffers: AudioProcessBuffers::new(max_frames as usize),
-            dry_delay: PdcDelay::with_capacity(max_pdc, initial_latency),
+            // The audio thread can learn any supported latency without a new slot or plan.
+            dry_delay: PdcDelay::with_capacity(MAX_PDC_FRAMES, initial_latency),
             latency_frames: initial_latency,
             crossfade_frames: DEFAULT_PLUGIN_CROSSFADE_FRAMES,
             status: PluginStatus::Ready,
@@ -928,7 +928,7 @@ pub struct PluginEngineBridge {
     max_frames: u32,
     bypass_policy: BypassPolicy,
     crossfade_frames: u32,
-    max_pdc_frames: u32,
+    max_pdc_frames: Option<u32>,
     slots: BTreeMap<u64, HostedPluginSlot>,
     bus_slots: BTreeMap<u64, Vec<u64>>,
     bus_pdc_delays: BTreeMap<u64, PdcDelay>,
@@ -945,7 +945,7 @@ impl PluginEngineBridge {
             max_frames,
             bypass_policy: BypassPolicy::LatencyPreservingBypass,
             crossfade_frames: DEFAULT_PDC_CROSSFADE_FRAMES,
-            max_pdc_frames: DEFAULT_MAX_PLUGIN_PDC_FRAMES,
+            max_pdc_frames: None,
             slots: BTreeMap::new(),
             bus_slots: BTreeMap::new(),
             bus_pdc_delays: BTreeMap::new(),
@@ -968,7 +968,7 @@ impl PluginEngineBridge {
 
     #[must_use]
     pub fn with_max_pdc_frames(mut self, max_pdc_frames: u32) -> Self {
-        self.max_pdc_frames = max_pdc_frames.min(MAX_PDC_FRAMES);
+        self.max_pdc_frames = Some(max_pdc_frames.min(MAX_PDC_FRAMES));
         self
     }
 
@@ -995,8 +995,10 @@ impl PluginEngineBridge {
             self.sample_rate,
             self.max_frames,
         )?
-        .with_crossfade_frames(self.crossfade_frames)
-        .with_max_pdc_frames(self.max_pdc_frames);
+        .with_crossfade_frames(self.crossfade_frames);
+        if let Some(cap) = self.max_pdc_frames {
+            slot = slot.with_max_pdc_frames(cap);
+        }
         if let Some(telemetry) = self.telemetry.clone() {
             slot = slot.with_telemetry(telemetry);
         }
@@ -1183,7 +1185,10 @@ impl PluginEngineBridge {
             }
 
             // Update or allocate the bus compensation delay line with raised-cosine crossfade.
-            let required_cap = self.max_pdc_frames.max(main_delay);
+            let required_cap = self
+                .max_pdc_frames
+                .unwrap_or(DEFAULT_BUS_PDC_RESERVE)
+                .max(main_delay);
             let bus_delay = self
                 .bus_pdc_delays
                 .entry(spec.bus_id)
