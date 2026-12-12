@@ -87,16 +87,7 @@ pub struct CompLayout {
 }
 
 pub(crate) fn comp_reference_clip(vm: &StudioViewModel) -> Option<&ClipVm> {
-    vm.comp_takes
-        .iter()
-        .filter_map(|t| t.source_clip_id)
-        .find_map(|cid| vm.clips.iter().find(|c| c.id == cid))
-        .or_else(|| {
-            vm.selected_clip()
-                .filter(|c| c.track_id == vm.selected_track_id)
-        })
-        .or_else(|| vm.clips.iter().find(|c| c.track_id == vm.selected_track_id))
-        .or_else(|| vm.selected_clip())
+    vm.comp_reference_clip()
 }
 
 /// Computes `(origin_tick, span_ticks)` for the comp timeline in project ticks.
@@ -306,7 +297,12 @@ pub fn layout_comping(rect: Rect, vm: &StudioViewModel) -> CompLayout {
         |&(_, r)| r,
     );
 
-    let zoom_l = zoom::layout_zoom_sheet(lower_sheet);
+    let mut zoom_l = zoom::layout_zoom_sheet(lower_sheet);
+    if vm.comp_reference_clip().is_none() {
+        zoom_l.scrub_gain = Rect::ZERO;
+        zoom_l.scrub_fade_in = Rect::ZERO;
+        zoom_l.scrub_fade_out = Rect::ZERO;
+    }
     let take_cursor = match vm.comp_mode {
         CompToolMode::Comp => CursorIcon::Crosshair,
         CompToolMode::Audition => CursorIcon::Pointer,
@@ -1197,11 +1193,23 @@ mod tests {
     #[test]
     fn tide_comp_zoom_polishes_fade_in_and_fade_out_without_dark_ink_arc() {
         let mut vm = crate::snapshot::test_fixture_vm();
-        vm.comp_fade_in_ms = 24.0;
-        vm.comp_fade_out_ms = 40.0;
+        let ticks_per_ms = vm.bpm * purloom_ui_core::PPQ / 60_000.0;
+        let clip = vm
+            .clips
+            .iter_mut()
+            .find(|c| c.kind == crate::snapshot::ClipKindVm::Audio)
+            .unwrap();
+        vm.selected_track_id = clip.track_id;
+        vm.selected_clip_id = clip.id;
+        clip.fade_in_ticks = 24.0 * ticks_per_ms;
+        clip.fade_out_ticks = 40.0 * ticks_per_ms;
         let mut wb = V2Workbench::bundled_for_tests(vm);
         wb.set_theme(ThemeId::Tide);
         wb.set_view_mode(ViewMode::Comp);
+        assert_eq!(
+            (wb.vm.comp_fade_in_ms, wb.vm.comp_fade_out_ms),
+            (24.0, 40.0)
+        );
         let out = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &[]);
         let cmds = out.frame.base.commands();
 

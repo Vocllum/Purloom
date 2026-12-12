@@ -1,7 +1,7 @@
 //! Piano roll, comping, and device dock/card click handlers.
 
 use purloom_gfx::Rect;
-use purloom_ui_core::{BottomTab, PeekTarget, PointerButton, WidgetId, WorkspaceMsg, PPQ};
+use purloom_ui_core::{BottomTab, PeekTarget, WidgetId, WorkspaceMsg, PPQ};
 use purloom_widgets::{knob_double_click_reset, FilterMode, OscWave};
 
 use crate::comping::{self, CompLayout};
@@ -22,9 +22,9 @@ impl V2Workbench {
     pub(super) fn handle_piano_roll_click(
         &mut self,
         id: WidgetId,
-        _button: PointerButton,
         click_count: u8,
         pr_l: &Option<PianoRollLayout>,
+        dock_l: &Option<DockLayout>,
         actions: &mut Vec<V2Action>,
     ) -> bool {
         if id == piano_roll::ID_PR_SNAP {
@@ -78,25 +78,37 @@ impl V2Workbench {
         }
         let cid = self.vm.selected_clip_id;
         if id == piano_roll::ID_PR_SELBAR_MORE {
-            piano_roll::toggle_selbar_overflow();
+            let docked = self
+                .last_press_pos
+                .zip(dock_l.as_ref())
+                .is_some_and(|(pos, dock)| dock.body.contains(pos));
+            let menu = ActivePopover::PianoNotes {
+                clip_id: cid,
+                docked,
+            };
+            self.popover = if self.popover == menu {
+                ActivePopover::None
+            } else {
+                menu
+            };
             return true;
         }
+        if matches!(self.popover, ActivePopover::PianoNotes { .. }) {
+            self.popover = ActivePopover::None;
+        }
         if id == piano_roll::ID_PR_SELBAR_QUANTIZE {
-            piano_roll::set_selbar_overflow_open(false);
             if cid != 0 {
                 actions.push(V2Action::QuantizeNotes { clip_id: cid });
             }
             return true;
         }
         if id == piano_roll::ID_PR_SELBAR_LEGATO {
-            piano_roll::set_selbar_overflow_open(false);
             if cid != 0 {
                 actions.push(V2Action::LegatoNotes { clip_id: cid });
             }
             return true;
         }
         if id == piano_roll::ID_PR_SELBAR_OCT_DOWN {
-            piano_roll::set_selbar_overflow_open(false);
             if cid != 0 {
                 actions.push(V2Action::TransposeSelectedNotes {
                     clip_id: cid,
@@ -106,7 +118,6 @@ impl V2Workbench {
             return true;
         }
         if id == piano_roll::ID_PR_SELBAR_OCT_UP {
-            piano_roll::set_selbar_overflow_open(false);
             if cid != 0 {
                 actions.push(V2Action::TransposeSelectedNotes {
                     clip_id: cid,
@@ -116,7 +127,6 @@ impl V2Workbench {
             return true;
         }
         if id == piano_roll::ID_PR_SELBAR_HUMANIZE {
-            piano_roll::set_selbar_overflow_open(false);
             if cid != 0 {
                 actions.push(V2Action::HumanizeNotes {
                     clip_id: cid,
@@ -126,18 +136,20 @@ impl V2Workbench {
             }
             return true;
         }
-        if id == piano_roll::ID_PR_SELBAR_HALF_TIME {
-            piano_roll::set_selbar_overflow_open(false);
+        if id == piano_roll::ID_PR_SELBAR_HALF_TIME || id == piano_roll::ID_PR_SELBAR_DOUBLE_TIME {
             if cid != 0 {
                 actions.push(V2Action::ScaleNoteTiming {
                     clip_id: cid,
-                    factor: 2.0,
+                    factor: if id == piano_roll::ID_PR_SELBAR_HALF_TIME {
+                        2.0
+                    } else {
+                        0.5
+                    },
                 });
             }
             return true;
         }
         if id == piano_roll::ID_PR_SELBAR_DELETE {
-            piano_roll::set_selbar_overflow_open(false);
             let sel_ids = self.vm.effective_selected_note_ids();
             if cid != 0 && !sel_ids.is_empty() {
                 self.vm.midi_notes.retain(|n| !sel_ids.contains(&n.id));
@@ -229,11 +241,7 @@ impl V2Workbench {
             || id == comping::ID_COMP_SCRUB_GAIN)
             && click_count >= 2
         {
-            let cid = self
-                .vm
-                .selected_clip()
-                .or_else(|| self.vm.clips.first())
-                .map_or(0, |c| c.id);
+            let cid = self.vm.clip_edit_target().map_or(0, |c| c.id);
             if id == comping::ID_COMP_SCRUB_GAIN {
                 self.vm.comp_clip_gain_db = 0.0;
             } else if id == comping::ID_COMP_SCRUB_FADE_IN {
@@ -265,8 +273,7 @@ impl V2Workbench {
         } else if id == device_dock::ID_CLIP_DOCK_OPEN_EDIT {
             let is_midi = self
                 .vm
-                .selected_clip()
-                .or_else(|| self.vm.clips.first())
+                .clip_edit_target()
                 .is_some_and(|c| c.kind == ClipKindVm::Midi);
             let target = if is_midi {
                 ViewMode::Edit

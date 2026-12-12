@@ -911,7 +911,7 @@ pub(crate) fn card_header_right_bound(card: &DeviceCardLayout) -> f32 {
 }
 
 fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> {
-    let clip = vm.selected_clip().or_else(|| vm.clips.first())?;
+    let clip = vm.clip_edit_target()?;
     let pad = 8.0;
     let header_rect = Rect::new(
         body.x + pad,
@@ -2599,8 +2599,7 @@ pub fn paint_dock_full(
             color: track_color,
         });
         let clip_name = vm
-            .selected_clip()
-            .or_else(|| vm.clips.first())
+            .clip_edit_target()
             .map_or("未选择片段", |c| c.title.as_str());
         ctx.text.draw_label(
             clip_name,

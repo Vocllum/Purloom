@@ -253,7 +253,9 @@ pub fn sync_from_studio(
         devices::enrich_devices(studio, &mut next, sync);
         peaks::sync_clip_peaks(studio, &mut next);
         peaks::sync_comp_takes(studio, &mut next);
-        peaks::sync_comp_clip_props(studio, vm, &mut next, gen_changed);
+        if next.view_mode != purloom_features::ViewMode::Comp {
+            peaks::sync_comp_clip_props(studio, vm, &mut next, gen_changed);
+        }
         sync.last_master_peak_range = None;
         peaks::sync_master_waveform_peaks(studio, &mut next, sync);
         peaks::sync_chords_and_pr_auto(studio, vm, &mut next, gen_changed);

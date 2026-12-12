@@ -180,6 +180,9 @@ impl V2Workbench {
                 if self.vm.view_mode == ViewMode::Edit && self.delete_selected_notes(actions) {
                     return;
                 }
+                if self.vm.view_mode == ViewMode::Comp && self.vm.selected_clip_id == 0 {
+                    return;
+                }
                 if self.arranger_range_clip_ids().is_some() {
                     actions.push(V2Action::DeleteSelectedClip);
                     return;
@@ -409,11 +412,7 @@ impl V2Workbench {
             || id == device_dock::ID_CLIP_DOCK_GAIN
             || id == comping::ID_COMP_SCRUB_GAIN
         {
-            let cid = self
-                .vm
-                .selected_clip()
-                .or_else(|| self.vm.clips.first())
-                .map_or(0, |c| c.id);
+            let cid = self.vm.clip_edit_target().map_or(0, |c| c.id);
             if let Some(c) = self.vm.clips.iter_mut().find(|c| c.id == cid) {
                 let next = (c.gain_db + wheel_y * 0.5 * step_mul).clamp(-24.0, 24.0);
                 c.gain_db = next;
@@ -443,11 +442,7 @@ impl V2Workbench {
             return;
         }
         if id == inspector::ID_INSP_CLIP_TRANSPOSE || id == device_dock::ID_CLIP_DOCK_TRANSPOSE {
-            let cid = self
-                .vm
-                .selected_clip()
-                .or_else(|| self.vm.clips.first())
-                .map_or(0, |c| c.id);
+            let cid = self.vm.clip_edit_target().map_or(0, |c| c.id);
             if let Some(c) = self.vm.clips.iter_mut().find(|c| c.id == cid) {
                 let delta_st = if wheel_y > 0.0 { 1 } else { -1 };
                 c.transpose = (c.transpose + delta_st).clamp(-24, 24);
@@ -473,11 +468,7 @@ impl V2Workbench {
             let is_in =
                 id == device_dock::ID_CLIP_DOCK_FADE_IN || id == comping::ID_COMP_SCRUB_FADE_IN;
             let ticks_per_ms = self.vm.bpm.max(20.0) * PPQ / 60_000.0;
-            let cid = self
-                .vm
-                .selected_clip()
-                .or_else(|| self.vm.clips.first())
-                .map_or(0, |c| c.id);
+            let cid = self.vm.clip_edit_target().map_or(0, |c| c.id);
             if let Some(c) = self.vm.clips.iter_mut().find(|c| c.id == cid) {
                 let cur_ticks = if is_in {
                     c.fade_in_ticks

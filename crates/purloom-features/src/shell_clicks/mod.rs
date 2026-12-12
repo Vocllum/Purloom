@@ -27,7 +27,8 @@ impl V2Workbench {
         let prev_tid = self.vm.selected_track_id;
         let prev_cid = self.vm.selected_clip_id;
         self.set_view_mode(mode);
-        if self.vm.selected_track_id != prev_tid && self.vm.selected_track_id != 0 {
+        let clear_clip = mode == ViewMode::Comp && self.vm.selected_clip_id == 0 && prev_cid != 0;
+        if (self.vm.selected_track_id != prev_tid || clear_clip) && self.vm.selected_track_id != 0 {
             actions.push(V2Action::SelectTrack(self.vm.selected_track_id));
         }
         if self.vm.selected_clip_id != prev_cid && self.vm.selected_clip_id != 0 {
@@ -118,7 +119,7 @@ impl V2Workbench {
         if button != PointerButton::Primary && id == crate::device_dock::ID_DOCK_ADD_PARALLEL_LANE {
             return;
         }
-        if self.handle_piano_roll_click(id, button, click_count, pr_l, actions)
+        if self.handle_piano_roll_click(id, click_count, pr_l, dock_l, actions)
             || self.handle_comping_and_dock_click(id, click_count, comp_l, actions)
         {
             return;

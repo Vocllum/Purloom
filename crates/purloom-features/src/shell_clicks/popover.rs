@@ -990,12 +990,7 @@ impl V2Workbench {
             || id == device_dock::ID_CLIP_DOCK_GAIN
             || id == comping::ID_COMP_SCRUB_GAIN
         {
-            if let Some(cid) = self
-                .vm
-                .selected_clip()
-                .or_else(|| self.vm.clips.first())
-                .map(|c| c.id)
-            {
+            if let Some(cid) = self.vm.clip_edit_target().map(|c| c.id) {
                 return Some((
                     ContextTarget::ClipGain {
                         clip_id: cid,
@@ -1006,12 +1001,7 @@ impl V2Workbench {
             }
         }
         if id == inspector::ID_INSP_CLIP_TRANSPOSE || id == device_dock::ID_CLIP_DOCK_TRANSPOSE {
-            if let Some(cid) = self
-                .vm
-                .selected_clip()
-                .or_else(|| self.vm.clips.first())
-                .map(|c| c.id)
-            {
+            if let Some(cid) = self.vm.clip_edit_target().map(|c| c.id) {
                 return Some((ContextTarget::ClipTranspose { clip_id: cid }, hit_rect(id)));
             }
         }
@@ -2224,18 +2214,17 @@ impl V2Workbench {
             || id == comping::ID_COMP_SCRUB_GAIN
         {
             let is_comp = id == comping::ID_COMP_SCRUB_GAIN;
-            let (cid, cur_db) = self
-                .vm
-                .selected_clip()
-                .or_else(|| self.vm.clips.first())
-                .map_or((0, self.vm.comp_clip_gain_db), |c| {
-                    let db = if is_comp && self.vm.comp_clip_gain_db.abs() > 1e-4 {
-                        self.vm.comp_clip_gain_db
-                    } else {
-                        c.gain_db
-                    };
-                    (c.id, db)
-                });
+            let (cid, cur_db) =
+                self.vm
+                    .clip_edit_target()
+                    .map_or((0, self.vm.comp_clip_gain_db), |c| {
+                        let db = if is_comp && self.vm.comp_clip_gain_db.abs() > 1e-4 {
+                            self.vm.comp_clip_gain_db
+                        } else {
+                            c.gain_db
+                        };
+                        (c.id, db)
+                    });
             if cid != 0 || is_comp {
                 return Some(InlineNumericSession {
                     target: NumericEditTarget::ClipGain {
@@ -2255,7 +2244,7 @@ impl V2Workbench {
             }
         }
         if id == inspector::ID_INSP_CLIP_TRANSPOSE || id == device_dock::ID_CLIP_DOCK_TRANSPOSE {
-            if let Some(c) = self.vm.selected_clip().or_else(|| self.vm.clips.first()) {
+            if let Some(c) = self.vm.clip_edit_target() {
                 return Some(InlineNumericSession {
                     target: NumericEditTarget::ClipTranspose { clip_id: c.id },
                     rect,
@@ -2280,20 +2269,16 @@ impl V2Workbench {
             let is_comp =
                 id == comping::ID_COMP_SCRUB_FADE_IN || id == comping::ID_COMP_SCRUB_FADE_OUT;
             let ms_per_tick = 60_000.0 / (self.vm.bpm.max(20.0) * PPQ);
-            let (cid, cur_ticks) = self
-                .vm
-                .selected_clip()
-                .or_else(|| self.vm.clips.first())
-                .map_or((0, 0.0), |c| {
-                    (
-                        c.id,
-                        if is_fade_in {
-                            c.fade_in_ticks
-                        } else {
-                            c.fade_out_ticks
-                        },
-                    )
-                });
+            let (cid, cur_ticks) = self.vm.clip_edit_target().map_or((0, 0.0), |c| {
+                (
+                    c.id,
+                    if is_fade_in {
+                        c.fade_in_ticks
+                    } else {
+                        c.fade_out_ticks
+                    },
+                )
+            });
             let cur_ms = (cur_ticks * ms_per_tick) as f32;
             return Some(InlineNumericSession {
                 target: NumericEditTarget::ClipFade {
@@ -3109,7 +3094,9 @@ impl V2Workbench {
                     }
                 }
             }
-            ActivePopover::None | ActivePopover::AddModulatorMenu(_) => {}
+            ActivePopover::None
+            | ActivePopover::AddModulatorMenu(_)
+            | ActivePopover::PianoNotes { .. } => {}
         }
         false
     }
