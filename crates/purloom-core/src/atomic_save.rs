@@ -12,6 +12,8 @@ use crate::{save_to_string, Project, Result};
 const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const STALE_EMPTY_LOCK_AGE: Duration = Duration::from_secs(60);
 const MAX_STALE_RECLAIMS: usize = 8;
+#[cfg(windows)]
+const ERROR_SHARING_VIOLATION: i32 = 32;
 
 fn in_process_locks() -> &'static (Mutex<BTreeSet<PathBuf>>, Condvar) {
     static LOCKS: OnceLock<(Mutex<BTreeSet<PathBuf>>, Condvar)> = OnceLock::new();
@@ -139,7 +141,35 @@ fn is_process_alive(_pid: u32) -> bool {
     true
 }
 
+#[cfg(unix)]
+fn lock_current_file(file: &File, path: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    #[cfg(test)]
+    if tests::pause_writer("lock-error") {
+        return Err(io::Error::other("injected file lock error"));
+    }
+    // SAFETY: The borrowed file keeps its descriptor open for the duration of flock.
+    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let held = file.metadata()?;
+    match fs::symlink_metadata(path) {
+        Ok(current) if (held.dev(), held.ino()) == (current.dev(), current.ino()) => Ok(()),
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Err(ErrorKind::WouldBlock.into()),
+    }
+}
+
 fn try_reclaim_stale_lock(lock_path: &Path) -> io::Result<bool> {
+    use std::io::Read;
+
     let meta = match fs::symlink_metadata(lock_path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
@@ -151,27 +181,76 @@ fn try_reclaim_stale_lock(lock_path: &Path) -> io::Result<bool> {
             "refusing pre-existing save lock symlink",
         ));
     }
-    let contents = match fs::read_to_string(lock_path) {
-        Ok(contents) => contents,
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let mut file = match File::open(lock_path) {
+        Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
         Err(_) => return Ok(false),
     };
+    let mut contents = String::new();
+    if file.read_to_string(&mut contents).is_err() {
+        return Ok(false);
+    }
     let is_stale = if let Some(pid) = parse_lock_pid(&contents) {
         !is_process_alive(pid)
     } else {
-        meta.modified()
+        file.metadata()?
+            .modified()
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age >= STALE_EMPTY_LOCK_AGE)
     };
-    if is_stale {
-        remove_if_present(lock_path)?;
-        return Ok(true);
+    if !is_stale {
+        return Ok(false);
     }
-    Ok(false)
+    #[cfg(all(test, unix))]
+    tests::pause_writer("reclaim");
+    #[cfg(unix)]
+    match lock_current_file(&file, lock_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    #[cfg(windows)]
+    drop(file);
+    if fs::read_to_string(lock_path).ok().as_ref() != Some(&contents) {
+        return Ok(false);
+    }
+    match remove_if_present(lock_path) {
+        Ok(()) => Ok(true),
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn create_lock_file(path: &Path, token: &str) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(all(test, unix))]
+    tests::pause_writer("created");
+    #[cfg(unix)]
+    lock_current_file(&file, path)?;
+    if let Err(error) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
+        #[cfg(windows)]
+        drop(file);
+        let _ = remove_if_present(path);
+        return Err(error);
+    }
+    Ok(file)
 }
 
 pub(crate) struct SaveLock {
+    file: Option<File>,
     lock_path: PathBuf,
     token: String,
     target: PathBuf,
@@ -183,6 +262,7 @@ impl SaveLock {
         let target = save_target(path);
         let in_process = InProcessLock::acquire(&target);
         let lock_path = suffixed_path(&target, ".lock");
+        let token = lock_token()?;
         let start = Instant::now();
         let mut backoff_ms = 1_u64;
         let mut reclaims = 0_usize;
@@ -195,21 +275,10 @@ impl SaveLock {
                     ));
                 }
             }
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut file) => {
-                    let token = lock_token()?;
-                    if let Err(error) = file.write_all(token.as_bytes()).and_then(|()| file.flush())
-                    {
-                        drop(file);
-                        let _ = remove_if_present(&lock_path);
-                        return Err(error);
-                    }
-                    drop(file);
+            match create_lock_file(&lock_path, &token) {
+                Ok(file) => {
                     return Ok(Self {
+                        file: Some(file),
                         lock_path,
                         token,
                         target,
@@ -221,19 +290,22 @@ impl SaveLock {
                         reclaims += 1;
                         continue;
                     }
-                    let elapsed = start.elapsed();
-                    if elapsed >= timeout {
-                        return Err(io::Error::new(
-                            ErrorKind::WouldBlock,
-                            "project save lock is busy",
-                        ));
-                    }
-                    let remaining = timeout.saturating_sub(elapsed);
-                    std::thread::sleep(Duration::from_millis(backoff_ms).min(remaining));
-                    backoff_ms = (backoff_ms * 2).min(25);
                 }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                #[cfg(windows)]
+                Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {}
                 Err(error) => return Err(error),
             }
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                return Err(io::Error::new(
+                    ErrorKind::WouldBlock,
+                    "project save lock is busy",
+                ));
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            std::thread::sleep(Duration::from_millis(backoff_ms).min(remaining));
+            backoff_ms = (backoff_ms * 2).min(25);
         }
     }
 }
@@ -247,6 +319,9 @@ impl SaveLock {
 impl Drop for SaveLock {
     fn drop(&mut self) {
         if fs::read_to_string(&self.lock_path).ok().as_deref() == Some(self.token.as_str()) {
+            if cfg!(windows) {
+                drop(self.file.take());
+            }
             let _ = remove_if_present(&self.lock_path);
         }
     }
@@ -427,31 +502,24 @@ impl<'a> SaveTransaction<'a> {
             let preserve_good_backup = self.protect_valid_backup
                 && !is_valid_project_file(self.path)
                 && is_valid_project_file(&self.backup);
-            if preserve_good_backup {
-                // Keep a rollback copy of the existing target without clobbering a valid .bak.
-                if let Ok(staged) = self.stage_copy(
-                    self.path,
-                    "target-rollback",
-                    [
-                        SaveStep::BackupTempCreate,
-                        SaveStep::BackupWrite,
-                        SaveStep::BackupSync,
-                    ],
-                    steps,
-                ) {
-                    self.rollback_target = Some(staged);
-                }
+            let role = if preserve_good_backup {
+                "target-rollback"
             } else {
-                let backup_path = self.stage_copy(
-                    self.path,
-                    "backup",
-                    [
-                        SaveStep::BackupTempCreate,
-                        SaveStep::BackupWrite,
-                        SaveStep::BackupSync,
-                    ],
-                    steps,
-                )?;
+                "backup"
+            };
+            let staged_target = self.stage_copy(
+                self.path,
+                role,
+                [
+                    SaveStep::BackupTempCreate,
+                    SaveStep::BackupWrite,
+                    SaveStep::BackupSync,
+                ],
+                steps,
+            )?;
+            if preserve_good_backup {
+                self.rollback_target = Some(staged_target);
+            } else {
                 if path_exists(&self.backup)? {
                     self.previous_backup = Some(self.stage_copy(
                         &self.backup.clone(),
@@ -465,7 +533,7 @@ impl<'a> SaveTransaction<'a> {
                     )?);
                 }
                 steps.before(SaveStep::BackupRename, None)?;
-                fs::rename(&backup_path, &self.backup)?;
+                fs::rename(&staged_target, &self.backup)?;
                 self.backup_replaced = true;
             }
         }
@@ -518,6 +586,8 @@ impl<'a> SaveTransaction<'a> {
                     ));
                 }
             }
+            #[cfg(all(test, unix))]
+            tests::pause_writer("rollback");
             if self.target_existed {
                 if let Some(rollback_target) = &self.rollback_target {
                     fs::rename(rollback_target, self.path)?;
@@ -818,6 +888,30 @@ mod tests {
     failure_test!(directory_sync_failure_is_atomic, DirectorySync);
 
     #[test]
+    fn rollback_copy_failure_keeps_corrupt_target_and_valid_backup() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("project.purloom");
+        let backup = suffixed_path(&path, ".bak");
+        let good = save_to_string(&Project::new());
+        fs::write(&path, b"corrupt target").unwrap();
+        fs::write(&backup, &good).unwrap();
+        let entries = directory.entries();
+        for step in [
+            SaveStep::BackupTempCreate,
+            SaveStep::BackupWrite,
+            SaveStep::BackupSync,
+        ] {
+            let mut fail = FailAt::new(step);
+            let result = save_atomic_with(&Project::new(), &path, &mut fail);
+            assert!(fail.fired);
+            assert!(matches!(result, Err(Error::Io(_))), "{step:?}: {result:?}");
+            assert_eq!(fs::read(&path).unwrap(), b"corrupt target");
+            assert_eq!(fs::read_to_string(&backup).unwrap(), good);
+            assert_eq!(directory.entries(), entries);
+        }
+    }
+
+    #[test]
     fn target_rename_failure_restores_an_initially_absent_backup() {
         let directory = TestDirectory::new();
         let path = directory.0.join("project.purloom");
@@ -983,6 +1077,183 @@ mod tests {
         };
         assert!(save_atomic_with(&p2, &path, &mut steps).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), external_bytes);
+    }
+
+    #[cfg(unix)]
+    pub(super) fn pause_writer(stage: &str) -> bool {
+        use std::io::Read;
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+
+        if std::env::var("PURLOOM_TEST_SAVE_WRITER").as_deref() != Ok(stage) {
+            return false;
+        }
+        let mut channel = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
+        channel.write_all(b"!").unwrap();
+        channel.read_exact(&mut [0]).unwrap();
+        true
+    }
+
+    #[cfg(unix)]
+    fn spawn_paused(
+        directory: &TestDirectory,
+        stage: &str,
+    ) -> (std::process::Child, std::os::unix::net::UnixStream) {
+        use std::io::Read;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+
+        let (mut channel, child_channel) = UnixStream::pair().unwrap();
+        for stream in [&channel, &child_channel] {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+        }
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .current_dir(&directory.0)
+            .env("PURLOOM_TEST_SAVE_WRITER", stage)
+            .stdin(OwnedFd::from(child_channel))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        channel.read_exact(&mut [0]).unwrap();
+        (child, channel)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_creator_cannot_use_an_empty_lock_reclaimed_while_it_was_paused() {
+        let name = "project.purloom";
+        let cases = [
+            ("created", ErrorKind::WouldBlock),
+            ("lock-error", ErrorKind::Other),
+        ];
+        for (stage, expected) in cases {
+            if std::env::var("PURLOOM_TEST_SAVE_WRITER").as_deref() == Ok(stage) {
+                let error = SaveLock::acquire(Path::new(name), Duration::ZERO)
+                    .err()
+                    .expect("an unlinked file cannot grant ownership");
+                assert_eq!(error.kind(), expected);
+                return;
+            }
+        }
+        for (stage, _) in cases {
+            let directory = TestDirectory::new();
+            let path = directory.0.join(name);
+            let lock = suffixed_path(&path, ".lock");
+            let (mut creator, mut resume) = spawn_paused(&directory, stage);
+            File::open(&lock).unwrap().set_modified(UNIX_EPOCH).unwrap();
+            let owner = SaveLock::acquire(&path, Duration::ZERO).unwrap();
+            resume.write_all(b"+").unwrap();
+            assert!(creator.wait().unwrap().success());
+            assert_eq!(fs::read_to_string(&lock).unwrap(), owner.token);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kernel_lock_still_held_by_another_process_protects_a_stale_token() {
+        let name = "project.purloom";
+        if std::env::var("PURLOOM_TEST_SAVE_WRITER").as_deref() == Ok("held") {
+            let path = Path::new(name);
+            let _owner = SaveLock::acquire(path, Duration::ZERO).unwrap();
+            fs::write(
+                suffixed_path(path, ".lock"),
+                format!("pid={}\n", dead_pid()),
+            )
+            .unwrap();
+            pause_writer("held");
+            return;
+        }
+        let directory = TestDirectory::new();
+        let path = directory.0.join(name);
+        let lock = suffixed_path(&path, ".lock");
+        let (mut holder, mut release) = spawn_paused(&directory, "held");
+        let token = fs::read(&lock).unwrap();
+        let error = SaveLock::acquire(&path, Duration::ZERO)
+            .err()
+            .expect("kernel lock must block");
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        assert_eq!(fs::read(&lock).unwrap(), token);
+        release.write_all(b"+").unwrap();
+        assert!(holder.wait().unwrap().success());
+        assert_eq!(fs::read(&lock).unwrap(), token);
+        save_atomic(&Project::new(), &path).unwrap();
+        assert!(!lock.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn competing_processes_cannot_reclaim_a_live_lock_during_rollback() {
+        use std::io::Read;
+
+        let name = "project.purloom";
+        let mut winner = Project::new();
+        winner.add_track("committed").unwrap();
+        if let Ok(role) = std::env::var("PURLOOM_TEST_SAVE_WRITER") {
+            let path = Path::new(name);
+            if role == "rollback" {
+                let mut fail = FailAt::new(SaveStep::DirectorySync);
+                assert!(save_atomic_with(&Project::new(), path, &mut fail).is_err());
+                assert!(fail.fired);
+            } else {
+                let committed = match SaveLock::acquire(path, Duration::ZERO) {
+                    Ok(lock) => {
+                        save_atomic_unlocked(&winner, lock.target()).unwrap();
+                        true
+                    }
+                    Err(error) => {
+                        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+                        false
+                    }
+                };
+                pause_writer("reclaim");
+                if !committed {
+                    save_atomic(&winner, path).unwrap();
+                }
+            }
+            return;
+        }
+
+        for existing in [true, false] {
+            let directory = TestDirectory::new();
+            let path = directory.0.join(name);
+            let lock = suffixed_path(&path, ".lock");
+            if existing {
+                fs::write(&path, b"original").unwrap();
+            }
+            fs::write(&lock, format!("pid={}\n", dead_pid())).unwrap();
+            let (mut contender, mut reclaim) = spawn_paused(&directory, "reclaim");
+            let (mut failing, mut rollback) = spawn_paused(&directory, "rollback");
+            reclaim.write_all(b"+").unwrap();
+            reclaim.read_exact(&mut [0]).unwrap();
+            let before_rollback = fs::read_to_string(&path).unwrap();
+            rollback.write_all(b"+").unwrap();
+            assert!(failing.wait().unwrap().success());
+            reclaim.write_all(b"+").unwrap();
+            assert!(contender.wait().unwrap().success());
+
+            assert_eq!(
+                fs::read_to_string(&path).ok(),
+                Some(save_to_string(&winner)),
+                "committed before rollback: {}",
+                before_rollback == save_to_string(&winner)
+            );
+            assert_eq!(before_rollback, save_to_string(&Project::new()));
+            let backup = suffixed_path(&path, ".bak");
+            if existing {
+                assert_eq!(fs::read(backup).unwrap(), b"original");
+            } else {
+                assert!(!backup.exists());
+            }
+            assert!(!lock.exists());
+        }
     }
 
     #[test]
