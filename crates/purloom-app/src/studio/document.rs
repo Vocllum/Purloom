@@ -153,7 +153,14 @@ impl Studio {
         self.revision = self.revision.saturating_add(1);
         self.seed_library_roots();
         self.start_waveforms();
-        self.bind_audio();
+        if self.plugin_records.is_empty() && self.plugin_states.is_empty() {
+            self.bind_audio();
+        } else {
+            self.refresh_frozen_tracks();
+            if let Some(port) = self.audio.port() {
+                port.rebase_media_root(&folder);
+            }
+        }
         self.events.push(StudioEvent::Opened { folder });
         self.events.push(StudioEvent::Saved);
         Ok(())

@@ -162,73 +162,102 @@ impl Studio {
         track: TrackId,
         descriptor: PluginDescriptor,
     ) -> Result<WorkerFence, PluginError> {
-        let rate = self
-            .audio()
-            .and_then(|status| status.rate)
-            .unwrap_or(48_000);
-        let max_frames = 1024_u32;
-        let mut slot = HostedPluginSlot::instantiate(
-            slot_id,
-            track.0,
-            self.revision.max(1),
-            &mut self.plugin_backend,
-            descriptor.clone(),
-            rate,
-            max_frames,
-        )?;
-        let generation = WorkerGeneration::INITIAL;
-        slot.set_generation(generation);
-        if let Some(saved) = self.plugin_states.get(&slot_id).cloned() {
-            slot.enqueue_state_restore(saved);
-            let _ = slot.flush_state_restores();
-        }
-        let fence = self.attach_external_plugin_slot(track, slot);
+        self.check_plugin_target(track, slot_id)?;
+        let (fence, _) =
+            self.load_external_plugin(slot_id, track, descriptor, WorkerGeneration::INITIAL)?;
         Ok(fence)
+    }
+
+    fn check_plugin_target(&self, track: TrackId, slot_id: u64) -> Result<(), PluginError> {
+        if self.project.track(track).is_none() {
+            return Err(PluginError::LoadFailed(format!("轨道 {} 不存在", track.0)));
+        }
+        if self
+            .plugin_records
+            .values()
+            .any(|record| record.track_id == track)
+        {
+            return Err(PluginError::Unsupported(
+                "当前每条轨道只能挂载一个外部插件，请先移除原插件".to_owned(),
+            ));
+        }
+        if self.plugin_records.contains_key(&slot_id) {
+            return Err(PluginError::LoadFailed(format!(
+                "插件槽 {slot_id} 已被占用"
+            )));
+        }
+        Ok(())
     }
 
     pub fn attach_external_plugin_slot(
         &mut self,
         track: TrackId,
         slot: HostedPluginSlot,
-    ) -> WorkerFence {
+    ) -> Result<WorkerFence, PluginError> {
+        self.check_plugin_target(track, slot.slot_id())?;
+        if slot.bus_id() != track.0 {
+            return Err(PluginError::LoadFailed("插件槽与目标轨道不匹配".to_owned()));
+        }
+        self.bind_external_plugin(slot)
+    }
+
+    fn bind_external_plugin(&mut self, slot: HostedPluginSlot) -> Result<WorkerFence, PluginError> {
         let slot_id = slot.slot_id();
+        let track_id = TrackId(slot.bus_id());
         let descriptor = slot.descriptor().clone();
         let fence = slot.fence();
         let monitor = slot.monitor();
-        let stale: Vec<u64> = self
-            .plugin_records
-            .iter()
-            .filter(|(&id, rec)| id != slot_id && rec.track_id == track)
-            .map(|(&id, _)| id)
-            .collect();
-        for old_id in stale {
-            self.plugin_records.remove(&old_id);
-            self.plugin_monitors.remove(&old_id);
-        }
-        self.plugin_monitors.insert(slot_id, monitor);
+        let offline_slot = if self.audio.attached() {
+            self.audio
+                .set_bus_plugins(track_id.0, vec![slot])
+                .map_err(PluginError::LoadFailed)?;
+            None
+        } else {
+            Some(Box::new(slot))
+        };
         self.plugin_records.insert(
             slot_id,
             HostedPluginRecord {
-                track_id: track,
+                track_id,
                 descriptor,
-                generation: fence.worker_generation,
+                monitor,
+                offline_slot,
             },
         );
-        if self.audio.attached() {
-            let _ = self.audio.set_bus_plugins(track.0, vec![slot]);
-        }
-        fence
+        Ok(fence)
     }
 
     pub fn remove_external_plugin(&mut self, slot_id: u64) -> bool {
-        let Some(record) = self.plugin_records.remove(&slot_id) else {
+        let Some(record) = self.plugin_records.get(&slot_id) else {
             return false;
         };
-        self.plugin_monitors.remove(&slot_id);
         if self.audio.attached() {
-            let _ = self.audio.set_bus_plugins(record.track_id.0, Vec::new());
+            if let Err(error) = self.audio.set_bus_plugins(record.track_id.0, Vec::new()) {
+                self.warn(format!("无法移除外部插件槽 {slot_id}，请重试。{error}"));
+                return false;
+            }
         }
+        self.plugin_records.remove(&slot_id);
+        self.plugin_states.remove(&slot_id);
         true
+    }
+
+    pub(super) fn prune_track_plugins(&mut self) {
+        self.plugin_records.retain(|id, record| {
+            if self.project.track(record.track_id).is_some() {
+                return true;
+            }
+            if self.audio.attached()
+                && self
+                    .audio
+                    .set_bus_plugins(record.track_id.0, Vec::new())
+                    .is_err()
+            {
+                return true;
+            }
+            self.plugin_states.remove(id);
+            false
+        });
     }
 
     pub fn save_external_plugin_state(&mut self, slot_id: u64, state: PluginOpaqueState) {
@@ -239,85 +268,120 @@ impl Studio {
         &mut self,
         slot_id: u64,
     ) -> Result<(WorkerFence, Vec<(u64, RestoreDisposition)>), PluginError> {
-        let Some(record) = self.plugin_records.get(&slot_id).cloned() else {
+        let Some(record) = self.plugin_records.get(&slot_id) else {
             return Err(PluginError::InvalidState {
                 expected: "hosted external plugin slot",
                 actual: format!("unknown slot_id {slot_id}"),
             });
         };
-        let next_gen = record.generation.next();
+        self.load_external_plugin(
+            slot_id,
+            record.track_id,
+            record.descriptor.clone(),
+            record.monitor.generation().next(),
+        )
+    }
+
+    fn load_external_plugin(
+        &mut self,
+        slot_id: u64,
+        track: TrackId,
+        descriptor: PluginDescriptor,
+        generation: WorkerGeneration,
+    ) -> Result<(WorkerFence, Vec<(u64, RestoreDisposition)>), PluginError> {
         let rate = self
             .audio()
             .and_then(|status| status.rate)
             .unwrap_or(48_000);
+        let saved = self.plugin_states.get(&slot_id);
+        if let Some(state) = saved {
+            if state.plugin_id != descriptor.stable_id || state.format != descriptor.format {
+                return Err(PluginError::StateLoadFailed(
+                    "保存的状态与插件不匹配".to_owned(),
+                ));
+            }
+            state.verified_bytes()?;
+        }
         let mut slot = HostedPluginSlot::instantiate(
             slot_id,
-            record.track_id.0,
+            track.0,
             self.revision.max(1),
             &mut self.plugin_backend,
-            record.descriptor.clone(),
+            descriptor,
             rate,
             1024,
         )?;
-        slot.set_generation(next_gen);
-        let outcomes = if let Some(saved) = self.plugin_states.get(&slot_id).cloned() {
-            slot.enqueue_state_restore(saved);
-            slot.flush_state_restores()
+        slot.set_generation(generation);
+        let outcomes = if let Some(saved) = saved {
+            slot.enqueue_state_restore(saved.clone());
+            let outcomes = slot.flush_state_restores();
+            if !matches!(outcomes.last(), Some((_, RestoreDisposition::Applied))) {
+                return Err(PluginError::StateLoadFailed(format!(
+                    "插件槽 {slot_id} 无法恢复保存的状态"
+                )));
+            }
+            outcomes
         } else {
             Vec::new()
         };
-        let fence = self.attach_external_plugin_slot(record.track_id, slot);
+        let fence = self.bind_external_plugin(slot)?;
         Ok((fence, outcomes))
+    }
+
+    pub(super) fn restore_output_plugins(&mut self) {
+        let ids: Vec<_> = self.plugin_records.keys().copied().collect();
+        for id in ids {
+            let offline = self
+                .plugin_records
+                .get_mut(&id)
+                .and_then(|r| r.offline_slot.take());
+            let restored = match offline {
+                Some(slot) => self.bind_external_plugin(*slot),
+                None => self.recover_external_plugin(id).map(|(fence, _)| fence),
+            };
+            if let Err(error) = restored {
+                self.plugin_records.remove(&id);
+                self.plugin_states.remove(&id);
+                self.warn(format!(
+                    "音频输出已重建，但无法恢复外部插件槽 {id}。{error}"
+                ));
+            }
+        }
     }
 
     /// Returns summed active external hosted plugin latencies per bus (`track_id.0 -> latency_frames`).
     pub fn external_plugin_latencies(&self) -> BTreeMap<u64, u32> {
-        let mut latencies = BTreeMap::new();
-        for (&slot_id, record) in &self.plugin_records {
-            let frames = self
-                .plugin_monitors
-                .get(&slot_id)
-                .map_or(record.descriptor.default_latency_frames, |m| {
-                    m.latency_frames()
-                });
-            if frames > 0 {
-                let entry = latencies.entry(record.track_id.0).or_insert(0_u32);
-                *entry = entry.saturating_add(frames);
-            }
-        }
-        latencies
+        self.plugin_records
+            .values()
+            .filter_map(|record| {
+                let frames = record.monitor.latency_frames();
+                (frames > 0).then_some((record.track_id.0, frames))
+            })
+            .collect()
     }
 
     /// Returns per-slot active external hosted plugin latencies (`slot_id -> (track_id, latency_frames)`).
     pub fn external_plugin_slot_latencies(&self) -> BTreeMap<u64, (TrackId, u32)> {
-        let mut out = BTreeMap::new();
-        for (&slot_id, record) in &self.plugin_records {
-            let frames = self
-                .plugin_monitors
-                .get(&slot_id)
-                .map_or(record.descriptor.default_latency_frames, |m| {
-                    m.latency_frames()
-                });
-            out.insert(slot_id, (record.track_id, frames));
-        }
-        out
+        self.plugin_records
+            .iter()
+            .map(|(&id, record)| (id, (record.track_id, record.monitor.latency_frames())))
+            .collect()
     }
 
     pub fn external_plugin_monitor(&self, slot_id: u64) -> Option<&Arc<HostedPluginMonitor>> {
-        self.plugin_monitors.get(&slot_id)
+        self.plugin_records
+            .get(&slot_id)
+            .map(|record| &record.monitor)
     }
 
     pub fn external_plugin_status(&self, slot_id: u64) -> Option<PluginStatus> {
-        self.plugin_monitors
-            .get(&slot_id)
+        self.external_plugin_monitor(slot_id)
             .map(|monitor| monitor.status())
     }
 
     pub fn external_plugin_generation(&self, slot_id: u64) -> Option<WorkerGeneration> {
-        self.plugin_monitors
-            .get(&slot_id)
+        self.external_plugin_monitor(slot_id)
             .map(|monitor| monitor.generation())
-            .or_else(|| self.plugin_records.get(&slot_id).map(|r| r.generation))
     }
 
     pub fn bar_ticks(&self) -> i64 {

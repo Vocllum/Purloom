@@ -212,7 +212,9 @@ fn live_external_plugin_pdc_aligns_parallel_track_and_updates_summary_and_v2_syn
     let desc = make_mock_descriptor(901, "com.purloom.test.delay64", PluginFormat::Clap, 64);
     let plugin = Box::new(DynamicDelayPlugin::new(Arc::clone(&latency_ctl)));
     let slot = HostedPluginSlot::new(901, track_wet.0, 1, desc, RATE, 1024, plugin);
-    hs.studio.attach_external_plugin_slot(track_wet, slot);
+    hs.studio
+        .attach_external_plugin_slot(track_wet, slot)
+        .unwrap();
 
     // Live playback must recompile with the new 64-frame external plugin latency.
     wait_for_plan_version(&mut hs, before_version + 1);
@@ -279,7 +281,9 @@ fn dynamic_external_plugin_latency_change_realigns_live_pdc_and_detach_clears_it
     let desc = make_mock_descriptor(902, "com.purloom.test.delay-dyn", PluginFormat::Vst3, 64);
     let plugin = Box::new(DynamicDelayPlugin::new(Arc::clone(&latency_ctl)));
     let slot = HostedPluginSlot::new(902, track_wet.0, 1, desc, RATE, 1024, plugin);
-    hs.studio.attach_external_plugin_slot(track_wet, slot);
+    hs.studio
+        .attach_external_plugin_slot(track_wet, slot)
+        .unwrap();
     wait_for_plan_version(&mut hs, initial_version + 1);
 
     let mut sync = V2SyncState::default();
@@ -348,4 +352,321 @@ fn dynamic_external_plugin_latency_change_realigns_live_pdc_and_detach_clears_it
         "after detach, tracks must align at 0 latency: {peaks_0:?}"
     );
     assert_eq!(peaks_0[0].0, IMPULSE_FRAME);
+}
+
+fn delay_slot(id: u64, track: TrackId, frames: u32) -> HostedPluginSlot {
+    let descriptor = make_mock_descriptor(id, "com.purloom.test.delay", PluginFormat::Clap, frames);
+    let plugin = Box::new(DynamicDelayPlugin::new(Arc::new(AtomicU32::new(frames))));
+    HostedPluginSlot::new(id, track.0, 1, descriptor, RATE, 1024, plugin)
+}
+
+fn attach_delay(hs: &mut HeadlessStudio, wet: TrackId) {
+    let version = hs.port().live.borrow().stats().plan_version;
+    hs.studio
+        .attach_external_plugin_slot(wet, delay_slot(901, wet, 64))
+        .unwrap();
+    wait_for_plan_version(hs, version + 1);
+}
+
+fn assert_aligned(hs: &mut HeadlessStudio, delay: usize) {
+    let peaks = impulse_peak_frames(&render_from_start(hs, CLIP_FRAMES), 0.25);
+    assert_eq!(peaks.len(), 1, "split impulses: {peaks:?}");
+    assert_eq!(peaks[0].0, IMPULSE_FRAME + delay);
+    assert!(peaks[0].1 > 0.70, "missing track: {peaks:?}");
+}
+
+fn saturate_swaps(hs: &HeadlessStudio, dry: TrackId) {
+    let port = hs.port();
+    let mut live = port.live.borrow_mut();
+    live.set_bus_plugins(dry.0, Vec::new()).unwrap();
+    for _ in 0..64 {
+        if live.set_bus_plugins(dry.0, Vec::new()).is_err() {
+            return;
+        }
+    }
+    panic!("expected the undrained engine queue to reject a swap");
+}
+
+#[test]
+fn rejected_attach_keeps_studio_and_next_plan_free_of_phantom_compensation() {
+    let (mut hs, wet, dry) = setup_two_track_impulse_studio("live-plugin-queue-full");
+    saturate_swaps(&hs, dry);
+    hs.studio
+        .attach_external_plugin_slot(wet, delay_slot(901, wet, 64))
+        .unwrap_err();
+    hs.port().render(512);
+    hs.poll();
+    let version = hs.port().live.borrow().stats().plan_version;
+    hs.commit(Command::AddTrack {
+        name: "Extra".to_owned(),
+    });
+    wait_for_plan_version(&mut hs, version + 1);
+    assert_aligned(&mut hs, 0);
+    assert!(hs.studio.external_plugin_status(901).is_none());
+    assert_eq!(
+        hs.studio
+            .graph_compile_summary()
+            .unwrap()
+            .total_pdc_latency_frames,
+        0
+    );
+}
+
+#[test]
+fn rejected_removal_preserves_the_original_slot_until_retry() {
+    let (mut hs, wet, dry) = setup_two_track_impulse_studio("live-plugin-remove-full");
+    attach_delay(&mut hs, wet);
+    saturate_swaps(&hs, dry);
+    assert!(!hs.studio.remove_external_plugin(901));
+    assert_eq!(hs.studio.external_plugin_slot_latencies()[&901], (wet, 64));
+    hs.port().render(512);
+    hs.poll();
+    let version = hs.port().live.borrow().stats().plan_version;
+    hs.commit(Command::AddTrack {
+        name: "Extra".to_owned(),
+    });
+    wait_for_plan_version(&mut hs, version + 1);
+    assert_aligned(&mut hs, 64);
+    assert!(hs.studio.remove_external_plugin(901));
+    wait_for_plan_version(&mut hs, version + 2);
+    assert_aligned(&mut hs, 0);
+}
+
+#[test]
+fn new_track_rejects_attachment_until_its_bus_is_installed() {
+    let (mut hs, _, _) = setup_two_track_impulse_studio("live-plugin-new-bus");
+    let version = hs.port().live.borrow().stats().plan_version;
+    let added = hs.commit(Command::AddTrack {
+        name: "New".to_owned(),
+    });
+    let track = TrackId(added.changes.created[0]);
+    hs.studio
+        .attach_external_plugin_slot(track, delay_slot(901, track, 64))
+        .unwrap_err();
+    assert!(hs.studio.external_plugin_status(901).is_none());
+    wait_for_plan_version(&mut hs, version + 1);
+    assert_aligned(&mut hs, 0);
+    hs.studio
+        .attach_external_plugin_slot(track, delay_slot(901, track, 64))
+        .unwrap();
+    assert_eq!(
+        hs.studio.external_plugin_slot_latencies()[&901],
+        (track, 64)
+    );
+}
+
+#[test]
+fn inserting_another_slot_does_not_displace_the_track_effect() {
+    let (mut hs, wet, _) = setup_two_track_impulse_studio("live-plugin-occupied");
+    attach_delay(&mut hs, wet);
+    let error = hs
+        .studio
+        .attach_external_plugin_slot(wet, delay_slot(902, wet, 128))
+        .unwrap_err();
+    assert!(matches!(error, PluginError::Unsupported(_)));
+    hs.studio
+        .attach_external_plugin_slot(wet, delay_slot(901, wet, 128))
+        .unwrap_err();
+    assert!(hs.studio.external_plugin_status(902).is_none());
+    assert_eq!(hs.studio.external_plugin_slot_latencies()[&901], (wet, 64));
+    assert_aligned(&mut hs, 64);
+}
+
+#[test]
+fn save_as_keeps_effects_and_reads_the_new_media_folder() {
+    let (mut hs, wet, _) = setup_two_track_impulse_studio("live-plugin-save-as");
+    attach_delay(&mut hs, wet);
+    hs.studio.save_as(hs.temp.join("copy")).unwrap();
+    fs::rename(hs.temp.join("song"), hs.temp.join("moved")).unwrap();
+    hs.settle_audio();
+    assert_aligned(&mut hs, 64);
+
+    let version = hs.port().live.borrow().stats().plan_version;
+    let mut impulse = vec![0.0_f32; CLIP_FRAMES];
+    impulse[512] = 0.6;
+    let wav = hs.temp.join("fresh.wav");
+    fs::write(
+        &wav,
+        encode_wav(&impulse, 1, RATE, OutputFormat::Float32, Dither::None).unwrap(),
+    )
+    .unwrap();
+    let fresh = import_wav_into(&hs.temp.join("copy"), &wav, hs.studio.project()).unwrap();
+    let asset = purloom_core::AssetId(hs.commit(fresh.add_asset()).changes.created[0]);
+    let track = TrackId(
+        hs.commit(Command::AddTrack {
+            name: "Fresh".to_owned(),
+        })
+        .changes
+        .created[0],
+    );
+    hs.commit(Command::AddClip {
+        track,
+        asset,
+        start: Tick(0),
+        source_offset: 0,
+        source_frames: CLIP_FRAMES as i64,
+    });
+    wait_for_plan_version(&mut hs, version + 1);
+    let peaks = impulse_peak_frames(&render_from_start(&mut hs, CLIP_FRAMES), 0.25);
+    assert_eq!(
+        peaks.iter().map(|p| p.0).collect::<Vec<_>>(),
+        [512 + 64, IMPULSE_FRAME + 64]
+    );
+}
+
+#[test]
+fn opening_another_project_with_the_same_track_id_drops_old_slots() {
+    let (mut hs, wet, _) = setup_two_track_impulse_studio("live-plugin-switch");
+    hs.studio.request(Request::Save);
+    hs.idle();
+    hs.studio.save_as(hs.temp.join("copy")).unwrap();
+    hs.settle_audio();
+    attach_delay(&mut hs, wet);
+    hs.studio.request(Request::Open {
+        folder: hs.temp.join("song"),
+    });
+    hs.idle();
+    hs.settle_audio();
+    assert_eq!(hs.studio.folder(), Some(hs.temp.join("song").as_path()));
+    assert!(hs.studio.project().tracks().iter().any(|t| t.id == wet));
+    assert!(hs.studio.external_plugin_status(901).is_none());
+    assert!(hs.studio.external_plugin_slot_latencies().is_empty());
+    assert_eq!(
+        hs.studio
+            .graph_compile_summary()
+            .unwrap()
+            .total_pdc_latency_frames,
+        0
+    );
+    assert_aligned(&mut hs, 0);
+}
+
+#[test]
+fn failed_output_restart_recovery_clears_slot_and_delay_with_a_warning() {
+    use purloom_app::studio::{NoticeKind, StudioEvent};
+    use purloom_engine::SupervisorConfig;
+
+    let (mut hs, wet, _) = setup_two_track_impulse_studio("live-plugin-reopen-failure");
+    attach_delay(&mut hs, wet);
+    hs.studio.configure_plugin_worker(
+        SupervisorConfig::default().with_worker_binary(hs.temp.join("missing-worker")),
+    );
+    hs.events();
+    hs.port().advance(1200 * MS);
+    assert!(hs.studio.restart_audio().message.is_none());
+    hs.settle_audio();
+    assert!(hs.studio.external_plugin_status(901).is_none());
+    assert!(hs.studio.external_plugin_latencies().is_empty());
+    assert!(hs.events().iter().any(|event| matches!(event,
+        StudioEvent::Notice { kind: NoticeKind::Warning, text } if text.contains("901"))));
+    assert_aligned(&mut hs, 0);
+}
+
+#[test]
+fn removing_track_then_undoing_does_not_reintroduce_an_unhosted_effect() {
+    let (mut hs, wet, _) = setup_two_track_impulse_studio("live-plugin-track-undo");
+    attach_delay(&mut hs, wet);
+    let version = hs.port().live.borrow().stats().plan_version;
+    let clip = hs
+        .studio
+        .project()
+        .clips()
+        .values()
+        .find(|c| c.track == wet)
+        .unwrap()
+        .id;
+    hs.commit(Command::Batch(vec![
+        Command::RemoveClip { id: clip },
+        Command::RemoveTrack { id: wet },
+    ]));
+    wait_for_plan_version(&mut hs, version + 1);
+    let version = hs.port().live.borrow().stats().plan_version;
+    assert!(hs.studio.undo().changed);
+    wait_for_plan_version(&mut hs, version + 1);
+    assert!(hs.studio.external_plugin_status(901).is_none());
+    assert_aligned(&mut hs, 0);
+    attach_delay(&mut hs, wet);
+    assert_aligned(&mut hs, 64);
+}
+
+#[test]
+fn driver_reopen_with_a_missing_worker_refreshes_compensation_while_stopped() {
+    use purloom_app::PlaybackState;
+    use purloom_engine::{DriverEvent, SupervisorConfig};
+    let (mut hs, wet, _) = setup_two_track_impulse_studio("live-plugin-driver-reopen");
+    attach_delay(&mut hs, wet);
+    hs.studio.configure_plugin_worker(
+        SupervisorConfig::default().with_worker_binary(hs.temp.join("missing-worker")),
+    );
+    let port = hs.port();
+    port.out.telemetry().report(DriverEvent::REBUILD);
+    hs.poll();
+    port.advance(1200 * MS);
+    hs.until("driver reopened", |s| {
+        s.audio()
+            .is_some_and(|status| status.state == PlaybackState::Running)
+            && port.live.borrow().stats().counters.rebuilds == 1
+    });
+    assert!(hs.studio.external_plugin_status(901).is_none());
+    assert!(hs.studio.audio().unwrap().compiling);
+    hs.settle_audio();
+    assert_aligned(&mut hs, 0);
+}
+
+#[test]
+fn save_as_keeps_live_audio_meter_probes_with_the_plugin() {
+    let (mut hs, wet, _) = setup_two_track_impulse_studio("live-plugin-meter-save-as");
+    attach_delay(&mut hs, wet);
+    let mut sync = V2SyncState::default();
+    let mut vm = StudioViewModel::empty(None);
+    sync_from_studio(&mut hs.studio, &mut vm, &mut sync, 0.0);
+    assert_eq!(vm.master_rms_db, [-60.0; 2]);
+    hs.studio.save_as(hs.temp.join("copy")).unwrap();
+    hs.settle_audio();
+    sync_from_studio(&mut hs.studio, &mut vm, &mut sync, 0.1);
+    assert_aligned(&mut hs, 64);
+    sync_from_studio(&mut hs.studio, &mut vm, &mut sync, 0.2);
+    assert!(vm.master_rms_db[0] > -50.0, "{:?}", vm.master_rms_db);
+    assert!(vm.master_spectrum_bins.iter().any(|db| *db > -90.0));
+}
+
+#[test]
+fn wrong_plugin_state_cannot_replace_an_existing_slot() {
+    use purloom_engine::{PluginOpaqueState, WorkerPluginSpec};
+    let (mut hs, wet, _) = setup_two_track_impulse_studio("live-plugin-wrong-state");
+    attach_delay(&mut hs, wet);
+    let initial = hs.studio.external_plugin_generation(901);
+    hs.studio
+        .set_plugin_worker_spec("com.purloom.test.delay", WorkerPluginSpec::Gain(0.5));
+    hs.studio.save_external_plugin_state(
+        901,
+        PluginOpaqueState::new(PluginFormat::Clap, "different.plugin", "1", Vec::new(), 3),
+    );
+    assert!(matches!(
+        hs.studio.recover_external_plugin(901),
+        Err(PluginError::StateLoadFailed(_))
+    ));
+    assert_eq!(hs.studio.external_plugin_generation(901), initial);
+    assert_aligned(&mut hs, 64);
+}
+
+#[test]
+fn driver_reopen_reconnects_the_live_meter_probe() {
+    let (mut hs, _, _) = setup_two_track_impulse_studio("live-plugin-probe-reopen");
+    let mut sync = V2SyncState::default();
+    let mut vm = StudioViewModel::empty(None);
+    sync_from_studio(&mut hs.studio, &mut vm, &mut sync, 0.0);
+    assert_eq!(vm.master_rms_db, [-60.0; 2]);
+    let port = hs.port();
+    port.out
+        .telemetry()
+        .report(purloom_engine::DriverEvent::REBUILD);
+    hs.poll();
+    port.advance(1200 * MS);
+    hs.settle_audio();
+    assert_eq!(port.live.borrow().stats().counters.rebuilds, 1);
+    assert_aligned(&mut hs, 0);
+    sync_from_studio(&mut hs.studio, &mut vm, &mut sync, 0.2);
+    assert!(vm.master_rms_db[0] > -50.0, "{:?}", vm.master_rms_db);
+    assert!(vm.master_spectrum_bins.iter().any(|db| *db > -90.0));
 }

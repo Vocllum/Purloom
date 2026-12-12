@@ -454,6 +454,14 @@ impl PlaybackPort for PortAdapter {
         self.0.live.borrow_mut().arm_midi(track);
     }
 
+    fn take_dsp_probe_consumer(&mut self) -> Option<purloom_engine::DspProbeConsumer> {
+        self.0.live.borrow_mut().take_dsp_probe_consumer()
+    }
+
+    fn rebase_media_root(&mut self, folder: &Path) {
+        self.0.live.borrow_mut().rebase_media_root(folder);
+    }
+
     fn set_bus_plugins(
         &mut self,
         bus: u64,
