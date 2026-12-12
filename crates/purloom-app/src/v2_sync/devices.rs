@@ -746,6 +746,8 @@ pub(super) fn refresh_pdc_summary(studio: &Studio, sync: &mut V2SyncState) {
     sync.pdc_total_latency_frames = 0;
     sync.pdc_track_latency_frames.clear();
     sync.pdc_device_latency_frames.clear();
+    sync.pdc_plugin_latency_frames.clear();
+    sync.last_plugin_latencies = studio.external_plugin_latencies();
 
     if !studio.is_open() {
         return;
@@ -768,20 +770,39 @@ pub(super) fn refresh_pdc_summary(studio: &Studio, sync: &mut V2SyncState) {
             }
         }
     }
+    for (slot_id, (_track, frames)) in studio.external_plugin_slot_latencies() {
+        if frames > 0 {
+            sync.pdc_plugin_latency_frames.insert(slot_id, frames);
+            sync.pdc_device_latency_frames
+                .entry(slot_id)
+                .or_insert(frames);
+        }
+    }
+}
+
+fn strip_pdc_label_suffix(label: &str) -> &str {
+    for marker in [" · +", " · PDC "] {
+        if let Some(pos) = label.rfind(marker) {
+            if label[pos..].ends_with("ms") {
+                return &label[..pos];
+            }
+        }
+    }
+    label
 }
 
 pub(super) fn apply_track_pdc_labels(vm: &mut StudioViewModel, sync: &V2SyncState) {
     for tr in &mut vm.tracks {
-        if tr.routing_label.contains("ms") {
-            continue;
-        }
+        let base = strip_pdc_label_suffix(&tr.routing_label).to_owned();
         let (intrinsic, comp) = sync.track_pdc_frames(tr.id);
         if intrinsic > 0 {
             let ms = frames_to_ms(intrinsic, sync.pdc_sample_rate);
-            tr.routing_label = format!("{} · +{ms:.1}ms", tr.routing_label);
+            tr.routing_label = format!("{base} · +{ms:.1}ms");
         } else if comp > 0 {
             let ms = frames_to_ms(comp, sync.pdc_sample_rate);
-            tr.routing_label = format!("{} · PDC {ms:.1}ms", tr.routing_label);
+            tr.routing_label = format!("{base} · PDC {ms:.1}ms");
+        } else {
+            tr.routing_label = base;
         }
     }
 }

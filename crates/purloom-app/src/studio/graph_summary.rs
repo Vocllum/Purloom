@@ -4,8 +4,8 @@ use purloom_audio_io::{AssetFailure, AssetStore};
 use purloom_core::{Device, DeviceId, Project, TrackId, WireId};
 use purloom_devices::{ModuleDescriptor, ModuleOrigin, ModuleRegistry};
 use purloom_engine::{
-    compile, Diagnostic, DiagnosticKind, GraphCompileSummary as EngineGraphCompileSummary,
-    Severity, Subject, MAX_PLAN_BYTES,
+    compile_with_plugin_latencies, Diagnostic, DiagnosticKind,
+    GraphCompileSummary as EngineGraphCompileSummary, Severity, Subject, MAX_PLAN_BYTES,
 };
 
 pub use purloom_engine::{
@@ -257,7 +257,16 @@ impl Studio {
         }
         let store = AssetStore::new(self.folder.clone().unwrap_or_default(), 0);
         let reg = registry();
-        let compiled = compile(&self.project, &store, reg, rate).map_err(|err| err.to_string())?;
+        let plugin_latencies = self.external_plugin_latencies();
+        let compiled = compile_with_plugin_latencies(
+            &self.project,
+            &store,
+            reg,
+            rate,
+            BypassPolicy::LatencyPreservingBypass,
+            &plugin_latencies,
+        )
+        .map_err(|err| err.to_string())?;
         let delay_plan = compiled.plan.delay_plan().clone();
         let engine_summary = compiled.summary().clone();
         let diagnostics: Vec<Diagnostic> = compiled
@@ -307,6 +316,9 @@ impl Studio {
                 &mut declared_latency_frames,
                 &mut cycle_cut_nodes,
             );
+            if let Some(&ext_latency) = plugin_latencies.get(&track.id.0) {
+                declared_latency_frames = declared_latency_frames.saturating_add(ext_latency);
+            }
             max_declared_latency_frames = max_declared_latency_frames.max(declared_latency_frames);
             let bus_summary = engine_summary.buses.get(&track.id.0);
             let (error_count, warning_count) = counts.get(&track.id).copied().unwrap_or((0, 0));

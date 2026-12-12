@@ -454,6 +454,14 @@ impl PlaybackPort for PortAdapter {
         self.0.live.borrow_mut().arm_midi(track);
     }
 
+    fn set_bus_plugins(
+        &mut self,
+        bus: u64,
+        slots: Vec<purloom_engine::HostedPluginSlot>,
+    ) -> Result<(), String> {
+        self.0.live.borrow_mut().set_bus_plugins(bus, slots)
+    }
+
     fn midi_routing(&self) -> purloom_app::MidiRouting {
         self.0.live.borrow().midi_routing()
     }

@@ -68,6 +68,8 @@ mod lifecycle_paths;
 mod lifecycle_texts;
 #[path = "app_cases/lifecycle_worker.rs"]
 mod lifecycle_worker;
+#[path = "app_cases/live_plugin_pdc.rs"]
+mod live_plugin_pdc;
 #[path = "app_cases/m3_studio_ops.rs"]
 mod m3_studio_ops;
 #[path = "app_cases/midi_inputs.rs"]

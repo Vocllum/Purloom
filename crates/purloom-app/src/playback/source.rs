@@ -1,16 +1,20 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use purloom_audio_io::{AssetStore, DEFAULT_BUDGET_BYTES};
 use purloom_core::{LauncherClip, Project};
-use purloom_engine::{audible_errors, compile_live, Diagnostic, ModuleRegistry, Severity, Subject};
+use purloom_engine::{
+    audible_errors, compile_live_with_plugin_latencies, Diagnostic, ModuleRegistry, Severity,
+    Subject,
+};
 
 use super::route::model_sync;
 use crate::audio::{lock, tick_position, Built, CompileFn, PlanDiagnostics, PositionFn, Reported};
 use crate::export::describe;
 
 pub type Published = Arc<Mutex<Arc<Project>>>;
+pub type PluginLatencies = Arc<Mutex<BTreeMap<u64, u32>>>;
 
 pub(crate) fn publish(published: &Published, project: &Project) -> Arc<Project> {
     std::mem::replace(&mut *lock(published), Arc::new(project.snapshot()))
@@ -18,12 +22,25 @@ pub(crate) fn publish(published: &Published, project: &Project) -> Arc<Project> 
 
 /// Builds a live plan whose audible problems are reported when the session installs it.
 pub fn live_compile(published: Published, reported: Reported, media_root: PathBuf) -> CompileFn {
+    live_compile_with_plugin_latencies(published, reported, media_root, Arc::default())
+}
+
+/// Builds a live plan incorporating external hosted plugin latencies (`bus_id -> latency_frames`)
+/// into mixer DAG PDC compensation.
+pub fn live_compile_with_plugin_latencies(
+    published: Published,
+    reported: Reported,
+    media_root: PathBuf,
+    plugin_latencies: PluginLatencies,
+) -> CompileFn {
     let registry = ModuleRegistry::builtin();
     let mut store = AssetStore::new(media_root, DEFAULT_BUDGET_BYTES);
     publishing(published, reported, move |project, rate| {
         store.forget_failures();
-        let compiled = compile_live(project, &mut store, &registry, rate)
-            .map_err(|error| error.to_string())?;
+        let latencies = lock(&plugin_latencies).clone();
+        let compiled =
+            compile_live_with_plugin_latencies(project, &mut store, &registry, rate, &latencies)
+                .map_err(|error| error.to_string())?;
         let lines = live_diagnostics(project, &compiled.diagnostics);
         let pdc_latency_frames = compiled.summary().total_latency_frames;
         let mut built: Built = compiled.plan.into();
