@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use crate::command::{Direction, Reverts};
 use crate::{
-    Applied, ChangeSet, Command, Error, Project, Result, DEFAULT_HISTORY_BYTES,
+    Applied, Asset, ChangeSet, Command, Error, Project, Result, DEFAULT_HISTORY_BYTES,
     DEFAULT_HISTORY_ENTRIES,
 };
 
@@ -209,6 +209,18 @@ impl History {
         self.redo.len()
     }
 
+    /// Includes redo entries that cancelling an open group would restore. Paths can repeat.
+    pub fn restorable_assets(&self) -> impl Iterator<Item = &Asset> {
+        let undo = self.undo.iter().chain(&self.group);
+        let redo = self.redo.iter().chain(&self.parked);
+        undo.flat_map(|entry| &entry.edits)
+            .flat_map(|edit| edit.restored_assets(Direction::Undo))
+            .chain(
+                redo.flat_map(|entry| &entry.edits)
+                    .flat_map(|edit| edit.restored_assets(Direction::Redo)),
+            )
+    }
+
     /// Estimated payload bytes of the undo entries and the open group, without allocator overhead.
     pub fn approx_bytes(&self) -> usize {
         let open = match &self.group {
@@ -410,6 +422,48 @@ mod tests {
         assert_eq!(crate::save_to_string(&project), before);
         history.redo(&mut project).unwrap();
         assert_eq!(crate::save_to_string(&project), after);
+    }
+
+    #[test]
+    fn restorable_assets_include_both_outcomes_of_an_open_group() {
+        let mut history = History::new();
+        let mut project = Project::new();
+        let id = project
+            .add_asset("old.wav", "a".repeat(64), 1, 48_000, 32)
+            .unwrap();
+        history
+            .do_(
+                &mut project,
+                Command::AddAsset {
+                    rel_path: "new.wav".into(),
+                    content_hash: "b".repeat(64),
+                    channels: 1,
+                    sample_rate: 48_000,
+                    frames: 32,
+                },
+            )
+            .unwrap();
+        assert!(history.undo(&mut project).unwrap());
+        history.begin_group().unwrap();
+        history
+            .do_(&mut project, Command::RemoveAsset { id })
+            .unwrap();
+        let mut paths: Vec<_> = history
+            .restorable_assets()
+            .map(|a| a.rel_path.as_str())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["new.wav", "old.wav"]);
+        history.end_group().unwrap();
+        assert_eq!(
+            history
+                .restorable_assets()
+                .map(|a| a.id)
+                .collect::<Vec<_>>(),
+            [id]
+        );
+        assert!(history.undo(&mut project).unwrap());
+        assert_eq!(project.assets()[&id].rel_path, "old.wav");
     }
 
     #[test]
