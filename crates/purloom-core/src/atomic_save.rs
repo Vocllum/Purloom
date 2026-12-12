@@ -1064,6 +1064,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_sweep_leaves_a_directory_with_a_temporary_name_alone() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("project.purloom");
+        let dead = dead_pid();
+        let folder = suffixed_path(&path, &format!(".{dead}-1-0.data.tmp"));
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("inner"), b"untouched").unwrap();
+        let stale = suffixed_path(&path, &format!(".{dead}-1-0.backup.tmp"));
+        fs::write(&stale, b"leftover").unwrap();
+
+        save_atomic(&Project::new(), &path).unwrap();
+
+        assert!(!stale.exists(), "the sweep did not run");
+        assert_eq!(fs::read(folder.join("inner")).unwrap(), b"untouched");
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_sweep_leaves_a_link_with_a_temporary_name_alone() {

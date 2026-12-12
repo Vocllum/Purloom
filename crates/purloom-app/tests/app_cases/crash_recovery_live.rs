@@ -945,6 +945,7 @@ fn the_startup_toggle_silences_the_prompt() {
 struct Turnstile {
     state: Mutex<TurnstileState>,
     changed: Condvar,
+    calls: AtomicUsize,
 }
 
 struct TurnstileState {
@@ -960,7 +961,12 @@ impl Turnstile {
                 permits: 0,
             }),
             changed: Condvar::new(),
+            calls: AtomicUsize::new(0),
         })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
     }
 
     fn hold(&self) {
@@ -978,6 +984,7 @@ impl Turnstile {
     }
 
     fn pass(&self) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         let mut state = self.state.lock().unwrap();
         while state.holding && state.permits == 0 {
             state = self.changed.wait(state).unwrap();
@@ -1365,5 +1372,126 @@ fn retiring_a_checkpoint_does_not_repeat_while_the_project_stays_clean() {
         wakes.load(Ordering::SeqCst),
         settled,
         "polling a clean project keeps queueing work for the project worker"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reopening_the_same_folder_under_another_name_keeps_the_journal_the_prompt_points_to() {
+    let dir = TempDir::new("discard-reopen-alias");
+    let (mut ctrl, old, _other) = dirty_with_a_checkpoint(&dir);
+    let alias = dir.0.join("alias");
+    std::os::unix::fs::symlink(&old, &alias).unwrap();
+    let before = ctrl.studio().generation();
+
+    ctrl.studio_mut().request(Request::Open {
+        folder: alias.clone(),
+    });
+    ctrl.studio_mut().answer(Choice::Discard);
+
+    assert!(
+        pump_until(&mut ctrl, 0.0, |ctrl| ctrl.vm().crash_recovery.open),
+        "the folder reopened under a link name did not offer its checkpoint"
+    );
+    assert_ne!(ctrl.studio().generation(), before);
+    assert_eq!(ctrl.studio().folder(), Some(alias.as_path()));
+    assert!(
+        checkpoint_revision(&ctrl, &old).is_some(),
+        "the journal the prompt points to was removed"
+    );
+}
+
+#[test]
+fn discarding_a_recovered_session_and_opening_another_project_retires_its_journal() {
+    let dir = TempDir::new("discard-recovered");
+    let crashed = folder_with_dirty_journal(&dir, "crashed");
+    let other = project_folder(&dir, "other");
+    let mut ctrl = controller(&crashed, false);
+    ctrl.recover_session_from_journal(&crashed).unwrap();
+    assert!(
+        ctrl.studio().is_dirty(),
+        "the recovered work exists only in memory"
+    );
+
+    ctrl.studio_mut().request(Request::Open {
+        folder: other.clone(),
+    });
+    ctrl.studio_mut().answer(Choice::Discard);
+
+    assert!(
+        pump_until(&mut ctrl, 0.0, |ctrl| {
+            ctrl.studio().folder() == Some(other.as_path())
+        }),
+        "the other project never opened"
+    );
+    assert!(
+        not_offered(&crashed),
+        "the recovered work that was discarded is offered again"
+    );
+}
+
+#[test]
+fn a_clear_that_lands_after_the_project_changed_leaves_the_new_checkpoint_state_alone() {
+    let dir = TempDir::new("stale-clear");
+    let old = project_folder(&dir, "old");
+    let fresh = dir.0.join("fresh");
+    let (mut ctrl, turnstile, _release) = held_worker_after_a_first_checkpoint(&old);
+    assert!(ctrl.studio_mut().undo().changed);
+    assert!(!ctrl.studio().is_dirty());
+    ctrl.poll_and_sync(1.0);
+    let before = ctrl.studio().generation();
+    ctrl.studio_mut().request(Request::New {
+        folder: fresh.clone(),
+    });
+    assert_ne!(ctrl.studio().generation(), before);
+    add_track(&mut ctrl, "Fresh edit");
+    ctrl.poll_and_sync(100.0);
+    let calls = turnstile.calls();
+
+    turnstile.let_one_through();
+    assert!(
+        pump_until(&mut ctrl, 100.0, |_| turnstile.calls() > calls),
+        "the clear of the old folder never ran"
+    );
+    ctrl.poll_and_sync(100.0);
+
+    assert!(
+        !ctrl.studio_mut().checkpoint_if_due(1_000.0, 60.0),
+        "the clear of the old project reset the checkpoint that is in flight for the new one"
+    );
+}
+
+#[test]
+fn a_finished_save_forgets_the_checkpoint_it_removed() {
+    let dir = TempDir::new("save-forgets");
+    let folder = project_folder(&dir, "song");
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let mut services = Services::headless();
+    let counter = Arc::clone(&wakes);
+    services.wake = Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    let studio = Studio::open_folder(&folder, services).unwrap();
+    let mut ctrl = V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
+    ctrl.set_settings_runtime(runtime(true, true));
+    pump_for(&mut ctrl, 0.0, SETTLE);
+    add_track(&mut ctrl, "Pad");
+    assert!(pump_until(&mut ctrl, 0.0, |ctrl| {
+        checkpoint_revision(ctrl, &folder).is_some()
+    }));
+    pump_for(&mut ctrl, 0.0, SETTLE);
+    let before = wakes.load(Ordering::SeqCst);
+
+    ctrl.studio_mut().request(Request::Save);
+    assert!(
+        pump_until(&mut ctrl, 1.0, |ctrl| !ctrl.studio().is_dirty()),
+        "the save never landed"
+    );
+    pump_for(&mut ctrl, 1.0, SETTLE);
+
+    assert_eq!(
+        wakes.load(Ordering::SeqCst) - before,
+        1,
+        "a finished save queues more work for the project worker than the save itself"
     );
 }
