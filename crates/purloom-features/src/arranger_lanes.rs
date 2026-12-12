@@ -1066,7 +1066,7 @@ pub(crate) fn paint_master_and_minimap(
         purloom_widgets::draw_waveform_columns(
             wave_r,
             &vm.master_peaks,
-            pal.ink.with_alpha(0.76),
+            pal.sub.with_alpha(0.38),
             ctx.cmds,
         );
     } else {
@@ -1075,7 +1075,7 @@ pub(crate) fn paint_master_and_minimap(
             ctx.cmds.push(Command::RoundedRect {
                 rect: Rect::new(wave_r.x, wave_r.center().y - 3.0, wave_r.width * lvl, 6.0),
                 radii: [3.0; 4],
-                fill: pal.ink.with_alpha(0.55),
+                fill: pal.sub.with_alpha(0.32),
                 border_width: 0.0,
                 border_color: Color::TRANSPARENT,
             });

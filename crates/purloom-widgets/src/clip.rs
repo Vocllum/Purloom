@@ -70,17 +70,74 @@ fn wcag_contrast(a: Color, b: Color) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-/// Guarantees WCAG-legible dark or ivory ink against the actual rendered clip header surface.
+/// Guarantees WCAG-legible dark or ivory ink (>= 4.5:1 AA) against the actual rendered clip header surface.
 pub fn best_header_text_color(effective_bg: Color, backdrop_surface: Color, alpha: f32) -> Color {
     let a = alpha.clamp(0.0, 1.0);
     let composited = backdrop_surface.mix(effective_bg, a);
     let dark_ink = Color::rgb(0x14, 0x18, 0x1E);
     let light_ink = Color::rgb(0xFB, 0xFA, 0xF7);
-    if wcag_contrast(dark_ink, composited) >= wcag_contrast(light_ink, composited) {
-        dark_ink
-    } else {
+    let dark_cr = wcag_contrast(dark_ink, composited);
+    let light_cr = wcag_contrast(light_ink, composited);
+    if dark_cr >= light_cr {
+        if dark_cr >= 4.5 {
+            dark_ink
+        } else {
+            let black = Color::rgb(0x00, 0x00, 0x00);
+            let white = Color::rgb(0xFF, 0xFF, 0xFF);
+            if wcag_contrast(black, composited) >= wcag_contrast(white, composited) {
+                black
+            } else {
+                white
+            }
+        }
+    } else if light_cr >= 4.5 {
         light_ink
+    } else {
+        let black = Color::rgb(0x00, 0x00, 0x00);
+        let white = Color::rgb(0xFF, 0xFF, 0xFF);
+        if wcag_contrast(white, composited) >= wcag_contrast(black, composited) {
+            white
+        } else {
+            black
+        }
     }
+}
+
+/// Computes SeaGlass waveform and mini-MIDI foreground colours that preserve the track hue
+/// and ocean-glass aesthetic while guaranteeing >= 3.0:1 contrast against the rendered body.
+pub fn sea_glass_content_colors(
+    track_color: Color,
+    canvas: Color,
+    body_opacity: f32,
+) -> (Color, Color) {
+    let op = body_opacity.clamp(0.04, 0.75);
+    let glass_tint = Color::rgb(0x7A, 0xD2, 0xD6);
+    let glass_rgb = track_color.mix(glass_tint, 0.42);
+    let body_top = canvas.mix(glass_rgb.mix(Color::rgb(0xE8, 0xFA, 0xFC), 0.24), op);
+    let body_bot = canvas.mix(glass_rgb, (op * 0.88).clamp(0.04, 0.75));
+
+    let deep_ocean = Color::rgb(0x09, 0x22, 0x2E);
+    let sea_foam = Color::rgb(0xF6, 0xFE, 0xFF);
+    let deep_min = wcag_contrast(deep_ocean, body_top).min(wcag_contrast(deep_ocean, body_bot));
+    let foam_min = wcag_contrast(sea_foam, body_top).min(wcag_contrast(sea_foam, body_bot));
+    let anchor = if deep_min >= foam_min {
+        deep_ocean
+    } else {
+        sea_foam
+    };
+
+    let tune = |target_cr: f32| -> Color {
+        for step in 2..=20 {
+            let t = step as f32 * 0.05;
+            let cand = track_color.mix(anchor, t);
+            let cr = wcag_contrast(cand, body_top).min(wcag_contrast(cand, body_bot));
+            if cr >= target_cr {
+                return cand;
+            }
+        }
+        anchor
+    };
+    (tune(3.2), tune(3.6))
 }
 
 /// Draws a D31 tinted clip (audio waveform or MIDI notes) into `ctx.cmds`, applying any
@@ -206,9 +263,9 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
                 base: glaze_col,
                 highlight: spec
                     .color
-                    .mix(Color::rgb(0xFF, 0xFD, 0xF8), 0.35)
-                    .with_alpha(0.55 * mute_mul),
-                rim_light: Color::rgb(0xFF, 0xFD, 0xF8).with_alpha(0.45 * mute_mul),
+                    .mix(Color::rgb(0xFF, 0xFD, 0xF8), 0.28)
+                    .with_alpha(0.24 * mute_mul),
+                rim_light: Color::rgb(0xFF, 0xFD, 0xF8).with_alpha(0.35 * mute_mul),
                 rim_shade: pal.shade.with_alpha(pal.shade.a * mute_mul),
                 gloss: 14.0,
                 warmth: 0.15,
@@ -256,7 +313,7 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
             )
         };
         let title_fg = best_header_text_color(effective_header_bg, pal.canvas, header_alpha)
-            .with_alpha(if spec.muted { 0.65 } else { 0.96 });
+            .with_alpha(if spec.muted { 0.65 } else { 1.0 });
         ctx.text.draw_label(
             spec.title,
             &type_scale::CAPTION_10,
@@ -275,14 +332,11 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
     );
     if !body.is_empty() {
         let (wave_col, notes_col) = match clip_mat.body_style {
-            ClipBodyMaterial::SeaGlass => (
-                spec.color
-                    .mix(Color::rgb(0xEE, 0xFC, 0xFE), 0.46)
-                    .with_alpha(0.92 * mute_mul),
-                spec.color
-                    .mix(Color::rgb(0xF4, 0xFD, 0xFF), 0.50)
-                    .with_alpha(0.95 * mute_mul),
-            ),
+            ClipBodyMaterial::SeaGlass => {
+                let (w, n) =
+                    sea_glass_content_colors(spec.color, pal.canvas, clip_mat.body_opacity);
+                (w.with_alpha(0.95 * mute_mul), n.with_alpha(0.98 * mute_mul))
+            }
             ClipBodyMaterial::FrostedGlass => {
                 let dark_desk =
                     0.2126 * pal.desk.r + 0.7152 * pal.desk.g + 0.0722 * pal.desk.b < 0.35;
@@ -545,6 +599,58 @@ fn draw_fades(
                 width: 1.0,
                 color: base.with_alpha(0.85),
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purloom_ui_core::{ClipHue, ThemeCraft, ThemeId};
+
+    #[test]
+    fn tide_sea_glass_waveform_and_midi_contrast_meets_3_to_1() {
+        let pal = ThemeId::Tide.palette();
+        let craft = ThemeCraft::for_theme(ThemeId::Tide);
+        let op = craft.clip_material.body_opacity.clamp(0.04, 0.75);
+        let glass_tint = Color::rgb(0x7A, 0xD2, 0xD6);
+
+        for hue in ClipHue::ALL {
+            let track_color = hue.color(ThemeId::Tide);
+            let (wave, notes) = sea_glass_content_colors(track_color, pal.canvas, op);
+            let glass_rgb = track_color.mix(glass_tint, 0.42);
+            let body_top = pal
+                .canvas
+                .mix(glass_rgb.mix(Color::rgb(0xE8, 0xFA, 0xFC), 0.24), op);
+            let body_bot = pal.canvas.mix(glass_rgb, (op * 0.88).clamp(0.04, 0.75));
+
+            let wave_cr = wcag_contrast(wave, body_top).min(wcag_contrast(wave, body_bot));
+            let notes_cr = wcag_contrast(notes, body_top).min(wcag_contrast(notes, body_bot));
+            assert!(
+                wave_cr >= 3.0,
+                "Tide SeaGlass waveform contrast for {hue:?}: {wave_cr:.2}:1 < 3.0:1"
+            );
+            assert!(
+                notes_cr >= 3.0,
+                "Tide SeaGlass MIDI note contrast for {hue:?}: {notes_cr:.2}:1 < 3.0:1"
+            );
+        }
+    }
+
+    #[test]
+    fn day_clip_header_title_contrast_meets_aa_all_hues() {
+        let pal = ThemeId::Day.palette();
+        let craft = ThemeCraft::for_theme(ThemeId::Day);
+        let header_a = craft.clip_material.header_opacity;
+        for hue in ClipHue::ALL {
+            let track_color = hue.color(ThemeId::Day);
+            let fg = best_header_text_color(track_color, pal.canvas, header_a);
+            let composited = pal.canvas.mix(track_color, header_a);
+            let cr = wcag_contrast(fg, composited);
+            assert!(
+                cr >= 4.5,
+                "Day clip header title contrast for {hue:?}: {cr:.2}:1 < 4.5:1"
+            );
         }
     }
 }

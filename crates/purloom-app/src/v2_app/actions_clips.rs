@@ -1764,7 +1764,7 @@ impl V2Controller {
         if applied.changed {
             v2_sync::reproject_and_enrich(&self.studio, &mut self.workbench.vm, &mut self.sync);
             self.refresh_selected_clip_chords();
-            self.record_notice(format!("Applied {}", format_midi_transform_name(op)));
+            self.record_notice(format!("已应用{}", format_midi_transform_name(op)));
         }
         self.record_applied_message(applied.message);
         applied.changed
@@ -2056,13 +2056,13 @@ fn format_auto_write_mode(mode: AutoWriteMode) -> &'static str {
 
 fn format_midi_transform_name(op: MidiTransformOp) -> &'static str {
     match op {
-        MidiTransformOp::Humanize { .. } => "Humanize",
-        MidiTransformOp::Legato { .. } => "Legato",
-        MidiTransformOp::Transpose { .. } => "Transpose",
-        MidiTransformOp::Invert { .. } => "Invert",
-        MidiTransformOp::Retrograde => "Retrograde",
-        MidiTransformOp::DoubleSpeed => "Double Speed",
-        MidiTransformOp::HalfSpeed => "Half Speed",
+        MidiTransformOp::Humanize { .. } => "人性化",
+        MidiTransformOp::Legato { .. } => "连奏",
+        MidiTransformOp::Transpose { .. } => "移调",
+        MidiTransformOp::Invert { .. } => "倒影",
+        MidiTransformOp::Retrograde => "逆行",
+        MidiTransformOp::DoubleSpeed => "倍速",
+        MidiTransformOp::HalfSpeed => "半速",
     }
 }
 

@@ -1707,7 +1707,7 @@ fn commercial_daw_workflows_pins_range_loop_reverse_normalize_and_midi_ops() {
         .sum();
     app.dispatch_actions(&[V2Action::ScaleNoteTiming {
         clip_id: midi_cid,
-        factor: 0.5,
+        factor: 2.0,
     }]);
     let total_len_after: i64 = app
         .studio()
@@ -1719,8 +1719,8 @@ fn commercial_daw_workflows_pins_range_loop_reverse_normalize_and_midi_ops() {
         .map(|n| n.length.0)
         .sum();
     assert!(
-        total_len_after < total_len_before,
-        "ScaleNoteTiming(0.5) must shorten note lengths ({total_len_before} -> {total_len_after})"
+        total_len_after > total_len_before,
+        "ScaleNoteTiming(2.0) (Half-Speed) must lengthen note durations ({total_len_before} -> {total_len_after})"
     );
     assert!(purloom_core::validate_project(app.studio().project()).is_ok());
 }
