@@ -286,6 +286,13 @@ impl PlaybackPort for BombPortAdapter {
     fn track_peaks(&self) -> Vec<(TrackId, [f32; 2])> {
         self.0.live.borrow().track_peaks()
     }
+    fn set_bus_plugins(
+        &mut self,
+        bus: u64,
+        slots: Vec<purloom_engine::HostedPluginSlot>,
+    ) -> Result<(), String> {
+        self.0.live.borrow_mut().set_bus_plugins(bus, slots)
+    }
     fn restart(&mut self) {
         self.0.live.borrow_mut().restart();
     }
@@ -839,4 +846,51 @@ fn q6_mid_recording_audio_panic_discards_when_only_lead_in_frames_arrived() {
         "0 post-skip frames must not emit salvage notice"
     );
     assert_eq!(walk_files(&rig.temp.join("song")), files_before);
+}
+
+#[test]
+fn a6_rebuilt_output_runs_the_worker_gain_again() {
+    use purloom_engine::{make_mock_descriptor, PluginFormat, WorkerPluginSpec};
+
+    let mut rig = SalvageRig::open("a6-worker-rebuild", 48_000, 1);
+    let port = rig.port();
+    rig.studio.perform(
+        purloom_app::AppAction::PlayStop,
+        crate::studio_exec_support::ctx(),
+    );
+    let dry = *port.render(1024).last().unwrap();
+    assert!(dry.abs() > 0.01);
+    let stable_id = "purloom.test.rebuild.gain";
+    rig.studio
+        .set_plugin_worker_spec(stable_id, WorkerPluginSpec::Gain(0.5));
+    let desc = make_mock_descriptor(91, stable_id, PluginFormat::Clap, 0);
+    let fence = rig
+        .studio
+        .insert_external_plugin(91, rig.track, desc)
+        .unwrap();
+    let check_gain = |rig: &mut SalvageRig| {
+        for _ in 0..64 {
+            port.advance(BLOCK_NS);
+            let block = port.render(480);
+            rig.poll();
+            if block.len() == 960 && block.iter().all(|s| (*s - dry * 0.5).abs() < 1e-5) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!("the worker no longer halves the signal");
+    };
+    check_gain(&mut rig);
+    port.trigger_panic(480);
+    rig.until("replacement output", |studio| {
+        studio
+            .audio()
+            .is_some_and(|s| s.state == PlaybackState::Running)
+            && port.live.borrow().stats().counters.rebuilds == 1
+    });
+    check_gain(&mut rig);
+    assert_eq!(
+        rig.studio.external_plugin_generation(91),
+        Some(fence.worker_generation.next())
+    );
 }
