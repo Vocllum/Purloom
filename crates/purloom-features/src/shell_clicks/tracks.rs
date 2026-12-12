@@ -16,6 +16,13 @@ use super::{cycle_str, upsert_auto_point, SNAP_DIVISIONS};
 const GRID_DIVISIONS: &[&str] = &["自适应", "1/4", "1/8", "1/16", "1/32", "1 小节"];
 
 impl V2Workbench {
+    pub(super) fn open_clip_in_dock(&mut self, cid: u64, actions: &mut Vec<V2Action>) {
+        self.workspace.bottom_open = true;
+        self.workspace.bottom_tab = BottomTab::Clip;
+        self.workspace.bottom_height = self.workspace.bottom_height.max(260.0);
+        actions.push(V2Action::OpenClipInDock(cid));
+    }
+
     pub(super) fn handle_arranger_toolbar_click(
         &mut self,
         id: WidgetId,
@@ -360,12 +367,7 @@ impl V2Workbench {
                 self.arranger_range = None;
                 self.vm.refresh_multi_select_summary();
                 if click_count >= 2 {
-                    self.workspace.bottom_open = true;
-                    self.workspace.bottom_tab = BottomTab::Clip;
-                    if self.workspace.bottom_height < 260.0 {
-                        self.workspace.bottom_height = 260.0;
-                    }
-                    actions.push(V2Action::OpenClipInDock(cid));
+                    self.open_clip_in_dock(cid, actions);
                 } else if self.input.mods.shift {
                     let anchor = arr_l
                         .as_ref()

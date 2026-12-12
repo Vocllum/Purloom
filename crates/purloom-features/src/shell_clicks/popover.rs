@@ -31,7 +31,7 @@ use crate::shell::{
 };
 use crate::snapshot::{
     format_hybrid_input_label, split_hybrid_input_labels, ControlPhase, CrossfadeCurve,
-    DeviceParamVm, TrackKindVm, V2Action, ViewMode,
+    DeviceParamVm, TrackKindVm, V2Action,
 };
 use crate::topbar;
 
@@ -3142,8 +3142,8 @@ impl V2Workbench {
             }
             if id == peek::ID_PEEK_PROMOTE_BASE.child(pl.id) {
                 self.workspace.update(WorkspaceMsg::PromotePeek(pl.id));
-                if matches!(pl.target, PeekTarget::Clip(_)) {
-                    self.switch_mode(ViewMode::Edit, actions);
+                if let PeekTarget::Clip(cid) = pl.target {
+                    self.open_clip_in_dock(cid, actions);
                 }
                 return true;
             }

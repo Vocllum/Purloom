@@ -1,4 +1,4 @@
-//! Tier 3 — Pairwise Cross-Feature Combination Tests (18 tests).
+//! Tier 3 — Pairwise Cross-Feature Combination Tests.
 //!
 //! Exercises multi-surface & cross-feature interactions end-to-end across Arrange, Mix, Edit,
 //! Comp, Topbar, Inspector, Device Dock, Sidebar, Peek, Themes, Accessibility, and CLI.
@@ -139,16 +139,20 @@ fn t3_p03_arrange_dblclick_clip_opens_dock_clip_tab_and_renders_editor() {
 
 #[test]
 fn t3_p04_arrange_shift_click_clip_opens_peek_promote_to_edit() {
+    check_clip_docking(ClipKindVm::Midi, ViewMode::Edit);
+}
+
+#[test]
+fn t3_p04_audio_peek_preserves_the_clip_through_docking_and_full_edit() {
+    check_clip_docking(ClipKindVm::Audio, ViewMode::Comp);
+}
+
+fn check_clip_docking(kind: ClipKindVm, editor: ViewMode) {
     let mut app = SilentE2eApp::new();
-    let midi_clip = app
-        .vm()
-        .clips
-        .iter()
-        .find(|c| c.kind == ClipKindVm::Midi)
-        .unwrap()
-        .id;
+    let clip = app.vm().clips.iter().find(|c| c.kind == kind).unwrap();
+    let (cid, tid) = (clip.id, clip.track_id);
     app.click_widget_mods(
-        arranger::ID_CLIP_BASE.child(midi_clip),
+        arranger::ID_CLIP_BASE.child(cid),
         Modifiers {
             shift: true,
             ..Modifiers::default()
@@ -157,8 +161,20 @@ fn t3_p04_arrange_shift_click_clip_opens_peek_promote_to_edit() {
     assert_eq!(app.workbench().workspace.peeks.len(), 1);
     let pid = app.workbench().workspace.peeks[0].id;
     app.click_widget(peek::ID_PEEK_PROMOTE_BASE.child(pid));
-    assert_eq!(app.vm().view_mode, ViewMode::Edit);
     assert!(app.workbench().workspace.peeks.is_empty());
+    assert_eq!(app.vm().view_mode, ViewMode::Arrange);
+    assert!(app.workbench().workspace.bottom_open);
+    assert_eq!(app.workbench().workspace.bottom_tab, BottomTab::Clip);
+    assert_eq!(
+        (app.vm().selected_clip_id, app.vm().selected_track_id),
+        (cid, tid)
+    );
+    app.click_widget(device_dock::ID_CLIP_DOCK_OPEN_EDIT);
+    assert_eq!(app.vm().view_mode, editor);
+    assert_eq!(
+        (app.vm().selected_clip_id, app.vm().selected_track_id),
+        (cid, tid)
+    );
 }
 
 #[test]
