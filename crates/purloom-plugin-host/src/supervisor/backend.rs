@@ -1,13 +1,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::clap::ClapHostBackend;
 use crate::ipc::WorkerPluginSpec;
+use crate::scanner::{OutOfProcessWorkerProbe, PluginScanCache, PluginScanner, ScannerConfig};
 use crate::types::{
-    sort_descriptors, PluginDescriptor, PluginError, PluginFormat, PluginHostBackend,
-    PluginInstance,
+    PluginDescriptor, PluginError, PluginFormat, PluginHostBackend, PluginInstance,
 };
-use crate::vst3::Vst3HostBackend;
 
 use super::{PluginWorkerSupervisor, SupervisorConfig, WorkerBridgeInstance};
 
@@ -17,6 +15,7 @@ use super::{PluginWorkerSupervisor, SupervisorConfig, WorkerBridgeInstance};
 pub struct WorkerSupervisorBackend {
     config: SupervisorConfig,
     overrides: BTreeMap<String, WorkerPluginSpec>,
+    scan_cache: PluginScanCache,
 }
 
 impl WorkerSupervisorBackend {
@@ -25,6 +24,7 @@ impl WorkerSupervisorBackend {
         Self {
             config,
             overrides: BTreeMap::new(),
+            scan_cache: PluginScanCache::new(),
         }
     }
 
@@ -72,10 +72,18 @@ impl Default for WorkerSupervisorBackend {
 
 impl PluginHostBackend for WorkerSupervisorBackend {
     fn scan(&mut self, paths: &[PathBuf]) -> Vec<PluginDescriptor> {
-        let mut out = ClapHostBackend::new().scan(paths);
-        out.extend(Vst3HostBackend::new().scan(paths));
-        sort_descriptors(&mut out);
-        out
+        let config = ScannerConfig::only_paths(paths.to_vec());
+        let mut probe = OutOfProcessWorkerProbe::new(config.probe_timeout);
+        if let Some(binary) = &self.config.worker_binary {
+            probe = probe.with_worker_binary(binary);
+        }
+        let Ok(mut scanner) = PluginScanner::with_probe(config, probe) else {
+            return Vec::new();
+        };
+        std::mem::swap(scanner.cache_mut(), &mut self.scan_cache);
+        let report = scanner.scan();
+        self.scan_cache = std::mem::take(scanner.cache_mut());
+        report.map(|report| report.verified).unwrap_or_default()
     }
 
     fn instantiate(
