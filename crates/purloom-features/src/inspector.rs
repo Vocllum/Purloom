@@ -507,6 +507,58 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
     hits.pop_clip();
 }
 
+/// Returns the `(title, subtitle)` header pair shown in the Context Inspector card.
+pub fn inspector_header_texts(vm: &StudioViewModel) -> (String, String) {
+    let summary = resolve_summary(vm);
+    let tr = vm.selected_track();
+    let tr_name = tr.map_or("未选择轨道", |t| t.name.as_str());
+    if summary.tracks.count > 1 {
+        (
+            "多选轨道".to_owned(),
+            format!("{} 条轨道 · 上下文检查器", summary.tracks.count),
+        )
+    } else if summary.clips.count > 1 {
+        (
+            "多选片段".to_owned(),
+            format!("{} 个片段 · {tr_name}", summary.clips.count),
+        )
+    } else if vm.view_mode == ViewMode::Comp {
+        let comp_clip = vm
+            .selected_clip()
+            .filter(|c| c.track_id == vm.selected_track_id)
+            .or_else(|| vm.clips.iter().find(|c| c.track_id == vm.selected_track_id));
+        let title = comp_clip
+            .map(|c| c.title.clone())
+            .or_else(|| tr.map(|t| t.name.clone()))
+            .unwrap_or_else(|| "未选择片段".to_owned());
+        (
+            title,
+            format!("音频 · {} · {} 条", tr_name, vm.comp_takes.len()),
+        )
+    } else if let Some(c) = vm.selected_clip() {
+        let sub = if vm.view_mode == ViewMode::Edit && summary.notes.count > 1 {
+            format!("{} notes · {}", summary.notes.count, tr_name)
+        } else {
+            match c.kind {
+                ClipKindVm::Midi => {
+                    format!("MIDI 片段 · {} · {} 个音符", tr_name, vm.midi_notes.len())
+                }
+                ClipKindVm::Audio => format!("音频片段 · {}", tr_name),
+            }
+        };
+        (c.title.clone(), sub)
+    } else if let Some(t) = tr {
+        let sub = if t.kind == TrackKindVm::AudioOrInstrument {
+            "Hybrid 混合轨 (MIDI + Audio)".to_owned()
+        } else {
+            "未选择片段".to_owned()
+        };
+        (t.name.clone(), sub)
+    } else {
+        ("未选择片段".to_owned(), "—".to_owned())
+    }
+}
+
 pub fn paint_inspector(
     ctx: &mut PaintCtx<'_>,
     rect: Rect,
@@ -569,7 +621,6 @@ pub fn paint_inspector(
     });
 
     let tr = vm.selected_track();
-    let tr_name = tr.map_or("未选择轨道", |t| t.name.as_str());
     let is_hybrid =
         summary.tracks.count <= 1 && tr.is_some_and(|t| t.kind == TrackKindVm::AudioOrInstrument);
     let multi_badge = if summary.tracks.count > 1 {
@@ -582,48 +633,7 @@ pub fn paint_inspector(
         None
     };
 
-    let (clip_title, clip_sub): (String, String) = if summary.tracks.count > 1 {
-        (
-            "多选轨道".to_owned(),
-            format!("{} 条轨道 · 上下文检查器", summary.tracks.count),
-        )
-    } else if summary.clips.count > 1 {
-        (
-            "多选片段".to_owned(),
-            format!("{} 个片段 · {tr_name}", summary.clips.count),
-        )
-    } else if vm.view_mode == ViewMode::Comp {
-        let title = vm
-            .selected_clip()
-            .map(|c| c.title.clone())
-            .or_else(|| tr.map(|t| t.name.clone()))
-            .unwrap_or_else(|| "未选择片段".to_owned());
-        (
-            title,
-            format!("音频 · {} · {} 条", tr_name, vm.comp_takes.len()),
-        )
-    } else if let Some(c) = vm.selected_clip() {
-        let sub = if vm.view_mode == ViewMode::Edit && summary.notes.count > 1 {
-            format!("{} notes · {}", summary.notes.count, tr_name)
-        } else {
-            match c.kind {
-                ClipKindVm::Midi => {
-                    format!("MIDI 片段 · {} · {} 个音符", tr_name, vm.midi_notes.len())
-                }
-                ClipKindVm::Audio => format!("音频片段 · {}", tr_name),
-            }
-        };
-        (c.title.clone(), sub)
-    } else if let Some(t) = tr {
-        let sub = if t.kind == TrackKindVm::AudioOrInstrument {
-            "Hybrid 混合轨 (MIDI + Audio)".to_owned()
-        } else {
-            "未选择片段".to_owned()
-        };
-        (t.name.clone(), sub)
-    } else {
-        ("未选择片段".to_owned(), "—".to_owned())
-    };
+    let (clip_title, clip_sub) = inspector_header_texts(vm);
 
     let right_reserve = if is_hybrid || multi_badge.is_some() {
         100.0

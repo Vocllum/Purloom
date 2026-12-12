@@ -3356,7 +3356,7 @@ fn paint_theme_tab(
     };
     ctx.text.draw_label(
         "工艺质感、背景着色器与主题包",
-        &type_scale::LABEL_12.with_weight(600),
+        &type_scale::LABEL_12,
         Rect::new(layout.body.x, deck_heading_y, layout.body.width, 18.0),
         TextAlign::Start,
         pal.sub,

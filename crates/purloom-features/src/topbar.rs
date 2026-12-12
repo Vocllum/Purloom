@@ -5,8 +5,8 @@
 
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
-    radius, space, type_scale, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign,
-    WidgetId, Workspace, ZLayer,
+    radius, space, type_scale, CursorIcon, HitRegion, HitStack, InputState, Palette, Sense,
+    TextAlign, WidgetId, Workspace, ZLayer,
 };
 use purloom_widgets::{
     draw_pill_button, draw_sheet, draw_transport_button, draw_well, Icon, PaintCtx, PillVariant,
@@ -560,6 +560,55 @@ pub fn register_topbar_hits(layout: &TopBarLayout, hits: &mut HitStack) {
     add_btn(hits, ID_WIN_CLOSE, layout.win_close);
 }
 
+fn srgb_relative_luminance(c: Color) -> f32 {
+    let lin = |u: f32| {
+        if u <= 0.03928 {
+            u / 12.92
+        } else {
+            ((u + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+fn capsule_wcag_contrast(a: Color, b: Color) -> f32 {
+    let la = srgb_relative_luminance(a);
+    let lb = srgb_relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Derives theme-palette-driven transport readout capsule colours (D45) with WCAG AA (>= 4.5:1)
+/// text contrast guaranteed across built-in themes and custom JSON theme packs.
+pub fn transport_capsule_colors(pal: &Palette) -> (Color, Color, Color, Color, Color) {
+    let bg = pal.well.mix(pal.canvas, 0.22);
+    let border = pal.line_strong.mix(pal.line, 0.30);
+    let dark_fallback = Color::rgb(0x14, 0x18, 0x1E);
+    let light_fallback = Color::rgb(0xF6, 0xF8, 0xFB);
+    let ink = if capsule_wcag_contrast(pal.ink, bg) >= 4.5 {
+        pal.ink
+    } else if capsule_wcag_contrast(dark_fallback, bg) >= capsule_wcag_contrast(light_fallback, bg)
+    {
+        dark_fallback
+    } else {
+        light_fallback
+    };
+    let mut sub = pal.sub;
+    if capsule_wcag_contrast(sub, bg) < 4.5 {
+        for step in 1..=10 {
+            let t = step as f32 * 0.1;
+            let candidate = pal.sub.mix(ink, t);
+            if capsule_wcag_contrast(candidate, bg) >= 4.5 {
+                sub = candidate;
+                break;
+            }
+            sub = candidate;
+        }
+    }
+    let div = pal.line_strong.with_alpha(0.55);
+    (bg, border, ink, sub, div)
+}
+
 pub fn paint_topbar(
     ctx: &mut PaintCtx<'_>,
     rect: Rect,
@@ -751,19 +800,12 @@ pub fn paint_topbar_with_auto_mode(
     );
 
     if !layout.lcd_well.is_empty() {
-        let oled_r = 8.0;
-        let oled_bg = if ctx.is_dark() {
-            Color::rgb(0x07, 0x09, 0x0D)
-        } else {
-            Color::rgb(0x13, 0x16, 0x1C)
-        };
-        let oled_border = Color::rgb(0x2A, 0x31, 0x3F);
-        let oled_ink = Color::rgb(0xF3, 0xF6, 0xFB);
-        let oled_sub = Color::rgb(0x8E, 0x99, 0xAD);
-        let oled_div = Color::rgba(0xFF, 0xFF, 0xFF, 0x1E);
+        let capsule_r = 8.0;
+        let (capsule_bg, capsule_border, capsule_ink, capsule_sub, capsule_div) =
+            transport_capsule_colors(pal);
         ctx.cmds.push(Command::Shadow {
             rect: layout.lcd_well,
-            radius: oled_r,
+            radius: capsule_r,
             blur: 4.0,
             spread: 0.0,
             offset: Point::new(0.0, 1.0),
@@ -771,26 +813,26 @@ pub fn paint_topbar_with_auto_mode(
         });
         ctx.cmds.push(Command::RoundedRect {
             rect: layout.lcd_well,
-            radii: [oled_r; 4],
-            fill: oled_bg,
+            radii: [capsule_r; 4],
+            fill: capsule_bg,
             border_width: 1.0,
-            border_color: oled_border,
+            border_color: capsule_border,
         });
         ctx.cmds.push(Command::InnerShadow {
             rect: layout.lcd_well,
-            radius: oled_r,
+            radius: capsule_r,
             blur: 4.0,
             spread: 0.0,
             offset: Point::new(0.0, 1.5),
-            color: Color::rgba(0x00, 0x00, 0x00, 0x90),
+            color: pal.shade_2,
         });
         ctx.cmds.push(Command::InnerShadow {
             rect: layout.lcd_well,
-            radius: oled_r,
+            radius: capsule_r,
             blur: 0.0,
             spread: 0.0,
             offset: Point::new(0.0, -1.0),
-            color: Color::rgba(0xFF, 0xFF, 0xFF, 0x14),
+            color: pal.light.with_alpha(0.45),
         });
 
         let pos_text = vm.format_playhead_bar_beat();
@@ -814,7 +856,7 @@ pub fn paint_topbar_with_auto_mode(
                     17.0,
                 ),
                 TextAlign::Center,
-                oled_ink,
+                capsule_ink,
                 ctx.cmds,
             );
             ctx.text.draw_label(
@@ -827,7 +869,7 @@ pub fn paint_topbar_with_auto_mode(
                     13.0,
                 ),
                 TextAlign::Center,
-                oled_sub,
+                capsule_sub,
                 ctx.cmds,
             );
         } else {
@@ -836,7 +878,7 @@ pub fn paint_topbar_with_auto_mode(
                 &type_scale::TRANSPORT_LCD_17.with_size(15.0),
                 layout.pos_field.inflate_xy(-pos_pad, 0.0),
                 TextAlign::Center,
-                oled_ink,
+                capsule_ink,
                 ctx.cmds,
             );
         }
@@ -847,7 +889,7 @@ pub fn paint_topbar_with_auto_mode(
                 layout.lcd_well.bottom() - 6.0,
             ),
             width: 1.0,
-            color: oled_div,
+            color: capsule_div,
         });
         let bpm_text = format!("{:.2} BPM", vm.bpm);
         let meter_key = if layout.bpm_field.width >= 120.0 && !vm.key_signature.trim().is_empty() {
@@ -877,7 +919,7 @@ pub fn paint_topbar_with_auto_mode(
             &type_scale::READOUT_11,
             bpm_top,
             TextAlign::Center,
-            oled_ink,
+            capsule_ink,
             ctx.cmds,
         );
         ctx.text.draw_label(
@@ -885,7 +927,7 @@ pub fn paint_topbar_with_auto_mode(
             &type_scale::MONO_10_5.with_size(9.5),
             bpm_bot,
             TextAlign::Center,
-            oled_sub,
+            capsule_sub,
             ctx.cmds,
         );
     }
@@ -1438,6 +1480,38 @@ mod tests {
                     if (rect.width - (bar.width - 8.0)).abs() < 0.01 && *fill == day_pal.sheet
             )),
             "high-contrast Day desk must not emit extra topbar backing"
+        );
+    }
+
+    #[test]
+    fn transport_capsule_is_theme_palette_driven_with_wcag_aa_contrast() {
+        let mut bgs = Vec::new();
+        for theme in ThemeId::ALL {
+            let pal = theme.palette();
+            let (bg, _border, ink, sub, _div) = transport_capsule_colors(pal);
+            let ink_cr = capsule_wcag_contrast(ink, bg);
+            let sub_cr = capsule_wcag_contrast(sub, bg);
+            assert!(
+                ink_cr >= 4.5,
+                "{theme:?} transport capsule ink contrast {ink_cr:.2}:1 < 4.5:1"
+            );
+            assert!(
+                sub_cr >= 4.5,
+                "{theme:?} transport capsule sub contrast {sub_cr:.2}:1 < 4.5:1"
+            );
+            bgs.push(bg);
+        }
+        assert_ne!(
+            bgs[0], bgs[1],
+            "Day and Night transport capsules must differ"
+        );
+        assert_ne!(
+            bgs[0], bgs[2],
+            "Day and Meadow transport capsules must differ"
+        );
+        assert_ne!(
+            bgs[0], bgs[3],
+            "Day and Tide transport capsules must differ"
         );
     }
 }

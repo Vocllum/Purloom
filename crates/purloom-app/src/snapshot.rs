@@ -578,6 +578,12 @@ fn write_v2_snapshot(
             .map(|t| t.id.0)
         {
             wb.vm.selected_track_id = comp_tid;
+            wb.vm.selected_clip_id = wb
+                .vm
+                .clips
+                .iter()
+                .find(|c| c.track_id == comp_tid)
+                .map_or(0, |c| c.id);
             studio.select_v2_track(purloom_core::TrackId(comp_tid));
         }
     }

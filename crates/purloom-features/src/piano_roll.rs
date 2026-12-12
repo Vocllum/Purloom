@@ -49,6 +49,27 @@ pub const ID_PR_SELBAR_OCT_UP: WidgetId = WidgetId::named("pr.selbar.oct_up");
 pub const ID_PR_SELBAR_HUMANIZE: WidgetId = WidgetId::named("pr.selbar.humanize");
 pub const ID_PR_SELBAR_HALF_TIME: WidgetId = WidgetId::named("pr.selbar.half_time");
 pub const ID_PR_SELBAR_DELETE: WidgetId = WidgetId::named("pr.selbar.delete");
+pub const ID_PR_SELBAR_MORE: WidgetId = WidgetId::named("pr.selbar.more");
+
+thread_local! {
+    static PR_SELBAR_OVERFLOW_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn is_selbar_overflow_open() -> bool {
+    PR_SELBAR_OVERFLOW_OPEN.with(std::cell::Cell::get)
+}
+
+pub fn set_selbar_overflow_open(open: bool) {
+    PR_SELBAR_OVERFLOW_OPEN.with(|c| c.set(open));
+}
+
+pub fn toggle_selbar_overflow() -> bool {
+    PR_SELBAR_OVERFLOW_OPEN.with(|c| {
+        let next = !c.get();
+        c.set(next);
+        next
+    })
+}
 
 const KEY_COL_W: f32 = 48.0;
 
@@ -96,6 +117,9 @@ pub struct PianoRollLayout {
     pub auto_plot: Rect,
     pub note_selbar_rect: Rect,
     pub note_selbar_btns: Vec<(WidgetId, &'static str, Rect)>,
+    pub note_selbar_more_rect: Rect,
+    pub note_selbar_overflow_rect: Rect,
+    pub note_selbar_overflow_btns: Vec<(WidgetId, &'static str, Rect)>,
 }
 
 impl PianoRollLayout {
@@ -438,7 +462,34 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
     } else {
         (6.0, 68.0, 88.0, [44.0_f32, 64.0, 44.0, 44.0, 44.0])
     };
-    let max_x = upper_sheet.right() - 6.0;
+    let has_sel_notes =
+        vm.midi_notes.iter().any(|n| n.selected) || !vm.selected_note_ids.is_empty();
+    let selbar_pad_x = 5.0_f32;
+    let selbar_badge_w = if compact { 38.0 } else { 44.0 };
+    let selbar_gap = 3.0_f32;
+    let selbar_more_w = 24.0_f32;
+    let reserved_selbar_w = if has_sel_notes && upper_sheet.width >= 180.0 {
+        if upper_sheet.width >= 380.0 {
+            selbar_pad_x * 2.0
+                + selbar_badge_w
+                + 6.0
+                + 40.0
+                + selbar_gap
+                + 40.0
+                + selbar_gap
+                + selbar_more_w
+        } else {
+            selbar_pad_x * 2.0 + selbar_badge_w + 6.0 + selbar_more_w
+        }
+    } else {
+        0.0
+    };
+
+    let max_x = if reserved_selbar_w > 0.0 {
+        (upper_sheet.right() - 8.0 - reserved_selbar_w - 6.0).max(tool_seg.right())
+    } else {
+        upper_sheet.right() - 6.0
+    };
     let snap_rect = if tool_seg.right() + pill_gap + 2.0 + snap_w <= max_x {
         Rect::new(tool_seg.right() + pill_gap + 2.0, ty, snap_w, 22.0)
     } else {
@@ -504,9 +555,13 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
 
     let mut note_selbar_rect = Rect::ZERO;
     let mut note_selbar_btns = Vec::new();
-    let has_sel_notes =
-        vm.midi_notes.iter().any(|n| n.selected) || !vm.selected_note_ids.is_empty();
-    if has_sel_notes && grid_rect.width >= 360.0 && grid_rect.height >= 90.0 {
+    let mut note_selbar_more_rect = Rect::ZERO;
+    let mut note_selbar_overflow_rect = Rect::ZERO;
+    let mut note_selbar_overflow_btns = Vec::new();
+    if !has_sel_notes {
+        set_selbar_overflow_open(false);
+    }
+    if has_sel_notes && upper_sheet.width >= 180.0 && upper_sheet.height >= 40.0 {
         const SPECS: [(WidgetId, &str, f32); 7] = [
             (ID_PR_SELBAR_QUANTIZE, "量化", 40.0),
             (ID_PR_SELBAR_LEGATO, "连奏", 40.0),
@@ -516,9 +571,9 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
             (ID_PR_SELBAR_HALF_TIME, "半速", 40.0),
             (ID_PR_SELBAR_DELETE, "删除", 40.0),
         ];
-        let pad_x = 5.0;
-        let badge_w = 44.0;
-        let gap = 3.0;
+        let pad_x = selbar_pad_x;
+        let badge_w = selbar_badge_w;
+        let gap = selbar_gap;
         let bh = 22.0;
         let bar_h = 28.0;
         let btns_w: f32 =
@@ -529,30 +584,78 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
             .iter()
             .filter(|r| !r.is_empty())
             .map(|r| r.right())
-            .fold(scale_rect.right().max(tool_seg.right()), f32::max)
-            + 10.0;
-        let tb_right = upper_sheet.right() - 104.0;
-        if tb_right - tb_left >= 280.0 {
-            let bar_w = ideal_w.min(tb_right - tb_left);
-            let bar_x = (tb_right - bar_w).max(tb_left);
+            .fold(
+                scale_rect
+                    .right()
+                    .max(snap_rect.right())
+                    .max(tool_seg.right()),
+                f32::max,
+            )
+            + 6.0;
+        let tb_right_banner = upper_sheet.right() - 104.0;
+        let tb_right_full = upper_sheet.right() - 8.0;
+        let (bar_x, bar_w) = if tb_right_banner - tb_left >= ideal_w {
+            (tb_right_banner - ideal_w, ideal_w)
+        } else {
+            let avail = (tb_right_full - tb_left).max(0.0);
+            let w = ideal_w.min(avail);
+            ((tb_right_full - w).max(tb_left), w)
+        };
+        if bar_w >= pad_x * 2.0 + badge_w + 6.0 + selbar_more_w {
             let bar_y = upper_sheet.y + (40.0 - bar_h) * 0.5;
             note_selbar_rect = Rect::new(bar_x, bar_y, bar_w, bar_h);
-        } else {
-            let max_w = (grid_rect.width - 20.0).max(0.0);
-            let bar_w = ideal_w.min(max_w);
-            let bar_x = (grid_rect.right() - bar_w - 10.0).max(grid_rect.x + 8.0);
-            let bar_y = grid_rect.y + 6.0;
-            note_selbar_rect = Rect::new(bar_x, bar_y, bar_w, bar_h);
-        }
 
-        let mut bx = note_selbar_rect.x + pad_x + badge_w + 6.0;
-        let by = note_selbar_rect.y + (bar_h - bh) * 0.5;
-        for (id, label, w) in SPECS {
-            if bx + w > note_selbar_rect.right() - pad_x + 0.5 {
-                break;
+            let mut bx = note_selbar_rect.x + pad_x + badge_w + 6.0;
+            let by = note_selbar_rect.y + (bar_h - bh) * 0.5;
+            if bar_w >= ideal_w - 0.5 {
+                for (id, label, w) in SPECS {
+                    note_selbar_btns.push((id, label, Rect::new(bx, by, w, bh)));
+                    bx += w + gap;
+                }
+                set_selbar_overflow_open(false);
+            } else {
+                let more_x = (note_selbar_rect.right() - pad_x - selbar_more_w)
+                    .max(note_selbar_rect.x + pad_x);
+                let btn_limit = more_x - gap;
+                let mut folded = Vec::new();
+                for (id, label, w) in SPECS {
+                    if folded.is_empty() && bx + w <= btn_limit + 0.5 {
+                        note_selbar_btns.push((id, label, Rect::new(bx, by, w, bh)));
+                        bx += w + gap;
+                    } else {
+                        folded.push((id, label));
+                    }
+                }
+                if !folded.is_empty() {
+                    note_selbar_more_rect = Rect::new(more_x, by, selbar_more_w, bh);
+                    if is_selbar_overflow_open() {
+                        let pop_w = 104.0_f32;
+                        let item_h = 24.0_f32;
+                        let item_gap = 3.0_f32;
+                        let pop_pad = 4.0_f32;
+                        let pop_h = pop_pad * 2.0
+                            + folded.len() as f32 * item_h
+                            + (folded.len().saturating_sub(1)) as f32 * item_gap;
+                        let pop_x = (note_selbar_rect.right() - pop_w).clamp(
+                            upper_sheet.x + 6.0,
+                            (upper_sheet.right() - pop_w - 6.0).max(upper_sheet.x + 6.0),
+                        );
+                        let pop_y = note_selbar_rect.bottom() + 4.0;
+                        note_selbar_overflow_rect = Rect::new(pop_x, pop_y, pop_w, pop_h);
+                        let mut iy = pop_y + pop_pad;
+                        for (id, label) in folded {
+                            note_selbar_overflow_btns.push((
+                                id,
+                                label,
+                                Rect::new(pop_x + pop_pad, iy, pop_w - pop_pad * 2.0, item_h),
+                            ));
+                            iy += item_h + item_gap;
+                        }
+                    }
+                } else {
+                    set_selbar_overflow_open(false);
+                }
             }
-            note_selbar_btns.push((id, label, Rect::new(bx, by, w, bh)));
-            bx += w + gap;
         }
     }
 
@@ -579,6 +682,9 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
         auto_plot: lower.auto_plot,
         note_selbar_rect,
         note_selbar_btns,
+        note_selbar_more_rect,
+        note_selbar_overflow_rect,
+        note_selbar_overflow_btns,
     }
 }
 
@@ -634,6 +740,24 @@ pub fn register_piano_roll_hits(layout: &PianoRollLayout, hits: &mut HitStack) {
         hits.add(
             HitRegion::new(id, r, Sense::CLICK | Sense::FOCUS)
                 .layer(ZLayer::Dock)
+                .cursor(CursorIcon::Pointer),
+        );
+    }
+    if !layout.note_selbar_more_rect.is_empty() {
+        hits.add(
+            HitRegion::new(
+                ID_PR_SELBAR_MORE,
+                layout.note_selbar_more_rect,
+                Sense::CLICK | Sense::FOCUS,
+            )
+            .layer(ZLayer::Dock)
+            .cursor(CursorIcon::Pointer),
+        );
+    }
+    for &(id, _, r) in &layout.note_selbar_overflow_btns {
+        hits.add(
+            HitRegion::new(id, r, Sense::CLICK | Sense::FOCUS)
+                .layer(ZLayer::Popover)
                 .cursor(CursorIcon::Pointer),
         );
     }
@@ -731,7 +855,20 @@ pub fn paint_piano_roll_with_overlay(
             push_rect(ctx.cmds, ph_rect, 0.0, pal.playhead);
         }
     }
-    if !layout.note_selbar_rect.is_empty() && !layout.note_selbar_btns.is_empty() {
+    if is_selbar_overflow_open()
+        && input.captured().is_some_and(|aid| {
+            aid != ID_PR_SELBAR_MORE
+                && !layout
+                    .note_selbar_overflow_btns
+                    .iter()
+                    .any(|(bid, _, _)| *bid == aid)
+        })
+    {
+        set_selbar_overflow_open(false);
+    }
+    if !layout.note_selbar_rect.is_empty()
+        && (!layout.note_selbar_btns.is_empty() || !layout.note_selbar_more_rect.is_empty())
+    {
         paint_note_selection_bar(ctx, layout, vm, input);
     }
     ctx.cmds.push(Command::PopClip);
@@ -786,7 +923,12 @@ fn paint_note_selection_bar(
     } else {
         "音符".to_owned()
     };
-    let badge_r = Rect::new(rect.x + 6.0, rect.y + 4.0, 46.0, rect.height - 8.0);
+    let badge_w = if layout.upper_sheet.width < 600.0 {
+        38.0
+    } else {
+        44.0
+    };
+    let badge_r = Rect::new(rect.x + 5.0, rect.y + 4.0, badge_w, rect.height - 8.0);
     Elevation::I1Well.emit(badge_r, radius::CONTROL, pal.well, pal, ctx.cmds);
     ctx.text.draw_label(
         &badge_text,
@@ -819,6 +961,52 @@ fn paint_note_selection_bar(
             variant,
             WidgetState::from_input(id, input),
         );
+    }
+
+    if !layout.note_selbar_more_rect.is_empty() {
+        let open = is_selbar_overflow_open();
+        draw_pill_button(
+            ctx,
+            layout.note_selbar_more_rect,
+            Some("⋯"),
+            None,
+            if open {
+                PillVariant::Neutral
+            } else {
+                PillVariant::Ghost
+            },
+            WidgetState::from_input(ID_PR_SELBAR_MORE, input).active(open),
+        );
+    }
+
+    if !layout.note_selbar_overflow_rect.is_empty() && !layout.note_selbar_overflow_btns.is_empty()
+    {
+        draw_float_glass(
+            layout.note_selbar_overflow_rect,
+            FloatGlassOptions {
+                radius: 8.0,
+                reduce_transparency: ctx.reduce_transparency,
+                ..FloatGlassOptions::default()
+            },
+            pal,
+            ctx.craft,
+            ctx.cmds,
+        );
+        for &(id, label, br) in &layout.note_selbar_overflow_btns {
+            let variant = if id == ID_PR_SELBAR_DELETE {
+                PillVariant::Tinted(pal.record)
+            } else {
+                PillVariant::Ghost
+            };
+            draw_pill_button(
+                ctx,
+                br,
+                Some(label),
+                None,
+                variant,
+                WidgetState::from_input(id, input),
+            );
+        }
     }
 }
 
@@ -918,7 +1106,24 @@ fn paint_toolbar(
         );
     }
 
-    let banner_x = layout.toggle_rects[4].right() + 8.0;
+    let banner_x = if !layout.note_selbar_rect.is_empty() {
+        layout.note_selbar_rect.right() + 8.0
+    } else {
+        layout
+            .toggle_rects
+            .iter()
+            .filter(|r| !r.is_empty())
+            .map(|r| r.right())
+            .fold(
+                layout
+                    .scale_rect
+                    .right()
+                    .max(layout.snap_rect.right())
+                    .max(layout.tool_seg.right()),
+                f32::max,
+            )
+            + 8.0
+    };
     let banner_w = (tb.right() - 10.0 - banner_x).max(0.0);
     if banner_w >= 48.0 {
         let bar_ticks = vm.bar_ticks().max(1.0);
