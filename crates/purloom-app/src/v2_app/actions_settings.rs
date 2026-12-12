@@ -1160,7 +1160,17 @@ impl V2Controller {
         &mut self,
         project_path: &Path,
     ) -> Result<RecoverySnapshotInfo, String> {
-        self.finish_active_gesture();
+        if self.studio.is_dirty()
+            || self.active_gesture.is_some()
+            || !matches!(
+                self.studio.recording_activity(),
+                crate::studio::RecordingActivity::Idle
+            )
+        {
+            let message = "当前工程有未保存的编辑或录音，请先停止录音并另存工程，再恢复检查点";
+            self.record_error(message.to_owned());
+            return Err(message.to_owned());
+        }
         let project_dir = resolve_project_dir(project_path);
         let result = if let Some(root) = self
             .owned_starter_dir
@@ -1207,6 +1217,7 @@ impl V2Controller {
         if let Some(slot) = resumed {
             self.studio.resume_unsaved_slot(slot);
         } else {
+            self.studio.accept_project_checkpoint();
             self.replace_owned_dir(None);
         }
         self.studio.mark_unsaved();
@@ -1234,6 +1245,9 @@ impl V2Controller {
             self.record_error(msg.clone());
             msg
         })?;
+        if self.studio.folder() == Some(project_dir.as_path()) {
+            self.studio.dismiss_project_checkpoint();
+        }
         self.record_notice("已丢弃崩溃恢复检查点");
         Ok(())
     }

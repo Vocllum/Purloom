@@ -2176,3 +2176,63 @@ fn q7_a_failed_first_lease_can_retry_after_an_empty_slot_is_left_behind() {
         Some(ctrl.studio().revision())
     );
 }
+
+#[test]
+fn recovery_other_window_closing_or_saving_as_keeps_the_editors_checkpoint() {
+    let dir = TempDir::new("two-windows");
+    let folder = project_folder(&dir, "song");
+    let mut editor = controller(&folder, true);
+    let mut viewer = controller(&folder, true);
+    let mut copy = controller(&folder, true);
+    for window in [&mut viewer, &mut copy] {
+        pump_for(window, 0.0, SETTLE);
+        assert!(!window.vm().crash_recovery.open);
+    }
+    add_track(&mut editor, "Take A");
+    assert!(pump_until(&mut editor, 1.0, |c| checkpoint_revision(
+        c, &folder
+    )
+    .is_some()));
+    viewer.dispatch_actions(&[V2Action::CloseWindow]);
+    assert!(viewer.should_close());
+    assert!(checkpoint_revision(&editor, &folder).is_some());
+    copy.studio_mut().save_as(dir.0.join("copy")).unwrap();
+    let snapshot = Studio::recover_from_journal(&folder).unwrap();
+    assert!(snapshot.project.tracks().iter().any(|t| t.name == "Take A"));
+}
+
+#[test]
+fn recovery_late_offer_cannot_replace_edits_made_after_startup() {
+    let dir = TempDir::new("late-offer");
+    let folder = folder_with_dirty_journal(&dir, "song");
+    let mut ctrl = controller(&folder, true);
+    add_track(&mut ctrl, "New work");
+    assert!(pump_until(&mut ctrl, 0.0, |c| c.vm().crash_recovery.open));
+    ctrl.dispatch_actions(&[V2Action::RecoverLastSession]);
+    assert!(has_track(ctrl.studio(), "New work"));
+    assert!(!has_track(ctrl.studio(), "Recovered Pad"));
+    assert_eq!(checkpoint_revision(&ctrl, &folder), Some(7));
+    ctrl.dispatch_actions(&[V2Action::Undo]);
+    assert!(!has_track(ctrl.studio(), "New work"));
+}
+
+#[test]
+fn recovery_escape_then_edit_does_not_overwrite_the_pending_offer() {
+    let dir = TempDir::new("defer-offer");
+    let (mut app, folder) = open_crashed(&dir);
+    app.tick(
+        1280,
+        720,
+        1.0,
+        0.016,
+        &[InputEvent::Key {
+            key: purloom_ui_core::Key::Escape,
+            mods: Modifiers::default(),
+        }],
+        1.0,
+    );
+    assert!(!app.vm().crash_recovery.open);
+    add_track(app.controller_mut(), "Fresh work");
+    pump_for(app.controller_mut(), 120.0, SETTLE);
+    assert_eq!(checkpoint_revision(app.controller(), &folder), Some(7));
+}

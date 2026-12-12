@@ -69,6 +69,7 @@ pub(super) struct Checkpointing {
     generation: Generation,
     in_flight: bool,
     probing: bool,
+    pending_project_offer: bool,
     attempted_s: Option<f64>,
     written_revision: Option<u64>,
     slot: Option<UnsavedSlot>,
@@ -84,6 +85,10 @@ impl Checkpointing {
             };
         }
         self
+    }
+
+    fn has_checkpoint(&self) -> bool {
+        self.in_flight || self.written_revision.is_some() || self.slot.is_some()
     }
 
     fn due(&self, now_s: f64, interval_s: f64) -> bool {
@@ -145,15 +150,21 @@ impl Studio {
         self.recovery_folder_override().or(self.folder.as_deref())
     }
 
-    pub fn write_recovery_checkpoint(&self) -> Result<RecoverySnapshotInfo, RecoveryError> {
+    pub fn write_recovery_checkpoint(&mut self) -> Result<RecoverySnapshotInfo, RecoveryError> {
         if !self.is_open() {
             return Err(RecoveryError::NoProject);
         }
-        let folder = self.folder.as_deref().ok_or(RecoveryError::NoFolder)?;
-        if let Some(slot) = self.unsaved_slot() {
-            return Ok(slot.write(folder, &self.project, self.revision)?);
+        if self.checkpoint_state().pending_project_offer {
+            return Err(RecoveryError::NotAvailable);
         }
-        Self::write_recovery_checkpoint_to(folder, &self.project, self.revision)
+        let folder = self.folder.as_deref().ok_or(RecoveryError::NoFolder)?;
+        let info = if let Some(slot) = self.unsaved_slot() {
+            slot.write(folder, &self.project, self.revision)?
+        } else {
+            Self::write_recovery_checkpoint_to(folder, &self.project, self.revision)?
+        };
+        self.accept_project_checkpoint();
+        Ok(info)
     }
 
     pub fn write_recovery_checkpoint_to(
@@ -180,8 +191,8 @@ impl Studio {
     pub(super) fn retire_previous_recovery(&mut self, left: Option<PathBuf>) {
         let cleanup = match (self.checkpoint.slot.take(), left) {
             (Some(slot), _) => Cleanup::Remove(slot),
-            (None, Some(folder)) => Cleanup::Clear(folder),
-            (None, None) => return,
+            (None, Some(folder)) if self.checkpoint.has_checkpoint() => Cleanup::Clear(folder),
+            (None, _) => return,
         };
         if let Err(error) = self.finish_recovery(cleanup) {
             self.warn(format!("清除恢复检查点失败：{error}"));
@@ -229,6 +240,17 @@ impl Studio {
         self.file_ahead = Some(self.lifecycle.generation());
     }
 
+    pub(crate) fn accept_project_checkpoint(&mut self) {
+        let revision = self.revision;
+        let state = self.checkpoint_state();
+        state.written_revision = Some(revision);
+        state.pending_project_offer = false;
+    }
+
+    pub(crate) fn dismiss_project_checkpoint(&mut self) {
+        self.checkpoint_state().pending_project_offer = false;
+    }
+
     pub(super) fn forget_written_checkpoint(&mut self) {
         self.checkpoint_state().written_revision = None;
     }
@@ -250,7 +272,11 @@ impl Studio {
             && !self.exec.replacing_or_saving();
         let revision = self.revision;
         let state = self.checkpoint_state();
-        needed && !state.in_flight && !state.probing && state.written_revision != Some(revision)
+        needed
+            && !state.pending_project_offer
+            && !state.in_flight
+            && !state.probing
+            && state.written_revision != Some(revision)
     }
 
     fn checkpoint_stale(&mut self) -> bool {
@@ -369,9 +395,7 @@ impl Studio {
 
     pub(crate) fn has_session_checkpoint(&self) -> bool {
         self.checkpoint.generation == self.lifecycle.generation()
-            && (self.checkpoint.in_flight
-                || self.checkpoint.written_revision.is_some()
-                || self.recovery_folder_override().is_some())
+            && self.checkpoint.has_checkpoint()
     }
 
     pub fn request_recovery_probe(&mut self) {
@@ -414,6 +438,7 @@ impl Studio {
     pub(super) fn offer_recovery(&mut self, probe: RecoveryProbe) {
         match probe {
             RecoveryProbe::Available(info) => {
+                self.checkpoint_state().pending_project_offer = self.unsaved_slot().is_none();
                 let folder = self
                     .checkpoint_state()
                     .offered

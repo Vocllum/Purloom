@@ -459,10 +459,12 @@ impl Studio {
             Act::MarkSaved => {
                 self.file_ahead = None;
                 self.history.mark_saved();
-                if let Some(folder) = self.folder.as_deref() {
-                    let _ = Self::clear_recovery(folder);
+                if self.has_session_checkpoint() {
+                    if let Some(folder) = self.folder.as_deref() {
+                        let _ = Self::clear_recovery(folder);
+                    }
+                    self.forget_written_checkpoint();
                 }
-                self.forget_written_checkpoint();
                 self.events.push(StudioEvent::Saved);
                 Vec::new()
             }
