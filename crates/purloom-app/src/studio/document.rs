@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::{fs, io};
 
-use purloom_audio_io::ImportedWav;
+use purloom_audio_io::{ImportedWav, ParentDirectory};
 use purloom_core::{path_key, AssetId, AssetStatus, History};
 
 use super::exec::Held;
@@ -131,49 +133,22 @@ impl Studio {
         if !self.is_open() {
             return Err(super::NO_PROJECT.to_owned());
         }
-        if self.lifecycle.busy() {
+        let jobs = self.jobs();
+        if self.lifecycle.busy()
+            || jobs.suite_files != 0
+            || (jobs.importing != 0 && self.editor.busy())
+        {
             return Err(super::lifecycle::BUSY.to_owned());
         }
         if folder.as_os_str().is_empty() {
             return Err("target project folder must not be empty".to_owned());
         }
         crate::lifecycle::validate_project_destination(&folder).map_err(|e| e.to_string())?;
-        let target_file = crate::lifecycle::project_file(&folder);
-        std::fs::create_dir_all(&folder)
-            .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
-        let media_dir = folder.join(crate::lifecycle::MEDIA_DIR);
-        std::fs::create_dir_all(&media_dir)
-            .map_err(|e| format!("cannot create {}: {e}", media_dir.display()))?;
-
-        if let Some(old_folder) = self.folder.clone() {
-            if old_folder != folder {
-                let old_canon = std::fs::canonicalize(&old_folder).ok();
-                let new_canon = std::fs::canonicalize(&folder).ok();
-                if old_canon.is_none() || old_canon != new_canon {
-                    for asset in self.project.assets().values() {
-                        let src = old_folder.join(&asset.rel_path);
-                        let dst = folder.join(&asset.rel_path);
-                        if src.is_file() && src != dst {
-                            if let Some(parent) = dst.parent() {
-                                std::fs::create_dir_all(parent).map_err(|e| {
-                                    format!("cannot create {}: {e}", parent.display())
-                                })?;
-                            }
-                            std::fs::copy(&src, &dst).map_err(|e| {
-                                format!(
-                                    "cannot copy asset {} to {}: {e}",
-                                    src.display(),
-                                    dst.display()
-                                )
-                            })?;
-                        }
-                    }
-                }
-            }
+        if jobs.importing != 0 {
+            self.drain_worker();
         }
-
-        purloom_core::save_atomic(&self.project, &target_file)
-            .map_err(|e| format!("cannot save {}: {e}", target_file.display()))?;
+        self.publish_project_copy(&folder)
+            .map_err(|error| format!("另存工程到 {} 时出错，{error}", folder.display()))?;
 
         self.settle_checkpoint();
         let unsaved_slot = self.recovery_folder_override().map(Path::to_path_buf);
@@ -194,6 +169,115 @@ impl Studio {
         self.bind_audio();
         self.events.push(StudioEvent::Opened { folder });
         self.events.push(StudioEvent::Saved);
+        Ok(())
+    }
+
+    fn publish_project_copy(&self, folder: &Path) -> io::Result<()> {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let parent = folder
+            .parent()
+            .ok_or_else(|| io::Error::other("请选择工程文件夹"))?;
+        fs::create_dir_all(parent)?;
+        let existing = match fs::symlink_metadata(folder) {
+            Ok(meta) if meta.is_dir() && fs::read_dir(folder)?.next().transpose()?.is_none() => {
+                Some(meta)
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "请选择空文件夹",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let directory = ParentDirectory::open(folder)?;
+        let stage = parent.join(format!(
+            ".purloom-save-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&stage)?;
+        let result = self.stage_project_copy(&stage).and_then(|()| {
+            if let Some(meta) = existing {
+                fs::set_permissions(&stage, meta.permissions())?;
+                #[cfg(windows)]
+                {
+                    // Windows cannot rename a directory over an existing empty directory.
+                    fs::remove_dir(folder)?;
+                    return fs::rename(&stage, folder).inspect_err(|_| {
+                        let _ = fs::create_dir(folder);
+                    });
+                }
+            }
+            fs::rename(&stage, folder)
+        });
+        if let Err(error) = result {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(error);
+        }
+        directory.sync().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("副本已写入，但无法同步父目录，{error}"),
+            )
+        })
+    }
+
+    fn stage_project_copy(&self, stage: &Path) -> io::Result<()> {
+        fs::create_dir(stage.join(crate::lifecycle::MEDIA_DIR))?;
+        purloom_core::save_atomic(&self.project, crate::lifecycle::project_file(stage))
+            .map_err(io::Error::other)?;
+        let media: BTreeSet<_> = self
+            .project
+            .assets()
+            .values()
+            .chain(self.history.restorable_assets())
+            .map(|asset| (asset.rel_path.as_str(), asset.content_hash.as_str()))
+            .collect();
+        if media.is_empty() {
+            return Ok(());
+        }
+        let root = self
+            .folder()
+            .ok_or_else(|| io::Error::other(super::NO_PROJECT))?
+            .canonicalize()?;
+        let recovery = root.join(crate::lifecycle::recovery::RECOVERY_DIR_NAME);
+        for (path, expected) in media {
+            let src = root.join(path).canonicalize().map_err(|error| {
+                io::Error::new(error.kind(), format!("无法读取 {path}，{error}"))
+            })?;
+            if !src.starts_with(&root) || !src.is_file() {
+                return Err(io::Error::other(format!("无效的工程音频文件 {path}")));
+            }
+            let first = path
+                .split_once('/')
+                .map_or(path, |(dir, _)| dir)
+                .to_ascii_lowercase();
+            if src.starts_with(&recovery)
+                || first == crate::lifecycle::recovery::RECOVERY_DIR_NAME
+                || matches!(
+                    first.strip_prefix(crate::lifecycle::PROJECT_FILE),
+                    Some("" | ".lock" | ".bak" | ".bak.1" | ".bak.2")
+                )
+            {
+                return Err(io::Error::other(format!("工程音频占用了保留路径 {path}")));
+            }
+            let dst = stage.join(path);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut output = fs::File::create_new(&dst)?;
+            io::copy(&mut fs::File::open(src)?, &mut output)?;
+            output.sync_all()?;
+            drop(output);
+            if purloom_core::hash_file(&dst).map_err(io::Error::other)? != expected {
+                return Err(io::Error::other(format!("音频文件内容已更改 {path}")));
+            }
+            for entry in dst.ancestors().take_while(|entry| *entry != stage) {
+                ParentDirectory::open(entry)?.sync()?;
+            }
+        }
         Ok(())
     }
 

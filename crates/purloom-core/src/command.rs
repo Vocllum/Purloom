@@ -718,6 +718,19 @@ impl Applied {
         !self.steps.is_empty()
     }
 
+    pub(crate) fn restored_assets(&self, direction: Direction) -> impl Iterator<Item = &Asset> {
+        self.steps.iter().filter_map(move |step| {
+            let edit = match direction {
+                Direction::Undo => &step.inverse,
+                Direction::Redo => &step.forward,
+            };
+            match edit {
+                Edit::RestoreAsset { asset } => Some(asset),
+                _ => None,
+            }
+        })
+    }
+
     pub fn undo(&self, project: &mut Project) -> Result<()> {
         self.undo_logged(project).map(drop)
     }

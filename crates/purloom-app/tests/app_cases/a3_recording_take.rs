@@ -622,3 +622,326 @@ fn cancelling_a_take_removes_its_recording_file() {
     assert_eq!(rig.finished(), Err(RecordingError::Cancelled));
     assert_eq!(rig.files(), before);
 }
+
+mod save_as_media {
+    use super::{Command, Request, Rig, Services, Studio, TempDir};
+    use crate::e2e_r2_support::encode_tone_wav;
+    use purloom_app::lifecycle::project_file;
+    use purloom_audio_io::OutputFormat;
+    use purloom_core::{hash_file, open_project, AssetStatus, Project};
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command as Process, Stdio};
+
+    fn tone(hz: f32) -> Vec<u8> {
+        encode_tone_wav(4_800, 1, 48_000, OutputFormat::Pcm16, hz, 0.3)
+    }
+
+    #[test]
+    fn save_as_waits_for_a_pending_suite_insert() {
+        let mut rig = Rig::open("save-as-suite", 48_000);
+        let new = rig.temp.join("copy");
+        let suite = rig.temp.join("synth.purloom-suite");
+        let def = purloom_engine::factory_def("purloom.basic-synth", 1)
+            .unwrap()
+            .unwrap();
+        purloom_core::save_suite(&def, &suite).unwrap();
+        let target = purloom_app::studio::SuiteInsertTarget::Track {
+            track: rig.track,
+            position: 0,
+        };
+        assert!(rig.studio.insert_suite(target, suite).message.is_none());
+        assert_eq!(rig.studio.jobs().suite_files, 1);
+        assert!(rig.studio.save_as(new.clone()).is_err());
+        assert!(!new.exists());
+        rig.until("suite inserted", |s| s.jobs().suite_files == 0);
+        rig.studio.save_as(new.clone()).unwrap();
+        let reopened = open_project(&project_file(&new)).unwrap();
+        assert_eq!(reopened.project.tracks()[0].devices.len(), 1);
+    }
+
+    #[test]
+    fn save_as_includes_an_import_held_until_a_control_drag_ends() {
+        use purloom_app::legacy_domain::views::{ArrangementAction, ControlPhase};
+
+        let mut rig = Rig::open("save-as-held", 48_000);
+        let new = rig.temp.join("copy");
+        let input = rig.temp.join("input.wav");
+        fs::write(&input, tone(330.0)).unwrap();
+        rig.studio.apply(
+            ArrangementAction::SetGain {
+                track: 0,
+                gain: 0.8,
+                phase: ControlPhase::Begin,
+            },
+            crate::studio_exec_support::ctx(),
+        );
+        assert!(rig.studio.editor().busy());
+        rig.studio.request(Request::Import { files: vec![input] });
+        rig.studio.request(Request::Save);
+        assert!(rig.studio.jobs().saving);
+        rig.until("save queued behind import", |s| !s.jobs().saving);
+        assert_eq!(rig.studio.jobs().importing, 1);
+        assert!(rig.studio.project().assets().is_empty());
+        rig.studio.finish_held_control();
+        assert!(!rig.studio.editor().busy());
+        rig.studio.save_as(new.clone()).unwrap();
+        let reopened = open_project(&project_file(&new)).unwrap();
+        assert_eq!(reopened.project.assets().len(), 1);
+        assert_eq!(reopened.project.tracks().len(), 2);
+        assert_eq!(
+            reopened.asset_statuses.values().next(),
+            Some(&AssetStatus::Ok)
+        );
+        assert_eq!(rig.studio.project(), &reopened.project);
+        assert!(!rig.studio.is_dirty());
+    }
+
+    #[test]
+    fn redo_recording_and_import_after_moving_the_old_folder() {
+        let mut rig = Rig::open("save-as-redo", 48_000);
+        rig.begin_take().unwrap();
+        rig.deliver_blocks(2);
+        rig.align();
+        rig.deliver_seconds_polling(1);
+        rig.end_take();
+        rig.finished().unwrap();
+        let input = rig.temp.join("import.wav");
+        fs::write(&input, tone(440.0)).unwrap();
+        rig.studio.request(Request::Import {
+            files: vec![input.clone()],
+        });
+        rig.until("import finished", |s| s.jobs().importing == 0);
+        fs::remove_file(input).unwrap();
+        let before = rig.studio.project().snapshot();
+        assert_eq!(before.assets().len(), 2);
+        let old = rig.temp.join("song");
+        let new = rig.temp.join("copy");
+        let media: Vec<_> = before
+            .assets()
+            .values()
+            .map(|a| (&a.rel_path, fs::read(old.join(&a.rel_path)).unwrap()))
+            .collect();
+        fs::write(old.join("media/unused.wav"), b"unreferenced").unwrap();
+        assert!(rig.studio.undo().changed);
+        assert!(rig.studio.undo().changed);
+        assert!(rig.studio.project().assets().is_empty());
+        rig.studio.save_as(new.clone()).unwrap();
+        assert!(!new.join("media/unused.wav").exists());
+        fs::rename(&old, rig.temp.join("moved")).unwrap();
+        assert!(rig.studio.redo().changed);
+        assert!(rig.studio.redo().changed);
+        assert_eq!(rig.studio.project(), &before);
+        rig.studio.request(Request::Save);
+        rig.until("saved redo", |s| !s.jobs().saving);
+        let reopened = open_project(&project_file(&new)).unwrap();
+        assert_eq!(reopened.project, before);
+        for (name, bytes) in media {
+            assert!(fs::read(new.join(name)).unwrap() == bytes, "changed {name}");
+        }
+        assert!(reopened
+            .asset_statuses
+            .values()
+            .all(|s| *s == AssetStatus::Ok));
+    }
+
+    fn source(folder: &Path, hz: f32) {
+        write_project(
+            folder,
+            &[("media/one.wav", hz), ("media/two.wav", hz * 2.0)],
+        );
+    }
+
+    fn write_project(folder: &Path, files: &[(&str, f32)]) {
+        let mut project = Project::new();
+        for &(name, frequency) in files {
+            let path = folder.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, tone(frequency)).unwrap();
+            project
+                .add_asset(name, hash_file(&path).unwrap(), 1, 48_000, 4_800)
+                .unwrap();
+        }
+        fs::write(project_file(folder), purloom_core::save_to_string(&project)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepts_the_longest_portable_wave_name() {
+        let temp = TempDir::new("save-as-long-name");
+        let old = temp.join("source");
+        let new = temp.join("copy");
+        let name = format!(
+            "media/takes/{}.wav",
+            "a".repeat(purloom_core::MAX_COMPONENT_BYTES - 4)
+        );
+        write_project(&old, &[(&name, 220.0)]);
+        let mut studio = Studio::open_folder(&old, Services::headless()).unwrap();
+        studio.save_as(new.clone()).unwrap();
+        assert!(fs::read(new.join(name)).unwrap() == tone(220.0));
+    }
+
+    #[test]
+    fn refuses_media_in_paths_reserved_for_saves_and_recovery() {
+        for name in [
+            ".purloom-recovery/one.wav",
+            "project.purloom.bak",
+            "project.purloom.bak.1",
+            "project.purloom.bak.2",
+            "project.purloom.lock",
+        ] {
+            let temp = TempDir::new("save-as-reserved");
+            let old = temp.join("source");
+            let new = temp.join("copy");
+            write_project(&old, &[(name, 440.0)]);
+            let mut studio = Studio::open_folder(&old, Services::headless()).unwrap();
+            let result = studio.save_as(new.clone());
+            assert!(old.join(name).is_file());
+            assert!(result.is_err(), "accepted {name}");
+            assert_eq!(studio.folder(), Some(old.as_path()));
+            assert!(!new.exists());
+        }
+    }
+
+    #[test]
+    fn undo_remove_keeps_media_alongside_the_current_project() {
+        let temp = TempDir::new("save-as-undo");
+        let old = temp.join("source");
+        let new = temp.join("copy");
+        source(&old, 220.0);
+        let mut studio = Studio::open_folder(&old, Services::headless()).unwrap();
+        let id = *studio.project().assets().keys().next().unwrap();
+        assert!(studio.commit(Command::RemoveAsset { id }).changed);
+        studio.save_as(new.clone()).unwrap();
+        fs::rename(&old, temp.join("moved")).unwrap();
+        assert!(studio.undo().changed);
+        assert_eq!(studio.project().assets().len(), 2);
+        for asset in studio.project().assets().values() {
+            assert_eq!(
+                hash_file(&new.join(&asset.rel_path)).unwrap(),
+                asset.content_hash
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_copy_preserves_the_session_and_the_empty_target_for_retry() {
+        let temp = TempDir::new("save-as-retry");
+        let old = temp.join("source");
+        let new = temp.join("copy");
+        source(&old, 220.0);
+        let mut studio = Studio::open_folder(&old, Services::headless()).unwrap();
+        assert!(
+            studio
+                .commit(Command::AddTrack { name: "Pad".into() })
+                .changed
+        );
+        fs::create_dir(&new).unwrap();
+        let missing = old.join("media/two.wav");
+        let bytes = fs::read(&missing).unwrap();
+        for replacement in [None, Some(b"changed")] {
+            match replacement {
+                None => fs::remove_file(&missing).unwrap(),
+                Some(bytes) => fs::write(&missing, bytes).unwrap(),
+            }
+            assert!(studio.save_as(new.clone()).is_err());
+            assert!(studio.is_dirty());
+            assert_eq!(studio.folder(), Some(old.as_path()));
+            assert!(fs::read_dir(&new).unwrap().next().is_none());
+        }
+        fs::write(&missing, bytes).unwrap();
+        studio.save_as(new.clone()).unwrap();
+        assert_eq!(studio.folder(), Some(new.as_path()));
+        assert!(!studio.is_dirty());
+    }
+
+    #[test]
+    fn an_existing_media_file_is_never_replaced() {
+        let temp = TempDir::new("save-as-occupied");
+        let old = temp.join("source");
+        let new = temp.join("copy");
+        source(&old, 220.0);
+        fs::create_dir_all(new.join("media")).unwrap();
+        fs::write(new.join("media/two.wav"), b"keep").unwrap();
+        let mut studio = Studio::open_folder(&old, Services::headless()).unwrap();
+        let result = studio.save_as(new.clone());
+        assert!(fs::read(new.join("media/two.wav")).unwrap() == b"keep");
+        assert!(result.is_err());
+        assert!(!new.join("media/one.wav").exists());
+        assert!(!project_file(&new).exists());
+    }
+
+    #[test]
+    fn two_processes_publish_one_complete_project() {
+        const CHILD: &str = "PURLOOM_TEST_SAVE_AS_SOURCE";
+        if let Some(folder) = std::env::var_os(CHILD) {
+            let old = PathBuf::from(folder);
+            let new = old.parent().unwrap().join("copy");
+            let mut studio = Studio::open_folder(&old, Services::headless()).unwrap();
+            std::io::stderr().write_all(b"ready").unwrap();
+            std::io::stdin().read_exact(&mut [0]).unwrap();
+            let saved = studio.save_as(new.clone()).is_ok();
+            assert_eq!(
+                studio.folder(),
+                Some(if saved { new.as_path() } else { old.as_path() })
+            );
+            fs::write(old.join("outcome"), if saved { "saved" } else { "refused" }).unwrap();
+            return;
+        }
+        let temp = TempDir::new("save-as-race");
+        let new = temp.join("copy");
+        fs::create_dir(&new).unwrap();
+        let contenders = [temp.join("a"), temp.join("b")];
+        source(&contenders[0], 220.0);
+        source(&contenders[1], 330.0);
+        let mut children = contenders.each_ref().map(|old| {
+            Process::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "a3_recording_take::save_as_media::two_processes_publish_one_complete_project",
+                ])
+                .env(CHILD, old)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        });
+        for child in &mut children {
+            let mut ready = [0; 5];
+            child
+                .stderr
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut ready)
+                .unwrap();
+            assert_eq!(&ready, b"ready");
+        }
+        for child in &mut children {
+            child.stdin.take().unwrap().write_all(&[1]).unwrap();
+        }
+        for child in children {
+            let result = child.wait_with_output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+        }
+        let winners: Vec<_> = contenders
+            .iter()
+            .filter(|old| fs::read_to_string(old.join("outcome")).unwrap() == "saved")
+            .collect();
+        assert_eq!(winners.len(), 1);
+        let reopened = open_project(&project_file(&new)).unwrap();
+        assert_eq!(
+            reopened.project,
+            open_project(&project_file(winners[0])).unwrap().project
+        );
+        assert!(reopened
+            .asset_statuses
+            .values()
+            .all(|s| *s == AssetStatus::Ok));
+    }
+}
