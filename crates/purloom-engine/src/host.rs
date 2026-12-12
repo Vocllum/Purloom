@@ -261,8 +261,15 @@ impl Pump {
         }
         let started = self.clock.now_ns();
         self.collect_midi(started, frames);
-        let rendered = self.guarded(out);
+        let result = self.guarded(out);
         let ended = self.clock.now_ns();
+        let rendered = match result {
+            Ok(block) => block,
+            Err(cause) => {
+                self.fault(cause, ended);
+                None
+            }
+        };
         let end_ns = started.saturating_add(delay_ns).saturating_add(
             (frames as u64).saturating_mul(1_000_000_000) / u64::from(self.sample_rate),
         );
@@ -284,35 +291,33 @@ impl Pump {
         }
     }
 
-    fn guarded<T: DeviceSample>(&mut self, out: &mut [T]) -> Option<Rendered> {
-        if !self.faulted && T::FORMAT != self.format {
-            self.fault(FaultCause::Format);
-        }
+    fn guarded<T: DeviceSample>(&mut self, out: &mut [T]) -> Result<Option<Rendered>, FaultCause> {
         if self.faulted {
             out.fill(T::SILENCE);
-            return None;
+            return Ok(None);
+        }
+        if T::FORMAT != self.format {
+            out.fill(T::SILENCE);
+            return Err(FaultCause::Format);
         }
         let slot = self.telemetry.panic_slot();
         match catch_unwind(AssertUnwindSafe(|| {
             let _scope = panic_hook::enter(slot);
             self.process_all(out)
         })) {
-            Ok(rendered) => Some(rendered),
+            Ok(rendered) => Ok(Some(rendered)),
             Err(payload) => {
                 // Real-time: the payload is leaked so that none of its destructors runs on the audio thread.
                 std::mem::forget(payload);
-                self.fault(FaultCause::Panic);
                 out.fill(T::SILENCE);
-                None
+                Err(FaultCause::Panic)
             }
         }
     }
 
-    fn fault(&mut self, cause: FaultCause) {
+    fn fault(&mut self, cause: FaultCause, ended: u64) {
         self.faulted = true;
-        self.telemetry
-            .fault_time_ns
-            .store(self.clock.now_ns(), Ordering::Relaxed);
+        self.telemetry.fault_time_ns.store(ended, Ordering::Relaxed);
         self.telemetry
             .fault_cause
             .store(cause.code(), Ordering::Relaxed);

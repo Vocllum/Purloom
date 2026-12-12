@@ -268,6 +268,7 @@ fn faulted_callbacks_are_still_timed_and_read_the_clock_twice() {
         pump.render(&mut [0.5_f32; 20]);
     }
     assert_eq!(clock.reads(), 6);
+    assert_eq!(telemetry.fault_time_ns(), Some(5));
     assert_eq!(telemetry.callbacks(), 3);
     assert_eq!(telemetry.max_callback_ns(), 100);
     assert_eq!(telemetry.state(), HostState::Faulted);
