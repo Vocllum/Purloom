@@ -4,8 +4,10 @@ use std::path::PathBuf;
 use crate::clap::ClapHostBackend;
 use crate::ipc::WorkerPluginSpec;
 use crate::types::{
-    PluginDescriptor, PluginError, PluginFormat, PluginHostBackend, PluginInstance,
+    sort_descriptors, PluginDescriptor, PluginError, PluginFormat, PluginHostBackend,
+    PluginInstance,
 };
+use crate::vst3::Vst3HostBackend;
 
 use super::{PluginWorkerSupervisor, SupervisorConfig, WorkerBridgeInstance};
 
@@ -54,10 +56,10 @@ impl WorkerSupervisorBackend {
                 path: desc.path.clone(),
                 stable_id: desc.stable_id.clone(),
             }),
-            PluginFormat::Vst3 => Err(PluginError::InvalidFormat(format!(
-                "WorkerSupervisorBackend requires an explicit spec or Clap format for {}",
-                desc.stable_id
-            ))),
+            PluginFormat::Vst3 => Ok(WorkerPluginSpec::Vst3 {
+                path: desc.path.clone(),
+                stable_id: desc.stable_id.clone(),
+            }),
         }
     }
 }
@@ -70,7 +72,10 @@ impl Default for WorkerSupervisorBackend {
 
 impl PluginHostBackend for WorkerSupervisorBackend {
     fn scan(&mut self, paths: &[PathBuf]) -> Vec<PluginDescriptor> {
-        ClapHostBackend::new().scan(paths)
+        let mut out = ClapHostBackend::new().scan(paths);
+        out.extend(Vst3HostBackend::new().scan(paths));
+        sort_descriptors(&mut out);
+        out
     }
 
     fn instantiate(

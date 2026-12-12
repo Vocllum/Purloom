@@ -8,7 +8,10 @@ use purloom_plugin_host::ipc::{
     read_command, write_response, IpcError, ParamChange, WorkerCommand, WorkerFaultCode,
     WorkerPluginSpec, WorkerResponse, IPC_MAGIC, IPC_VERSION,
 };
-use purloom_plugin_host::types::{Event, EventKind, PluginInstance, WorkerGeneration};
+use purloom_plugin_host::types::{
+    sort_events_in_place, Event, EventKind, PluginInstance, WorkerGeneration,
+};
+use purloom_plugin_host::vst3::{Vst3Library, Vst3PluginInstance};
 
 enum ActivePlugin {
     Gain {
@@ -31,6 +34,14 @@ enum ActivePlugin {
     },
     Clap {
         instance: ClapPluginInstance,
+        in_l: Vec<f32>,
+        in_r: Vec<f32>,
+        out_l: Vec<f32>,
+        out_r: Vec<f32>,
+        events: Vec<Event>,
+    },
+    Vst3 {
+        instance: Box<Vst3PluginInstance>,
         in_l: Vec<f32>,
         in_r: Vec<f32>,
         out_l: Vec<f32>,
@@ -62,7 +73,49 @@ impl ActivePlugin {
             WorkerPluginSpec::Clap { path, stable_id } => {
                 Self::load_clap(&path, &stable_id, sample_rate, max_block_size)
             }
+            WorkerPluginSpec::Vst3 { path, stable_id } => {
+                Self::load_vst3(&path, &stable_id, sample_rate, max_block_size)
+            }
         }
+    }
+
+    fn load_vst3(
+        path: &Path,
+        stable_id: &str,
+        sample_rate: u32,
+        max_block_size: u32,
+    ) -> Result<Self, String> {
+        let library = Arc::new(Vst3Library::load(path).map_err(|e| e.to_string())?);
+        let descriptors = library.descriptors(path).map_err(|e| e.to_string())?;
+        let desc = if stable_id.is_empty() {
+            descriptors.first()
+        } else {
+            descriptors
+                .iter()
+                .find(|d| d.stable_id == stable_id || d.name == stable_id)
+        }
+        .ok_or_else(|| {
+            format!(
+                "no VST3 descriptor matching '{stable_id}' in {}",
+                path.display()
+            )
+        })?;
+        let instance = Vst3PluginInstance::instantiate_from_library(
+            library,
+            desc,
+            sample_rate,
+            max_block_size,
+        )
+        .map_err(|e| e.to_string())?;
+        let cap = max_block_size as usize;
+        Ok(Self::Vst3 {
+            instance: Box::new(instance),
+            in_l: vec![0.0; cap],
+            in_r: vec![0.0; cap],
+            out_l: vec![0.0; cap],
+            out_r: vec![0.0; cap],
+            events: Vec::with_capacity(64),
+        })
     }
 
     fn load_clap(
@@ -106,6 +159,7 @@ impl ActivePlugin {
         match self {
             Self::DelayLatency { delay_frames, .. } => *delay_frames,
             Self::Clap { instance, .. } => instance.latency_frames(),
+            Self::Vst3 { instance, .. } => instance.latency_frames(),
             Self::Gain { .. }
             | Self::CrashOnBlock { .. }
             | Self::HangMs { .. }
@@ -119,6 +173,7 @@ impl ActivePlugin {
         num_frames: usize,
         stereo_in: &[f32],
         param_changes: &[ParamChange],
+        midi_events: &[Event],
         stereo_out: &mut Vec<f32>,
     ) -> Result<(), String> {
         stereo_out.clear();
@@ -213,6 +268,7 @@ impl ActivePlugin {
                     in_r[frame] = stereo_in[frame * 2 + 1];
                 }
                 events.clear();
+                events.extend_from_slice(midi_events);
                 for change in param_changes {
                     events.push(Event {
                         sample_offset: change.sample_offset,
@@ -228,6 +284,55 @@ impl ActivePlugin {
                         },
                     });
                 }
+                sort_events_in_place(events);
+                let audio_in: [&[f32]; 2] = [&in_l[..num_frames], &in_r[..num_frames]];
+                let mut audio_out: [&mut [f32]; 2] =
+                    [&mut out_l[..num_frames], &mut out_r[..num_frames]];
+                instance
+                    .process(&audio_in, &mut audio_out, events, &[])
+                    .map_err(|e| e.to_string())?;
+                for frame in 0..num_frames {
+                    stereo_out[frame * 2] = out_l[frame];
+                    stereo_out[frame * 2 + 1] = out_r[frame];
+                }
+                Ok(())
+            }
+            Self::Vst3 {
+                instance,
+                in_l,
+                in_r,
+                out_l,
+                out_r,
+                events,
+            } => {
+                if in_l.len() < num_frames {
+                    return Err(format!(
+                        "block size {num_frames} exceeds activated max_block_size {}",
+                        in_l.len()
+                    ));
+                }
+                for frame in 0..num_frames {
+                    in_l[frame] = stereo_in[frame * 2];
+                    in_r[frame] = stereo_in[frame * 2 + 1];
+                }
+                events.clear();
+                events.extend_from_slice(midi_events);
+                for change in param_changes {
+                    events.push(Event {
+                        sample_offset: change.sample_offset,
+                        flags: 0,
+                        kind: EventKind::ParamValue {
+                            param_id: change.param_id,
+                            cookie: 0,
+                            note_id: -1,
+                            port_index: -1,
+                            channel: -1,
+                            key: -1,
+                            value: change.value,
+                        },
+                    });
+                }
+                sort_events_in_place(events);
                 let audio_in: [&[f32]; 2] = [&in_l[..num_frames], &in_r[..num_frames]];
                 let mut audio_out: [&mut [f32]; 2] =
                     [&mut out_l[..num_frames], &mut out_r[..num_frames]];
@@ -251,6 +356,7 @@ impl ActivePlugin {
             Self::HangMs { hang_ms } => Ok(hang_ms.to_le_bytes().to_vec()),
             Self::EmitNanOnBlock { nan_block } => Ok(nan_block.to_le_bytes().to_vec()),
             Self::Clap { instance, .. } => instance.save_opaque_state().map_err(|e| e.to_string()),
+            Self::Vst3 { instance, .. } => instance.save_opaque_state().map_err(|e| e.to_string()),
         }
     }
 
@@ -307,6 +413,9 @@ impl ActivePlugin {
                 Ok(())
             }
             Self::Clap { instance, .. } => {
+                instance.load_opaque_state(bytes).map_err(|e| e.to_string())
+            }
+            Self::Vst3 { instance, .. } => {
                 instance.load_opaque_state(bytes).map_err(|e| e.to_string())
             }
         }
@@ -392,6 +501,7 @@ fn run_worker() -> Result<(), IpcError> {
                 num_frames,
                 stereo_f32_samples,
                 param_changes,
+                midi_events,
             } => {
                 if generation != active_gen {
                     WorkerResponse::Fault {
@@ -419,6 +529,7 @@ fn run_worker() -> Result<(), IpcError> {
                         num_frames as usize,
                         &stereo_f32_samples,
                         &param_changes,
+                        &midi_events,
                         &mut audio_out,
                     ) {
                         Ok(()) => WorkerResponse::Processed {
@@ -519,7 +630,8 @@ fn suppress_crash_dialogs() {
 
 fn try_run_probe_cli() -> Option<i32> {
     let mut args = std::env::args_os().skip(1);
-    let mut probe_path: Option<std::path::PathBuf> = None;
+    let mut probe_clap_path: Option<std::path::PathBuf> = None;
+    let mut probe_vst3_path: Option<std::path::PathBuf> = None;
     let mut simulate_crash = false;
     let mut simulate_hang_ms: Option<u64> = None;
 
@@ -528,7 +640,12 @@ fn try_run_probe_cli() -> Option<i32> {
             let Some(path) = args.next() else {
                 return Some(2);
             };
-            probe_path = Some(std::path::PathBuf::from(path));
+            probe_clap_path = Some(std::path::PathBuf::from(path));
+        } else if arg == "--probe-vst3" {
+            let Some(path) = args.next() else {
+                return Some(2);
+            };
+            probe_vst3_path = Some(std::path::PathBuf::from(path));
         } else if arg == "--probe-simulate-crash" {
             simulate_crash = true;
         } else if arg == "--probe-simulate-hang-ms" {
@@ -542,7 +659,13 @@ fn try_run_probe_cli() -> Option<i32> {
         }
     }
 
-    let path = probe_path?;
+    let (is_vst3, path) = if let Some(p) = probe_vst3_path {
+        (true, p)
+    } else if let Some(p) = probe_clap_path {
+        (false, p)
+    } else {
+        return None;
+    };
     if simulate_crash {
         std::process::abort();
     }
@@ -550,7 +673,11 @@ fn try_run_probe_cli() -> Option<i32> {
         std::thread::sleep(Duration::from_millis(ms));
     }
 
-    let outcome = purloom_plugin_host::scanner::run_in_worker_clap_probe(&path);
+    let outcome = if is_vst3 {
+        purloom_plugin_host::scanner::run_in_worker_vst3_probe(&path)
+    } else {
+        purloom_plugin_host::scanner::run_in_worker_clap_probe(&path)
+    };
     let frame = purloom_plugin_host::scanner::encode_probe_wire_output(&outcome);
     let mut stdout = io::stdout().lock();
     if io::Write::write_all(&mut stdout, &frame).is_err() || io::Write::flush(&mut stdout).is_err()

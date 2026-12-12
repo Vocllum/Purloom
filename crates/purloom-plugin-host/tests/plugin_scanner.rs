@@ -415,7 +415,7 @@ fn default_clap_search_paths_and_honest_vst3_unimplemented_status() {
             .is_some_and(|n| n.eq_ignore_ascii_case("clap") || n.eq_ignore_ascii_case(".clap"))
     }));
 
-    // Verify honest VST3 boundary: CLAP is supported out-of-process; VST3 is UnimplementedStub.
+    // Verify dual-format support: both CLAP and VST3 are supported out-of-process.
     let clap_status = plugin_format_status(PluginFormat::Clap);
     assert!(clap_status.is_supported());
     assert!(!clap_status.is_unimplemented_stub());
@@ -428,14 +428,17 @@ fn default_clap_search_paths_and_honest_vst3_unimplemented_status() {
     ));
 
     let vst3_status = plugin_format_status(PluginFormat::Vst3);
-    assert!(!vst3_status.is_supported());
-    assert!(vst3_status.is_unimplemented_stub());
+    assert!(vst3_status.is_supported());
+    assert!(!vst3_status.is_unimplemented_stub());
     assert!(matches!(
         vst3_status,
-        PluginFormatStatus::UnimplementedStub { .. }
+        PluginFormatStatus::Supported {
+            out_of_process: true,
+            ..
+        }
     ));
 
-    // Also verify ScanReport surfaces the honest VST3 status alongside scan results.
+    // Also verify ScanReport surfaces both CLAP and VST3 statuses alongside scan results.
     let dir = TempTestDir::new("format-status");
     let config = ScannerConfig::only_paths(vec![dir.path().to_path_buf()]);
     let mut scanner =

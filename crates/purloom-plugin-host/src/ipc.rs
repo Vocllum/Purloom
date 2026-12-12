@@ -2,10 +2,10 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-use crate::types::WorkerGeneration;
+use crate::types::{Event, EventKind, WorkerGeneration};
 
 pub const IPC_MAGIC: [u8; 4] = *b"PLWK";
-pub const IPC_VERSION: u16 = 1;
+pub const IPC_VERSION: u16 = 2;
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 const CMD_HANDSHAKE: u8 = 1;
@@ -22,6 +22,15 @@ const SPEC_CRASH_ON_BLOCK: u8 = 3;
 const SPEC_HANG_MS: u8 = 4;
 const SPEC_EMIT_NAN_ON_BLOCK: u8 = 5;
 const SPEC_CLAP: u8 = 6;
+const SPEC_VST3: u8 = 7;
+
+const EV_NOTE_ON: u8 = 1;
+const EV_NOTE_OFF: u8 = 2;
+const EV_NOTE_CHOKE: u8 = 3;
+const EV_MIDI: u8 = 4;
+const EV_ALL_NOTES_OFF: u8 = 5;
+const EV_ALL_SOUND_OFF: u8 = 6;
+const EV_PARAM_VALUE: u8 = 7;
 
 const RESP_READY: u8 = 1;
 const RESP_PROCESSED: u8 = 2;
@@ -109,6 +118,7 @@ pub enum WorkerPluginSpec {
     HangMs(u64),
     EmitNanOnBlock(u64),
     Clap { path: PathBuf, stable_id: String },
+    Vst3 { path: PathBuf, stable_id: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -128,6 +138,7 @@ pub enum WorkerCommand {
         num_frames: u32,
         stereo_f32_samples: Vec<f32>,
         param_changes: Vec<ParamChange>,
+        midi_events: Vec<Event>,
     },
     QueryLatency,
     SaveState,
@@ -300,6 +311,12 @@ pub fn encode_command(cmd: &WorkerCommand, out: &mut Vec<u8>) {
                     push_bytes(out, path_str.as_bytes());
                     push_bytes(out, stable_id.as_bytes());
                 }
+                WorkerPluginSpec::Vst3 { path, stable_id } => {
+                    out.push(SPEC_VST3);
+                    let path_str = path.to_string_lossy();
+                    push_bytes(out, path_str.as_bytes());
+                    push_bytes(out, stable_id.as_bytes());
+                }
             }
         }
         WorkerCommand::ProcessBlock {
@@ -308,13 +325,20 @@ pub fn encode_command(cmd: &WorkerCommand, out: &mut Vec<u8>) {
             num_frames,
             stereo_f32_samples,
             param_changes,
+            midi_events,
         } => {
             out.push(CMD_PROCESS_BLOCK);
             out.extend_from_slice(&generation.0.to_le_bytes());
             out.extend_from_slice(&block_index.to_le_bytes());
             out.extend_from_slice(&num_frames.to_le_bytes());
             out.extend_from_slice(&(stereo_f32_samples.len() as u32).to_le_bytes());
-            out.reserve(stereo_f32_samples.len() * 4 + 4 + param_changes.len() * 16);
+            out.reserve(
+                stereo_f32_samples.len() * 4
+                    + 4
+                    + param_changes.len() * 16
+                    + 4
+                    + midi_events.len() * 25,
+            );
             for &sample in stereo_f32_samples {
                 out.extend_from_slice(&sample.to_le_bytes());
             }
@@ -323,6 +347,10 @@ pub fn encode_command(cmd: &WorkerCommand, out: &mut Vec<u8>) {
                 out.extend_from_slice(&change.sample_offset.to_le_bytes());
                 out.extend_from_slice(&change.param_id.to_le_bytes());
                 out.extend_from_slice(&change.value.to_le_bytes());
+            }
+            out.extend_from_slice(&(midi_events.len() as u32).to_le_bytes());
+            for ev in midi_events {
+                encode_event(out, ev);
             }
         }
         WorkerCommand::QueryLatency => {
@@ -381,6 +409,14 @@ pub fn decode_command(payload: &[u8]) -> Result<WorkerCommand, IpcError> {
                         stable_id,
                     }
                 }
+                SPEC_VST3 => {
+                    let path_str = r.read_string()?;
+                    let stable_id = r.read_string()?;
+                    WorkerPluginSpec::Vst3 {
+                        path: PathBuf::from(path_str),
+                        stable_id,
+                    }
+                }
                 other => return Err(IpcError::UnknownTag(other)),
             };
             Ok(WorkerCommand::LoadDescriptor(spec))
@@ -406,12 +442,21 @@ pub fn decode_command(payload: &[u8]) -> Result<WorkerCommand, IpcError> {
                     value,
                 });
             }
+            let event_count = r.read_u32()? as usize;
+            if event_count.saturating_mul(9) > r.remaining() {
+                return Err(IpcError::Truncated);
+            }
+            let mut midi_events = Vec::with_capacity(event_count);
+            for _ in 0..event_count {
+                midi_events.push(decode_event(&mut r)?);
+            }
             Ok(WorkerCommand::ProcessBlock {
                 generation,
                 block_index,
                 num_frames,
                 stereo_f32_samples,
                 param_changes,
+                midi_events,
             })
         }
         CMD_QUERY_LATENCY => Ok(WorkerCommand::QueryLatency),
@@ -528,6 +573,121 @@ pub fn decode_response(payload: &[u8]) -> Result<WorkerResponse, IpcError> {
     }
 }
 
+fn encode_event(out: &mut Vec<u8>, ev: &Event) {
+    out.extend_from_slice(&ev.sample_offset.to_le_bytes());
+    out.extend_from_slice(&ev.flags.to_le_bytes());
+    match ev.kind {
+        EventKind::NoteOn {
+            channel,
+            key,
+            note_id,
+            velocity,
+        } => {
+            out.push(EV_NOTE_ON);
+            out.extend_from_slice(&channel.to_le_bytes());
+            out.extend_from_slice(&key.to_le_bytes());
+            out.extend_from_slice(&note_id.to_le_bytes());
+            out.extend_from_slice(&velocity.to_le_bytes());
+        }
+        EventKind::NoteOff {
+            channel,
+            key,
+            note_id,
+            velocity,
+        } => {
+            out.push(EV_NOTE_OFF);
+            out.extend_from_slice(&channel.to_le_bytes());
+            out.extend_from_slice(&key.to_le_bytes());
+            out.extend_from_slice(&note_id.to_le_bytes());
+            out.extend_from_slice(&velocity.to_le_bytes());
+        }
+        EventKind::NoteChoke {
+            channel,
+            key,
+            note_id,
+        } => {
+            out.push(EV_NOTE_CHOKE);
+            out.extend_from_slice(&channel.to_le_bytes());
+            out.extend_from_slice(&key.to_le_bytes());
+            out.extend_from_slice(&note_id.to_le_bytes());
+        }
+        EventKind::Midi { port_index, data } => {
+            out.push(EV_MIDI);
+            out.extend_from_slice(&port_index.to_le_bytes());
+            out.extend_from_slice(&data);
+        }
+        EventKind::AllNotesOff => {
+            out.push(EV_ALL_NOTES_OFF);
+        }
+        EventKind::AllSoundOff => {
+            out.push(EV_ALL_SOUND_OFF);
+        }
+        EventKind::ParamValue {
+            param_id,
+            note_id,
+            port_index,
+            channel,
+            key,
+            value,
+            ..
+        } => {
+            out.push(EV_PARAM_VALUE);
+            out.extend_from_slice(&param_id.to_le_bytes());
+            out.extend_from_slice(&note_id.to_le_bytes());
+            out.extend_from_slice(&port_index.to_le_bytes());
+            out.extend_from_slice(&channel.to_le_bytes());
+            out.extend_from_slice(&key.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
+fn decode_event(r: &mut Cursor<'_>) -> Result<Event, IpcError> {
+    let sample_offset = r.read_u32()?;
+    let flags = r.read_u32()?;
+    let kind_tag = r.read_u8()?;
+    let kind = match kind_tag {
+        EV_NOTE_ON => EventKind::NoteOn {
+            channel: r.read_u16()?,
+            key: r.read_u16()?,
+            note_id: r.read_i32()?,
+            velocity: r.read_f64()?,
+        },
+        EV_NOTE_OFF => EventKind::NoteOff {
+            channel: r.read_u16()?,
+            key: r.read_u16()?,
+            note_id: r.read_i32()?,
+            velocity: r.read_f64()?,
+        },
+        EV_NOTE_CHOKE => EventKind::NoteChoke {
+            channel: r.read_u16()?,
+            key: r.read_u16()?,
+            note_id: r.read_i32()?,
+        },
+        EV_MIDI => EventKind::Midi {
+            port_index: r.read_u16()?,
+            data: r.read_array::<3>()?,
+        },
+        EV_ALL_NOTES_OFF => EventKind::AllNotesOff,
+        EV_ALL_SOUND_OFF => EventKind::AllSoundOff,
+        EV_PARAM_VALUE => EventKind::ParamValue {
+            param_id: r.read_u32()?,
+            cookie: 0,
+            note_id: r.read_i32()?,
+            port_index: r.read_i16()?,
+            channel: r.read_i16()?,
+            key: r.read_i16()?,
+            value: r.read_f64()?,
+        },
+        other => return Err(IpcError::UnknownTag(other)),
+    };
+    Ok(Event {
+        sample_offset,
+        flags,
+        kind,
+    })
+}
+
 fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(bytes);
@@ -572,8 +732,16 @@ impl<'a> Cursor<'a> {
         Ok(u16::from_le_bytes(self.read_array::<2>()?))
     }
 
+    fn read_i16(&mut self) -> Result<i16, IpcError> {
+        Ok(i16::from_le_bytes(self.read_array::<2>()?))
+    }
+
     fn read_u32(&mut self) -> Result<u32, IpcError> {
         Ok(u32::from_le_bytes(self.read_array::<4>()?))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, IpcError> {
+        Ok(i32::from_le_bytes(self.read_array::<4>()?))
     }
 
     fn read_u64(&mut self) -> Result<u64, IpcError> {
@@ -623,6 +791,10 @@ mod tests {
         let cmds = [
             WorkerCommand::Handshake(WorkerHandshake::new(WorkerGeneration(7), 48_000, 256)),
             WorkerCommand::LoadDescriptor(WorkerPluginSpec::DelayLatency(128)),
+            WorkerCommand::LoadDescriptor(WorkerPluginSpec::Vst3 {
+                path: PathBuf::from("/tmp/TestSynth.vst3"),
+                stable_id: "0123456789ABCDEF0123456789ABCDEF".to_owned(),
+            }),
             WorkerCommand::ProcessBlock {
                 generation: WorkerGeneration(7),
                 block_index: 42,
@@ -633,6 +805,26 @@ mod tests {
                     param_id: 0,
                     value: 0.5,
                 }],
+                midi_events: vec![
+                    Event {
+                        sample_offset: 0,
+                        flags: 0,
+                        kind: EventKind::NoteOn {
+                            channel: 0,
+                            key: 60,
+                            note_id: 1,
+                            velocity: 0.8,
+                        },
+                    },
+                    Event {
+                        sample_offset: 1,
+                        flags: 0,
+                        kind: EventKind::Midi {
+                            port_index: 0,
+                            data: [0x80, 60, 0],
+                        },
+                    },
+                ],
             },
             WorkerCommand::QueryLatency,
             WorkerCommand::SaveState,

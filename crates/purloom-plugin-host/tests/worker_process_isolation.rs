@@ -327,6 +327,7 @@ fn worker_generation_fencing_rejects_stale_replies_and_stale_requests() {
             num_frames: 2,
             stereo_f32_samples: vec![0.1, -0.1, 0.2, -0.2],
             param_changes: Vec::new(),
+            midi_events: Vec::new(),
         },
         &mut tx_buf,
     )

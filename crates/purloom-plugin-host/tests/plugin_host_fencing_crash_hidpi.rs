@@ -501,12 +501,12 @@ fn vst3_envelope_echo_guard_and_base_plus_mod_merge() {
     assert!((merged[0].value - 0.8).abs() < 1e-12);
     assert!((merged[1].value - 1.0).abs() < 1e-12);
 
-    let mut vst3_stub = Vst3HostBackend::new();
-    assert!(vst3_stub.scan(&[]).is_empty());
-    let dummy_desc = make_mock_descriptor(9, "vst3.stub", PluginFormat::Vst3, 0);
+    let mut vst3_backend = Vst3HostBackend::new();
+    assert!(vst3_backend.scan(&[]).is_empty());
+    let dummy_desc = make_mock_descriptor(9, "vst3.missing", PluginFormat::Vst3, 0);
     assert!(matches!(
-        vst3_stub.instantiate(&dummy_desc, 48_000, 128),
-        Err(PluginError::Unsupported(_))
+        vst3_backend.instantiate(&dummy_desc, 48_000, 128),
+        Err(PluginError::LoadFailed(_))
     ));
 }
 

@@ -1,11 +1,15 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{
-    Event, EventKind, ParamModEvent, PluginDescriptor, PluginError, PluginHostBackend,
-    PluginInstance,
+use crate::types::{Event, EventKind, ParamModEvent, PluginError};
+
+pub mod abi;
+pub mod loader;
+
+pub use loader::{
+    resolve_vst3_binary_path, resolve_vst3_binary_path_for_target, Vst3HostBackend, Vst3Library,
+    Vst3PluginInstance,
 };
 
 const VST3_ENVELOPE_MAGIC: &[u8; 8] = b"PLVST3S1";
@@ -311,32 +315,4 @@ pub fn merge_vst3_param_points(
         });
     }
     out
-}
-
-#[derive(Default)]
-pub struct Vst3HostBackend;
-
-impl Vst3HostBackend {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-impl PluginHostBackend for Vst3HostBackend {
-    fn scan(&mut self, _paths: &[PathBuf]) -> Vec<PluginDescriptor> {
-        Vec::new()
-    }
-
-    fn instantiate(
-        &mut self,
-        desc: &PluginDescriptor,
-        _rate: u32,
-        _max_frames: u32,
-    ) -> Result<Box<dyn PluginInstance>, PluginError> {
-        Err(PluginError::Unsupported(format!(
-            "native VST3 COM loader is not linked for {}",
-            desc.stable_id
-        )))
-    }
 }

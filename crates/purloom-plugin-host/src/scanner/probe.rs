@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::clap::loader::ClapLibrary;
 use crate::supervisor::resolve_worker_binary;
 use crate::types::PluginDescriptor;
+use crate::vst3::loader::Vst3Library;
 
 use super::codec::decode_probe_wire_output;
 use super::{QuarantineReason, ScanError, DEFAULT_PROBE_TIMEOUT};
@@ -22,12 +23,31 @@ pub enum ProbeOutcome {
 
 pub trait PluginProbeBackend: Send {
     fn probe_clap(&mut self, path: &Path) -> Result<ProbeOutcome, ScanError>;
+
+    fn probe_vst3(&mut self, candidate: &Path) -> Result<ProbeOutcome, ScanError> {
+        self.probe_clap(candidate)
+    }
 }
 
 /// Executes inside the isolated `purloom-plugin-worker --probe-clap <path>` subprocess.
 #[must_use]
 pub fn run_in_worker_clap_probe(path: &Path) -> ProbeOutcome {
     match ClapLibrary::load(path) {
+        Ok(library) => match library.descriptors(path) {
+            Ok(descriptors) if descriptors.is_empty() => {
+                ProbeOutcome::Failed(QuarantineReason::NoDescriptorsFound)
+            }
+            Ok(descriptors) => ProbeOutcome::Verified(descriptors),
+            Err(err) => ProbeOutcome::Failed(QuarantineReason::LoadFailed(err.to_string())),
+        },
+        Err(err) => ProbeOutcome::Failed(QuarantineReason::LoadFailed(err.to_string())),
+    }
+}
+
+/// Executes inside the isolated `purloom-plugin-worker --probe-vst3 <path>` subprocess.
+#[must_use]
+pub fn run_in_worker_vst3_probe(path: &Path) -> ProbeOutcome {
+    match Vst3Library::load(path) {
         Ok(library) => match library.descriptors(path) {
             Ok(descriptors) if descriptors.is_empty() => {
                 ProbeOutcome::Failed(QuarantineReason::NoDescriptorsFound)
@@ -93,13 +113,13 @@ impl OutOfProcessWorkerProbe {
     }
 }
 
-impl PluginProbeBackend for OutOfProcessWorkerProbe {
-    fn probe_clap(&mut self, path: &Path) -> Result<ProbeOutcome, ScanError> {
+impl OutOfProcessWorkerProbe {
+    fn probe_with_flag(&mut self, flag: &str, path: &Path) -> Result<ProbeOutcome, ScanError> {
         let binary = resolve_worker_binary(self.worker_binary.as_deref())
             .map_err(|err| ScanError::WorkerResolution(err.to_string()))?;
 
         let mut cmd = Command::new(&binary);
-        cmd.arg("--probe-clap")
+        cmd.arg(flag)
             .arg(path)
             .args(&self.extra_args)
             .stdin(Stdio::null())
@@ -201,6 +221,16 @@ impl PluginProbeBackend for OutOfProcessWorkerProbe {
                 err.to_string(),
             ))),
         }
+    }
+}
+
+impl PluginProbeBackend for OutOfProcessWorkerProbe {
+    fn probe_clap(&mut self, path: &Path) -> Result<ProbeOutcome, ScanError> {
+        self.probe_with_flag("--probe-clap", path)
+    }
+
+    fn probe_vst3(&mut self, candidate: &Path) -> Result<ProbeOutcome, ScanError> {
+        self.probe_with_flag("--probe-vst3", candidate)
     }
 }
 
