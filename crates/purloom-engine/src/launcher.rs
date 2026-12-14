@@ -158,7 +158,36 @@ pub(crate) struct LaunchGrid {
     pub(crate) meter: MeterMap,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct GridBeat {
+    pub(crate) frame: i64,
+    pub(crate) accent: bool,
+}
+
 impl LaunchGrid {
+    pub(crate) fn beat_at_or_after(&self, position: i64) -> GridBeat {
+        let tick = self.rate.ceil_tick_at(position).max(Tick::ZERO);
+        let entries = self.meter.entries();
+        let index = entries.partition_point(|(start, _)| *start <= tick);
+        let (anchor, meter) = entries[index - 1];
+        let wait = (anchor.0 - tick.0).rem_euclid(meter.beat().0);
+        let boundary = Tick(tick.0.saturating_add(wait));
+        let frame = self.rate.frame_at(boundary);
+        if let Some(&(change, _)) = entries.get(index) {
+            let restart = self.rate.frame_at(change);
+            if restart <= frame {
+                return GridBeat {
+                    frame: restart,
+                    accent: true,
+                };
+            }
+        }
+        GridBeat {
+            frame,
+            accent: (boundary.0 - anchor.0) % meter.bar().0 == 0,
+        }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn next_bar(&self, position: i64) -> i64 {
         self.next_boundary(position, LaunchTiming::NextBar)
@@ -968,6 +997,8 @@ impl Launcher {
 mod tests {
     use super::*;
     use purloom_core::{Tempo, TempoMap};
+
+    mod monitor_click;
 
     fn silent_slot(id: u64, scene: u32, length: i64) -> CompiledSlot {
         CompiledSlot {
