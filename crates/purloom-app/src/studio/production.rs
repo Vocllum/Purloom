@@ -294,11 +294,28 @@ impl Studio {
         descriptor: PluginDescriptor,
         generation: WorkerGeneration,
     ) -> Result<(WorkerFence, Vec<(u64, RestoreDisposition)>), PluginError> {
+        // Only an explicit insert or recovery accepts a new preset or worker override.
+        let insert = crate::export::ExportInsert {
+            config: self.plugin_backend.config().clone(),
+            spec: self.plugin_backend.resolve_spec(&descriptor)?,
+            state: self.plugin_states.get(&slot_id).cloned(),
+        };
+        self.activate_external_plugin(slot_id, track, descriptor, generation, insert)
+    }
+
+    fn activate_external_plugin(
+        &mut self,
+        slot_id: u64,
+        track: TrackId,
+        descriptor: PluginDescriptor,
+        generation: WorkerGeneration,
+        insert: crate::export::ExportInsert,
+    ) -> Result<(WorkerFence, Vec<(u64, RestoreDisposition)>), PluginError> {
         let rate = self
             .audio()
             .and_then(|status| status.rate)
             .unwrap_or(48_000);
-        let saved = self.plugin_states.get(&slot_id);
+        let saved = insert.state.as_ref();
         if let Some(state) = saved {
             if state.plugin_id != descriptor.stable_id || state.format != descriptor.format {
                 return Err(PluginError::StateLoadFailed(
@@ -307,16 +324,13 @@ impl Studio {
             }
             state.verified_bytes()?;
         }
-        let insert = crate::export::ExportInsert {
-            config: self.plugin_backend.config().clone(),
-            spec: self.plugin_backend.resolve_spec(&descriptor)?,
-            state: saved.cloned(),
-        };
+        let mut backend = WorkerSupervisorBackend::new(insert.config.clone())
+            .with_spec_override(descriptor.stable_id.clone(), insert.spec.clone());
         let mut slot = HostedPluginSlot::instantiate(
             slot_id,
             track.0,
             self.revision.max(1),
-            &mut self.plugin_backend,
+            &mut backend,
             descriptor,
             rate,
             1024,
@@ -339,18 +353,25 @@ impl Studio {
     }
 
     pub(super) fn restore_output_plugins(&mut self) {
-        let ids: Vec<_> = self.plugin_records.keys().copied().collect();
-        for id in ids {
-            let offline = self
-                .plugin_records
-                .get_mut(&id)
-                .and_then(|r| r.offline_slot.take().map(|slot| (slot, r.insert.clone())));
-            let restored = match offline {
-                Some((slot, insert)) => self.bind_external_plugin(*slot, insert),
-                None => self.recover_external_plugin(id).map(|(fence, _)| fence),
+        // Reconnect what was actually audible, not any pending settings. A custom
+        // slot without a live instance or a recipe cannot safely be reconstructed.
+        for (id, record) in std::mem::take(&mut self.plugin_records) {
+            let restored = match (record.offline_slot, record.insert) {
+                (Some(slot), insert) => self.bind_external_plugin(*slot, insert),
+                (None, Some(insert)) => self
+                    .activate_external_plugin(
+                        id,
+                        record.track_id,
+                        record.descriptor,
+                        record.monitor.generation().next(),
+                        insert,
+                    )
+                    .map(|(fence, _)| fence),
+                (None, None) => Err(PluginError::Unsupported(
+                    "该自定义插件未提供已应用的加载配置".to_owned(),
+                )),
             };
             if let Err(error) = restored {
-                self.plugin_records.remove(&id);
                 self.plugin_states.remove(&id);
                 self.warn(format!(
                     "音频输出已重建，但无法恢复外部插件槽 {id}。{error}"

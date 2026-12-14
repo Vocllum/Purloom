@@ -397,3 +397,160 @@ fn delivery_compensates_insert_latency_through_the_last_frame_of_a_range_and_ful
         );
     }
 }
+
+#[test]
+fn delivery_output_rebuild_keeps_the_audible_preset_until_explicit_recovery() {
+    use crate::e2e_r2_support::{HeadlessStudio, MS};
+    use purloom_app::studio::Request;
+    use purloom_app::{PlaybackPort, PlaybackState};
+    use purloom_audio_io::{encode_wav, import_wav_into, Dither, OutputFormat};
+    use purloom_core::{Command, TrackId};
+    use purloom_engine::{
+        make_mock_descriptor, ExportRate, PluginFormat, PluginOpaqueState, SupervisorConfig,
+        WorkerPluginSpec,
+    };
+    use std::time::{Duration, Instant};
+    let rate = 48_000;
+    let mut song = HeadlessStudio::new("rebuild-applied-state", rate);
+    let folder = song.temp.join("song");
+    song.studio.request(Request::New {
+        folder: folder.clone(),
+    });
+    song.idle();
+    let path = song.temp.join("pulse.wav");
+    let mut signal = vec![0f32; 4096];
+    signal[1024] = 0.5;
+    fs::write(
+        &path,
+        encode_wav(&signal, 1, rate, OutputFormat::Float32, Dither::None).unwrap(),
+    )
+    .unwrap();
+    let imp = import_wav_into(&folder, &path, song.studio.project()).unwrap();
+    song.commit(imp.add_asset());
+    let asset = *song.studio.project().assets().keys().next().unwrap();
+    let track = TrackId(
+        song.commit(Command::AddTrack { name: "Wet".into() })
+            .changes
+            .created[0],
+    );
+    song.commit(Command::AddClip {
+        track,
+        asset,
+        start: Tick(0),
+        source_offset: 0,
+        source_frames: 4096,
+    });
+    // A fresh output can queue another graph build after the first callback.
+    // Pump the simulated device and its debounce clock until the swap is drained.
+    let settle = |song: &mut HeadlessStudio| {
+        let port = song.port();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            port.advance(60 * MS);
+            song.poll();
+            if song
+                .studio
+                .audio()
+                .is_some_and(|s| s.state == PlaybackState::Running)
+                && !port.live.borrow().restart_pending()
+            {
+                port.render(512);
+                song.poll();
+                if song
+                    .studio
+                    .audio()
+                    .is_some_and(|s| s.state == PlaybackState::Running && !s.compiling)
+                {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "output did not settle");
+            std::thread::yield_now();
+        }
+    };
+    settle(&mut song);
+    let key = "delivery.rebuild";
+    let slot = 71;
+    let preset = |gain: f32, revision| {
+        PluginOpaqueState::new(
+            PluginFormat::Clap,
+            key.to_owned(),
+            "1.0.0",
+            gain.to_le_bytes().to_vec(),
+            revision,
+        )
+    };
+    song.studio
+        .set_plugin_worker_spec(key, WorkerPluginSpec::Gain(1.0));
+    song.studio
+        .save_external_plugin_state(slot, preset(0.25, 12));
+    song.studio
+        .insert_external_plugin(
+            slot,
+            track,
+            make_mock_descriptor(slot, key, PluginFormat::Clap, 0),
+        )
+        .unwrap();
+    let capture = |song: &mut HeadlessStudio, name: &str| {
+        let output = song.temp.join(name);
+        let request = ExportRequest {
+            output: output.clone(),
+            engine_rate: rate,
+            rate: ExportRate::Current,
+            format: OutputFormat::Float32,
+            dither: Some(Dither::None),
+            range: ExportRange::Arrangement,
+        };
+        assert_eq!(song.studio.start_export(request), Applied::default());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while song.studio.export_progress().is_some() {
+            song.poll();
+            assert!(Instant::now() < deadline, "export stalled: {name}");
+            std::thread::yield_now();
+        }
+        let events = song.events();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e,StudioEvent::ExportFinished(f) if f.path == output)),
+            "{events:?}"
+        );
+        delivery_samples(&fs::read(output).unwrap())
+    };
+    let loaded = capture(&mut song, "loaded.wav");
+    assert!((loaded[2048] - 0.125).abs() < 1e-6);
+    song.studio
+        .save_external_plugin_state(slot, preset(0.75, 13));
+    song.port().advance(1200 * MS);
+    assert!(song.studio.restart_audio().message.is_none());
+    settle(&mut song);
+    assert_eq!(song.studio.external_plugin_generation(slot).unwrap().0, 2);
+    let after = capture(&mut song, "after.wav");
+    assert_eq!(loaded.len(), after.len());
+    assert_eq!(
+        after[2048], loaded[2048],
+        "device rebuild silently applied a pending preset"
+    );
+    assert!(loaded.iter().zip(&after).all(|(x, y)| x == y));
+    song.studio.recover_external_plugin(slot).unwrap();
+    assert_eq!(song.studio.external_plugin_generation(slot).unwrap().0, 3);
+    let changed = capture(&mut song, "requested.wav");
+    assert!((changed[2048] - loaded[2048] * 3.0).abs() < 1e-6);
+
+    // A bad pending worker configuration or spec must not replace the applied
+    // instance, either on a second device rebuild or on failed explicit recovery.
+    song.studio.configure_plugin_worker(
+        SupervisorConfig::default().with_worker_binary(song.temp.join("missing-pending-worker")),
+    );
+    song.studio
+        .set_plugin_worker_spec(key, WorkerPluginSpec::EmitNanOnBlock(1));
+    song.port().advance(1200 * MS);
+    assert!(song.studio.restart_audio().message.is_none());
+    settle(&mut song);
+    assert_eq!(song.studio.external_plugin_generation(slot).unwrap().0, 4);
+    assert!(song.studio.recover_external_plugin(slot).is_err());
+    assert_eq!(song.studio.external_plugin_generation(slot).unwrap().0, 4);
+    let retained = capture(&mut song, "retained.wav");
+    assert_eq!(changed.len(), retained.len());
+    assert!(changed.iter().zip(retained).all(|(x, y)| *x == y));
+}
