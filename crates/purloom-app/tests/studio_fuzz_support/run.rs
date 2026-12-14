@@ -129,6 +129,17 @@ impl Run {
     }
 
     pub fn choose(&mut self) -> Op {
+        if self.exporting && self.dice.chance(25) {
+            let jobs = self.session.studio.jobs();
+            if jobs.asking {
+                return Op::Answer(Choice::Discard);
+            }
+            if !jobs.opening && !jobs.saving {
+                return Op::Request(Request::New {
+                    folder: self.pool.fresh_folder(),
+                });
+            }
+        }
         let project = self.session.studio.project();
         let dice = &mut self.dice;
         match dice.below(100) {

@@ -119,6 +119,26 @@ fn a_faulted_audio_callback_fails_the_run() {
 }
 
 #[test]
+fn a_random_new_can_replace_a_running_export_after_the_folder_pool_fills_up() {
+    use studio_fuzz_support::{generate, Dice};
+
+    let mut run = Run::new(2);
+    run.warm_up();
+    run.pool.folders.truncate(1);
+    let output = run.pool.outputs.join("ongoing.wav");
+    let request = generate::export_request(&mut Dice(2), output);
+    assert!(run.step(Op::Export(request)).message.is_none());
+    assert!(run.session.studio.jobs().export.is_some());
+
+    run.dice = Dice(2);
+    let op = run.choose();
+    run.step(op);
+    assert_eq!(run.tally.replaced_while_exporting, 1);
+    assert_eq!(run.tally.finished + run.tally.stopped, 1);
+    run.finish();
+}
+
+#[test]
 fn the_scripted_bursts_of_a_run_are_not_counted() {
     let mut run = Run::new(5);
     for _ in 0..30 {
