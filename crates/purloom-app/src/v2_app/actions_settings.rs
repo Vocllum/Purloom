@@ -1210,7 +1210,7 @@ impl V2Controller {
                         .studio
                         .folder()
                         .ok_or(crate::studio::RecoveryError::NoFolder)?;
-                    let (project, folder, next) = slot.restore(root, starter)?;
+                    let (project, folder, next) = slot.restore(root, starter, offered.as_ref())?;
                     Ok((
                         project,
                         folder,
@@ -1266,19 +1266,22 @@ impl V2Controller {
         let offered = self.offered_recovery.clone().filter(|info| {
             project_dir_of_journal(&info.journal_path).as_deref() == Some(project_dir.as_path())
         });
-        let clear_res = if !crate::lifecycle::project_file(&project_dir).is_file()
-            && self.studio.unsaved_recovery_root().is_some()
-        {
-            self.studio
+        let unsaved = !crate::lifecycle::project_file(&project_dir).is_file()
+            && self.studio.unsaved_recovery_root().is_some();
+        let clear_res = match offered {
+            Some(info) if unsaved => self
+                .studio
                 .take_recovery_offer(&project_dir)
-                .and_then(|slot| slot.remove().map_err(Into::into))
-                .map_err(|e| e.to_string())
-        } else if let Some(info) = offered {
-            Studio::discard_recovery_point(&info).map_err(|e| e.to_string())
-        } else if self.studio.folder() == Some(project_dir.as_path()) {
-            self.studio.clear_own_recovery().map_err(|e| e.to_string())
-        } else {
-            Err("请先打开对应工程，核对要丢弃的恢复版本".to_owned())
+                .and_then(|slot| slot.discard_offer(&info).map_err(Into::into))
+                .map_err(|e| e.to_string()),
+            Some(info) => Studio::discard_recovery_point(&info).map_err(|e| e.to_string()),
+            None if !unsaved
+                && self.studio.folder() == Some(project_dir.as_path())
+                && self.studio.has_session_checkpoint() =>
+            {
+                self.studio.clear_own_recovery().map_err(|e| e.to_string())
+            }
+            None => Err("请先打开对应工程，核对要丢弃的恢复版本".to_owned()),
         };
         clear_res.map_err(|e| {
             let msg = format!("丢弃失败：{e}");

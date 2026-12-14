@@ -1394,16 +1394,99 @@ impl UnsavedSlot {
         Ok(info)
     }
 
+    fn retire_empty(self) {
+        let Some(_lease) = lock_handle(&self.lease).take() else {
+            return;
+        };
+        if self
+            .path
+            .join(RECOVERY_DIR_NAME)
+            .try_exists()
+            .unwrap_or(true)
+        {
+            return;
+        }
+        #[cfg(windows)]
+        drop(_lease);
+        retire_empty_scope(&self.path);
+    }
+
+    fn move_offered_to(
+        &self,
+        next: &Self,
+        offered: &RecoverySnapshotInfo,
+    ) -> Result<(), JournalError> {
+        let lease = lock_handle(&self.lease);
+        if lease.is_none() {
+            return Err(JournalError::NotAvailable);
+        }
+        let changed = || JournalError::Changed(SCOPE_CHANGED.to_owned());
+        let old = existing_recovery_dir(&self.path)?.ok_or_else(changed)?;
+        if old.join(RECOVERY_JOURNAL_FILE) != offered.journal_path {
+            return Err(changed());
+        }
+        let manifest = read_manifest(&offered.journal_path)
+            .map_err(JournalError::Corrupted)?
+            .filter(|m| {
+                matches_offer(m, offered)
+                    && m.project_identity == offered.project_identity
+                    && m.timestamp_ms == offered.timestamp_ms
+                    && m.checkpoint_bytes == Some(offered.checkpoint_bytes)
+            })
+            .ok_or_else(changed)?;
+        *lock_handle(&next.lease) = Some(next.create()?);
+        let new = next.path.join(RECOVERY_DIR_NAME);
+        fs::rename(&old, &new).map_err(io_at(&old))?;
+        let verify = || {
+            let moved = existing_recovery_dir(&next.path)?.ok_or_else(changed)?;
+            let file = moved.join(&offered.checkpoint_file);
+            let (bytes, hash) =
+                hash_regular_file_bounded(&file, MAX_PROJECT_FILE_BYTES).map_err(io_at(&file))?;
+            if bytes != offered.checkpoint_bytes
+                || hash != offered.checkpoint_blake3
+                || read_manifest(&moved.join(RECOVERY_JOURNAL_FILE))
+                    .map_err(JournalError::Corrupted)?
+                    .as_ref()
+                    != Some(&manifest)
+            {
+                return Err(changed());
+            }
+            Ok(())
+        };
+        if let Err(error) = verify() {
+            if !old.try_exists().unwrap_or(true) {
+                let _ = fs::rename(&new, &old);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn discard_offer(self, info: &RecoverySnapshotInfo) -> Result<(), JournalError> {
+        let root = self.path.parent().ok_or(JournalError::NotAvailable)?;
+        let detached = Self::new(next_unsaved_recovery_slot(root));
+        if let Err(error) = self.move_offered_to(&detached, info) {
+            detached.retire_empty();
+            return Err(error);
+        }
+        self.retire_empty();
+        detached.remove()
+    }
+
     pub(crate) fn restore(
         self,
         working_root: &Path,
         starter: &Path,
+        offered: Option<&RecoverySnapshotInfo>,
     ) -> Result<(RecoveredProject, PathBuf, Self), JournalError> {
         let old = self.path.join(RECOVERY_DIR_NAME);
         if !fs::symlink_metadata(&old).map_err(io_at(&old))?.is_dir() {
             return Err(JournalError::NotAvailable);
         }
         let mut recovered = load_checkpoint(&self.path)?;
+        if offered.is_some_and(|offer| offer != &recovered.info) {
+            return Err(JournalError::Changed(SCOPE_CHANGED.to_owned()));
+        }
         let assets = old.join("assets");
         let legacy = !assets.try_exists().map_err(io_at(&assets))?;
         if !legacy {
@@ -1424,20 +1507,16 @@ impl UnsavedSlot {
                 let target = media_path(&folder, &asset.rel_path, true)?;
                 copy_verified(&source, &target, &asset.content_hash).map_err(io_at(&target))?;
             }
-            *next
-                .lease
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next.create()?);
-            fs::rename(&old, &new).map_err(io_at(&old))
+            self.move_offered_to(&next, &recovered.info)
         };
         if let Err(error) = prepare() {
             let _ = fs::remove_dir_all(&folder);
-            let _ = next.remove();
+            next.retire_empty();
             return Err(error);
         }
         recovered.info.journal_path = new.join(RECOVERY_JOURNAL_FILE);
         recovered.info.checkpoint_path = new.join(&recovered.info.checkpoint_file);
-        let _ = self.remove();
+        self.retire_empty();
         Ok((recovered, folder, next))
     }
 

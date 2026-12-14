@@ -2027,6 +2027,175 @@ fn q7_startup_scans_slots_when_the_project_worker_reaches_the_probe() {
     assert_eq!(ctrl.vm().crash_recovery.revision, 23);
 }
 
+fn changed_starter_offer_keeps_the_new_take(discard: bool) {
+    let dir = TempDir::new("starter-changed");
+    let mut writer = nested_starter(&dir.0, "writer");
+    let slot = writer
+        .studio()
+        .recovery_folder_override()
+        .unwrap()
+        .to_owned();
+    add_track(&mut writer, "First idea");
+    let old = writer.write_recovery_checkpoint_now().unwrap();
+    let old_manifest = fs::read(&old.journal_path).unwrap();
+    let old_snapshot = fs::read(&old.checkpoint_path).unwrap();
+
+    let mut take =
+        purloom_audio_io::RecordingWav::create(writer.studio().folder().unwrap(), RATE, 1).unwrap();
+    take.write_frames(&[0.375; 2048]).unwrap();
+    let wav = take
+        .finish()
+        .unwrap()
+        .publish(writer.studio().project())
+        .unwrap()
+        .keep();
+    assert!(writer.studio_mut().commit(wav.add_asset()).changed);
+    let current = writer.write_recovery_checkpoint_now().unwrap();
+    let current_manifest = fs::read(&current.journal_path).unwrap();
+    drop(writer);
+
+    fs::write(&old.checkpoint_path, old_snapshot).unwrap();
+    fs::write(&old.journal_path, old_manifest).unwrap();
+    let mut viewer = nested_starter(&dir.0, "viewer");
+    assert!(pump_until(&mut viewer, 0.0, |c| c.vm().crash_recovery.open));
+    assert_eq!(viewer.vm().crash_recovery.revision, old.revision);
+    let generation = viewer.studio().generation();
+    fs::write(&current.journal_path, &current_manifest).unwrap();
+    let result = if discard {
+        viewer.discard_crash_recovery(&slot)
+    } else {
+        viewer.recover_session_from_journal(&slot).map(|_| ())
+    };
+    assert!(
+        result.is_err(),
+        "an old prompt acted on a different recording"
+    );
+    assert_eq!(viewer.studio().generation(), generation);
+    assert_eq!(fs::read(&current.journal_path).unwrap(), current_manifest);
+    let backup = recovery_dir_for(&slot)
+        .join("assets")
+        .join(&wav.content_hash);
+    assert_eq!(hash_file(&backup).unwrap(), wav.content_hash);
+    drop(viewer);
+
+    let mut reopened = nested_starter(&dir.0, "reopened");
+    assert!(pump_until(&mut reopened, 0.0, |c| c
+        .vm()
+        .crash_recovery
+        .open));
+    assert_eq!(reopened.vm().crash_recovery.revision, current.revision);
+    reopened.recover_session_from_journal(&slot).unwrap();
+    let saved = dir.0.join("saved");
+    reopened.studio_mut().save_as(saved.clone()).unwrap();
+    drop(reopened);
+    let song = Studio::open_folder(&saved, Services::headless()).unwrap();
+    assert!(has_track(&song, "First idea"));
+    assert_eq!(
+        hash_file(&saved.join(wav.rel_path)).unwrap(),
+        wav.content_hash
+    );
+}
+
+#[test]
+fn q7_stale_starter_prompt_cannot_discard_a_new_take() {
+    changed_starter_offer_keeps_the_new_take(true);
+}
+
+#[test]
+fn q7_stale_starter_prompt_cannot_restore_an_unseen_take() {
+    changed_starter_offer_keeps_the_new_take(false);
+}
+
+#[test]
+fn q7_stale_starter_prompt_cannot_discard_replaced_snapshot_bytes() {
+    let dir = TempDir::new("starter-changed-snapshot");
+    let mut writer = nested_starter(&dir.0, "writer");
+    add_track(&mut writer, "Original");
+    let slot = wait_for_slot(&mut writer);
+    drop(writer);
+    let mut viewer = nested_starter(&dir.0, "viewer");
+    assert!(pump_until(&mut viewer, 0.0, |c| c.vm().crash_recovery.open));
+    let old = Studio::probe_recovery_points(&slot).pop().unwrap();
+    let manifest = fs::read(&old.journal_path).unwrap();
+    let snapshot = fs::read(&old.checkpoint_path).unwrap();
+    let mut replaced = snapshot.clone();
+    replaced[0] ^= 1;
+    fs::write(&old.checkpoint_path, &replaced).unwrap();
+
+    assert!(viewer.discard_crash_recovery(&slot).is_err());
+    assert_eq!(fs::read(&old.journal_path).unwrap(), manifest);
+    assert_eq!(fs::read(&old.checkpoint_path).unwrap(), replaced);
+    assert_eq!(fs::read_dir(slot.parent().unwrap()).unwrap().count(), 1);
+
+    fs::write(&old.checkpoint_path, snapshot).unwrap();
+    viewer.discard_crash_recovery(&slot).unwrap();
+    assert!(!slot.exists());
+    assert_eq!(fs::read_dir(slot.parent().unwrap()).unwrap().count(), 0);
+}
+
+#[test]
+fn q7_replayed_discard_cannot_clear_an_unowned_point_of_the_same_project() {
+    let dir = TempDir::new("discard-replayed");
+    let (mut app, folder) = open_crashed(&dir);
+    let mut now = 1.0;
+    click(&mut app, ID_RECOVERY_DISCARD, &mut now);
+    assert_eq!(Studio::probe_recovery(&folder), RecoveryProbe::None);
+    let mut later = Project::new();
+    later.add_track("Newer idea").unwrap();
+    let point = Studio::write_recovery_checkpoint_to(&folder, &later, 8).unwrap();
+
+    assert!(
+        app.controller_mut()
+            .discard_crash_recovery(&folder)
+            .is_err(),
+        "a replayed discard retired an unseen checkpoint"
+    );
+    assert_eq!(Studio::probe_recovery_points(&folder), [point]);
+    app.controller_mut()
+        .recover_session_from_journal(&folder)
+        .unwrap();
+    assert!(has_track(app.studio(), "Newer idea"));
+    app.controller_mut()
+        .discard_crash_recovery(&folder)
+        .unwrap();
+    assert_eq!(Studio::probe_recovery(&folder), RecoveryProbe::None);
+}
+
+#[test]
+fn q7_starter_discard_requires_the_exact_offer_but_direct_recovery_still_works() {
+    use purloom_app::studio::recovery::next_unsaved_recovery_slot;
+
+    let dir = TempDir::new("starter-unoffered");
+    let mut writer = nested_starter(&dir.0, "writer");
+    add_track(&mut writer, "Offered track");
+    let offered = wait_for_slot(&mut writer);
+    drop(writer);
+    let mut viewer = nested_starter(&dir.0, "viewer");
+    assert!(pump_until(&mut viewer, 0.0, |c| c.vm().crash_recovery.open));
+    assert_eq!(Path::new(&viewer.vm().crash_recovery.project_path), offered);
+    let other = next_unsaved_recovery_slot(offered.parent().unwrap());
+    let mut project = Project::new();
+    project.add_track("Other track").unwrap();
+    let point = Studio::write_recovery_checkpoint_to(&other, &project, 12).unwrap();
+    let manifest = fs::read(&point.journal_path).unwrap();
+
+    assert!(
+        viewer.discard_crash_recovery(&other).is_err(),
+        "discard accepted a slot that was never offered"
+    );
+    assert_eq!(fs::read(&point.journal_path).unwrap(), manifest);
+    viewer.discard_crash_recovery(&offered).unwrap();
+    assert!(!offered.exists());
+    assert!(
+        viewer.discard_crash_recovery(&other).is_err(),
+        "discard accepted a slot without an offer"
+    );
+    assert_eq!(fs::read(&point.journal_path).unwrap(), manifest);
+    viewer.recover_session_from_journal(&other).unwrap();
+    assert!(has_track(viewer.studio(), "Other track"));
+    assert!(!has_track(viewer.studio(), "Offered track"));
+}
+
 #[test]
 fn q7_damaged_audio_is_not_marked_as_restored_or_discarded() {
     let dir = TempDir::new("starter-bad-audio");
@@ -2276,6 +2445,72 @@ fn recovery_escape_keeps_the_offer_and_checkpoints_new_edits_separately() {
     assert!(app_until(&mut app, |app| !app.studio().is_dirty()));
     assert_eq!(fs::read(&offered.journal_path).unwrap(), manifest);
     assert_eq!(Studio::probe_recovery_points(&folder), [offered]);
+}
+
+#[test]
+fn recovery_escape_then_save_as_and_reopen_preserves_both_versions_and_audio() {
+    use purloom_audio_io::{encode_wav, Dither, OutputFormat};
+
+    let dir = TempDir::new("deferred-save-as");
+    let (mut app, original) = open_crashed(&dir);
+    app.controller_mut()
+        .set_settings_runtime(runtime(true, true));
+    let offered = Studio::probe_recovery_points(&original).pop().unwrap();
+    let manifest = fs::read(&offered.journal_path).unwrap();
+    defer_recovery_offer(&mut app);
+
+    add_track(app.controller_mut(), "New mix");
+    let source = dir.0.join("new.wav");
+    fs::write(
+        &source,
+        encode_wav(&[0.25; 2048], 1, RATE, OutputFormat::Float32, Dither::None).unwrap(),
+    )
+    .unwrap();
+    app.dispatch_actions(&[V2Action::ImportAudio {
+        files: vec![source.clone()],
+    }]);
+    assert!(app_until(&mut app, |a| a.studio().project().assets().len() == 1));
+    let asset = app
+        .studio()
+        .project()
+        .assets()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    fs::remove_file(&source).unwrap();
+    assert!(pump_until(app.controller_mut(), 121.0, |c| {
+        Studio::probe_recovery_points(&original)
+            .iter()
+            .any(|p| *p != offered && p.revision == c.studio().revision())
+    }));
+    let saved = dir.0.join("saved");
+    app.dispatch_actions(&[V2Action::SaveAs {
+        folder: Some(saved.clone()),
+    }]);
+    assert_eq!(app.studio().folder(), Some(saved.as_path()));
+    assert_eq!(Studio::probe_recovery_points(&original), [offered.clone()]);
+    assert_eq!(fs::read(&offered.journal_path).unwrap(), manifest);
+
+    app.dispatch_actions(&[V2Action::OpenProject {
+        folder: Some(original.clone()),
+    }]);
+    assert!(app_until(&mut app, |a| a.vm().crash_recovery.open));
+    assert_eq!(app.vm().crash_recovery.revision, offered.revision);
+    app.dispatch_actions(&[V2Action::RecoverLastSession]);
+    assert!(has_track(app.studio(), "Recovered Pad"));
+    assert!(!has_track(app.studio(), "New mix"));
+    assert!(app.studio().project().assets().is_empty());
+    drop(app);
+
+    let reopened = Studio::open_folder(&saved, Services::headless()).unwrap();
+    assert!(has_track(&reopened, "New mix"));
+    assert!(!has_track(&reopened, "Recovered Pad"));
+    assert_eq!(reopened.project().assets().get(&asset.id), Some(&asset));
+    assert_eq!(
+        hash_file(&saved.join(asset.rel_path)).unwrap(),
+        asset.content_hash
+    );
 }
 
 #[test]
