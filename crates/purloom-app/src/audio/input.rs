@@ -65,6 +65,7 @@ pub(crate) struct Capture {
     worker: Option<JoinHandle<()>>,
     finished: Option<Receiver<Finished>>,
     armed: bool,
+    output_start: u64,
     pub(crate) rate: u32,
 }
 
@@ -114,6 +115,7 @@ impl Capture {
         let mut capture = Self {
             stream: None,
             status,
+            output_start: shared.output.as_deref().map_or(0, Telemetry::callbacks),
             shared,
             events,
             worker: Some(worker),
@@ -133,11 +135,15 @@ impl Capture {
         self.shared.written.load(Ordering::Acquire)
     }
 
-    pub(crate) fn anchors_before_fault(&self) -> Option<(OutputAnchor, OutputAnchor)> {
-        self.shared
-            .output
-            .as_ref()?
-            .recording_anchors_before_fault()
+    pub(crate) fn interrupted_anchors(&self) -> Option<(OutputAnchor, OutputAnchor)> {
+        let output = self.shared.output.as_ref()?;
+        if let Some(anchors) = output.recording_anchors_before_fault() {
+            return Some(anchors);
+        }
+        if output.callbacks() == self.output_start {
+            return None;
+        }
+        output.recording_anchors()
     }
 
     pub(crate) fn first_sample_ns(&self) -> Option<u64> {

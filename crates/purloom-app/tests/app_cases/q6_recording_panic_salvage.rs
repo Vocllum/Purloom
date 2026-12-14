@@ -894,3 +894,104 @@ fn a6_rebuilt_output_runs_the_worker_gain_again() {
         Some(fence.worker_generation.next())
     );
 }
+
+mod q6_driver_recovery {
+    use super::*;
+    use purloom_app::{BackendEvent, REOPEN_INTERVAL_NS};
+
+    fn reopen_before_studio_poll(port: &BombPortHandle, event: BackendEvent) {
+        let old = port.sim.telemetry();
+        port.sim.set_rate(44_100);
+        port.sim.emit(event);
+        port.live.borrow_mut().poll();
+        port.advance(REOPEN_INTERVAL_NS);
+        let deadline = Instant::now() + WATCHDOG;
+        loop {
+            port.live.borrow_mut().poll();
+            let status = port.live.borrow_mut().status();
+            if status.state == PlaybackState::Running
+                && port.live.borrow().stats().counters.rebuilds >= 1
+            {
+                assert_eq!(status.rate, Some(44_100));
+                break;
+            }
+            assert!(Instant::now() < deadline, "output did not reopen");
+            thread::yield_now();
+        }
+        let new = port.sim.telemetry();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert_eq!(old.fault_time_ns(), None);
+        // If this new anchor leaks into salvage, the old input will appear to be well after zero.
+        port.live.borrow_mut().play_from(Tick(3_840));
+        for _ in 0..8 {
+            port.advance(BLOCK_NS);
+            port.render(441);
+            if new.output_anchor().is_some() {
+                break;
+            }
+        }
+        assert!(new.output_anchor().is_some_and(|a| a.frame >= 88_200));
+    }
+
+    fn prefix(event: BackendEvent, reopen: bool) {
+        let mut rig = SalvageRig::open_at_rates("q6-driver-prefix", 48_000, 44_100, 0);
+        rig.begin_take();
+        let port = rig.port();
+        rig.input
+            .deliver(port.clock.now_ns() - BLOCK_NS, 100_000, 441);
+        rig.deliver_blocks(3);
+        let old = port.sim.telemetry();
+        assert!(old.output_anchor().is_some());
+        assert!(rig.studio.recording_status().unwrap().start.is_none());
+        if reopen {
+            reopen_before_studio_poll(&port, event);
+        } else {
+            port.sim.emit(event);
+        }
+        rig.assert_salvaged_prefix(rig.next_frame);
+        assert_eq!(rig.finished_results()[0].as_ref().unwrap().start, Tick(0));
+        assert!(old.fault_time_ns().is_none());
+    }
+
+    #[test]
+    fn output_rebuild_before_first_poll_keeps_the_original_input() {
+        prefix(BackendEvent::Rebuild, false);
+    }
+
+    #[test]
+    fn lost_output_before_first_poll_keeps_the_original_input() {
+        prefix(BackendEvent::Lost, false);
+    }
+
+    #[test]
+    fn rebuilt_output_cannot_move_the_original_take_to_its_new_position() {
+        prefix(BackendEvent::Rebuild, true);
+    }
+
+    #[test]
+    fn a_replacement_output_is_not_evidence_that_the_original_stream_started() {
+        let mut rig = SalvageRig::open("q6-driver-no-anchor", 48_000, 0);
+        let generation = rig.studio.generation();
+        let port = rig.port();
+        let route = InputRoute {
+            device_id: INPUT_ID.to_owned(),
+            channels: InputChannels::Stereo([0, 1]),
+        };
+        rig.studio
+            .start_recording(generation, rig.track, route)
+            .unwrap();
+        rig.input.deliver(port.clock.now_ns(), 0, 480);
+        assert!(port.sim.telemetry().output_anchor().is_none());
+        reopen_before_studio_poll(&port, BackendEvent::Lost);
+        rig.until("unanchored take rejected", |s| {
+            s.recording_activity() == RecordingActivity::Idle
+        });
+        assert_eq!(
+            rig.finished_results(),
+            [Err(RecordingError::TransportChanged)]
+        );
+        assert!(rig.studio.project().clips().is_empty());
+        assert!(rig.studio.project().assets().is_empty());
+        assert!(!rig.notices().iter().any(|(_, text)| text == SALVAGE_NOTICE));
+    }
+}

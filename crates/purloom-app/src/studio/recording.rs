@@ -597,7 +597,7 @@ impl Studio {
             _ => {
                 active.capture.close_input()?;
                 let mut original = active.clock;
-                if let Some((first, last)) = active.capture.anchors_before_fault() {
+                if let Some((first, last)) = active.capture.interrupted_anchors() {
                     original.start_anchor = Some(first);
                     original.anchor = Some(last);
                 }
