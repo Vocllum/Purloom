@@ -684,16 +684,151 @@ fn opening_another_project_with_the_same_track_id_drops_old_slots() {
     assert_aligned(&mut hs, 0);
 }
 
+#[cfg(target_os = "linux")]
+mod missing_worker {
+    use super::*;
+    use crate::e2e_r2_support::read_wav_f32;
+    use purloom_app::studio::{
+        BounceTarget, FreezeError, FreezeOptions, NoticeKind, Studio, StudioEvent,
+    };
+    use purloom_engine::{PluginStatus, SupervisorConfig, WorkerPluginSpec};
+    use purloom_plugin_host::resolve_worker_binary;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    const SLOT: u64 = 903;
+    const KEY: &str = "test.linked-worker.gain";
+
+    fn unplug_worker(tag: &str) -> (HeadlessStudio, TrackId, PathBuf, PathBuf) {
+        let (mut hs, wet, _) = setup_two_track_impulse_studio(tag);
+        let binary = resolve_worker_binary(None).expect("build the purloom-plugin-worker binary");
+        let link = hs.temp.join("temporary-gain-worker");
+        symlink(&binary, &link).unwrap();
+        hs.studio.configure_plugin_worker(
+            SupervisorConfig::default()
+                .with_worker_binary(&link)
+                .with_process_timeout(Duration::from_secs(5)),
+        );
+        hs.studio
+            .set_plugin_worker_spec(KEY, WorkerPluginSpec::Gain(0.25));
+        let mut descriptor = make_mock_descriptor(SLOT, KEY, PluginFormat::Clap, 0);
+        descriptor.supports_note_input = false;
+        hs.studio
+            .insert_external_plugin(SLOT, wet, descriptor)
+            .unwrap();
+        hs.settle_audio();
+        assert_eq!(
+            hs.studio.external_plugin_status(SLOT),
+            Some(PluginStatus::Ready)
+        );
+        assert_eq!(fs::read_link(&link).unwrap(), binary);
+        fs::remove_file(&link).unwrap();
+        assert!(!link.try_exists().unwrap());
+        assert!(binary.is_file());
+        (hs, wet, binary, link)
+    }
+
+    #[test]
+    fn missing_worker_rejects_an_unprocessed_print_and_restoring_only_the_link_recovers() {
+        let (mut hs, wet, binary, link) = unplug_worker("print-without-worker");
+        let folder = hs.studio.folder().unwrap().to_owned();
+        let media = || {
+            fs::read_dir(folder.join("media"))
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    (path.clone(), fs::read(path).unwrap())
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let history = |s: &Studio| {
+            (
+                s.revision(),
+                s.history().undo_len(),
+                s.history().redo_len(),
+                s.is_dirty(),
+                s.external_plugin_generation(SLOT),
+            )
+        };
+        let print = |s: &mut Studio| {
+            s.bounce_range_in_place(
+                wet,
+                Tick(0),
+                Tick(80),
+                BounceTarget::NewAudioTrack { name: None },
+                FreezeOptions::default()
+                    .with_sample_rate(RATE)
+                    .with_tail_seconds(0.0),
+            )
+        };
+
+        let project = hs.studio.project().snapshot();
+        let statuses = hs.studio.statuses().clone();
+        let edits = history(&hs.studio);
+        let files = media();
+        assert!(!files.is_empty());
+        let failure = print(&mut hs.studio).unwrap_err();
+        assert!(
+            matches!(&failure, FreezeError::Render(text) if text.contains(KEY) && text.contains(link.to_string_lossy().as_ref())),
+            "{failure:?}"
+        );
+        assert_eq!(hs.studio.project(), &project);
+        assert_eq!(hs.studio.statuses(), &statuses);
+        assert_eq!(history(&hs.studio), edits);
+        assert!(media() == files, "the failed print changed project media");
+        assert_eq!(
+            hs.studio.external_plugin_status(SLOT),
+            Some(PluginStatus::Ready)
+        );
+
+        symlink(binary, link).unwrap();
+        let report = print(&mut hs.studio).unwrap();
+        assert_ne!(report.target_track_id, wet);
+        assert_eq!(report.replaced_clips, 0);
+        let (spec, pcm) = read_wav_f32(&folder.join(report.rel_path));
+        assert_eq!(
+            (spec.channels, spec.sample_rate, spec.frames),
+            (2, RATE, 2000)
+        );
+        assert_eq!(pcm.len(), 4000);
+        for (frame, pair) in pcm.chunks_exact(2).enumerate() {
+            let expected = if frame == IMPULSE_FRAME { 0.125 } else { 0.0 };
+            assert!(
+                pair.iter().all(|sample| (*sample - expected).abs() < 1e-6),
+                "frame {frame}: {pair:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_worker_on_audio_rebuild_warns_about_the_actual_slot_and_binary() {
+        let (mut hs, _, _, link) = unplug_worker("restart-without-worker");
+        hs.events();
+        hs.port().advance(1200 * MS);
+        assert!(hs.studio.restart_audio().message.is_none());
+        hs.settle_audio();
+        let events = hs.events();
+        assert!(
+            events.iter().any(|event| matches!(event,
+                StudioEvent::Notice { kind: NoticeKind::Warning, text }
+                if text.contains(&SLOT.to_string()) && text.contains(link.to_string_lossy().as_ref())
+            )),
+            "{events:?}"
+        );
+        assert!(hs.studio.external_plugin_status(SLOT).is_none());
+        assert!(hs.studio.external_plugin_slot_latencies().is_empty());
+        assert_aligned(&mut hs, 0);
+    }
+}
+
 #[test]
-fn failed_output_restart_recovery_clears_slot_and_delay_with_a_warning() {
+fn output_restart_without_a_custom_slot_recipe_clears_slot_and_delay_with_a_warning() {
     use purloom_app::studio::{NoticeKind, StudioEvent};
-    use purloom_engine::SupervisorConfig;
 
     let (mut hs, wet, _) = setup_two_track_impulse_studio("live-plugin-reopen-failure");
     attach_delay(&mut hs, wet);
-    hs.studio.configure_plugin_worker(
-        SupervisorConfig::default().with_worker_binary(hs.temp.join("missing-worker")),
-    );
     hs.events();
     hs.port().advance(1200 * MS);
     assert!(hs.studio.restart_audio().message.is_none());
@@ -733,14 +868,11 @@ fn removing_track_then_undoing_does_not_reintroduce_an_unhosted_effect() {
 }
 
 #[test]
-fn driver_reopen_with_a_missing_worker_refreshes_compensation_while_stopped() {
+fn driver_reopen_without_a_custom_slot_recipe_refreshes_compensation_while_stopped() {
     use purloom_app::PlaybackState;
-    use purloom_engine::{DriverEvent, SupervisorConfig};
+    use purloom_engine::DriverEvent;
     let (mut hs, wet, _) = setup_two_track_impulse_studio("live-plugin-driver-reopen");
     attach_delay(&mut hs, wet);
-    hs.studio.configure_plugin_worker(
-        SupervisorConfig::default().with_worker_binary(hs.temp.join("missing-worker")),
-    );
     let port = hs.port();
     port.out.telemetry().report(DriverEvent::REBUILD);
     hs.poll();
