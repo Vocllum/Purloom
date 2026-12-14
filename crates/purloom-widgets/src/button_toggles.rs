@@ -303,15 +303,31 @@ pub fn draw_track_msr(ctx: &mut PaintCtx<'_>, rect: Rect, state: TrackMsrState) 
         arm_pressed,
         (state.arm || arm_hovered) && !arm_pressed,
     );
-    ctx.cmds.push(Command::Circle {
-        center: dr.center(),
-        radius: (size * 0.21).clamp(2.3, 3.8),
-        color: if state.arm {
-            Color::rgb(0xFF, 0xFA, 0xFA)
-        } else {
-            pal.record.with_alpha(0.75)
-        },
-    });
+    let center = dr.center();
+    let radius = (size * 0.21).clamp(2.3, 3.8);
+    if state.arm {
+        ctx.cmds.push(Command::Circle {
+            center,
+            radius,
+            color: Color::rgb(0xFF, 0xFA, 0xFA),
+        });
+    } else {
+        ctx.cmds.push(Command::Outline {
+            rect: Rect::new(
+                center.x - radius,
+                center.y - radius,
+                2.0 * radius,
+                2.0 * radius,
+            ),
+            radius,
+            width: 1.25,
+            color: if arm_hovered || arm_pressed {
+                pal.record
+            } else {
+                pal.muted.mix(pal.record, 0.35)
+            },
+        });
+    }
 
     out
 }

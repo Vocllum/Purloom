@@ -70,6 +70,7 @@ pub struct ArrangerRowLayout {
     pub track_id: u64,
     pub is_auto_lane: bool,
     pub header: Rect,
+    pub identity: Rect,
     pub lane: Rect,
     pub fold_btn: Option<Rect>,
     pub gain_slider: Option<Rect>,
@@ -289,25 +290,34 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
                 );
                 let rx = meter.x - 6.0;
                 let gain_pill = Rect::new(rx - 56.0, header.y + 6.0, 56.0, 18.0);
-                let s = 18.0;
-                let g = 3.0;
-                let by = header.bottom() - s - 5.0;
-                let arm = Rect::new(rx - s, by, s, s);
-                let solo = Rect::new(arm.x - g - s, by, s, s);
-                let mute = Rect::new(solo.x - g - s, by, s, s);
-                let auto = Rect::new(mute.x - g - s, by, s, s);
+                let slots = purloom_widgets::layout_track_msr(
+                    Rect::new(rx - 81.0, header.bottom() - 23.0, 81.0, 18.0),
+                    true,
+                );
                 (
                     None,
                     Some(gain_pill),
                     Some(meter),
-                    Some(auto),
-                    Some(mute),
-                    Some(solo),
-                    Some(arm),
+                    slots.auto,
+                    Some(slots.mute),
+                    Some(slots.solo),
+                    Some(slots.arm),
                 )
             };
+        let mark_x = if let Some(fold) = fold_btn {
+            fold.right() + SMALL_TARGET_SLOP
+        } else {
+            header.x + if tr.parent_group.is_some() { 14.0 } else { 6.0 }
+        };
+        let identity = Rect::new(
+            mark_x,
+            header.y + 5.0,
+            crate::track_identity::WIDTH,
+            header.height - 10.0,
+        );
         rows.push(ArrangerRowLayout {
             track_id: tr.id,
+            identity,
             is_auto_lane: false,
             header,
             lane,
@@ -324,6 +334,7 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
             rows.push(ArrangerRowLayout {
                 track_id: tr.id,
                 is_auto_lane: true,
+                identity: Rect::ZERO,
                 header: Rect::new(rect.x, y, TRACK_HEADER_W, AUTO_ROW_H),
                 lane: Rect::new(timeline_rect.x, y, timeline_rect.width, AUTO_ROW_H),
                 fold_btn: None,
@@ -530,7 +541,9 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
             (row.solo_btn, ID_SOLO_BASE),
             (row.arm_btn, ID_ARM_BASE),
         ] {
-            if let Some(r) = opt {
+            if let Some(r) =
+                opt.filter(|r| r.y >= layout.body_rect.y && r.bottom() <= layout.body_rect.bottom())
+            {
                 hits.add(
                     HitRegion::new(base.child(row.track_id), r, Sense::CLICK)
                         .layer(ZLayer::Base)

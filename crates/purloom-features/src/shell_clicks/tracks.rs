@@ -164,6 +164,40 @@ impl V2Workbench {
         true
     }
 
+    pub(crate) fn select_header_track(
+        &mut self,
+        tid: u64,
+        extend: bool,
+        actions: &mut Vec<V2Action>,
+    ) {
+        let primary = self.vm.selected_track_id;
+        let ids = &mut self.vm.selected_track_ids;
+        if extend {
+            if ids.is_empty() && primary != 0 {
+                ids.push(primary);
+            }
+            if let Some(pos) = ids.iter().position(|&x| x == tid) {
+                if ids.len() > 1 {
+                    ids.remove(pos);
+                }
+                self.vm.selected_track_id = if ids.contains(&primary) {
+                    primary
+                } else {
+                    *ids.last().unwrap_or(&tid)
+                };
+            } else {
+                ids.push(tid);
+                self.vm.selected_track_id = tid;
+            }
+        } else {
+            self.vm.selected_track_id = tid;
+            ids.clear();
+            ids.push(tid);
+        }
+        self.vm.refresh_multi_select_summary();
+        actions.push(V2Action::SelectTrack(self.vm.selected_track_id));
+    }
+
     pub(super) fn handle_track_click(
         &mut self,
         id: WidgetId,
@@ -240,24 +274,7 @@ impl V2Workbench {
             let tid = tr.id;
             if id == arranger::ID_TRACK_BASE.child(tid) || id == mixer::ID_MIX_STRIP_BASE.child(tid)
             {
-                if self.input.mods.shift {
-                    if self.vm.selected_track_ids.is_empty() && self.vm.selected_track_id != 0 {
-                        self.vm.selected_track_ids.push(self.vm.selected_track_id);
-                    }
-                    if let Some(pos) = self.vm.selected_track_ids.iter().position(|&x| x == tid) {
-                        if self.vm.selected_track_ids.len() > 1 {
-                            self.vm.selected_track_ids.remove(pos);
-                        }
-                    } else {
-                        self.vm.selected_track_ids.push(tid);
-                    }
-                    self.vm.selected_track_id = tid;
-                } else {
-                    self.vm.selected_track_id = tid;
-                    self.vm.selected_track_ids = vec![tid];
-                }
-                self.vm.refresh_multi_select_summary();
-                actions.push(V2Action::SelectTrack(tid));
+                self.select_header_track(tid, self.input.mods.shift, actions);
                 return true;
             }
             if id == arranger::ID_FOLD_BASE.child(tid) {
@@ -424,5 +441,39 @@ impl V2Workbench {
             self.vm.arranger_origin_tick = (tick - visible_span * 0.25).max(0.0);
         }
         actions.push(V2Action::SetPlayheadTick(tick));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_remove_keeps_a_visible_track_selected_across_views() {
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+        let ids = wb
+            .vm
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKindVm::Audio || t.kind == TrackKindVm::Midi)
+            .take(3)
+            .map(|t| t.id)
+            .collect::<Vec<_>>();
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+        wb.vm.selected_track_id = c;
+        wb.vm.selected_track_ids = vec![a, b, c];
+        wb.input.mods.shift = true;
+        for (origin, remove, expect, remain) in [
+            (arranger::ID_TRACK_BASE, b, c, vec![a, c]),
+            (mixer::ID_MIX_STRIP_BASE, c, a, vec![a]),
+            (arranger::ID_TRACK_BASE, a, a, vec![a]),
+            (mixer::ID_MIX_STRIP_BASE, b, b, vec![a, b]),
+        ] {
+            let mut actions = Vec::new();
+            assert!(wb.handle_track_click(origin.child(remove), 1, &None, &mut actions));
+            assert_eq!(wb.vm.selected_track_ids, remain);
+            assert_eq!(wb.vm.selected_track_id, expect);
+            assert!(matches!(actions.as_slice(),[V2Action::SelectTrack(id)] if *id==expect));
+        }
     }
 }

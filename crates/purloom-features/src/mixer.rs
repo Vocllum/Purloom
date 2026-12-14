@@ -13,10 +13,11 @@ use purloom_ui_core::{
 };
 use purloom_widgets::{
     draw_knob, draw_track_msr, draw_vertical_fader, draw_well, FaderSpec, KnobSpec, KnobStyle,
-    MsrSlot, PaintCtx, StereoMeterSpec, TrackMsrState, WidgetState,
+    PaintCtx, StereoMeterSpec, WidgetState,
 };
 
 use crate::snapshot::{StudioViewModel, TrackKindVm, TrackVm};
+use crate::track_identity::{self, TrackIdentity};
 
 pub const ID_MIX_STRIP_BASE: WidgetId = WidgetId::named("mix.strip");
 pub const ID_MIX_FADER_BASE: WidgetId = WidgetId::named("mix.fader");
@@ -59,7 +60,7 @@ pub struct MixerLayout {
     pub loudness_rect: Rect,
 }
 
-const SYNTH_MASTER_TRACK_ID: u64 = u64::MAX;
+pub(crate) const SYNTH_MASTER_TRACK_ID: u64 = u64::MAX;
 
 fn synth_master_track_vm(vm: &StudioViewModel) -> TrackVm {
     let meter_l = vm.master_peak_hold_l.clamp(0.0, 1.0);
@@ -374,7 +375,7 @@ pub(crate) fn paint_mixer_with_overlay(
         {
             continue;
         }
-        let Some(tr) = vm.tracks.iter().find(|t| t.id == st.track_id) else {
+        let Some(identity) = TrackIdentity::find(vm, st.track_id) else {
             continue;
         };
         let mut clipped_st = *st;
@@ -384,15 +385,7 @@ pub(crate) fn paint_mixer_with_overlay(
         } else {
             overlay.as_deref_mut()
         };
-        paint_channel_strip(
-            ctx,
-            &clipped_st,
-            tr,
-            vm,
-            vm.selected_track_id == tr.id || vm.selected_track_ids.contains(&tr.id),
-            input,
-            strip_ov,
-        );
+        paint_channel_strip(ctx, &clipped_st, identity, vm, input, strip_ov);
     }
     ctx.cmds.push(Command::PopClip);
 
@@ -406,20 +399,14 @@ pub(crate) fn paint_mixer_with_overlay(
         });
         let synth_master = synth_master_track_vm(vm);
         for st in &layout.strips[split..] {
-            let tr = match vm.tracks.iter().find(|t| t.id == st.track_id) {
+            let identity = match TrackIdentity::find(vm, st.track_id) {
                 Some(t) => t,
-                None if st.track_id == SYNTH_MASTER_TRACK_ID => &synth_master,
+                None if st.track_id == SYNTH_MASTER_TRACK_ID => {
+                    TrackIdentity::master(&synth_master)
+                }
                 None => continue,
             };
-            paint_channel_strip(
-                ctx,
-                st,
-                tr,
-                vm,
-                vm.selected_track_id == tr.id || vm.selected_track_ids.contains(&tr.id),
-                input,
-                overlay.as_deref_mut(),
-            );
+            paint_channel_strip(ctx, st, identity, vm, input, overlay.as_deref_mut());
         }
     }
 
@@ -593,14 +580,15 @@ pub(crate) fn paint_mixer_with_overlay(
 fn paint_channel_strip(
     ctx: &mut PaintCtx<'_>,
     st: &ChannelStripLayout,
-    tr: &TrackVm,
+    identity: TrackIdentity<'_>,
     vm: &StudioViewModel,
-    selected: bool,
     input: &InputState,
     overlay: Option<&mut HighFreqOverlay>,
 ) {
     let pal = ctx.palette;
     let r = st.rect;
+    let tr = identity.track;
+    let selected = vm.track_selection().contains(&tr.id);
     let tcol = tr.custom_color.unwrap_or_else(|| tr.hue.color(ctx.theme));
     ctx.cmds.push(Command::RoundedRect {
         rect: r,
@@ -610,23 +598,31 @@ fn paint_channel_strip(
         border_color: if selected { pal.select } else { pal.line },
     });
 
-    // Top 2.5px track color bar
-    ctx.cmds.push(Command::Rect {
-        rect: Rect::new(r.x + 1.0, r.y + 1.0, (r.width - 2.0).max(0.0), 2.5),
-        radius: 0.0,
-        color: tcol,
-    });
-
-    // Track name & routing
+    let wid = ID_MIX_STRIP_BASE.child(tr.id);
+    let show_route = st.header_rect.height >= 40.0;
+    let label_h = if show_route {
+        16.0
+    } else {
+        st.header_rect.height
+    };
+    let label_y = if show_route { r.y + 4.0 } else { r.y };
+    let cy = label_y + label_h * 0.5;
+    let mark = Rect::new(r.x + 5.0, cy - 8.0, track_identity::WIDTH, 16.0);
+    identity.paint(ctx, mark, selected, input.focus() == Some(wid));
+    let left = mark.right() + 5.0;
     ctx.text.draw_label(
         &tr.name,
-        &type_scale::LABEL_12,
-        Rect::new(r.x + 7.0, r.y + 7.0, r.width - 14.0, 16.0),
+        &type_scale::LABEL_12.with_weight(600),
+        Rect::new(left, label_y, r.right() - left - 5.0, label_h),
         TextAlign::Start,
-        pal.ink,
+        if input.hovered() == Some(wid) {
+            pal.select
+        } else {
+            pal.ink
+        },
         ctx.cmds,
     );
-    if st.header_rect.height >= 40.0 {
+    if show_route {
         let route_txt = format!("→ {}", tr.routing_label);
         ctx.text.draw_label(
             &route_txt,
@@ -850,38 +846,12 @@ fn paint_channel_strip(
         );
     }
 
-    // Bottom M / S / Arm buttons
-    let msr_r = st.msr_bounds();
-    let msr_hovered = if input.hovered() == Some(ID_MIX_MUTE_BASE.child(tr.id)) {
-        Some(MsrSlot::Mute)
-    } else if input.hovered() == Some(ID_MIX_SOLO_BASE.child(tr.id)) {
-        Some(MsrSlot::Solo)
-    } else if input.hovered() == Some(ID_MIX_ARM_BASE.child(tr.id)) {
-        Some(MsrSlot::Arm)
-    } else {
-        None
-    };
-    let msr_pressed = if input.is_pressed(ID_MIX_MUTE_BASE.child(tr.id)) {
-        Some(MsrSlot::Mute)
-    } else if input.is_pressed(ID_MIX_SOLO_BASE.child(tr.id)) {
-        Some(MsrSlot::Solo)
-    } else if input.is_pressed(ID_MIX_ARM_BASE.child(tr.id)) {
-        Some(MsrSlot::Arm)
-    } else {
-        None
-    };
-    let _ = draw_track_msr(
-        ctx,
-        msr_r,
-        TrackMsrState {
-            mute: tr.mute,
-            solo: tr.solo,
-            arm: tr.arm,
-            auto_open: None,
-            hovered: msr_hovered,
-            pressed: msr_pressed,
-        },
+    let state = track_identity::msr_state(
+        tr,
+        input,
+        [ID_MIX_MUTE_BASE, ID_MIX_SOLO_BASE, ID_MIX_ARM_BASE],
     );
+    draw_track_msr(ctx, st.msr_bounds(), state);
 }
 
 fn emit_stereo_meter_troughs(rect: Rect, pal: &purloom_ui_core::Palette, cmds: &mut Vec<Command>) {
@@ -962,6 +932,7 @@ fn push_meter_band(bar: Rect, from: f32, to: f32, color: Color, overlay: &mut Hi
 mod tests {
     use super::*;
     use purloom_ui_core::{TextEngine, ThemeCraft, ThemeId};
+    use purloom_widgets::TrackMsrState;
 
     #[test]
     fn master_strip_is_docked_unclipped_outside_strips_clip() {

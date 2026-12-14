@@ -16,6 +16,7 @@ use crate::arranger::{
     ID_MUTE_BASE, ID_SOLO_BASE, TRACK_HEADER_W,
 };
 use crate::snapshot::{ClipKindVm, ClipVm, EditTool, StudioViewModel, TrackKindVm, TrackVm};
+use crate::track_identity::{self, TrackIdentity};
 
 /// Interactive Smart Clip pointer zones on Arranger clips.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,9 +34,7 @@ pub(crate) enum SmartClipZone {
 /// track count badge sits cleanly before mute/solo controls and the track title stops at least
 /// `6px` to the left of the badge.
 pub(crate) fn group_header_label_rects(row: &ArrangerRowLayout, cnt_text_w: f32) -> (Rect, Rect) {
-    let title_left = row
-        .fold_btn
-        .map_or(row.header.x + 12.0, |fr| fr.right() + 4.0);
+    let title_left = row.identity.right() + track_identity::GAP;
     let controls_left = [row.auto_btn, row.mute_btn, row.solo_btn, row.arm_btn]
         .into_iter()
         .flatten()
@@ -158,13 +157,15 @@ pub(super) fn paint_rows_and_clips(
     super::time::paint_grid(ctx, layout.timeline_rect, guides, dark_scenic_timeline);
 
     let body_vp = layout.body_rect;
+    let track_selection = vm.track_selection();
     for row in &layout.rows {
         if row.header.bottom() <= body_vp.y || row.header.y >= body_vp.bottom() {
             continue;
         }
-        let Some(tr) = vm.tracks.iter().find(|t| t.id == row.track_id) else {
+        let Some(identity) = TrackIdentity::find(vm, row.track_id) else {
             continue;
         };
+        let tr = identity.track;
         let tcol = tr.custom_color.unwrap_or_else(|| tr.hue.color(ctx.theme));
         if row.is_auto_lane {
             paint_auto_lane(
@@ -178,21 +179,25 @@ pub(super) fn paint_rows_and_clips(
             );
             continue;
         }
-        let selected = vm.selected_track_id == tr.id || vm.selected_track_ids.contains(&tr.id);
-        let hdr_fill = if tr.kind == TrackKindVm::Group {
+        let selected = track_selection.contains(&tr.id);
+        let wid = crate::arranger::ID_TRACK_BASE.child(tr.id);
+        let surface = if tr.kind == TrackKindVm::Group {
             pal.sheet_2
-        } else if selected {
-            pal.sheet
-                .mix(pal.select, if ctx.is_dark() { 0.16 } else { 0.09 })
         } else {
             pal.sheet
+        };
+        let hdr_fill = if selected {
+            surface.mix(pal.select, if ctx.is_dark() { 0.16 } else { 0.09 })
+        } else if input.hovered() == Some(wid) {
+            surface.mix(pal.select, if ctx.is_dark() { 0.075 } else { 0.045 })
+        } else {
+            surface
         };
         ctx.cmds.push(Command::Rect {
             rect: row.header,
             radius: 0.0,
             color: hdr_fill,
         });
-        let indent_x = if tr.parent_group.is_some() { 8.0 } else { 0.0 };
         if let Some(parent_id) = tr.parent_group {
             let pcol = vm
                 .tracks
@@ -206,21 +211,18 @@ pub(super) fn paint_rows_and_clips(
                 color: pcol.with_alpha(0.45),
             });
         }
-        ctx.cmds.push(Command::Rect {
-            rect: Rect::new(
-                row.header.x + indent_x + 4.0,
-                row.header.y + 5.0,
-                4.0,
-                (row.header.height - 10.0).max(6.0),
-            ),
-            radius: 2.0,
-            color: tcol,
-        });
-        if selected && tr.kind != TrackKindVm::Group {
+        let number_h = if row.identity.height >= 32.0 {
+            row.identity.height * 0.5
+        } else {
+            row.identity.height
+        };
+        if row.identity.y >= body_vp.y && row.identity.y + number_h <= body_vp.bottom() {
+            identity.paint(ctx, row.identity, selected, input.focus() == Some(wid));
+        } else {
             ctx.cmds.push(Command::Rect {
-                rect: Rect::new(row.header.x, row.header.y, 2.0, row.header.height),
-                radius: 0.0,
-                color: pal.select,
+                rect: Rect::new(row.identity.x, row.identity.y, 2.5, row.identity.height),
+                radius: 1.25,
+                color: tcol,
             });
         }
 
@@ -328,7 +330,7 @@ pub(super) fn paint_rows_and_clips(
                 color: group_bar,
             });
         } else {
-            let text_left = row.header.x + indent_x + 13.0;
+            let text_left = row.identity.right() + track_identity::GAP;
             let top_right = row
                 .gain_slider
                 .map_or(row.header.right() - 18.0, |g| g.x - 6.0);
@@ -434,7 +436,10 @@ pub(super) fn paint_rows_and_clips(
                     );
                 }
             }
-            if let Some(ar) = row.auto_btn {
+            if let Some(ar) = row
+                .auto_btn
+                .filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom())
+            {
                 let wid = ID_AUTO_BASE.child(tr.id);
                 let hov = input.hovered() == Some(wid);
                 let prs = input.is_pressed(wid);
@@ -468,79 +473,15 @@ pub(super) fn paint_rows_and_clips(
                 });
                 draw_icon(Icon::Automation, ar.inflate(-3.5), fg, ctx.cmds);
             }
-            if let Some(mr) = row
-                .mute_btn
-                .filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom())
-            {
-                paint_msr_letter_btn(
-                    ctx,
-                    mr,
-                    "M",
-                    tr.mute,
-                    mute_active_bg,
-                    mute_active_fg,
-                    input.hovered() == Some(ID_MUTE_BASE.child(tr.id)),
-                    input.is_pressed(ID_MUTE_BASE.child(tr.id)),
-                );
-            }
-            if let Some(sr) = row
-                .solo_btn
-                .filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom())
-            {
-                paint_msr_letter_btn(
-                    ctx,
-                    sr,
-                    "S",
-                    tr.solo,
-                    solo_active_bg,
-                    solo_active_fg,
-                    input.hovered() == Some(ID_SOLO_BASE.child(tr.id)),
-                    input.is_pressed(ID_SOLO_BASE.child(tr.id)),
-                );
-            }
-            if let Some(arm_r) = row.arm_btn {
-                let wid = ID_ARM_BASE.child(tr.id);
-                let hov = input.hovered() == Some(wid);
-                let prs = input.is_pressed(wid);
-                let bg = if tr.arm {
-                    pal.record
-                } else if hov || prs {
-                    pal.raised
-                } else {
-                    pal.sheet_2.with_alpha(0.55)
-                };
-                if tr.arm || hov {
-                    Elevation::E1Raised.emit(arm_r, radius::CONTROL, bg, pal, ctx.cmds);
-                } else {
-                    ctx.cmds.push(Command::RoundedRect {
-                        rect: arm_r,
-                        radii: [radius::CONTROL; 4],
-                        fill: bg,
-                        border_width: 0.0,
-                        border_color: Color::TRANSPARENT,
-                    });
-                }
-                ctx.cmds.push(Command::Outline {
-                    rect: arm_r,
-                    radius: radius::CONTROL,
-                    width: 0.65,
-                    color: if tr.arm {
-                        pal.record
-                    } else if hov || prs {
-                        pal.line_strong
-                    } else {
-                        pal.line.with_alpha(0.28)
-                    },
-                });
-                ctx.cmds.push(Command::Circle {
-                    center: arm_r.center(),
-                    radius: 3.0,
-                    color: if tr.arm {
-                        Color::rgb(0xFF, 0xFA, 0xFA)
-                    } else {
-                        pal.record.with_alpha(0.72)
-                    },
-                });
+            if let (Some(mute), Some(arm)) = (
+                row.mute_btn
+                    .filter(|r| r.y >= body_vp.y && r.bottom() <= body_vp.bottom()),
+                row.arm_btn,
+            ) {
+                let bounds = Rect::new(mute.x, mute.y, arm.right() - mute.x, mute.height);
+                let msr =
+                    track_identity::msr_state(tr, input, [ID_MUTE_BASE, ID_SOLO_BASE, ID_ARM_BASE]);
+                purloom_widgets::draw_track_msr(ctx, bounds, msr);
             }
             if let Some(meter_r) = row.meter_rect {
                 paint_track_header_meter(ctx, meter_r, tr);
@@ -597,6 +538,7 @@ pub(super) fn paint_rows_and_clips(
     let px_per_tick = layout.viewport.px_per_tick;
     let snap_grid = arranger_snap_ticks(vm);
     let tl_vp = layout.timeline_rect;
+    let clip_selection = vm.clip_selection();
     for &(clip_id, cr) in &layout.clip_rects {
         if cr.bottom() <= tl_vp.y
             || cr.y >= tl_vp.bottom()
@@ -618,8 +560,7 @@ pub(super) fn paint_rows_and_clips(
                 ""
             };
             let mut spec = ClipSpec::new(title_str, clip_col, content);
-            spec.selected =
-                vm.selected_clip_id == clip.id || vm.selected_clip_ids.contains(&clip.id);
+            spec.selected = clip_selection.contains(&clip.id);
             spec.muted = clip.muted
                 || vm
                     .tracks
@@ -1001,13 +942,30 @@ pub(crate) fn paint_master(ctx: &mut PaintCtx<'_>, layout: &ArrangerLayout, vm: 
         color: pal.line_strong,
     });
     let master_tr = vm.tracks.iter().find(|t| t.kind == TrackKindVm::Master);
+    let mark = Rect::new(
+        mr.x + 6.0,
+        mr.y + 6.0,
+        track_identity::WIDTH,
+        mr.height - 12.0,
+    );
+    if let Some(track) = master_tr {
+        TrackIdentity::master(track).paint(
+            ctx,
+            mark,
+            vm.track_selection().contains(&track.id),
+            false,
+        );
+    } else {
+        track_identity::paint_master_mark(ctx, mark);
+    }
+    let left = mark.right() + track_identity::GAP;
     let master_name = master_tr.map_or("Master", |t| t.name.as_str());
     let master_route = master_tr.map_or("输出 1–2", |t| t.routing_label.as_str());
     let master_gain = format!("{:.1}", master_tr.map_or(0.0, |t| t.gain_db));
     ctx.text.draw_label(
         master_name,
         &type_scale::LABEL_12,
-        Rect::new(mr.x + 12.0, mr.y, 52.0, mr.height),
+        Rect::new(left, mr.y, 62.0, mr.height),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
@@ -1015,7 +973,7 @@ pub(crate) fn paint_master(ctx: &mut PaintCtx<'_>, layout: &ArrangerLayout, vm: 
     ctx.text.draw_label(
         master_route,
         &type_scale::CAPTION_10,
-        Rect::new(mr.x + 62.0, mr.y, 56.0, mr.height),
+        Rect::new(left + 67.0, mr.y, 70.0, mr.height),
         TextAlign::Start,
         pal.muted,
         ctx.cmds,
@@ -1154,6 +1112,88 @@ mod tests {
     use super::*;
     use crate::arranger::{layout_arranger, register_arranger_hits};
     use purloom_ui_core::{HitStack, InputEvent, PointerButton, TextEngine, ThemeCraft, ThemeId};
+
+    #[test]
+    fn clip_ink_follows_active_selection_not_the_last_multiselect() {
+        let mut vm = crate::snapshot::test_fixture_vm();
+        let layout = layout_arranger(Rect::new(0.0, 0.0, 1280.0, 980.0), &vm);
+        let ids: Vec<_> = layout
+            .clip_rects
+            .iter()
+            .filter(|(_, r)| layout.timeline_rect.contains(r.center()))
+            .take(3)
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(ids.len(), 3);
+        vm.selected_clip_ids = ids[..2].to_vec();
+        let theme = ThemeId::Day;
+        let pal = *theme.palette();
+        let craft = ThemeCraft::for_theme(theme);
+        let mut te = TextEngine::bundled_only();
+        for active in [ids[2], 0, ids[0]] {
+            vm.selected_clip_id = active;
+            let mut cmds = Vec::new();
+            let mut ctx = PaintCtx::with_palette(theme, &pal, &craft, &mut te, &mut cmds);
+            paint_rows_and_clips(
+                &crate::arranger::time::metric_guides(&vm, layout.viewport),
+                &mut ctx,
+                &layout,
+                &vm,
+                &InputState::new(),
+                false,
+            );
+            let selected = vm.effective_selected_clip_ids();
+            for id in &ids {
+                let r = layout
+                    .clip_rects
+                    .iter()
+                    .find(|(cid, _)| cid == id)
+                    .unwrap()
+                    .1;
+                let painted = cmds.iter().any(|cmd| {
+                    matches!(cmd,Command::Outline{rect,width,color,..}
+                    if *rect==r && *color==pal.select && *width>=1.5)
+                });
+                assert_eq!(painted, selected.contains(id), "active={active} clip={id}");
+            }
+        }
+    }
+
+    #[test]
+    fn tabbing_to_track_makes_the_target_visible_before_activation() {
+        let vm = crate::snapshot::test_fixture_vm();
+        let layout = layout_arranger(Rect::new(0.0, 0.0, 960.0, 600.0), &vm);
+        let row = layout
+            .rows
+            .iter()
+            .find(|r| !r.is_auto_lane && r.fold_btn.is_none() && r.track_id != vm.selected_track_id)
+            .unwrap();
+        let theme = ThemeId::Day;
+        let pal = *theme.palette();
+        let craft = ThemeCraft::for_theme(theme);
+        let mut te = TextEngine::bundled_only();
+        let mut input = InputState::new();
+        for focused in [false, true] {
+            if focused {
+                input.set_focus(
+                    Some(crate::arranger::ID_TRACK_BASE.child(row.track_id)),
+                    &mut Vec::new(),
+                );
+            }
+            let mut cmds = Vec::new();
+            let mut ctx = PaintCtx::with_palette(theme, &pal, &craft, &mut te, &mut cmds);
+            paint_rows_and_clips(
+                &crate::arranger::time::metric_guides(&vm, layout.viewport),
+                &mut ctx,
+                &layout,
+                &vm,
+                &input,
+                false,
+            );
+            let ring=cmds.iter().any(|cmd|matches!(cmd,Command::Outline{rect,width,color,..} if row.header.contains(rect.center()) && *width>=1.0 && *color==pal.select));
+            assert_eq!(ring, focused, "focused={focused}");
+        }
+    }
 
     #[test]
     fn group_header_instruments_and_4_tracks_never_overlap_and_keep_gap() {
