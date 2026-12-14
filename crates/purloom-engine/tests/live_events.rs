@@ -97,6 +97,59 @@ fn an_identical_table_swapped_mid_note_equals_no_swap_at_every_block_size_and_ra
 }
 
 #[test]
+fn split_take_note_swapping_an_unchanged_table_keeps_both_sustains() {
+    use purloom_core::{LaneId, Tick};
+
+    let mut piece = piece();
+    piece.remove(2);
+    piece.remove(1);
+    let lane = LaneId(piece.studio.project.next_id());
+    piece.studio.run(Command::AddTakeLane {
+        track: piece.track,
+        name: "Lead".into(),
+    });
+    piece.studio.run(Command::SetTakeLaneSourceClip {
+        id: lane,
+        source_clip: Some(piece.clip),
+    });
+    piece.studio.run(Command::SetCompRegion {
+        take_lane: lane,
+        active_ranges: vec![
+            (Tick(0), Tick(240), piece.clip),
+            (Tick(360), Tick(480), piece.clip),
+        ],
+    });
+    for rate in RATES {
+        let table = piece.table(rate);
+        assert_eq!(table.offs.len(), 2);
+        assert_eq!(table.offs[0].0, table.offs[1].0);
+        for cut in [Cut::Fixed(127), Cut::Seeded(0x51ee_d126)] {
+            let original = run(rate, piece.plan(rate), cut, Vec::new());
+            let cuts = [144, 420].map(|tick| rate as usize * tick / 1920);
+            for at in cuts {
+                assert!(original[at * 2..(at + 256) * 2]
+                    .iter()
+                    .any(|s| s.abs() > 1e-4));
+            }
+            let actions = cuts
+                .into_iter()
+                .map(|at| (at, swap_to(piece.track.0, piece.table(rate))))
+                .collect();
+            let swapped = run(rate, piece.plan(rate), cut, actions);
+            assert_eq!(swapped.len(), original.len());
+            assert_eq!(
+                swapped
+                    .iter()
+                    .zip(&original)
+                    .position(|(a, b)| a.to_bits() != b.to_bits()),
+                None,
+                "rate {rate}, swaps {cuts:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn removing_adding_or_moving_a_future_note_equals_a_fresh_plan_of_the_edited_project() {
     for rate in RATES {
         let cut = Cut::Fixed(64);

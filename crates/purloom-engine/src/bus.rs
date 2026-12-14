@@ -818,9 +818,7 @@ fn between(table: &EventTable, from: i64, until: i64) -> &[PlanNoteEvent] {
 
 // Real-time: audio thread. Binary searches plus a scan of at most RELEASE_SCAN events from the playhead; no allocation.
 fn in_progress(table: &EventTable, note: u64, position: i64, steps: &mut u64) -> bool {
-    let end = table.offs.binary_search_by_key(&note, |&(id, _)| id).ok();
-    let end = end.and_then(|at| table.offs.get(at));
-    let Some(&(_, off)) = end.filter(|&&(_, off)| off >= position) else {
+    let Some(off) = table.off_at_or_after(note, position) else {
         return false;
     };
     let ahead = between(table, position, off.saturating_add(1));

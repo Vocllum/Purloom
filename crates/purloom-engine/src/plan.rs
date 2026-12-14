@@ -101,11 +101,19 @@ pub struct PlanNoteEvent {
     pub velocity: f32,
 }
 
-/// Note events of one bus ordered by frame, and the frame each note was released at by note id.
+/// Note events ordered by frame and releases ordered by (note ID, frame), including split takes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EventTable {
     pub events: Box<[PlanNoteEvent]>,
     pub offs: Box<[(u64, i64)]>,
+}
+
+impl EventTable {
+    pub(crate) fn off_at_or_after(&self, note: u64, frame: i64) -> Option<i64> {
+        let at = self.offs.partition_point(|&end| end < (note, frame));
+        let &(id, off) = self.offs.get(at)?;
+        (id == note).then_some(off)
+    }
 }
 
 /// Gain and pan lane tables of one bus, the manual values they replace when only one of them exists, and whether the track is heard.

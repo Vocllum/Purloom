@@ -34,11 +34,7 @@ impl HostedNotes {
             .enumerate()
             .filter(|(_, event)| event.kind == EventKind::NoteOn)
             .filter_map(|(index, event)| {
-                let at = table
-                    .offs
-                    .binary_search_by_key(&event.note, |&(id, _)| id)
-                    .ok()?;
-                let off = table.offs[at].1;
+                let off = table.off_at_or_after(event.note, event.frame.saturating_add(1))?;
                 Some(Interval {
                     attack: index as u32,
                     off,
@@ -116,6 +112,49 @@ fn visit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_take_note_seek_never_chases_the_gap_or_duplicates_a_later_attack() {
+        let events = [
+            (10, EventKind::NoteOn),
+            (30, EventKind::NoteOff),
+            (50, EventKind::NoteOn),
+            (80, EventKind::NoteOff),
+            (90, EventKind::NoteOn),
+            (100, EventKind::NoteOff),
+        ]
+        .map(|(frame, kind)| PlanNoteEvent {
+            frame,
+            kind,
+            note: 17,
+            key: 60,
+            velocity: if kind == EventKind::NoteOn { 1.0 } else { 0.0 },
+        });
+        let table = EventTable {
+            events: Box::new(events),
+            offs: Box::new([(17, 30), (17, 80), (17, 100)]),
+        };
+        let index = HostedNotes::new(&table);
+        for at in 0..110 {
+            let expected = match at {
+                11..=29 => Some(10),
+                51..=79 => Some(50),
+                91..=99 => Some(90),
+                _ => None,
+            };
+            let mut seen = Vec::new();
+            index.held_before(&table, at, |event| {
+                seen.push(event.frame);
+                true
+            });
+            assert_eq!(seen, expected.as_slice(), "seek to {at}");
+            assert_eq!(
+                index.preroll_start(&table, at),
+                expected.unwrap_or(at),
+                "seek to {at}"
+            );
+        }
+    }
 
     #[test]
     fn sparse_and_nested_gates_retrigger_once_strictly_inside_the_interval() {
