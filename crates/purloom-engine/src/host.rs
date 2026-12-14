@@ -545,12 +545,13 @@ impl Pump {
                 .store(rendered.position, Ordering::Release);
             let seeking = self.declick.seek_pending() || self.processor.launcher_start_pending();
             telemetry.seek_pending.store(seeking, Ordering::Release);
-            telemetry
-                .output_clock
-                .publish((rendered.playing && !seeking).then_some(OutputAnchor {
+            telemetry.output_clock.publish(
+                (rendered.playing && !seeking).then_some(OutputAnchor {
                     frame: rendered.position,
                     time_ns: end_ns,
-                }));
+                }),
+                self.processor.monitor_latency_frames(),
+            );
         }
     }
 }

@@ -30,6 +30,14 @@ use crate::RenderPlan;
 
 const MAX_TAIL_SECONDS: u64 = 10;
 
+fn reserve_click_delay(frames: u32, budget: &mut Budget) -> Option<PdcDelay> {
+    if frames == 0 || frames > crate::MAX_PDC_FRAMES {
+        return None;
+    }
+    budget.admit_bytes(PdcDelay::estimate_bytes(frames)).ok()?;
+    Some(PdcDelay::new(frames))
+}
+
 /// Compiles a render plan from prepared assets without reading disk.
 pub fn compile(
     project: &Project,
@@ -587,6 +595,7 @@ fn compile_limited(
         plan.flat_routes = mix_plan;
     }
     if launcher {
+        plan.click_delay = reserve_click_delay(plan.delay_plan.total_latency_frames, &mut budget);
         plan.launcher_grid = Some(LaunchGrid {
             rate: pass.view,
             meter: project.meter_map().clone(),
@@ -839,4 +848,63 @@ fn install_lanes(
     }
     diagnostics.append(&mut lanes.diagnostics);
     lanes.bus
+}
+
+#[cfg(test)]
+mod click_budget {
+    use super::{reserve_click_delay, Budget, LaunchGrid, PdcDelay, RenderPlan};
+    use crate::{
+        host_pair, DeviceFormat, EngineConfig, ManualClock, PumpConfig, MAX_PDC_FRAMES,
+        MAX_PLAN_BYTES,
+    };
+    use purloom_core::{MeterMap, TempoMap};
+    use std::sync::Arc;
+
+    #[test]
+    fn invalid_taps_never_reach_size_rounding_or_allocation() {
+        let mut budget = Budget::new();
+        for frames in [0, MAX_PDC_FRAMES + 1, u32::MAX] {
+            assert!(reserve_click_delay(frames, &mut budget).is_none());
+            assert_eq!(budget, Budget::new());
+        }
+    }
+
+    #[test]
+    fn one_byte_short_disables_only_the_click_without_resetting_the_plan_latency() {
+        const RATE: u32 = 48_000;
+        const Q: u32 = 256;
+        let bytes = PdcDelay::estimate_bytes(Q);
+        for available in [0, bytes - 1, bytes] {
+            let mut budget = Budget::remaining(MAX_PLAN_BYTES - available);
+            let mut plan = RenderPlan::empty();
+            plan.launcher_grid = Some(LaunchGrid {
+                rate: TempoMap::default().at_rate(RATE).unwrap(),
+                meter: MeterMap::default(),
+            });
+            plan.delay_plan.total_latency_frames = Q;
+            plan.click_delay =
+                reserve_click_delay(plan.delay_plan.total_latency_frames, &mut budget);
+            let admitted = available == bytes;
+            assert_eq!(plan.monitor_click_available(), admitted);
+            assert_eq!(plan.delay_plan().total_latency_frames, Q);
+            let left = if admitted { 0 } else { available };
+            assert_eq!(budget, Budget::remaining(MAX_PLAN_BYTES - left));
+            let (mut control, mut pump) = host_pair(
+                EngineConfig::new(RATE),
+                PumpConfig {
+                    declick: false,
+                    ..PumpConfig::new(DeviceFormat::F32, 2)
+                },
+                plan,
+                Arc::new(ManualClock::new(0)),
+            )
+            .unwrap();
+            control.set_metronome_enabled(true);
+            control.play().unwrap();
+            let mut pcm = [0.0_f32; 2 * (Q as usize + 128)];
+            pump.render(&mut pcm);
+            let first = pcm.chunks_exact(2).position(|pair| pair != [0.0, 0.0]);
+            assert_eq!(first, admitted.then_some(Q as usize));
+        }
+    }
 }

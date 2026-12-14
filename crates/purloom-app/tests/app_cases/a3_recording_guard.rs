@@ -771,3 +771,277 @@ fn recording_clock_drawing_the_first_enabled_loop_cannot_drop_a_take() {
         assert_eq!(max_abs_diff_from_ramp(&rig.recorded_samples(&take), 0), 0.0);
     }
 }
+
+mod recording_pdc {
+    use super::*;
+    use purloom_audio_io::{encode_wav, import_wav_into, Dither, OutputFormat};
+    use purloom_core::{EdgeFadeMode, EdgeFades};
+    use purloom_engine::{make_mock_descriptor, HostedPluginSlot, MockPluginBackend, PluginFormat};
+
+    const RATE: u32 = 48_000;
+    const PULSE: usize = 1_024;
+    const BLOCK: usize = 480;
+
+    fn song(q: u32, marker: Tick) -> Rig {
+        let mut rig = Rig::open("a3-monitor-record", RATE);
+        rig.studio.commit(Command::SetEdgeFades(EdgeFades {
+            length_us: 0,
+            mode: EdgeFadeMode::OnDemand,
+        }));
+        let guide = TrackId(
+            rig.studio
+                .commit(Command::AddTrack {
+                    name: "Dry guide".into(),
+                })
+                .changes
+                .created[0],
+        );
+        let mut impulse = vec![0.0_f32; 2_400];
+        impulse[PULSE] = 0.5;
+        let wav = rig.temp.join("guide.wav");
+        std::fs::write(
+            &wav,
+            encode_wav(&impulse, 1, RATE, OutputFormat::Float32, Dither::None).unwrap(),
+        )
+        .unwrap();
+        let media = import_wav_into(&rig.temp.join("song"), &wav, rig.studio.project()).unwrap();
+        assert!(rig.studio.commit(media.add_asset()).changed);
+        let asset = *rig.studio.project().assets().keys().next().unwrap();
+        assert!(
+            rig.studio
+                .commit(Command::AddClip {
+                    track: guide,
+                    asset,
+                    start: marker,
+                    source_offset: 0,
+                    source_frames: impulse.len() as i64,
+                })
+                .changed
+        );
+        rig.settle_audio();
+        if q != 0 {
+            // The mock is silent. The measured delay is the mixer's real compensation of the dry guide.
+            let mut backend = MockPluginBackend::new();
+            let desc = make_mock_descriptor(98, "test.recording-latency", PluginFormat::Clap, q);
+            backend.register_plugin(desc.clone(), 1.0);
+            let slot =
+                HostedPluginSlot::instantiate(98, rig.track.0, 1, &mut backend, desc, RATE, 1024)
+                    .unwrap();
+            rig.studio
+                .attach_external_plugin_slot(rig.track, slot)
+                .unwrap();
+            rig.settle_audio();
+        }
+        let graph = rig.studio.graph_compile_summary().unwrap();
+        assert_eq!(graph.total_pdc_latency_frames, q);
+        assert_eq!(
+            graph
+                .tracks
+                .iter()
+                .find(|t| t.track == guide)
+                .unwrap()
+                .pdc_compensation_frames,
+            q
+        );
+        rig.studio.set_play_start(marker.0 as f64);
+        rig
+    }
+
+    fn take(q: u32, looping: bool) {
+        let marker = if looping { Tick(0) } else { Tick(3_840) };
+        let mut rig = song(q, marker);
+        if looping {
+            enable_loop_take_lanes(&mut rig);
+            rig.settle_audio();
+        }
+        let port = rig.port();
+        let generation = rig.studio.generation();
+        rig.studio
+            .start_recording(
+                generation,
+                rig.track,
+                InputRoute {
+                    device_id: INPUT_ID.to_owned(),
+                    channels: InputChannels::Stereo([0, 1]),
+                },
+            )
+            .unwrap();
+        let blocks = if looping { 101 } else { 16 };
+        let mut sent = Vec::new();
+        let mut peaks = Vec::new();
+        port.advance(BLOCK_NS);
+        for block in 0..blocks {
+            let pcm = port.render(BLOCK);
+            let offset = sent.len();
+            for (i, monitor) in pcm.chunks_exact(2).enumerate() {
+                let at = block * BLOCK + i;
+                let [left, right] = ramp_frame(at as u64);
+                if monitor[0].abs() > 0.1 {
+                    peaks.push(at);
+                }
+                // Ideal loopback: a marker from the actual speaker PCM, not an assumed delay.
+                sent.extend([left + monitor[0], right]);
+            }
+            locked(&rig.input.capture).as_mut().unwrap().push(
+                port.clock.now_ns(),
+                &sent[offset..],
+                |x| x,
+            );
+            port.advance(BLOCK_NS);
+        }
+        assert_eq!(
+            peaks,
+            [PULSE + q as usize],
+            "the dry guide must actually be delayed"
+        );
+        rig.align();
+
+        // The final input callback straddles Stop. Keep all 96 real frames up to Stop.
+        let tail_started = port.clock.now_ns();
+        port.advance(2 * MS);
+        rig.studio.stop_recording().unwrap();
+        let tail = blocks * BLOCK;
+        rig.input.deliver(tail_started, tail as u64, BLOCK as u64);
+        for i in tail..tail + 96 {
+            sent.extend(ramp_frame(i as u64));
+        }
+        rig.until("aligned take finished", |s| {
+            s.recording_activity() == RecordingActivity::Idle
+        });
+        let take = rig.finished().unwrap();
+        let wav = rig.recorded_samples(&take);
+        assert_eq!(take.start, marker);
+        assert_eq!(
+            wav.chunks_exact(2).position(|ch| ch[0].abs() > 0.1),
+            Some(PULSE),
+            "a recorded guide landed late by the monitor latency ({q} frames)"
+        );
+        assert_eq!(take.frames as usize, tail + 96 - q as usize);
+        assert_eq!(
+            &wav[..],
+            &sent[2 * q as usize..],
+            "leading trim or final input lost"
+        );
+        if looping {
+            let project = rig.studio.project();
+            let passes: Vec<_> = project
+                .take_lanes()
+                .values()
+                .map(|lane| {
+                    let clip = &project.clips()[&lane.source_clip.unwrap()];
+                    (clip.source_offset, clip.source_frames)
+                })
+                .collect();
+            assert_eq!(passes, [(0, 48_000), (48_000, 320)]);
+        } else {
+            let clip = &rig.studio.project().clips()[&take.clip];
+            assert_eq!(
+                (clip.start, clip.source_offset, clip.source_frames),
+                (marker, 0, take.frames as i64)
+            );
+        }
+    }
+
+    #[test]
+    fn a_nonzero_marker_with_no_plugin_delay_keeps_every_input_frame() {
+        take(0, false);
+    }
+
+    #[test]
+    fn monitor_latency_does_not_shift_a_take_or_cut_the_stop_tail() {
+        take(256, false);
+    }
+
+    #[test]
+    fn monitor_latency_can_exceed_the_first_output_block() {
+        take(4096, false);
+    }
+
+    #[test]
+    fn the_loop_uses_the_audible_start_once_and_not_again_on_wrap() {
+        take(256, true);
+    }
+
+    fn punch(marker: Tick, q: u32, played: usize) {
+        let mut rig = song(q, marker);
+        let port = rig.port();
+        rig.studio.perform(
+            AppAction::PlayStop,
+            crate::studio_e2e_support::gestures::ctx(),
+        );
+        port.advance(BLOCK_NS);
+        for at in (0..played).step_by(BLOCK) {
+            let n = (played - at).min(BLOCK);
+            port.render(n);
+            port.advance(n as u64 * 1_000_000_000 / u64::from(RATE));
+        }
+        rig.poll();
+        assert!(rig.studio.audio().is_some_and(|a| a.playing));
+        let generation = rig.studio.generation();
+        rig.studio
+            .start_recording(
+                generation,
+                rig.track,
+                InputRoute {
+                    device_id: INPUT_ID.to_owned(),
+                    channels: InputChannels::Stereo([0, 1]),
+                },
+            )
+            .unwrap();
+        let mut sent = Vec::new();
+        for _ in 0..12 {
+            let offset = sent.len();
+            sent.extend(port.render(BLOCK));
+            locked(&rig.input.capture).as_mut().unwrap().push(
+                port.clock.now_ns(),
+                &sent[offset..],
+                |x| x,
+            );
+            port.advance(BLOCK_NS);
+        }
+        let peak = |pcm: &[f32]| {
+            pcm.chunks_exact(2)
+                .position(|ch| ch[0].abs() > 0.1)
+                .expect("audible guide")
+        };
+        assert_eq!(played + peak(&sent), PULSE + q as usize);
+        rig.align();
+        rig.end_take();
+        let take = rig.finished().unwrap();
+        let wav = rig.recorded_samples(&take);
+        let project = rig.studio.project();
+        let map = project.tempo_map().at_rate(RATE).unwrap();
+        let clip = &project.clips()[&take.clip];
+        let start = map.frame_at(marker);
+        let heard = start + played as i64 - i64::from(q);
+        assert_eq!(
+            map.frame_at(clip.start) + peak(&wav) as i64,
+            start + PULSE as i64,
+            "clamping a negative tick must not shift the captured guide"
+        );
+        assert_eq!(map.frame_at(clip.start), heard.max(0));
+        let trim = (-heard).max(0) as usize;
+        assert_eq!(wav.len(), sent.len() - trim * 2);
+        assert!(
+            wav == sent[trim * 2..],
+            "punch-in must trim only pre-project input"
+        );
+    }
+
+    #[test]
+    fn punch_at_zero_during_monitor_warmup_discards_only_negative_time() {
+        punch(Tick(0), 4096, 480);
+    }
+
+    #[test]
+    fn punch_during_monitor_warmup_preserves_valid_time_before_a_nonzero_marker() {
+        // These offsets land on whole ticks at 120 BPM and whole nanoseconds at 48 kHz.
+        punch(Tick(3_840), 4096, 471);
+    }
+
+    #[test]
+    fn punch_after_monitor_warmup_keeps_the_full_performance() {
+        punch(Tick(0), 4096, 4596);
+        punch(Tick(0), 0, 600);
+    }
+}

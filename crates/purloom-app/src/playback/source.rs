@@ -49,7 +49,13 @@ pub(super) fn live_compile_with_insert_layout(
             &layout.note_inputs,
         )
         .map_err(|error| error.to_string())?;
-        let lines = live_diagnostics(project, &compiled.diagnostics);
+        let mut lines = live_diagnostics(project, &compiled.diagnostics);
+        if !compiled.plan.monitor_click_available() {
+            lines.insert(
+                0,
+                "节拍器监听已停用：延迟补偿所需内存超出预算。工程音频不受影响。".to_owned(),
+            );
+        }
         let pdc_latency_frames = compiled.summary().total_latency_frames;
         let mut built: Built = compiled.plan.into();
         built.pdc_latency_frames = pdc_latency_frames;

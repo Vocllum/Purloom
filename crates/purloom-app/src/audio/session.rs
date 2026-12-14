@@ -627,7 +627,7 @@ impl Session {
         })?;
         let anchors = host
             .telemetry
-            .output_anchors()
+            .recording_anchors()
             .filter(|_| !host.control.seek_unapplied());
         Some(crate::playback::PlaybackClock {
             now_ns: self.clock.now_ns(),

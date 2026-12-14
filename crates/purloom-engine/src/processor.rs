@@ -89,6 +89,8 @@ pub struct Processor {
     live: LiveState,
     midi_fallback: bool,
     monitor_click: MonitorClick,
+    click_priming: u32,
+    click_gain: f32,
     metronome_enabled: bool,
     arm: Arm,
     scratch_left: Vec<f32>,
@@ -130,6 +132,8 @@ impl Processor {
             live: LiveState::new(config.live),
             midi_fallback: true,
             monitor_click: MonitorClick::new(config.sample_rate),
+            click_priming: 0,
+            click_gain: 0.0,
             metronome_enabled: false,
             arm: Arm::new(),
             scratch_left: vec![0.0; config.scratch_frames],
@@ -248,11 +252,47 @@ impl Processor {
         self.midi_fallback = false;
     }
 
+    pub(crate) fn monitor_latency_frames(&self) -> u32 {
+        self.plan.delay_plan.total_latency_frames
+    }
+
+    fn reset_click(&mut self) {
+        self.monitor_click.reset();
+        // RT: mask old samples until overwritten, without clearing a multi-MiB ring.
+        self.click_priming = self.monitor_latency_frames();
+    }
+
     pub(crate) fn set_metronome(&mut self, enabled: bool, gain: f32) {
-        self.monitor_click.set_gain(gain);
+        let enabled = enabled && self.plan.monitor_click_available();
+        self.click_gain = gain;
+        self.monitor_click
+            .set_gain(if self.plan.click_delay.is_some() {
+                1.0
+            } else {
+                gain
+            });
         if self.metronome_enabled != enabled {
-            self.monitor_click.reset();
+            self.reset_click();
             self.metronome_enabled = enabled;
+        }
+    }
+
+    fn render_click(&mut self, stereo: &mut [f32]) {
+        let Some(grid) = &self.plan.launcher_grid else {
+            return;
+        };
+        self.monitor_click.mix(grid, self.position, stereo);
+        if let Some(delay) = self.plan.click_delay.as_mut() {
+            for frame in stereo.chunks_exact_mut(2) {
+                let [left, right] = delay.process_sample(frame[0], frame[1]);
+                if self.click_priming > 0 {
+                    self.click_priming -= 1;
+                    frame.fill(0.0);
+                } else {
+                    frame[0] = left * self.click_gain;
+                    frame[1] = right * self.click_gain;
+                }
+            }
         }
     }
 
@@ -368,9 +408,7 @@ impl Processor {
             if let Some(monitor) = monitor {
                 self.mix_buses_with_cue::<METER>(block, Some(monitor.cue));
                 if self.playing && self.metronome_enabled {
-                    if let Some(grid) = &self.plan.launcher_grid {
-                        self.monitor_click.mix(grid, self.position, monitor.click);
-                    }
+                    self.render_click(monitor.click);
                 }
             } else {
                 self.mix_buses_with_cue::<METER>(block, None);
@@ -737,7 +775,7 @@ impl Processor {
 
     /// Applies a transport change at once; a seek target is held to 0..=2^40 frames.
     pub fn apply_transport(&mut self, request: Transport) {
-        self.monitor_click.reset();
+        self.reset_click();
         match request {
             Transport::Play => {
                 self.playing = true;
@@ -812,8 +850,19 @@ impl Processor {
                     let positions = (self.position, self.launcher_frame);
                     let carried =
                         plan.inherit_from(&mut self.plan, self.fade_frames, positions, steps);
+                    let keep_click = self.plan.monitor_click_available()
+                        && plan.monitor_click_available()
+                        && self.monitor_latency_frames() == plan.delay_plan.total_latency_frames;
+                    if keep_click {
+                        // RT: carry the fixed tap and its pending audio, retire all other storage with the old plan.
+                        std::mem::swap(&mut self.plan.click_delay, &mut plan.click_delay);
+                    }
                     let replaced = std::mem::replace(&mut self.plan, plan);
-                    self.monitor_click.grid_changed();
+                    if keep_click {
+                        self.monitor_click.grid_changed();
+                    } else {
+                        self.reset_click();
+                    }
                     let lost = healed(&replaced).saturating_sub(carried.healed);
                     self.count_lost(lost, carried.staged_lost);
                     self.rewind_cursors();

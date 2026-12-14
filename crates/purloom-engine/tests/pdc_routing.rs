@@ -1150,3 +1150,149 @@ fn loop_wrap_preserves_pdc_delay_history_without_silence_hole() {
         "Expected steady 1.25 after Seek latency warmup"
     );
 }
+
+fn check_live_click_after_mixer_pdc(latency: u32) {
+    use purloom_core::TrackMix;
+    use purloom_engine::{compile_live, host_pair, CueMix, DeviceFormat, ManualClock, PumpConfig};
+    use std::sync::Arc;
+
+    let mut project = Project::new();
+    let mut history = History::new();
+    let mut impulse_track = |name: &str, gain| {
+        let id = TrackId(
+            history
+                .do_changes(&mut project, Command::AddTrack { name: name.into() })
+                .unwrap()
+                .created[0],
+        );
+        history
+            .do_(
+                &mut project,
+                Command::SetTrackMix {
+                    id,
+                    mix: TrackMix {
+                        gain,
+                        ..TrackMix::default()
+                    },
+                },
+            )
+            .unwrap();
+        history
+            .do_(
+                &mut project,
+                Command::AddDevice {
+                    track: id,
+                    position: 0,
+                    kind: ModuleKind::new("test.impulse").unwrap(),
+                    module_version: 1,
+                    enabled: true,
+                    params: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        id
+    };
+    let dry = impulse_track("Dry", 0.25);
+    let wet = impulse_track("Wet", 0.5);
+    if latency != 0 {
+        history
+            .do_(
+                &mut project,
+                Command::AddDevice {
+                    track: wet,
+                    position: 1,
+                    kind: ModuleKind::new(match latency {
+                        256 => "test.lat256",
+                        4_096 => "test.lat4096",
+                        _ => panic!("unsupported delay: {latency}"),
+                    })
+                    .unwrap(),
+                    module_version: 1,
+                    enabled: true,
+                    params: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+    }
+
+    let mut store = AssetStore::new(std::env::temp_dir(), DEFAULT_BUDGET_BYTES);
+    let compiled = compile_live(&project, &mut store, &pdc_registry(), RATE).unwrap();
+    let delays = compiled.plan.delay_plan();
+    assert_eq!(delays.total_latency_frames, latency);
+    assert_eq!(delays.buses[&dry.0].intrinsic_latency_frames, 0);
+    assert_eq!(delays.buses[&dry.0].edge_delay_frames, latency);
+    assert_eq!(delays.buses[&wet.0].intrinsic_latency_frames, latency);
+    assert_eq!(delays.buses[&wet.0].edge_delay_frames, 0);
+
+    let config = PumpConfig {
+        stage_frames: 113,
+        declick: false,
+        ..PumpConfig::new(DeviceFormat::F32, 4)
+    };
+    let (mut control, mut pump) = host_pair(
+        EngineConfig::new(RATE),
+        config,
+        compiled.plan,
+        Arc::new(ManualClock::new(0)),
+    )
+    .unwrap();
+    control.set_cue_mix(CueMix {
+        output_pair: Some(1),
+        ..CueMix::default()
+    });
+    control.set_metronome_enabled(true);
+    control.play().unwrap();
+    let arrival = latency as usize;
+    let mut pcm = vec![0.0_f32; 4 * (arrival + 2_000)];
+    for chunk in pcm.chunks_mut(257 * 4) {
+        pump.render(chunk);
+    }
+    for (i, frame) in pcm.chunks_exact(4).enumerate() {
+        let expected = if i == arrival { 0.75 } else { 0.0 };
+        assert!(
+            (frame[0] - expected).abs() < 1e-6 && (frame[1] - expected).abs() < 1e-6,
+            "unaligned master at {i}: {frame:?}, expected {expected}"
+        );
+        assert_eq!(frame[2], frame[3]);
+    }
+    let onset = pcm.chunks_exact(4).position(|frame| frame[2].abs() > 1e-6);
+    assert_eq!(
+        onset,
+        Some(arrival),
+        "cue click must coincide with both compensated impulses"
+    );
+    let telemetry = control.telemetry();
+    let raw = telemetry.output_anchors().unwrap();
+    let compensated = telemetry.recording_anchors().unwrap();
+    assert_eq!(raw.0.frame, 257);
+    assert_eq!(raw.1.frame, (arrival + 2_000) as i64);
+    assert_eq!(telemetry.position(), raw.1.frame);
+    for (render, audible) in [(raw.0, compensated.0), (raw.1, compensated.1)] {
+        assert_eq!(audible.frame, render.frame - i64::from(latency));
+        assert_eq!(audible.time_ns, render.time_ns);
+    }
+    let mut malformed = [1_i16; 8];
+    pump.render(&mut malformed);
+    assert_eq!(malformed, [0; 8]);
+    assert!(telemetry.recording_anchors().is_none());
+    assert_eq!(telemetry.anchors_before_fault(), Some(raw));
+    assert_eq!(
+        telemetry.recording_anchors_before_fault(),
+        Some(compensated)
+    );
+}
+
+#[test]
+fn live_metronome_pdc_zero_matches_both_impulses() {
+    check_live_click_after_mixer_pdc(0);
+}
+
+#[test]
+fn live_metronome_pdc_256_matches_both_impulses() {
+    check_live_click_after_mixer_pdc(256);
+}
+
+#[test]
+fn live_metronome_pdc_4096_matches_both_impulses() {
+    check_live_click_after_mixer_pdc(4096);
+}

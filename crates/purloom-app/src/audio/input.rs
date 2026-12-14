@@ -134,7 +134,10 @@ impl Capture {
     }
 
     pub(crate) fn anchors_before_fault(&self) -> Option<(OutputAnchor, OutputAnchor)> {
-        self.shared.output.as_ref()?.anchors_before_fault()
+        self.shared
+            .output
+            .as_ref()?
+            .recording_anchors_before_fault()
     }
 
     pub(crate) fn first_sample_ns(&self) -> Option<u64> {

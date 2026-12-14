@@ -434,6 +434,7 @@ pub struct RenderPlan {
     pub(crate) launcher_grid: Option<LaunchGrid>,
     pub(crate) rate: Option<u32>,
     pub(crate) delay_plan: DelayPlan,
+    pub(crate) click_delay: Option<PdcDelay>,
     pub(crate) summary: GraphCompileSummary,
     pub(crate) cue_plan: Option<CuePlan>,
     pub(crate) mix_plan: Option<Box<MixPlan>>,
@@ -474,11 +475,18 @@ impl RenderPlan {
             launcher_grid: None,
             rate: None,
             delay_plan: DelayPlan::default(),
+            click_delay: None,
             summary: GraphCompileSummary::default(),
             cue_plan: None,
             mix_plan: None,
             flat_routes: None,
         }
+    }
+
+    /// A live grid with enough memory for a latency-aligned monitoring click.
+    pub fn monitor_click_available(&self) -> bool {
+        self.launcher_grid.is_some()
+            && (self.delay_plan.total_latency_frames == 0 || self.click_delay.is_some())
     }
 
     pub fn delay_plan(&self) -> &DelayPlan {

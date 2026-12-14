@@ -845,16 +845,20 @@ impl Active {
             .at_rate(clock.sample_rate)
             .map_err(|_| RecordingError::TransportChanged)?;
         let rate = i128::from(clock.sample_rate);
+        // DSP: keep fractional nanoseconds until converting once to native input frames.
         let origin = i128::from(anchor.time_ns);
-        let marker = self.marker.map(|tick| {
-            let distance = i128::from(anchor.frame) - i128::from(map.frame_at(tick));
-            origin - distance * NANOS_PER_SECOND / rate
-        });
         let first = i128::from(first);
-        let earliest = marker.unwrap_or(i128::from(self.clock.now_ns));
         let native_rate = i128::from(self.capture.rate);
-        let trim =
-            ((earliest - first).max(0) * native_rate + NANOS_PER_SECOND - 1) / NANOS_PER_SECOND;
+        let earliest = if let Some(tick) = self.marker {
+            let distance = i128::from(anchor.frame) - i128::from(map.frame_at(tick));
+            (origin - first) * rate - distance * NANOS_PER_SECOND
+        } else {
+            let punch = (i128::from(self.clock.now_ns) - first) * rate;
+            let zero = (origin - first) * rate - i128::from(anchor.frame) * NANOS_PER_SECOND;
+            punch.max(zero)
+        };
+        let unit = NANOS_PER_SECOND * rate;
+        let trim = (earliest.max(0) * native_rate + unit - 1) / unit;
         self.skip = u64::try_from(trim).map_err(|_| RecordingError::TransportChanged)?;
         if let Some(capture) = loop_capture {
             let native_map = tempo
@@ -865,15 +869,14 @@ impl Active {
             if period <= 0 {
                 return Err(RecordingError::TransportChanged);
             }
-            let late =
-                ((first - earliest).max(0) * native_rate + NANOS_PER_SECOND / 2) / NANOS_PER_SECOND;
+            let late = ((-earliest).max(0) * native_rate + unit / 2) / unit;
             capture.first_frame = begin + (late % i128::from(period)) as i64;
             status.start = Some(native_map.tick_at(capture.first_frame));
             return Ok(());
         }
-        let actual = first + trim * NANOS_PER_SECOND / native_rate;
+        let elapsed = (first - origin) * native_rate + trim * NANOS_PER_SECOND;
         let frame =
-            i128::from(anchor.frame) + ((actual - origin) * rate).div_euclid(NANOS_PER_SECOND);
+            i128::from(anchor.frame) + (elapsed * rate).div_euclid(NANOS_PER_SECOND * native_rate);
         let frame = i64::try_from(frame).map_err(|_| RecordingError::TransportChanged)?;
         let tick = map
             .tick_at(frame)

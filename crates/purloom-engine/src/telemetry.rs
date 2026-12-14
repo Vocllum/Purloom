@@ -42,6 +42,8 @@ pub struct OutputAnchor {
 pub(crate) struct OutputClock {
     version: AtomicU64,
     start_frame: AtomicI64,
+    start_pdc: AtomicU32,
+    pdc: AtomicU32,
     start_ns: AtomicU64,
     frame: AtomicI64,
     time_ns: AtomicU64,
@@ -49,7 +51,7 @@ pub(crate) struct OutputClock {
 }
 
 impl OutputClock {
-    pub(crate) fn publish(&self, anchor: Option<OutputAnchor>) {
+    pub(crate) fn publish(&self, anchor: Option<OutputAnchor>, pdc: u32) {
         let Some(anchor) = anchor else {
             self.ready.store(false, Ordering::SeqCst);
             return;
@@ -57,25 +59,36 @@ impl OutputClock {
         self.version.fetch_add(1, Ordering::SeqCst);
         if !self.ready.load(Ordering::SeqCst) {
             self.start_frame.store(anchor.frame, Ordering::SeqCst);
+            self.start_pdc.store(pdc, Ordering::SeqCst);
             self.start_ns.store(anchor.time_ns, Ordering::SeqCst);
         }
         self.frame.store(anchor.frame, Ordering::SeqCst);
+        self.pdc.store(pdc, Ordering::SeqCst);
         self.time_ns.store(anchor.time_ns, Ordering::SeqCst);
         self.ready.store(true, Ordering::SeqCst);
         self.version.fetch_add(1, Ordering::SeqCst);
     }
 
     fn read(&self) -> Option<(OutputAnchor, OutputAnchor)> {
+        self.snapshot(false)
+    }
+
+    fn snapshot(&self, audible: bool) -> Option<(OutputAnchor, OutputAnchor)> {
         let before = self.version.load(Ordering::SeqCst);
         let ready = self.ready.load(Ordering::SeqCst);
-        let start = OutputAnchor {
-            frame: self.start_frame.load(Ordering::SeqCst),
-            time_ns: self.start_ns.load(Ordering::SeqCst),
+        let anchor = |frame: &AtomicI64, time: &AtomicU64, latency: &AtomicU32| {
+            let raw = frame.load(Ordering::SeqCst);
+            OutputAnchor {
+                frame: if audible {
+                    raw.saturating_sub(i64::from(latency.load(Ordering::SeqCst)))
+                } else {
+                    raw
+                },
+                time_ns: time.load(Ordering::SeqCst),
+            }
         };
-        let latest = OutputAnchor {
-            frame: self.frame.load(Ordering::SeqCst),
-            time_ns: self.time_ns.load(Ordering::SeqCst),
-        };
+        let start = anchor(&self.start_frame, &self.start_ns, &self.start_pdc);
+        let latest = anchor(&self.frame, &self.time_ns, &self.pdc);
         let after = self.version.load(Ordering::SeqCst);
         (ready && before == after && before % 2 == 0).then_some((start, latest))
     }
@@ -138,6 +151,19 @@ impl Telemetry {
         (self.state() == HostState::Running)
             .then(|| self.output_clock.read())
             .flatten()
+    }
+
+    /// Capture uses what reached the speakers, including negative frames during PDC warm-up.
+    pub fn recording_anchors(&self) -> Option<(OutputAnchor, OutputAnchor)> {
+        (self.state() == HostState::Running)
+            .then(|| self.output_clock.snapshot(true))
+            .flatten()
+    }
+
+    /// The same latency-corrected anchors after a permanent fault, for salvaging a take.
+    pub fn recording_anchors_before_fault(&self) -> Option<(OutputAnchor, OutputAnchor)> {
+        self.fault_time_ns()?;
+        self.output_clock.snapshot(true)
     }
 
     /// The monotonic instant when this pump first entered permanent silence.
