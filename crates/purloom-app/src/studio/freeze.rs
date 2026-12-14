@@ -939,6 +939,38 @@ fn mask_isolated_track_to_range(
     Ok(has_audible)
 }
 
+fn isolate_pre_fx_audio(isolated: &mut Project, track_id: TrackId) -> Result<(), FreezeError> {
+    if isolated.clips_on_track(track_id).next().is_none()
+        || isolated
+            .track_note_clips(track_id)
+            .any(|clip| !clip.notes().is_empty())
+    {
+        return Ok(());
+    }
+    let track = isolated
+        .track(track_id)
+        .ok_or(FreezeError::MissingTrack(track_id))?;
+    let removals: Vec<_> = isolated
+        .lanes()
+        .values()
+        .filter(|lane| matches!(lane.target, Target::Param(_)))
+        .map(|lane| Command::RemoveLane { id: lane.id })
+        .chain(
+            track
+                .devices
+                .iter()
+                .rev()
+                .map(|device| Command::RemoveDevice { id: device.id }),
+        )
+        .collect();
+    for command in removals {
+        isolated
+            .apply(command)
+            .map_err(|err| FreezeError::Render(err.to_string()))?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_isolated_to_wav(
     isolated: &Project,
@@ -1698,6 +1730,9 @@ impl Studio {
         if !has_audible {
             return Err(FreezeError::EmptyTrack(track_id));
         }
+        if matches!(&target, BounceTarget::ReplaceOnTrack) {
+            isolate_pre_fx_audio(&mut isolated, track_id)?;
+        }
 
         let earliest = isolated
             .track_note_clips(track_id)
@@ -2050,6 +2085,9 @@ impl Studio {
         if let Err(err) =
             mask_isolated_track_to_range(&mut isolated, track_id, start_tick, end_tick)
         {
+            return Applied::failed(&err);
+        }
+        if let Err(err) = isolate_pre_fx_audio(&mut isolated, track_id) {
             return Applied::failed(&err);
         }
 
