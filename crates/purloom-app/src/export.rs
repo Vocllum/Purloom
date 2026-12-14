@@ -320,7 +320,7 @@ pub(crate) struct MixInsert {
 }
 
 impl MixInsert {
-    fn instantiate(&self, rate: u32) -> Result<HostedPluginSlot, Failure> {
+    pub(crate) fn instantiate(&self, rate: u32) -> Result<HostedPluginSlot, Failure> {
         use purloom_plugin_host::PluginWorkerSupervisor;
 
         let fail = |reason: String| {

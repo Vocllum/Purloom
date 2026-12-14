@@ -216,20 +216,41 @@ pub fn export_project_with_edge_fade<W: Write>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn export<W: Write>(
+/// Reject dry fallbacks or changing latency before an offline render is published.
+#[derive(Default)]
+pub struct OfflineInsertGuard {
+    priming: u64,
+    monitors: Vec<(String, u32, std::sync::Arc<crate::HostedPluginMonitor>)>,
+}
+
+impl OfflineInsertGuard {
+    pub const fn priming_frames(&self) -> u64 {
+        self.priming
+    }
+
+    pub fn validate(&self) -> Result<(), WavError> {
+        for (id, latency, monitor) in &self.monitors {
+            if monitor.status() != PluginStatus::Ready
+                || monitor.fault_count() != 0
+                || monitor.latency_frames() != *latency
+            {
+                return Err(WavError::Io(io::Error::other(format!(
+                    "插件 {id} 处理失败或延迟已改变，未发布此导出"
+                ))));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Build an offline plan with fresh insert instances, using the prepared project assets.
+pub fn compile_offline_mix(
     project: &Project,
-    store: &mut AssetStore,
+    store: &AssetStore,
     registry: &ModuleRegistry,
-    engine_rate: u32,
-    settings: &ExportSettings,
-    edge_fade_ms: Option<f64>,
-    dag_workers: usize,
+    rate: u32,
     inserts: Vec<HostedPluginSlot>,
-    out: W,
-) -> Result<ExportReport, ExportError> {
-    let rate = settings.rate.resolve(engine_rate)?;
-    prepare_assets(project, store, rate)?;
+) -> Result<(Compiled, OfflineInsertGuard), ExportError> {
     let mut latencies = BTreeMap::new();
     let mut monitors = Vec::with_capacity(inserts.len());
     for slot in &inserts {
@@ -239,17 +260,17 @@ fn export<W: Write>(
         }
         monitors.push((slot.descriptor().stable_id.clone(), latency, slot.monitor()));
     }
-    let mut compiled = match edge_fade_ms {
-        Some(ms) => compile_with_edge_fade(project, store, registry, rate, ms),
-        None if latencies.is_empty() => compile_with_project_fades(project, store, registry, rate),
-        None => compile_with_plugin_latencies(
+    let mut compiled = if latencies.is_empty() {
+        compile_with_project_fades(project, store, registry, rate)
+    } else {
+        compile_with_plugin_latencies(
             project,
             store,
             registry,
             rate,
             BypassPolicy::LatencyPreservingBypass,
             &latencies,
-        ),
+        )
     }?;
     if !inserts.is_empty()
         && compiled.diagnostics.iter().any(|d| {
@@ -267,13 +288,38 @@ fn export<W: Write>(
             return Err(io::Error::other(format!("导出时找不到插件轨道 {bus}")).into());
         }
     }
-    let mut span = export_span(project, &compiled, settings, rate)?;
     // The mixer aligns parallel paths to the latest bus, not to the requested output frame.
-    let mut priming = if latencies.values().any(|delay| *delay != 0) {
+    let priming = if latencies.values().any(|delay| *delay != 0) {
         u64::from(compiled.summary.total_latency_frames)
     } else {
         0
     };
+    Ok((compiled, OfflineInsertGuard { priming, monitors }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export<W: Write>(
+    project: &Project,
+    store: &mut AssetStore,
+    registry: &ModuleRegistry,
+    engine_rate: u32,
+    settings: &ExportSettings,
+    edge_fade_ms: Option<f64>,
+    dag_workers: usize,
+    inserts: Vec<HostedPluginSlot>,
+    out: W,
+) -> Result<ExportReport, ExportError> {
+    let rate = settings.rate.resolve(engine_rate)?;
+    prepare_assets(project, store, rate)?;
+    let (compiled, guard) = match edge_fade_ms {
+        Some(ms) => (
+            compile_with_edge_fade(project, store, registry, rate, ms)?,
+            OfflineInsertGuard::default(),
+        ),
+        None => compile_offline_mix(project, store, registry, rate, inserts)?,
+    };
+    let mut priming = guard.priming_frames();
+    let mut span = export_span(project, &compiled, settings, rate)?;
     if matches!(settings.range, ExportRange::Arrangement) && matches!(settings.tail, Tail::Auto) {
         span.frames = span
             .frames
@@ -308,16 +354,7 @@ fn export<W: Write>(
         render_frames,
         EXPORT_BLOCK_FRAMES,
         |block| {
-            for (id, latency, monitor) in &monitors {
-                if monitor.status() != PluginStatus::Ready
-                    || monitor.fault_count() != 0
-                    || monitor.latency_frames() != *latency
-                {
-                    return Err(WavError::Io(io::Error::other(format!(
-                        "插件 {id} 处理失败或延迟已改变，未发布此导出"
-                    ))));
-                }
-            }
+            guard.validate()?;
             let discard = priming.min((block.len() / usize::from(EXPORT_CHANNELS)) as u64);
             priming -= discard;
             let published = &block[discard as usize * usize::from(EXPORT_CHANNELS)..];

@@ -18,7 +18,7 @@ use purloom_core::{
 };
 use purloom_devices::ModuleRegistry;
 use purloom_engine::{
-    compile_with_project_fades, prepare_assets, render_blocks, EngineConfig, RenderError,
+    compile_offline_mix, prepare_assets, render_blocks, EngineConfig, HostedPluginSlot, RenderError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -950,6 +950,7 @@ fn render_isolated_to_wav(
     total_frames: u64,
     budget_bytes: u64,
     preroll: u64,
+    inserts: Vec<HostedPluginSlot>,
 ) -> Result<RenderedWav, FreezeError> {
     if total_frames == 0 || total_frames > MAX_RENDER_FRAMES {
         return Err(FreezeError::Render(format!(
@@ -963,8 +964,15 @@ fn render_isolated_to_wav(
     let registry = ModuleRegistry::builtin();
     prepare_assets(isolated, &mut store, rate)
         .map_err(|err| FreezeError::Render(err.to_string()))?;
-    let compiled = compile_with_project_fades(isolated, &store, &registry, rate)
+    let (compiled, guard) = compile_offline_mix(isolated, &store, &registry, rate, inserts)
         .map_err(|err| FreezeError::Render(err.to_string()))?;
+    let discard = preroll
+        .checked_add(guard.priming_frames())
+        .ok_or_else(|| FreezeError::Render("并轨预滚超出范围".into()))?;
+    let render_frames = total_frames
+        .checked_add(discard)
+        .filter(|n| *n <= MAX_RENDER_FRAMES)
+        .ok_or_else(|| FreezeError::Render("并轨时长超出范围".into()))?;
 
     let config = EngineConfig {
         voices: 1,
@@ -991,14 +999,15 @@ fn render_isolated_to_wav(
             .map_err(|err| io::Error::other(err.to_string()))?
             .with_dither_origin(start_frame.max(0) as u64);
 
-            let mut remaining = preroll;
+            let mut remaining = discard;
             render_blocks(
                 config,
                 plan,
                 start_frame - preroll as i64,
-                total_frames + preroll,
+                render_frames,
                 RENDER_BLOCK_FRAMES,
                 |block| {
+                    guard.validate()?;
                     let skip = remaining.min((block.len() / 2) as u64);
                     remaining -= skip;
                     let block = &block[skip as usize * 2..];
@@ -1157,6 +1166,11 @@ impl Studio {
             return Err(FreezeError::AlreadyFrozen(track_id));
         }
 
+        if self.plugin_records.values().any(|r| r.track_id == track_id) {
+            return Err(FreezeError::InvalidOptions(
+                "外部插件无法在解冻时安全还原，请并轨到新音轨。".into(),
+            ));
+        }
         let (rate, tail_frames) = options.validate(self.project.preferred_sample_rate())?;
         let (start_tick, content_end_tick) =
             track_audible_span(&self.project, track_id).ok_or(FreezeError::EmptyTrack(track_id))?;
@@ -1194,6 +1208,7 @@ impl Studio {
             total_frames,
             options.asset_budget_bytes,
             0,
+            Vec::new(),
         )?;
 
         let original_audio_clips: Vec<FrozenAudioClip> = self
@@ -1697,6 +1712,19 @@ impl Studio {
         let end_with_tail_tick = view.ceil_tick_at(start_frame + total_frames as i64);
         let tail_ticks = Tick(end_with_tail_tick.0.saturating_sub(end_tick.0));
 
+        let mut inserts = Vec::new();
+        if matches!(&target, BounceTarget::NewAudioTrack { .. }) {
+            let mix = self
+                .offline_mix(Some(track_id))
+                .map_err(FreezeError::Render)?;
+            for insert in mix.inserts {
+                inserts.push(
+                    insert
+                        .instantiate(rate)
+                        .map_err(|e| FreezeError::Render(e.into_lines().join("；")))?,
+                );
+            }
+        }
         let (rel_path, abs_path) = next_media_rel_path(
             &folder,
             &self.project,
@@ -1714,6 +1742,7 @@ impl Studio {
             total_frames,
             options.asset_budget_bytes,
             preroll,
+            inserts,
         )?;
 
         let mut commands = Vec::new();
@@ -2051,6 +2080,7 @@ impl Studio {
             total_frames,
             DEFAULT_BUDGET_BYTES,
             0,
+            Vec::new(),
         ) {
             Ok(r) => r,
             Err(err) => return Applied::failed(&err),

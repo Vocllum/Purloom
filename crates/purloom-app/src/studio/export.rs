@@ -122,21 +122,15 @@ impl Studio {
         self.project.snapshot()
     }
 
-    fn launch_export(
-        &mut self,
-        file: PathBuf,
-        request: ExportRequest,
-        asset_budget_bytes: u64,
-        publication: ExportPublication,
-    ) -> Result<(), String> {
-        if self.export.is_some() {
-            return Err(RUNNING.to_owned());
-        }
-        if self.lifecycle.replacing_or_closing() {
-            return Err(BUSY.to_owned());
-        }
+    pub(super) fn offline_mix(
+        &self,
+        only_track: Option<purloom_core::TrackId>,
+    ) -> Result<ExportMix, String> {
         let mut mix = ExportMix::new(self.dag_workers);
         for (&slot_id, record) in &self.plugin_records {
+            if only_track.is_some_and(|track| record.track_id != track) {
+                continue;
+            }
             if record.monitor.status() != purloom_engine::PluginStatus::Ready
                 || record.monitor.is_auto_bypassed()
             {
@@ -158,6 +152,23 @@ impl Studio {
                 insert,
             });
         }
+        Ok(mix)
+    }
+
+    fn launch_export(
+        &mut self,
+        file: PathBuf,
+        request: ExportRequest,
+        asset_budget_bytes: u64,
+        publication: ExportPublication,
+    ) -> Result<(), String> {
+        if self.export.is_some() {
+            return Err(RUNNING.to_owned());
+        }
+        if self.lifecycle.replacing_or_closing() {
+            return Err(BUSY.to_owned());
+        }
+        let mix = self.offline_mix(None)?;
         let wake = Arc::clone(&self.exec.wake);
         let job = ExportJob::start_with_mix(
             self.isolated_export_project(),

@@ -711,3 +711,106 @@ fn bounce_inside_a_sustained_note_matches_the_same_frames_of_the_full_take() {
         max_abs_diff(&wav, reference)
     );
 }
+
+fn hosted_print(studio: &mut Studio, track: TrackId, spec: purloom_engine::WorkerPluginSpec) {
+    let key = "test.print.fx";
+    let descriptor =
+        purloom_engine::make_mock_descriptor(71, key, purloom_engine::PluginFormat::Clap, 0);
+    studio.set_plugin_worker_spec(key.to_owned(), spec);
+    studio
+        .insert_external_plugin(71, track, descriptor)
+        .unwrap();
+}
+
+#[test]
+fn bounce_hosted_new_track_bakes_the_wet_signal_and_keeps_the_source_undoable() {
+    use purloom_engine::WorkerPluginSpec;
+    for (spec, gain) in [
+        (WorkerPluginSpec::Gain(0.25), 0.25),
+        (WorkerPluginSpec::DelayLatency(4355), 1.0),
+    ] {
+        let temp = TempDir::new("bounce-printed");
+        let (mut studio, track, _, _, _) = build_instrument_studio(temp.0.clone());
+        let rate = studio.project().preferred_sample_rate();
+        let view = studio.project().tempo_map().at_rate(rate).unwrap();
+        let start = Tick(PPQ / 3);
+        let end = Tick(PPQ * 2 / 3);
+        let lo = view.frame_at(start) as usize;
+        let hi = view.frame_at(end) as usize;
+        let full = render_project_span(studio.project(), &temp.0, rate, 0, hi as u64);
+        let reference = full[lo * 2..].iter().map(|x| x * gain).collect::<Vec<_>>();
+        assert!(rms(&reference) > 1e-4);
+        hosted_print(&mut studio, track, spec);
+        let before = studio.project().tracks().len();
+        let result = studio
+            .bounce_range_in_place(
+                track,
+                start,
+                end,
+                BounceTarget::NewAudioTrack { name: None },
+                FreezeOptions::default().with_tail_seconds(0.0),
+            )
+            .unwrap();
+        let (_, _, _, wav) = read_wav_f32(&temp.0.join(&result.rel_path));
+        assert_eq!(wav.len(), reference.len());
+        assert!(
+            max_abs_diff(&wav, &reference) < 1e-5,
+            "bounced FX delta {}",
+            max_abs_diff(&wav, &reference)
+        );
+        assert_eq!(studio.project().tracks().len(), before + 1);
+        assert!(studio.undo().changed);
+        assert_eq!(studio.project().tracks().len(), before);
+        assert!(studio.redo().changed);
+        assert_eq!(studio.project().tracks().len(), before + 1);
+        assert!(studio.remove_external_plugin(71));
+        validate_project(studio.project()).unwrap();
+    }
+}
+
+#[test]
+fn bounce_hosted_fault_does_not_create_a_dry_clip_or_leave_media() {
+    let temp = TempDir::new("bounce-fault");
+    let (mut studio, track, _, _, _) = build_instrument_studio(temp.0.clone());
+    hosted_print(
+        &mut studio,
+        track,
+        purloom_engine::WorkerPluginSpec::EmitNanOnBlock(1),
+    );
+    let before = studio.project().tracks().len();
+    let r = studio.bounce_range_in_place(
+        track,
+        Tick(0),
+        Tick(PPQ),
+        BounceTarget::NewAudioTrack { name: None },
+        FreezeOptions::default().with_tail_seconds(0.0),
+    );
+    assert!(
+        matches!(r, Err(FreezeError::Render(_) | FreezeError::Io(_))),
+        "{r:?}"
+    );
+    assert_eq!(studio.project().tracks().len(), before);
+    let media = temp.0.join("media");
+    assert!(!media.exists() || fs::read_dir(media).unwrap().next().is_none());
+    assert!(studio.remove_external_plugin(71));
+}
+
+#[test]
+fn freeze_hosted_without_a_restorable_bypass_preserves_the_live_project_and_points_to_bounce() {
+    let temp = TempDir::new("freeze-hosted");
+    let (mut studio, track, _, _, _) = build_instrument_studio(temp.0.clone());
+    hosted_print(
+        &mut studio,
+        track,
+        purloom_engine::WorkerPluginSpec::Gain(0.25),
+    );
+    let r = studio.freeze_track(track, FreezeOptions::default().with_tail_seconds(0.0));
+    assert!(
+        matches!(&r, Err(FreezeError::InvalidOptions(text)) if text.contains("并轨")),
+        "{r:?}"
+    );
+    assert!(!studio.is_track_frozen(track));
+    let media = temp.0.join("media");
+    assert!(!media.exists() || fs::read_dir(media).unwrap().next().is_none());
+    assert!(studio.remove_external_plugin(71));
+}
