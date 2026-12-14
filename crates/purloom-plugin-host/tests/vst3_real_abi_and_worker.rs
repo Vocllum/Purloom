@@ -1331,6 +1331,136 @@ mod faults {
     }
 
     #[test]
+    fn zero_input_instrument_keeps_note_edges_across_native_worker_and_bridge_blocks() {
+        let fixture = Fixture::new("instrument-edges");
+        let mut native = fixture.instantiate("instrument").unwrap();
+        let latency = native.latency_frames();
+        check_instrument_edges(&mut native, 0);
+        drop(native);
+
+        let desc = Vst3Library::load(&fixture.bundle)
+            .unwrap()
+            .descriptors(&fixture.bundle)
+            .unwrap()
+            .remove(0);
+        assert!(desc.supports_note_input);
+        let cfg = SupervisorConfig::default()
+            .with_worker_binary(worker_bin())
+            .with_audio_format(48_000, 64)
+            .with_process_timeout(Duration::from_secs(5));
+        let mut backend = WorkerSupervisorBackend::new(cfg.clone());
+        let mut worker = PluginWorkerSupervisor::spawn(cfg, backend.resolve_spec(&desc).unwrap())
+            .unwrap()
+            .for_offline_render();
+        assert_eq!(worker.latency_frames(), latency);
+        check_instrument_edges(&mut worker, 0);
+        worker.shutdown();
+
+        let mut bridge = backend.instantiate(&desc, 48_000, 64).unwrap();
+        assert_eq!(bridge.latency_frames(), latency + 64);
+        check_instrument_edges(bridge.as_mut(), 64);
+    }
+
+    fn check_instrument_edges(instance: &mut dyn PluginInstance, bridge_delay: usize) {
+        use std::time::Instant;
+
+        let on = |note_id, velocity| EventKind::NoteOn {
+            channel: 2,
+            key: 67,
+            note_id,
+            velocity,
+        };
+        let off = |note_id| EventKind::NoteOff {
+            channel: 2,
+            key: 67,
+            note_id,
+            velocity: 0.0,
+        };
+        let notes = [
+            (7, on(1, 0.5)),
+            (8, off(1)),
+            (8, on(2, 0.25)),
+            (14, on(3, 0.5)),
+            (25, off(2)),
+            (63, off(3)),
+            (64, on(4, 0.75)),
+            (71, EventKind::AllNotesOff),
+            (71, on(5, 0.125)),
+            (92, off(4)),
+            (127, EventKind::AllSoundOff),
+            (128, on(6, 0.5)),
+            (130, off(6)),
+        ];
+        let mut expected = vec![[0.0; 2]; bridge_delay];
+        let mut start = 0;
+        for (block, frames) in [8, 1, 17, 38, 64, 7, 64, 64].into_iter().enumerate() {
+            let gain = if block % 2 == 0 { 0.25_f32 } else { 0.5 };
+            let mut events = vec![Event {
+                sample_offset: 0,
+                flags: 0,
+                kind: EventKind::ParamValue {
+                    param_id: 0,
+                    cookie: 0,
+                    note_id: -1,
+                    port_index: 0,
+                    channel: 0,
+                    key: 0,
+                    value: gain.into(),
+                },
+            }];
+            for &(frame, kind) in &notes {
+                if (start..start + frames).contains(&frame) {
+                    events.push(Event {
+                        sample_offset: (frame - start) as u32,
+                        flags: 0,
+                        kind,
+                    });
+                }
+            }
+            let mut left = vec![f32::NAN; frames];
+            let mut right = vec![f32::NAN; frames];
+            instance
+                .process(&[], &mut [&mut left, &mut right], &events, &[])
+                .unwrap();
+            for i in 0..frames {
+                let frame = start + i;
+                let velocity = match frame {
+                    7 | 25..=62 | 128..=129 => 0.5,
+                    8..=13 => 0.25,
+                    14..=24 | 64..=70 => 0.75,
+                    71..=126 => 0.125,
+                    _ => 0.0,
+                };
+                let voice = gain * velocity;
+                expected.push([voice, -voice]);
+                assert_eq!(
+                    [left[i], right[i]],
+                    expected[frame],
+                    "bridge delay {bridge_delay}, frame {frame}"
+                );
+            }
+            start += frames;
+            // A new gain in the component state acknowledges this block, independent of worker load.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let state =
+                    Vst3StateEnvelope::decode(&instance.save_opaque_state().unwrap()).unwrap();
+                assert_eq!(&state.component_state[..4], b"TSYN");
+                if state.component_state[4..8] == gain.to_le_bytes() {
+                    let active = expected.last().unwrap()[0] != 0.0;
+                    assert_eq!(state.component_state[8], u8::from(active), "block {block}");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "worker did not acknowledge block {block}"
+                );
+                thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
     fn emergency_events_release_held_notes_at_their_sample_offset() {
         let fixture = Fixture::new("notes");
         let mut synth = fixture.instantiate("").unwrap();
