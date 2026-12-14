@@ -39,24 +39,40 @@ pub fn compile_events_within(
     track: TrackId,
     limit: usize,
 ) -> (EventTable, bool) {
-    let take_ranges: Vec<(Tick, Tick, ClipId)> = project
+    let mut take_windows = std::collections::BTreeMap::<ClipId, Vec<(Tick, Tick)>>::new();
+    for lane in project
         .take_lanes()
         .values()
         .filter(|lane| lane.track == track)
-        .flat_map(|lane| lane.active_ranges.iter().copied())
-        .collect();
+    {
+        if let Some(source) = lane.source_clip {
+            take_windows.entry(source).or_default();
+        }
+        for &(start, end, source) in &lane.active_ranges {
+            if start < end {
+                take_windows.entry(source).or_default().push((start, end));
+            }
+        }
+    }
     let mut gates = Vec::new();
     let mut mpe = Vec::new();
     for clip in project.track_note_clips(track) {
-        if take_ranges.iter().any(|&(_, _, id)| id == clip.id) {
-            for &(r_start, r_end, r_clip) in &take_ranges {
-                if r_clip == clip.id && r_end > r_start {
-                    extend_gates_range(project, &mut gates, &mut mpe, rates, clip, r_start, r_end);
-                }
-            }
-        } else {
+        let Some(windows) = take_windows.get_mut(&clip.id) else {
             extend_gates(project, &mut gates, &mut mpe, rates, clip);
+            continue;
+        };
+        windows.sort_unstable();
+        let Some((&(mut start, mut end), rest)) = windows.split_first() else {
+            continue;
+        };
+        for &(next_start, next_end) in rest {
+            if next_start > end {
+                extend_gates_range(project, &mut gates, &mut mpe, rates, clip, start, end);
+                start = next_start;
+            }
+            end = end.max(next_end);
         }
+        extend_gates_range(project, &mut gates, &mut mpe, rates, clip, start, end);
     }
     event_table(gates, mpe, limit)
 }

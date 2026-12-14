@@ -576,3 +576,161 @@ fn note_expression_compiles_gain_chance_release_velocity_and_mpe_envelopes() {
         "expected sampled pitch bend envelope breakpoints, got {pitch_points:?}"
     );
 }
+
+fn midi_take_lane(
+    studio: &mut Studio,
+    track: TrackId,
+    clip: purloom_core::ClipId,
+) -> purloom_core::LaneId {
+    let id = purloom_core::LaneId(studio.project.next_id());
+    studio.run(Command::AddTakeLane {
+        track,
+        name: format!("Take {}", id.0),
+    });
+    studio.run(Command::SetTakeLaneSourceClip {
+        id,
+        source_clip: Some(clip),
+    });
+    id
+}
+
+#[test]
+fn midi_take_unselected_passes_do_not_spend_event_budget_or_mute_the_arrangement() {
+    let mut studio = Studio::new();
+    let track = studio.track();
+    for key in [48, 52] {
+        let clip = note_clip(&mut studio, track, 0, 960);
+        let note = add_notes(&mut studio, clip, &[(0, 960, key, 100)])[0];
+        studio.run(Command::SetNoteExpression {
+            note,
+            expression: Some(purloom_core::NoteExpression {
+                pressure: 0.5,
+                ..Default::default()
+            }),
+        });
+        midi_take_lane(&mut studio, track, clip);
+    }
+    let ordinary = note_clip(&mut studio, track, 0, 960);
+    let melody = add_notes(&mut studio, ordinary, &[(240, 480, 72, 89)])[0];
+    let expected = gate_events(melody, (72, 89), 6000, 18000);
+    let rates = studio.project.tempo_map().at_rate(RATE).unwrap();
+    let full = compile_events(&studio.project, &rates, track);
+    assert_eq!(full.events.as_ref(), &expected);
+    assert_eq!(full.offs.as_ref(), &[(melody.0, 18000)]);
+    let (limited, cut) = compile_events_within(&studio.project, &rates, track, 2);
+    assert!(!cut);
+    assert_eq!(limited.events, full.events);
+}
+
+#[test]
+fn midi_take_comp_clips_both_edges_and_keeps_non_take_notes() {
+    let mut studio = Studio::new();
+    let track = studio.track();
+    let old = note_clip(&mut studio, track, 240, 960);
+    add_notes(&mut studio, old, &[(0, 960, 48, 100)]);
+    midi_take_lane(&mut studio, track, old);
+    let last = note_clip(&mut studio, track, 240, 960);
+    let hit = add_notes(
+        &mut studio,
+        last,
+        &[(0, 240, 60, 100), (120, 600, 64, 96), (480, 240, 70, 112)],
+    )[1];
+    let lane = midi_take_lane(&mut studio, track, last);
+    studio.run(Command::SetCompRegion {
+        take_lane: lane,
+        active_ranges: vec![(Tick(480), Tick(720), last)],
+    });
+    let ordinary = note_clip(&mut studio, track, 240, 960);
+    let melody = add_notes(&mut studio, ordinary, &[(0, 960, 72, 90)])[0];
+    let mut expected = gate_events(melody, (72, 90), 6000, 30000).to_vec();
+    expected.extend(gate_events(hit, (64, 96), 12000, 18000));
+    let table = table_of(&studio.project, track, RATE);
+    assert_eq!(table.events.to_vec(), sorted(expected));
+    assert_eq!(table.offs.as_ref(), &[(hit.0, 18000), (melody.0, 30000)]);
+}
+
+#[test]
+fn midi_take_clearing_the_last_region_stays_silent_until_source_is_unlinked() {
+    let mut studio = Studio::new();
+    let track = studio.track();
+    let clip = note_clip(&mut studio, track, 0, 960);
+    let note = add_notes(&mut studio, clip, &[(0, 960, 60, 100)])[0];
+    let lane = midi_take_lane(&mut studio, track, clip);
+    studio.run(Command::SetCompRegion {
+        take_lane: lane,
+        active_ranges: vec![(Tick(0), Tick(480), clip)],
+    });
+    assert_eq!(
+        table_of(&studio.project, track, RATE).events.as_ref(),
+        &gate_events(note, (60, 100), 0, 12000)
+    );
+    studio.run(Command::SetCompRegion {
+        take_lane: lane,
+        active_ranges: Vec::new(),
+    });
+    let muted = table_of(&studio.project, track, RATE);
+    assert!(
+        muted.events.is_empty() && muted.offs.is_empty(),
+        "{:?}",
+        muted.events
+    );
+    studio.run(Command::SetTakeLaneSourceClip {
+        id: lane,
+        source_clip: None,
+    });
+    assert_eq!(
+        table_of(&studio.project, track, RATE).events.as_ref(),
+        &gate_events(note, (60, 100), 0, 24000)
+    );
+}
+
+#[test]
+fn midi_take_contiguous_windows_of_one_source_do_not_retrigger_a_sustain() {
+    let mut studio = Studio::new();
+    let track = studio.track();
+    let clip = note_clip(&mut studio, track, 0, 960);
+    let note = add_notes(&mut studio, clip, &[(0, 960, 60, 100)])[0];
+    let lane = midi_take_lane(&mut studio, track, clip);
+    studio.run(Command::SetCompRegion {
+        take_lane: lane,
+        active_ranges: vec![
+            (Tick(0), Tick(240), clip),
+            (Tick(240), Tick(480), clip),
+            (Tick(720), Tick(960), clip),
+        ],
+    });
+    let table = table_of(&studio.project, track, RATE);
+    let mut expected = gate_events(note, (60, 100), 0, 12000).to_vec();
+    expected.extend(gate_events(note, (60, 100), 18000, 24000));
+    assert_eq!(table.events.to_vec(), expected);
+    assert_eq!(table.offs.as_ref(), &[(note.0, 12000), (note.0, 24000)]);
+}
+
+#[test]
+fn midi_take_ranges_on_multiple_lanes_can_bridge_without_merging_other_sources() {
+    let mut studio = Studio::new();
+    let track = studio.track();
+    let held = note_clip(&mut studio, track, 0, 960);
+    let first = add_notes(&mut studio, held, &[(0, 960, 64, 100)])[0];
+    let other = note_clip(&mut studio, track, 0, 960);
+    let second = add_notes(&mut studio, other, &[(0, 960, 67, 80)])[0];
+    let a = midi_take_lane(&mut studio, track, held);
+    let b = midi_take_lane(&mut studio, track, other);
+    studio.run(Command::SetCompRegion {
+        take_lane: a,
+        active_ranges: vec![(Tick(0), Tick(240), held), (Tick(480), Tick(720), held)],
+    });
+    studio.run(Command::SetCompRegion {
+        take_lane: b,
+        active_ranges: vec![
+            (Tick(120), Tick(360), held),
+            (Tick(360), Tick(480), held),
+            (Tick(720), Tick(960), other),
+        ],
+    });
+    let table = table_of(&studio.project, track, RATE);
+    let mut expected = gate_events(first, (64, 100), 0, 18000).to_vec();
+    expected.extend(gate_events(second, (67, 80), 18000, 24000));
+    assert_eq!(table.events.to_vec(), expected);
+    assert_eq!(table.offs.as_ref(), &[(first.0, 18000), (second.0, 24000)]);
+}
