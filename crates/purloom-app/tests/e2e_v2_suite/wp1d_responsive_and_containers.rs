@@ -5932,3 +5932,52 @@ fn rv1_eq_touch_can_continue_with_another_control_without_stopping() {
     app.dispatch(&[V2Action::Undo]);
     assert_eq!(app.studio().project().lanes(), &first);
 }
+
+#[test]
+fn pv5_04_native_export_identifies_temporary_plugin_loss() {
+    use purloom_engine::{make_mock_descriptor, PluginFormat, WorkerPluginSpec};
+    let dir = crate::harness::TempDir::new("warn-external");
+    let mut app = dirty_interactive_app(None);
+    let track = app
+        .studio()
+        .project()
+        .tracks()
+        .iter()
+        .find(|t| t.kind == purloom_core::TrackKind::AudioOrInstrument)
+        .unwrap()
+        .id;
+    let desc = make_mock_descriptor(1, "test.transfer", PluginFormat::Vst3, 0);
+    app.studio_mut()
+        .set_plugin_worker_spec(&desc.stable_id, WorkerPluginSpec::Gain(0.5));
+    app.studio_mut()
+        .insert_external_plugin(1, track, desc)
+        .unwrap();
+    for name in ["take.mid", "take.ump", "take.dawproject"] {
+        let path = dir.child(name);
+        let action = if name.ends_with(".dawproject") {
+            V2Action::ExportDawproject {
+                path: Some(path.clone()),
+            }
+        } else {
+            V2Action::ExportMidi {
+                path: Some(path.clone()),
+            }
+        };
+        app.dispatch_actions(&[action]);
+        assert!(path.is_file(), "{:?}", app.notices());
+        let notice = app.notices().last().unwrap();
+        assert!(
+            notice.contains(name) && notice.contains("未保留外部插件"),
+            "{notice}"
+        );
+    }
+    assert!(app.studio_mut().remove_external_plugin(1));
+    app.dispatch_actions(&[V2Action::ExportMidi {
+        path: Some(dir.child("plain.mid")),
+    }]);
+    let notice = app.notices().last().unwrap();
+    assert!(
+        notice.contains("plain.mid") && !notice.contains("未保留外部插件"),
+        "{notice}"
+    );
+}

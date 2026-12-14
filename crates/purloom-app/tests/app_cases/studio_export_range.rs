@@ -554,3 +554,46 @@ fn delivery_output_rebuild_keeps_the_audible_preset_until_explicit_recovery() {
     assert_eq!(changed.len(), retained.len());
     assert!(changed.iter().zip(retained).all(|(x, y)| *x == y));
 }
+
+#[test]
+fn interchange_loss_tracks_only_active_hosted_slots() {
+    use purloom_engine::WorkerPluginSpec;
+    use purloom_interchange::{LossDomain, LossSeverity};
+    let mut rig = Rig::new("hosted-interchange", None);
+    for index in 0..2 {
+        process_worker(&mut rig, index, WorkerPluginSpec::Gain(0.5));
+    }
+    let targets: Vec<_> = rig.studio.project().tracks()[..2]
+        .iter()
+        .enumerate()
+        .map(|(i, track)| format!("Track[{}].HostedPlugin[{}]", track.id.0, i + 1))
+        .collect();
+    for report in [
+        rig.studio
+            .export_smf(&rig.out.join("take.mid"), &Default::default())
+            .unwrap(),
+        rig.studio
+            .export_ump(&rig.out.join("take.ump"), false)
+            .unwrap(),
+        rig.studio.export_ump_events(true).unwrap().1,
+        rig.studio
+            .export_dawproject(&rig.out.join("take.dawproject"))
+            .unwrap(),
+    ] {
+        let lost: Vec<_> = report
+            .items_in_domain(LossDomain::PluginState)
+            .into_iter()
+            .filter(|item| item.severity == LossSeverity::Dropped)
+            .map(|item| item.source_locator.as_str())
+            .collect();
+        assert_eq!(lost, targets);
+    }
+    assert!(rig.studio.remove_external_plugin(1));
+    let (_, after) = rig.studio.export_ump_events(false).unwrap();
+    let items = after.items_in_domain(LossDomain::PluginState);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].source_locator, targets[1]);
+    assert!(rig.studio.remove_external_plugin(2));
+    let (_, cleared) = rig.studio.export_ump_events(false).unwrap();
+    assert!(cleared.items_in_domain(LossDomain::PluginState).is_empty());
+}

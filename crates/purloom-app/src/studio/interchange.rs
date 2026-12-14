@@ -2520,6 +2520,11 @@ pub(crate) fn loss_summary_zh(report: &LossReport) -> Option<String> {
     if !ignored.is_empty() {
         summary.push_str(&format!("，沿用工程{}", ignored.join("和")));
     }
+    if report.items.iter().any(|item| {
+        item.domain == LossDomain::PluginState && item.severity == LossSeverity::Dropped
+    }) {
+        summary.push_str("，未保留外部插件，保留音色请另导出 WAV");
+    }
     Some(summary)
 }
 
@@ -2531,11 +2536,25 @@ pub fn project_summary_counts(project: &Project) -> (usize, usize, usize) {
 }
 
 impl Studio {
+    pub(super) fn with_hosted_plugin_losses(&self, mut report: LossReport) -> LossReport {
+        for (slot, record) in &self.plugin_records {
+            report.push(
+                LossSeverity::Dropped,
+                LossDomain::PluginState,
+                format!("Track[{}].HostedPlugin[{slot}]", record.track_id.0),
+                "Live external plug-in instances and their settings are not included",
+                "Bounce to a new audio track or export WAV to keep the sound",
+            );
+        }
+        report
+    }
+
     pub fn export_dawproject(&self, path: &Path) -> Result<LossReport, InterchangeStudioError> {
         if !self.is_open() {
             return Err(InterchangeStudioError::NoProject);
         }
         export_project_dawproject(&self.project, self.folder.as_deref(), path)
+            .map(|report| self.with_hosted_plugin_losses(report))
     }
 
     pub fn import_dawproject(path: &Path) -> Result<(Project, LossReport), InterchangeStudioError> {
@@ -2656,6 +2675,7 @@ impl Studio {
             return Err(InterchangeStudioError::NoProject);
         }
         export_project_smf(&self.project, path, options)
+            .map(|report| self.with_hosted_plugin_losses(report))
     }
 
     pub fn import_smf(
@@ -2674,6 +2694,7 @@ impl Studio {
             return Err(InterchangeStudioError::NoProject);
         }
         export_project_ump(&self.project, path, midi2)
+            .map(|report| self.with_hosted_plugin_losses(report))
     }
 
     pub fn export_ump_events(
@@ -2691,7 +2712,7 @@ impl Studio {
             export_ump_midi1(&ir)?
         };
         report.merge(ump_report);
-        Ok((events, report))
+        Ok((events, self.with_hosted_plugin_losses(report)))
     }
 
     pub fn import_ump(path: &Path) -> Result<(Project, LossReport), InterchangeStudioError> {

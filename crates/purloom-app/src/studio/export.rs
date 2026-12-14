@@ -63,7 +63,7 @@ impl Studio {
                     project_to_interchange(self.project(), None, NoteTimingMode::SongAbsolute);
                 let (bytes, loss) = purloom_interchange::export_smf(&ir, &Default::default())?;
                 report.merge(loss);
-                (bytes, report)
+                (bytes, self.with_hosted_plugin_losses(report))
             }
             "dawproject" => {
                 let (ir, mut report) = project_to_interchange(
@@ -73,7 +73,7 @@ impl Studio {
                 );
                 let (bytes, loss) = purloom_interchange::export_dawproject_bytes(&ir)?;
                 report.merge(loss);
-                (bytes, report)
+                (bytes, self.with_hosted_plugin_losses(report))
             }
             _ => return Err(InterchangeStudioError::Mapping("未识别的导出格式".into())),
         };
