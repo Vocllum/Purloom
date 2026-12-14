@@ -972,6 +972,19 @@ impl V2Controller {
                 return;
             }
         }
+        if matches!(action, V2Action::Undo | V2Action::Redo) {
+            self.finish_active_gesture();
+            let redo = matches!(action, V2Action::Redo);
+            let losses = self.studio.history_insert_losses(redo);
+            if !losses.is_empty() {
+                self.ask_about_insert(super::InsertDecision::History {
+                    redo,
+                    revision: self.studio.revision(),
+                    losses,
+                });
+                return;
+            }
+        }
         self.apply_confirmed_action(action)
     }
 

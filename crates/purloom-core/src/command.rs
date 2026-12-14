@@ -718,6 +718,24 @@ impl Applied {
         !self.steps.is_empty()
     }
 
+    pub(crate) fn track_lifetime_edits(
+        &self,
+        id: TrackId,
+        direction: Direction,
+    ) -> impl DoubleEndedIterator<Item = &Edit> {
+        self.steps.iter().filter_map(move |step| {
+            let edit = match direction {
+                Direction::Undo => &step.inverse,
+                Direction::Redo => &step.forward,
+            };
+            match edit {
+                Edit::RestoreTrack { track, .. } if track.id == id => Some(edit),
+                Edit::RemoveTrack { id: removed } if *removed == id => Some(edit),
+                _ => None,
+            }
+        })
+    }
+
     pub(crate) fn restored_assets(&self, direction: Direction) -> impl Iterator<Item = &Asset> {
         self.steps.iter().filter_map(move |step| {
             let edit = match direction {

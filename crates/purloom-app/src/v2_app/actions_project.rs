@@ -99,13 +99,30 @@ impl V2Controller {
             InsertDecision::DeleteTrack { track, slot } => self
                 .workbench
                 .open_track_insert_deletion(target(*track, *slot)),
+            InsertDecision::History { redo, losses, .. } => {
+                let text = match losses.as_slice() {
+                    [] => return,
+                    [(track, slot)] => target(*track, *slot),
+                    _ => {
+                        let targets = losses
+                            .iter()
+                            .take(3)
+                            .map(|(track, slot)| format!("轨{}·槽{slot}", track.0))
+                            .collect::<Vec<_>>()
+                            .join("，");
+                        let more = if losses.len() > 3 { "…" } else { "" };
+                        format!("共 {} 个插件：{targets}{more}", losses.len())
+                    }
+                };
+                self.workbench.open_insert_history(*redo, text);
+            }
             InsertDecision::UseWithout { track, slot } => self
                 .workbench
                 .open_disconnected_insert(target(*track, *slot)),
         }
         self.pending_project = Some(PendingProject::TemporaryInserts {
             generation: self.studio.generation(),
-            loss_epoch: self.studio.disconnected_plugin_epoch(),
+            topology_epoch: self.studio.plugin_topology_epoch(),
             action,
         });
     }
@@ -114,11 +131,17 @@ impl V2Controller {
     pub(super) fn answer_temporary_inserts(&mut self, choice: UnsavedChoice) {
         let Some(PendingProject::TemporaryInserts {
             generation,
-            loss_epoch,
+            topology_epoch,
             action,
         }) = self.pending_project.take()
         else {
             return;
+        };
+        let history_direction = match &self.workbench.active_dialog {
+            Some(purloom_features::shell::ShellDialogSlot::HistoryWithInserts { redo, .. }) => {
+                Some(*redo)
+            }
+            _ => None,
         };
         self.workbench.close_dialog();
         if self.studio.generation() != generation {
@@ -130,7 +153,7 @@ impl V2Controller {
             }
             return;
         }
-        if self.studio.disconnected_plugin_epoch() != loss_epoch {
+        if self.studio.plugin_topology_epoch() != topology_epoch {
             self.record_notice("插件状态已更改，请重新确认。");
             return;
         }
@@ -142,6 +165,21 @@ impl V2Controller {
                 } else {
                     self.record_notice("轨道或插件已更改，未删除轨道。");
                 }
+            }
+            InsertDecision::History {
+                redo,
+                revision,
+                losses,
+            } => {
+                if history_direction != Some(redo)
+                    || self.studio.revision() != revision
+                    || self.studio.history_insert_losses(redo) != losses
+                {
+                    self.record_notice("工程或历史记录已更改，请重新确认。");
+                    return;
+                }
+                let step = if redo { V2Action::Redo } else { V2Action::Undo };
+                self.apply_confirmed_action(&step);
             }
             InsertDecision::UseWithout { track, slot } => {
                 let text = if !self.studio.acknowledge_disconnected_plugin(track, slot) {
@@ -611,15 +649,12 @@ impl V2Controller {
             }
 
             // C. History (2 variants)
-            V2Action::Undo => {
-                self.finish_active_gesture();
-                let applied = self.studio.undo();
-                self.workbench.delete_key_removes_track = false;
-                self.record_applied_message(applied.message);
-            }
-            V2Action::Redo => {
-                self.finish_active_gesture();
-                let applied = self.studio.redo();
+            V2Action::Undo | V2Action::Redo => {
+                let applied = if matches!(action, V2Action::Redo) {
+                    self.studio.redo()
+                } else {
+                    self.studio.undo()
+                };
                 self.workbench.delete_key_removes_track = false;
                 self.record_applied_message(applied.message);
             }
@@ -1134,6 +1169,138 @@ mod temporary_insert_tests {
     fn remove_and_undo(studio: &mut Studio, tracks: &[TrackId]) {
         assert!(studio.remove_tracks(tracks).changed);
         assert!(studio.undo().changed);
+    }
+
+    fn add_history_insert(app: &mut V2HeadlessApp, track: TrackId, slot: u64) {
+        let desc = make_mock_descriptor(2, "test.temporary", PluginFormat::Clap, 0);
+        app.studio_mut()
+            .insert_external_plugin(slot, track, desc)
+            .unwrap();
+    }
+
+    fn new_hosted_track(app: &mut V2HeadlessApp) -> TrackId {
+        app.dispatch_actions(&[V2Action::AddTrack {
+            kind: purloom_features::TrackKindVm::AudioOrInstrument,
+            name: Some("Lead".to_owned()),
+        }]);
+        let track = TrackId(app.workbench().vm.selected_track_id);
+        add_history_insert(app, track, 14);
+        track
+    }
+
+    fn history_key(app: &mut V2HeadlessApp, key: Key) {
+        let event = InputEvent::Key {
+            key,
+            mods: Modifiers {
+                ctrl: matches!(key, Key::Char(_)),
+                ..Modifiers::default()
+            },
+        };
+        app.tick(960, 600, 1.0, 0.016, &[event], 0.15);
+    }
+
+    #[test]
+    fn temporary_insert_history_ctrl_z_needs_consent_only_if_it_would_drop_an_insert() {
+        let (_root, mut app, slot) = song(PluginFormat::Clap);
+        app.dispatch_actions(&[V2Action::Undo, V2Action::Redo]);
+        assert!(app.workbench().active_dialog.is_none());
+        let track = new_hosted_track(&mut app);
+        let before = app.studio().history().undo_len();
+        app.dispatch_actions(&[V2Action::SetBpm {
+            bpm: 137.0,
+            phase: purloom_features::ControlPhase::Begin,
+        }]);
+        history_key(&mut app, Key::Char('z'));
+        assert!(app.workbench().active_dialog.is_none());
+        assert_eq!(app.studio().history().undo_len(), before);
+        assert!(app.studio().project().track(track).is_some());
+
+        for cancel in [Key::Enter, Key::Escape] {
+            history_key(&mut app, Key::Char('z'));
+            assert!(app.studio().external_plugin_monitor(14).is_some());
+            assert!(matches!(
+                app.workbench().active_dialog.as_ref(),
+                Some(purloom_features::shell::ShellDialogSlot::HistoryWithInserts { redo: false, target })
+                    if target.contains("Lead") && target.contains("槽 14")
+            ));
+            assert!(app.workbench().hit_stack().get(LEAVE).is_some());
+            history_key(&mut app, cancel);
+            assert!(app.workbench().active_dialog.is_none());
+            assert_eq!(app.studio().history().undo_len(), before);
+        }
+        history_key(&mut app, Key::Char('z'));
+        click(&mut app, LEAVE);
+        assert!(app.studio().project().track(track).is_none());
+        assert!(app.studio().external_plugin_monitor(slot).is_some());
+        assert_eq!(app.studio().history().undo_len(), before - 1);
+        history_key(&mut app, Key::Char('y'));
+        assert_eq!(disconnected(&app), [(track, 14)]);
+        assert!(app.workbench().active_dialog.is_none());
+    }
+
+    #[test]
+    fn temporary_insert_history_ctrl_y_rechecks_all_reinserted_tracks_as_one_step() {
+        let (_root, mut app, slot) = song(PluginFormat::Clap);
+        let track = app.studio().external_plugin_slot_latencies()[&slot].0;
+        let other = other_audio_track(&app, track);
+        remove_and_undo(app.studio_mut(), &[track, other]);
+        add_history_insert(&mut app, track, slot);
+        add_history_insert(&mut app, other, 14);
+        let before = app.studio().history().redo_len();
+        history_key(&mut app, Key::Char('y'));
+        assert_eq!(app.studio().history().redo_len(), before);
+        assert!(matches!(
+            app.workbench().active_dialog.as_ref(),
+            Some(purloom_features::shell::ShellDialogSlot::HistoryWithInserts { redo: true, target })
+                if target.contains("2 个插件") && target.contains(&format!("轨{}·槽{slot}", track.0))
+                    && target.contains(&format!("轨{}·槽14", other.0))
+        ));
+        assert!(app.workbench().hit_stack().get(LEAVE).is_some());
+        click(&mut app, BACK);
+        assert!(app.studio().external_plugin_monitor(slot).is_some());
+        assert!(app.studio().external_plugin_monitor(14).is_some());
+        history_key(&mut app, Key::Char('y'));
+        app.dispatch_actions(&[
+            V2Action::AnswerUnsaved(UnsavedChoice::Discard),
+            V2Action::Undo,
+        ]);
+        assert_eq!(app.studio().history().redo_len(), before - 1);
+        assert!(app.studio().project().track(track).is_none());
+        assert!(app.studio().project().track(other).is_none());
+    }
+
+    #[test]
+    fn temporary_insert_history_stale_confirm_cannot_undo_a_newer_edit_or_replacement() {
+        let (_root, mut app, _slot) = song(PluginFormat::Clap);
+        let track = new_hosted_track(&mut app);
+        for replace in [false, true] {
+            app.dispatch_actions(&[
+                V2Action::Undo,
+                V2Action::AnswerUnsaved(UnsavedChoice::Discard),
+            ]);
+            app.tick(960, 600, 1.0, 0.016, &[], 0.2);
+            assert!(app.workbench().hit_stack().get(LEAVE).is_some());
+            if replace {
+                assert!(app.studio_mut().remove_external_plugin(14));
+                add_history_insert(&mut app, track, 14);
+            } else {
+                assert!(
+                    app.studio_mut()
+                        .add_track_with_kind(
+                            "New edit".to_owned(),
+                            purloom_core::TrackKind::AudioOrInstrument,
+                            None,
+                        )
+                        .changed
+                );
+                assert!(app.studio_mut().undo().changed);
+            }
+            let before = app.studio().revision();
+            click(&mut app, LEAVE);
+            assert_eq!(app.studio().revision(), before);
+            assert!(app.studio().external_plugin_monitor(14).is_some());
+            assert!(app.workbench().active_dialog.is_none());
+        }
     }
 
     #[test]

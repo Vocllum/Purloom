@@ -175,7 +175,7 @@ pub(crate) enum PendingProject {
     Unsaved(crate::studio::Request),
     TemporaryInserts {
         generation: crate::lifecycle::Generation,
-        loss_epoch: u64,
+        topology_epoch: u64,
         action: InsertDecision,
     },
 }
@@ -183,8 +183,19 @@ pub(crate) enum PendingProject {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum InsertDecision {
     Leave(Box<V2Action>),
-    DeleteTrack { track: TrackId, slot: u64 },
-    UseWithout { track: TrackId, slot: u64 },
+    DeleteTrack {
+        track: TrackId,
+        slot: u64,
+    },
+    UseWithout {
+        track: TrackId,
+        slot: u64,
+    },
+    History {
+        redo: bool,
+        revision: u64,
+        losses: Vec<(TrackId, u64)>,
+    },
 }
 
 pub struct V2Controller {

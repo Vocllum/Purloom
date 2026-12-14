@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use crate::command::{Direction, Reverts};
+use crate::command::{Direction, Edit, Reverts};
 use crate::{
-    Applied, Asset, ChangeSet, Command, Error, Project, Result, DEFAULT_HISTORY_BYTES,
+    Applied, Asset, ChangeSet, Command, Error, Project, Result, TrackId, DEFAULT_HISTORY_BYTES,
     DEFAULT_HISTORY_ENTRIES,
 };
 
@@ -30,6 +30,23 @@ struct Entry {
     before: Position,
     after: Position,
     bytes: usize,
+}
+
+impl Entry {
+    fn removes_track(&self, id: TrackId, direction: Direction) -> bool {
+        let mut edits = self
+            .edits
+            .iter()
+            .flat_map(|edit| edit.track_lifetime_edits(id, direction));
+        let Some(first) = edits.next() else {
+            return false;
+        };
+        let last = edits.next_back().unwrap_or(first);
+        matches!(
+            (first, last),
+            (Edit::RemoveTrack { .. }, Edit::RemoveTrack { .. })
+        )
+    }
 }
 
 fn edits_bytes(edits: &[Applied]) -> usize {
@@ -196,6 +213,24 @@ impl History {
         }
     }
 
+    /// True only when the next available undo takes the track from present to absent.
+    pub fn undo_removes_track(&self, id: TrackId) -> bool {
+        self.group.is_none()
+            && self
+                .undo
+                .back()
+                .is_some_and(|entry| entry.removes_track(id, Direction::Undo))
+    }
+
+    /// True only when the next available redo takes the track from present to absent.
+    pub fn redo_removes_track(&self, id: TrackId) -> bool {
+        self.group.is_none()
+            && self
+                .redo
+                .last()
+                .is_some_and(|entry| entry.removes_track(id, Direction::Redo))
+    }
+
     pub fn undo_len(&self) -> usize {
         self.undo.len()
             + usize::from(
@@ -318,6 +353,111 @@ mod tests {
     use super::*;
     use crate::command::Step;
     use crate::Tick;
+
+    #[test]
+    fn track_removal_preview_only_reads_the_next_closed_entry() {
+        let mut project = Project::new();
+        let existing = project.add_track("Voice").unwrap();
+        let added = TrackId(project.next_id());
+        let mut history = History::new();
+        assert!(!history.undo_removes_track(existing));
+        assert!(!history.redo_removes_track(existing));
+        history
+            .do_(
+                &mut project,
+                Command::AddTrack {
+                    name: "Bass".into(),
+                },
+            )
+            .unwrap();
+        assert!(history.undo_removes_track(added));
+        history.begin_group().unwrap();
+        assert!(!history.undo_removes_track(added));
+        history.cancel_group(&mut project).unwrap();
+        history
+            .do_(
+                &mut project,
+                Command::RenameTrack {
+                    id: added,
+                    name: "Sub".into(),
+                },
+            )
+            .unwrap();
+        assert!(!history.undo_removes_track(added));
+        history.undo(&mut project).unwrap();
+        assert!(!history.redo_removes_track(added));
+        history.mark_saved();
+        assert!(history.undo_removes_track(added));
+        assert!(!history.undo_removes_track(existing));
+        assert_eq!((history.undo_len(), history.redo_len()), (1, 1));
+        assert!(!history.is_dirty());
+        assert!(history.undo(&mut project).unwrap());
+        assert!(project.track(added).is_none());
+        assert!(!history.redo_removes_track(added));
+    }
+
+    #[test]
+    fn track_removal_preview_matches_group_and_batch_net_changes_in_both_directions() {
+        let mut project = Project::new();
+        let kept = project.add_track("Keep").unwrap();
+        let deleted = project.add_track("Old").unwrap();
+        let mut history = History::new();
+        history.begin_group().unwrap();
+        let temporary = TrackId(project.next_id());
+        history
+            .do_(
+                &mut project,
+                Command::AddTrack {
+                    name: "Scratch".into(),
+                },
+            )
+            .unwrap();
+        let first = TrackId(project.next_id());
+        history
+            .do_(
+                &mut project,
+                Command::Batch(vec![
+                    Command::RemoveTrack { id: deleted },
+                    Command::AddTrack { name: "New".into() },
+                    Command::MoveTrack {
+                        id: kept,
+                        position: 1,
+                    },
+                    Command::RemoveTrack { id: temporary },
+                ]),
+            )
+            .unwrap();
+        let second = TrackId(project.next_id());
+        history
+            .do_(
+                &mut project,
+                Command::AddTrackWithKind {
+                    name: "Aux".into(),
+                    kind: crate::TrackKind::Return,
+                    parent_group: None,
+                },
+            )
+            .unwrap();
+        history.end_group().unwrap();
+        let ids = [kept, deleted, temporary, first, second];
+        assert_eq!(
+            ids.map(|id| history.undo_removes_track(id)),
+            [false, false, false, true, true]
+        );
+        assert!(history.undo(&mut project).unwrap());
+        history.begin_group().unwrap();
+        assert!(!history.redo_removes_track(deleted));
+        history.cancel_group(&mut project).unwrap();
+        assert_eq!(
+            ids.map(|id| history.redo_removes_track(id)),
+            [false, true, false, false, false]
+        );
+        assert!(history.redo(&mut project).unwrap());
+        assert_eq!(
+            ids.map(|id| project.track(id).is_some()),
+            [true, false, false, true, true]
+        );
+    }
 
     #[test]
     fn an_entry_counts_its_own_size_and_that_of_its_command_and_every_step() {

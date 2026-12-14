@@ -126,6 +126,7 @@ pub enum ShellDialogSlot {
     UnsavedChanges { save_as: bool },
     TemporaryInserts,
     DeleteTrackWithInsert { target: String },
+    HistoryWithInserts { redo: bool, target: String },
     DisconnectedInsert { target: String },
     LeaveWithDisconnectedInserts,
     PluginScan { status: String },
@@ -588,6 +589,10 @@ impl V2Workbench {
 
     pub fn open_track_insert_deletion(&mut self, target: String) {
         self.open_project_prompt(ShellDialogSlot::DeleteTrackWithInsert { target });
+    }
+
+    pub fn open_insert_history(&mut self, redo: bool, target: String) {
+        self.open_project_prompt(ShellDialogSlot::HistoryWithInserts { redo, target });
     }
 
     pub fn open_disconnected_insert(&mut self, target: String) {
@@ -3446,6 +3451,7 @@ impl ShellDialogSlot {
             self,
             Self::TemporaryInserts
                 | Self::DeleteTrackWithInsert { .. }
+                | Self::HistoryWithInserts { .. }
                 | Self::DisconnectedInsert { .. }
                 | Self::LeaveWithDisconnectedInserts
         )
@@ -3465,6 +3471,7 @@ fn layout_active_dialog(
         ShellDialogSlot::UnsavedChanges { .. }
         | ShellDialogSlot::TemporaryInserts
         | ShellDialogSlot::DeleteTrackWithInsert { .. }
+        | ShellDialogSlot::HistoryWithInserts { .. }
         | ShellDialogSlot::DisconnectedInsert { .. }
         | ShellDialogSlot::LeaveWithDisconnectedInserts => {
             let temporary_inserts = dialog.is_insert_prompt();
@@ -3610,6 +3617,20 @@ fn paint_active_dialog(
                     target.as_str(),
                     "撤销能恢复轨道，不能恢复插件及设置。",
                     "确认删除",
+                ),
+                ShellDialogSlot::HistoryWithInserts { redo, target } => (
+                    if *redo {
+                        "重做会移除外部插件"
+                    } else {
+                        "撤销会移除外部插件"
+                    },
+                    target.as_str(),
+                    "恢复轨道也无法找回插件及设置。",
+                    if *redo {
+                        "确认重做"
+                    } else {
+                        "确认撤销"
+                    },
                 ),
                 ShellDialogSlot::DisconnectedInsert { target } => (
                     "外部插件失联，尚未导出",

@@ -230,6 +230,7 @@ impl Studio {
             },
         );
         self.disconnected_plugins.remove(&track_id);
+        self.plugin_topology_epoch = self.plugin_topology_epoch.saturating_add(1);
         Ok(fence)
     }
 
@@ -245,6 +246,7 @@ impl Studio {
         }
         self.plugin_records.remove(&slot_id);
         self.plugin_states.remove(&slot_id);
+        self.plugin_topology_epoch = self.plugin_topology_epoch.saturating_add(1);
         true
     }
 
@@ -263,7 +265,7 @@ impl Studio {
             }
             self.plugin_states.remove(id);
             self.disconnected_plugins.insert(record.track_id, *id);
-            self.disconnected_plugin_epoch = self.disconnected_plugin_epoch.saturating_add(1);
+            self.plugin_topology_epoch = self.plugin_topology_epoch.saturating_add(1);
             false
         });
     }
@@ -377,7 +379,7 @@ impl Studio {
             if let Err(error) = restored {
                 self.plugin_states.remove(&id);
                 self.disconnected_plugins.insert(record.track_id, id);
-                self.disconnected_plugin_epoch = self.disconnected_plugin_epoch.saturating_add(1);
+                self.plugin_topology_epoch = self.plugin_topology_epoch.saturating_add(1);
                 self.warn(format!(
                     "音频输出已重建，但无法恢复外部插件槽 {id}。{error}"
                 ));
@@ -385,8 +387,28 @@ impl Studio {
         }
     }
 
-    pub(crate) fn disconnected_plugin_epoch(&self) -> u64 {
-        self.disconnected_plugin_epoch
+    pub(crate) fn history_insert_losses(&self, redo: bool) -> Vec<(TrackId, u64)> {
+        if self.plugin_records.is_empty() || !self.is_open() || self.editor.busy() {
+            return Vec::new();
+        }
+        let mut losses = Vec::new();
+        for (&slot, record) in &self.plugin_records {
+            let track = record.track_id;
+            let removed = if redo {
+                self.history.redo_removes_track(track)
+            } else {
+                self.history.undo_removes_track(track)
+            };
+            if removed {
+                losses.push((track, slot));
+            }
+        }
+        losses.sort_unstable();
+        losses
+    }
+
+    pub(crate) fn plugin_topology_epoch(&self) -> u64 {
+        self.plugin_topology_epoch
     }
 
     pub fn disconnected_plugin_slots(&self) -> impl Iterator<Item = (TrackId, u64)> + '_ {
@@ -410,6 +432,7 @@ impl Studio {
             return false;
         }
         self.disconnected_plugins.remove(&track);
+        self.plugin_topology_epoch = self.plugin_topology_epoch.saturating_add(1);
         true
     }
 
