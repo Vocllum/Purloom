@@ -1,6 +1,6 @@
 use purloom_core::{ClipId, Command, History, Project, Tick, TrackId};
 
-use super::edits::{split_commands, warped_clip_end};
+use super::edits::{split_commands, warped_clip_end, TAKE_SPLIT_HINT};
 use super::{Applied, Editor};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,6 +85,9 @@ impl RangePlan {
             return Ok(());
         }
         let copy = edit == RangeEdit::Duplicate;
+        if (copy || start < lo || hi < end) && self.preview.clip_referenced_by_take_lane(id) {
+            return Err(TAKE_SPLIT_HINT.to_owned());
+        }
         if copy {
             id = self.create(if audio.is_some() {
                 Command::DuplicateAudioClip { id, track, start }

@@ -9,6 +9,8 @@ use super::drag::Drag;
 use super::geometry::step_at;
 use super::{Applied, Editor, Scene, ViewContext};
 
+pub(super) const TAKE_SPLIT_HINT: &str = "所选片段属于录音分轨，请先合成分轨或并轨到新音轨。";
+
 fn selected_clips(editor: &Editor, project: &Project) -> Vec<Clip> {
     let found = editor.selection.clips.iter();
     found
@@ -163,7 +165,7 @@ fn normalized_warp_pins(
     Some((spec.mode, raw))
 }
 
-pub(super) fn warped_clip_end(project: &Project, clip: &Clip) -> Option<Tick> {
+pub(crate) fn warped_clip_end(project: &Project, clip: &Clip) -> Option<Tick> {
     let base_end = project.clip_end(clip.id)?;
     if clip.stretch_length.is_some() {
         return Some(base_end);
@@ -765,14 +767,20 @@ impl Editor {
         let mut commands = Vec::new();
         for clip in &clips {
             if let Some(split) = split_commands_with_next_id(project, clip, at, &mut next_id) {
+                if project.clip_referenced_by_take_lane(clip.id) {
+                    return Applied::failed(&TAKE_SPLIT_HINT);
+                }
                 commands.extend(split);
             }
         }
-        commands.extend(
-            note_clips
-                .iter()
-                .filter_map(|clip| split_note_command(clip, at)),
-        );
+        for clip in note_clips {
+            if let Some(split) = split_note_command(clip, at) {
+                if project.clip_referenced_by_take_lane(clip.id) {
+                    return Applied::failed(&TAKE_SPLIT_HINT);
+                }
+                commands.push(split);
+            }
+        }
         if commands.is_empty() {
             return Applied::failed(&"所选片段无法在此位置分割");
         }

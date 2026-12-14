@@ -5,16 +5,16 @@ use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 
 use purloom_audio_io::{
-    atomic_write_stream_with, AssetStore, Dither, ImportedWav, NoopWriteHook, OutputFormat,
-    PyramidBuilder, WavWriter, WaveformPyramid, DEFAULT_BUDGET_BYTES, MAX_SAMPLE_RATE,
-    MIN_SAMPLE_RATE,
+    atomic_write_stream_with, AssetIntegrity, AssetStore, Dither, ImportedWav, NoopWriteHook,
+    OutputFormat, PyramidBuilder, WavWriter, WaveformPyramid, DEFAULT_BUDGET_BYTES,
+    MAX_SAMPLE_RATE, MIN_SAMPLE_RATE,
 };
 use purloom_core::{
     path_key, validate_track_name, AssetId, ChangeSet, Clip, ClipId, ClipMixProps, ClipWarpSpec,
-    Command, CueRouting, Device, DeviceId, ExprBreakpoint, LauncherClip, ModuleKind, NewNote,
-    NoteClip, NoteExpression, NoteId, Panel, PanelId, Project, SegmentCurve, Suite, SuiteInit,
-    Target, Tick, TrackId, TrackKind, TrackMix, WarpPin, WarpStretchMode, MAX_NAME_BYTES, MAX_TIME,
-    SUITE_KIND,
+    Command, CueRouting, Device, DeviceId, ExprBreakpoint, LaneId, LauncherClip, ModuleKind,
+    NewNote, NoteClip, NoteExpression, NoteId, Panel, PanelId, Project, SegmentCurve, Suite,
+    SuiteInit, Target, Tick, TrackId, TrackKind, TrackMix, WarpPin, WarpStretchMode,
+    MAX_NAME_BYTES, MAX_TIME, SUITE_KIND,
 };
 use purloom_devices::ModuleRegistry;
 use purloom_engine::{
@@ -167,6 +167,26 @@ pub struct FrozenNoteClip {
     pub notes: Vec<FrozenNote>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenTakeBinding {
+    pub lane: LaneId,
+    pub source_clip: Option<ClipId>,
+    pub active_ranges: Vec<(Tick, Tick, ClipId)>,
+}
+
+pub type FrozenSampleBindings = BTreeMap<(DeviceId, String), AssetId>;
+
+fn active_samples(device: &Device, samples: &mut FrozenSampleBindings) {
+    for (slot, asset) in &device.assets {
+        samples.insert((device.id, slot.as_str().to_owned()), *asset);
+    }
+    if let Some(inner) = &device.inner {
+        for child in inner.nodes.iter().filter(|child| child.enabled) {
+            active_samples(child, samples);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrozenTrackRecord {
     pub track_id: TrackId,
@@ -182,6 +202,166 @@ pub struct FrozenTrackRecord {
     pub device_states: Vec<FrozenDeviceState>,
     pub original_audio_clips: Vec<FrozenAudioClip>,
     pub original_note_clips: Vec<FrozenNoteClip>,
+    pub original_takes: Vec<FrozenTakeBinding>,
+    pub original_samples: FrozenSampleBindings,
+}
+
+impl FrozenTrackRecord {
+    fn check_frozen_clip(&self, project: &Project) -> Result<(), FreezeError> {
+        let Some(clip) = project.clips().get(&self.frozen_clip_id) else {
+            return Ok(());
+        };
+        if clip.track != self.track_id
+            || clip.asset != self.frozen_asset_id
+            || clip.start != self.start_tick
+            || clip.source_offset != 0
+            || clip.source_frames != self.frames
+            || clip.stretch_length.is_some()
+            || project
+                .clip_mix_props(clip.id)
+                .is_some_and(|props| *props != ClipMixProps::default())
+            || project.clip_warp_spec(clip.id).is_some()
+            || project.container_of_clip(clip.id).is_some()
+            || project.clip_links().contains_key(&clip.id)
+        {
+            return Err(FreezeError::InvalidOptions(
+                "冻结片段已移动或编辑。请先撤销改动，或另存已编辑的片段并移除冻结片段后再解冻。"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_original_media(
+        &self,
+        project: &Project,
+        folder: Option<&Path>,
+    ) -> Result<(), FreezeError> {
+        let mut current = FrozenSampleBindings::new();
+        let mut sources: BTreeSet<_> = self
+            .original_audio_clips
+            .iter()
+            .map(|clip| clip.asset)
+            .collect();
+        let track = project
+            .track(self.track_id)
+            .ok_or(FreezeError::MissingTrack(self.track_id))?;
+        let devices: BTreeMap<_, _> = track
+            .devices
+            .iter()
+            .map(|device| (device.id, device))
+            .collect();
+        for state in self.device_states.iter().filter(|state| state.was_enabled) {
+            let device = devices.get(&state.device_id).ok_or_else(|| {
+                FreezeError::InvalidOptions(format!(
+                    "原设备 #{} 已移除或移到别轨。请先还原设备，冻结音频已保留。",
+                    state.device_id.0
+                ))
+            })?;
+            active_samples(device, &mut current);
+        }
+        if self
+            .original_samples
+            .iter()
+            .any(|(slot, id)| current.get(slot) != Some(id))
+        {
+            return Err(FreezeError::InvalidOptions(
+                "冻结后音源的采样分配已更改。请先还原原采样，冻结音频已保留。".into(),
+            ));
+        }
+        sources.extend(current.into_values());
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let root = folder.ok_or(FreezeError::MissingProjectFolder)?;
+        let store = AssetStore::new(root.to_path_buf(), DEFAULT_BUDGET_BYTES);
+        for id in sources {
+            let asset = project.assets().get(&id).ok_or_else(|| {
+                FreezeError::InvalidOptions(format!(
+                    "原素材 #{} 已移除。请先恢复素材，冻结音频已保留。",
+                    id.0
+                ))
+            })?;
+            if !matches!(store.probe_asset(asset), AssetIntegrity::Ok { .. }) {
+                return Err(FreezeError::InvalidOptions(format!(
+                    "原素材 #{} 缺失或已改变。请恢复原文件后再解冻，冻结音频已保留。",
+                    id.0
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_takes(
+        &self,
+        project: &Project,
+        audio: &[ClipId],
+        notes: &[ClipId],
+        commands: &mut Vec<Command>,
+    ) -> Result<(), FreezeError> {
+        let conflict = || {
+            FreezeError::InvalidOptions(
+                "冻结后录音分轨已改动。请先还原分轨，冻结音频已保留。".into(),
+            )
+        };
+        if project.take_lanes().values().any(|lane| {
+            lane.source_clip == Some(self.frozen_clip_id)
+                || lane
+                    .active_ranges
+                    .iter()
+                    .any(|&(_, _, id)| id == self.frozen_clip_id)
+        }) {
+            return Err(conflict());
+        }
+        if self.original_takes.is_empty() {
+            return Ok(());
+        }
+        let ids: BTreeMap<_, _> = self
+            .original_audio_clips
+            .iter()
+            .map(|clip| clip.original_clip_id)
+            .chain(
+                self.original_note_clips
+                    .iter()
+                    .map(|clip| clip.original_clip_id),
+            )
+            .zip(audio.iter().chain(notes).copied())
+            .collect();
+        let remap = |id: ClipId| {
+            ids.get(&id).copied().ok_or_else(|| {
+                FreezeError::InvalidOptions("录音分轨找不到对应的原片段，冻结音频已保留。".into())
+            })
+        };
+        let mut seen = BTreeSet::new();
+        for binding in &self.original_takes {
+            let unchanged = project.take_lanes().get(&binding.lane).is_some_and(|lane| {
+                lane.track == self.track_id
+                    && lane.source_clip.is_none()
+                    && lane.active_ranges.is_empty()
+            });
+            if !unchanged || !seen.insert(binding.lane) {
+                return Err(conflict());
+            }
+            if let Some(clip) = binding.source_clip {
+                commands.push(Command::SetTakeLaneSourceClip {
+                    id: binding.lane,
+                    source_clip: Some(remap(clip)?),
+                });
+            }
+            if !binding.active_ranges.is_empty() {
+                let active_ranges = binding
+                    .active_ranges
+                    .iter()
+                    .map(|&(a, b, c)| Ok((a, b, remap(c)?)))
+                    .collect::<Result<Vec<_>, FreezeError>>()?;
+                commands.push(Command::SetCompRegion {
+                    take_lane: binding.lane,
+                    active_ranges,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -241,6 +421,17 @@ struct FreezeSnapshotBlob {
     device_states: Vec<DeviceStateBlob>,
     original_audio_clips: Vec<AudioClipBlob>,
     original_note_clips: Vec<NoteClipBlob>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    original_takes: Vec<TakeBindingBlob>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    original_samples: Vec<(u64, String, u64)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TakeBindingBlob {
+    lane: u64,
+    source_clip: Option<u64>,
+    active_ranges: Vec<(i64, i64, u64)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -518,6 +709,24 @@ fn record_to_blob(record: &FrozenTrackRecord) -> FreezeSnapshotBlob {
                 was_enabled: s.was_enabled,
             })
             .collect(),
+        original_samples: record
+            .original_samples
+            .iter()
+            .map(|((device, slot), asset)| (device.0, slot.clone(), asset.0))
+            .collect(),
+        original_takes: record
+            .original_takes
+            .iter()
+            .map(|binding| TakeBindingBlob {
+                lane: binding.lane.0,
+                source_clip: binding.source_clip.map(|clip| clip.0),
+                active_ranges: binding
+                    .active_ranges
+                    .iter()
+                    .map(|&(a, b, c)| (a.0, b.0, c.0))
+                    .collect(),
+            })
+            .collect(),
         original_audio_clips: record
             .original_audio_clips
             .iter()
@@ -592,6 +801,24 @@ fn decode_frozen_track_record(track_id: TrackId, device: &Device) -> Option<Froz
             .map(|s| FrozenDeviceState {
                 device_id: DeviceId(s.device_id),
                 was_enabled: s.was_enabled,
+            })
+            .collect(),
+        original_samples: blob
+            .original_samples
+            .into_iter()
+            .map(|(device, slot, asset)| ((DeviceId(device), slot), AssetId(asset)))
+            .collect(),
+        original_takes: blob
+            .original_takes
+            .into_iter()
+            .map(|binding| FrozenTakeBinding {
+                lane: LaneId(binding.lane),
+                source_clip: binding.source_clip.map(ClipId),
+                active_ranges: binding
+                    .active_ranges
+                    .into_iter()
+                    .map(|(a, b, c)| (Tick(a), Tick(b), ClipId(c)))
+                    .collect(),
             })
             .collect(),
         original_audio_clips: blob
@@ -939,15 +1166,95 @@ fn mask_isolated_track_to_range(
     Ok(has_audible)
 }
 
+fn replay_fx(studio: &Studio, track: &purloom_core::Track) -> Result<Vec<DeviceId>, FreezeError> {
+    use purloom_core::{PortDir, PortDomain};
+    use purloom_devices::{Dir, Domain};
+
+    let ambiguous = || {
+        FreezeError::InvalidOptions("无法将 MIDI 音源与原轨效果安全分开，请并轨到新音轨。".into())
+    };
+    if studio
+        .project()
+        .track_io_route(track.id)
+        .is_some_and(|io| io.sidechain_source.is_some())
+    {
+        return Err(ambiguous());
+    }
+    let mut replay = Vec::new();
+    let mut after_effect = false;
+    for device in &track.devices {
+        if !device.enabled {
+            replay.push(device.id);
+            continue;
+        }
+        let (audio_in, audio_out, events_in) = if let Some(suite) = &device.inner {
+            if suite
+                .ports
+                .iter()
+                .any(|p| p.key.as_str().starts_with("mod."))
+                || suite.wires.iter().any(|wire| {
+                    wire.to
+                        .node
+                        .is_some_and(|dest| track.devices.iter().any(|other| other.id == dest))
+                })
+            {
+                return Err(ambiguous());
+            }
+            let has = |domain, dir| {
+                suite
+                    .ports
+                    .iter()
+                    .any(|p| p.domain == domain && p.dir == dir)
+            };
+            (
+                has(PortDomain::Audio, PortDir::In),
+                has(PortDomain::Audio, PortDir::Out),
+                has(PortDomain::Event, PortDir::In),
+            )
+        } else {
+            let module = studio
+                .graph_module(device.kind.as_str(), device.module_version)
+                .ok_or_else(ambiguous)?;
+            let has = |domain, dir| {
+                module
+                    .ports
+                    .iter()
+                    .any(|p| p.domain == domain && p.dir == dir)
+            };
+            (
+                has(Domain::Audio, Dir::In),
+                has(Domain::Audio, Dir::Out),
+                has(Domain::Event, Dir::In),
+            )
+        };
+        match (audio_in, audio_out, events_in) {
+            (true, true, false) => {
+                after_effect = true;
+                replay.push(device.id);
+            }
+            (false, true, true) if !after_effect => {}
+            (false, false, _) => {}
+            _ => return Err(ambiguous()),
+        }
+    }
+    Ok(replay)
+}
+
 fn isolate_pre_fx_audio(
     studio: &Studio,
     isolated: &mut Project,
     track_id: TrackId,
-) -> Result<(), FreezeError> {
-    if isolated
+) -> Result<Option<TrackId>, FreezeError> {
+    let has_notes = isolated
         .track_note_clips(track_id)
-        .any(|clip| !clip.notes().is_empty())
-    {
+        .any(|clip| !clip.notes().is_empty());
+    let track = isolated
+        .track(track_id)
+        .ok_or(FreezeError::MissingTrack(track_id))?;
+    let removals = if has_notes {
+        studio
+            .require_connected_plugins(Some(track_id))
+            .map_err(FreezeError::Render)?;
         if studio
             .plugin_records
             .values()
@@ -957,33 +1264,133 @@ fn isolate_pre_fx_audio(
                 "同轨渲染不会包含外部乐器的声音，请并轨到新音轨。".into(),
             ));
         }
-        return Ok(());
+        replay_fx(studio, track)?
+    } else if isolated.clips_on_track(track_id).next().is_some() {
+        track.devices.iter().map(|device| device.id).collect()
+    } else {
+        return Ok(None);
+    };
+    for id in removals.into_iter().rev() {
+        isolated
+            .apply(Command::RemoveDevice { id })
+            .map_err(|err| FreezeError::Render(err.to_string()))?;
     }
-    if isolated.clips_on_track(track_id).next().is_none() {
-        return Ok(());
-    }
-    let track = isolated
-        .track(track_id)
-        .ok_or(FreezeError::MissingTrack(track_id))?;
-    let removals: Vec<_> = isolated
-        .lanes()
-        .values()
-        .filter(|lane| matches!(lane.target, Target::Param(_)))
+    let dangling: Vec<_> = isolated.lanes().values()
+        .filter(|lane| matches!(&lane.target, Target::Param(addr) if isolated.device(addr.device).is_none()))
         .map(|lane| Command::RemoveLane { id: lane.id })
-        .chain(
-            track
-                .devices
-                .iter()
-                .rev()
-                .map(|device| Command::RemoveDevice { id: device.id }),
-        )
         .collect();
-    for command in removals {
+    for command in dangling {
         isolated
             .apply(command)
             .map_err(|err| FreezeError::Render(err.to_string()))?;
     }
-    Ok(())
+    Ok(has_notes.then_some(track_id))
+}
+
+fn sampler_key_window(
+    node: &purloom_engine::FlatNode,
+    registry: &ModuleRegistry,
+) -> Option<std::ops::RangeInclusive<u8>> {
+    let module = &registry.module(&node.kind, node.version)?.description;
+    let [low, high] = module.note_range?;
+    let key = |name: &str| {
+        let mut param = purloom_devices::Param::new(module.params.get(name)?.spec());
+        if let Some((_, value)) = node.params.iter().find(|(key, _)| key == name) {
+            param.try_set_normalized(*value as f32).ok()?;
+        }
+        Some(param.value().round().clamp(0.0, 127.0) as u8)
+    };
+    Some(key(low)?..=key(high)?)
+}
+
+fn reaches_output(
+    outputs: &BTreeMap<u64, Vec<Option<u64>>>,
+    mut pending: Vec<Option<u64>>,
+    mut visited: BTreeSet<u64>,
+) -> bool {
+    while let Some(next) = pending.pop() {
+        let Some(id) = next else {
+            return true;
+        };
+        if !visited.insert(id) {
+            continue;
+        }
+        if let Some(edges) = outputs.get(&id) {
+            pending.extend_from_slice(edges);
+        }
+    }
+    false
+}
+
+fn notes_reach_audio(
+    isolated: &Project,
+    track_id: TrackId,
+    compiled: &purloom_engine::Compiled,
+    registry: &ModuleRegistry,
+) -> bool {
+    let Some(bus) = compiled
+        .plan
+        .buses()
+        .iter()
+        .find(|bus| bus.id == track_id.0 && bus.accepts_notes())
+    else {
+        return false;
+    };
+    let Some(track) = isolated.track(track_id) else {
+        return false;
+    };
+    let flat = purloom_engine::flatten(track, registry, &mut Vec::new());
+    let mut outputs: BTreeMap<u64, Vec<Option<u64>>> = BTreeMap::new();
+    let mut pending = Vec::new();
+    let mut direct = BTreeSet::new();
+    for wire in flat.wires {
+        if wire.to.node.is_none() && wire.to.key != purloom_engine::ROOT_AUDIO_OUT {
+            continue;
+        }
+        if let Some(id) = wire.from.node {
+            outputs.entry(id).or_default().push(wire.to.node);
+        } else if wire.from.key == purloom_engine::ROOT_NOTES {
+            pending.push(wire.to.node);
+            if wire.to.key == purloom_engine::ROOT_NOTES {
+                direct.extend(wire.to.node);
+            }
+        }
+    }
+    let mut empty = BTreeSet::new();
+    let mut missing_hits = Vec::new();
+    let mut played = None;
+    for node in &flat.nodes {
+        if node.kind != purloom_devices::SAMPLER_KIND
+            || isolated.device(DeviceId(node.id)).is_some_and(|device| {
+                device
+                    .assets
+                    .keys()
+                    .any(|key| key.as_str() == purloom_devices::SAMPLE_SLOT)
+            })
+        {
+            continue;
+        }
+        empty.insert(node.id);
+        if !direct.contains(&node.id) {
+            continue;
+        }
+        let keys = played.get_or_insert_with(|| {
+            let mut keys = [false; 128];
+            for event in bus.events.events.iter() {
+                if event.kind == purloom_devices::EventKind::NoteOn && event.key < 128 {
+                    keys[event.key as usize] = true;
+                }
+            }
+            keys
+        });
+        if sampler_key_window(node, registry)
+            .is_some_and(|mut range| range.any(|key| keys[key as usize]))
+        {
+            missing_hits.push(Some(node.id));
+        }
+    }
+    !reaches_output(&outputs, missing_hits, BTreeSet::new())
+        && reaches_output(&outputs, pending, empty)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -998,6 +1405,7 @@ fn render_isolated_to_wav(
     budget_bytes: u64,
     preroll: u64,
     inserts: Vec<HostedPluginSlot>,
+    replacing_notes: Option<TrackId>,
 ) -> Result<RenderedWav, FreezeError> {
     if total_frames == 0 || total_frames > MAX_RENDER_FRAMES {
         return Err(FreezeError::Render(format!(
@@ -1013,6 +1421,18 @@ fn render_isolated_to_wav(
         .map_err(|err| FreezeError::Render(err.to_string()))?;
     let (compiled, guard) = compile_offline_mix(isolated, &store, &registry, rate, inserts)
         .map_err(|err| FreezeError::Render(err.to_string()))?;
+    if let Some(track_id) = replacing_notes {
+        if !notes_reach_audio(isolated, track_id, &compiled, &registry) {
+            return Err(FreezeError::InvalidOptions(
+                "MIDI 音符没有接到可用的乐器输出，请先连接乐器或载入采样。".into(),
+            ));
+        }
+    }
+    if !purloom_engine::audible_errors(isolated, &compiled.diagnostics).is_empty() {
+        return Err(FreezeError::Render(
+            "轨道有无法渲染的素材或设备，已保留原始片段。".into(),
+        ));
+    }
     let discard = preroll
         .checked_add(guard.priming_frames())
         .ok_or_else(|| FreezeError::Render("并轨预滚超出范围".into()))?;
@@ -1145,6 +1565,42 @@ fn sanitize_bounce_track_name(
     }
 }
 
+const TAKE_PRINT_HINT: &str = "所选区域含录音分轨，请先合成分轨或并轨到新音轨。";
+
+fn touches_take(
+    project: &Project,
+    selected: Option<&[ClipId]>,
+    range: Option<(TrackId, Tick, Tick)>,
+) -> bool {
+    if project.take_lanes().is_empty() {
+        return false;
+    }
+    let selected = selected.map(|ids| ids.iter().copied().collect::<BTreeSet<_>>());
+    let hit = |id| {
+        if selected.as_ref().is_some_and(|ids| !ids.contains(&id)) {
+            return false;
+        }
+        let Some((_, lo, hi)) = range else {
+            return true;
+        };
+        if let Some(clip) = project.audio_clip(id) {
+            return clip.start < hi
+                && crate::editor::warped_clip_end(project, clip).is_none_or(|end| end > lo);
+        }
+        project
+            .note_clip(id)
+            .is_some_and(|clip| clip.start < hi && clip.start.0 + clip.length.0 > lo.0)
+    };
+    project
+        .take_lanes()
+        .values()
+        .filter(|lane| range.is_none_or(|(track, _, _)| lane.track == track))
+        .any(|lane| {
+            lane.source_clip.is_some_and(hit)
+                || lane.active_ranges.iter().any(|&(_, _, id)| hit(id))
+        })
+}
+
 fn build_replace_range_commands(
     project: &Project,
     track_id: TrackId,
@@ -1213,6 +1669,8 @@ impl Studio {
             return Err(FreezeError::AlreadyFrozen(track_id));
         }
 
+        self.require_connected_plugins(Some(track_id))
+            .map_err(FreezeError::Render)?;
         if self.plugin_records.values().any(|r| r.track_id == track_id) {
             return Err(FreezeError::InvalidOptions(
                 "外部插件无法在解冻时安全还原，请并轨到新音轨。".into(),
@@ -1256,6 +1714,7 @@ impl Studio {
             options.asset_budget_bytes,
             0,
             Vec::new(),
+            None,
         )?;
 
         let original_audio_clips: Vec<FrozenAudioClip> = self
@@ -1323,6 +1782,27 @@ impl Studio {
             device_states,
             original_audio_clips,
             original_note_clips,
+            original_samples: {
+                let mut samples = FrozenSampleBindings::new();
+                for device in track.devices.iter().filter(|device| device.enabled) {
+                    active_samples(device, &mut samples);
+                }
+                samples
+            },
+            original_takes: self
+                .project
+                .take_lanes()
+                .values()
+                .filter(|lane| {
+                    lane.track == track_id
+                        && (lane.source_clip.is_some() || !lane.active_ranges.is_empty())
+                })
+                .map(|lane| FrozenTakeBinding {
+                    lane: lane.id,
+                    source_clip: lane.source_clip,
+                    active_ranges: lane.active_ranges.clone(),
+                })
+                .collect(),
         };
 
         let suite = match build_snapshot_suite(&record) {
@@ -1421,15 +1901,18 @@ impl Studio {
         if !self.is_open() {
             return Err(FreezeError::NoProject);
         }
-        if self.project.track(track_id).is_none() {
-            return Err(FreezeError::MissingTrack(track_id));
-        }
+        let track = self
+            .project
+            .track(track_id)
+            .ok_or(FreezeError::MissingTrack(track_id))?;
         let record = self
             .frozen_tracks
             .get(&track_id)
             .cloned()
             .ok_or(FreezeError::NotFrozen(track_id))?;
 
+        record.check_frozen_clip(&self.project)?;
+        record.check_original_media(&self.project, self.folder.as_deref())?;
         let mut commands = Vec::new();
         let removed_clip_id = if self.project.clips().contains_key(&record.frozen_clip_id) {
             commands.push(Command::RemoveClip {
@@ -1460,13 +1943,18 @@ impl Studio {
             });
         }
 
+        let restore: BTreeMap<_, _> = record
+            .device_states
+            .iter()
+            .map(|state| (state.device_id, state.was_enabled))
+            .collect();
         let mut restored_devices = 0usize;
-        for state in &record.device_states {
-            if let Some(dev) = self.project.device(state.device_id) {
-                if dev.enabled != state.was_enabled {
+        for device in &track.devices {
+            if let Some(&enabled) = restore.get(&device.id) {
+                if device.enabled != enabled {
                     commands.push(Command::SetDeviceEnabled {
-                        id: state.device_id,
-                        enabled: state.was_enabled,
+                        id: device.id,
+                        enabled,
                     });
                     restored_devices += 1;
                 }
@@ -1476,9 +1964,6 @@ impl Studio {
         let mut next_id = self.project.next_id();
         let mut restored_audio_clips = Vec::with_capacity(record.original_audio_clips.len());
         for orig in &record.original_audio_clips {
-            if !self.project.assets().contains_key(&orig.asset) {
-                continue;
-            }
             let clip_id = ClipId(next_id);
             next_id = next_id.saturating_add(1);
             commands.push(Command::AddClip {
@@ -1546,6 +2031,12 @@ impl Studio {
             }
             restored_note_clips.push(clip_id);
         }
+        record.restore_takes(
+            &self.project,
+            &restored_audio_clips,
+            &restored_note_clips,
+            &mut commands,
+        )?;
 
         let applied = self.commit(Command::Batch(commands));
         if !applied.changed {
@@ -1709,8 +2200,13 @@ impl Studio {
                 end: end_tick,
             });
         }
-        if matches!(target, BounceTarget::ReplaceOnTrack) && self.is_track_frozen(track_id) {
-            return Err(FreezeError::AlreadyFrozen(track_id));
+        if matches!(target, BounceTarget::ReplaceOnTrack) {
+            if self.is_track_frozen(track_id) {
+                return Err(FreezeError::AlreadyFrozen(track_id));
+            }
+            if touches_take(&self.project, None, Some((track_id, start_tick, end_tick))) {
+                return Err(FreezeError::InvalidOptions(TAKE_PRINT_HINT.into()));
+            }
         }
 
         let new_track_name = match &target {
@@ -1745,9 +2241,11 @@ impl Studio {
         if !has_audible {
             return Err(FreezeError::EmptyTrack(track_id));
         }
-        if matches!(&target, BounceTarget::ReplaceOnTrack) {
-            isolate_pre_fx_audio(self, &mut isolated, track_id)?;
-        }
+        let replacing_notes = if matches!(&target, BounceTarget::ReplaceOnTrack) {
+            isolate_pre_fx_audio(self, &mut isolated, track_id)?
+        } else {
+            None
+        };
 
         let earliest = isolated
             .track_note_clips(track_id)
@@ -1793,6 +2291,7 @@ impl Studio {
             options.asset_budget_bytes,
             preroll,
             inserts,
+            replacing_notes,
         )?;
 
         let mut commands = Vec::new();
@@ -1916,6 +2415,9 @@ impl Studio {
         asset_dir: Option<&Path>,
         range: Option<(TrackId, Tick, Tick)>,
     ) -> Applied {
+        if touches_take(&self.project, Some(clips), range) {
+            return Applied::failed(&TAKE_PRINT_HINT);
+        }
         let plan;
         let (project, clips, mut commands) = if let Some((track, lo, hi)) = range {
             plan = match RangePlan::build(
@@ -2102,9 +2604,10 @@ impl Studio {
         {
             return Applied::failed(&err);
         }
-        if let Err(err) = isolate_pre_fx_audio(self, &mut isolated, track_id) {
-            return Applied::failed(&err);
-        }
+        let replacing_notes = match isolate_pre_fx_audio(self, &mut isolated, track_id) {
+            Ok(track) => track,
+            Err(err) => return Applied::failed(&err),
+        };
 
         let rate = project.preferred_sample_rate();
         let Ok(view) = project.tempo_map().at_rate(rate) else {
@@ -2134,6 +2637,7 @@ impl Studio {
             DEFAULT_BUDGET_BYTES,
             0,
             Vec::new(),
+            replacing_notes,
         ) {
             Ok(r) => r,
             Err(err) => return Applied::failed(&err),

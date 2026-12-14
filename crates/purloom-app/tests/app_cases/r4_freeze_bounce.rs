@@ -376,7 +376,7 @@ fn instrument_track_freeze_parity_persistence_unfreeze_and_single_undo() {
 #[test]
 fn bounce_range_in_place_new_track_and_replace_on_track_with_single_undo() {
     let temp = TempDir::new("bounce-range");
-    let (mut studio, track_id, _synth_id, _gain_id, clip_id) =
+    let (mut studio, track_id, _synth_id, gain_id, clip_id) =
         build_instrument_studio(temp.0.clone());
 
     let range_start = Tick(PPQ * 2);
@@ -530,9 +530,35 @@ fn bounce_range_in_place_new_track_and_replace_on_track_with_single_undo() {
     assert_eq!(placed_audio.source_frames as u64, range_frames);
 
     let (_, _, _, bounced_replace_samples) = read_wav_f32(&temp.0.join(&replace_report.rel_path));
+    let mut dry_ref = ref_proj.snapshot();
+    dry_ref
+        .apply(Command::RemoveDevice { id: gain_id })
+        .unwrap();
+    let dry = render_project_span(&dry_ref, &temp.0, rate, start_frame, range_frames);
+    assert!(max_abs_diff(&dry, &ref_range_samples) > 1e-3);
+    assert_eq!(bounced_replace_samples.len(), dry.len());
     assert!(
-        max_abs_diff(&bounced_replace_samples, &ref_range_samples) < 1e-5,
-        "ReplaceOnTrack bounce WAV must match exact range reference"
+        max_abs_diff(&bounced_replace_samples, &dry) < 1e-5,
+        "ReplaceOnTrack WAV must match the exact pre-FX instrument range"
+    );
+
+    let mut replay = studio.project().snapshot();
+    replay
+        .apply(Command::RemoveNoteClip {
+            id: remaining_nc.id,
+        })
+        .unwrap();
+    replay
+        .apply(Command::SetEdgeFades(purloom_core::EdgeFades {
+            length_us: 0,
+            mode: purloom_core::EdgeFadeMode::OnDemand,
+        }))
+        .unwrap();
+    let wet = render_project_span(&replay, &temp.0, rate, start_frame, range_frames);
+    assert_eq!(wet.len(), ref_range_samples.len());
+    assert!(
+        max_abs_diff(&wet, &ref_range_samples) < 1e-5,
+        "ReplaceOnTrack playback must match the exact wet range with its original effects"
     );
 
     // Single undo cleanly reverts BounceTarget::ReplaceOnTrack.
@@ -813,4 +839,1050 @@ fn freeze_hosted_without_a_restorable_bypass_preserves_the_live_project_and_poin
     let media = temp.0.join("media");
     assert!(!media.exists() || fs::read_dir(media).unwrap().next().is_none());
     assert!(studio.remove_external_plugin(71));
+}
+
+fn add_print_reference(studio: &mut Studio, track: TrackId, folder: &Path) -> ClipId {
+    use purloom_audio_io::{encode_wav, import_wav_into, Dither, OutputFormat};
+    let rate = studio.project().preferred_sample_rate();
+    let path = folder.join("source.wav");
+    let samples = vec![0.125; 4_096];
+    fs::write(
+        &path,
+        encode_wav(&samples, 1, rate, OutputFormat::Float32, Dither::None).unwrap(),
+    )
+    .unwrap();
+    let imported = import_wav_into(folder, &path, studio.project()).unwrap();
+    assert!(studio.commit(imported.add_asset()).changed);
+    let asset = *studio.project().assets().keys().next().unwrap();
+    studio
+        .create_audio_clip(track, asset, Tick(0), 0, samples.len() as i64)
+        .unwrap()
+}
+
+fn print_media(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let media = folder.join("media");
+    if !media.exists() {
+        return BTreeMap::new();
+    }
+    fs::read_dir(media)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|path| path.is_file())
+        .map(|path| {
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect()
+}
+
+#[test]
+fn same_track_print_refuses_to_replace_notes_without_an_instrument() {
+    let temp = TempDir::new("unvoiced-notes");
+    let (mut studio, track, synth, gain, notes) = build_instrument_studio(temp.0.clone());
+    assert!(studio.commit(Command::RemoveDevice { id: synth }).changed);
+    assert!(studio.commit(Command::RemoveDevice { id: gain }).changed);
+    let revision = studio.revision();
+    let undo = studio.history().undo_len();
+    let before = studio.project().snapshot();
+    let result = studio.bounce_range_in_place(
+        track,
+        Tick(0),
+        Tick(4 * PPQ),
+        BounceTarget::ReplaceOnTrack,
+        FreezeOptions::default().with_tail_seconds(0.0),
+    );
+    assert!(
+        matches!(&result, Err(FreezeError::InvalidOptions(text)) if text.contains("MIDI")),
+        "no instrument, note clip retained={}: {result:?}",
+        studio.project().note_clip(notes).is_some()
+    );
+    assert_eq!(studio.project(), &before);
+    assert_eq!(studio.revision(), revision);
+    assert_eq!(studio.history().undo_len(), undo);
+    assert!(print_media(&temp.0).is_empty());
+
+    let other = studio
+        .create_note_clip(track, Tick(PPQ * 4), Tick(PPQ))
+        .unwrap();
+    assert!(studio.consolidate_clips(&[notes, other], None).changed);
+    assert_eq!(
+        studio
+            .project()
+            .track_note_clips(track)
+            .next()
+            .unwrap()
+            .notes()
+            .len(),
+        4
+    );
+}
+
+#[test]
+fn same_track_print_preserves_mixed_selection_if_the_note_path_is_broken() {
+    for case in [
+        "gain only",
+        "bypassed",
+        "event filter",
+        "empty sampler",
+        "broken in",
+        "broken out",
+    ] {
+        let temp = TempDir::new("mixed-no-source");
+        let (mut studio, track, synth, _, notes) = build_instrument_studio(temp.0.clone());
+        match case {
+            "bypassed" => assert!(
+                studio
+                    .commit(Command::SetDeviceEnabled {
+                        id: synth,
+                        enabled: false,
+                    })
+                    .changed
+            ),
+            "broken in" | "broken out" => {
+                let suite = studio
+                    .project()
+                    .device(synth)
+                    .unwrap()
+                    .inner
+                    .as_deref()
+                    .unwrap();
+                let id = suite
+                    .wires
+                    .iter()
+                    .find(|wire| {
+                        if case == "broken in" {
+                            wire.from.node.is_none()
+                        } else {
+                            wire.to.node.is_none()
+                        }
+                    })
+                    .unwrap()
+                    .id;
+                assert!(studio.commit(Command::Disconnect { id }).changed);
+            }
+            _ => {
+                assert!(studio.commit(Command::RemoveDevice { id: synth }).changed);
+                if matches!(case, "event filter" | "empty sampler") {
+                    assert!(
+                        studio
+                            .commit(Command::AddDevice {
+                                track,
+                                position: 0,
+                                kind: ModuleKind::new(if case == "event filter" {
+                                    "purloom.keyfilter"
+                                } else {
+                                    purloom_devices::SAMPLER_KIND
+                                })
+                                .unwrap(),
+                                module_version: 1,
+                                enabled: true,
+                                params: BTreeMap::new(),
+                            })
+                            .changed
+                    );
+                }
+            }
+        }
+        let audio = add_print_reference(&mut studio, track, &temp.0);
+        let before = studio.project().snapshot();
+        let revision = studio.revision();
+        let undo = studio.history().undo_len();
+        let media = print_media(&temp.0);
+        let rate = before.preferred_sample_rate();
+        let reference = render_project_span(&before, &temp.0, rate, 0, 8_192);
+        assert!(rms(&reference[..4_096 * 2]) > 1e-4, "{case}");
+        assert!(rms(&reference[4_096 * 2..]) < 1e-7, "{case}");
+        let edit = studio.consolidate_clips(&[notes, audio], None);
+        assert!(
+            !edit.changed
+                && edit
+                    .message
+                    .as_deref()
+                    .is_some_and(|text| text.contains("MIDI")),
+            "{case}: note clip retained={}: {edit:?}",
+            studio.project().note_clip(notes).is_some()
+        );
+        assert_eq!(studio.project(), &before);
+        assert_eq!(studio.revision(), revision);
+        assert_eq!(studio.history().undo_len(), undo);
+        assert!(print_media(&temp.0) == media);
+
+        assert!(studio.consolidate_clips(&[audio], None).changed);
+        assert_eq!(studio.project().note_clips(), before.note_clips());
+    }
+}
+
+#[test]
+fn same_track_print_allows_an_intentionally_silent_instrument() {
+    use purloom_app::studio::NoteExprField;
+    let temp = TempDir::new("notes-intentionally-silent");
+    let (mut studio, track, _, _, clip) = build_instrument_studio(temp.0.clone());
+    let ids = studio
+        .project()
+        .note_clip(clip)
+        .unwrap()
+        .notes()
+        .iter()
+        .map(|n| n.id)
+        .collect::<Vec<_>>();
+    assert!(
+        studio
+            .set_notes_expression_field(clip, &ids, NoteExprField::Chance(0.0))
+            .changed
+    );
+    let report = studio
+        .bounce_range_in_place(
+            track,
+            Tick(0),
+            Tick(4 * PPQ),
+            BounceTarget::ReplaceOnTrack,
+            FreezeOptions::default().with_tail_seconds(0.0),
+        )
+        .unwrap();
+    assert_eq!(report.replaced_clips, 1);
+    assert_eq!(report.peak, 0.0);
+    assert!(studio.undo().changed);
+    assert_eq!(studio.clip_note_expressions(clip).len(), 4);
+    assert!(studio
+        .clip_note_expressions(clip)
+        .iter()
+        .all(|(_, expr)| expr.chance == 0.0));
+}
+
+#[test]
+fn same_track_print_accepts_a_live_nested_kit_but_not_a_missing_sample() {
+    let temp = TempDir::new("two-pad-kit");
+    let mut studio = Studio::create_starter(temp.0.clone(), Services::headless()).unwrap();
+    let before = studio.project().snapshot();
+    let drums = before.tracks().iter().find(|t| t.name == "Drums").unwrap();
+    let target = drums.id;
+    let options = FreezeOptions::default().with_tail_seconds(0.0);
+    let result = studio
+        .bounce_range_in_place(
+            target,
+            Tick(0),
+            Tick(2 * PPQ),
+            BounceTarget::ReplaceOnTrack,
+            options,
+        )
+        .unwrap();
+    let (_, _, _, pcm) = read_wav_f32(&temp.0.join(&result.rel_path));
+    let beat = before
+        .tempo_map()
+        .at_rate(result.sample_rate)
+        .unwrap()
+        .frame_at(Tick(PPQ)) as usize;
+    assert!(rms(&pcm[..2 * beat]) > 1e-3);
+    assert!(rms(&pcm[2 * beat..]) > 1e-3);
+    assert!(studio.undo().changed);
+    assert_eq!(studio.project().note_clips(), before.note_clips());
+
+    let kit = drums.devices[0].inner.as_ref().unwrap();
+    let first_pad = kit.nodes[0].inner.as_ref().unwrap();
+    let sample = first_pad
+        .nodes
+        .iter()
+        .find_map(|node| node.assets.values().next())
+        .unwrap();
+    fs::rename(
+        temp.0.join(&before.assets()[sample].rel_path),
+        temp.0.join("unplugged.wav"),
+    )
+    .unwrap();
+    let media = print_media(&temp.0);
+    let original = studio.project().snapshot();
+    let redo = studio.history().redo_len();
+    let refused = studio.bounce_range_in_place(
+        target,
+        Tick(0),
+        Tick(2 * PPQ),
+        BounceTarget::ReplaceOnTrack,
+        options,
+    );
+    assert!(
+        matches!(refused, Err(FreezeError::Render(_))),
+        "{refused:?}"
+    );
+    assert_eq!(studio.project(), &original);
+    assert_eq!(studio.history().redo_len(), redo);
+    assert!(print_media(&temp.0) == media);
+}
+
+fn with_missing_wav(check: impl FnOnce(&mut Studio, TrackId, [ClipId; 2])) {
+    use purloom_audio_io::{encode_wav, import_wav_into, Dither, OutputFormat};
+
+    let temp = TempDir::new("partial-audio");
+    let mut studio = Studio::from_project(
+        Project::new(),
+        BTreeMap::new(),
+        temp.0.clone(),
+        Services::headless(),
+    );
+    let track = TrackId(
+        studio
+            .commit(Command::AddTrack {
+                name: "Two takes".into(),
+            })
+            .changes
+            .created[0],
+    );
+    let first = add_print_reference(&mut studio, track, &temp.0);
+    let rate = studio.project().preferred_sample_rate();
+    let src = temp.0.join("second.wav");
+    fs::write(
+        &src,
+        encode_wav(&[0.25; 4096], 1, rate, OutputFormat::Float32, Dither::None).unwrap(),
+    )
+    .unwrap();
+    let import = import_wav_into(&temp.0, &src, studio.project()).unwrap();
+    let add = studio.commit(import.add_asset());
+    assert!(add.changed);
+    let asset = purloom_core::AssetId(add.changes.created[0]);
+    let second = studio
+        .create_audio_clip(track, asset, Tick(PPQ), 0, 4096)
+        .unwrap();
+    let project = studio.project().snapshot();
+    let later = project
+        .tempo_map()
+        .at_rate(rate)
+        .unwrap()
+        .frame_at(Tick(PPQ));
+    assert!(rms(&render_project_span(&project, &temp.0, rate, later, 4096)) > 0.1);
+    fs::rename(
+        temp.0.join(&project.assets()[&asset].rel_path),
+        temp.0.join("disconnected.wav"),
+    )
+    .unwrap();
+    assert!(rms(&render_project_span(&project, &temp.0, rate, 0, 4096)) > 0.01);
+    assert!(rms(&render_project_span(&project, &temp.0, rate, later, 4096)) < 1e-7);
+    let before = print_media(&temp.0);
+    let revision = studio.revision();
+    let undo = studio.history().undo_len();
+    let redo = studio.history().redo_len();
+    check(&mut studio, track, [first, second]);
+    assert_eq!(studio.project(), &project);
+    assert_eq!(studio.revision(), revision);
+    assert_eq!(studio.history().undo_len(), undo);
+    assert_eq!(studio.history().redo_len(), redo);
+    assert!(!studio.is_track_frozen(track));
+    assert!(print_media(&temp.0) == before);
+}
+
+#[test]
+fn missing_wav_blocks_partial_audio_replacement() {
+    with_missing_wav(|studio, track, _| {
+        let result = studio.bounce_range_in_place(
+            track,
+            Tick(0),
+            Tick(2 * PPQ),
+            BounceTarget::ReplaceOnTrack,
+            FreezeOptions::default().with_tail_seconds(0.0),
+        );
+        assert!(
+            matches!(&result, Err(FreezeError::Render(msg)) if msg.contains("素材")),
+            "{result:?}"
+        );
+    });
+}
+
+#[test]
+fn missing_wav_blocks_partial_audio_consolidation() {
+    with_missing_wav(|studio, _, clips| {
+        let edit = studio.consolidate_clips(&clips, None);
+        assert!(
+            !edit.changed && edit.message.as_deref().is_some_and(|s| s.contains("素材")),
+            "{edit:?}"
+        );
+    });
+}
+
+#[test]
+fn missing_wav_blocks_partial_whole_track_bounce() {
+    with_missing_wav(|studio, track, _| {
+        let edit = studio.bounce_selection_or_track(track, &[], None);
+        assert!(
+            !edit.changed && edit.message.as_deref().is_some_and(|s| s.contains("素材")),
+            "{edit:?}"
+        );
+    });
+}
+
+#[test]
+fn missing_wav_blocks_partial_freeze() {
+    with_missing_wav(|studio, track, _| {
+        let result = studio.freeze_track(track, FreezeOptions::default().with_tail_seconds(0.0));
+        assert!(
+            matches!(&result, Err(FreezeError::Render(msg)) if msg.contains("素材")),
+            "{result:?}"
+        );
+    });
+}
+
+fn check_instrument_print(mixed: bool, automated: bool) {
+    use purloom_core::{Addr, EdgeFadeMode, EdgeFades, LanePoint, Shape, Target};
+    let temp = TempDir::new("print-synth-before-effects");
+    let (mut studio, track, synth, gain, notes) = build_instrument_studio(temp.0.clone());
+    let _ = studio.commit(Command::SetEdgeFades(EdgeFades {
+        length_us: 0,
+        mode: EdgeFadeMode::OnDemand,
+    }));
+    let audio = mixed.then(|| add_print_reference(&mut studio, track, &temp.0));
+    let mut dry_reference = studio.project().snapshot();
+    dry_reference
+        .apply(Command::RemoveDevice { id: gain })
+        .unwrap();
+    if automated {
+        let ramp = |device, key: &str, lo, hi| Command::AddLane {
+            target: Target::Param(Addr {
+                device,
+                key: ParamKey::new(key).unwrap(),
+            }),
+            points: vec![
+                LanePoint {
+                    tick: Tick(0),
+                    value: lo,
+                    shape: Shape::Linear,
+                },
+                LanePoint {
+                    tick: Tick(PPQ * 4),
+                    value: hi,
+                    shape: Shape::Linear,
+                },
+            ],
+        };
+        let filter = ramp(synth, "cutoff", 0.25, 0.92);
+        dry_reference.apply(filter.clone()).unwrap();
+        assert!(studio.commit(filter).changed);
+        assert!(studio.commit(ramp(gain, "gain_db", 0.7, 0.81)).changed);
+    }
+    let before = studio.project().snapshot();
+    let rate = before.preferred_sample_rate();
+    let frames = before
+        .tempo_map()
+        .at_rate(rate)
+        .unwrap()
+        .frame_at(Tick(PPQ * 4)) as u64;
+    let render = |p: &Project| render_project_span(p, &temp.0, rate, 0, frames);
+    let once = render(&before);
+    let dry = render(&dry_reference);
+    assert!(rms(&once) > 1e-4 && max_abs_diff(&once, &dry) > 1e-3);
+    let undo = studio.history().undo_len();
+    let asset = if let Some(audio) = audio {
+        let edit = studio.consolidate_clips(&[notes, audio], None);
+        assert!(edit.changed, "{edit:?}");
+        studio.project().clips_on_track(track).next().unwrap().asset
+    } else {
+        studio
+            .bounce_range_in_place(
+                track,
+                Tick(0),
+                Tick(PPQ * 4),
+                BounceTarget::ReplaceOnTrack,
+                FreezeOptions::default().with_tail_seconds(0.0),
+            )
+            .unwrap()
+            .asset_id
+    };
+    assert_eq!(studio.project().track(track), before.track(track));
+    assert_eq!(studio.project().lanes(), before.lanes());
+    assert!(studio.project().note_clip(notes).is_none());
+    assert_eq!(studio.history().undo_len(), undo + 1);
+    let printed = read_wav_f32(&temp.0.join(&studio.project().assets()[&asset].rel_path)).3;
+    let actual = render(studio.project());
+    assert_eq!(printed.len(), dry.len());
+    assert_eq!(actual.len(), once.len());
+    let raw_err = max_abs_diff(&printed, &dry);
+    let replay_err = max_abs_diff(&actual, &once);
+    assert!(raw_err < 1e-5 && replay_err < 1e-5,
+            "mixed={mixed}, automated={automated}: dry file delta {raw_err}, one-pass FX delta {replay_err}");
+    assert!(studio.undo().changed);
+    assert_eq!(before.note_clips(), studio.project().note_clips());
+    assert_eq!(before.clips(), studio.project().clips());
+    assert_eq!(before.lanes(), studio.project().lanes());
+    assert!(studio.redo().changed);
+    save_atomic(studio.project(), &temp.0.join("project.purloom")).unwrap();
+    let reopened = Studio::open_folder(&temp.0, Services::headless()).unwrap();
+    assert_eq!(reopened.statuses().get(&asset), Some(&AssetStatus::Ok));
+    let replay = render(reopened.project());
+    assert_eq!(replay.len(), once.len());
+    assert!(max_abs_diff(&replay, &once) < 1e-5);
+}
+
+#[test]
+fn same_track_fx_notes_print_keeps_the_live_gain_once() {
+    check_instrument_print(false, false);
+}
+
+#[test]
+fn same_track_fx_mixed_print_keeps_the_live_gain_once() {
+    check_instrument_print(true, false);
+}
+
+#[test]
+fn same_track_fx_print_bakes_only_source_automation() {
+    check_instrument_print(true, true);
+}
+
+#[test]
+fn same_track_fx_does_not_move_a_source_across_an_effect() {
+    let temp = TempDir::new("split-chain");
+    let (mut studio, track, _, gain, notes) = build_instrument_studio(temp.0.clone());
+    assert!(
+        studio
+            .commit(Command::MoveDevice {
+                id: gain,
+                track,
+                position: 0
+            })
+            .changed
+    );
+    let audio = add_print_reference(&mut studio, track, &temp.0);
+    let before = studio.project().snapshot();
+    let undo = studio.history().undo_len();
+    let media = print_media(&temp.0);
+    let result = studio.bounce_range_in_place(
+        track,
+        Tick(0),
+        Tick(PPQ * 4),
+        BounceTarget::ReplaceOnTrack,
+        FreezeOptions::default().with_tail_seconds(0.0),
+    );
+    assert!(
+        matches!(&result, Err(FreezeError::InvalidOptions(text)) if text.contains("新音轨")),
+        "{result:?}"
+    );
+    let edit = studio.consolidate_clips(&[notes, audio], None);
+    assert!(
+        !edit.changed
+            && edit
+                .message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("新音轨")),
+        "{edit:?}"
+    );
+    assert_eq!(studio.project(), &before);
+    assert_eq!(studio.history().undo_len(), undo);
+    assert!(print_media(&temp.0) == media);
+}
+
+#[derive(Clone, Copy)]
+enum OriginalLoss {
+    AssetRemoved,
+    MovedAway,
+    DifferentPcm,
+}
+
+fn check_unfreeze_needs_original(loss: OriginalLoss) {
+    let temp = TempDir::new("restore-original");
+    let mut studio = Studio::from_project(
+        Project::new(),
+        BTreeMap::new(),
+        temp.0.clone(),
+        Services::headless(),
+    );
+    let track = TrackId(
+        studio
+            .commit(Command::AddTrack {
+                name: "Vocal".into(),
+            })
+            .changes
+            .created[0],
+    );
+    let clip = add_print_reference(&mut studio, track, &temp.0);
+    let asset = studio.project().clips()[&clip].asset;
+    let path = temp.0.join(&studio.project().assets()[&asset].rel_path);
+    let original = fs::read(&path).unwrap();
+    let rate = studio.project().preferred_sample_rate();
+    let render = |project: &Project| render_project_span(project, &temp.0, rate, 0, 4096);
+    let dry = render(studio.project());
+    assert!(rms(&dry) > 0.05);
+
+    let print = studio
+        .freeze_track(track, FreezeOptions::default().with_tail_seconds(0.0))
+        .unwrap();
+    let record = studio.frozen_track_record(track).unwrap().clone();
+    assert_eq!(record.original_audio_clips[0].asset, asset);
+    let moved = temp.0.join("moved-original.wav");
+    match loss {
+        OriginalLoss::AssetRemoved => {
+            assert!(studio.commit(Command::RemoveAsset { id: asset }).changed);
+            assert!(!studio.project().assets().contains_key(&asset));
+        }
+        OriginalLoss::MovedAway => fs::rename(&path, &moved).unwrap(),
+        OriginalLoss::DifferentPcm => {
+            let mut changed = original.clone();
+            let last = changed.len() - 4;
+            changed[last..].copy_from_slice(&(-0.75_f32).to_le_bytes());
+            fs::write(&path, &changed).unwrap();
+            let (hz, channels, format, samples) = read_wav_f32(&path);
+            assert_eq!((hz, channels, format), (rate, 1, SampleFormat::Float32));
+            assert_eq!(samples.len(), 4096);
+            assert_eq!(samples.last(), Some(&-0.75));
+        }
+    }
+    let project = studio.project().snapshot();
+    let undo = studio.history().undo_len();
+    let redo = studio.history().redo_len();
+    let revision = studio.revision();
+    let media = print_media(&temp.0);
+    let frozen = render(&project);
+    assert!(rms(&frozen) > 0.05);
+    let result = studio.unfreeze_track(track);
+    assert!(
+        result.is_err(),
+        "unfreeze removed the playable print: {result:?}"
+    );
+    assert_eq!(studio.project(), &project);
+    assert_eq!(studio.revision(), revision);
+    assert_eq!(studio.history().undo_len(), undo);
+    assert_eq!(studio.history().redo_len(), redo);
+    assert_eq!(studio.frozen_track_record(track), Some(&record));
+    assert!(print_media(&temp.0) == media);
+    assert_eq!(render(studio.project()), frozen);
+
+    match loss {
+        OriginalLoss::AssetRemoved => assert!(studio.undo().changed),
+        OriginalLoss::MovedAway => fs::rename(moved, &path).unwrap(),
+        OriginalLoss::DifferentPcm => fs::write(&path, original).unwrap(),
+    }
+    assert_eq!(studio.frozen_track_record(track), Some(&record));
+    let report = studio.unfreeze_track(track).unwrap();
+    assert_eq!(report.removed_clip_id, Some(print.clip_id));
+    assert_eq!(report.restored_audio_clips.len(), 1);
+    assert_eq!(
+        studio.project().clips()[&report.restored_audio_clips[0]].asset,
+        asset
+    );
+    assert!(!studio.is_track_frozen(track));
+    assert_eq!(render(studio.project()), dry);
+    assert!(studio.undo().changed);
+    assert_eq!(studio.frozen_track_record(track), Some(&record));
+    assert_eq!(render(studio.project()), frozen);
+}
+
+#[test]
+fn unfreeze_requires_original_asset_record() {
+    check_unfreeze_needs_original(OriginalLoss::AssetRemoved);
+}
+
+#[test]
+fn unfreeze_requires_original_wav_at_its_path() {
+    check_unfreeze_needs_original(OriginalLoss::MovedAway);
+}
+
+#[test]
+fn unfreeze_requires_original_content_not_just_the_wav_header() {
+    check_unfreeze_needs_original(OriginalLoss::DifferentPcm);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KitPath {
+    Enabled,
+    BypassedKit,
+    BypassedPad,
+}
+
+fn check_kit_unfreeze(path: KitPath) {
+    let temp = TempDir::new("frozen-drum-kit");
+    let mut studio = Studio::create_starter(temp.0.clone(), Services::headless()).unwrap();
+    let drums = studio
+        .project()
+        .tracks()
+        .iter()
+        .find(|t| t.name == "Drums")
+        .unwrap();
+    let target = drums.id;
+    let kit = &drums.devices[0];
+    let pad = &kit.inner.as_ref().unwrap().nodes[1];
+    let sample = *pad
+        .inner
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find_map(|leaf| leaf.assets.values().next())
+        .unwrap();
+    if path != KitPath::Enabled {
+        let id = if path == KitPath::BypassedKit {
+            kit.id
+        } else {
+            pad.id
+        };
+        assert!(
+            studio
+                .commit(Command::SetDeviceEnabled { id, enabled: false })
+                .changed
+        );
+        if path == KitPath::BypassedKit {
+            assert!(
+                studio
+                    .insert_factory_device("purloom.basic-synth", target, None)
+                    .changed
+            );
+        }
+    }
+    let source = studio.project().snapshot();
+    let snare = temp.0.join(&source.assets()[&sample].rel_path);
+    let moved = temp.0.join("snare-outside-the-kit.wav");
+    let render = |project: &Project| {
+        render_project_span(project, &temp.0, project.preferred_sample_rate(), 0, 48_000)
+    };
+    let reference = render(&source);
+    let print = studio
+        .freeze_track(target, FreezeOptions::default().with_tail_seconds(0.0))
+        .unwrap();
+    let record = studio.frozen_track_record(target).unwrap().clone();
+    assert!(record.original_audio_clips.is_empty());
+    assert!(!record.original_note_clips.is_empty());
+    assert!(print.peak > 1e-3);
+    fs::rename(&snare, &moved).unwrap();
+    if path == KitPath::Enabled {
+        let media = print_media(&temp.0);
+        let before = studio.project().snapshot();
+        let undo = studio.history().undo_len();
+        let redo = studio.history().redo_len();
+        let revision = studio.revision();
+        let result = studio.unfreeze_track(target);
+        assert!(
+            result.is_err(),
+            "part of the MIDI kit disappeared: {result:?}"
+        );
+        assert_eq!(studio.project(), &before);
+        assert_eq!(studio.revision(), revision);
+        assert_eq!(studio.history().undo_len(), undo);
+        assert_eq!(studio.history().redo_len(), redo);
+        assert_eq!(studio.frozen_track_record(target), Some(&record));
+        assert!(print_media(&temp.0) == media);
+        fs::rename(&moved, &snare).unwrap();
+    }
+    let thaw = studio.unfreeze_track(target).unwrap();
+    assert_eq!(
+        thaw.restored_note_clips.len(),
+        record.original_note_clips.len()
+    );
+    assert_eq!(studio.project().track(target), source.track(target));
+    let actual = render(studio.project());
+    assert_eq!(actual.len(), reference.len());
+    assert!(max_abs_diff(&actual, &reference) < 1e-5);
+}
+
+#[test]
+fn unfreeze_requires_original_samples_inside_a_nested_midi_kit() {
+    check_kit_unfreeze(KitPath::Enabled);
+}
+
+#[test]
+fn unfreeze_requires_original_samples_only_for_previously_enabled_paths() {
+    check_kit_unfreeze(KitPath::BypassedKit);
+    check_kit_unfreeze(KitPath::BypassedPad);
+}
+
+#[test]
+fn unfreeze_requires_original_synth_after_it_was_removed_while_frozen() {
+    let temp = TempDir::new("synth-removed");
+    let (mut studio, track, synth, _, _) = build_instrument_studio(temp.0.clone());
+    let rate = studio.project().preferred_sample_rate();
+    let render = |project: &Project| render_project_span(project, &temp.0, rate, 0, 48_000);
+    let reference = render(studio.project());
+    assert!(rms(&reference) > 1e-3);
+    studio
+        .freeze_track(track, FreezeOptions::default().with_tail_seconds(0.0))
+        .unwrap();
+    let record = studio.frozen_track_record(track).unwrap().clone();
+    assert!(studio.commit(Command::RemoveDevice { id: synth }).changed);
+    let before = studio.project().snapshot();
+    let media = print_media(&temp.0);
+    let undo = studio.history().undo_len();
+    let result = studio.unfreeze_track(track);
+    assert!(
+        result.is_err(),
+        "lost synth, unfreeze={result:?}, rms={}",
+        rms(&render(studio.project()))
+    );
+    assert_eq!(studio.project(), &before);
+    assert_eq!(studio.frozen_track_record(track), Some(&record));
+    assert_eq!(studio.history().undo_len(), undo);
+    assert!(print_media(&temp.0) == media);
+    assert!(studio.undo().changed);
+    studio.unfreeze_track(track).unwrap();
+    assert!(studio.project().device(synth).unwrap().enabled);
+    let actual = render(studio.project());
+    assert_eq!(actual.len(), reference.len());
+    assert!(max_abs_diff(&actual, &reference) < 1e-5);
+}
+
+fn add_neighbor(studio: &mut Studio) -> TrackId {
+    let added = studio.commit(Command::AddTrack {
+        name: "Neighbor".into(),
+    });
+    assert!(added.changed);
+    TrackId(added.changes.created[0])
+}
+
+#[test]
+fn unfreeze_cross_track_preserves_a_moved_print_until_returned() {
+    let dir = TempDir::new("moved-print");
+    let (mut studio, source, synth, _, _) = build_instrument_studio(dir.0.clone());
+    let neighbor = add_neighbor(&mut studio);
+    let print = studio
+        .freeze_track(source, FreezeOptions::default().with_tail_seconds(0.0))
+        .unwrap();
+    let move_print = |track| Command::MoveClip {
+        id: print.clip_id,
+        track,
+        start: print.start_tick,
+    };
+    assert!(studio.commit(move_print(neighbor)).changed);
+    save_atomic(studio.project(), &dir.0.join("project.purloom")).unwrap();
+    drop(studio);
+    let mut studio = Studio::open_folder(&dir.0, Services::headless()).unwrap();
+    let before = studio.project().snapshot();
+    assert_eq!(before.clips()[&print.clip_id].track, neighbor);
+    let bytes = fs::read(dir.0.join(&print.rel_path)).unwrap();
+    let revision = studio.revision();
+    let result = studio.unfreeze_track(source);
+    assert!(
+        result.is_err(),
+        "unfreeze deleted the neighbor's clip: {result:?}"
+    );
+    assert_eq!(studio.project(), &before);
+    assert_eq!(studio.revision(), revision);
+    assert_eq!(
+        (studio.history().undo_len(), studio.history().redo_len()),
+        (0, 0)
+    );
+    assert!(studio.is_track_frozen(source));
+    assert!(fs::read(dir.0.join(&print.rel_path)).unwrap() == bytes);
+
+    assert!(studio.commit(move_print(source)).changed);
+    let thaw = studio.unfreeze_track(source).unwrap();
+    assert_eq!(thaw.removed_clip_id, Some(print.clip_id));
+    assert_eq!(thaw.restored_note_clips.len(), 1);
+    assert!(studio.project().device(synth).unwrap().enabled);
+    assert!(studio.undo().changed);
+    assert_eq!(studio.project().clips()[&print.clip_id].track, source);
+    assert!(studio.undo().changed);
+    assert_eq!(studio.project().clips()[&print.clip_id].track, neighbor);
+    assert!(studio.is_track_frozen(source));
+}
+
+#[test]
+fn unfreeze_cross_track_never_resets_a_repurposed_bypassed_effect() {
+    let dir = TempDir::new("moved-bypass");
+    let (mut studio, source, synth, gain, _) = build_instrument_studio(dir.0.clone());
+    let neighbor = add_neighbor(&mut studio);
+    assert!(
+        studio
+            .commit(Command::SetDeviceEnabled {
+                id: gain,
+                enabled: false
+            })
+            .changed
+    );
+    studio
+        .freeze_track(source, FreezeOptions::default().with_tail_seconds(0.0))
+        .unwrap();
+    assert!(
+        studio
+            .commit(Command::MoveDevice {
+                id: gain,
+                track: neighbor,
+                position: 0
+            })
+            .changed
+    );
+    assert!(
+        studio
+            .commit(Command::SetDeviceEnabled {
+                id: gain,
+                enabled: true
+            })
+            .changed
+    );
+    save_atomic(studio.project(), &dir.0.join("project.purloom")).unwrap();
+    drop(studio);
+    let mut studio = Studio::open_folder(&dir.0, Services::headless()).unwrap();
+    let before = studio.project().snapshot();
+    assert_eq!(before.owner_track(gain), Some(neighbor));
+    assert!(before.device(gain).unwrap().enabled);
+    let thaw = studio.unfreeze_track(source).unwrap();
+    assert_eq!(studio.project().track(neighbor), before.track(neighbor));
+    assert_eq!(thaw.restored_devices, 1);
+    assert!(studio.project().device(synth).unwrap().enabled);
+    assert!(studio.undo().changed);
+    assert!(studio.is_track_frozen(source));
+    assert_eq!(studio.project().track(neighbor), before.track(neighbor));
+    assert!(studio.redo().changed);
+    assert_eq!(studio.project().track(neighbor), before.track(neighbor));
+}
+
+#[test]
+fn unfreeze_same_track_keeps_user_edits_but_accepts_recolor_and_explicit_removal() {
+    let dir = TempDir::new("edited-print");
+    let (mut studio, track, synth, _, _) = build_instrument_studio(dir.0.clone());
+    let print = studio
+        .freeze_track(track, FreezeOptions::default().with_tail_seconds(0.0))
+        .unwrap();
+    let id = print.clip_id;
+    let media = fs::read(dir.0.join(&print.rel_path)).unwrap();
+    for command in [
+        Command::MoveClip {
+            id,
+            track,
+            start: Tick(PPQ),
+        },
+        Command::TrimClip {
+            id,
+            start: print.start_tick,
+            source_offset: 0,
+            source_frames: print.frames / 2,
+        },
+        Command::SetClipMixProps {
+            clip: id,
+            props: Some(purloom_core::ClipMixProps {
+                gain_db: -6.0,
+                ..Default::default()
+            }),
+        },
+    ] {
+        assert!(studio.commit(command).changed);
+        let before = studio.project().snapshot();
+        let undo = studio.history().undo_len();
+        let revision = studio.revision();
+        let result = studio.unfreeze_track(track);
+        assert!(
+            result.is_err(),
+            "unfreeze discarded changes to the frozen clip: {result:?}"
+        );
+        assert_eq!(studio.project(), &before);
+        assert_eq!(studio.history().undo_len(), undo);
+        assert_eq!(studio.revision(), revision);
+        assert!(studio.is_track_frozen(track));
+        assert!(fs::read(dir.0.join(&print.rel_path)).unwrap() == media);
+        assert!(studio.undo().changed);
+    }
+
+    assert!(
+        studio
+            .commit(Command::SetClipColor {
+                clip: id,
+                color: Some([20, 100, 90, 255])
+            })
+            .changed
+    );
+    assert_eq!(
+        studio.unfreeze_track(track).unwrap().removed_clip_id,
+        Some(id)
+    );
+    assert!(studio.undo().changed);
+    assert!(studio.is_track_frozen(track));
+    assert!(studio.commit(Command::RemoveClip { id }).changed);
+    let thaw = studio.unfreeze_track(track).unwrap();
+    assert_eq!(thaw.removed_clip_id, None);
+    assert_eq!(thaw.restored_note_clips.len(), 1);
+    assert!(studio.project().device(synth).unwrap().enabled);
+}
+
+fn kit_with_an_empty_kick(folder: &Path) -> (Studio, TrackId) {
+    let mut studio = Studio::create_starter(folder.to_owned(), Services::headless()).unwrap();
+    let drums = studio
+        .project()
+        .tracks()
+        .iter()
+        .find(|t| t.name == "Drums")
+        .unwrap();
+    let track = drums.id;
+    let kit = drums.devices[0].inner.as_ref().unwrap();
+    let kick = kit.nodes[0]
+        .inner
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|node| node.kind.as_str() == purloom_devices::SAMPLER_KIND)
+        .unwrap()
+        .id;
+    assert!(
+        studio
+            .commit(Command::SetDeviceAsset {
+                id: kick,
+                slot: ParamKey::new(purloom_devices::SAMPLE_SLOT).unwrap(),
+                asset: None,
+            })
+            .changed
+    );
+    (studio, track)
+}
+
+fn refuse_empty_kick_on_beat(beat: i64) {
+    let temp = TempDir::new("empty-kick");
+    let (mut studio, track) = kit_with_an_empty_kick(&temp.0);
+    let before = studio.project().snapshot();
+    let undo = studio.history().undo_len();
+    let media = print_media(&temp.0);
+    let result = studio.bounce_range_in_place(
+        track,
+        Tick(beat * PPQ),
+        Tick((beat + 1) * PPQ),
+        BounceTarget::ReplaceOnTrack,
+        FreezeOptions::default().with_tail_seconds(0.0),
+    );
+    assert!(
+        matches!(&result, Err(FreezeError::InvalidOptions(text)) if text.contains("采样")),
+        "empty kick was printed on beat {}: {result:?}",
+        beat + 1
+    );
+    assert_eq!(studio.project(), &before);
+    assert_eq!(studio.history().undo_len(), undo);
+    assert!(print_media(&temp.0) == media);
+}
+
+#[test]
+fn same_track_pad_empty_kick_cannot_turn_key_36_into_silence() {
+    refuse_empty_kick_on_beat(0);
+}
+
+#[test]
+fn same_track_pad_audible_snare_does_not_hide_a_missing_kick() {
+    refuse_empty_kick_on_beat(1);
+}
+
+#[test]
+fn same_track_pad_only_the_snare_is_triggered_in_the_printed_range() {
+    use purloom_app::studio::NoteExprField;
+    for chance_zero in [false, true] {
+        let temp = TempDir::new("snare-only");
+        let (mut studio, track) = kit_with_an_empty_kick(&temp.0);
+        let clip = studio.project().track_note_clips(track).next().unwrap();
+        let id = clip.id;
+        let kick = clip
+            .notes()
+            .iter()
+            .find(|n| n.start == Tick(PPQ) && n.key == 36)
+            .unwrap()
+            .id;
+        let edit = if chance_zero {
+            studio.set_notes_expression_field(id, &[kick], NoteExprField::Chance(0.0))
+        } else {
+            studio.commit(Command::RemoveNotes {
+                clip: id,
+                ids: vec![kick],
+            })
+        };
+        assert!(edit.changed);
+        let before = studio.project().snapshot();
+        let report = studio
+            .bounce_range_in_place(
+                track,
+                Tick(PPQ),
+                Tick(2 * PPQ),
+                BounceTarget::ReplaceOnTrack,
+                FreezeOptions::default().with_tail_seconds(0.0),
+            )
+            .unwrap();
+        let (_, _, _, pcm) = read_wav_f32(&temp.0.join(report.rel_path));
+        assert!(rms(&pcm) > 1e-3, "snare should still sound");
+        assert!(studio.undo().changed);
+        assert_eq!(studio.project().note_clips(), before.note_clips());
+    }
 }

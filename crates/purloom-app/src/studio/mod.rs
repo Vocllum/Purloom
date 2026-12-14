@@ -78,8 +78,8 @@ pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
 pub use exec::{FolderUse, Jobs, Need};
 pub use freeze::{
     BounceReport, BounceTarget, FreezeError, FreezeOptions, FreezeReport, FrozenAudioClip,
-    FrozenDeviceState, FrozenNote, FrozenNoteClip, FrozenTrackRecord, UnfreezeReport,
-    FREEZE_SNAPSHOT_PANEL_NAME,
+    FrozenDeviceState, FrozenNote, FrozenNoteClip, FrozenTakeBinding, FrozenTrackRecord,
+    UnfreezeReport, FREEZE_SNAPSHOT_PANEL_NAME,
 };
 pub use graph_summary::{
     BusCompileSummary, BypassPolicy, DelayPlan, EdgeDelaySummary, GraphCompileSummary,

@@ -3,7 +3,7 @@ mod commit;
 mod connections;
 mod drag;
 mod edits;
-pub(crate) use edits::trim_warped_clip_commands;
+pub(crate) use edits::{trim_warped_clip_commands, warped_clip_end};
 mod geometry;
 mod loops;
 mod mix;

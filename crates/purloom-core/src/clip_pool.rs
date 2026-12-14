@@ -488,7 +488,8 @@ impl Project {
         Ok(pool_id)
     }
 
-    pub(crate) fn clip_referenced_by_take_lane(&self, id: ClipId) -> bool {
+    /// Includes inactive take sources and clips used only by a comp region.
+    pub fn clip_referenced_by_take_lane(&self, id: ClipId) -> bool {
         self.take_lanes.values().any(|lane| {
             lane.source_clip == Some(id) || lane.active_ranges.iter().any(|&(_, _, cid)| cid == id)
         })
