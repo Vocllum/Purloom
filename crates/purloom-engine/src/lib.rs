@@ -11,6 +11,7 @@ mod launcher;
 mod live;
 mod midi;
 mod mix;
+mod monitor_click;
 mod offline;
 mod pdc;
 mod pdc_delay;

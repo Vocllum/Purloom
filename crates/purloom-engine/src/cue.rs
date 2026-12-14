@@ -48,6 +48,7 @@ pub(crate) struct CueShared {
     mute: AtomicBool,
     output_pair: AtomicI32,
     overridden: AtomicBool,
+    metronome: AtomicBool,
 }
 
 impl Default for CueShared {
@@ -57,6 +58,7 @@ impl Default for CueShared {
             mute: AtomicBool::new(false),
             output_pair: AtomicI32::new(-1),
             overridden: AtomicBool::new(false),
+            metronome: AtomicBool::new(false),
         }
     }
 }
@@ -64,6 +66,10 @@ impl Default for CueShared {
 impl CueShared {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub(crate) fn set_metronome_enabled(&self, enabled: bool) {
+        self.metronome.store(enabled, Ordering::Relaxed);
     }
 
     pub(crate) fn set(&self, mix: CueMix) {
@@ -106,6 +112,10 @@ pub(crate) struct CueBus {
 impl CueBus {
     pub(crate) fn new(shared: Arc<CueShared>) -> Self {
         Self { shared }
+    }
+
+    pub(crate) fn metronome_enabled(&self) -> bool {
+        self.shared.metronome.load(Ordering::Relaxed)
     }
 
     pub(crate) fn current_mix(&self, plan: Option<&CuePlan>) -> CueMix {

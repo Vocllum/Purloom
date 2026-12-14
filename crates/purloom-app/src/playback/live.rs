@@ -131,6 +131,7 @@ pub struct LivePlayback {
     stats: LiveStats,
     dag_workers: usize,
     muted: bool,
+    metronome_enabled: bool,
     insert_layout: Arc<Mutex<InsertLayout>>,
     bus_inserts: BTreeMap<u64, BusInserts>,
 }
@@ -184,6 +185,7 @@ impl LivePlayback {
             stats: LiveStats::default(),
             dag_workers: dag_workers.clamp(1, MAX_DAG_WORKERS),
             muted,
+            metronome_enabled: project.studio_flags().metronome_enabled,
             insert_layout: Arc::default(),
             bus_inserts: BTreeMap::new(),
         };
@@ -278,6 +280,7 @@ impl LivePlayback {
                 };
                 let mut session =
                     Session::start_workbench(inputs, tables).with_dag_workers(self.dag_workers);
+                session.set_metronome_enabled(self.metronome_enabled);
                 session.arm_midi(self.midi_arm.map(|track| track.0));
                 self.session = Some(session);
             }
@@ -507,6 +510,13 @@ impl PlaybackPort for LivePlayback {
     }
 
     fn project_changed(&mut self, project: &Project, changes: &ChangeSet) {
+        let metronome_enabled = project.studio_flags().metronome_enabled;
+        if metronome_enabled != self.metronome_enabled {
+            self.metronome_enabled = metronome_enabled;
+            if let Some(session) = self.session.as_mut() {
+                session.set_metronome_enabled(metronome_enabled);
+            }
+        }
         if changes.presentation
             && !changes.global
             && !changes.transport

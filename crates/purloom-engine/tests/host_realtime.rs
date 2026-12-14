@@ -1,5 +1,6 @@
 mod alloc_common;
 mod common;
+mod compile_common;
 mod host_common;
 
 use std::panic::resume_unwind;
@@ -957,4 +958,158 @@ fn output_clock_publishes_playback_time_for_the_frame_after_the_block() {
         time_ns: 61_000_000,
     };
     assert_eq!(telemetry.output_anchors(), Some((restarted, restarted)));
+}
+
+fn live_click_on_empty_project(channels: u16) {
+    use purloom_devices::ModuleRegistry;
+    use purloom_engine::{compile_live, CueMix};
+
+    const BEAT: usize = 24_000;
+    const TAIL: usize = 4_096;
+    let studio = compile_common::Studio::new();
+    let compiled = compile_live(
+        &studio.project,
+        &mut studio.store(compile_common::BUDGET),
+        &ModuleRegistry::builtin(),
+        common::RATE,
+    )
+    .unwrap();
+    let clock = Arc::new(ManualClock::new(0));
+    let config = PumpConfig {
+        stage_frames: 113,
+        ..PumpConfig::new(DeviceFormat::F32, channels)
+    };
+    let (mut control, pump) =
+        host_pair(common::config(), config, compiled.plan, clock.clone()).unwrap();
+    let mix = CueMix {
+        output_pair: (channels == 4).then_some(1),
+        ..CueMix::default()
+    };
+    if channels == 4 {
+        control.set_cue_mix(mix);
+    }
+    let width = usize::from(channels);
+    let driver = SimDriver::start(
+        pump,
+        width,
+        common::RATE,
+        f32::NAN,
+        Some(clock),
+        Some(heap_events),
+    );
+    let render = |frames| {
+        let run = driver.run_frames(&[127, 256, 19, 1_013], frames);
+        assert_eq!(run.heap_events, 0, "{channels}ch metronome callback");
+        assert_ne!(run.thread, thread::current().id());
+        assert_eq!(run.output.len(), frames * width);
+        run.output
+            .chunks_exact(width)
+            .map(|pair| {
+                if width == 4 {
+                    assert_eq!(&pair[..2], &[0.0; 2], "click leaked into master");
+                }
+                assert_eq!(pair[width - 2], pair[width - 1]);
+                pair[width - 1].abs()
+            })
+            .collect::<Vec<_>>()
+    };
+    let silent = |pcm: &[f32]| pcm.iter().all(|&sample| sample == 0.0);
+    control.set_metronome_enabled(true);
+    assert!(silent(&render(257)), "click while stopped");
+    control.play().unwrap();
+    let pcm = render(2 * BEAT + TAIL);
+    for start in [0, BEAT, 2 * BEAT] {
+        assert!(
+            pcm[start..start + 128].iter().any(|&v| v > 0.01),
+            "missing click at {start}"
+        );
+        if start < 2 * BEAT {
+            assert!(
+                silent(&pcm[start + TAIL..start + BEAT]),
+                "off-grid click after {start}"
+            );
+        }
+    }
+    let peak = pcm.iter().copied().fold(0.0_f32, f32::max);
+    assert_eq!(control.cue_peaks(), [peak; 2]);
+    assert_eq!(control.telemetry().take_peaks(), [0.0; 2]);
+    assert_eq!(control.telemetry().position(), (2 * BEAT + TAIL) as i64);
+
+    control.set_cue_mix(CueMix { mute: true, ..mix });
+    assert!(silent(&render(BEAT)), "muted cue");
+    assert_eq!(control.cue_peaks(), [0.0; 2]);
+    control.set_cue_mix(mix);
+    control.set_muted(true);
+    assert!(silent(&render(BEAT)), "muted device");
+    control.set_muted(false);
+    control.set_metronome_enabled(false);
+    assert!(silent(&render(BEAT)), "disabled click");
+    control.set_metronome_enabled(true);
+    let resumed = render(BEAT);
+    assert!(
+        silent(&resumed[..BEAT - TAIL]),
+        "re-enable restarted the grid"
+    );
+    assert!(resumed[BEAT - TAIL..BEAT - TAIL + 128]
+        .iter()
+        .any(|&v| v > 0.01));
+    assert_eq!(control.telemetry().position(), (6 * BEAT + TAIL) as i64);
+    drop(driver.finish());
+}
+
+#[test]
+fn live_metronome_folds_cue_into_direct_stereo_but_not_master_meters() {
+    live_click_on_empty_project(2);
+}
+
+#[test]
+fn live_metronome_reaches_only_the_staged_cue_pair() {
+    live_click_on_empty_project(4);
+}
+
+#[test]
+fn live_metronome_keeps_the_click_tail_across_an_unrelated_plan_swap() {
+    use purloom_devices::ModuleRegistry;
+    use purloom_engine::compile_live;
+
+    let tail = |add_track| {
+        let mut studio = compile_common::Studio::new();
+        let registry = ModuleRegistry::builtin();
+        let mut store = studio.store(compile_common::BUDGET);
+        let mut compile = |project: &purloom_core::Project| {
+            compile_live(project, &mut store, &registry, common::RATE)
+                .unwrap()
+                .plan
+        };
+        let (mut control, mut pump) = host_pair(
+            common::config(),
+            PumpConfig::new(DeviceFormat::F32, 2),
+            compile(&studio.project),
+            Arc::new(ManualClock::new(0)),
+        )
+        .unwrap();
+        control.set_metronome_enabled(true);
+        control.play().unwrap();
+        let mut attack = [0.0_f32; 128 * 2];
+        pump.render(&mut attack);
+        assert!(attack.iter().any(|v| v.abs() > 0.01));
+        if add_track {
+            studio.track();
+            control.swap_plan(compile(&studio.project)).unwrap();
+        }
+        let mut pcm = vec![0.0_f32; 2_000 * 2];
+        assert_eq!(heap_events_during(|| pump.render(&mut pcm)), 0);
+        pcm
+    };
+    let expected = tail(false);
+    let edited = tail(true);
+    assert!(expected.iter().any(|v| v.abs() > 0.01));
+    if let Some(i) = edited.iter().zip(&expected).position(|(a, b)| a != b) {
+        panic!(
+            "changing tracks cut the click at frame {}: {} instead of {}",
+            128 + i / 2,
+            edited[i],
+            expected[i]
+        );
+    }
 }

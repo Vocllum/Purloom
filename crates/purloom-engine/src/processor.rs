@@ -11,6 +11,7 @@ use crate::dsp_probe::{
 use crate::graph::{GraphPlan, GraphStats, LaneTable, RestartKind, RunAt};
 use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::live::{LiveEvent, LiveState};
+use crate::monitor_click::MonitorClick;
 use crate::plan::{
     BusMixRoute, LaneSlot, MixDest, MixPlan, MixSendTap, PlanBus, MAX_PLAN_FRAMES, MIX_BLOCK_FRAMES,
 };
@@ -87,6 +88,8 @@ pub struct Processor {
     voices: Vec<Voice>,
     live: LiveState,
     midi_fallback: bool,
+    monitor_click: MonitorClick,
+    metronome_enabled: bool,
     arm: Arm,
     scratch_left: Vec<f32>,
     scratch_right: Vec<f32>,
@@ -126,6 +129,8 @@ impl Processor {
                 .collect(),
             live: LiveState::new(config.live),
             midi_fallback: true,
+            monitor_click: MonitorClick::new(config.sample_rate),
+            metronome_enabled: false,
             arm: Arm::new(),
             scratch_left: vec![0.0; config.scratch_frames],
             scratch_right: vec![0.0; config.scratch_frames],
@@ -243,6 +248,20 @@ impl Processor {
         self.midi_fallback = false;
     }
 
+    pub(crate) fn set_metronome_enabled(&mut self, enabled: bool) {
+        if self.metronome_enabled != enabled {
+            self.monitor_click.reset();
+            self.metronome_enabled = enabled;
+        }
+    }
+
+    pub(crate) fn needs_cue_render(&self) -> bool {
+        (self.metronome_enabled && self.plan.launcher_grid.is_some())
+            || self
+                .cue_plan()
+                .is_some_and(|plan| !plan.cued_bus_indices.is_empty())
+    }
+
     pub(crate) fn cue_plan(&self) -> Option<&CuePlan> {
         self.plan.cue_plan.as_ref()
     }
@@ -341,10 +360,15 @@ impl Processor {
             for voice in self.voices.iter_mut().filter(|voice| voice.is_active()) {
                 voice.render(block);
             }
-            let cue_block = cue_out
+            let mut cue_block = cue_out
                 .as_deref_mut()
                 .map(|cue| &mut cue[done * 2..(done + span) * 2]);
-            self.mix_buses_with_cue::<METER>(block, cue_block);
+            self.mix_buses_with_cue::<METER>(block, cue_block.as_deref_mut());
+            if self.playing && self.metronome_enabled {
+                if let (Some(grid), Some(cue)) = (&self.plan.launcher_grid, cue_block) {
+                    self.monitor_click.mix(grid, self.position, cue);
+                }
+            }
             sanitise(block, &mut self.stats);
             done += span;
             self.grid = self.grid.saturating_add(span as i64);
@@ -702,6 +726,7 @@ impl Processor {
 
     /// Applies a transport change at once; a seek target is held to 0..=2^40 frames.
     pub fn apply_transport(&mut self, request: Transport) {
+        self.monitor_click.reset();
         match request {
             Transport::Play => {
                 self.playing = true;
@@ -777,6 +802,7 @@ impl Processor {
                     let carried =
                         plan.inherit_from(&mut self.plan, self.fade_frames, positions, steps);
                     let replaced = std::mem::replace(&mut self.plan, plan);
+                    self.monitor_click.grid_changed();
                     let lost = healed(&replaced).saturating_sub(carried.healed);
                     self.count_lost(lost, carried.staged_lost);
                     self.rewind_cursors();

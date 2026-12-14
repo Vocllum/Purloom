@@ -198,6 +198,7 @@ struct Intent {
     playing: bool,
     looping: Option<Range<i64>>,
     muted: bool,
+    metronome_enabled: bool,
 }
 
 /// Drives a backend, the engine and a compile closure from one control thread; the owner calls `tick` about every 100 ms.
@@ -283,6 +284,7 @@ impl Session {
                 playing: false,
                 looping: None,
                 muted,
+                metronome_enabled: false,
             },
             counters: SessionCounters::default(),
             callback_telemetry: Arc::new(CallbackTelemetry::new()),
@@ -470,6 +472,13 @@ impl Session {
             host.control.set_muted(muted);
         }
         self.intent.muted = muted;
+    }
+
+    pub(crate) fn set_metronome_enabled(&mut self, enabled: bool) {
+        self.intent.metronome_enabled = enabled;
+        if let Some(host) = self.host.as_ref() {
+            host.control.set_metronome_enabled(enabled);
+        }
     }
 
     pub fn preview_output(&self) -> Result<PreviewOutput, String> {
@@ -1023,6 +1032,7 @@ impl Session {
         }
         self.intent.rate = rate;
         control.set_muted(self.intent.muted);
+        control.set_metronome_enabled(self.intent.metronome_enabled);
         let mut refused = Vec::new();
         if self.intent.position != 0 {
             refused.extend(control.seek(self.intent.position).err());

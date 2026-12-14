@@ -328,6 +328,8 @@ impl Pump {
     fn process_all<T: DeviceSample>(&mut self, out: &mut [T]) -> Rendered {
         self.declick.drain(&mut self.processor, &self.telemetry);
         self.processor.apply_commands();
+        self.processor
+            .set_metronome_enabled(self.cue_bus.metronome_enabled());
         self.processor.clear_bus_peaks();
         if let Some(preview) = self.preview.as_mut() {
             preview.begin();
@@ -357,10 +359,7 @@ impl Pump {
     fn render_direct(&mut self, out: &mut [f32]) -> Exit {
         let (body, tail) = out.split_at_mut(out.len() / 2 * 2);
         tail.fill(0.0);
-        let has_cued = self
-            .processor
-            .cue_plan()
-            .is_some_and(|c| !c.cued_bus_indices.is_empty());
+        let has_cued = self.processor.needs_cue_render();
         if has_cued {
             let frames = body.len() / 2;
             let mut exit = Exit::default();
@@ -421,10 +420,7 @@ impl Pump {
         let frames = out.len() / channels;
         let (body, tail) = out.split_at_mut(frames * channels);
         tail.fill(T::SILENCE);
-        let has_cued = self
-            .processor
-            .cue_plan()
-            .is_some_and(|c| !c.cued_bus_indices.is_empty());
+        let has_cued = self.processor.needs_cue_render();
         let mut exit = Exit::default();
         let mut done = 0;
         let mut taken = 0;

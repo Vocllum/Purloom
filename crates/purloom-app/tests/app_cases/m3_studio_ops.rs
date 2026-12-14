@@ -755,3 +755,189 @@ fn mpe_chords_key_detection_clip_inspector_quantize_consolidate_and_bounce() {
     );
     assert!(frozen_refused.message.is_some());
 }
+
+mod metronome_live {
+    use super::write_sine_wav;
+    use crate::e2e_r2_support::{read_wav_f32, HeadlessStudio};
+    use crate::studio_e2e_support::gestures::ctx;
+    use purloom_app::studio::Request;
+    use purloom_app::{AppAction, Applied, ExportRequest};
+    use purloom_audio_io::{Dither, OutputFormat};
+    use purloom_core::{Command, Tick, TrackId, PPQ};
+    use purloom_engine::{ExportRange, ExportRate};
+
+    const RATE: u32 = 48_000;
+    const BEAT: usize = 24_000;
+
+    fn silent_song(label: &str) -> HeadlessStudio {
+        let mut hs = HeadlessStudio::new(label, RATE);
+        hs.studio.request(Request::New {
+            folder: hs.temp.join("song"),
+        });
+        hs.idle();
+        let path = hs.temp.join("silence.wav");
+        write_sine_wav(&path, RATE, 5 * BEAT, 0.0);
+        hs.studio
+            .import_project_audio(hs.studio.generation(), vec![path]);
+        hs.idle();
+        let asset = *hs.studio.project().assets().keys().next().unwrap();
+        let track = TrackId(
+            hs.commit(Command::AddTrack {
+                name: "Silence".into(),
+            })
+            .changes
+            .created[0],
+        );
+        hs.commit(Command::AddClip {
+            track,
+            asset,
+            start: Tick(0),
+            source_offset: 0,
+            source_frames: (5 * BEAT) as i64,
+        });
+        hs.settle_audio();
+        assert_eq!(
+            hs.studio
+                .project()
+                .tempo_map()
+                .at_rate(RATE)
+                .unwrap()
+                .frame_at(Tick(PPQ)),
+            BEAT as i64
+        );
+        assert!(!hs.studio.metronome_enabled());
+        hs
+    }
+
+    fn play(hs: &mut HeadlessStudio) {
+        hs.studio.set_play_start(0.0);
+        assert_eq!(
+            hs.studio.perform(AppAction::PlayStop, ctx()),
+            Applied::default()
+        );
+    }
+
+    fn pull(hs: &mut HeadlessStudio, frames: usize) -> Vec<f32> {
+        let port = hs.port();
+        let mut pcm = Vec::with_capacity(2 * frames);
+        for at in (0..frames).step_by(511) {
+            let n = (frames - at).min(511);
+            pcm.extend(port.render(n));
+            port.advance(n as u64 * 1_000_000_000 / u64::from(RATE));
+        }
+        hs.poll();
+        assert!(pcm.iter().all(|x| x.is_finite()));
+        pcm
+    }
+
+    fn click(pcm: &[f32], frame: usize) {
+        let start = &pcm[2 * frame..2 * (frame + 64)];
+        assert!(
+            start.iter().any(|x| x.abs() > 0.001),
+            "no live click at frame {frame}"
+        );
+    }
+
+    fn silent(pcm: &[f32]) {
+        assert!(
+            !pcm.is_empty() && pcm.iter().all(|x| *x == 0.0),
+            "unexpected monitor signal"
+        );
+    }
+
+    #[test]
+    fn switch_and_history_follow_the_running_grid_without_recompiling_or_seeking() {
+        let mut hs = silent_song("click-history");
+        play(&mut hs);
+        silent(&pull(&mut hs, BEAT - 128));
+        let port = hs.port();
+        let before = port.live.borrow().stats();
+        let head = port.out.telemetry();
+        assert_eq!(head.position(), (BEAT - 128) as i64);
+        assert!(hs.studio.set_metronome_enabled(true).changed);
+        let start = pull(&mut hs, 192);
+        silent(&start[..2 * 128]);
+        click(&start, 128);
+
+        assert!(hs.studio.set_metronome_enabled(false).changed);
+        silent(&pull(&mut hs, 2 * BEAT - 192));
+        assert_eq!(head.position(), (3 * BEAT - 128) as i64);
+        assert!(hs.studio.undo().changed && hs.studio.metronome_enabled());
+        let resumed = pull(&mut hs, 192);
+        silent(&resumed[..2 * 128]);
+        click(&resumed, 128);
+        assert!(hs.studio.redo().changed && !hs.studio.metronome_enabled());
+        silent(&pull(&mut hs, BEAT));
+        assert!(head.is_playing());
+        assert_eq!(head.position(), (4 * BEAT + 64) as i64);
+        let after = port.live.borrow().stats();
+        assert_eq!(after.requests, before.requests);
+        assert_eq!(after.plan_version, before.plan_version);
+        assert_eq!(after.restarts, before.restarts);
+    }
+
+    #[test]
+    fn live_click_is_on_beat_but_not_in_stop_or_the_exported_master() {
+        let mut hs = silent_song("click-master");
+        assert!(hs.studio.set_metronome_enabled(true).changed);
+        silent(&pull(&mut hs, 512));
+        play(&mut hs);
+        let pcm = pull(&mut hs, BEAT + 64);
+        click(&pcm, 0);
+        silent(&pcm[2 * 4096..2 * BEAT]);
+        click(&pcm, BEAT);
+        assert_eq!(
+            hs.studio.perform(AppAction::StopOrHome, ctx()),
+            Applied::default()
+        );
+        let stopped = pull(&mut hs, BEAT + 512);
+        assert!(!hs.port().out.telemetry().is_playing());
+        silent(&stopped[2 * 480..]); // 10 ms transport de-click.
+        assert!(hs.studio.metronome_enabled());
+
+        let output = hs.temp.join("master.wav");
+        let request = ExportRequest {
+            output: output.clone(),
+            engine_rate: RATE,
+            rate: ExportRate::Hz(RATE),
+            format: OutputFormat::Float32,
+            dither: Some(Dither::None),
+            range: ExportRange::Ticks(Tick(0)..Tick(2 * PPQ)),
+        };
+        assert_eq!(hs.studio.start_export(request), Applied::default());
+        hs.until("metronome-free master", |s| s.export_progress().is_none());
+        let (spec, master) = read_wav_f32(&output);
+        assert_eq!(spec.frames, (2 * BEAT) as u64);
+        silent(&master);
+    }
+
+    #[test]
+    fn a_live_click_never_leaks_into_a_new_song_and_returns_on_reopen() {
+        let mut hs = silent_song("click-reopen");
+        assert!(hs.studio.set_metronome_enabled(true).changed);
+        hs.studio.request(Request::Save);
+        hs.idle();
+        assert!(!hs.studio.is_dirty());
+        play(&mut hs);
+        click(&pull(&mut hs, 64), 0);
+        hs.studio.request(Request::New {
+            folder: hs.temp.join("empty"),
+        });
+        hs.idle();
+        hs.settle_audio();
+        assert_eq!(hs.studio.folder(), Some(hs.temp.join("empty").as_path()));
+        assert!(!hs.studio.metronome_enabled());
+        play(&mut hs);
+        silent(&pull(&mut hs, BEAT + 64));
+        assert!(hs.port().out.telemetry().is_playing());
+
+        hs.studio.request(Request::Open {
+            folder: hs.temp.join("song"),
+        });
+        hs.idle();
+        hs.settle_audio();
+        assert!(hs.studio.metronome_enabled());
+        play(&mut hs);
+        click(&pull(&mut hs, 64), 0);
+    }
+}

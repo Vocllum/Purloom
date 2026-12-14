@@ -682,7 +682,7 @@ impl MetronomeSynth {
             .max(1.0)
     }
 
-    fn trigger_click(&mut self, downbeat: bool) {
+    pub(crate) fn trigger_click(&mut self, downbeat: bool) {
         let rate = f64::from(self.sample_rate);
         let (tau_s, max_ms) = if downbeat {
             (0.011, 40.0)
@@ -735,50 +735,66 @@ impl MetronomeSynth {
             }
 
             if self.click_active {
-                let sample = if audible {
-                    let freq = if self.click_downbeat {
-                        self.accent_freq_hz
-                    } else {
-                        self.beat_freq_hz
-                    };
-                    let level = f64::from(self.gain)
-                        * f64::from(if self.click_downbeat {
-                            self.accent_gain
-                        } else {
-                            self.beat_gain
-                        });
-                    let sine = (self.osc_phase * TAU).sin();
-                    let tri = 1.0 - 4.0 * (self.osc_phase - 0.5).abs();
-                    let wave = if self.click_downbeat {
-                        0.72 * sine + 0.28 * tri
-                    } else {
-                        0.88 * sine + 0.12 * tri
-                    };
-                    let attack =
-                        ((f64::from(self.click_sample) + 1.0) / self.attack_samples).min(1.0);
-                    let value = (wave * level * attack * self.env_amp) as f32;
-                    self.osc_phase += freq * inv_rate;
-                    if self.osc_phase >= 1.0 {
-                        self.osc_phase -= self.osc_phase.floor();
-                    }
-                    value
-                } else {
-                    0.0
-                };
-
+                let sample = self.next_click_sample(inv_rate, audible);
                 if sample != 0.0 {
                     out_l[i] += sample;
                     out_r[i] += sample;
                 }
-
-                self.env_amp *= self.env_decay_coeff;
-                self.click_sample += 1;
-                if self.click_sample >= self.click_max_samples || self.env_amp < 1.0e-5 {
-                    self.click_active = false;
-                    self.env_amp = 0.0;
-                }
             }
         }
+    }
+
+    pub(crate) fn mix_click_tail(&mut self, stereo: &mut [f32]) {
+        let inv_rate = 1.0 / f64::from(self.sample_rate);
+        let audible = !self.muted && self.gain > 0.0;
+        for frame in stereo.chunks_exact_mut(2) {
+            if !self.click_active {
+                break;
+            }
+            let sample = self.next_click_sample(inv_rate, audible);
+            frame[0] += sample;
+            frame[1] += sample;
+        }
+    }
+
+    fn next_click_sample(&mut self, inv_rate: f64, audible: bool) -> f32 {
+        let sample = if audible {
+            let freq = if self.click_downbeat {
+                self.accent_freq_hz
+            } else {
+                self.beat_freq_hz
+            };
+            let level = f64::from(self.gain)
+                * f64::from(if self.click_downbeat {
+                    self.accent_gain
+                } else {
+                    self.beat_gain
+                });
+            let sine = (self.osc_phase * TAU).sin();
+            let tri = 1.0 - 4.0 * (self.osc_phase - 0.5).abs();
+            let wave = if self.click_downbeat {
+                0.72 * sine + 0.28 * tri
+            } else {
+                0.88 * sine + 0.12 * tri
+            };
+            let attack = ((f64::from(self.click_sample) + 1.0) / self.attack_samples).min(1.0);
+            let value = (wave * level * attack * self.env_amp) as f32;
+            self.osc_phase += freq * inv_rate;
+            if self.osc_phase >= 1.0 {
+                self.osc_phase -= self.osc_phase.floor();
+            }
+            value
+        } else {
+            0.0
+        };
+
+        self.env_amp *= self.env_decay_coeff;
+        self.click_sample += 1;
+        if self.click_sample >= self.click_max_samples || self.env_amp < 1.0e-5 {
+            self.click_active = false;
+            self.env_amp = 0.0;
+        }
+        sample
     }
 }
 

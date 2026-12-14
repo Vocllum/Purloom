@@ -73,6 +73,11 @@ impl HostControl {
         self.preview.in_flight()
     }
 
+    /// Enable the live transport click on the cue bus without changing the render plan.
+    pub fn set_metronome_enabled(&self, enabled: bool) {
+        self.cue_shared.set_metronome_enabled(enabled);
+    }
+
     pub fn set_cue_mix(&self, mix: CueMix) {
         self.cue_shared.set(mix);
     }
