@@ -422,6 +422,67 @@ pub(crate) struct BusAt<'a> {
     pub(crate) rendered: i64,
 }
 
+// Real-time: use the same sorted, bounded event feed for the built-in graph and hosted instruments.
+fn prepare_notes(
+    bus: &mut PlanBus,
+    at: RunAt<'_>,
+    launcher_frame: i64,
+    frames: usize,
+    stats: &mut ProcessStats,
+) -> u64 {
+    if bus.graph.is_none() && !bus.hosts_notes() {
+        return 0;
+    }
+    let in_arranger = bus.launcher.is_arranger();
+    let current = bus.launcher.current();
+    let local = current.map_or(0, |clip| bus.launcher.position(launcher_frame, clip));
+    let content = current.map(|clip| &clip.content);
+    let (events, time) = if in_arranger {
+        (Some(&bus.events), at)
+    } else if let Some(Content::Notes(events)) = content {
+        (
+            Some(events),
+            RunAt {
+                timeline: local,
+                ..at
+            },
+        )
+    } else {
+        (None, at)
+    };
+    let dropped = fill_feed_from(
+        events,
+        &mut bus.feed,
+        &mut bus.staged,
+        &time,
+        frames,
+        &mut stats.feed_steps,
+    );
+    stats.feed_dropped += dropped;
+
+    let chase = bus
+        .hosted_notes
+        .as_ref()
+        .filter(|_| in_arranger && at.playing && at.restart && at.timeline > 0);
+    for slot in &mut bus.plugin_slots {
+        if !slot.descriptor().supports_note_input {
+            continue;
+        }
+        if let Some(index) = chase {
+            let split = bus.feed.partition_point(|event| {
+                event.frame == at.frame && event.kind != EventKind::NoteOn
+            });
+            let (resets, attacks) = bus.feed.split_at(split);
+            slot.stage_notes(resets, at.frame, dropped);
+            index.held_before(&bus.events, at.timeline, |e| slot.chase(e));
+            slot.stage_notes(attacks, at.frame, 0);
+        } else {
+            slot.stage_notes(&bus.feed, at.frame, dropped);
+        }
+    }
+    dropped
+}
+
 /// Real-time: audio thread. Mixes one bus into `out`; no allocation, locks or Arc clones, and work is bounded by frames × (MAX_OVERLAP + MAX_PLAN_NODES + MAX_PLAN_WIRES) plus the event feed (a binary search per frame that holds table events and at most EVENT_CAP_GLOBAL events read one by one).
 pub(crate) fn render<const METER: bool>(
     bus: &mut PlanBus,
@@ -465,33 +526,9 @@ pub(crate) fn render<const METER: bool>(
             }
         }
     }
-    let current = bus.launcher.current();
-    let local = current.map_or(0, |clip| bus.launcher.position(time.launcher_frame, clip));
-    let content = current.map(|clip| &clip.content);
+    let dropped = prepare_notes(bus, at, time.launcher_frame, left.len(), stats);
     match bus.graph.as_deref_mut() {
         Some(graph) => {
-            let (events, time) = if in_arranger {
-                (Some(&bus.events), at)
-            } else if let Some(Content::Notes(events)) = content {
-                (
-                    Some(events),
-                    RunAt {
-                        timeline: local,
-                        ..at
-                    },
-                )
-            } else {
-                (None, at)
-            };
-            let dropped = fill_feed_from(
-                events,
-                &mut bus.feed,
-                &mut bus.staged,
-                &time,
-                left.len(),
-                &mut stats.feed_steps,
-            );
-            stats.feed_dropped += dropped;
             graph.count_dropped(dropped);
             graph.run_with_restart(at, restart_kind, &bus.feed, left, right);
             bus.last_gr_db = graph.last_compressor_gr_db().map(|(_, gr)| gr);
@@ -602,9 +639,6 @@ pub(crate) fn render_pre_fader_with_sidechain(
             }
         }
     }
-    let current = bus.launcher.current();
-    let local = current.map_or(0, |clip| bus.launcher.position(time.launcher_frame, clip));
-    let content = current.map(|clip| &clip.content);
     if let Some(delay) = root_delay {
         delay.process_stereo_in_place(left, right);
     }
@@ -614,30 +648,9 @@ pub(crate) fn render_pre_fader_with_sidechain(
     for (r, &ar) in right.iter_mut().zip(accum_right.iter()) {
         *r += ar;
     }
+    let dropped = prepare_notes(bus, at, time.launcher_frame, left.len(), stats);
     match bus.graph.as_deref_mut() {
         Some(graph) => {
-            let (events, time) = if in_arranger {
-                (Some(&bus.events), at)
-            } else if let Some(Content::Notes(events)) = content {
-                (
-                    Some(events),
-                    RunAt {
-                        timeline: local,
-                        ..at
-                    },
-                )
-            } else {
-                (None, at)
-            };
-            let dropped = fill_feed_from(
-                events,
-                &mut bus.feed,
-                &mut bus.staged,
-                &time,
-                left.len(),
-                &mut stats.feed_steps,
-            );
-            stats.feed_dropped += dropped;
             graph.count_dropped(dropped);
             graph.run_with_restart_and_sidechain(at, restart_kind, &bus.feed, left, right, sc_in);
             bus.last_gr_db = graph.last_compressor_gr_db().map(|(_, gr)| gr);
@@ -787,12 +800,18 @@ pub(crate) fn release_unheld(
             Content::Audio(_) | Content::Silent => None,
         })
     };
-    release_matching(&mut bus.graph, &mut bus.staged, |note| {
-        !held.is_some_and(|(table, position)| in_progress(table, note, position, steps))
-    });
+    let mut release =
+        |note| !held.is_some_and(|(table, position)| in_progress(table, note, position, steps));
+    for slot in &mut bus.plugin_slots {
+        slot.release_clip_notes(&mut release);
+    }
+    release_matching(&mut bus.graph, &mut bus.staged, release);
 }
 
 pub(crate) fn release_clip_notes(bus: &mut PlanBus) {
+    for slot in &mut bus.plugin_slots {
+        slot.release_clip_notes(|_| true);
+    }
     release_matching(&mut bus.graph, &mut bus.staged, |_| true);
 }
 

@@ -64,6 +64,7 @@ pub fn compile_with_policy(
         false,
         bypass_policy,
         &BTreeMap::new(),
+        &BTreeSet::new(),
     )
 }
 
@@ -77,6 +78,26 @@ pub fn compile_with_plugin_latencies(
     bypass_policy: BypassPolicy,
     plugin_latencies: &BTreeMap<u64, u32>,
 ) -> Result<Compiled, CompileError> {
+    compile_with_insert_layout(
+        project,
+        store,
+        registry,
+        rate,
+        bypass_policy,
+        plugin_latencies,
+        &BTreeSet::new(),
+    )
+}
+
+pub(crate) fn compile_with_insert_layout(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    bypass_policy: BypassPolicy,
+    plugin_latencies: &BTreeMap<u64, u32>,
+    note_inputs: &BTreeSet<u64>,
+) -> Result<Compiled, CompileError> {
     compile_limited(
         project,
         store,
@@ -87,6 +108,7 @@ pub fn compile_with_plugin_latencies(
         false,
         bypass_policy,
         plugin_latencies,
+        note_inputs,
     )
 }
 
@@ -108,6 +130,25 @@ pub fn compile_live_with_plugin_latencies(
     rate: u32,
     plugin_latencies: &BTreeMap<u64, u32>,
 ) -> Result<Compiled, CompileError> {
+    compile_live_with_insert_layout(
+        project,
+        store,
+        registry,
+        rate,
+        plugin_latencies,
+        &BTreeSet::new(),
+    )
+}
+
+/// Include note tables for hosted instruments even on buses with no built-in graph.
+pub fn compile_live_with_insert_layout(
+    project: &Project,
+    store: &mut AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    plugin_latencies: &BTreeMap<u64, u32>,
+    note_inputs: &BTreeSet<u64>,
+) -> Result<Compiled, CompileError> {
     prepare(project, store, rate, true)?;
     compile_limited(
         project,
@@ -119,6 +160,7 @@ pub fn compile_live_with_plugin_latencies(
         true,
         BypassPolicy::LatencyPreservingBypass,
         plugin_latencies,
+        note_inputs,
     )
 }
 
@@ -140,6 +182,7 @@ pub fn compile_with_edge_fade(
         false,
         BypassPolicy::LatencyPreservingBypass,
         &BTreeMap::new(),
+        &BTreeSet::new(),
     )
 }
 
@@ -161,6 +204,7 @@ pub fn compile_with_event_limit(
         false,
         BypassPolicy::LatencyPreservingBypass,
         &BTreeMap::new(),
+        &BTreeSet::new(),
     )
 }
 
@@ -175,6 +219,7 @@ fn compile_limited(
     launcher: bool,
     bypass_policy: BypassPolicy,
     plugin_latencies: &BTreeMap<u64, u32>,
+    note_inputs: &BTreeSet<u64>,
 ) -> Result<Compiled, CompileError> {
     let mut pass = Pass::new(
         project,
@@ -196,7 +241,7 @@ fn compile_limited(
         ..GraphCompileSummary::default()
     };
     for track in project.tracks() {
-        let built = pass.build(track, &mut budget);
+        let built = pass.build(track, &mut budget, note_inputs.contains(&track.id.0));
         if built.heard {
             content_end = content_end.max(built.end);
             tail = tail.max(built.tail);
@@ -586,7 +631,7 @@ pub fn compile_track(
         .iter()
         .find(|candidate| candidate.id == track)
         .ok_or(CompileError::UnknownTrack(track))?;
-    Ok(pass.build(track, budget))
+    Ok(pass.build(track, budget, false))
 }
 
 struct Pass<'a> {
@@ -631,7 +676,7 @@ impl<'a> Pass<'a> {
         })
     }
 
-    fn build(&mut self, track: &Track, budget: &mut Budget) -> TrackBuild {
+    fn build(&mut self, track: &Track, budget: &mut Budget, hosted_notes: bool) -> TrackBuild {
         let mut diagnostics = Vec::new();
         let placed = place_track(
             self.project,
@@ -667,7 +712,7 @@ impl<'a> Pass<'a> {
                 Diagnostic::new(Subject::Device(owner), DiagnosticKind::DanglingTarget)
             }),
         );
-        let (events, cut) = if effects.graph.is_some() {
+        let (events, cut) = if effects.graph.is_some() || hosted_notes {
             events::compile_events_within(self.project, &self.view, track.id, self.event_limit)
         } else {
             (EventTable::default(), false)
@@ -691,8 +736,12 @@ impl<'a> Pass<'a> {
         .expect("every clip of the bus was checked against its audio and the timeline");
         let (mut bus, live) = match effects.graph {
             Some((plan, handle)) => (bus.with_graph(plan, handle.clone()), Some(handle)),
+            None if hosted_notes => (bus.with_event_feed(), None),
             None => (bus, None),
         };
+        if hosted_notes {
+            bus.hosted_notes = Some(crate::hosted_notes::HostedNotes::new(&events));
+        }
         bus.events = events;
         if bus_lanes.iter().any(Option::is_some) {
             bus = bus.with_lanes(BusLanes {

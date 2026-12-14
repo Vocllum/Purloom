@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use crate::compile::compile_with_insert_layout;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Write};
 use std::ops::Range;
@@ -12,9 +13,9 @@ use purloom_devices::ModuleRegistry;
 
 use crate::plan::MAX_PLAN_FRAMES;
 use crate::{
-    compile_with_edge_fade, compile_with_plugin_latencies, compile_with_project_fades,
-    prepare_assets, render_blocks, BypassPolicy, CompileError, Compiled, Diagnostic,
-    DiagnosticKind, EngineConfig, GraphDiag, HostedPluginSlot, PluginStatus, RenderError,
+    compile_with_edge_fade, compile_with_project_fades, prepare_assets, render_blocks,
+    BypassPolicy, CompileError, Compiled, Diagnostic, DiagnosticKind, EngineConfig, GraphDiag,
+    HostedPluginSlot, PluginStatus, RenderError,
 };
 
 mod heard;
@@ -252,8 +253,12 @@ pub fn compile_offline_mix(
     inserts: Vec<HostedPluginSlot>,
 ) -> Result<(Compiled, OfflineInsertGuard), ExportError> {
     let mut latencies = BTreeMap::new();
+    let mut note_inputs = BTreeSet::new();
     let mut monitors = Vec::with_capacity(inserts.len());
     for slot in &inserts {
+        if slot.descriptor().supports_note_input {
+            note_inputs.insert(slot.bus_id());
+        }
         let latency = slot.latency_samples();
         if latencies.insert(slot.bus_id(), latency).is_some() {
             return Err(io::Error::other("多个外部插件占用同一导出轨道").into());
@@ -263,13 +268,14 @@ pub fn compile_offline_mix(
     let mut compiled = if latencies.is_empty() {
         compile_with_project_fades(project, store, registry, rate)
     } else {
-        compile_with_plugin_latencies(
+        compile_with_insert_layout(
             project,
             store,
             registry,
             rate,
             BypassPolicy::LatencyPreservingBypass,
             &latencies,
+            &note_inputs,
         )
     }?;
     if !inserts.is_empty()
@@ -326,6 +332,21 @@ fn export<W: Write>(
             .checked_sub(priming)
             .ok_or(ExportError::TooLarge)?;
     }
+    // Recreate any held instrument envelopes before the range, without advancing the WAV dither.
+    let start = compiled
+        .plan
+        .buses
+        .iter()
+        .filter_map(|bus| {
+            bus.hosted_notes
+                .as_ref()
+                .map(|notes| notes.preroll_start(&bus.events, span.start))
+        })
+        .min()
+        .unwrap_or(span.start);
+    priming = priming
+        .checked_add((span.start - start) as u64)
+        .ok_or(ExportError::TooLarge)?;
     let render_frames = span
         .frames
         .checked_add(priming)
@@ -350,7 +371,7 @@ fn export<W: Write>(
     let stats = render_blocks(
         config,
         compiled.plan,
-        span.start,
+        start,
         render_frames,
         EXPORT_BLOCK_FRAMES,
         |block| {

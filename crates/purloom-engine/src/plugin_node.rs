@@ -27,6 +27,14 @@ pub use purloom_plugin_host::{
 };
 
 const MAX_STAGED_EVENTS: usize = 64;
+const MAX_HOSTED_NOTES: usize = 256;
+
+#[derive(Clone, Copy)]
+struct HostedGate {
+    note: u64,
+    key: u8,
+    id: i32,
+}
 const MAX_FAULT_EVENTS: usize = 64;
 const DEFAULT_PLUGIN_CROSSFADE_FRAMES: u32 = 64;
 const DEFAULT_BUS_PDC_RESERVE: u32 = 4096;
@@ -236,6 +244,8 @@ pub struct HostedPluginSlot {
     wet_fade_pos: u32,
     wet_fade_len: u32,
     wet_fade_to_bypass: bool,
+    active_notes: ArrayVec<HostedGate, MAX_HOSTED_NOTES>,
+    next_note_id: i32,
     staged_events: ArrayVec<PluginEvent, MAX_STAGED_EVENTS>,
     staged_mods: ArrayVec<ParamModEvent, MAX_STAGED_EVENTS>,
     pending_fault: Option<PluginFault>,
@@ -299,6 +309,8 @@ impl HostedPluginSlot {
             wet_fade_pos: 0,
             wet_fade_len: 0,
             wet_fade_to_bypass: false,
+            active_notes: ArrayVec::new(),
+            next_note_id: 0,
             staged_events: ArrayVec::new(),
             staged_mods: ArrayVec::new(),
             pending_fault: None,
@@ -503,6 +515,140 @@ impl HostedPluginSlot {
                 value,
             },
         })
+    }
+
+    // Real-time: never truncate a note edge silently; a bad block should fail a strict render.
+    fn reject_note_batch(&mut self) {
+        self.active_notes.clear();
+        self.pending_fault.get_or_insert(PluginFault::BadState);
+    }
+
+    fn emit_note(&mut self, sample_offset: u32, kind: PluginEventKind) {
+        if !self.push_event(PluginEvent {
+            sample_offset,
+            flags: 0,
+            kind,
+        }) {
+            self.reject_note_batch();
+        }
+    }
+
+    fn end_note(&mut self, index: usize, sample_offset: u32, velocity: f64) {
+        let gate = self.active_notes.swap_remove(index);
+        self.emit_note(
+            sample_offset,
+            PluginEventKind::NoteOff {
+                channel: 0,
+                key: u16::from(gate.key),
+                note_id: gate.id,
+                velocity,
+            },
+        );
+    }
+
+    pub(crate) fn release_clip_notes(&mut self, mut release: impl FnMut(u64) -> bool) {
+        let mut index = 0;
+        while let Some(gate) = self.active_notes.get(index) {
+            if gate.note & crate::arm::LIVE_NOTE_BIT == 0 && release(gate.note) {
+                self.end_note(index, 0, 0.0);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    pub(crate) fn chase(&mut self, event: &crate::plan::PlanNoteEvent) -> bool {
+        self.stage_notes(
+            &[purloom_devices::Event {
+                frame: 0,
+                kind: event.kind,
+                note: event.note,
+                key: event.key,
+                value: event.velocity,
+            }],
+            0,
+            0,
+        );
+        !self.auto_bypassed && self.pending_fault.is_none()
+    }
+
+    pub(crate) fn stage_notes(
+        &mut self,
+        feed: &[purloom_devices::Event],
+        start: i64,
+        dropped: u64,
+    ) {
+        use purloom_devices::EventKind as Kind;
+        if self.auto_bypassed || self.pending_fault.is_some() {
+            return;
+        }
+        if dropped != 0 {
+            self.reject_note_batch();
+            return;
+        }
+        for event in feed {
+            let offset = event.frame.saturating_sub(start) as u32;
+            let velocity = f64::from(event.value.clamp(0.0, 1.0));
+            match event.kind {
+                Kind::NoteOn => {
+                    // Live and arranged note identities are 64-bit. Map only sounding gates to host IDs.
+                    let mut id = self.next_note_id;
+                    while self.active_notes.iter().any(|g| g.id == id) {
+                        id = id.wrapping_add(1) & i32::MAX;
+                    }
+                    self.next_note_id = id.wrapping_add(1) & i32::MAX;
+                    if self
+                        .active_notes
+                        .try_push(HostedGate {
+                            note: event.note,
+                            key: event.key,
+                            id,
+                        })
+                        .is_err()
+                    {
+                        self.reject_note_batch();
+                        return;
+                    }
+                    self.emit_note(
+                        offset,
+                        PluginEventKind::NoteOn {
+                            channel: 0,
+                            key: u16::from(event.key),
+                            note_id: id,
+                            velocity,
+                        },
+                    );
+                }
+                Kind::NoteOff => {
+                    if let Some(index) = self.active_notes.iter().position(|g| g.note == event.note)
+                    {
+                        self.end_note(index, offset, velocity);
+                    }
+                }
+                Kind::AllNotesOff | Kind::AllSoundOff => {
+                    self.active_notes.clear();
+                    self.emit_note(
+                        offset,
+                        if event.kind == Kind::AllNotesOff {
+                            PluginEventKind::AllNotesOff
+                        } else {
+                            PluginEventKind::AllSoundOff
+                        },
+                    );
+                }
+                Kind::Sustain => self.emit_note(
+                    offset,
+                    PluginEventKind::Midi {
+                        port_index: 0,
+                        data: [0xb0, 64, if event.value >= 0.5 { 127 } else { 0 }],
+                    },
+                ),
+                Kind::Trigger | Kind::Timbre | Kind::PitchBend | Kind::Pressure => {}
+            }
+            if self.pending_fault.is_some() {
+                return;
+            }
+        }
     }
 
     pub fn push_event(&mut self, event: PluginEvent) -> bool {
@@ -719,16 +865,45 @@ impl HostedPluginSlot {
     /// automatic click-free pass-through bypass on `Timeout`, `BadState`, or `Crashed`.
     pub fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]) -> PluginStatus {
         let total = left.len().min(right.len());
-        let mut offset = 0;
-        while offset < total {
-            let chunk = (total - offset).min(self.buffers.max_frames());
-            let end = offset + chunk;
-            self.process_chunk(&mut left[offset..end], &mut right[offset..end]);
-            offset = end;
+        if total <= self.buffers.max_frames() {
+            self.process_chunk(&mut left[..total], &mut right[..total]);
+        } else {
+            self.process_in_chunks(left, right, total);
         }
         self.staged_events.clear();
         self.staged_mods.clear();
         self.status
+    }
+
+    // Real-time: each backend receives only the events in its own smaller processing window.
+    #[inline(never)]
+    fn process_in_chunks(&mut self, left: &mut [f32], right: &mut [f32], total: usize) {
+        let events = std::mem::take(&mut self.staged_events);
+        let mods = std::mem::take(&mut self.staged_mods);
+        let mut offset = 0;
+        while offset < total {
+            let end = offset + (total - offset).min(self.buffers.max_frames());
+            self.staged_events.clear();
+            self.staged_mods.clear();
+            for event in &events {
+                if (offset..end).contains(&(event.sample_offset as usize)) {
+                    self.staged_events.push(PluginEvent {
+                        sample_offset: event.sample_offset - offset as u32,
+                        ..*event
+                    });
+                }
+            }
+            for param in &mods {
+                if (offset..end).contains(&(param.sample_offset as usize)) {
+                    self.staged_mods.push(ParamModEvent {
+                        sample_offset: param.sample_offset - offset as u32,
+                        ..*param
+                    });
+                }
+            }
+            self.process_chunk(&mut left[offset..end], &mut right[offset..end]);
+            offset = end;
+        }
     }
 
     fn process_chunk(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -756,7 +931,10 @@ impl HostedPluginSlot {
             return;
         }
 
-        if self.manual_bypassed && self.wet_fade_pos >= self.wet_fade_len {
+        if self.manual_bypassed
+            && self.wet_fade_pos >= self.wet_fade_len
+            && !self.descriptor.supports_note_input
+        {
             left[..frames].copy_from_slice(&self.buffers.dry_aligned_left[..frames]);
             right[..frames].copy_from_slice(&self.buffers.dry_aligned_right[..frames]);
             self.last_out = [left[frames - 1], right[frames - 1]];
@@ -801,6 +979,9 @@ impl HostedPluginSlot {
                         let dr = f64::from(self.buffers.dry_aligned_right[i]);
                         left[i] = (dl * bypass_w + f64::from(wl) * wet_w) as f32;
                         right[i] = (dr * bypass_w + f64::from(wr) * wet_w) as f32;
+                    } else if self.manual_bypassed {
+                        left[i] = self.buffers.dry_aligned_left[i];
+                        right[i] = self.buffers.dry_aligned_right[i];
                     } else {
                         left[i] = wl;
                         right[i] = wr;

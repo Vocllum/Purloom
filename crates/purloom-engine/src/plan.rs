@@ -146,6 +146,7 @@ pub struct PlanBus {
     pub graph: Option<Box<GraphPlan>>,
     pub live: Option<LiveHandle>,
     pub events: EventTable,
+    pub(crate) hosted_notes: Option<crate::hosted_notes::HostedNotes>,
     pub lanes: Option<BusLanes>,
     pub target: [f32; 2],
     pub(crate) feed: Vec<Event>,
@@ -201,6 +202,7 @@ mod bus_alloc {
             graph: None,
             live: None,
             events: EventTable::default(),
+            hosted_notes: None,
             lanes: None,
             target,
             feed: Vec::new(),
@@ -244,6 +246,27 @@ impl PlanBus {
     pub fn with_graph(mut self, graph: Box<GraphPlan>, live: LiveHandle) -> Self {
         self.graph = Some(graph);
         self.live = Some(live);
+        self.with_event_feed()
+    }
+
+    /// The compiled note routing intent, including slots inserted later by the audio thread.
+    pub fn accepts_notes(&self) -> bool {
+        self.hosted_notes.is_some()
+            || self
+                .graph
+                .as_ref()
+                .is_some_and(|graph| graph.accepts_notes())
+    }
+
+    pub(crate) fn hosts_notes(&self) -> bool {
+        self.feed.capacity() > 0
+            && self
+                .plugin_slots
+                .iter()
+                .any(|s| s.descriptor().supports_note_input)
+    }
+
+    pub(crate) fn with_event_feed(mut self) -> Self {
         self.feed = Vec::with_capacity(EVENT_CAP_GLOBAL);
         self.staged = Vec::with_capacity(EVENT_CAP_GLOBAL);
         self
@@ -665,14 +688,17 @@ impl RenderPlan {
     pub(crate) fn exchange_events(
         &mut self,
         bus: u64,
-        incoming: &mut EventTable,
+        incoming: &mut crate::hosted_notes::EventSwap,
         position: i64,
         steps: &mut u64,
     ) -> bool {
         let Some(target) = self.index_of(bus).and_then(|at| self.buses.get_mut(at)) else {
             return false;
         };
-        std::mem::swap(&mut target.events, incoming);
+        std::mem::swap(&mut target.events, &mut incoming.table);
+        if let Some(index) = target.hosted_notes.as_mut() {
+            std::mem::swap(index, &mut incoming.notes);
+        }
         if target.launcher.is_arranger() {
             release_unheld(target, position, 0, steps);
         }

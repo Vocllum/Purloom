@@ -12,8 +12,7 @@ use crate::graph::{GraphPlan, GraphStats, LaneTable, RestartKind, RunAt};
 use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::live::{LiveEvent, LiveState};
 use crate::plan::{
-    BusMixRoute, EventTable, LaneSlot, MixDest, MixPlan, MixSendTap, PlanBus, MAX_PLAN_FRAMES,
-    MIX_BLOCK_FRAMES,
+    BusMixRoute, LaneSlot, MixDest, MixPlan, MixSendTap, PlanBus, MAX_PLAN_FRAMES, MIX_BLOCK_FRAMES,
 };
 use crate::plugin_node::HostedPluginSlot;
 use crate::scheduler::ParallelMixWorkspace;
@@ -31,7 +30,7 @@ pub(crate) struct LoopRange {
 pub(crate) enum Retired {
     Plan(Box<RenderPlan>),
     Bus(Box<PlanBus>),
-    Events(Box<EventTable>),
+    Events(Box<crate::hosted_notes::EventSwap>),
     Lanes(Option<Box<LaneTable>>),
     Plugins(Vec<HostedPluginSlot>),
 }
@@ -55,7 +54,7 @@ pub(crate) enum Command {
     },
     Events {
         bus: u64,
-        table: Box<EventTable>,
+        table: Box<crate::hosted_notes::EventSwap>,
     },
     Lanes {
         bus: u64,
@@ -942,6 +941,8 @@ impl Processor {
             if let Some(graph) = bus.graph.as_deref_mut() {
                 graph.release_all();
                 all_notes_off(bus);
+            } else if bus.hosts_notes() {
+                all_notes_off(bus);
             }
         }
     }
@@ -1085,7 +1086,9 @@ fn find_bus(plan: &RenderPlan, id: u64) -> Option<usize> {
 
 fn armed_bus(plan: &mut RenderPlan, id: Option<u64>) -> Option<&mut PlanBus> {
     let index = find_bus(plan, id?)?;
-    plan.buses.get_mut(index).filter(|bus| bus.graph.is_some())
+    plan.buses
+        .get_mut(index)
+        .filter(|bus| bus.graph.is_some() || bus.hosts_notes())
 }
 
 fn merge_stats(dst: &mut ProcessStats, src: ProcessStats) {

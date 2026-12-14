@@ -175,7 +175,7 @@ impl Engine {
     pub fn swap_events(&mut self, bus: u64, table: EventTable) -> Result<(), EngineError> {
         self.send_retiring(Command::Events {
             bus,
-            table: Box::new(table),
+            table: Box::new(crate::hosted_notes::EventSwap::new(table)),
         })
     }
 
