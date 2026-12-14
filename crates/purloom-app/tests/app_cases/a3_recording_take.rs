@@ -411,7 +411,7 @@ fn a_take_is_undone_in_one_step() {
     assert_eq!(after, before);
 }
 
-fn enable_loop_take_lanes(rig: &mut Rig) {
+fn enable_loop_take_lanes(rig: &mut Rig) -> ViewContext {
     let applied = rig.studio.commit(Command::SetLoopRange(Some(LoopRange {
         start: Tick(0),
         end: Tick(1_920),
@@ -431,6 +431,477 @@ fn enable_loop_take_lanes(rig: &mut Rig) {
     };
     rig.studio.perform(AppAction::ToggleLoop, context);
     rig.studio.set_take_lane_loop_recording(true);
+    context
+}
+
+fn check_loop_capture(next_bpm: u32, expected_frames: u64, expected_lanes: &[(i64, i64)]) -> Rig {
+    use purloom_app::lifecycle::project_file;
+    use purloom_audio_io::{AssetStore, DEFAULT_BUDGET_BYTES};
+    use purloom_core::{open_project, AssetStatus, Tempo, TempoMap};
+    use purloom_engine::{compile, prepare_assets, render_offline, EngineConfig, ModuleRegistry};
+
+    let mut rig = Rig::open("a3-loop-tempo", 48_000);
+    let tempo_map = TempoMap::new(
+        Tempo::from_bpm(120).unwrap(),
+        &[(Tick(1_920), Tempo::from_bpm(next_bpm).unwrap())],
+    )
+    .unwrap();
+    assert!(
+        rig.studio
+            .commit(Command::SetTempoMap { tempo_map })
+            .changed
+    );
+    enable_loop_take_lanes(&mut rig);
+    rig.settle_audio();
+    rig.begin_take().unwrap();
+    let block = rig.block_frames();
+    rig.deliver_blocks(expected_frames / block);
+    rig.align();
+    let port = rig.port();
+    let final_block_ns = port.clock.now_ns();
+    port.advance((expected_frames % block) * 1_000_000_000 / u64::from(rig.rate));
+    rig.studio.stop_recording().unwrap();
+    rig.input.deliver(final_block_ns, rig.next_frame, block);
+    rig.until("loop take committed", |s| {
+        s.recording_activity() == RecordingActivity::Idle
+    });
+    let recorded = rig
+        .finished()
+        .expect("a tempo change outside the loop must not reject a take");
+    assert_eq!(recorded.frames, expected_frames);
+
+    rig.studio.request(Request::Save);
+    rig.until("loop take saved", |s| !s.jobs().saving);
+    let folder = rig.temp.join("song");
+    let reopened = open_project(&project_file(&folder)).unwrap();
+    assert_eq!(reopened.asset_statuses[&recorded.asset], AssetStatus::Ok);
+    let project = reopened.project;
+    let asset = &project.assets()[&recorded.asset];
+    let (_, samples) = read_wav_f32(&folder.join(&asset.rel_path));
+    assert_eq!(samples.len() as u64, 2 * expected_frames);
+    assert_eq!(max_abs_diff_from_ramp(&samples, 0), 0.0);
+    let spans: Vec<_> = project
+        .take_lanes()
+        .values()
+        .map(|lane| {
+            let clip = &project.clips()[&lane.source_clip.unwrap()];
+            assert_eq!((clip.asset, clip.start), (recorded.asset, Tick(0)));
+            (clip.source_offset, clip.source_frames)
+        })
+        .collect();
+    assert_eq!(spans, expected_lanes);
+
+    let mut store = AssetStore::new(folder, DEFAULT_BUDGET_BYTES);
+    prepare_assets(&project, &mut store, rig.rate).unwrap();
+    let compiled = compile(&project, &store, &ModuleRegistry::builtin(), rig.rate).unwrap();
+    let out = render_offline(EngineConfig::new(rig.rate), compiled.plan, 48_000).unwrap();
+    for frame in [12_000, 36_000] {
+        let offset = expected_lanes
+            .iter()
+            .rev()
+            .find(|(_, n)| *n > frame)
+            .unwrap()
+            .0;
+        let want = ramp_frame((offset + frame) as u64);
+        for (ch, sample) in want.iter().enumerate() {
+            let got = out[2 * frame as usize + ch];
+            assert!(
+                (got - sample).abs() < 1e-8,
+                "frame {frame}, ch {ch}: {got} vs {sample}"
+            );
+        }
+    }
+    rig
+}
+
+#[test]
+fn loop_capture_ignores_a_faster_section_beyond_the_loop() {
+    check_loop_capture(
+        240,
+        120_000,
+        &[(0, 48_000), (48_000, 48_000), (96_000, 24_000)],
+    );
+}
+
+#[test]
+fn loop_capture_ignores_a_slower_section_beyond_the_loop() {
+    check_loop_capture(
+        60,
+        120_000,
+        &[(0, 48_000), (48_000, 48_000), (96_000, 24_000)],
+    );
+}
+
+#[test]
+fn loop_capture_preserves_the_frames_on_either_side_of_the_wrap() {
+    check_loop_capture(240, 48_000, &[(0, 48_000)]);
+    check_loop_capture(240, 47_999, &[(0, 47_999)]);
+    check_loop_capture(240, 48_001, &[(0, 48_000), (48_000, 1)]);
+}
+
+#[test]
+fn loop_capture_flatten_ends_at_the_last_native_frame_with_and_without_crossfade() {
+    let mut rig = check_loop_capture(240, 95_999, &[(0, 48_000), (48_000, 47_999)]);
+    rig.studio
+        .swipe_comp_range(rig.track, 0, Tick(0), Tick(960))
+        .unwrap();
+    rig.studio
+        .swipe_comp_range(rig.track, 1, Tick(960), Tick(1_920))
+        .unwrap();
+    for fade in [0, 32] {
+        let report = rig.studio.flatten_comp_to_clips(rig.track, fade).unwrap();
+        let [first, last] = report.clips.as_slice() else {
+            panic!("expected two comp slices")
+        };
+        let handle = fade * 25 / 2;
+        assert_eq!(
+            (first.source_offset, first.source_frames),
+            (0, 24_000 + handle)
+        );
+        assert_eq!(
+            (last.source_offset, last.source_frames),
+            (72_000 - handle, 23_999 + handle)
+        );
+        let clip = &rig.studio.project().clips()[&last.clip_id];
+        assert_eq!(clip.source_offset + clip.source_frames, 95_999);
+        assert_eq!(
+            rig.studio.project().clip_end(last.clip_id),
+            Some(Tick(1_920))
+        );
+        assert!(rig.studio.undo().changed);
+    }
+}
+
+#[test]
+fn loop_capture_keeps_the_first_input_time_and_the_true_wrap_frame() {
+    use purloom_app::lifecycle::project_file;
+    use purloom_core::open_project;
+
+    let mut rig = Rig::open("a3-late-input", 48_000);
+    enable_loop_take_lanes(&mut rig);
+    rig.settle_audio();
+    rig.begin_take().unwrap();
+    let port = rig.port();
+    port.advance(BLOCK_NS);
+    port.render(rig.block_frames() as usize);
+    rig.deliver_blocks(100);
+    rig.align();
+    let aligned = rig.studio.recording_status().unwrap().start.unwrap();
+    assert_eq!(aligned, Tick(19));
+    rig.end_take();
+    let recorded = rig.finished().unwrap();
+    assert_eq!((recorded.start, recorded.frames), (aligned, 48_000));
+    assert_eq!(
+        max_abs_diff_from_ramp(&rig.recorded_samples(&recorded), 0),
+        0.0
+    );
+    rig.studio.request(Request::Save);
+    rig.until("late take saved", |s| !s.jobs().saving);
+    let song = open_project(&project_file(&rig.temp.join("song")))
+        .unwrap()
+        .project;
+    let lanes: Vec<_> = song
+        .take_lanes()
+        .values()
+        .map(|lane| {
+            let clip = &song.clips()[&lane.source_clip.unwrap()];
+            (clip.start, clip.source_offset, clip.source_frames)
+        })
+        .collect();
+    assert_eq!(lanes, [(aligned, 0, 47_520), (Tick(0), 47_520, 480)]);
+    let comp: Vec<_> = rig
+        .studio
+        .active_comp_segments(rig.track)
+        .iter()
+        .map(|s| (s.lane_index, s.start, s.end))
+        .collect();
+    assert_eq!(comp, [(1, Tick(0), aligned), (0, aligned, Tick(1_920))]);
+}
+
+#[test]
+fn loop_capture_handles_one_frame_late_even_when_the_clock_counts_whole_nanoseconds() {
+    let mut rig = Rig::open("a3-one-frame-late", 48_000);
+    enable_loop_take_lanes(&mut rig);
+    rig.settle_audio();
+    rig.begin_take().unwrap();
+    rig.port().advance(1_000_000_000 / u64::from(rig.rate));
+    rig.deliver_blocks(100);
+    rig.align();
+    rig.end_take();
+    let take = rig.finished().unwrap();
+    assert_eq!(take.frames, 48_000);
+    let song = rig.studio.project();
+    let spans: Vec<_> = song
+        .take_lanes()
+        .values()
+        .map(|lane| {
+            let clip = &song.clips()[&lane.source_clip.unwrap()];
+            (clip.source_offset, clip.source_frames)
+        })
+        .collect();
+    assert_eq!(spans, [(0, 47_999), (47_999, 1)]);
+}
+
+#[test]
+fn loop_capture_preserves_an_existing_comp_before_and_after_a_late_short_take() {
+    let mut rig = Rig::open("a3-late-comp", 48_000);
+    let context = enable_loop_take_lanes(&mut rig);
+    rig.settle_audio();
+    rig.begin_take().unwrap();
+    rig.deliver_blocks(100);
+    rig.align();
+    rig.end_take();
+    let original = rig.finished().unwrap();
+    rig.studio.perform(AppAction::StopOrHome, context);
+    rig.settle_audio();
+
+    rig.begin_take().unwrap();
+    let port = rig.port();
+    port.advance(BLOCK_NS);
+    port.render(rig.block_frames() as usize);
+    rig.deliver_blocks(50);
+    rig.align();
+    rig.end_take();
+    let overdub = rig.finished().unwrap();
+    let segments = rig.studio.active_comp_segments(rig.track);
+    let spans: Vec<_> = segments
+        .iter()
+        .map(|s| (s.clip_id, s.start, s.end))
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            (original.clip, Tick(0), Tick(19)),
+            (overdub.clip, Tick(19), Tick(979)),
+            (original.clip, Tick(979), Tick(1_920)),
+        ]
+    );
+    assert!(rig.studio.undo().changed);
+    assert_eq!(rig.studio.active_comp_segments(rig.track).len(), 1);
+}
+
+#[test]
+fn loop_capture_direct_studio_rejects_mid_loop_punch_before_input_opens() {
+    let mut rig = Rig::open("a3-direct-loop-punch", 48_000);
+    let context = enable_loop_take_lanes(&mut rig);
+    rig.settle_audio();
+    rig.studio.perform(AppAction::PlayStop, context);
+    let port = rig.port();
+    port.advance(BLOCK_NS);
+    port.render(rig.block_frames() as usize);
+    rig.poll();
+    assert_eq!(rig.begin_take(), Err(RecordingError::LoopEnabled));
+    assert!(locked(&rig.input.capture).is_none());
+}
+
+fn loop_take_with_unrelated_clip() -> (Rig, purloom_core::ClipId) {
+    let mut rig = check_loop_capture(120, 48_000, &[(0, 48_000)]);
+    let asset = *rig.studio.project().assets().keys().next().unwrap();
+    let ordinary = purloom_core::ClipId(rig.studio.project().next_id());
+    assert!(
+        rig.studio
+            .commit(Command::Batch(vec![
+                Command::AddClip {
+                    track: rig.track,
+                    asset,
+                    start: Tick(3_840),
+                    source_offset: 0,
+                    source_frames: 480
+                },
+                Command::AddTakeLane {
+                    track: rig.track,
+                    name: "Empty".into()
+                },
+            ]))
+            .changed
+    );
+    (rig, ordinary)
+}
+
+#[test]
+fn loop_capture_swipe_never_claims_an_ordinary_clip_for_an_empty_lane() {
+    let (mut rig, ordinary) = loop_take_with_unrelated_clip();
+    let before = save_to_string(rig.studio.project());
+    assert!(rig
+        .studio
+        .swipe_comp_range(rig.track, 1, Tick(3_840), Tick(3_850))
+        .is_err());
+    assert_eq!(save_to_string(rig.studio.project()), before);
+    rig.studio.flatten_comp_to_clips(rig.track, 0).unwrap();
+    assert_eq!(rig.studio.project().clips()[&ordinary].source_frames, 480);
+}
+
+#[test]
+fn loop_capture_swipe_respects_a_legacy_lane_source_identified_by_a_comp_range() {
+    let (mut rig, ordinary) = loop_take_with_unrelated_clip();
+    let lane = rig.studio.take_lanes(rig.track)[0].clone();
+    let original = lane.source_clip.unwrap();
+    assert!(
+        rig.studio
+            .commit(Command::SetTakeLaneSourceClip {
+                id: lane.id,
+                source_clip: None,
+            })
+            .changed
+    );
+    assert!(
+        rig.studio
+            .trim_comp_range(lane.id, Tick(960), Tick(1_920))
+            .changed
+    );
+    let swipe = rig
+        .studio
+        .swipe_comp_range(rig.track, 0, Tick(960), Tick(1_920))
+        .unwrap();
+    assert_eq!(swipe.clip_id, original);
+    let report = rig.studio.flatten_comp_to_clips(rig.track, 0).unwrap();
+    assert_eq!(report.removed_take_clips, [original]);
+    assert_eq!(rig.studio.project().clips()[&ordinary].source_frames, 480);
+}
+
+#[test]
+fn loop_capture_prune_never_deletes_an_ordinary_clip_beside_an_empty_lane() {
+    let (mut rig, ordinary) = loop_take_with_unrelated_clip();
+    let original = rig.studio.project().clips()[&ordinary];
+    let before = without_next_id(&save_to_string(rig.studio.project()));
+    assert!(rig.studio.prune_unused_take_lanes(rig.track).changed);
+    assert_eq!(rig.studio.project().clips().get(&ordinary), Some(&original));
+    assert_eq!(rig.studio.take_lanes(rig.track).len(), 1);
+    assert!(rig.studio.undo().changed);
+    assert_eq!(
+        without_next_id(&save_to_string(rig.studio.project())),
+        before
+    );
+}
+
+#[test]
+fn loop_capture_flatten_never_deletes_an_ordinary_clip_beside_an_empty_lane() {
+    let (mut rig, ordinary) = loop_take_with_unrelated_clip();
+    let original = rig.studio.project().clips()[&ordinary];
+    let before = without_next_id(&save_to_string(rig.studio.project()));
+    let report = rig.studio.flatten_comp_to_clips(rig.track, 0).unwrap();
+    assert_eq!(rig.studio.project().clips().get(&ordinary), Some(&original));
+    assert!(!report.removed_take_clips.contains(&ordinary));
+    assert!(rig.studio.undo().changed);
+    assert_eq!(
+        without_next_id(&save_to_string(rig.studio.project())),
+        before
+    );
+}
+
+#[test]
+fn workbench_record_blocks_mid_loop_punch_in_without_opening_input() {
+    use purloom_app::{lifecycle::NativeV2Dialogs, V2Controller};
+    use purloom_features::V2Action;
+
+    let rig = Rig::open("a3-loop-punch", 48_000);
+    let port = rig.port();
+    let mut app = V2Controller::new(rig.studio, None, true, Box::new(NativeV2Dialogs));
+    app.dispatch_actions(&[
+        V2Action::SelectTrack(rig.track.0),
+        V2Action::ToggleLoop,
+        V2Action::TogglePlay,
+    ]);
+    port.advance(BLOCK_NS);
+    port.render(480);
+    app.dispatch_actions(&[V2Action::ToggleRecord]);
+    assert_eq!(app.studio().recording_activity(), RecordingActivity::Idle);
+    assert!(locked(&rig.input.capture).is_none());
+    assert!(!app.studio().take_lane_loop_recording());
+    assert!(app.last_error().is_some_and(|s| s.contains("循环起点")));
+}
+
+#[test]
+fn workbench_record_never_redirects_a_group_take_to_the_first_audio_track() {
+    use purloom_app::{lifecycle::NativeV2Dialogs, V2Controller};
+    use purloom_core::TrackKind;
+    use purloom_features::V2Action;
+
+    let mut rig = Rig::open("a3-workbench-group", 48_000);
+    let group = rig
+        .studio
+        .commit(Command::AddTrackWithKind {
+            name: "Bus".to_owned(),
+            kind: TrackKind::Group,
+            parent_group: None,
+        })
+        .changes
+        .created[0];
+    let mut app = V2Controller::new(rig.studio, None, true, Box::new(NativeV2Dialogs));
+    app.dispatch_actions(&[V2Action::SelectTrack(group), V2Action::ToggleRecord]);
+    assert_eq!(app.vm().selected_track_id, group);
+    assert_eq!(app.studio().recording_activity(), RecordingActivity::Idle);
+    assert!(locked(&rig.input.capture).is_none());
+    assert!(app.last_error().is_some());
+}
+
+#[test]
+fn workbench_record_keeps_the_selected_loop_through_stop_without_changing_preferences() {
+    use purloom_app::{lifecycle::NativeV2Dialogs, V2Controller};
+    use purloom_features::V2Action;
+
+    let mut rig = Rig::open("a3-workbench-loop", 48_000);
+    let range = LoopRange {
+        start: Tick(960),
+        end: Tick(2_880),
+    };
+    assert!(
+        rig.studio
+            .commit(Command::SetLoopRange(Some(range)))
+            .changed
+    );
+    let studio = std::mem::replace(&mut rig.studio, Studio::empty(Services::headless()));
+    let mut app = V2Controller::new(studio, None, true, Box::new(NativeV2Dialogs));
+    app.dispatch_actions(&[V2Action::SelectTrack(rig.track.0), V2Action::ToggleLoop]);
+    assert!(app.studio().editor().loop_enabled());
+    assert!(!app.studio().take_lane_loop_recording());
+    let generation = app.studio().generation();
+    let route = InputRoute {
+        device_id: INPUT_ID.to_owned(),
+        channels: InputChannels::Stereo([0, 1]),
+    };
+    assert_eq!(
+        app.studio_mut()
+            .start_recording(generation, rig.track, route),
+        Err(RecordingError::LoopEnabled)
+    );
+    app.dispatch_actions(&[V2Action::ToggleRecord]);
+    assert!(
+        app.studio().recording_status().is_some(),
+        "{:?}",
+        app.last_error()
+    );
+    let port = rig.port();
+    port.advance(BLOCK_NS);
+    port.render(rig.block_frames() as usize);
+    rig.deliver_blocks(150);
+    app.poll_and_sync(rig.now + 0.125);
+    let active = app.studio().recording_status().unwrap();
+    assert_eq!((active.track, active.start), (rig.track, Some(range.start)));
+    app.dispatch_actions(&[V2Action::Stop, V2Action::ToggleLoop]);
+    assert!(!app.studio().editor().loop_enabled());
+    assert!(!app.studio().take_lane_loop_recording());
+    rig.input
+        .deliver(port.clock.now_ns(), rig.next_frame, rig.block_frames());
+    std::mem::swap(app.studio_mut(), &mut rig.studio);
+    rig.until("workbench loop take committed", |s| {
+        s.recording_activity() == RecordingActivity::Idle
+    });
+    let take = rig
+        .finished()
+        .expect("the workbench preserves the recorded loop");
+    assert_eq!((take.frames, take.start), (72_000, range.start));
+    assert_eq!(max_abs_diff_from_ramp(&rig.recorded_samples(&take), 0), 0.0);
+    let segments = rig.studio.active_comp_segments(rig.track);
+    assert_eq!(
+        segments
+            .iter()
+            .map(|s| (s.lane_index, s.start, s.end))
+            .collect::<Vec<_>>(),
+        [(1, range.start, Tick(1_920)), (0, Tick(1_920), range.end)]
+    );
+    assert!(rig.studio.undo().changed);
+    assert!(rig.studio.project().assets().is_empty());
 }
 
 #[test]

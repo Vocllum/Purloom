@@ -169,8 +169,15 @@ pub(super) struct Recorder {
     discarding: Option<JoinHandle<()>>,
 }
 
+#[derive(Clone, Copy)]
+struct LoopCapture {
+    range: LoopRange,
+    first_frame: i64,
+}
+
 struct Take {
     status: RecordingStatus,
+    loop_capture: Option<LoopCapture>,
     tempo: TempoMap,
     salvaged_on_fault: bool,
     job: Job,
@@ -272,6 +279,16 @@ impl Studio {
         track: TrackId,
         route: InputRoute,
     ) -> Result<(), RecordingError> {
+        self.start_recording_with_loop_mode(generation, track, route, self.take_lane_loop_recording)
+    }
+
+    pub(crate) fn start_recording_with_loop_mode(
+        &mut self,
+        generation: Generation,
+        track: TrackId,
+        route: InputRoute,
+        allow_loop_takes: bool,
+    ) -> Result<(), RecordingError> {
         self.recorder.reap_cancelled();
         if self.recording_activity() != RecordingActivity::Idle
             || self.lifecycle.replacing_or_closing()
@@ -286,7 +303,8 @@ impl Studio {
         {
             return Err(RecordingError::TargetChanged);
         }
-        if self.recording_loop_enabled() && !self.take_lane_loop_recording {
+        let loop_range = self.recording_loop();
+        if loop_range.is_some() && (!allow_loop_takes || self.play_requested()) {
             return Err(RecordingError::LoopEnabled);
         }
         let folder = self
@@ -305,7 +323,7 @@ impl Studio {
             if clock.anchor.is_some() {
                 return Err(RecordingError::TransportUnavailable);
             }
-            Some(self.editor.play_start())
+            Some(loop_range.map_or_else(|| self.editor.play_start(), |range| range.start))
         };
         let output = self.recording_telemetry();
         let backend = self.recorder.backend()?;
@@ -336,6 +354,10 @@ impl Studio {
         }));
         self.recorder.take = Some(Take {
             status,
+            loop_capture: loop_range.map(|range| LoopCapture {
+                range,
+                first_frame: 0,
+            }),
             tempo: self.project.tempo_map().clone(),
             salvaged_on_fault: false,
             job,
@@ -399,7 +421,12 @@ impl Studio {
             let result = (|| -> Result<(), RecordingError> {
                 let clock = clock.ok_or(RecordingError::TransportChanged)?;
                 active.check_clock(clock)?;
-                active.align(&mut take.status, &take.tempo, clock)?;
+                active.align(
+                    &mut take.status,
+                    &take.tempo,
+                    clock,
+                    take.loop_capture.as_mut(),
+                )?;
                 active.capture.stop_at(clock.now_ns);
                 active.stop_at = Some(clock.now_ns);
                 take.status.phase = RecordingPhase::Stopping;
@@ -459,7 +486,12 @@ impl Studio {
         };
         let advanced = match take.job {
             Job::Capture(mut active) => self
-                .advance_capture(&mut active, &mut take.status, &take.tempo)
+                .advance_capture(
+                    &mut active,
+                    &mut take.status,
+                    &take.tempo,
+                    take.loop_capture.as_mut(),
+                )
                 .and_then(|step| match step {
                     CaptureStep::Continue => Ok(Job::Capture(active)),
                     CaptureStep::Finish | CaptureStep::SalvageOnFault => {
@@ -490,8 +522,12 @@ impl Studio {
                 take.job = next;
                 match take.job {
                     Job::Ready(media) if !self.editor.busy() => {
-                        let result =
-                            self.commit_recording(take.status, media, take.salvaged_on_fault);
+                        let result = self.commit_recording(
+                            take.status,
+                            media,
+                            take.loop_capture,
+                            take.salvaged_on_fault,
+                        );
                         if take.salvaged_on_fault && result.is_ok() {
                             self.events.push(StudioEvent::Notice {
                                 kind: NoticeKind::Warning,
@@ -512,6 +548,7 @@ impl Studio {
         active: &mut Active,
         status: &mut RecordingStatus,
         tempo: &TempoMap,
+        loop_capture: Option<&mut LoopCapture>,
     ) -> Result<CaptureStep, RecordingError> {
         let clock = match self.recording_clock() {
             Some(clock)
@@ -527,7 +564,7 @@ impl Studio {
                     original.start_anchor = Some(first);
                     original.anchor = Some(last);
                 }
-                active.align(status, tempo, original)?;
+                active.align(status, tempo, original, loop_capture)?;
                 if status.start.is_some() {
                     active.capture.arm(active.skip);
                     return Ok(CaptureStep::SalvageOnFault);
@@ -537,7 +574,7 @@ impl Studio {
         };
         active.capture.check()?;
         active.check_clock(clock)?;
-        active.align(status, tempo, clock)?;
+        active.align(status, tempo, clock, loop_capture)?;
         if active.stop_at.is_some() && active.capture.ended() {
             if status.start.is_none() {
                 return Err(RecordingError::NoAudio);
@@ -564,12 +601,24 @@ impl Studio {
             && self.project.tempo_map() == &take.tempo
     }
 
-    fn recording_loop_enabled(&self) -> bool {
-        self.editor.loop_enabled() && self.project.loop_range().is_some()
+    fn recording_loop(&self) -> Option<LoopRange> {
+        self.project
+            .loop_range()
+            .filter(|_| self.editor.loop_enabled())
     }
 
     pub(super) fn check_recording_loop(&mut self) {
-        if self.recording_loop_enabled() && !self.take_lane_loop_recording {
+        let Some(take) = &self.recorder.take else {
+            return;
+        };
+        if !matches!(&take.job, Job::Capture(active) if active.stop_at.is_none())
+            || take.loop_capture.map(|capture| capture.range) == self.recording_loop()
+        {
+            return;
+        }
+        if take.loop_capture.is_some() {
+            let _ = self.stop_recording();
+        } else {
             self.interrupt_recording_clock();
         }
     }
@@ -578,6 +627,7 @@ impl Studio {
         &mut self,
         status: RecordingStatus,
         media: PreparedRecording,
+        loop_capture: Option<LoopCapture>,
         salvaged_on_fault: bool,
     ) -> Result<RecordedClip, RecordingError> {
         let start = status.start.ok_or(RecordingError::NoAudio)?;
@@ -587,19 +637,17 @@ impl Studio {
         let wav = published.wav();
         let frames = u64::try_from(wav.frames).unwrap_or(0);
         let asset = AssetId(self.project.next_id());
-        if self.take_lane_loop_recording && self.recording_loop_enabled() {
-            if let Some(loop_range) = self.project.loop_range() {
-                let clip = self.commit_loop_take(&status, wav, asset, loop_range)?;
-                self.adopt(vec![published.keep()]);
-                return Ok(RecordedClip {
-                    clip,
-                    asset,
-                    start: loop_range.start,
-                    sample_rate: status.sample_rate,
-                    frames,
-                    salvaged_on_fault,
-                });
-            }
+        if let Some(capture) = loop_capture {
+            let clip = self.commit_loop_take(&status, wav, asset, capture)?;
+            self.adopt(vec![published.keep()]);
+            return Ok(RecordedClip {
+                clip,
+                asset,
+                start,
+                sample_rate: status.sample_rate,
+                frames,
+                salvaged_on_fault,
+            });
         }
         let clip = ClipId(asset.0.saturating_add(1));
         let insert = Command::AddClip {
@@ -633,12 +681,12 @@ impl Studio {
         status: &RecordingStatus,
         wav: &ImportedWav,
         asset: AssetId,
-        loop_range: LoopRange,
+        capture: LoopCapture,
     ) -> Result<ClipId, RecordingError> {
         self.history
             .begin_group()
             .map_err(|error| RecordingError::Edit(error.to_string()))?;
-        match self.place_loop_take(status, wav, asset, loop_range) {
+        match self.place_loop_take(status, wav, asset, capture) {
             Ok(clip) => {
                 self.history
                     .end_group()
@@ -666,7 +714,7 @@ impl Studio {
         status: &RecordingStatus,
         wav: &ImportedWav,
         asset: AssetId,
-        loop_range: LoopRange,
+        capture: LoopCapture,
     ) -> Result<ClipId, RecordingError> {
         let applied = self.commit(wav.add_asset());
         if !applied.changed {
@@ -674,31 +722,15 @@ impl Studio {
                 "the project rejected the loop take asset".to_owned()
             })));
         }
-        let asset_frames = wav.frames;
-        let rate_map = self
-            .project
-            .tempo_map()
-            .at_rate(status.sample_rate)
-            .map_err(|e| RecordingError::Edit(e.to_string()))?;
-        let loop_start_frame = rate_map.frame_at(loop_range.start);
-        let mut total_ticks = (rate_map
-            .tick_at(loop_start_frame.saturating_add(asset_frames))
-            .0
-            - loop_range.start.0)
-            .max(1);
-        while total_ticks > 1
-            && (rate_map.frame_at(Tick(loop_range.start.0 + total_ticks)) - loop_start_frame)
-                > asset_frames
-        {
-            total_ticks -= 1;
-        }
         let report = self
-            .split_recording_into_take_lanes(
+            .split_take_asset(
                 status.track,
                 asset,
-                loop_range.start,
-                loop_range.end,
-                total_ticks,
+                capture.range.start,
+                capture.range.end,
+                super::comping::TakeLength::CapturedAsset {
+                    first_frame: capture.first_frame,
+                },
             )
             .map_err(|e| RecordingError::Edit(e.to_string()))?;
         Ok(report
@@ -755,6 +787,7 @@ impl Active {
         status: &mut RecordingStatus,
         tempo: &TempoMap,
         clock: PlaybackClock,
+        loop_capture: Option<&mut LoopCapture>,
     ) -> Result<(), RecordingError> {
         if self.stop_at.is_none() {
             self.last_anchor = clock.anchor.or(self.last_anchor);
@@ -786,6 +819,21 @@ impl Active {
         let trim =
             ((earliest - first).max(0) * native_rate + NANOS_PER_SECOND - 1) / NANOS_PER_SECOND;
         self.skip = u64::try_from(trim).map_err(|_| RecordingError::TransportChanged)?;
+        if let Some(capture) = loop_capture {
+            let native_map = tempo
+                .at_rate(self.capture.rate)
+                .map_err(|_| RecordingError::TransportChanged)?;
+            let begin = native_map.frame_at(capture.range.start);
+            let period = native_map.frame_at(capture.range.end) - begin;
+            if period <= 0 {
+                return Err(RecordingError::TransportChanged);
+            }
+            let late =
+                ((first - earliest).max(0) * native_rate + NANOS_PER_SECOND / 2) / NANOS_PER_SECOND;
+            capture.first_frame = begin + (late % i128::from(period)) as i64;
+            status.start = Some(native_map.tick_at(capture.first_frame));
+            return Ok(());
+        }
         let actual = first + trim * NANOS_PER_SECOND / native_rate;
         let frame =
             i128::from(anchor.frame) + ((actual - origin) * rate).div_euclid(NANOS_PER_SECOND);

@@ -290,6 +290,11 @@ impl CompAuditionState {
     }
 }
 
+pub(super) enum TakeLength {
+    Ticks(i64),
+    CapturedAsset { first_frame: i64 },
+}
+
 impl Studio {
     /// Slices a cyclic loop recording spanning `total_ticks` across `[loop_start, loop_end)`
     /// into sequential `TakeLane` passes with per-pass `source_offset` frames, committed in one
@@ -301,6 +306,23 @@ impl Studio {
         loop_start: Tick,
         loop_end: Tick,
         total_ticks: i64,
+    ) -> Result<TakePassReport, CompingError> {
+        self.split_take_asset(
+            track_id,
+            asset_id,
+            loop_start,
+            loop_end,
+            TakeLength::Ticks(total_ticks),
+        )
+    }
+
+    pub(super) fn split_take_asset(
+        &mut self,
+        track_id: TrackId,
+        asset_id: AssetId,
+        loop_start: Tick,
+        loop_end: Tick,
+        length: TakeLength,
     ) -> Result<TakePassReport, CompingError> {
         if !self.is_open() {
             return Err(CompingError::NoProject);
@@ -321,27 +343,6 @@ impl Studio {
                 end: loop_end,
             });
         }
-        if total_ticks <= 0 {
-            return Err(CompingError::InvalidTotalTicks(total_ticks));
-        }
-
-        let loop_len_ticks = loop_end.0 - loop_start.0;
-        let pass_count_i128 =
-            (i128::from(total_ticks) + i128::from(loop_len_ticks) - 1) / i128::from(loop_len_ticks);
-        let pass_count =
-            usize::try_from(pass_count_i128).map_err(|_| CompingError::TooManyTakeLanes {
-                requested: usize::MAX,
-                limit: MAX_TAKE_LANES,
-            })?;
-
-        let total_lanes_after = self.project.take_lanes().len().saturating_add(pass_count);
-        if total_lanes_after > MAX_TAKE_LANES {
-            return Err(CompingError::TooManyTakeLanes {
-                requested: total_lanes_after,
-                limit: MAX_TAKE_LANES,
-            });
-        }
-
         let rate_map = self
             .project
             .tempo_map()
@@ -357,19 +358,65 @@ impl Studio {
             });
         }
 
+        let loop_len_ticks = loop_end.0 - loop_start.0;
+        let pass_count_i128 = match length {
+            TakeLength::Ticks(ticks) if ticks <= 0 => {
+                return Err(CompingError::InvalidTotalTicks(ticks));
+            }
+            TakeLength::Ticks(ticks) => {
+                (i128::from(ticks) + i128::from(loop_len_ticks) - 1) / i128::from(loop_len_ticks)
+            }
+            TakeLength::CapturedAsset { first_frame } => {
+                if !(loop_start_frame..loop_end_frame).contains(&first_frame) {
+                    return Err(CompingError::InvalidLoopRange {
+                        start: loop_start,
+                        end: loop_end,
+                    });
+                }
+                let span = i128::from(first_frame - loop_start_frame) + i128::from(asset.frames);
+                (span + i128::from(full_pass_frames) - 1) / i128::from(full_pass_frames)
+            }
+        };
+        let pass_count =
+            usize::try_from(pass_count_i128).map_err(|_| CompingError::TooManyTakeLanes {
+                requested: usize::MAX,
+                limit: MAX_TAKE_LANES,
+            })?;
+
+        let total_lanes_after = self.project.take_lanes().len().saturating_add(pass_count);
+        if total_lanes_after > MAX_TAKE_LANES {
+            return Err(CompingError::TooManyTakeLanes {
+                requested: total_lanes_after,
+                limit: MAX_TAKE_LANES,
+            });
+        }
+
         let existing_track_lanes = self.take_lanes(track_id);
         let base_lane_index = existing_track_lanes.len();
         let mut predicted_id = self.project.next_id();
         let mut commands = Vec::with_capacity(pass_count * 2 + existing_track_lanes.len() + 2);
         let mut passes = Vec::with_capacity(pass_count);
         let mut source_offset_frames = 0_i64;
+        let mut total_ticks = 0_i64;
 
         for pass_idx in 0..pass_count {
-            let offset_ticks = (pass_idx as i64) * loop_len_ticks;
-            let remaining_ticks = total_ticks - offset_ticks;
-            let pass_ticks = remaining_ticks.min(loop_len_ticks);
-            let pass_end = Tick(loop_start.0 + pass_ticks);
-            let pass_frames = rate_map.frame_at(pass_end) - loop_start_frame;
+            let (pass_start, pass_end, pass_frames) = match length {
+                TakeLength::Ticks(ticks) => {
+                    let end = Tick(loop_start.0 + (ticks - total_ticks).min(loop_len_ticks));
+                    (loop_start, end, rate_map.frame_at(end) - loop_start_frame)
+                }
+                TakeLength::CapturedAsset { first_frame } => {
+                    let first = if pass_idx == 0 {
+                        first_frame
+                    } else {
+                        loop_start_frame
+                    };
+                    let start = rate_map.tick_at(first);
+                    let frames = (loop_end_frame - first).min(asset.frames - source_offset_frames);
+                    let end = rate_map.ceil_tick_at(rate_map.frame_at(start) + frames);
+                    (start, end, frames)
+                }
+            };
             if pass_frames <= 0 {
                 return Err(CompingError::InvalidLoopRange {
                     start: loop_start,
@@ -404,7 +451,7 @@ impl Studio {
             commands.push(Command::AddClip {
                 track: track_id,
                 asset: asset_id,
-                start: loop_start,
+                start: pass_start,
                 source_offset: source_offset_frames,
                 source_frames: pass_frames,
             });
@@ -422,27 +469,43 @@ impl Studio {
                 lane_id,
                 clip_id,
                 name,
-                start: loop_start,
+                start: pass_start,
                 end: pass_end,
-                source_offset_ticks: offset_ticks,
+                source_offset_ticks: total_ticks,
                 source_offset_frames,
                 source_frames: pass_frames,
             });
 
             source_offset_frames = required_frames;
+            total_ticks = total_ticks.saturating_add(pass_end.0 - pass_start.0);
         }
 
-        // Default comp activation: latest pass owns [loop_start, last_end), and if the final pass
-        // is partial, the penultimate full pass fills [last_end, loop_end).
         let last_pass = passes.last().expect("pass_count >= 1");
-        let covered_end = if passes.len() >= 2 && last_pass.end < loop_end {
-            loop_end
+        let previous = passes.iter().rev().nth(1);
+        let comp_end = if previous.is_some_and(|p| p.start < last_pass.end)
+            && rate_map.frame_at(last_pass.end) - rate_map.frame_at(last_pass.start)
+                > last_pass.source_frames
+        {
+            Tick(last_pass.end.0 - 1)
         } else {
             last_pass.end
         };
+        let mut selected = Vec::with_capacity(2);
+        if let Some(prev) = previous {
+            let start = prev.start.max(comp_end);
+            if start < prev.end {
+                selected.push((prev, start, prev.end));
+            }
+        }
+        if comp_end > last_pass.start {
+            selected.push((last_pass, last_pass.start, comp_end));
+        }
 
         for existing in &existing_track_lanes {
-            let trimmed = subtract_range(&existing.active_ranges, loop_start, covered_end);
+            let mut trimmed = existing.active_ranges.clone();
+            for &(_, start, end) in &selected {
+                trimmed = subtract_range(&trimmed, start, end);
+            }
             if trimmed != existing.active_ranges {
                 if trimmed.len() > MAX_COMP_REGIONS {
                     return Err(CompingError::TooManyCompRegions {
@@ -457,17 +520,12 @@ impl Studio {
             }
         }
 
-        if passes.len() >= 2 && last_pass.end < loop_end {
-            let prev_pass = &passes[passes.len() - 2];
+        for (pass, start, end) in selected {
             commands.push(Command::SetCompRegion {
-                take_lane: prev_pass.lane_id,
-                active_ranges: vec![(last_pass.end, loop_end, prev_pass.clip_id)],
+                take_lane: pass.lane_id,
+                active_ranges: vec![(start, end, pass.clip_id)],
             });
         }
-        commands.push(Command::SetCompRegion {
-            take_lane: last_pass.lane_id,
-            active_ranges: vec![(loop_start, last_pass.end, last_pass.clip_id)],
-        });
 
         let applied = self.commit(Command::Batch(commands));
         if !applied.changed {
@@ -522,10 +580,8 @@ impl Studio {
         };
         let target_lane_id = target_lane.id;
 
-        let target_clip_id = resolve_take_lane_clip(&self.project, track_id, &lanes, lane_index)
-            .ok_or(CompingError::MissingTakeClip(ClipId(
-                target_lane_id.0.saturating_sub(1),
-            )))?;
+        let target_clip_id = resolve_take_lane_clip(&self.project, target_lane)
+            .ok_or_else(|| CompingError::CommitFailed("录音分轨没有可用的来源片段。".to_owned()))?;
         let target_clip = self
             .project
             .clips()
@@ -638,7 +694,7 @@ impl Studio {
             return None;
         }
         let lanes = self.take_lanes(track_id);
-        let clip_id = resolve_take_lane_clip(&self.project, track_id, &lanes, lane_index)?;
+        let clip_id = resolve_take_lane_clip(&self.project, lanes.get(lane_index)?)?;
         let clip = self.project.clips().get(&clip_id)?;
         let end = self.project.clip_end(clip_id)?;
         Some((clip.start, end))
@@ -661,9 +717,7 @@ impl Studio {
         if let Some(lane_index) = self.audition_take_lane(track_id) {
             let lanes = self.take_lanes(track_id);
             if let Some(lane) = lanes.get(lane_index) {
-                if let Some(clip_id) =
-                    resolve_take_lane_clip(&self.project, track_id, &lanes, lane_index)
-                {
+                if let Some(clip_id) = resolve_take_lane_clip(&self.project, lane) {
                     if let (Some(clip), Some(end)) = (
                         self.project.clips().get(&clip_id),
                         self.project.clip_end(clip_id),
@@ -786,17 +840,18 @@ impl Studio {
         let lanes = self.take_lanes(track_id);
         let used_clips: BTreeSet<ClipId> = lanes
             .iter()
-            .flat_map(|lane| lane.active_ranges.iter().map(|&(_, _, cid)| cid))
+            .filter(|lane| !lane.active_ranges.is_empty())
+            .flat_map(take_clip_ids)
             .collect();
         let mut lane_commands = Vec::new();
         let mut clip_commands = Vec::new();
         let mut removed_clips = BTreeSet::new();
-        for (idx, lane) in lanes.iter().enumerate() {
+        for lane in &lanes {
             if !lane.active_ranges.is_empty() {
                 continue;
             }
             lane_commands.push(Command::RemoveTakeLane { id: lane.id });
-            if let Some(clip_id) = resolve_take_lane_clip(&self.project, track_id, &lanes, idx) {
+            if let Some(clip_id) = lane.source_clip {
                 if !used_clips.contains(&clip_id)
                     && self.project.clips().contains_key(&clip_id)
                     && removed_clips.insert(clip_id)
@@ -904,7 +959,9 @@ impl Studio {
                 .map_err(|err| CompingError::CommitFailed(err.to_string()))?;
             let clip_start_frame = rate_map.frame_at(source_clip.start);
             let seg_start_frame = rate_map.frame_at(seg.start);
-            let seg_end_frame = rate_map.frame_at(seg.end);
+            let seg_end_frame = rate_map
+                .frame_at(seg.end)
+                .min(clip_start_frame.saturating_add(source_clip.source_frames));
             let delta_frames = seg_start_frame - clip_start_frame;
             let source_frames = seg_end_frame - seg_start_frame;
             if delta_frames < 0 || source_frames <= 0 {
@@ -1044,7 +1101,9 @@ impl Studio {
                     .map_err(|err| CompingError::CommitFailed(err.to_string()))?;
                 let clip_start_frame = rate_map.frame_at(item.clip_start);
                 let start_frame = rate_map.frame_at(item.start);
-                let end_frame = rate_map.frame_at(item.end);
+                let end_frame = rate_map
+                    .frame_at(item.end)
+                    .min(item.source_end_frame(clip_start_frame));
                 let delta_frames = start_frame - clip_start_frame;
                 let source_frames = end_frame - start_frame;
                 if delta_frames < 0 || source_frames <= 0 {
@@ -1091,20 +1150,11 @@ impl Studio {
         }
 
         let removed_lanes: Vec<LaneId> = lanes.iter().map(|lane| lane.id).collect();
-        let mut take_clip_set = BTreeSet::new();
-        for (lane_idx, lane) in lanes.iter().enumerate() {
-            for &(_, _, clip_id) in &lane.active_ranges {
-                if self.project.clips().contains_key(&clip_id) {
-                    take_clip_set.insert(clip_id);
-                }
-            }
-            if let Some(clip_id) = resolve_take_lane_clip(&self.project, track_id, &lanes, lane_idx)
-            {
-                if self.project.clips().contains_key(&clip_id) {
-                    take_clip_set.insert(clip_id);
-                }
-            }
-        }
+        let take_clip_set: BTreeSet<_> = lanes
+            .iter()
+            .flat_map(take_clip_ids)
+            .filter(|id| self.project.clips().contains_key(id))
+            .collect();
         let removed_take_clips: Vec<ClipId> = take_clip_set.into_iter().collect();
 
         // RemoveTakeLane and RemoveClip do not advance Project::next_id; each AddClip advances it by 1.
@@ -1171,9 +1221,7 @@ impl Studio {
 
     pub(super) fn take_lane_source_clip(&self, lane_id: LaneId) -> Option<ClipId> {
         let lane = self.project.take_lanes().get(&lane_id)?;
-        let lanes = self.take_lanes(lane.track);
-        let idx = lanes.iter().position(|candidate| candidate.id == lane_id)?;
-        resolve_take_lane_clip(&self.project, lane.track, &lanes, idx)
+        resolve_take_lane_clip(&self.project, lane)
     }
 }
 
@@ -1424,72 +1472,19 @@ fn build_comp_ruler_marks(
     marks
 }
 
-fn resolve_take_lane_clip(
-    project: &Project,
-    track_id: TrackId,
-    lanes: &[TakeLane],
-    lane_index: usize,
-) -> Option<ClipId> {
-    let lane = lanes.get(lane_index)?;
-    if let Some(clip_id) = lane.source_clip {
-        if project
+fn take_clip_ids(lane: &TakeLane) -> impl Iterator<Item = ClipId> + '_ {
+    lane.source_clip
+        .into_iter()
+        .chain(lane.active_ranges.iter().map(|&(_, _, id)| id))
+}
+
+fn resolve_take_lane_clip(project: &Project, lane: &TakeLane) -> Option<ClipId> {
+    take_clip_ids(lane).find(|id| {
+        project
             .clips()
-            .get(&clip_id)
-            .is_some_and(|clip| clip.track == track_id)
-        {
-            return Some(clip_id);
-        }
-    }
-    if let Some(&(_, _, clip_id)) = lane.active_ranges.first() {
-        if project
-            .clips()
-            .get(&clip_id)
-            .is_some_and(|clip| clip.track == track_id)
-        {
-            return Some(clip_id);
-        }
-    }
-    if let Some(prev_id) = lane.id.0.checked_sub(1) {
-        let paired = ClipId(prev_id);
-        if project
-            .clips()
-            .get(&paired)
-            .is_some_and(|clip| clip.track == track_id)
-        {
-            return Some(paired);
-        }
-    }
-    let claimed: BTreeSet<ClipId> = lanes
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| *idx != lane_index)
-        .flat_map(|(_, other)| {
-            let explicit = other.source_clip.filter(|cid| {
-                project
-                    .clips()
-                    .get(cid)
-                    .is_some_and(|clip| clip.track == track_id)
-            });
-            let direct = other.active_ranges.first().map(|&(_, _, cid)| cid);
-            let paired = other.id.0.checked_sub(1).map(ClipId).filter(|cid| {
-                project
-                    .clips()
-                    .get(cid)
-                    .is_some_and(|clip| clip.track == track_id)
-            });
-            explicit.into_iter().chain(direct).chain(paired)
-        })
-        .collect();
-    let mut candidates: Vec<ClipId> = project
-        .clips_on_track(track_id)
-        .map(|clip| clip.id)
-        .filter(|cid| !claimed.contains(cid))
-        .collect();
-    candidates.sort_unstable();
-    candidates
-        .get(lane_index)
-        .or_else(|| candidates.first())
-        .copied()
+            .get(id)
+            .is_some_and(|clip| clip.track == lane.track)
+    })
 }
 
 struct PlannedClip {
@@ -1509,6 +1504,13 @@ struct PlannedClip {
     mix_props: ClipMixProps,
 }
 
+impl PlannedClip {
+    fn source_end_frame(&self, clip_start_frame: i64) -> i64 {
+        clip_start_frame
+            .saturating_add(self.clip_source_end.saturating_sub(self.clip_source_offset))
+    }
+}
+
 fn max_right_extension_ticks(rate_map: &RateMap, clip: &PlannedClip, wanted_ticks: i64) -> i64 {
     let max_ticks = wanted_ticks
         .min((clip.clip_end.0 - clip.orig_end.0).max(0))
@@ -1518,8 +1520,7 @@ fn max_right_extension_ticks(rate_map: &RateMap, clip: &PlannedClip, wanted_tick
         return 0;
     }
     let clip_start_frame = rate_map.frame_at(clip.clip_start);
-    let max_timeline_frame = clip_start_frame
-        .saturating_add(clip.clip_source_end.saturating_sub(clip.clip_source_offset));
+    let max_timeline_frame = clip.source_end_frame(clip_start_frame);
     let frame_capped_end = rate_map.tick_at(max_timeline_frame);
     let mut ext = max_ticks.min((frame_capped_end.0 - clip.orig_end.0).max(0));
     while ext > 0 && rate_map.frame_at(Tick(clip.orig_end.0 + ext)) > max_timeline_frame {

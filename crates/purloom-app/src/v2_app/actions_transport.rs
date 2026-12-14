@@ -76,19 +76,18 @@ impl V2Controller {
                             .project()
                             .track(target_track)
                             .filter(|t| t.kind == TrackKind::AudioOrInstrument)
-                            .map(|t| t.id)
-                            .or_else(|| {
-                                self.studio
-                                    .project()
-                                    .tracks()
-                                    .iter()
-                                    .find(|t| t.kind == TrackKind::AudioOrInstrument)
-                                    .map(|t| t.id)
-                            });
+                            .map(|t| t.id);
                         let Some(track) = valid_track else {
-                            self.record_error("no recordable audio/instrument track selected");
+                            self.record_error("请先选中要录音的音频或乐器轨。");
                             return;
                         };
+                        if self.studio.play_requested()
+                            && self.studio.editor().loop_enabled()
+                            && self.studio.project().loop_range().is_some()
+                        {
+                            self.record_error("请先停止播放，再按录音从循环起点开始。");
+                            return;
+                        }
                         match self.studio.recording_input_choices() {
                             RecordingInputChoices::Devices(devices) => {
                                 let chosen = devices
@@ -107,7 +106,9 @@ impl V2Controller {
                                         channels,
                                     };
                                     let gen = self.studio.generation();
-                                    if let Err(err) = self.studio.start_recording(gen, track, route)
+                                    if let Err(err) = self
+                                        .studio
+                                        .start_recording_with_loop_mode(gen, track, route, true)
                                     {
                                         self.record_error(format!(
                                             "Recording did not start: {err}"
