@@ -4,8 +4,12 @@
 mod chrome;
 #[path = "arranger_lanes.rs"]
 mod lanes;
+#[path = "arranger_overview.rs"]
+mod overview;
 #[path = "arranger_time.rs"]
 mod time;
+
+pub(crate) use lanes::{hit_smart_clip_zone, SmartClipZone};
 
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
@@ -417,9 +421,13 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
             .cursor(CursorIcon::Pointer),
     );
     hits.add(
-        HitRegion::new(ID_MINIMAP, layout.minimap_rect, Sense::CLICK | Sense::DRAG)
-            .layer(ZLayer::Base)
-            .cursor(CursorIcon::Pointer),
+        HitRegion::new(
+            ID_MINIMAP,
+            layout.overview_hit_area(),
+            Sense::CLICK | Sense::DRAG,
+        )
+        .layer(ZLayer::Base)
+        .cursor(CursorIcon::Pointer),
     );
 
     hits.push_clip(layout.body_rect);
@@ -640,7 +648,8 @@ pub fn paint_arranger(
     let guides = time::metric_guides(vm, layout.viewport);
     chrome::paint_ruler_and_sections(&guides, ctx, rect, layout, vm, input);
     lanes::paint_rows_and_clips(&guides, ctx, layout, vm, input, dark_scenic);
-    lanes::paint_master_and_minimap(ctx, layout, vm);
+    lanes::paint_master(ctx, layout, vm);
+    overview::paint(ctx, layout, vm);
 
     let px = layout.viewport.tick_to_x(vm.playhead_tick);
     let ph = (px >= layout.timeline_rect.x && px <= layout.timeline_rect.right()).then(|| {
@@ -863,5 +872,26 @@ mod tests {
         }
         let stale = layout.viewport.tick_to_x(11520.0);
         assert!(lines.iter().all(|x| (*x - stale).abs() > 0.55));
+    }
+
+    #[test]
+    fn overview_click_region_starts_at_the_actual_map_not_the_duration() {
+        let vm = crate::snapshot::test_fixture_vm();
+        for width in [464.0, 844.0, 1280.0] {
+            let layout = layout_arranger(Rect::new(80.0, 56.0, width, 440.0), &vm);
+            let mut hits = HitStack::new();
+            register_arranger_hits(&layout, &mut hits);
+            let m = layout.minimap_rect;
+            let label = Point::new(m.x + 44.0, m.center().y);
+            assert_ne!(
+                hits.hit(label, Sense::CLICK).map(|hit| hit.id),
+                Some(ID_MINIMAP)
+            );
+            let plot = Point::new(m.x + TRACK_HEADER_W + 8.0, m.center().y);
+            assert_eq!(
+                hits.hit(plot, Sense::CLICK).map(|hit| hit.id),
+                Some(ID_MINIMAP)
+            );
+        }
     }
 }

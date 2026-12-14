@@ -27,7 +27,8 @@ pub use button::{
     TrackMsrState, TransportKind,
 };
 pub use clip::{
-    best_header_text_color, draw_clip, draw_waveform_columns, ClipContent, ClipSpec, MiniMidiNote,
+    best_header_text_color, clip_header_height, draw_clip, draw_clip_in_view,
+    draw_waveform_columns, ClipContent, ClipSpec, MiniMidiNote,
 };
 pub use curve::{
     draw_eq_curve, draw_osc_display, EqCurveSpec, FilterMode, OscDisplaySpec, OscWave,

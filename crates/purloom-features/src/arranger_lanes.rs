@@ -1,4 +1,4 @@
-//! Track rows, inline automation lanes, D31 clips, Master row, and Minimap for Arranger.
+//! Track rows, inline automation lanes, D31 clips, and Master row for Arranger.
 
 use std::sync::Arc;
 
@@ -7,8 +7,8 @@ use purloom_gfx::{
 };
 use purloom_ui_core::{radius, type_scale, CanvasViewport, Elevation, InputState, TextAlign, PPQ};
 use purloom_widgets::{
-    db_to_fader_norm, draw_clip, draw_icon, draw_well_crafted, ClipContent, ClipSpec, Icon,
-    PaintCtx, WidgetState,
+    clip_header_height, db_to_fader_norm, draw_clip_in_view, draw_icon, draw_well_crafted,
+    ClipContent, ClipSpec, Icon, PaintCtx, WidgetState,
 };
 
 use crate::arranger::{
@@ -68,12 +68,7 @@ pub(crate) fn hit_smart_clip_zone(
     fade_in_px: f32,
     fade_out_px: f32,
 ) -> SmartClipZone {
-    let header_h = if cr.height >= 34.0 {
-        17.0
-    } else {
-        (cr.height * 0.42).clamp(11.0, 16.0)
-    };
-    let top_y = cr.y + header_h;
+    let top_y = cr.y + clip_header_height(cr);
     let max_fade = cr.width * 0.45;
     let fi = fade_in_px.clamp(0.0, max_fade);
     let fo = fade_out_px.clamp(0.0, max_fade);
@@ -594,6 +589,11 @@ pub(super) fn paint_rows_and_clips(
 
     ctx.cmds.push(Command::PushClip(layout.timeline_rect));
     let bar_ticks = vm.bar_ticks();
+    let clip_surface = if dark_scenic_timeline {
+        pal.desk.mix(pal.canvas, 0.15)
+    } else {
+        pal.canvas
+    };
     let px_per_tick = layout.viewport.px_per_tick;
     let snap_grid = arranger_snap_ticks(vm);
     let tl_vp = layout.timeline_rect;
@@ -618,7 +618,8 @@ pub(super) fn paint_rows_and_clips(
                 ""
             };
             let mut spec = ClipSpec::new(title_str, clip_col, content);
-            spec.selected = vm.selected_clip_id == clip.id;
+            spec.selected =
+                vm.selected_clip_id == clip.id || vm.selected_clip_ids.contains(&clip.id);
             spec.muted = clip.muted
                 || vm
                     .tracks
@@ -631,7 +632,7 @@ pub(super) fn paint_rows_and_clips(
             spec.fade_out_px = (clip.fade_out_ticks * px_per_tick) as f32;
             let loop_divs = clip_loop_dividers_x(clip, bar_ticks, px_per_tick);
             spec.loop_dividers_x = &loop_divs;
-            draw_clip(ctx, cr, &spec);
+            draw_clip_in_view(ctx, cr, tl_vp, clip_surface, &spec);
 
             if clip.loop_enabled && cr.width > 20.0 {
                 ctx.cmds.push(Command::Rect {
@@ -705,12 +706,7 @@ fn paint_smart_clip_zone_affordance(
     fade_out_px: f32,
 ) {
     let pal = ctx.palette;
-    let header_h = if cr.height >= 34.0 {
-        17.0
-    } else {
-        (cr.height * 0.42).clamp(11.0, 16.0)
-    };
-    let top_y = cr.y + header_h;
+    let top_y = cr.y + clip_header_height(cr);
     let max_fade = cr.width * 0.45;
     let fi = fade_in_px.clamp(0.0, max_fade);
     let fo = fade_out_px.clamp(0.0, max_fade);
@@ -990,11 +986,7 @@ fn paint_auto_lane(
     }
 }
 
-pub(crate) fn paint_master_and_minimap(
-    ctx: &mut PaintCtx<'_>,
-    layout: &ArrangerLayout,
-    vm: &StudioViewModel,
-) {
+pub(crate) fn paint_master(ctx: &mut PaintCtx<'_>, layout: &ArrangerLayout, vm: &StudioViewModel) {
     let pal = ctx.palette;
     let mr = layout.master_rect;
     ctx.cmds.push(Command::Rect {
@@ -1062,97 +1054,6 @@ pub(crate) fn paint_master_and_minimap(
             });
         }
     }
-
-    let mm = layout.minimap_rect;
-    ctx.cmds.push(Command::Rect {
-        rect: mm,
-        radius: 0.0,
-        color: pal.sheet,
-    });
-    ctx.cmds.push(Command::Line {
-        from: Point::new(mm.x, mm.y + 0.5),
-        to: Point::new(mm.right(), mm.y + 0.5),
-        width: 1.0,
-        color: pal.line,
-    });
-    let bar = vm.bar_ticks();
-    let max_clip_end = vm
-        .clips
-        .iter()
-        .map(|c| c.start_tick + c.length_ticks)
-        .fold(0.0_f64, f64::max);
-    let total_ticks = max_clip_end
-        .max(f64::from(vm.visible_bars.max(8)) * bar)
-        .max(vm.loop_end_tick)
-        .max(bar);
-    let total_bars = vm.measure_at((total_ticks.ceil() - 1.0).max(0.0)).index + 1;
-    let mm_summary = format!("{total_bars} 小节 · {}", vm.timecode_at(total_ticks));
-    ctx.text.draw_label(
-        &mm_summary,
-        &type_scale::MONO_10_5,
-        Rect::new(mm.x + 12.0, mm.y, 160.0, mm.height),
-        TextAlign::Start,
-        pal.muted,
-        ctx.cmds,
-    );
-
-    let map_r = Rect::new(
-        mm.x + TRACK_HEADER_W + 6.0,
-        mm.y + 4.0,
-        (mm.width - TRACK_HEADER_W - 12.0).max(20.0),
-        mm.height - 8.0,
-    );
-    ctx.cmds.push(Command::RoundedRect {
-        rect: map_r,
-        radii: [3.0; 4],
-        fill: pal.well,
-        border_width: 1.0,
-        border_color: pal.line,
-    });
-    let vp_x0 = map_r.x + (layout.viewport.origin_tick / total_ticks) as f32 * map_r.width;
-    let vp_w = ((f64::from(vm.visible_bars) * bar) / total_ticks) as f32 * map_r.width;
-    let vp_box = Rect::new(
-        vp_x0.clamp(map_r.x, map_r.right() - 12.0),
-        map_r.y,
-        vp_w.min(map_r.right() - vp_x0).max(12.0),
-        map_r.height,
-    );
-    let non_master: Vec<&TrackVm> = vm
-        .tracks
-        .iter()
-        .filter(|t| {
-            !matches!(
-                t.kind,
-                TrackKindVm::Return | TrackKindVm::Master | TrackKindVm::Group
-            )
-        })
-        .take(6)
-        .collect();
-    for (idx, tr) in non_master.iter().enumerate() {
-        let ly = map_r.y + 2.5 + idx as f32 * 2.5;
-        let col = tr.hue.color(ctx.theme).with_alpha(0.7);
-        for clip in vm.clips.iter().filter(|c| c.track_id == tr.id) {
-            let cx0 = map_r.x
-                + ((clip.start_tick / total_ticks) as f32 * map_r.width).clamp(0.0, map_r.width);
-            let cx1 = map_r.x
-                + (((clip.start_tick + clip.length_ticks) / total_ticks) as f32 * map_r.width)
-                    .clamp(0.0, map_r.width);
-            if cx1 > cx0 {
-                ctx.cmds.push(Command::Line {
-                    from: Point::new(cx0, ly),
-                    to: Point::new(cx1.max(cx0 + 2.0), ly),
-                    width: 1.5,
-                    color: col,
-                });
-            }
-        }
-    }
-    ctx.cmds.push(Command::Outline {
-        rect: vp_box,
-        radius: 2.0,
-        width: 1.25,
-        color: pal.ink.with_alpha(0.65),
-    });
 }
 
 fn paint_track_header_meter(ctx: &mut PaintCtx<'_>, rect: Rect, tr: &TrackVm) {
@@ -1361,5 +1262,49 @@ mod tests {
             false,
         );
         assert!(!cmds.is_empty());
+    }
+
+    #[test]
+    fn ocean_waveform_uses_actual_scenic_surface_not_the_frosted_sheet() {
+        use purloom_ui_core::wcag_contrast_ratio;
+        let mut vm = crate::snapshot::test_fixture_vm();
+        vm.clips.truncate(1);
+        vm.clips[0].kind = ClipKindVm::Audio;
+        vm.clips[0].peaks = vec![(-1.0, 1.0)];
+        vm.clips[0].custom_color = Some(Color::rgb(0x3E, 0x82, 0xCE));
+        let layout = layout_arranger(Rect::new(0.0, 0.0, 960.0, 600.0), &vm);
+        let theme = ThemeId::Tide;
+        let craft = ThemeCraft::for_theme(theme);
+        for (scenic, body) in [
+            (true, Color::rgb(0x35, 0x6C, 0x82)),
+            (false, Color::rgb(0xCA, 0xDF, 0xF0)),
+        ] {
+            let mut text = TextEngine::bundled_only();
+            let mut cmds = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+            paint_rows_and_clips(
+                &crate::arranger::time::metric_guides(&vm, layout.viewport),
+                &mut ctx,
+                &layout,
+                &vm,
+                &InputState::new(),
+                scenic,
+            );
+            let col = cmds
+                .iter()
+                .find_map(|c| match c {
+                    Command::Rect { rect, color, .. }
+                        if rect.x > layout.timeline_rect.x
+                            && rect.width == 1.0
+                            && rect.height > 22.0 =>
+                    {
+                        Some(*color)
+                    }
+                    _ => None,
+                })
+                .expect("waveform");
+            let ratio = wcag_contrast_ratio(body.mix(col, col.a), body);
+            assert!(ratio >= 3.0, "scenic={scenic} ratio={ratio:.2}");
+        }
     }
 }

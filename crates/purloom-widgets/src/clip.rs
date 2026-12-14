@@ -140,11 +140,40 @@ pub fn sea_glass_content_colors(
     (tune(3.2), tune(3.6))
 }
 
-/// Draws a D31 tinted clip (audio waveform or MIDI notes) into `ctx.cmds`, applying any
-/// active declarative [`ClipMaterialSpec`] (`SandGrain` + `SeaGlass` on Tide, `PaperWash`,
-/// `FrostedGlass`, `BrushedMetal`).
+pub fn clip_header_height(rect: Rect) -> f32 {
+    if rect.width < 36.0 || rect.height < 18.0 {
+        (rect.height * 0.14).clamp(2.0, 7.0)
+    } else if rect.height >= 34.0 {
+        17.0
+    } else {
+        (rect.height * 0.42).clamp(11.0, 16.0)
+    }
+}
+
+fn content_ink(track: Color, body: Color, ink: Color) -> Color {
+    for mix in [0.16, 0.32, 0.5, 0.7] {
+        let candidate = track.mix(ink, mix);
+        if wcag_contrast(candidate, body) >= 3.15 {
+            return candidate;
+        }
+    }
+    best_header_text_color(body, body, 1.0)
+}
+
 pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
-    if rect.is_empty() || rect.width < 2.0 || rect.height < 6.0 {
+    draw_clip_in_view(ctx, rect, rect, ctx.palette.canvas, spec);
+}
+
+/// The caller clips to the viewport; waveform samples still map to the full clip.
+pub fn draw_clip_in_view(
+    ctx: &mut PaintCtx<'_>,
+    rect: Rect,
+    viewport: Rect,
+    surface: Color,
+    spec: &ClipSpec<'_>,
+) {
+    let visible = rect.intersect(viewport);
+    if visible.is_empty() || rect.width < 2.0 || rect.height < 6.0 {
         return;
     }
     let pal = ctx.palette;
@@ -197,11 +226,7 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
     }
 
     // 2. Top-rounded header `[r, r, 0, 0]`
-    let header_h = if rect.height >= 34.0 {
-        17.0
-    } else {
-        (rect.height * 0.42).clamp(11.0, 16.0)
-    };
+    let header_h = clip_header_height(rect);
     let header_rect = Rect::new(rect.x, rect.y, rect.width, header_h);
     let header_alpha = clip_mat.header_opacity * mute_mul;
     let effective_header_bg = match clip_mat.header_style {
@@ -287,41 +312,42 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
         }
     };
 
-    let sand_pill = clip_mat.header_style == ClipHeaderMaterial::SandGrain && rect.width > 24.0;
+    let title_band = header_rect.intersect(visible);
+    let sand_pill = clip_mat.header_style == ClipHeaderMaterial::SandGrain
+        && title_band.width >= 36.0
+        && title_band.height >= 12.0;
     if sand_pill {
         ctx.cmds.push(Command::Rect {
-            rect: Rect::new(header_rect.x + 5.0, header_rect.center().y - 3.5, 3.0, 7.0),
+            rect: Rect::new(title_band.x + 5.0, title_band.center().y - 3.5, 3.0, 7.0),
             radius: 1.5,
             color: spec.color.with_alpha(if spec.muted { 0.55 } else { 0.95 }),
         });
     }
 
-    if rect.width > 16.0 && !spec.title.is_empty() {
-        let text_rect = if sand_pill {
-            Rect::new(
-                header_rect.x + 11.0,
-                header_rect.y,
-                (header_rect.width - 16.0).max(0.0),
-                header_rect.height,
-            )
-        } else {
-            Rect::new(
-                header_rect.x + 6.0,
-                header_rect.y,
-                (header_rect.width - 12.0).max(0.0),
-                header_rect.height,
-            )
-        };
-        let title_fg = best_header_text_color(effective_header_bg, pal.canvas, header_alpha)
-            .with_alpha(if spec.muted { 0.65 } else { 1.0 });
-        ctx.text.draw_label(
-            spec.title,
-            &type_scale::CAPTION_10,
-            text_rect,
-            TextAlign::Start,
-            title_fg,
-            ctx.cmds,
+    if title_band.width >= 36.0 && title_band.height >= 12.0 && !spec.title.is_empty() {
+        let pad = if sand_pill { 11.0 } else { 5.0 };
+        let text_rect = Rect::new(
+            title_band.x + pad,
+            title_band.y,
+            title_band.width - pad - 5.0,
+            title_band.height,
         );
+        let style = type_scale::SMALL_10_5.with_weight(600);
+        let label = ctx
+            .text
+            .shape_line(spec.title, &style, Some(text_rect.width));
+        if !label.truncated || label.glyphs.len() >= 4 {
+            let title_fg = best_header_text_color(effective_header_bg, surface, header_alpha)
+                .with_alpha(if spec.muted { 0.65 } else { 1.0 });
+            ctx.text.draw_label(
+                spec.title,
+                &style,
+                text_rect,
+                TextAlign::Start,
+                title_fg,
+                ctx.cmds,
+            );
+        }
     }
 
     let body = Rect::new(
@@ -333,13 +359,11 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
     if !body.is_empty() {
         let (wave_col, notes_col) = match clip_mat.body_style {
             ClipBodyMaterial::SeaGlass => {
-                let (w, n) =
-                    sea_glass_content_colors(spec.color, pal.canvas, clip_mat.body_opacity);
+                let (w, n) = sea_glass_content_colors(spec.color, surface, clip_mat.body_opacity);
                 (w.with_alpha(0.95 * mute_mul), n.with_alpha(0.98 * mute_mul))
             }
             ClipBodyMaterial::FrostedGlass => {
-                let dark_desk =
-                    0.2126 * pal.desk.r + 0.7152 * pal.desk.g + 0.0722 * pal.desk.b < 0.35;
+                let dark_desk = 0.2126 * surface.r + 0.7152 * surface.g + 0.0722 * surface.b < 0.35;
                 if dark_desk {
                     (
                         spec.color
@@ -356,17 +380,23 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
                     )
                 }
             }
-            ClipBodyMaterial::TintedFlat | ClipBodyMaterial::InkWash => (
-                tint.waveform.with_alpha(tint.waveform.a * mute_mul),
-                tint.notes.with_alpha(tint.notes.a * mute_mul),
-            ),
+            ClipBodyMaterial::TintedFlat | ClipBodyMaterial::InkWash => {
+                let base = if clip_mat.body_style == ClipBodyMaterial::InkWash {
+                    spec.color.mix(pal.sheet, 0.24)
+                } else {
+                    spec.color
+                };
+                let bg = surface.mix(base, clip_mat.body_opacity);
+                let ink = content_ink(spec.color, bg, pal.ink).with_alpha(mute_mul);
+                (ink, ink)
+            }
         };
         match spec.content {
             ClipContent::AudioWaveform(peaks) => {
-                draw_waveform_columns(body, peaks, wave_col, ctx.cmds);
+                draw_waveform_window(body, visible, peaks, wave_col, ctx.cmds);
             }
             ClipContent::MidiNotes(notes) => {
-                draw_mini_midi(body, notes, notes_col, ctx.cmds);
+                draw_mini_midi(body, visible, notes, notes_col, ctx.cmds);
             }
             ClipContent::Empty => {}
         }
@@ -430,23 +460,32 @@ pub fn draw_clip(ctx: &mut PaintCtx<'_>, rect: Rect, spec: &ClipSpec<'_>) {
     });
 }
 
-/// Renders contiguous 1px min/max vertical waveform columns (zero gaps) matching Figma's
-/// transient + continuous-body audio clips and zoomed comp take lanes.
 pub fn draw_waveform_columns(
     body: Rect,
     peaks: &[(f32, f32)],
     color: Color,
     cmds: &mut Vec<Command>,
 ) {
-    if peaks.is_empty() || body.height < 4.0 || body.width < 1.0 {
+    draw_waveform_window(body, body, peaks, color, cmds);
+}
+
+fn draw_waveform_window(
+    body: Rect,
+    viewport: Rect,
+    peaks: &[(f32, f32)],
+    color: Color,
+    cmds: &mut Vec<Command>,
+) {
+    let visible = body.intersect(viewport);
+    if peaks.is_empty() || visible.is_empty() || body.height < 4.0 || body.width < 1.0 {
         return;
     }
     let mid_y = body.center().y;
     let half_h = (body.height * 0.46).max(1.0);
     // Subtle zero-crossing baseline
     cmds.push(Command::Line {
-        from: Point::new(body.x, mid_y),
-        to: Point::new(body.right(), mid_y),
+        from: Point::new(visible.x, mid_y),
+        to: Point::new(visible.right(), mid_y),
         width: 0.75,
         color: color.with_alpha(color.a * 0.22),
     });
@@ -458,7 +497,9 @@ pub fn draw_waveform_columns(
     let cols = ((end_x - start_x) as usize).max(1);
     let n = peaks.len();
 
-    for c in 0..cols {
+    let first = (visible.x.floor() - start_x) as usize;
+    let last = ((visible.right().ceil() - start_x) as usize).min(cols);
+    for c in first..last {
         let x = start_x + c as f32;
         let col_w = (body.right() - x).min(1.0);
         if col_w <= 0.0 {
@@ -503,7 +544,13 @@ pub fn draw_waveform_columns(
     }
 }
 
-fn draw_mini_midi(body: Rect, notes: &[MiniMidiNote], color: Color, cmds: &mut Vec<Command>) {
+fn draw_mini_midi(
+    body: Rect,
+    visible: Rect,
+    notes: &[MiniMidiNote],
+    color: Color,
+    cmds: &mut Vec<Command>,
+) {
     if notes.is_empty() || body.height < 6.0 {
         return;
     }
@@ -516,6 +563,9 @@ fn draw_mini_midi(body: Rect, notes: &[MiniMidiNote], color: Color, cmds: &mut V
         let l = note.len_norm.clamp(0.0, 1.0 - s);
         let w = (l * body.width).max(2.0);
         let x = body.x + s * body.width;
+        if x + w <= visible.x || x >= visible.right() {
+            continue;
+        }
         let p = note.pitch_norm.clamp(0.0, 1.0);
         let y = body.y + pad_y + (1.0 - p) * (usable_h - note_h).max(0.0);
         cmds.push(Command::Rect {
@@ -652,5 +702,115 @@ mod tests {
                 "Day clip header title contrast for {hue:?}: {cr:.2}:1 < 4.5:1"
             );
         }
+    }
+
+    fn clip_paint_commands(theme: ThemeId, width: f32, title: &str) -> Vec<Command> {
+        let peaks = [(-1.0, 1.0), (-0.75, 0.75)];
+        let craft = ThemeCraft::for_theme(theme);
+        let mut text = purloom_ui_core::TextEngine::bundled_only();
+        let mut cmds = Vec::new();
+        let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+        let spec = ClipSpec::new(
+            title,
+            ClipHue::Blue.color(theme),
+            ClipContent::AudioWaveform(&peaks),
+        );
+        draw_clip(&mut ctx, Rect::new(0.0, 0.0, width, 50.0), &spec);
+        cmds
+    }
+
+    #[test]
+    fn compact_clip_spends_tiny_width_on_transients_not_fragmented_labels() {
+        for theme in ThemeId::ALL {
+            let cmds = clip_paint_commands(theme, 24.0, "bass-take-04.wav");
+            assert!(
+                !cmds.iter().any(|c| matches!(c, Command::Mask { .. })),
+                "{theme}: lone ellipsis"
+            );
+            let max_wave = cmds
+                .iter()
+                .filter_map(|c| match c {
+                    Command::Rect { rect, .. } if rect.width <= 1.0 => Some(rect.height),
+                    _ => None,
+                })
+                .fold(0.0, f32::max);
+            assert!(max_wave >= 35.0, "{theme}: only {max_wave:.1} high");
+            let normal = clip_paint_commands(theme, 148.0, "bass-take-04.wav");
+            assert!(
+                normal
+                    .iter()
+                    .filter(|c| matches!(c, Command::Mask { .. }))
+                    .count()
+                    >= 8
+            );
+        }
+    }
+
+    #[test]
+    fn flat_clip_normal_waveform_keeps_three_to_one_on_all_track_colors() {
+        for theme in [ThemeId::Day, ThemeId::Night, ThemeId::Meadow] {
+            let craft = ThemeCraft::for_theme(theme);
+            let peaks = [(-1.0, 1.0)];
+            let mut text = purloom_ui_core::TextEngine::bundled_only();
+            for hue in ClipHue::ALL {
+                let track = hue.color(theme);
+                let mut cmds = Vec::new();
+                let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+                let spec = ClipSpec::new("", track, ClipContent::AudioWaveform(&peaks));
+                draw_clip(&mut ctx, Rect::new(0.0, 0.0, 80.0, 52.0), &spec);
+                let wave = cmds
+                    .iter()
+                    .find_map(|c| match c {
+                        Command::Rect { rect, color, .. }
+                            if rect.width <= 1.0 && rect.height > 12.0 =>
+                        {
+                            Some(*color)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let bg = theme
+                    .palette()
+                    .canvas
+                    .mix(track, craft.clip_material.body_opacity);
+                let contrast = wcag_contrast(bg, bg.mix(wave, wave.a));
+                assert!(contrast >= 3.0, "{theme} {hue:?}: {contrast}");
+            }
+        }
+    }
+
+    #[test]
+    fn horizontal_pan_pins_the_title_and_rasterizes_only_the_visible_span() {
+        let theme = ThemeId::Day;
+        let craft = ThemeCraft::for_theme(theme);
+        let peaks = [(-1.0, 1.0), (-0.1, 0.1)];
+        let mut text = purloom_ui_core::TextEngine::bundled_only();
+        let mut cmds = Vec::new();
+        let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+        let spec = ClipSpec::new(
+            "Stereo",
+            ClipHue::Blue.color(theme),
+            ClipContent::AudioWaveform(&peaks),
+        );
+        let rect = Rect::new(-9900.0, 0.0, 10000.0, 52.0);
+        let viewport = Rect::new(0.0, 0.0, 80.0, 52.0);
+        draw_clip_in_view(&mut ctx, rect, viewport, theme.palette().canvas, &spec);
+        let mut columns = 0;
+        let mut glyphs = 0;
+        for cmd in cmds {
+            match cmd {
+                Command::Rect { rect, .. } if rect.width <= 1.0 => {
+                    assert!(rect.x >= 0.0 && rect.right() <= 80.0 && rect.height < 4.0);
+                    columns += 1;
+                }
+                Command::Mask { x, .. } => {
+                    assert!((0..80).contains(&x));
+                    glyphs += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(columns, 80);
+        assert!(glyphs >= 5);
     }
 }

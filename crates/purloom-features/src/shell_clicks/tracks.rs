@@ -3,7 +3,7 @@
 use purloom_gfx::Rect;
 use purloom_ui_core::{BottomTab, PeekTarget, PointerButton, WidgetId};
 
-use crate::arranger::{self, ArrangerLayout, TRACK_HEADER_W};
+use crate::arranger::{self, ArrangerLayout};
 use crate::inspector;
 use crate::mixer;
 use crate::piano_roll;
@@ -414,24 +414,11 @@ impl V2Workbench {
         pos_x: f32,
         actions: &mut Vec<V2Action>,
     ) {
-        let mm = al.minimap_rect;
-        let map_x = mm.x + TRACK_HEADER_W + 6.0;
-        let map_w = (mm.width - TRACK_HEADER_W - 12.0).max(20.0);
-        let frac = ((pos_x - map_x) / map_w).clamp(0.0, 1.0);
-        let bar = self.vm.bar_ticks();
-        let max_clip_end = self
-            .vm
-            .clips
-            .iter()
-            .map(|c| c.start_tick + c.length_ticks)
-            .fold(0.0_f64, f64::max);
-        let total_ticks = max_clip_end
-            .max(f64::from(self.vm.visible_bars.max(8)) * bar)
-            .max(self.vm.loop_end_tick)
-            .max(bar);
-        let tick = (f64::from(frac) * total_ticks).max(0.0);
+        let Some(tick) = al.overview(&self.vm).tick_at(pos_x) else {
+            return;
+        };
         self.vm.playhead_tick = tick;
-        let visible_span = f64::from(self.vm.visible_bars.max(4)) * bar;
+        let visible_span = f64::from(al.timeline_rect.width) / al.viewport.px_per_tick;
         if tick < self.vm.arranger_origin_tick || tick > self.vm.arranger_origin_tick + visible_span
         {
             self.vm.arranger_origin_tick = (tick - visible_span * 0.25).max(0.0);
