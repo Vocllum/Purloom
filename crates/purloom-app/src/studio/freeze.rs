@@ -939,12 +939,27 @@ fn mask_isolated_track_to_range(
     Ok(has_audible)
 }
 
-fn isolate_pre_fx_audio(isolated: &mut Project, track_id: TrackId) -> Result<(), FreezeError> {
-    if isolated.clips_on_track(track_id).next().is_none()
-        || isolated
-            .track_note_clips(track_id)
-            .any(|clip| !clip.notes().is_empty())
+fn isolate_pre_fx_audio(
+    studio: &Studio,
+    isolated: &mut Project,
+    track_id: TrackId,
+) -> Result<(), FreezeError> {
+    if isolated
+        .track_note_clips(track_id)
+        .any(|clip| !clip.notes().is_empty())
     {
+        if studio
+            .plugin_records
+            .values()
+            .any(|record| record.track_id == track_id && record.descriptor.supports_note_input)
+        {
+            return Err(FreezeError::InvalidOptions(
+                "同轨渲染不会包含外部乐器的声音，请并轨到新音轨。".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if isolated.clips_on_track(track_id).next().is_none() {
         return Ok(());
     }
     let track = isolated
@@ -1731,7 +1746,7 @@ impl Studio {
             return Err(FreezeError::EmptyTrack(track_id));
         }
         if matches!(&target, BounceTarget::ReplaceOnTrack) {
-            isolate_pre_fx_audio(&mut isolated, track_id)?;
+            isolate_pre_fx_audio(self, &mut isolated, track_id)?;
         }
 
         let earliest = isolated
@@ -2087,7 +2102,7 @@ impl Studio {
         {
             return Applied::failed(&err);
         }
-        if let Err(err) = isolate_pre_fx_audio(&mut isolated, track_id) {
+        if let Err(err) = isolate_pre_fx_audio(self, &mut isolated, track_id) {
             return Applied::failed(&err);
         }
 
