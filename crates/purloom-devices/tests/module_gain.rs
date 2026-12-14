@@ -164,3 +164,29 @@ fn a_gain_has_no_tail_at_any_setting_or_rate() {
         }
     }
 }
+
+#[test]
+fn factory_gain_presets_match_their_labels_in_the_stereo_processor() {
+    let entry = gain_entry();
+    let cases = [
+        ("Init", 0.0),
+        ("Trim -6 dB", -6.0),
+        ("Boost +3 dB", 3.0),
+        ("Soft Pad -12 dB", -12.0),
+    ];
+    let mut mismatched = Vec::new();
+    for (name, displayed_db) in cases {
+        let params = purloom_devices::resolve_preset_params("purloom.gain-effect", name)
+            .expect("built-in gain preset");
+        let actual = entry.actual_values([("gain_db", f64::from(params["gain_db"]))]);
+        let signal = unit_gain((entry.build)(&actual.values, 48_000).as_mut());
+        let measured_db = 20.0 * signal.log10();
+        if !measured_db.is_finite() || (measured_db - displayed_db).abs() > 0.0001 {
+            mismatched.push((name, measured_db));
+        }
+    }
+    assert!(
+        mismatched.is_empty(),
+        "preset / measured dB: {mismatched:?}"
+    );
+}
