@@ -22,7 +22,7 @@ pub(crate) struct MixerPdcOutput {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_mixer_pdc(
     project: &Project,
-    buses: &[PlanBus],
+    buses: &mut [PlanBus],
     bypass_latencies: &[BypassLatency],
     plugin_latencies: &BTreeMap<u64, u32>,
     policy: BypassPolicy,
@@ -213,6 +213,17 @@ pub(crate) fn solve_mixer_pdc(
     } else {
         solved.total_latency
     };
+    // Compensated inputs reach a receiving bus at Q minus its remaining path.
+    // Root tracks get their alignment on outgoing edges, after their own fader.
+    if total_latency > 0 && plugin_latencies.values().any(|&delay| delay > 0) {
+        for edge in &edges {
+            let to = edge.to;
+            if to < n && solved.active[edge.from] && solved.active[to] {
+                buses[to].upstream_latency_frames =
+                    total_latency.saturating_sub(solved.downstream[to]);
+            }
+        }
+    }
     let mut delay_plan_buses = BTreeMap::new();
     summary.total_latency_frames = total_latency;
     summary.bypass_policy = policy;

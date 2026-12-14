@@ -184,6 +184,7 @@ pub(crate) struct BusState {
     step: [f32; 2],
     remaining: u32,
     lane_ramp: bool,
+    lane_restart: Option<i64>,
     pub(crate) peaks: [f32; 2],
 }
 
@@ -195,6 +196,7 @@ impl BusState {
             step: [0.0; 2],
             remaining: 0,
             lane_ramp: false,
+            lane_restart: None,
             peaks: [0.0; 2],
         }
     }
@@ -221,6 +223,7 @@ impl BusState {
                 step: [0.0; 2],
                 remaining: 0,
                 lane_ramp: false,
+                lane_restart: None,
                 peaks: self.peaks,
             };
             return;
@@ -235,6 +238,59 @@ impl BusState {
         } else {
             self.reaim(target);
         }
+    }
+
+    // Inserts precede the fader. Ramp boundaries and the first sample after a seek
+    // must follow the delayed audio, not the input currently entering the insert.
+    fn fader_time<'a>(&mut self, bus: &PlanBus, at: &RunAt<'a>) -> RunAt<'a> {
+        let delay = if at.playing {
+            bus.plugin_slots
+                .iter()
+                .fold(i64::from(bus.upstream_latency_frames), |sum, slot| {
+                    sum.saturating_add(i64::from(slot.latency_samples()))
+                })
+        } else {
+            0
+        };
+        if delay == 0 {
+            self.lane_restart = None;
+            return *at;
+        }
+        if at.restart {
+            self.lane_restart = Some(at.frame);
+        }
+        RunAt {
+            frame: at.frame.saturating_sub(delay),
+            timeline: at.timeline.saturating_sub(delay),
+            ..*at
+        }
+    }
+
+    fn follow_lane(
+        &mut self,
+        lanes: &BusLanes,
+        at: &RunAt<'_>,
+        done: usize,
+        frames: usize,
+    ) -> usize {
+        let frame = at.frame.saturating_add(done as i64);
+        if let Some(start) = self.lane_restart {
+            if frame < start {
+                let priming = usize::try_from(start.saturating_sub(frame)).unwrap_or(usize::MAX);
+                return frames.min(done.saturating_add(priming));
+            }
+        }
+        let restart = self.lane_restart.take().is_some() || (at.restart && done == 0);
+        let length = control_period_frames(frame, at.anchor_end);
+        let timeline = if at.playing {
+            at.timeline
+                .saturating_add((done as i64).saturating_add(length))
+        } else {
+            at.timeline
+        };
+        let period = u32::try_from(length).unwrap_or(CONTROL_FRAMES);
+        self.follow(lane_target(lanes, timeline), period, restart);
+        frames.min(done.saturating_add(usize::try_from(length).unwrap_or(usize::MAX)))
     }
 
     pub(crate) fn follow_manual(&mut self, target: [f32; 2]) {
@@ -469,7 +525,10 @@ pub(crate) fn accumulate_bus<const METER: bool>(
     right: &[f32],
 ) {
     match &bus.lanes {
-        Some(lanes) => accumulate_lanes::<METER>(state, lanes, at, out, left, right),
+        Some(lanes) => {
+            let at = state.fader_time(bus, at);
+            accumulate_lanes::<METER>(state, lanes, &at, out, left, right)
+        }
         None => state.accumulate::<METER>(out, left, right),
     }
 }
@@ -613,6 +672,7 @@ pub(crate) fn apply_fader_split<const METER: bool>(
 ) {
     match &bus.lanes {
         Some(lanes) => {
+            let at = state.fader_time(bus, at);
             let frames = left
                 .len()
                 .min(right.len())
@@ -620,22 +680,7 @@ pub(crate) fn apply_fader_split<const METER: bool>(
                 .min(post_right.len());
             let mut done = 0;
             while done < frames {
-                let frame = at.frame.saturating_add(done as i64);
-                let length = control_period_frames(frame, at.anchor_end);
-                let timeline = if at.playing {
-                    at.timeline
-                        .saturating_add((done as i64).saturating_add(length))
-                } else {
-                    at.timeline
-                };
-                let period = u32::try_from(length).unwrap_or(CONTROL_FRAMES);
-                state.follow(
-                    lane_target(lanes, timeline),
-                    period,
-                    at.restart && done == 0,
-                );
-                let end =
-                    frames.min(done.saturating_add(usize::try_from(length).unwrap_or(usize::MAX)));
+                let end = state.follow_lane(lanes, &at, done, frames);
                 let (Some(dl), Some(dr), Some(sl), Some(sr)) = (
                     post_left.get_mut(done..end),
                     post_right.get_mut(done..end),
@@ -688,21 +733,7 @@ fn accumulate_lanes<const METER: bool>(
     let frames = left.len().min(right.len()).min(out.len() / 2);
     let mut done = 0;
     while done < frames {
-        let frame = at.frame.saturating_add(done as i64);
-        let length = control_period_frames(frame, at.anchor_end);
-        let timeline = if at.playing {
-            at.timeline
-                .saturating_add((done as i64).saturating_add(length))
-        } else {
-            at.timeline
-        };
-        let period = u32::try_from(length).unwrap_or(CONTROL_FRAMES);
-        state.follow(
-            lane_target(lanes, timeline),
-            period,
-            at.restart && done == 0,
-        );
-        let end = frames.min(done.saturating_add(usize::try_from(length).unwrap_or(usize::MAX)));
+        let end = state.follow_lane(lanes, at, done, frames);
         let (Some(out), Some(left), Some(right)) = (
             out.get_mut(done * 2..end * 2),
             left.get(done..end),

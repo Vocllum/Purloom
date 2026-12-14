@@ -155,6 +155,7 @@ pub struct PlanBus {
     pub(crate) warp_scratch_l: Box<[f32]>,
     pub(crate) warp_scratch_r: Box<[f32]>,
     pub(crate) plugin_slots: Vec<HostedPluginSlot>,
+    pub(crate) upstream_latency_frames: u32,
     pub(crate) compressor_device_idx: Option<u16>,
     pub(crate) last_gr_db: Option<f32>,
 }
@@ -209,6 +210,7 @@ mod bus_alloc {
             warp_scratch_l,
             warp_scratch_r,
             plugin_slots: Vec::new(),
+            upstream_latency_frames: 0,
             compressor_device_idx: None,
             last_gr_db: None,
         })
@@ -646,6 +648,7 @@ impl RenderPlan {
         steps: &mut u64,
     ) -> Option<Carried> {
         let at = self.index_of(incoming.id)?;
+        incoming.upstream_latency_frames = self.buses[at].upstream_latency_frames;
         let carried = adopt_bus(
             incoming,
             &mut self.buses[at],

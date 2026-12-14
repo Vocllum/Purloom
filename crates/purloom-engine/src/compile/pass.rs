@@ -251,7 +251,7 @@ fn compile_limited(
 
     let mixer_pdc = pdc::solve_mixer_pdc(
         project,
-        &buses,
+        &mut buses,
         &bypass_latencies,
         plugin_latencies,
         bypass_policy,

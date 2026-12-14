@@ -10,7 +10,7 @@ use purloom_app::studio::Request;
 use purloom_app::v2_sync::{sync_from_studio, V2SyncState};
 use purloom_app::PlaybackPort;
 use purloom_audio_io::{encode_wav, import_wav_into, Dither, OutputFormat};
-use purloom_core::{Command, EdgeFadeMode, EdgeFades, Tick, TrackId};
+use purloom_core::{Command, EdgeFadeMode, EdgeFades, Tick, TrackId, TrackKind};
 use purloom_engine::{
     make_mock_descriptor, HostedPluginSlot, ParamModEvent, PluginError, PluginEvent, PluginFormat,
     PluginInstance,
@@ -31,7 +31,7 @@ struct DynamicDelayPlugin {
 
 impl DynamicDelayPlugin {
     fn new(latency: Arc<AtomicU32>) -> Self {
-        let cap = 1024;
+        let cap = 2048;
         Self {
             latency,
             ring_l: vec![0.0; cap],
@@ -94,6 +94,10 @@ impl PluginInstance for DynamicDelayPlugin {
 }
 
 fn setup_two_track_impulse_studio(tag: &str) -> (HeadlessStudio, TrackId, TrackId) {
+    setup_two_track_signal(tag, 0.0)
+}
+
+fn setup_two_track_signal(tag: &str, floor: f32) -> (HeadlessStudio, TrackId, TrackId) {
     let mut hs = HeadlessStudio::new(tag, RATE);
     let proj_dir = hs.temp.join("song");
     hs.studio.request(Request::New {
@@ -107,7 +111,7 @@ fn setup_two_track_impulse_studio(tag: &str) -> (HeadlessStudio, TrackId, TrackI
     }));
     assert!(applied_fades.changed);
 
-    let mut impulse = vec![0.0_f32; CLIP_FRAMES];
+    let mut impulse = vec![floor; CLIP_FRAMES];
     impulse[IMPULSE_FRAME] = 0.5;
     let wav_path = hs.temp.join("impulse.wav");
     fs::write(
@@ -358,6 +362,145 @@ fn delay_slot(id: u64, track: TrackId, frames: u32) -> HostedPluginSlot {
     let descriptor = make_mock_descriptor(id, "com.purloom.test.delay", PluginFormat::Clap, frames);
     let plugin = Box::new(DynamicDelayPlugin::new(Arc::new(AtomicU32::new(frames))));
     HostedPluginSlot::new(id, track.0, 1, descriptor, RATE, 1024, plugin)
+}
+
+fn compare_delay_with_automated_fader(pan: bool, kind: TrackKind) {
+    use purloom_audio_io::{AssetStore, WavReader, DEFAULT_BUDGET_BYTES};
+    use purloom_core::{LanePoint, SendSpec, SendTap, Shape, Target, TrackMix};
+    use purloom_engine::{
+        export_project_with_inserts, ExportRange, ExportSettings, ModuleRegistry,
+    };
+
+    let (mut hs, wet, dry) = setup_two_track_signal("delivery-automated-delay", 0.2);
+    let fader = if kind == TrackKind::AudioOrInstrument {
+        wet
+    } else {
+        let applied = hs.studio.commit(Command::AddTrackWithKind {
+            name: format!("{kind:?}"),
+            kind,
+            parent_group: None,
+        });
+        assert!(applied.changed);
+        TrackId(applied.changes.created[0])
+    };
+    if kind == TrackKind::Group {
+        for id in [wet, dry] {
+            hs.commit(Command::SetTrackParent {
+                id,
+                parent: Some(fader),
+            });
+        }
+    } else if kind == TrackKind::Return {
+        hs.commit(Command::SetTrackMix {
+            id: wet,
+            mix: TrackMix {
+                gain: 0.0,
+                ..TrackMix::default()
+            },
+        });
+        hs.commit(Command::SetTrackSends {
+            id: wet,
+            sends: vec![SendSpec {
+                target: fader,
+                gain: 1.0,
+                tap: SendTap::PreFader,
+                enabled: true,
+            }],
+        });
+    }
+    let (target, start, end) = if pan {
+        (Target::Pan(fader), -0.85, 0.85)
+    } else {
+        (Target::Gain(fader), 0.1, 1.0)
+    };
+    let point = |tick, value| LanePoint {
+        tick: Tick(tick),
+        value,
+        shape: Shape::Linear,
+    };
+    hs.commit(Command::AddLane {
+        target,
+        points: vec![point(0, start), point(80, end)],
+    });
+    let bounce = |workers, slots, range| {
+        let mut bytes = Vec::new();
+        let report = export_project_with_inserts(
+            hs.studio.project(),
+            &mut AssetStore::new(hs.temp.join("song"), DEFAULT_BUDGET_BYTES),
+            &ModuleRegistry::builtin(),
+            RATE,
+            &ExportSettings {
+                range,
+                format: OutputFormat::Float32,
+                dither: Some(Dither::None),
+                ..ExportSettings::default()
+            },
+            workers,
+            slots,
+            &mut bytes,
+        )
+        .unwrap();
+        let mut wav = WavReader::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut samples = vec![0.0; report.frames as usize * 2];
+        assert_eq!(wav.read_frames(&mut samples).unwrap() as u64, report.frames);
+        assert_eq!(impulse_peak_frames(&samples, 0.45).len(), 1);
+        assert!(samples[0] > 0.01 && samples[1] > 0.01);
+        samples
+    };
+    for range in [
+        ExportRange::Arrangement,
+        ExportRange::Ticks(Tick(9)..Tick(75)),
+    ] {
+        let expected = bounce(1, Vec::new(), range.clone());
+        for (workers, latency, both) in [
+            (1, 64, false),
+            (3, 73, false),
+            (1, 73, true),
+            (3, 64, true),
+            (1, 1301, false),
+        ] {
+            let mut inserts = vec![delay_slot(901, wet, latency)];
+            if both {
+                inserts.push(delay_slot(902, dry, latency));
+                if fader != wet {
+                    inserts.push(delay_slot(903, fader, 19));
+                }
+            }
+            let actual = bounce(workers, inserts, range.clone());
+            assert_eq!(actual.len(), expected.len());
+            let delta = actual
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(delta < 1e-6, "insert shifted the fader relative to its audio: pan={pan}, kind={kind:?}, workers={workers}, latency={latency}, both={both}, range={range:?}, max delta={delta}");
+        }
+    }
+}
+
+#[test]
+fn delivery_pdc_preserves_linear_gain_at_the_source_frame() {
+    compare_delay_with_automated_fader(false, TrackKind::AudioOrInstrument);
+}
+
+#[test]
+fn delivery_pdc_preserves_linear_pan_at_the_source_frame() {
+    compare_delay_with_automated_fader(true, TrackKind::AudioOrInstrument);
+}
+
+#[test]
+fn delivery_pdc_preserves_master_pan_after_delayed_tracks_converge() {
+    compare_delay_with_automated_fader(true, TrackKind::Master);
+}
+
+#[test]
+fn delivery_pdc_preserves_group_gain_after_delayed_tracks_converge() {
+    compare_delay_with_automated_fader(false, TrackKind::Group);
+}
+
+#[test]
+fn delivery_pdc_preserves_return_pan_on_a_delayed_pre_fader_send() {
+    compare_delay_with_automated_fader(true, TrackKind::Return);
 }
 
 fn attach_delay(hs: &mut HeadlessStudio, wet: TrackId) {
