@@ -23,12 +23,12 @@ use purloom_app::{
     RunningStream,
 };
 use purloom_audio_io::{encode_wav, Dither, OutputFormat, WavReader, WavSpec};
-use purloom_core::{AssetId, ClipId, Command, Project, Tick, TrackId};
+use purloom_core::{AssetId, Command, Project, Tick, TrackId};
 use purloom_engine::{
     BufferCaps, CapRange, CaptureInput, Choice, Clock, DeviceCaps, DeviceFormat, ManualClock, Pump,
     Telemetry,
 };
-use purloom_gfx::{rasterize, Point, Rect, Scene};
+use purloom_gfx::Rect;
 
 pub const WATCHDOG: Duration = Duration::from_secs(90);
 pub const MS: u64 = 1_000_000;
