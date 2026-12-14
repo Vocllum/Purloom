@@ -1416,3 +1416,424 @@ mod save_as_media {
             .all(|s| *s == AssetStatus::Ok));
     }
 }
+
+mod take_crash {
+    use super::{
+        max_abs_diff_from_ramp, read_wav_f32, walk_files, Request, Rig, Services, Studio,
+        StudioEvent, TempDir, Tick, WATCHDOG,
+    };
+    use crate::export_job_common;
+    use purloom_app::{studio::RecoveryProbe, QueuedV2Dialogs, V2Controller};
+    use purloom_audio_io::{encode_wav, Dither, OutputFormat};
+    use purloom_core::{hash_file, AssetStatus};
+    use purloom_engine::{ExportRange, ExportRate};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const CHILD: &str = "PURLOOM_TEST_LONG_TAKE_CHILD";
+    const RATE: u32 = 48_000;
+    const FRAMES: u64 = 60 * RATE as u64;
+
+    fn staged(song: &Path) -> PathBuf {
+        let mut files = walk_files(&song.join("media")).into_iter().filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with(".recording-") && s.ends_with(".partial"))
+        });
+        let one = files.next().expect("recording in progress");
+        assert!(files.next().is_none());
+        one
+    }
+
+    fn record_in_child(root: &Path) {
+        assert_eq!(std::env::temp_dir(), root);
+        let song = root.join("song");
+        let mut rig = Rig::open("long-take", RATE);
+        rig.studio.save_as(song.clone()).unwrap();
+        rig.settle_audio();
+        rig.begin_take().unwrap();
+        rig.deliver_blocks(2);
+        rig.align();
+        for block in 2..6_000 {
+            rig.deliver_block();
+            if block % 5 == 4 {
+                rig.poll();
+            }
+        }
+        rig.end_take();
+        let take = rig.finished().unwrap();
+        assert_eq!(take.frames, FRAMES);
+        let revision = rig.studio.revision();
+        assert!(rig.studio.checkpoint_if_due(rig.now, 60.0));
+        rig.until("first take journal", |_| {
+            matches!(Studio::probe_recovery(&song),
+            RecoveryProbe::Available(info) if info.revision == revision)
+        });
+        let asset = &rig.studio.project().assets()[&take.asset];
+        let hash = hash_file(&song.join(&asset.rel_path)).unwrap();
+        assert_eq!(hash, asset.content_hash);
+        rig.settle_audio();
+        rig.begin_take().unwrap();
+        rig.deliver_blocks(2);
+        rig.align();
+        rig.deliver_seconds_polling(1);
+        rig.until("second take on disk", |s| {
+            s.recording_status()
+                .is_some_and(|s| s.frames >= u64::from(RATE))
+        });
+        assert!(fs::metadata(staged(&song)).unwrap().len() > 64 * 1024);
+        assert_eq!(rig.studio.revision(), revision);
+        fs::write(
+            root.join("signal"),
+            format!("{revision}\n{}\n{hash}", take.start.0),
+        )
+        .unwrap();
+        fs::rename(root.join("signal"), root.join("ready")).unwrap();
+        thread::sleep(Duration::from_secs(30));
+        panic!("parent did not stop the capture");
+    }
+
+    fn interrupt_second_take(root: &Path) {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a3_recording_take::take_crash::long_take_crash_delivery",
+                "--nocapture",
+            ])
+            .env(CHILD, root)
+            .env("TMPDIR", root)
+            .env("TEMP", root)
+            .env("TMP", root)
+            .env("PURLOOM_AUDIO", "null")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready = root.join("ready");
+        let deadline = Instant::now() + WATCHDOG;
+        while !ready.is_file() && Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("recording process exited before ready: {status}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "recording process did not exit");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(ready.is_file(), "recording process timed out");
+        assert!(!status.success());
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9)
+        );
+    }
+
+    fn settle(studio: &mut Studio) -> Vec<StudioEvent> {
+        let started = Instant::now();
+        loop {
+            studio.poll(started.elapsed().as_secs_f64());
+            let jobs = studio.jobs();
+            if jobs.export.is_none() && jobs.importing == 0 {
+                return studio.take_events();
+            }
+            assert!(started.elapsed() < WATCHDOG, "delivery stalled: {jobs:?}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn deliver(studio: &mut Studio, path: PathBuf) -> String {
+        let project = studio.project();
+        let clip = project.clips().values().next().unwrap();
+        let mut request = export_job_common::request(path.clone());
+        request.rate = ExportRate::Hz(RATE);
+        request.format = OutputFormat::Float32;
+        request.range = ExportRange::Ticks(clip.start..project.clip_end(clip.id).unwrap());
+        let applied = studio.start_export(request);
+        assert!(applied.message.is_none(), "{applied:?}");
+        let events = settle(studio);
+        assert!(events.iter().any(|e| matches!(e, StudioEvent::ExportFinished(s) if s.rate == RATE && s.frames == FRAMES)), "{events:?}");
+        let (spec, samples) = read_wav_f32(&path);
+        assert_eq!(
+            (spec.channels, spec.sample_rate, spec.frames),
+            (2, RATE, FRAMES)
+        );
+        assert_eq!(samples.len(), FRAMES as usize * 2);
+        assert!(samples.iter().all(|x| x.is_finite()));
+        for second in samples.chunks_exact(2 * RATE as usize) {
+            assert!(second.iter().any(|s| s.abs() > 1e-4), "silent second");
+        }
+        hash_file(&path).unwrap()
+    }
+
+    fn recover_first_take(root: &Path, song: &Path) -> Studio {
+        let signal = fs::read_to_string(root.join("ready")).unwrap();
+        let mut lines = signal.lines();
+        let revision: u64 = lines.next().unwrap().parse().unwrap();
+        let start = Tick(lines.next().unwrap().parse().unwrap());
+        let hash = lines.next().unwrap();
+        let studio = Studio::open_folder(song, Services::headless()).unwrap();
+        assert!(studio.project().clips().is_empty() && studio.project().assets().is_empty());
+        let mut ctrl = V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
+        let info = ctrl.recover_session_from_journal(song).unwrap();
+        assert_eq!(info.revision, revision);
+        let studio = ctrl.studio_mut();
+        assert!(studio.is_dirty());
+        let project = studio.project().snapshot();
+        assert_eq!((project.clips().len(), project.assets().len()), (1, 1));
+        let clip = project.clips().values().next().unwrap();
+        assert_eq!(
+            (clip.start, clip.source_offset, clip.source_frames),
+            (start, 0, FRAMES as i64)
+        );
+        let asset = &project.assets()[&clip.asset];
+        assert_eq!(asset.content_hash, hash);
+        let mix = deliver(studio, root.join("recovered.wav"));
+        let copy = root.join("delivery");
+        studio.save_as(copy.clone()).unwrap();
+        drop(ctrl);
+        let mut reopened = Studio::open_folder(&copy, Services::headless()).unwrap();
+        assert_eq!(reopened.project().clips(), project.clips());
+        assert_eq!(reopened.project().assets(), project.assets());
+        assert_eq!(reopened.statuses().get(&asset.id), Some(&AssetStatus::Ok));
+        let path = copy.join(&asset.rel_path);
+        assert_eq!(hash_file(&path).unwrap(), hash);
+        let (spec, samples) = read_wav_f32(&path);
+        assert_eq!(
+            (spec.channels, spec.sample_rate, spec.frames),
+            (2, RATE, FRAMES)
+        );
+        assert_eq!(samples.len(), FRAMES as usize * 2);
+        assert_eq!(max_abs_diff_from_ramp(&samples, 0), 0.0);
+        drop(samples);
+        assert_eq!(deliver(&mut reopened, root.join("delivery.wav")), mix);
+        reopened
+    }
+
+    fn import_interrupted_take(studio: &mut Studio, partial: &Path, original: &[u8]) {
+        let header = encode_wav(&[], 2, RATE, OutputFormat::Float32, Dither::None).unwrap();
+        let body = original
+            .strip_prefix(header.as_slice())
+            .expect("zero-length capture header");
+        let frames = body.len() / 8;
+        assert!(frames > 8_000);
+        let first = studio.project().snapshot();
+        let applied = studio.request(Request::Import {
+            files: vec![partial.to_owned()],
+        });
+        assert!(applied.message.is_none(), "{applied:?}");
+        let events = settle(studio);
+        assert!(
+            fs::read(partial).unwrap() == original,
+            "original capture changed"
+        );
+        assert!(
+            events.contains(&StudioEvent::ImportFinished {
+                added: 1,
+                skipped: 0
+            }),
+            "no recovered take: {events:?}"
+        );
+        assert!(events.iter().any(|e| matches!(e, StudioEvent::Notice { kind: purloom_app::studio::NoticeKind::Info, text } if text.contains("副本") && text.contains("结尾"))));
+        let project = studio.project();
+        assert_eq!((project.clips().len(), project.assets().len()), (2, 2));
+        let clip = project
+            .clips()
+            .values()
+            .find(|c| !first.clips().contains_key(&c.id))
+            .unwrap();
+        assert_eq!((clip.source_offset, clip.source_frames), (0, frames as i64));
+        let asset = &project.assets()[&clip.asset];
+        let path = studio.folder().unwrap().join(&asset.rel_path);
+        assert_eq!(path.extension().unwrap(), "wav");
+        assert_eq!(hash_file(&path).unwrap(), asset.content_hash);
+        assert_eq!(studio.statuses().get(&asset.id), Some(&AssetStatus::Ok));
+        let (spec, samples) = read_wav_f32(&path);
+        assert_eq!(
+            (spec.channels, spec.sample_rate, spec.frames),
+            (2, RATE, frames as u64)
+        );
+        assert_eq!(samples.len(), frames * 2);
+        for (sample, bytes) in samples.iter().zip(body.chunks_exact(4)) {
+            assert_eq!(sample.to_le_bytes().as_slice(), bytes);
+        }
+        assert_eq!(max_abs_diff_from_ramp(&samples, FRAMES), 0.0);
+        assert!(studio.undo().changed);
+        assert_eq!(studio.project().clips(), first.clips());
+        assert_eq!(studio.project().assets(), first.assets());
+        assert!(fs::read(partial).unwrap() == original);
+    }
+
+    #[test]
+    fn long_take_crash_delivery() {
+        if let Some(root) = std::env::var_os(CHILD) {
+            return record_in_child(Path::new(&root));
+        }
+        let temp = TempDir::new("capture-crash");
+        interrupt_second_take(temp.path());
+        let song = temp.join("song");
+        let partial = staged(&song);
+        let original = fs::read(&partial).unwrap();
+        let mut reopened = recover_first_take(temp.path(), &song);
+        assert!(fs::read(&partial).unwrap() == original);
+        import_interrupted_take(&mut reopened, &partial, &original);
+    }
+}
+
+mod take_import_scope {
+    use super::{
+        max_abs_diff_from_ramp, read_wav_f32, Instant, RecordingActivity, Request, Rig, Services,
+        TempDir, Tick, WATCHDOG,
+    };
+    use crate::e2e_r2_support::encode_tone_wav;
+    use purloom_app::{lifecycle::create_project, V2HeadlessApp};
+    use purloom_audio_io::OutputFormat;
+    use purloom_features::V2Action;
+    use std::{fs, path::PathBuf, thread};
+
+    fn finalized_take(temp: &TempDir, serial: u32) -> (PathBuf, Vec<u8>) {
+        let source = temp.join(format!(".recording-987654-{serial}.partial"));
+        let bytes = encode_tone_wav(
+            4800,
+            2,
+            48_000,
+            OutputFormat::Float32,
+            220.0 * serial as f32,
+            0.25,
+        );
+        assert!(bytes
+            .windows(12)
+            .any(|chunk| &chunk[..4] == b"fact" && chunk[8..] == 4800_u32.to_le_bytes()));
+        fs::write(&source, &bytes).unwrap();
+        (source, bytes)
+    }
+
+    #[test]
+    fn project_asset_import_cannot_publish_an_unclaimed_recording() {
+        let mut rig = Rig::open("partial-assets", 48_000);
+        let (source, bytes) = finalized_take(&rig.temp, 1);
+        let before = rig.studio.project().snapshot();
+        let files = rig.files();
+        let generation = rig.studio.generation();
+        rig.studio
+            .import_project_audio(generation, vec![source.clone()]);
+        rig.until("asset import settled", |s| s.jobs().importing == 0);
+        assert_eq!(rig.studio.project(), &before);
+        assert_eq!(rig.files(), files);
+        assert_eq!(fs::read(source).unwrap(), bytes);
+    }
+
+    #[test]
+    fn active_recording_rejects_a_mixed_recovery_request_before_queueing() {
+        let mut rig = Rig::open("partial-active", 48_000);
+        let (source, bytes) = finalized_take(&rig.temp, 1);
+        let ordinary = rig.temp.join("ordinary.wav");
+        fs::write(&ordinary, &bytes).unwrap();
+        rig.begin_take().unwrap();
+        rig.deliver_blocks(3);
+        rig.align();
+        let rejected = rig.studio.request(Request::Import {
+            files: vec![ordinary, source.clone()],
+        });
+        assert_eq!(rig.studio.jobs().importing, 0);
+        assert!(
+            !rejected.changed && rejected.message.is_some(),
+            "{rejected:?}"
+        );
+        assert!(matches!(
+            rig.studio.recording_activity(),
+            RecordingActivity::Active(_)
+        ));
+        rig.deliver_blocks(5);
+        rig.end_take();
+        let recording = rig.finished().unwrap();
+        assert_eq!(recording.frames, rig.next_frame);
+        let samples = rig.recorded_samples(&recording);
+        assert_eq!(samples.len() as u64, 2 * rig.next_frame);
+        assert_eq!(max_abs_diff_from_ramp(&samples, 0), 0.0);
+        assert_eq!(rig.studio.project().assets().len(), 1);
+        assert_eq!(rig.studio.project().clips().len(), 1);
+        assert_eq!(fs::read(source).unwrap(), bytes);
+    }
+
+    fn import(app: &mut V2HeadlessApp, files: Vec<PathBuf>) -> Vec<String> {
+        app.workbench_mut().clear_notice();
+        let _ = app.take_notices();
+        app.dispatch_actions(&[V2Action::ImportAudio { files }]);
+        let deadline = Instant::now() + WATCHDOG;
+        while app.studio().jobs().importing != 0 {
+            assert!(Instant::now() < deadline, "V2 import stalled");
+            app.poll_and_sync(0.01);
+            thread::yield_now();
+        }
+        app.take_notices()
+    }
+
+    #[test]
+    fn v2_recovery_copies_at_the_cursor_and_reports_incomplete_batches() {
+        let temp = TempDir::new("partial-v2");
+        let folder = temp.join("song");
+        create_project(&folder).unwrap();
+        let mut app = V2HeadlessApp::open_folder(&folder, Services::headless()).unwrap();
+        let (source, bytes) = finalized_take(&temp, 1);
+        let expected = read_wav_f32(&source).1;
+        assert_eq!(expected.len(), 9600);
+        app.dispatch_actions(&[V2Action::SetPlayheadTick(1920.0)]);
+        let rescued = import(&mut app, vec![source.clone()]);
+        let song = app.studio().project();
+        assert_eq!(song.assets().len(), 1, "{rescued:?}");
+        assert_eq!(song.clips().len(), 1);
+        let clip = song.clips().values().next().unwrap();
+        assert_eq!((clip.start, clip.source_frames), (Tick(1920), 4800));
+        let copy = folder.join(&song.assets()[&clip.asset].rel_path);
+        assert!(
+            copy.starts_with(folder.join("media"))
+                && copy.extension().is_some_and(|ext| ext == "wav")
+        );
+        assert_eq!(read_wav_f32(&copy).1, expected);
+        assert_eq!(fs::read(source).unwrap(), bytes);
+        let reminder = |text: &str| text.contains("副本") && text.contains("结尾");
+        let toast = app.workbench().active_toast().unwrap();
+        assert!(reminder(&toast.message), "{toast:?}");
+
+        let (other, original) = finalized_take(&temp, 2);
+        let broken = temp.join(".recording-987654-3.partial");
+        fs::write(&broken, b"not a take").unwrap();
+        let mixed = import(&mut app, vec![other.clone(), broken.clone()]);
+        assert_eq!(app.studio().project().clips().len(), 2, "{mixed:?}");
+        assert!(mixed.iter().any(|s| reminder(s)), "{mixed:?}");
+        assert!(
+            mixed
+                .iter()
+                .any(|s| s.contains("Imported 1 file(s), skipped 1")
+                    || s.contains(".recording-987654-3.partial")),
+            "{mixed:?}"
+        );
+        assert!(!mixed.iter().any(|s| s.contains("skipped 0")), "{mixed:?}");
+        let toast = app.workbench().active_toast().unwrap();
+        assert!(toast.is_error, "{toast:?}");
+        assert_eq!(fs::read(other).unwrap(), original);
+        assert_eq!(fs::read(broken).unwrap(), b"not a take");
+
+        let wav = temp.join("normal.wav");
+        fs::write(
+            &wav,
+            encode_tone_wav(2400, 1, 48_000, OutputFormat::Pcm16, 880.0, 0.25),
+        )
+        .unwrap();
+        let normal = import(&mut app, vec![wav]);
+        assert_eq!(app.studio().project().clips().len(), 3, "{normal:?}");
+        assert!(!normal.iter().any(|s| reminder(s)), "{normal:?}");
+        assert!(!app.workbench().active_toast().unwrap().is_error);
+    }
+}

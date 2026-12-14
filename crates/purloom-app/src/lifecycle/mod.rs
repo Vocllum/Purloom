@@ -19,7 +19,7 @@ pub use texts::{
     asset_notice_text, import_error_text, not_a_file_text, open_error_text, save_error_text,
     AssetNotice,
 };
-pub(crate) use worker::AssetSelection;
+pub(crate) use worker::{partial_file, AssetSelection};
 pub use worker::{
     run_guarded, should_mark_saved, DeviceAssetImport, Done, Generation, ImportDestination,
     ImportOutcome, Job, Opened, ProjectWorker, SuiteFile, SuiteInsertTarget, WorkerStopped,

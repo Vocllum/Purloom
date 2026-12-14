@@ -868,3 +868,270 @@ fn recording_is_staged_until_publication_and_rolls_back_without_acceptance() {
         b"keep existing media"
     );
 }
+
+mod recording_recovery {
+    use super::{
+        fs, media_files, recorded, write, Encoding, Path, PathBuf, Project, TestDirectory,
+        WavBuilder,
+    };
+    use purloom_audio_io::{
+        encode_wav, recover_recording_into as recover, Dither, OutputFormat, MAX_CHANNELS,
+    };
+    use purloom_core::hash_file;
+
+    const NAME: &str = ".recording-42-0.partial";
+
+    fn capture(channels: u16, samples: &[f32]) -> Vec<u8> {
+        encode_wav(
+            samples,
+            channels,
+            48_000,
+            OutputFormat::Float32,
+            Dither::None,
+        )
+        .unwrap()
+    }
+
+    fn staged(folder: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let media = folder.join("media");
+        fs::create_dir(&media).unwrap();
+        let path = media.join(name);
+        write(&path, bytes);
+        path
+    }
+
+    fn reject(name: &str, bytes: &[u8]) {
+        let temp = TestDirectory::new();
+        let root = temp.path();
+        let src = staged(root, name, bytes);
+        let result = recover(root, &src, &Project::new());
+        assert!(
+            result.is_err(),
+            "{name} ({} bytes) was published",
+            bytes.len()
+        );
+        assert_eq!(media_files(root), [name]);
+        assert_eq!(fs::read(src).unwrap(), bytes);
+    }
+
+    #[test]
+    fn recovers_exact_float_frames_from_raw_and_finalized_capture_headers() {
+        for channels in [1, 2, 3, MAX_CHANNELS] {
+            let width = usize::from(channels);
+            let samples: Vec<_> = (0..width * 2)
+                .map(|i| match i {
+                    0 => -1.25,
+                    n if n == width => 1.25,
+                    n => n as f32 / 256.0,
+                })
+                .collect();
+            let complete = capture(channels, &samples);
+            let mut raw = complete.clone();
+            let head = capture(channels, &[]);
+            raw[..head.len()].copy_from_slice(&head);
+            let mut torn = raw.clone();
+            torn.extend_from_slice(&complete[head.len()..head.len() + width * 4 - 1]);
+            for input in [&raw, &torn, &complete] {
+                let temp = TestDirectory::new();
+                let root = temp.path();
+                let src = staged(root, NAME, input);
+                let mut project = Project::new();
+                let wav = recover(root, &src, &project).unwrap();
+                let dest = root.join(&wav.rel_path);
+                assert!(wav.rel_path.starts_with("media/") && wav.rel_path.ends_with(".wav"));
+                assert_eq!(wav.existing, None);
+                assert_eq!(
+                    (wav.channels, wav.sample_rate, wav.frames),
+                    (channels, 48_000, 2)
+                );
+                assert_eq!(
+                    (wav.pyramid.channels(), wav.pyramid.frames()),
+                    (channels, 2)
+                );
+                let peak = wav.pyramid.level(0)[0];
+                assert_eq!((peak.min, peak.max), (-1.25, 1.25));
+                assert_eq!(fs::read(&dest).unwrap(), complete);
+                assert_eq!(wav.content_hash, hash_file(&dest).unwrap());
+                project.apply(wav.add_asset()).unwrap();
+                assert_eq!(media_files(root).len(), 2);
+                write(&dest, b"an independent file");
+                assert_eq!(&fs::read(src).unwrap(), input);
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_unfinished_capture_may_have_a_torn_last_frame() {
+        reject(NAME, &[]);
+        for channels in [2, 6] {
+            let block = usize::from(channels) * 4;
+            let mut raw = capture(channels, &[]);
+            reject(NAME, &raw[..raw.len() - 1]);
+            reject(NAME, &raw);
+            raw.resize(raw.len() + block - 1, 0);
+            reject(NAME, &raw);
+            let full = capture(channels, &vec![0.25; usize::from(channels) * 2]);
+            for n in [1, block] {
+                reject(NAME, &full[..full.len() - n]);
+                let mut extra = full.clone();
+                extra.resize(full.len() + n, 0);
+                reject(NAME, &extra);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_other_wav_layouts_and_inconsistent_capture_fields() {
+        for encoding in [Encoding::Int16, Encoding::Float32] {
+            reject(
+                NAME,
+                &WavBuilder::new(1, 48_000, encoding).build(&[0.5, 0.25]),
+            );
+        }
+        for channels in [2, 4] {
+            let head = capture(channels, &[]);
+            let size = head.len();
+            let complete = capture(channels, &vec![0.25; usize::from(channels)]);
+            for pos in [4, size - 12, size - 4] {
+                for value in [0, u32::MAX] {
+                    let mut bad = complete.clone();
+                    bad[pos..pos + 4].copy_from_slice(&value.to_le_bytes());
+                    reject(NAME, &bad);
+                }
+            }
+            for pos in [
+                0,
+                8,
+                12,
+                16,
+                20,
+                28,
+                32,
+                34,
+                36,
+                size - 21,
+                size - 16,
+                size - 8,
+            ] {
+                let mut bad = complete.clone();
+                bad[..size].copy_from_slice(&head);
+                bad[pos] ^= 1;
+                reject(NAME, &bad);
+            }
+        }
+    }
+
+    #[test]
+    fn never_converts_nonfinite_capture_data_into_silent_frames() {
+        let head = capture(2, &[]);
+        for value in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut bad = capture(2, &[0.25, -0.25, 0.5, 0.0]);
+            bad[head.len() + 12..].copy_from_slice(&value.to_le_bytes());
+            reject(NAME, &bad);
+            bad[..head.len()].copy_from_slice(&head);
+            reject(NAME, &bad);
+        }
+    }
+
+    #[test]
+    fn requires_an_exact_recording_stage_name_and_bounded_decimal_ids() {
+        let valid = capture(1, &[0.5]);
+        for name in [
+            ".import-42-0.partial",
+            "recording-42-0.partial",
+            ".recording-42.partial",
+            ".recording--42.partial",
+            ".recording-42-.partial",
+            ".recording-+42-0.partial",
+            ".recording-42-+0.partial",
+            ".recording-42-0-1.partial",
+            ".recording-42-0.partial.wav",
+            ".recording-4294967296-0.partial",
+            ".recording-42-18446744073709551616.partial",
+        ] {
+            reject(name, &valid);
+        }
+    }
+
+    fn first_recovery(root: &Path) -> (PathBuf, PathBuf) {
+        let src = staged(root, NAME, &capture(1, &[0.25]));
+        let first = recover(root, &src, &Project::new()).unwrap();
+        (src, root.join(first.rel_path))
+    }
+
+    #[test]
+    fn retries_preserve_existing_files_even_when_asset_hash_matches_but_disk_is_bad() {
+        let temp = TestDirectory::new();
+        let root = temp.path();
+        let (src, first) = first_recovery(root);
+        let mut project = Project::new();
+        let rel = first
+            .strip_prefix(root)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace('\\', "/");
+        recorded(&mut project, &rel, &src);
+        write(&first, b"keep my damaged copy");
+        let a = recover(root, &src, &project).unwrap();
+        let b = recover(root, &src, &project).unwrap();
+        assert_ne!(a.rel_path, b.rel_path);
+        for wav in [&a, &b] {
+            assert_eq!(wav.existing, None);
+            assert_eq!(
+                fs::read(root.join(&wav.rel_path)).unwrap(),
+                capture(1, &[0.25])
+            );
+            project.apply(wav.add_asset()).unwrap();
+        }
+        assert_eq!(fs::read(first).unwrap(), b"keep my damaged copy");
+        assert_eq!(media_files(root).len(), 4);
+    }
+
+    #[test]
+    fn recovery_does_not_repair_or_reuse_a_missing_asset_with_the_same_hash() {
+        let temp = TestDirectory::new();
+        let root = temp.path();
+        let (src, first) = first_recovery(root);
+        let mut project = Project::new();
+        let held = format!(
+            "media/{}",
+            first.file_name().unwrap().to_str().unwrap().to_uppercase()
+        );
+        recorded(&mut project, &held, &src);
+        fs::rename(&first, root.join("aside.wav")).unwrap();
+        let wav = recover(root, &src, &project).unwrap();
+        assert_eq!(wav.existing, None);
+        assert!(!first.exists() && !root.join(&held).exists());
+        assert_eq!(
+            fs::read(root.join(&wav.rel_path)).unwrap(),
+            capture(1, &[0.25])
+        );
+        project.apply(wav.add_asset()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_sources_are_rejected_and_colliding_destination_links_are_skipped() {
+        use std::os::unix::fs::symlink;
+        let temp = TestDirectory::new();
+        let root = temp.path();
+        let (src, first) = first_recovery(root);
+        let outside = root.join("outside.wav");
+        fs::rename(&first, &outside).unwrap();
+        symlink(&outside, &first).unwrap();
+        let wav = recover(root, &src, &Project::new()).unwrap();
+        let dest = root.join(wav.rel_path);
+        assert_ne!(dest, first);
+        assert!(fs::symlink_metadata(&dest).unwrap().is_file());
+        assert_eq!(fs::read_link(first).unwrap(), outside);
+        assert_eq!(fs::read(&outside).unwrap(), capture(1, &[0.25]));
+        fs::rename(&src, root.join("saved.partial")).unwrap();
+        symlink(&outside, &src).unwrap();
+        let before = media_files(root);
+        assert!(recover(root, &src, &Project::new()).is_err());
+        assert_eq!(media_files(root), before);
+        assert_eq!(fs::read_link(src).unwrap(), outside);
+        assert_eq!(fs::read(outside).unwrap(), capture(1, &[0.25]));
+    }
+}

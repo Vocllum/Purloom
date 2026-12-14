@@ -5,6 +5,7 @@ mod import;
 mod pcm;
 mod pyramid;
 mod recording;
+mod recover_recording;
 mod resample;
 mod sidecar;
 mod stretch;
@@ -33,6 +34,7 @@ pub use pyramid::{
     PyramidError, TransientConfig, TransientMarker, WaveformPyramid, LEAF_FRAMES,
 };
 pub use recording::{PreparedRecording, PublishedRecording, RecordingWav};
+pub use recover_recording::recover_recording_into;
 pub use resample::{resample_channels, resample_to_rate, resampled_frames};
 pub use sidecar::{
     ContentDigest, IndexStatus, PutOutcome, RebuildReport, SidecarError, SidecarIntegrity,

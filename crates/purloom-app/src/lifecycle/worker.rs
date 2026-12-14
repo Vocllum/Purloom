@@ -67,8 +67,14 @@ impl Eq for DeviceAssetImport {}
 pub enum ImportDestination {
     #[default]
     Arrangement,
+    ArrangementWithRecovery,
     ProjectAssets,
     DeviceAsset(DeviceAssetImport),
+}
+
+pub(crate) fn partial_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("partial"))
 }
 
 #[derive(Debug)]
@@ -284,8 +290,13 @@ fn run(job: Job) -> Done {
             snapshot,
         } => Done::Imported {
             generation,
+            outcomes: import(
+                &folder,
+                files,
+                snapshot,
+                destination == ImportDestination::ArrangementWithRecovery,
+            ),
             destination,
-            outcomes: import(&folder, files, snapshot),
             folder,
         },
         Job::SaveSuite {
@@ -433,13 +444,18 @@ fn open(file: &Path) -> Result<Opened, String> {
     })
 }
 
-fn import(folder: &Path, files: Vec<PathBuf>, snapshot: Project) -> Vec<ImportOutcome> {
+fn import(
+    folder: &Path,
+    files: Vec<PathBuf>,
+    snapshot: Project,
+    recover: bool,
+) -> Vec<ImportOutcome> {
     let mut working = snapshot;
     files
         .into_iter()
         .map(|source| {
             let result = run_guarded(|| {
-                let wav = import_one(folder, &source, &working)?;
+                let wav = import_one(folder, &source, &working, recover)?;
                 if wav.existing.is_none() {
                     let _ = working.apply(wav.add_asset());
                 }
@@ -450,7 +466,12 @@ fn import(folder: &Path, files: Vec<PathBuf>, snapshot: Project) -> Vec<ImportOu
         .collect()
 }
 
-fn import_one(folder: &Path, source: &Path, working: &Project) -> Result<ImportedWav, String> {
+fn import_one(
+    folder: &Path,
+    source: &Path,
+    working: &Project,
+    recover: bool,
+) -> Result<ImportedWav, String> {
     if !fs::metadata(folder).is_ok_and(|metadata| metadata.is_dir()) {
         return Err(folder_missing_text(source));
     }
@@ -458,6 +479,13 @@ fn import_one(folder: &Path, source: &Path, working: &Project) -> Result<Importe
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => return Err(not_a_file_text(source)),
         Err(error) => return Err(import_error_text(source, &AudioError::Io(error))),
+    }
+    if partial_file(source) {
+        if !recover {
+            return Err("请用「文件 → 导入音频」单独抢救中断的录音。".into());
+        }
+        return purloom_audio_io::recover_recording_into(folder, source, working)
+            .map_err(|error| import_error_text(source, &error));
     }
     import_wav_into(folder, source, working).map_err(|error| import_error_text(source, &error))
 }

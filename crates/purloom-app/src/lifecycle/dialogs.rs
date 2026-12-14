@@ -377,13 +377,17 @@ impl NativeV2Dialogs {
         {
             Ok(win_picker::pick_open_files(
                 "导入音频文件",
-                "WAV Audio (*.wav)|*.wav|All Files (*.*)|*.*",
+                "音频和中断的录音 (*.wav;*.partial)|*.wav;*.partial|All Files (*.*)|*.*",
                 true,
             ))
         }
         #[cfg(target_os = "linux")]
         {
-            linux_picker::choose("导入音频文件", "many", &["wav"])
+            linux_picker::choose(
+                "导入音频或中断的录音（Ctrl+H 显示隐藏文件）",
+                "many",
+                &["wav", "partial"],
+            )
         }
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {

@@ -329,6 +329,10 @@ fn header(
     Ok((header, pad == 1))
 }
 
+pub(crate) fn recording_header(sample_rate: u32, channels: u16, frames: u64) -> Result<Vec<u8>> {
+    Ok(header(sample_rate, channels, OutputFormat::Float32, frames)?.0)
+}
+
 pub(crate) struct CaptureWriter<W: Write + Seek> {
     writer: WavWriter<W>,
     sample_rate: u32,

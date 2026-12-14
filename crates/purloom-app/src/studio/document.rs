@@ -100,9 +100,17 @@ impl Studio {
         }
         let total = outcomes.len();
         let (mut wavs, mut notices) = (Vec::new(), Vec::new());
+        let mut recovered = BTreeSet::new();
         for outcome in outcomes {
             match outcome.result {
-                Ok(wav) => wavs.push(wav),
+                Ok(wav) => {
+                    if destination == ImportDestination::ArrangementWithRecovery
+                        && crate::lifecycle::partial_file(&outcome.source)
+                    {
+                        recovered.insert(path_key(&wav.rel_path));
+                    }
+                    wavs.push(wav);
+                }
                 Err(text) => notices.push(text),
             }
         }
@@ -128,6 +136,18 @@ impl Studio {
         let skipped = total - added;
         self.events
             .push(StudioEvent::ImportFinished { added, skipped });
+        if added != 0
+            && !recovered.is_empty()
+            && self.project.assets().values().any(|a| {
+                recovered.contains(&path_key(&a.rel_path))
+                    && self.statuses.get(&a.id) == Some(&AssetStatus::Ok)
+            })
+        {
+            self.events.push(StudioEvent::Notice {
+                kind: super::NoticeKind::Info,
+                text: "已从完整帧恢复 WAV 副本，原文件未改动。请核对录音结尾。".into(),
+            });
+        }
         self.warn_batch(notices);
     }
 
@@ -288,7 +308,7 @@ impl Studio {
         wavs: &[ImportedWav],
     ) -> Result<ImportBatch, String> {
         let placement = match destination {
-            ImportDestination::Arrangement => {
+            ImportDestination::Arrangement | ImportDestination::ArrangementWithRecovery => {
                 return import_batch(&self.project, wavs, self.editor.play_start())
                     .map_err(|BatchError(text)| text);
             }

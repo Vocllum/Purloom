@@ -283,8 +283,28 @@ impl Exec {
 
 impl Studio {
     pub fn request(&mut self, request: Request) -> Applied {
-        let dirty = self.is_dirty();
-        self.feed(Input::Request { request, dirty })
+        match request {
+            Request::Import { files }
+                if files
+                    .iter()
+                    .any(|file| crate::lifecycle::partial_file(file)) =>
+            {
+                if self.recording_activity() != super::RecordingActivity::Idle {
+                    return Applied {
+                        message: Some("请先结束录音，再导入中断录音的副本。".into()),
+                        ..Applied::default()
+                    };
+                }
+                self.feed(Input::ImportTo {
+                    destination: ImportDestination::ArrangementWithRecovery,
+                    files,
+                })
+            }
+            request => self.feed(Input::Request {
+                request,
+                dirty: self.is_dirty(),
+            }),
+        }
     }
 
     pub fn answer(&mut self, choice: Choice) -> Applied {

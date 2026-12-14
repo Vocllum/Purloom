@@ -197,9 +197,18 @@ fn place(
 }
 
 pub(crate) fn place_recording(staged: &Staged, media: &Path, project: &Project) -> Result<String> {
+    place_new_recording(staged, media, project, "Recording.wav")
+}
+
+pub(crate) fn place_new_recording(
+    staged: &Staged,
+    media: &Path,
+    project: &Project,
+    name: &str,
+) -> Result<String> {
     let names = Names::collect(media, project)?;
     for attempt in 1u64.. {
-        let candidate = numbered("Recording.wav", attempt);
+        let candidate = numbered(name, attempt);
         if names.asset(&candidate).is_none() && names.file(&candidate).is_none() {
             match link_or_copy_new(&staged.path, &media.join(&candidate)) {
                 Ok(()) => return Ok(format!("{MEDIA_DIR}/{candidate}")),
