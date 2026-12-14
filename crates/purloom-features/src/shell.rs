@@ -525,7 +525,7 @@ impl V2Workbench {
 
     pub fn toggle_actions_menu_zone(&mut self, zone: crate::actions_menu::ActionsMenuZone) {
         self.popover = ActivePopover::None;
-        self.command_bar_open = false;
+        self.close_command_bar();
         self.context_menu = None;
         self.vm.color_picker_open = false;
         if self.actions_menu_open && self.actions_menu_zone == zone {
@@ -538,7 +538,10 @@ impl V2Workbench {
 
     pub fn close_command_bar(&mut self) {
         self.command_bar_open = false;
-        if self.input.focus() == Some(ID_COMMAND_BAR_INPUT) {
+        if matches!(
+            self.input.focus(),
+            Some(ID_COMMAND_BAR_INPUT | ID_COMMAND_BAR_SEND)
+        ) {
             let mut dummy = Vec::new();
             self.input.set_focus(None, &mut dummy);
         }
@@ -612,6 +615,46 @@ impl V2Workbench {
         self.active_dialog = None;
         self.settings_state.close();
         self.vm.crash_recovery.open = false;
+    }
+
+    fn handle_modal_key(
+        &mut self,
+        key: Key,
+        mods: purloom_ui_core::Modifiers,
+        actions: &mut Vec<V2Action>,
+    ) {
+        if matches!(
+            self.active_dialog,
+            Some(ShellDialogSlot::Preferences { .. })
+        ) && self.settings_state.open
+        {
+            let (handled, captured) = crate::dialogs_settings::handle_settings_key(
+                &mut self.settings_state,
+                self.input.focus(),
+                key,
+                mods,
+            );
+            if let Some((action_id, cap_key, cap_mods)) = captured {
+                actions.push(V2Action::RebindShortcut {
+                    action_id,
+                    key: cap_key,
+                    mods: cap_mods,
+                });
+            }
+            if handled {
+                if !self.settings_state.open {
+                    self.active_dialog = None;
+                }
+                return;
+            }
+        }
+        match key {
+            Key::Escape => self.close_dialog(),
+            Key::Tab => {
+                self.input.handle(InputEvent::Key { key, mods }, &self.hits);
+            }
+            _ => {}
+        }
     }
 
     pub fn show_notice(&mut self, message: impl Into<String>, is_error: bool) {
@@ -1166,6 +1209,7 @@ impl V2Workbench {
         let mut actions = Vec::new();
         let mut ui_events = Vec::new();
         let mut pending_file_menu = false;
+        let mut command_bar_dismissed = false;
         if dialog_l.is_some() || self.vm.view_mode != ViewMode::Arrange {
             self.track_rename = None;
         }
@@ -1236,6 +1280,13 @@ impl V2Workbench {
                 continue;
             }
             if let InputEvent::Key { key, mods } = ev {
+                if dialog_l.is_some() {
+                    self.handle_modal_key(key, mods, &mut actions);
+                    continue;
+                }
+                if command_bar_dismissed {
+                    continue;
+                }
                 if key == Key::Tab {
                     if let Some(edit) = self.inline_edit.take() {
                         self.restore_layer_focus(&edit);
@@ -1244,41 +1295,18 @@ impl V2Workbench {
                 if self.handle_layer_effect_key(key, mods, &mut actions) {
                     continue;
                 }
+                if self.handle_command_bar_key(key, mods, &mut actions) {
+                    command_bar_dismissed = !self.command_bar_open;
+                    continue;
+                }
                 if self.is_selection_bar_more_open()
                     && matches!(key, Key::Enter | Key::Space)
                     && mods == Default::default()
                 {
                     continue;
                 }
-                if matches!(
-                    self.active_dialog,
-                    Some(ShellDialogSlot::Preferences { .. })
-                ) && self.settings_state.open
-                {
-                    let (handled, captured) = crate::dialogs_settings::handle_settings_key(
-                        &mut self.settings_state,
-                        self.input.focus(),
-                        key,
-                        mods,
-                    );
-                    if let Some((action_id, cap_key, cap_mods)) = captured {
-                        actions.push(V2Action::RebindShortcut {
-                            action_id,
-                            key: cap_key,
-                            mods: cap_mods,
-                        });
-                    }
-                    if handled {
-                        if !self.settings_state.open {
-                            self.active_dialog = None;
-                        }
-                        continue;
-                    }
-                }
                 if key == Key::Escape {
-                    if self.active_dialog.is_some() {
-                        self.close_dialog();
-                    } else if self.actions_menu_open {
+                    if self.actions_menu_open {
                         self.actions_menu_open = false;
                     } else if self.inline_edit.is_some()
                         || self.context_menu.is_some()

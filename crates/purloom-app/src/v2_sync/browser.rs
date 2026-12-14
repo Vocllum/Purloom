@@ -83,10 +83,10 @@ fn browser_icon_for_device(kind: &str, cat: CatalogCategory) -> u8 {
 
 pub(super) fn sync_browser_items(
     studio: &Studio,
-    vm: &mut StudioViewModel,
+    vm: &StudioViewModel,
     sync: &mut V2SyncState,
-    selected_browser_id: Option<u64>,
-) {
+    selected_key: Option<&str>,
+) -> Vec<BrowserItemVm> {
     sync.browser_map.clear();
     sync.browser_catalog_map.clear();
     sync.browser_clip_targets.clear();
@@ -136,7 +136,7 @@ pub(super) fn sync_browser_items(
                 name: entry.name,
                 subtitle: entry.subtitle,
                 icon_kind,
-                selected: selected_browser_id == Some(id),
+                selected: false,
                 category,
             };
             if !purloom_features::sidebar::browser_item_matches(&item, category, &query_lower) {
@@ -215,7 +215,7 @@ pub(super) fn sync_browser_items(
                     name: entry.name,
                     subtitle: entry.subtitle,
                     icon_kind,
-                    selected: selected_browser_id == Some(id),
+                    selected: false,
                     category: BrowserCategory::Presets,
                 });
             }
@@ -261,7 +261,7 @@ pub(super) fn sync_browser_items(
                     name: entry.name,
                     subtitle: compact_path_subtitle(path, project_folder),
                     icon_kind: 2,
-                    selected: selected_browser_id == Some(id),
+                    selected: false,
                     category: BrowserCategory::Samples,
                 });
             }
@@ -288,7 +288,7 @@ pub(super) fn sync_browser_items(
                     name: stem,
                     subtitle: asset.rel_path.clone(),
                     icon_kind: 2,
-                    selected: selected_browser_id == Some(id),
+                    selected: false,
                     category: BrowserCategory::Samples,
                 });
             }
@@ -316,7 +316,7 @@ pub(super) fn sync_browser_items(
                         name: "project.purloom".to_owned(),
                         subtitle: folder_name,
                         icon_kind: 2,
-                        selected: selected_browser_id == Some(id),
+                        selected: false,
                         category: BrowserCategory::Files,
                     });
                 }
@@ -356,7 +356,7 @@ pub(super) fn sync_browser_items(
                     name: entry.name,
                     subtitle,
                     icon_kind,
-                    selected: selected_browser_id == Some(id),
+                    selected: false,
                     category: BrowserCategory::Files,
                 });
             }
@@ -384,7 +384,7 @@ pub(super) fn sync_browser_items(
                     name: c.title.clone(),
                     subtitle: format!("{kind_lbl} · {track_name}"),
                     icon_kind: if c.kind == ClipKindVm::Midi { 0 } else { 2 },
-                    selected: selected_browser_id == Some(id),
+                    selected: false,
                     category: BrowserCategory::Clips,
                 });
             }
@@ -392,8 +392,11 @@ pub(super) fn sync_browser_items(
     }
 
     let mut grouped = group_browser_items_by_section(items);
-    if !grouped.is_empty() && !grouped.iter().any(|i| i.selected) {
-        grouped[0].selected = true;
+    let index = selected_key
+        .and_then(|key| grouped.iter().position(|item| item.entry_key == key))
+        .unwrap_or(0);
+    if let Some(item) = grouped.get_mut(index) {
+        item.selected = true;
     }
-    vm.browser_items = grouped;
+    grouped
 }

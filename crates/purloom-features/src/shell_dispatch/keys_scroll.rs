@@ -10,7 +10,9 @@ use crate::device_dock;
 use crate::inspector;
 use crate::mixer;
 use crate::peek;
-use crate::shell::{V2Workbench, ANIM_ARR_OVERSCROLL, ID_PEEK_XFADE_LEN};
+use crate::shell::{
+    V2Workbench, ANIM_ARR_OVERSCROLL, ID_COMMAND_BAR_INPUT, ID_COMMAND_BAR_SEND, ID_PEEK_XFADE_LEN,
+};
 use crate::sidebar::{self, SidebarHits};
 use crate::snapshot::{ControlPhase, V2Action, ViewMode};
 use crate::topbar;
@@ -43,6 +45,51 @@ impl V2Workbench {
         true
     }
 
+    pub(in crate::shell) fn handle_command_bar_key(
+        &mut self,
+        key: Key,
+        mods: Modifiers,
+        actions: &mut Vec<V2Action>,
+    ) -> bool {
+        if self.inline_edit.is_some() {
+            return false;
+        }
+        if ((key == Key::F1 && !mods.ctrl && !mods.alt && !mods.meta)
+            || ((mods.ctrl || mods.meta) && matches!(key, Key::Char('k' | 'K' | '\u{0b}'))))
+            && self.active_dialog.is_none()
+        {
+            if self.command_bar_open {
+                self.close_command_bar();
+            } else {
+                self.open_command_bar();
+            }
+            return true;
+        }
+        if !self.command_bar_open {
+            return false;
+        }
+        let send = self.input.focus() == Some(ID_COMMAND_BAR_SEND);
+        match key {
+            Key::Escape => self.close_command_bar(),
+            Key::Tab => {
+                let target = if send {
+                    ID_COMMAND_BAR_INPUT
+                } else {
+                    ID_COMMAND_BAR_SEND
+                };
+                self.input.set_focus(Some(target), &mut Vec::new());
+            }
+            Key::Enter | Key::Space if send && mods == Modifiers::default() => {
+                self.handle_key_event(Some(ID_COMMAND_BAR_INPUT), Key::Enter, mods, actions);
+            }
+            _ if !send || mods.ctrl || mods.meta => {
+                self.handle_key_event(Some(ID_COMMAND_BAR_INPUT), key, mods, actions);
+            }
+            _ => {}
+        }
+        true
+    }
+
     pub(super) fn handle_key_event(
         &mut self,
         focus: Option<WidgetId>,
@@ -57,17 +104,6 @@ impl V2Workbench {
             if handled {
                 return;
             }
-        }
-        if ((key == Key::F1 && !mods.ctrl && !mods.alt && !mods.meta)
-            || ((mods.ctrl || mods.meta) && matches!(key, Key::Char('k' | 'K' | '\u{0b}'))))
-            && self.active_dialog.is_none()
-        {
-            if self.command_bar_open {
-                self.close_command_bar();
-            } else {
-                self.open_command_bar();
-            }
-            return;
         }
         if Self::is_text_field(focus)
             && ((mods.ctrl || mods.meta || mods.alt)
@@ -142,7 +178,12 @@ impl V2Workbench {
                     actions.push(V2Action::SetBrowserQuery(self.vm.browser_query.clone()));
                 }
                 Key::Enter => {
-                    if let Some(item) = self.vm.browser_items.iter().find(|i| i.selected) {
+                    let matches = sidebar::filtered_browser_items(&self.vm);
+                    if let Some(item) = matches
+                        .iter()
+                        .find(|item| item.selected)
+                        .or_else(|| matches.first())
+                    {
                         actions.push(V2Action::TriggerBrowserItem(item.id));
                     }
                 }
@@ -151,7 +192,7 @@ impl V2Workbench {
             return;
         }
 
-        if ((self.command_bar_open && focus == Some(crate::shell::ID_COMMAND_BAR_INPUT))
+        if ((self.command_bar_open && focus == Some(ID_COMMAND_BAR_INPUT))
             || focus == Some(sidebar::ID_ASSISTANT_INPUT))
             && !mods.ctrl
             && !mods.alt

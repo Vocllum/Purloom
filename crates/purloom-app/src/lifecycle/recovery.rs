@@ -1098,6 +1098,13 @@ impl RecoverySession {
         }
     }
 
+    pub(crate) fn for_deferred_offer(project_dir: &Path) -> Self {
+        Self {
+            pinned: true,
+            ..Self::new(project_dir)
+        }
+    }
+
     pub fn project_dir(&self) -> &Path {
         &self.project_dir
     }

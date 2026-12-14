@@ -175,6 +175,13 @@ impl V2SyncState {
     }
 }
 
+fn selected_browser_key(vm: &StudioViewModel) -> Option<&str> {
+    vm.browser_items
+        .iter()
+        .find(|item| item.selected)
+        .map(|item| item.entry_key.as_str())
+}
+
 pub fn sync_from_studio(
     studio: &mut Studio,
     vm: &mut StudioViewModel,
@@ -211,7 +218,6 @@ pub fn sync_from_studio(
         .filter(|n| n.selected)
         .map(|n| n.id)
         .collect();
-    let selected_browser_id = vm.browser_items.iter().find(|i| i.selected).map(|i| i.id);
 
     if rev_changed || gen_changed || folder_changed {
         let title = cur_folder
@@ -259,7 +265,12 @@ pub fn sync_from_studio(
         sync.last_master_peak_range = None;
         peaks::sync_master_waveform_peaks(studio, &mut next, sync);
         peaks::sync_chords_and_pr_auto(studio, vm, &mut next, gen_changed);
-        browser::sync_browser_items(studio, &mut next, sync, selected_browser_id);
+        let selected_key = if gen_changed {
+            None
+        } else {
+            selected_browser_key(vm)
+        };
+        next.browser_items = browser::sync_browser_items(studio, &next, sync, selected_key);
 
         next.dock_scroll_x =
             if !gen_changed && next.selected_track_id == sync.last_selected_track_id {
@@ -304,7 +315,8 @@ pub fn sync_from_studio(
         if vm.browser_query != sync.last_browser_query
             || vm.browser_category != sync.last_browser_category
         {
-            browser::sync_browser_items(studio, vm, sync, selected_browser_id);
+            vm.browser_items =
+                browser::sync_browser_items(studio, vm, sync, selected_browser_key(vm));
             sync.last_browser_query = vm.browser_query.clone();
             sync.last_browser_category = vm.browser_category;
         }
@@ -859,5 +871,127 @@ mod tests {
         assert!(files
             .iter()
             .any(|n| n == "lead_take.wav" || n == "project.purloom"));
+    }
+
+    #[test]
+    fn browser_rail_search_keeps_the_selected_device_not_its_row_number() {
+        let dir = TestDir::new("browser-selection");
+        let mut studio = Studio::from_project(
+            Project::new(),
+            BTreeMap::new(),
+            dir.0.clone(),
+            Services::headless(),
+        );
+        let mut vm = StudioViewModel::empty(None);
+        vm.browser_category = BrowserCategory::Devices;
+        let mut sync = V2SyncState::default();
+        sync_from_studio(&mut studio, &mut vm, &mut sync, 0.0);
+
+        let effect = vm
+            .browser_items
+            .iter()
+            .filter(|item| item.category == BrowserCategory::Effects)
+            .nth(1)
+            .unwrap()
+            .clone();
+        let target = sync.browser_catalog_target(effect.id).unwrap().clone();
+        for item in &mut vm.browser_items {
+            item.selected = item.id == effect.id;
+        }
+
+        for (query, filtered) in [("effects", true), ("", false)] {
+            vm.browser_query = query.to_owned();
+            sync_from_studio(&mut studio, &mut vm, &mut sync, 0.1);
+            let mut selected = vm.browser_items.iter().filter(|item| item.selected);
+            let active = selected.next().unwrap();
+            assert!(selected.next().is_none());
+            assert_eq!(active.entry_key, effect.entry_key);
+            assert_eq!(active.id != effect.id, filtered);
+            assert_eq!(sync.browser_catalog_target(active.id), Some(&target));
+        }
+
+        vm.browser_query = "instruments".to_owned();
+        sync_from_studio(&mut studio, &mut vm, &mut sync, 0.2);
+        assert!(vm.browser_items[0].selected);
+        assert_eq!(vm.browser_items[0].category, BrowserCategory::Instruments);
+        assert!(!vm.browser_items[1..].iter().any(|item| item.selected));
+    }
+
+    #[test]
+    fn browser_rail_same_frame_app_inserts_only_the_searched_device() {
+        use crate::v2_app::V2HeadlessApp;
+        use purloom_features::{sidebar::ID_SEARCH, V2Action};
+        use purloom_ui_core::{InputEvent, Key, Modifiers, PointerButton};
+
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        app.dispatch_actions(&[V2Action::SetBrowserCategory(BrowserCategory::Devices)]);
+        app.tick(1280, 720, 1.0, 0.016, &[], 0.0);
+        let id = app
+            .vm()
+            .browser_items
+            .iter()
+            .find(|item| item.entry_key == "fx:purloom.chorus:1")
+            .unwrap()
+            .id;
+        assert!(matches!(
+            app.controller().sync.browser_catalog_target(id),
+            Some(CatalogEntryId::FactoryDevice { kind, .. }) if kind == "purloom.chorus"
+        ));
+        let pos = app
+            .workbench()
+            .hit_stack()
+            .get(ID_SEARCH)
+            .unwrap()
+            .rect
+            .center();
+        let click = [
+            InputEvent::PointerDown {
+                pos,
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+                time: 0.1,
+            },
+            InputEvent::PointerUp {
+                pos,
+                button: PointerButton::Primary,
+                time: 0.12,
+            },
+        ];
+        app.tick(1280, 720, 1.0, 0.016, &click, 0.12);
+        assert_eq!(app.workbench().focused_widget(), Some(ID_SEARCH));
+        let burst = |query: &str| {
+            query
+                .chars()
+                .map(Key::Char)
+                .chain([Key::Enter])
+                .map(|key| InputEvent::Key {
+                    key,
+                    mods: Modifiers::default(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = app.vm().devices.len();
+        let step = app.tick(1280, 720, 1.0, 0.016, &burst("Chorus"), 0.2);
+        assert!(step
+            .frame
+            .actions
+            .contains(&V2Action::TriggerBrowserItem(id)));
+        assert_eq!(app.vm().devices.len(), before + 1);
+        let added = app
+            .studio()
+            .project()
+            .device(purloom_core::DeviceId(app.vm().selected_device_id))
+            .unwrap();
+        let origin = added.inner.as_deref().unwrap().origin.as_ref().unwrap();
+        assert_eq!(origin.kind.as_str(), "purloom.chorus");
+        let revision = app.studio().revision();
+        let step = app.tick(1280, 720, 1.0, 0.016, &burst("!"), 0.3);
+        assert!(app.vm().browser_items.is_empty());
+        assert!(!step
+            .frame
+            .actions
+            .iter()
+            .any(|a| matches!(a, V2Action::TriggerBrowserItem(_))));
+        assert_eq!(app.studio().revision(), revision);
     }
 }

@@ -396,8 +396,9 @@ impl Studio {
         if !self.is_open() {
             return Tick::ZERO;
         }
+        // A final audio callback can still report playing after Stop or Home.
         self.audio()
-            .filter(|status| status.playing)
+            .filter(|status| self.play_requested() && status.playing)
             .map_or_else(|| self.editor.play_start(), |status| status.position)
     }
 

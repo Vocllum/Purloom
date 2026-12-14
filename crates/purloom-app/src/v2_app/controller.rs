@@ -253,6 +253,9 @@ impl V2Controller {
         {
             return None;
         }
+        if let Some(offered) = &self.offered_recovery {
+            self.studio.resume_autosave_after_offer(offered);
+        }
         let interval_s = f64::from(
             profile
                 .autosave_interval_secs
@@ -1358,31 +1361,30 @@ mod tests {
         assert_eq!(age_label(1_000, 9_000), "刚刚");
     }
 
-    #[test]
-    fn a_late_playing_status_after_stop_cannot_restart_automation() {
+    fn app_with_lagging_playback() -> (
+        V2HeadlessApp,
+        std::rc::Rc<std::cell::RefCell<crate::playback::PlaybackStatus>>,
+    ) {
         use crate::playback::{PlaybackPort, PlaybackStatus};
-        use crate::studio::AutoWriteMode;
         use purloom_core::{ChangeSet, LoopRange, Project, Tick};
-        use std::{cell::Cell, rc::Rc};
+        use std::{cell::RefCell, rc::Rc};
 
-        struct LaggingPort(PlaybackStatus, Rc<Cell<bool>>);
+        struct LaggingPort(Rc<RefCell<PlaybackStatus>>);
         impl PlaybackPort for LaggingPort {
             fn play_from(&mut self, tick: Tick) {
-                self.0.position = tick;
-                self.1.set(true);
+                let mut status = self.0.borrow_mut();
+                status.position = tick;
+                status.playing = true;
             }
             fn stop(&mut self) -> Tick {
-                self.0.position
+                self.0.borrow().position
             }
-            fn seek(&mut self, tick: Tick) {
-                self.0.position = tick;
-            }
+            fn seek(&mut self, _: Tick) {}
             fn set_loop(&mut self, _: Option<LoopRange>) {}
             fn project_changed(&mut self, _: &Project, _: &ChangeSet) {}
             fn poll(&mut self) {}
             fn status(&mut self) -> PlaybackStatus {
-                self.0.playing = self.1.get();
-                self.0.clone()
+                self.0.borrow().clone()
             }
             fn take_peaks(&mut self) -> [f32; 2] {
                 [0.; 2]
@@ -1391,11 +1393,85 @@ mod tests {
         let mut app =
             V2HeadlessApp::new_starter(Services::null(std::sync::Arc::new(|| {}))).unwrap();
         app.poll_and_sync(0.);
-        let status = app.studio().audio().unwrap().clone();
-        let reported = Rc::new(Cell::new(false));
+        let reported = Rc::new(RefCell::new(app.studio().audio().unwrap().clone()));
         app.studio_mut()
-            .attach_playback(Box::new(LaggingPort(status, reported.clone())));
+            .attach_playback(Box::new(LaggingPort(reported.clone())));
         app.poll_and_sync(0.1);
+        (app, reported)
+    }
+
+    #[test]
+    fn a_stopped_playhead_obeys_the_new_marker_before_the_next_audio_callback() {
+        use purloom_core::Tick;
+        let (mut app, reported) = app_with_lagging_playback();
+        app.dispatch_actions(&[V2Action::TogglePlay]);
+        reported.borrow_mut().position = Tick(960);
+        app.poll_and_sync(0.2);
+        assert!(app.vm().playing);
+        assert_eq!(app.vm().playhead_tick, 960.);
+        app.dispatch_actions(&[V2Action::Stop, V2Action::SetPlayheadTick(1920.)]);
+        app.poll_and_sync(0.3);
+        assert!(app.studio().audio().unwrap().playing);
+        assert!(!app.vm().playing);
+        assert_eq!(app.studio().editor().play_start(), Tick(1920));
+        assert_eq!(app.studio().playhead_tick(), Tick(1920));
+        assert_eq!(app.vm().playhead_tick, 1920.);
+        app.dispatch_actions(&[V2Action::Stop]);
+        assert_eq!(app.vm().playhead_tick, 0.);
+        app.dispatch_actions(&[V2Action::TogglePlay]);
+        assert_eq!(reported.borrow().position, Tick::ZERO);
+    }
+
+    #[test]
+    fn split_during_playback_uses_the_visible_playhead_and_respects_an_explicit_cut() {
+        use purloom_core::Tick;
+        let (mut app, reported) = app_with_lagging_playback();
+        let before = app.studio().project().note_clips().clone();
+        let clip = before.values().next().unwrap();
+        let anchor = clip.start.0 + clip.length.0 / 4;
+        let live = clip.start.0 + clip.length.0 / 2;
+        let cut = clip.start.0 + clip.length.0 * 3 / 4;
+        app.dispatch_actions(&[
+            V2Action::SelectClip(clip.id.0),
+            V2Action::SetPlayheadTick(anchor as f64),
+            V2Action::TogglePlay,
+        ]);
+        reported.borrow_mut().position = Tick(live);
+        app.poll_and_sync(0.2);
+        assert!(app.vm().playing);
+        assert_eq!(app.vm().playhead_tick, live as f64);
+        assert_eq!(app.studio().editor().play_start(), Tick(anchor));
+
+        for (action, expected) in [
+            (vec![V2Action::SplitSelectedClip], live),
+            (vec![V2Action::SplitSelectedAt(cut)], cut),
+            (
+                vec![
+                    V2Action::SetPlayheadTick(cut as f64),
+                    V2Action::SplitSelectedClip,
+                ],
+                cut,
+            ),
+        ] {
+            app.dispatch_actions(&[V2Action::SelectClip(clip.id.0)]);
+            app.dispatch_actions(&action);
+            let clips = app.studio().project().note_clips();
+            assert_eq!(clips.len(), before.len() + 1);
+            let right = clips
+                .values()
+                .find(|c| !before.contains_key(&c.id))
+                .unwrap();
+            assert_eq!(right.start, Tick(expected));
+            assert!(app.vm().playing);
+            app.dispatch_actions(&[V2Action::Undo]);
+            assert_eq!(app.studio().project().note_clips(), &before);
+        }
+    }
+
+    #[test]
+    fn a_late_playing_status_after_stop_cannot_restart_automation() {
+        use crate::studio::AutoWriteMode;
+        let (mut app, reported) = app_with_lagging_playback();
         app.controller_mut()
             .set_auto_write_mode(AutoWriteMode::Write);
         let before = app.studio().project().lanes().clone();
@@ -1404,7 +1480,7 @@ mod tests {
         assert!(app.studio().audio().unwrap().playing);
         assert!(!app.vm().playing);
         assert_ne!(app.studio().project().lanes(), &before);
-        reported.set(false);
+        reported.borrow_mut().playing = false;
         app.dispatch_actions(&[V2Action::Undo]);
         app.poll_and_sync(0.3);
         assert!(!app.studio().audio().unwrap().playing);

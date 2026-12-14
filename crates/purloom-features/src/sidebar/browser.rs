@@ -12,8 +12,6 @@ use super::{
     ID_ITEM_AUDITION_BASE, ID_ITEM_BASE, ID_SUBCAT_ALL, ID_SUBCAT_EFFECTS, ID_SUBCAT_INSTRUMENTS,
 };
 
-const CUE_FOOTER_H: f32 = 54.0;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BadgeTone {
     Run,
@@ -135,24 +133,7 @@ pub(super) fn paint_browser(
         }
     }
 
-    let vp = layout.list_viewport;
-    let show_cue_footer = vp.height >= 120.0 && rect.width >= 160.0;
-    let footer_r = if show_cue_footer {
-        Rect::new(
-            vp.x,
-            (rect.bottom() - CUE_FOOTER_H - 8.0).max(vp.y + 48.0),
-            vp.width,
-            CUE_FOOTER_H,
-        )
-    } else {
-        Rect::ZERO
-    };
-    let items_vp = if show_cue_footer {
-        Rect::new(vp.x, vp.y, vp.width, (footer_r.y - 6.0 - vp.y).max(24.0))
-    } else {
-        vp
-    };
-
+    let items_vp = layout.list_viewport;
     ctx.cmds.push(Command::PushClip(items_vp));
 
     let items = filtered_browser_items(vm);
@@ -183,7 +164,7 @@ pub(super) fn paint_browser(
             ctx.cmds,
         );
         ctx.cmds.push(Command::PopClip);
-        if show_cue_footer {
+        if let Some(footer_r) = layout.cue_footer {
             paint_cue_footer(ctx, footer_r, vm, &items, input);
         }
         return;
@@ -410,7 +391,7 @@ pub(super) fn paint_browser(
 
     ctx.cmds.push(Command::PopClip);
 
-    if show_cue_footer {
+    if let Some(footer_r) = layout.cue_footer {
         paint_cue_footer(ctx, footer_r, vm, &items, input);
     }
 }

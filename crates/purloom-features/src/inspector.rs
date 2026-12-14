@@ -93,6 +93,14 @@ fn resolve_summary(vm: &StudioViewModel) -> MultiSelectSummaryVm {
     }
 }
 
+fn inspector_clip(vm: &StudioViewModel) -> Option<&crate::snapshot::ClipVm> {
+    if vm.view_mode == ViewMode::Comp {
+        vm.comp_reference_clip()
+    } else {
+        vm.selected_clip()
+    }
+}
+
 fn active_hist_context(
     vm: &StudioViewModel,
     ws: &Workspace,
@@ -209,11 +217,13 @@ pub(crate) fn layout_inspector_for(
         && vm
             .selected_track()
             .is_some_and(|t| t.kind == TrackKindVm::AudioOrInstrument);
+    let show_quantize = vm.view_mode != ViewMode::Comp;
+    let clip_height = 18.0 + 36.0 * 2.0 + if show_quantize { 46.0 } else { 10.0 };
     let upper_content =
         64.0 + if ws.left_tab == LeftTab::Track {
             66.0
         } else {
-            136.0
+            clip_height
                 + if vm.view_mode == ViewMode::Edit {
                     100.0
                 } else {
@@ -257,16 +267,18 @@ pub(crate) fn layout_inspector_for(
             }
         }
         // Clip section
-        if vm.view_mode != ViewMode::Comp || vm.comp_reference_clip().is_some() {
+        if inspector_clip(vm).is_some() {
             let row2_y = y + 18.0 + 36.0 + 14.0;
             clip_loop = Rect::new(rect.x + pad, row2_y, cw3, 20.0);
             clip_gain = Rect::new(rect.x + pad + (cw3 + gap3), row2_y, cw3, 20.0);
             clip_transpose = Rect::new(rect.x + pad + (cw3 + gap3) * 2.0, row2_y, cw3, 20.0);
         }
-        let q_y = y + 18.0 + 36.0 * 2.0 + 14.0;
-        quantize_chip = Rect::new(rect.x + pad, q_y, half, 22.0);
-        groove_field = Rect::new(rect.x + pad + half + 6.0, q_y, half, 22.0);
-        y += 18.0 + 36.0 * 2.0 + 46.0;
+        if show_quantize {
+            let q_y = y + 18.0 + 36.0 * 2.0 + 14.0;
+            quantize_chip = Rect::new(rect.x + pad, q_y, half, 22.0);
+            groove_field = Rect::new(rect.x + pad + half + 6.0, q_y, half, 22.0);
+        }
+        y += clip_height;
     } else {
         // Track tab header metrics row
         y += 18.0 + 36.0 + 12.0;
@@ -847,11 +859,7 @@ pub fn paint_inspector(
         }
 
         // Clip parameter grid (`片段` / `音频片段`)
-        let inspected_clip = if vm.view_mode == ViewMode::Comp {
-            vm.comp_reference_clip()
-        } else {
-            vm.selected_clip()
-        };
+        let inspected_clip = inspector_clip(vm);
         let clip_count = summary.clips.count;
         let clip_hdr = if clip_count > 1 && summary.clips.kind_mixed {
             "片段 · 混合"
@@ -963,57 +971,37 @@ pub fn paint_inspector(
         );
         y += 36.0;
 
-        // Quantize & Swing (or Elastic & Pitch in Comp)
-        let half = (inner_w - 6.0) * 0.5;
-        let (l1, v1, l2, v2, v2_mix): (&str, String, &str, String, bool) =
-            if vm.view_mode == ViewMode::Comp {
-                let elastic = if inspected_clip.is_some() {
-                    "单声道伸缩".to_owned()
-                } else {
-                    "—".to_owned()
-                };
-                let pitch_ct = inspected_clip.map_or(0, |c| c.transpose * 100);
-                ("伸缩", elastic, "音高", format!("{pitch_ct} ct"), trans_mix)
-            } else {
-                (
-                    "量化",
-                    vm.snap_label.clone(),
-                    "摇摆",
-                    format!("{}%", vm.groove_pct),
-                    false,
-                )
-            };
-        ctx.text.draw_label(
-            l1,
-            &type_scale::CAPTION_10,
-            Rect::new(rect.x + pad, y, half, 13.0),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
-        draw_select_chip(
-            ctx,
-            Rect::new(rect.x + pad, y + 14.0, half, 22.0),
-            &v1,
-            WidgetState::from_input(ID_INSP_QUANTIZE, input),
-        );
-        ctx.text.draw_label(
-            l2,
-            &type_scale::CAPTION_10,
-            Rect::new(rect.x + pad + half + 6.0, y, half, 13.0),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
-        draw_mixed_scrub_field(
-            ctx,
-            Rect::new(rect.x + pad + half + 6.0, y + 14.0, half, 22.0),
-            &v2,
-            v2_mix,
-            TextAlign::Start,
-            WidgetState::from_input(ID_INSP_GROOVE, input),
-        );
-        y += 46.0;
+        if !layout.quantize_chip.is_empty() {
+            for (label, field) in [
+                ("量化", layout.quantize_chip),
+                ("摇摆", layout.groove_field),
+            ] {
+                ctx.text.draw_label(
+                    label,
+                    &type_scale::CAPTION_10,
+                    Rect::new(field.x, y, field.width, 13.0),
+                    TextAlign::Start,
+                    pal.muted,
+                    ctx.cmds,
+                );
+            }
+            draw_select_chip(
+                ctx,
+                layout.quantize_chip,
+                &vm.snap_label,
+                WidgetState::from_input(ID_INSP_QUANTIZE, input),
+            );
+            draw_mixed_scrub_field(
+                ctx,
+                layout.groove_field,
+                &format!("{}%", vm.groove_pct),
+                false,
+                TextAlign::Start,
+                WidgetState::from_input(ID_INSP_GROOVE, input),
+            );
+            y += 36.0;
+        }
+        y += 10.0;
     } else {
         // LeftTab::Track — Track overview controls
         let multi_track = summary.tracks.count > 1;
@@ -1532,6 +1520,103 @@ mod tests {
         let (m_in, a_in) = split_hybrid_input_labels(&vm.tracks[0].input_label);
         assert_eq!(m_in, "MIDI 2");
         assert_eq!(a_in, "立体声输入 3–4");
+    }
+
+    #[test]
+    fn inspector_empty_selection_does_not_edit_first_clip() {
+        let mut wb = crate::V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+        wb.workspace.left_open = true;
+        wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+        let gain = wb.hits.get(ID_INSP_CLIP_GAIN).unwrap().rect.center();
+        let original = wb.vm.clips[0].gain_db;
+        wb.vm.selected_clip_id = 0;
+        wb.vm.selected_clip_ids.clear();
+        let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[wheel_at(gain)]);
+        assert_eq!(wb.vm.clips[0].gain_db, original);
+        assert!(!out
+            .actions
+            .iter()
+            .any(|a| matches!(a, crate::V2Action::SetClipProperties { .. })));
+        for id in [ID_INSP_CLIP_LOOP, ID_INSP_CLIP_GAIN, ID_INSP_CLIP_TRANSPOSE] {
+            assert!(wb.hits.get(id).is_none(), "{id:?}");
+        }
+        assert!(wb.hits.get(ID_INSP_QUANTIZE).is_some());
+        assert!(wb.hits.get(ID_INSP_GROOVE).is_some());
+    }
+
+    fn wheel_at(pos: purloom_gfx::Point) -> purloom_ui_core::InputEvent {
+        purloom_ui_core::InputEvent::Wheel {
+            pos,
+            delta: purloom_gfx::Point::new(0.0, 1.0),
+            mods: purloom_ui_core::Modifiers::default(),
+        }
+    }
+
+    #[test]
+    fn inspector_comp_never_changes_global_groove_or_opens_quantize() {
+        let mut vm = crate::snapshot::test_fixture_vm();
+        let audio = vm
+            .clips
+            .iter()
+            .find(|c| c.kind == ClipKindVm::Audio)
+            .unwrap();
+        vm.selected_track_id = audio.track_id;
+        vm.selected_clip_id = audio.id;
+        let mut wb = crate::V2Workbench::bundled_for_tests(vm);
+        wb.workspace.left_open = true;
+        wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+        let pos = wb.hits.get(ID_INSP_GROOVE).unwrap().rect.center();
+        let original = wb.vm.groove_pct;
+        wb.set_view_mode(ViewMode::Comp);
+        wb.workspace.left_open = true;
+        let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[wheel_at(pos)]);
+        assert_eq!(wb.vm.groove_pct, original);
+        assert!(!out
+            .actions
+            .iter()
+            .any(|a| matches!(a, crate::V2Action::SetGroovePct { .. })));
+        for has_clip in [true, false] {
+            if !has_clip {
+                wb.vm.clips.clear();
+                wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+            }
+            assert!(wb.hits.get(ID_INSP_GROOVE).is_none());
+            assert!(wb.hits.get(ID_INSP_QUANTIZE).is_none());
+            assert_eq!(wb.hits.get(ID_INSP_CLIP_TRANSPOSE).is_some(), has_clip);
+        }
+    }
+
+    #[test]
+    fn inspector_selected_audio_midi_and_comp_target_the_displayed_clip() {
+        for (mode, kind) in [
+            (ViewMode::Arrange, ClipKindVm::Audio),
+            (ViewMode::Arrange, ClipKindVm::Midi),
+            (ViewMode::Comp, ClipKindVm::Audio),
+        ] {
+            let mut vm = crate::snapshot::test_fixture_vm();
+            let clip = vm.clips.iter().rev().find(|c| c.kind == kind).unwrap();
+            let id = clip.id;
+            vm.selected_track_id = clip.track_id;
+            vm.selected_track_ids = vec![vm.selected_track_id];
+            vm.selected_clip_id = id;
+            vm.selected_clip_ids = vec![id];
+            let mut wb = crate::V2Workbench::bundled_for_tests(vm);
+            wb.set_view_mode(mode);
+            wb.workspace.left_open = true;
+            wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+            assert!(wb.hits.get(ID_INSP_CLIP_LOOP).is_some());
+            assert!(wb.hits.get(ID_INSP_CLIP_TRANSPOSE).is_some());
+            let pos = wb.hits.get(ID_INSP_CLIP_GAIN).unwrap().rect.center();
+            let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[wheel_at(pos)]);
+            assert!(
+                out.actions.iter().any(|a| matches!(
+                    a,
+                    crate::V2Action::SetClipProperties { clip_id, gain_db: Some(_), .. }
+                        if *clip_id == id
+                )),
+                "{mode:?} {kind:?}"
+            );
+        }
     }
 
     #[test]

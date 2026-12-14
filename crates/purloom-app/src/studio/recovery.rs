@@ -310,6 +310,24 @@ impl Studio {
         state.pending_project_offer = false;
     }
 
+    pub(crate) fn resume_autosave_after_offer(&mut self, offered: &RecoverySnapshotInfo) {
+        let state = self.checkpoint_state();
+        if state.slot.is_some() || (state.session.is_some() && !state.pending_project_offer) {
+            return;
+        }
+        let Some(folder) = self.folder.as_deref() else {
+            return;
+        };
+        if self.is_dirty()
+            && project_dir_of_journal(&offered.journal_path).as_deref() == Some(folder)
+        {
+            self.checkpoint
+                .session
+                .get_or_insert_with(|| RecoverySession::for_deferred_offer(folder));
+            self.dismiss_project_checkpoint();
+        }
+    }
+
     pub(crate) fn dismiss_project_checkpoint(&mut self) {
         self.checkpoint_state().pending_project_offer = false;
     }

@@ -47,6 +47,7 @@ pub const ID_PROJ_EXPORT_MIDI: WidgetId = WidgetId::named("sidebar.project.expor
 pub const ID_PROJ_EXPORT_DAWPROJECT: WidgetId =
     WidgetId::named("sidebar.project.export.dawproject");
 
+const CUE_FOOTER_H: f32 = 54.0;
 const ROW_H: f32 = 36.0;
 const ROW_STEP: f32 = 38.0;
 const SECTION_H: f32 = 22.0;
@@ -62,6 +63,7 @@ pub struct SidebarHits {
     pub cat_rects: [Rect; 5],
     pub subcat_rects: Option<[Rect; 3]>,
     pub list_viewport: Rect,
+    cue_footer: Option<Rect>,
     pub list_content_h: f32,
     pub max_scroll_y: f32,
     pub section_headers: Vec<(String, usize, Rect)>,
@@ -255,11 +257,20 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
     } else {
         cat_y + 29.0
     };
+    let available_h = (rect.bottom() - list_top - 8.0).max(0.0);
+    let cue_footer = (available_h >= 120.0 && rect.width >= 160.0).then(|| {
+        Rect::new(
+            rect.x + pad,
+            rect.bottom() - 8.0 - CUE_FOOTER_H,
+            inner_w,
+            CUE_FOOTER_H,
+        )
+    });
     let list_viewport = Rect::new(
         rect.x + pad,
         list_top,
         inner_w,
-        (rect.bottom() - list_top - 8.0).max(40.0),
+        cue_footer.map_or(available_h, |footer| footer.y - list_top - 6.0),
     );
 
     // Measure unclipped Browser content height first so scroll_y clamps accurately.
@@ -390,6 +401,7 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
         cat_rects,
         subcat_rects,
         list_viewport,
+        cue_footer,
         list_content_h: content_h,
         max_scroll_y,
         section_headers,
@@ -608,4 +620,135 @@ pub fn paint_sidebar(
     }
 
     ctx.cmds.push(Command::PopClip);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{V2Action, V2Workbench};
+    use purloom_gfx::Point;
+    use purloom_ui_core::{InputEvent, Key, Modifiers, PointerButton};
+
+    fn sample_browser() -> StudioViewModel {
+        let mut vm = StudioViewModel::empty(None);
+        vm.browser_category = BrowserCategory::Samples;
+        vm.browser_items = (1..=12)
+            .map(|id| BrowserItemVm {
+                id,
+                category: BrowserCategory::Samples,
+                ..Default::default()
+            })
+            .collect();
+        vm
+    }
+
+    #[test]
+    fn browser_rail_last_sample_and_audition_fit_above_cue() {
+        let rect = Rect::new(50.0, 20.0, 240.0, 350.0);
+        let mut vm = sample_browser();
+        vm.browser_scroll_y = f32::MAX;
+        let layout = layout_sidebar(rect, &vm);
+        let (id, row) = *layout.item_rects.last().unwrap();
+        let (audition_id, button) = *layout.audition_rects.last().unwrap();
+        assert_eq!(id, 12);
+        assert_eq!(id, audition_id);
+        assert!(row.bottom() <= rect.bottom() - 8.0 - 54.0 - 6.0);
+        assert!(row.y >= layout.list_viewport.y);
+        let mut hits = HitStack::new();
+        register_sidebar_hits(&layout, &Workspace::default(), &mut hits);
+        assert_eq!(
+            hits.hit(row.center(), Sense::CLICK).map(|hit| hit.id),
+            Some(ID_ITEM_BASE.child(id))
+        );
+        assert_eq!(
+            hits.hit(button.center(), Sense::CLICK).map(|hit| hit.id),
+            Some(ID_ITEM_AUDITION_BASE.child(id))
+        );
+    }
+
+    #[test]
+    fn browser_rail_cue_does_not_hit_obscured_samples() {
+        let rect = Rect::new(50.0, 20.0, 240.0, 350.0);
+        let layout = layout_sidebar(rect, &sample_browser());
+        let mut hits = HitStack::new();
+        register_sidebar_hits(&layout, &Workspace::default(), &mut hits);
+        let cue_center = Point::new(rect.center().x, rect.bottom() - 8.0 - 27.0);
+        for sense in [Sense::CLICK, Sense::DRAG, Sense::SCROLL] {
+            assert!(hits.hit(cue_center, sense).is_none());
+        }
+    }
+
+    #[test]
+    fn browser_rail_compact_mode_uses_full_height_without_cue() {
+        let vm = sample_browser();
+        for (width, height) in [(159.0, 350.0), (240.0, 230.0)] {
+            let rect = Rect::new(50.0, 20.0, width, height);
+            let layout = layout_sidebar(rect, &vm);
+            assert_eq!(layout.list_viewport.bottom(), rect.bottom() - 8.0);
+        }
+    }
+
+    fn search_and_enter(query: char) -> Vec<V2Action> {
+        let mut vm = StudioViewModel::empty(None);
+        vm.browser_category = BrowserCategory::Devices;
+        vm.browser_items = [(37, "混响"), (214, "峰值均衡"), (509, "压缩")]
+            .into_iter()
+            .map(|(id, name)| BrowserItemVm {
+                id,
+                name: name.to_owned(),
+                selected: id == 509,
+                category: BrowserCategory::Effects,
+                ..Default::default()
+            })
+            .collect();
+        let mut wb = V2Workbench::bundled_for_tests(vm);
+        wb.frame(1280, 720, 1.0, 0.016, &[]);
+        let pos = wb.hits.get(ID_SEARCH).unwrap().rect.center();
+        let click = [
+            InputEvent::PointerDown {
+                pos,
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+                time: 0.1,
+            },
+            InputEvent::PointerUp {
+                pos,
+                button: PointerButton::Primary,
+                time: 0.12,
+            },
+        ];
+        wb.frame(1280, 720, 1.0, 0.016, &click);
+        assert_eq!(wb.input.focus(), Some(ID_SEARCH));
+        let events = [Key::Char(query), Key::Enter].map(|key| InputEvent::Key {
+            key,
+            mods: Modifiers::default(),
+        });
+        wb.frame(1280, 720, 1.0, 0.016, &events).actions
+    }
+
+    #[test]
+    fn browser_rail_same_frame_enter_uses_a_matching_catalog_id() {
+        assert_eq!(
+            search_and_enter('峰'),
+            vec![
+                V2Action::SetBrowserQuery("峰".to_owned()),
+                V2Action::TriggerBrowserItem(214),
+            ]
+        );
+        assert_eq!(
+            search_and_enter('效'),
+            vec![
+                V2Action::SetBrowserQuery("效".to_owned()),
+                V2Action::TriggerBrowserItem(509),
+            ]
+        );
+    }
+
+    #[test]
+    fn browser_rail_same_frame_enter_on_no_results_does_not_insert() {
+        assert_eq!(
+            search_and_enter('空'),
+            vec![V2Action::SetBrowserQuery("空".to_owned())]
+        );
+    }
 }

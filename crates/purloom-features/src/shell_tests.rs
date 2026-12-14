@@ -2779,3 +2779,166 @@ fn browser_chinese_headings_support_search_by_localized_and_canonical_names() {
             .any(|item| item.name == "Poly Synth"));
     }
 }
+
+#[test]
+fn foreground_dialog_never_edits_the_song_through_a_keyboard_shortcut() {
+    for which in 0..3 {
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+        match which {
+            0 => wb.open_crash_recovery("草稿"),
+            1 => wb.open_plugin_scan("扫描中"),
+            _ => wb.open_preferences(0),
+        }
+        assert_ne!(wb.vm.selected_clip_id, 0);
+        wb.frame(1280, 720, 1.0, 0.016, &[]);
+        let before = wb.vm.view_mode;
+        for (key, ctrl) in [
+            (Key::Delete, false),
+            (Key::Space, false),
+            (Key::Char('z'), true),
+            (Key::Char('2'), false),
+            (Key::Char('s'), true),
+        ] {
+            let out = wb.frame(
+                1280,
+                720,
+                1.0,
+                0.016,
+                &key_ev(
+                    key,
+                    Modifiers {
+                        ctrl,
+                        ..Default::default()
+                    },
+                ),
+            );
+            assert!(
+                out.actions.is_empty(),
+                "dialog {which}, {key:?}: {:?}",
+                out.actions
+            );
+            assert_eq!(wb.vm.view_mode, before);
+            assert!(wb.active_dialog.is_some());
+        }
+        let dismissed = [Key::Escape, Key::Delete].map(|key| InputEvent::Key {
+            key,
+            mods: Modifiers::default(),
+        });
+        let out = wb.frame(1280, 720, 1., 0.016, &dismissed);
+        assert!(
+            out.actions.is_empty(),
+            "dismissal leaked: {:?}",
+            out.actions
+        );
+        assert!(wb.active_dialog.is_none());
+        let out = wb.frame(
+            1280,
+            720,
+            1.0,
+            0.016,
+            &key_ev(Key::Space, Modifiers::default()),
+        );
+        assert!(out.actions.contains(&V2Action::TogglePlay));
+    }
+}
+
+#[test]
+fn command_bar_focus_cycles_locally_and_send_never_edits_the_song() {
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    wb.vm.assistant_prompt = "和弦分析".to_owned();
+    wb.open_command_bar();
+    let frame = |wb: &mut V2Workbench, key, shift| {
+        wb.frame(
+            1280,
+            720,
+            1.,
+            0.016,
+            &key_ev(
+                key,
+                Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+            ),
+        )
+    };
+    frame(&mut wb, Key::Tab, false);
+    assert_eq!(wb.input.focus(), Some(super::ID_COMMAND_BAR_SEND));
+    let out = frame(&mut wb, Key::Delete, false);
+    assert!(
+        out.actions.is_empty(),
+        "Send stole Delete: {:?}",
+        out.actions
+    );
+    for key in [Key::Enter, Key::Space] {
+        let out = frame(&mut wb, key, false);
+        assert_eq!(
+            out.actions,
+            vec![V2Action::RunAssistantPrompt("和弦分析".to_owned())]
+        );
+    }
+    frame(&mut wb, Key::Tab, false);
+    assert_eq!(wb.input.focus(), Some(super::ID_COMMAND_BAR_INPUT));
+    frame(&mut wb, Key::Tab, true);
+    assert_eq!(wb.input.focus(), Some(super::ID_COMMAND_BAR_SEND));
+    assert!(frame(&mut wb, Key::Enter, true).actions.is_empty());
+    for shift in [false, true] {
+        let save = key_ev(
+            Key::Char('s'),
+            Modifiers {
+                ctrl: true,
+                shift,
+                ..Default::default()
+            },
+        );
+        let expected = if shift {
+            V2Action::SaveAs { folder: None }
+        } else {
+            V2Action::Save
+        };
+        assert_eq!(
+            wb.frame(1280, 720, 1., 0.016, &save).actions,
+            vec![expected]
+        );
+    }
+    let dismissed = [Key::Escape, Key::Delete].map(|key| InputEvent::Key {
+        key,
+        mods: Modifiers::default(),
+    });
+    let out = wb.frame(1280, 720, 1., 0.016, &dismissed);
+    assert!(
+        out.actions.is_empty(),
+        "dismissal leaked: {:?}",
+        out.actions
+    );
+    assert!(!wb.command_bar_open);
+    assert_eq!(wb.input.focus(), None);
+    let out = frame(&mut wb, Key::Space, false);
+    assert!(out.actions.contains(&V2Action::TogglePlay));
+}
+
+#[test]
+fn command_bar_captures_input_arriving_with_the_open_shortcut() {
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    wb.frame(1280, 720, 1., 0.016, &[]);
+    let before = wb.vm.view_mode;
+    let events = [
+        Key::F1,
+        Key::Char('2'),
+        Key::Delete,
+        Key::Char('调'),
+        Key::Enter,
+    ]
+    .map(|key| InputEvent::Key {
+        key,
+        mods: Modifiers::default(),
+    });
+    let out = wb.frame(1280, 720, 1., 0.016, &events);
+    assert!(wb.command_bar_open);
+    assert_eq!(
+        out.actions,
+        vec![V2Action::RunAssistantPrompt("调".to_owned())]
+    );
+    assert_eq!(wb.vm.view_mode, before);
+    assert_eq!(wb.vm.assistant_prompt, "调");
+}

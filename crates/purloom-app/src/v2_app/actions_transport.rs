@@ -187,6 +187,9 @@ impl V2Controller {
                     ArrangementAction::SetPlayStart { tick: t },
                     default_view_ctx(),
                 );
+                if applied.message.is_none() && self.studio.is_open() {
+                    self.workbench.vm.playhead_tick = self.studio.editor().play_start().0 as f64;
+                }
                 self.record_applied_message(applied.message);
             }
             V2Action::SetBpm { bpm, phase } => {

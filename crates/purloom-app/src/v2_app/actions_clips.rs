@@ -304,9 +304,13 @@ impl V2Controller {
             V2Action::SplitSelectedClip => {
                 self.finish_active_gesture();
                 self.select_effective_clips_in_studio();
-                let applied = self
-                    .studio
-                    .perform(AppAction::SplitAtPlayStart, default_view_ctx());
+                let applied = if self.studio.play_requested() && self.workbench.vm.playing {
+                    let at = Tick(self.workbench.vm.playhead_tick.round() as i64);
+                    self.studio.split_selected_at(at)
+                } else {
+                    self.studio
+                        .perform(AppAction::SplitAtPlayStart, default_view_ctx())
+                };
                 self.record_applied_message(applied.message);
             }
             V2Action::DropClips {

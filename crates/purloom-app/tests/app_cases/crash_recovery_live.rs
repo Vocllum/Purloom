@@ -2216,10 +2216,8 @@ fn recovery_late_offer_cannot_replace_edits_made_after_startup() {
     assert!(!has_track(ctrl.studio(), "New work"));
 }
 
-#[test]
-fn recovery_escape_then_edit_does_not_overwrite_the_pending_offer() {
-    let dir = TempDir::new("defer-offer");
-    let (mut app, folder) = open_crashed(&dir);
+fn defer_recovery_offer(app: &mut V2HeadlessApp) {
+    assert!(app.vm().crash_recovery.open);
     app.tick(
         1280,
         720,
@@ -2232,9 +2230,100 @@ fn recovery_escape_then_edit_does_not_overwrite_the_pending_offer() {
         1.0,
     );
     assert!(!app.vm().crash_recovery.open);
+}
+
+#[test]
+fn recovery_escape_then_edit_does_not_overwrite_the_pending_offer() {
+    let dir = TempDir::new("defer-offer");
+    let (mut app, folder) = open_crashed(&dir);
+    let offered = Studio::probe_recovery_points(&folder).pop().unwrap();
+    let manifest = fs::read(&offered.journal_path).unwrap();
+    defer_recovery_offer(&mut app);
     add_track(app.controller_mut(), "Fresh work");
     pump_for(app.controller_mut(), 120.0, SETTLE);
-    assert_eq!(checkpoint_revision(app.controller(), &folder), Some(7));
+    assert_eq!(fs::read(&offered.journal_path).unwrap(), manifest);
+    let original = Studio::recover_from_journal_at(&offered.journal_path).unwrap();
+    assert_eq!(original.info.revision, 7);
+    assert_eq!(original.info, offered);
+}
+
+#[test]
+fn recovery_escape_keeps_the_offer_and_checkpoints_new_edits_separately() {
+    let dir = TempDir::new("deferred-edit");
+    let (mut app, folder) = open_crashed(&dir);
+    app.controller_mut()
+        .set_settings_runtime(runtime(true, true));
+    let offered = Studio::probe_recovery_points(&folder).pop().unwrap();
+    let manifest = fs::read(&offered.journal_path).unwrap();
+    defer_recovery_offer(&mut app);
+    pump_for(app.controller_mut(), 120.0, SETTLE);
+    assert_eq!(Studio::probe_recovery_points(&folder), [offered.clone()]);
+
+    add_track(app.controller_mut(), "Fresh work");
+    assert!(
+        pump_until(app.controller_mut(), 240.0, |_| {
+            Studio::probe_recovery_points(&folder).len() == 2
+        }),
+        "deferring a recovery offer left subsequent edits unprotected"
+    );
+    let points = Studio::probe_recovery_points(&folder);
+    assert!(points.contains(&offered));
+    let fresh = points.iter().find(|p| **p != offered).unwrap();
+    assert_eq!(tracks_at(&fresh.journal_path), ["Fresh work"]);
+    assert_eq!(tracks_at(&offered.journal_path), ["Recovered Pad"]);
+
+    app.dispatch_actions(&[V2Action::Save]);
+    assert!(app_until(&mut app, |app| !app.studio().is_dirty()));
+    assert_eq!(fs::read(&offered.journal_path).unwrap(), manifest);
+    assert_eq!(Studio::probe_recovery_points(&folder), [offered]);
+}
+
+#[test]
+fn recovery_escape_preserves_a_manifest_that_became_unreadable() {
+    let dir = TempDir::new("deferred-damaged");
+    let (mut app, folder) = open_crashed(&dir);
+    let offered = Studio::probe_recovery_points(&folder).pop().unwrap();
+    let checkpoint = fs::read(&offered.checkpoint_path).unwrap();
+    let damaged = b"{";
+    fs::write(&offered.journal_path, damaged).unwrap();
+    defer_recovery_offer(&mut app);
+    add_track(app.controller_mut(), "After damage");
+    assert!(pump_until(app.controller_mut(), 120.0, |_| {
+        !Studio::probe_recovery_points(&folder).is_empty()
+    }));
+    assert_eq!(fs::read(&offered.journal_path).unwrap(), damaged);
+    assert_eq!(fs::read(&offered.checkpoint_path).unwrap(), checkpoint);
+    let fresh = Studio::probe_recovery_points(&folder).pop().unwrap();
+    assert_ne!(fresh.journal_path, offered.journal_path);
+    assert_eq!(tracks_at(&fresh.journal_path), ["After damage"]);
+}
+
+#[test]
+fn recovery_escape_keeps_the_original_snapshot_if_the_manifest_moves_after_save() {
+    let dir = TempDir::new("deferred-moved");
+    let (mut app, folder) = open_crashed(&dir);
+    let offered = Studio::probe_recovery_points(&folder).pop().unwrap();
+    defer_recovery_offer(&mut app);
+    add_track(app.controller_mut(), "Saved");
+    checkpoint_window(app.controller_mut(), &folder);
+    app.dispatch_actions(&[V2Action::Save]);
+    assert!(app_until(&mut app, |app| !app.studio().is_dirty()));
+
+    let moved = dir.0.join("held.json");
+    fs::rename(&offered.journal_path, &moved).unwrap();
+    add_track(app.controller_mut(), "After save");
+    assert!(pump_until(app.controller_mut(), 120.0, |_| {
+        !Studio::probe_recovery_points(&folder).is_empty()
+    }));
+    drop(app);
+    assert!(!offered.journal_path.exists());
+    fs::rename(moved, &offered.journal_path).unwrap();
+    let points = Studio::probe_recovery_points(&folder);
+    assert_eq!(points.len(), 2);
+    assert!(points.contains(&offered));
+    let fresh = points.iter().find(|p| **p != offered).unwrap();
+    assert_eq!(tracks_at(&fresh.journal_path), ["Saved", "After save"]);
+    assert_eq!(tracks_at(&offered.journal_path), ["Recovered Pad"]);
 }
 
 // Two windows can edit one project at the same time. Each window keeps its own
