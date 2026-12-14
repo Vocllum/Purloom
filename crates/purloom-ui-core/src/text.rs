@@ -7,7 +7,7 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use cosmic_text::fontdb;
 use cosmic_text::{
@@ -29,6 +29,9 @@ const SERIF_ITALIC: &[u8] = include_bytes!("../fonts/InstrumentSerif-Italic.ttf"
 pub const ELLIPSIS: &str = "…";
 const SHAPE_CACHE_LIMIT: usize = 4096;
 const RASTER_CACHE_LIMIT: usize = 8192;
+const LABEL_RUN_LIMIT: usize = 512;
+const LABEL_GLYPH_LIMIT: usize = 64;
+const LABEL_MASK_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TextAlign {
@@ -298,6 +301,16 @@ fn style_bits(style: &TypeStyle) -> [u32; 5] {
     ]
 }
 
+// shape_line interns the text, style, width and truncation. Keep the allocation identity
+// alive without retaining an evicted layout, and key the snapped origin by its exact bits.
+type LabelKey = (usize, u32, u32);
+type PlacedMask = (i32, i32, Arc<Mask>);
+
+struct LabelRun {
+    shape: Weak<ShapedText>,
+    masks: Vec<PlacedMask>,
+}
+
 struct OverlayGlyphs {
     alphabet: &'static str,
     style: [u32; 5],
@@ -311,6 +324,9 @@ pub struct TextEngine {
     swash: SwashCache,
     raster: LruCache<CacheKey, Option<RasterGlyph>>,
     overlay_glyphs: Option<OverlayGlyphs>,
+    labels: LruCache<LabelKey, LabelRun>,
+    #[cfg(debug_assertions)]
+    label_hits: (u64, u64),
     shaped: LruCache<ShapeKey, Arc<ShapedText>>,
     scratch_buffer: Buffer,
     scratch_trunc: String,
@@ -320,8 +336,10 @@ pub struct TextEngine {
 
 impl std::fmt::Debug for TextEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TextEngine")
-            .field("faces", &self.fonts.db().len())
+        let mut info = f.debug_struct("TextEngine");
+        #[cfg(debug_assertions)]
+        info.field("label_hits_and_lookups", &self.label_hits);
+        info.field("faces", &self.fonts.db().len())
             .field("raster_cache", &self.raster.len())
             .field("shape_cache", &self.shaped.len())
             .finish()
@@ -362,6 +380,9 @@ impl TextEngine {
             swash: SwashCache::new(),
             raster: LruCache::with_capacity(RASTER_CACHE_LIMIT),
             overlay_glyphs: None,
+            labels: LruCache::with_capacity(LABEL_RUN_LIMIT),
+            #[cfg(debug_assertions)]
+            label_hits: (0, 0),
             shaped: LruCache::with_capacity(SHAPE_CACHE_LIMIT),
             scratch_buffer: Buffer::new_empty(Metrics::new(12.0, 12.0)),
             scratch_trunc: String::with_capacity(64),
@@ -638,7 +659,50 @@ impl TextEngine {
         // Snap both horizontal and vertical origins to physical device pixels.
         let x = (x * scale).round() / scale;
         let y = (y * scale).round() / scale;
+        if !(2..=LABEL_GLYPH_LIMIT).contains(&shaped.glyphs.len()) {
+            self.draw(&shaped, Point::new(x, y), color, out);
+            return shaped;
+        }
+        let key = (Arc::as_ptr(&shaped) as usize, x.to_bits(), y.to_bits());
+        #[cfg(debug_assertions)]
+        {
+            self.label_hits.1 += 1;
+        }
+        if let Some(run) = self.labels.get(&key) {
+            debug_assert_eq!(run.shape.as_ptr(), Arc::as_ptr(&shaped));
+            #[cfg(debug_assertions)]
+            {
+                self.label_hits.0 += 1;
+            }
+            out.extend(run.masks.iter().map(|(x, y, mask)| Command::Mask {
+                x: *x,
+                y: *y,
+                mask: Arc::clone(mask),
+                color,
+            }));
+            return shaped;
+        }
+        let start = out.len();
         self.draw(&shaped, Point::new(x, y), color, out);
+        let mut remaining = LABEL_MASK_BYTES;
+        let mut masks = Vec::with_capacity(out.len() - start);
+        for cmd in &out[start..] {
+            let Command::Mask { x, y, mask, .. } = cmd else {
+                return shaped;
+            };
+            let Some(rest) = remaining.checked_sub(mask.coverage().len()) else {
+                return shaped;
+            };
+            remaining = rest;
+            masks.push((*x, *y, Arc::clone(mask)));
+        }
+        self.labels.insert(
+            key,
+            LabelRun {
+                shape: Arc::downgrade(&shaped),
+                masks,
+            },
+        );
         shaped
     }
 
@@ -710,6 +774,7 @@ impl TextEngine {
     pub fn clear_raster_cache(&mut self) {
         self.overlay_glyphs = None;
         self.raster.clear();
+        self.labels.clear();
     }
 }
 
