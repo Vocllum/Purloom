@@ -1359,6 +1359,118 @@ mod faults {
         let mut bridge = backend.instantiate(&desc, 48_000, 64).unwrap();
         assert_eq!(bridge.latency_frames(), latency + 64);
         check_instrument_edges(bridge.as_mut(), 64);
+        check_bridge_overload(bridge.as_mut());
+    }
+
+    #[test]
+    fn overload_reset_still_uses_the_subprocess_watchdog() {
+        let desc =
+            purloom_plugin_host::make_mock_descriptor(1, "hung.reset", PluginFormat::Vst3, 0);
+        let config = SupervisorConfig::default()
+            .with_worker_binary(worker_bin())
+            .with_process_timeout(Duration::from_millis(120));
+        let mut backend = WorkerSupervisorBackend::new(config)
+            .with_spec_override(desc.stable_id.clone(), WorkerPluginSpec::HangMs(5_000));
+        let mut bridge = backend.instantiate(&desc, 48_000, 64).unwrap();
+        let panic = Event {
+            sample_offset: 0,
+            flags: 0,
+            kind: EventKind::AllSoundOff,
+        };
+        let start = std::time::Instant::now();
+        assert!(matches!(
+            bridge.process(&[], &mut [&mut [0.0; 64]], &[panic; 129], &[]),
+            Err(PluginError::ProcessFailed(_))
+        ));
+        // No regular audio request reaches this worker: only the release can trigger the watchdog.
+        while bridge.save_opaque_state().is_ok() {
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "worker remained live"
+            );
+            thread::yield_now();
+        }
+        assert!(matches!(
+            bridge.process(&[], &mut [&mut [0.0; 64]], &[], &[]),
+            Err(PluginError::WorkerTimedOut { .. })
+        ));
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "waited out the simulated hang"
+        );
+    }
+
+    fn check_bridge_overload(bridge: &mut dyn PluginInstance) {
+        fn wait_for_voice(bridge: &mut dyn PluginInstance, active: bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let state =
+                    Vst3StateEnvelope::decode(&bridge.save_opaque_state().unwrap()).unwrap();
+                if state.component_state[8] == u8::from(active) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "worker voice did not become active={active}"
+                );
+                thread::yield_now();
+            }
+        }
+
+        let on = Event {
+            sample_offset: 7,
+            flags: 0,
+            kind: EventKind::NoteOn {
+                channel: 2,
+                key: 67,
+                note_id: 11,
+                velocity: 0.25,
+            },
+        };
+        let panic = Event {
+            sample_offset: 0,
+            flags: 0,
+            kind: EventKind::AllSoundOff,
+        };
+        let mut left = [0.0; 64];
+        let mut right = [0.0; 64];
+        bridge
+            .process(&[], &mut [&mut left, &mut right], &[on], &[])
+            .unwrap();
+        wait_for_voice(bridge, true);
+
+        let mut oversized = [on; 129];
+        oversized[128] = Event {
+            sample_offset: 63,
+            ..panic
+        };
+        assert!(bridge
+            .process(&[], &mut [&mut left, &mut right], &oversized, &[])
+            .is_err());
+        wait_for_voice(bridge, false);
+        assert_eq!(
+            [left, right],
+            [[0.0; 64]; 2],
+            "old voice returned on rejection"
+        );
+
+        bridge
+            .process(&[], &mut [&mut left, &mut right], &[on], &[])
+            .unwrap();
+        wait_for_voice(bridge, true);
+        assert_eq!([left, right], [[0.0; 64]; 2], "stale worker reply");
+        bridge
+            .process(&[], &mut [&mut left, &mut right], &[panic], &[])
+            .unwrap();
+        wait_for_voice(bridge, false);
+        for i in 0..64 {
+            let voice = if i < 7 { 0.0 } else { 0.125 };
+            assert_eq!(
+                [left[i], right[i]],
+                [voice, -voice],
+                "fresh attack frame {i}"
+            );
+        }
     }
 
     fn check_instrument_edges(instance: &mut dyn PluginInstance, bridge_delay: usize) {

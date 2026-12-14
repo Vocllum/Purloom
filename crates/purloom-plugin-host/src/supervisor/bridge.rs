@@ -208,6 +208,7 @@ struct BridgeShared {
     latency_samples: AtomicU32,
     fault_kind: AtomicU8,
     fault_generation: AtomicU64,
+    release_pending: AtomicBool,
     stale_replies_dropped: AtomicU64,
     stale_requests_dropped: AtomicU64,
     dropped_events: AtomicU64,
@@ -216,6 +217,15 @@ struct BridgeShared {
     param_mods_processed: AtomicU64,
     shutdown: AtomicBool,
     bypass_policy: BypassOnFaultPolicy,
+}
+
+impl BridgeShared {
+    fn count_dropped(&self, events: usize, mods: usize) {
+        self.dropped_events
+            .fetch_add(events as u64, Ordering::Relaxed);
+        self.dropped_param_mods
+            .fetch_add(mods as u64, Ordering::Relaxed);
+    }
 }
 
 enum BridgeControlReq {
@@ -312,7 +322,12 @@ fn run_bridge_thread(
     while !shared.shutdown.load(Ordering::Acquire) {
         let mut did_work = false;
 
-        while let Ok(req) = control_rx.try_recv() {
+        while !shared.release_pending.load(Ordering::Acquire)
+            || shared.fault_kind.load(Ordering::Acquire) != FAULT_NONE
+        {
+            let Ok(req) = control_rx.try_recv() else {
+                break;
+            };
             did_work = true;
             let current_gen = worker.generation();
             match req {
@@ -384,7 +399,17 @@ fn run_bridge_thread(
             let mut frames = 0usize;
             let mut event_count = 0usize;
             let mut param_mod_count = 0usize;
+            // While the producer fences new requests, drain the old prefix before
+            // releasing voices, even if the host stops calling process after the error.
+            let release = shared.release_pending.load(Ordering::Acquire);
+            if release && shared.fault_kind.load(Ordering::Acquire) != FAULT_NONE {
+                break;
+            }
             let popped = shared.req_ring.try_pop(|req| {
+                if release {
+                    shared.count_dropped(req.event_count as usize, req.param_mod_count as usize);
+                    return;
+                }
                 req_gen = req.generation;
                 start_frame = req.start_frame;
                 frames = (req.frames as usize).min(shared.max_frames);
@@ -395,7 +420,32 @@ fn run_bridge_thread(
                 param_mod_count = (req.param_mod_count as usize).min(BRIDGE_MAX_PARAM_MODS);
                 param_mods[..param_mod_count].copy_from_slice(&req.param_mods[..param_mod_count]);
             });
-            if !popped {
+            if release {
+                if popped {
+                    continue;
+                }
+                req_gen = worker.generation();
+                frames = 1;
+                block_in[..2].fill(0.0);
+                events[0] = Event {
+                    kind: EventKind::AllSoundOff,
+                    ..EMPTY_EVENT
+                };
+                event_count = 1;
+                // CLAP native note choke and raw MIDI receivers use different dialects.
+                for channel in 0..16 {
+                    for controller in [64, 120] {
+                        events[event_count] = Event {
+                            kind: EventKind::Midi {
+                                port_index: 0,
+                                data: [0xb0 | channel, controller, 0],
+                            },
+                            ..EMPTY_EVENT
+                        };
+                        event_count += 1;
+                    }
+                }
+            } else if !popped {
                 break;
             }
             did_work = true;
@@ -507,8 +557,9 @@ fn run_bridge_thread(
                         let kind = match fault {
                             SupervisorFault::WatchdogTimeout { .. } => FAULT_TIMEOUT,
                             SupervisorFault::WorkerCrashed { .. } => FAULT_CRASHED,
-                            SupervisorFault::NonFiniteOutput { .. } => continue,
-                            SupervisorFault::StaleGeneration { .. }
+                            SupervisorFault::NonFiniteOutput { .. } if !release => continue,
+                            SupervisorFault::NonFiniteOutput { .. }
+                            | SupervisorFault::StaleGeneration { .. }
                             | SupervisorFault::ProtocolError { .. }
                             | SupervisorFault::PluginFault { .. } => FAULT_BAD_STATE,
                         };
@@ -561,6 +612,13 @@ fn run_bridge_thread(
                                 block_out[frame * 2 + 1] = r;
                             }
                             if has_non_finite {
+                                if release {
+                                    shared
+                                        .fault_generation
+                                        .store(generation.0, Ordering::Release);
+                                    shared.fault_kind.store(FAULT_BAD_STATE, Ordering::Release);
+                                    break;
+                                }
                                 continue;
                             }
                         }
@@ -582,6 +640,10 @@ fn run_bridge_thread(
                         }
                     }
                 }
+            }
+            if release {
+                shared.release_pending.store(false, Ordering::Release);
+                continue;
             }
             let _ = shared.rep_ring.try_push(|rep| {
                 rep.generation = req_gen;
@@ -606,6 +668,7 @@ fn run_bridge_thread(
 pub struct WorkerBridgeInstance {
     shared: Arc<BridgeShared>,
     next_frame: u64,
+    first_valid_reply: u64,
     output: Box<[[f32; 2]]>,
     control_tx: Sender<BridgeControlReq>,
     bridge_thread: Thread,
@@ -661,6 +724,7 @@ impl WorkerBridgeInstance {
             latency_samples: AtomicU32::new(latency),
             fault_kind: AtomicU8::new(FAULT_NONE),
             fault_generation: AtomicU64::new(generation.0),
+            release_pending: AtomicBool::new(false),
             stale_replies_dropped: AtomicU64::new(0),
             stale_requests_dropped: AtomicU64::new(0),
             dropped_events: AtomicU64::new(0),
@@ -690,6 +754,7 @@ impl WorkerBridgeInstance {
         Ok(Self {
             shared,
             next_frame: 0,
+            first_valid_reply: 0,
             output: vec![[0.0; 2]; capacity].into_boxed_slice(),
             control_tx,
             bridge_thread,
@@ -747,7 +812,33 @@ impl WorkerBridgeInstance {
             .map_err(|_| PluginError::InitFailed("plugin bridge reply dropped".to_owned()))??;
         self.output.fill([0.0; 2]);
         self.next_frame = 0;
+        self.first_valid_reply = 0;
         Ok(generation)
+    }
+
+    fn reject_packet(
+        &mut self,
+        audio_out: &mut [&mut [f32]],
+        events: &[Event],
+        mods: &[ParamModEvent],
+    ) -> Result<(), PluginError> {
+        self.shared.count_dropped(events.len(), mods.len());
+        // Never scan an unbounded tail on the RT thread: a release may be its last event.
+        if events.len() <= BRIDGE_MAX_EVENTS
+            && events
+                .iter()
+                .all(|e| matches!(e.kind, EventKind::ParamValue { .. }))
+        {
+            return Ok(());
+        }
+        for channel in audio_out.iter_mut().take(2) {
+            let frames = channel.len().min(self.shared.max_frames);
+            channel[..frames].fill(0.0);
+        }
+        self.first_valid_reply = self.next_frame + self.shared.max_frames as u64;
+        self.shared.release_pending.store(true, Ordering::Release);
+        self.bridge_thread.unpark();
+        Err(PluginError::ProcessFailed(String::new()))
     }
 
     fn collect_replies(&mut self, generation: WorkerGeneration) {
@@ -758,7 +849,10 @@ impl WorkerBridgeInstance {
             if !self.shared.rep_ring.try_pop(|rep| {
                 let due = rep.start_frame + self.shared.max_frames as u64;
                 let late = self.next_frame.saturating_sub(due);
-                if rep.generation != generation || late >= u64::from(rep.frames) {
+                if rep.generation != generation
+                    || due < self.first_valid_reply
+                    || late >= u64::from(rep.frames)
+                {
                     self.shared
                         .stale_replies_dropped
                         .fetch_add(1, Ordering::Relaxed);
@@ -779,9 +873,13 @@ impl WorkerBridgeInstance {
         let capacity = self.output.len();
         let clean =
             self.shared.bypass_policy == BypassOnFaultPolicy::CleanBypass && delay <= capacity;
+        let mute = self.first_valid_reply.saturating_sub(self.next_frame) as usize;
         for frame in 0..frames {
             let slot = ((self.next_frame + frame as u64) % capacity as u64) as usize;
-            let sample = std::mem::take(&mut self.output[slot]);
+            let mut sample = std::mem::take(&mut self.output[slot]);
+            if frame < mute {
+                sample = [0.0; 2];
+            }
             for (channel, value) in audio_out.iter_mut().zip(sample) {
                 if let Some(out) = channel.get_mut(frame) {
                     *out = value;
@@ -852,9 +950,10 @@ impl PluginInstance for WorkerBridgeInstance {
             .or_else(|| audio_in.first().map(|ch| ch.len()))
             .unwrap_or(0);
         if frames == 0 {
-            return Ok(());
+            return self.reject_packet(audio_out, events, param_mods);
         }
         if frames > self.shared.max_frames {
+            self.reject_packet(audio_out, events, param_mods)?;
             return Err(PluginError::InvalidBufferLayout(String::new()));
         }
 
@@ -863,6 +962,15 @@ impl PluginInstance for WorkerBridgeInstance {
         self.collect_replies(active_gen);
         self.render(audio_in, audio_out, frames);
 
+        if self.shared.release_pending.load(Ordering::Acquire)
+            || events.len() > BRIDGE_MAX_EVENTS
+            || events.iter().any(|e| {
+                e.sample_offset as usize >= frames
+                    && !matches!(e.kind, EventKind::ParamValue { .. })
+            })
+        {
+            return self.reject_packet(audio_out, events, param_mods);
+        }
         let pushed = self.shared.req_ring.try_push(|req| {
             req.generation = active_gen;
             req.start_frame = start_frame;
@@ -878,14 +986,8 @@ impl PluginInstance for WorkerBridgeInstance {
                     .and_then(|ch| ch.get(frame).copied())
                     .unwrap_or(0.0);
             }
-            let ev_count = events.len().min(BRIDGE_MAX_EVENTS);
-            req.events[..ev_count].copy_from_slice(&events[..ev_count]);
-            req.event_count = ev_count as u32;
-            if events.len() > ev_count {
-                self.shared
-                    .dropped_events
-                    .fetch_add((events.len() - ev_count) as u64, Ordering::Relaxed);
-            }
+            req.events[..events.len()].copy_from_slice(events);
+            req.event_count = events.len() as u32;
 
             let mod_count = param_mods.len().min(BRIDGE_MAX_PARAM_MODS);
             req.param_mods[..mod_count].copy_from_slice(&param_mods[..mod_count]);
@@ -896,17 +998,10 @@ impl PluginInstance for WorkerBridgeInstance {
                     .fetch_add((param_mods.len() - mod_count) as u64, Ordering::Relaxed);
             }
         });
-        if pushed {
-            self.bridge_thread.unpark();
-        } else {
-            self.shared
-                .dropped_events
-                .fetch_add(events.len() as u64, Ordering::Relaxed);
-            self.shared
-                .dropped_param_mods
-                .fetch_add(param_mods.len() as u64, Ordering::Relaxed);
+        if !pushed {
+            return self.reject_packet(audio_out, events, param_mods);
         }
-
+        self.bridge_thread.unpark();
         Ok(())
     }
 
@@ -1474,5 +1569,172 @@ mod tests {
         let next_gen = bridge.respawn().expect("bridge respawn");
         assert_eq!(next_gen, WorkerGeneration(4));
         assert_eq!(bridge.generation(), WorkerGeneration(4));
+    }
+}
+
+#[cfg(test)]
+mod midi_backlog {
+    use super::*;
+
+    const ON: Event = Event {
+        kind: EventKind::NoteOn {
+            channel: 0,
+            key: 60,
+            note_id: 7,
+            velocity: 1.0,
+        },
+        ..EMPTY_EVENT
+    };
+    const OFF: Event = Event {
+        kind: EventKind::NoteOff {
+            channel: 0,
+            key: 60,
+            note_id: 7,
+            velocity: 0.0,
+        },
+        ..EMPTY_EVENT
+    };
+
+    struct HeldNote {
+        entered: Option<Sender<()>>,
+        released: Receiver<()>,
+        sounding: bool,
+        attacks: u8,
+    }
+
+    impl PluginInstance for HeldNote {
+        fn latency_frames(&self) -> u32 {
+            0
+        }
+
+        fn process(
+            &mut self,
+            _: &[&[f32]],
+            out: &mut [&mut [f32]],
+            events: &[Event],
+            _: &[ParamModEvent],
+        ) -> Result<(), PluginError> {
+            for event in events {
+                match event.kind {
+                    EventKind::NoteOn { .. } => {
+                        self.attacks += 1;
+                        self.sounding = true;
+                    }
+                    EventKind::NoteOff { .. } | EventKind::AllNotesOff | EventKind::AllSoundOff => {
+                        self.sounding = false;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(entered) = self.entered.take() {
+                entered.send(()).unwrap();
+                self.released.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            for channel in out {
+                channel.fill(if self.sounding { 1.0 } else { 0.0 });
+            }
+            Ok(())
+        }
+
+        fn save_opaque_state(&mut self) -> Result<Vec<u8>, PluginError> {
+            Ok(vec![u8::from(self.sounding), self.attacks])
+        }
+
+        fn load_opaque_state(&mut self, _: &[u8]) -> Result<(), PluginError> {
+            unreachable!()
+        }
+        fn open_editor(&mut self, _: RawWindowHandle, _: f32) -> Result<(), PluginError> {
+            unreachable!()
+        }
+        fn close_editor(&mut self) {}
+    }
+
+    fn held_bridge() -> (WorkerBridgeInstance, Sender<()>) {
+        let (entered, started) = mpsc::channel();
+        let (resume, released) = mpsc::channel();
+        let synth = HeldNote {
+            entered: Some(entered),
+            released,
+            sounding: false,
+            attacks: 0,
+        };
+        let mut bridge = WorkerBridgeInstance::from_instance(
+            Box::new(synth),
+            WorkerGeneration::INITIAL,
+            16,
+            BypassOnFaultPolicy::Silence,
+        )
+        .unwrap();
+        bridge.process(&[], &mut [&mut [0.0]], &[ON], &[]).unwrap();
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        (bridge, resume)
+    }
+
+    fn check_rejected(mut bridge: WorkerBridgeInstance, resume: Sender<()>, events: &[Event]) {
+        let result = bridge.process(&[], &mut [&mut [0.0]], events, &[]);
+        resume.send(()).unwrap();
+        let state = bridge.save_opaque_state().unwrap();
+        assert!(
+            result.is_err(),
+            "lost MIDI reported as success, held note + attacks: {state:?}"
+        );
+        assert_eq!(state, [0, 1], "still sounding or accepted a partial batch");
+        assert_eq!(bridge.dropped_events(), events.len() as u64);
+
+        let mut out = [0.0; 16];
+        bridge.process(&[], &mut [&mut out], &[ON], &[]).unwrap();
+        assert_eq!(out, [0.0; 16], "queued audio leaked after the panic");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while bridge.save_opaque_state().unwrap() != [1, 2] {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "new note was not accepted"
+            );
+            thread::yield_now();
+        }
+        bridge.process(&[], &mut [&mut out], &[OFF], &[]).unwrap();
+        assert_eq!(out, [1.0; 16], "next note did not play after recovery");
+    }
+
+    #[test]
+    fn full_queue_cannot_drop_release_and_leave_a_voice_sounding() {
+        let (mut bridge, resume) = held_bridge();
+        for _ in 0..=BRIDGE_RING_CAP {
+            bridge.process(&[], &mut [&mut [0.0]], &[], &[]).unwrap();
+        }
+        check_rejected(bridge, resume, &[OFF]);
+    }
+
+    #[test]
+    fn dropping_only_audio_keeps_the_held_voice_and_no_midi_fault() {
+        let (mut bridge, resume) = held_bridge();
+        for _ in 0..=BRIDGE_RING_CAP {
+            bridge.process(&[], &mut [&mut [0.0]], &[], &[]).unwrap();
+        }
+        resume.send(()).unwrap();
+        assert_eq!(bridge.save_opaque_state().unwrap(), [1, 1]);
+        assert_eq!(bridge.dropped_events(), 0);
+    }
+
+    #[test]
+    fn out_of_block_raw_release_also_clears_the_active_instrument() {
+        let (bridge, resume) = held_bridge();
+        let late = Event {
+            sample_offset: 1,
+            kind: EventKind::Midi {
+                port_index: 0,
+                data: [0x8f, 60, 0],
+            },
+            ..EMPTY_EVENT
+        };
+        check_rejected(bridge, resume, &[late]);
+    }
+
+    #[test]
+    fn oversized_batch_cannot_accept_attacks_and_drop_the_final_panic() {
+        let (bridge, resume) = held_bridge();
+        let mut events = [ON; BRIDGE_MAX_EVENTS + 1];
+        events[BRIDGE_MAX_EVENTS].kind = EventKind::AllSoundOff;
+        check_rejected(bridge, resume, &events);
     }
 }
