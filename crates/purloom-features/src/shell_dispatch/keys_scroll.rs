@@ -357,6 +357,9 @@ impl V2Workbench {
             self.vm.mixer_scroll_x = (self.vm.mixer_scroll_x - step * 36.0).clamp(0.0, max_x);
             return;
         }
+        if self.project_scroll.scroll(id, delta.y) {
+            return;
+        }
         if id == sidebar::ID_BROWSER_LIST {
             let max_y = side_l.as_ref().map_or(0.0, |s| s.max_scroll_y);
             self.vm.browser_scroll_y = (self.vm.browser_scroll_y - delta.y).clamp(0.0, max_y);

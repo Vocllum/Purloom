@@ -91,7 +91,6 @@ impl V2Controller {
             preferred_sample_rate: None,
             preferred_buffer_size: None,
             param_mod_overrides: BTreeMap::new(),
-            last_audition_hint: None,
             custom_backdrop_source_path: None,
             minimized: false,
             maximized: false,
@@ -493,7 +492,6 @@ impl V2Controller {
         let mut out = self
             .workbench
             .frame_physical(phys_w, phys_h, scale, dt, events);
-        self.sync_browser_audition();
         if !out.actions.is_empty() {
             let emitted_actions = out.actions.clone();
             let prev_ghosts = out.frame.overlay.drag_ghosts.clone();

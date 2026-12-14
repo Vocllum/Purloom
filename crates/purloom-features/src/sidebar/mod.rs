@@ -3,6 +3,9 @@
 mod assistant;
 mod browser;
 mod project;
+pub(crate) use project::ProjectScroll;
+#[cfg(test)]
+mod project_tests;
 
 use purloom_gfx::{Command, Rect};
 use purloom_ui_core::{
@@ -39,6 +42,8 @@ pub const ID_ITEM_BASE: WidgetId = WidgetId::named("sidebar.item");
 pub const ID_ITEM_AUDITION_BASE: WidgetId = WidgetId::named("sidebar.item.audition");
 
 pub const ID_PROJ_SAVE: WidgetId = WidgetId::named("sidebar.project.save");
+const ID_PROJ_TRACK_LIST: WidgetId = WidgetId::named("sidebar.project.tracks.list");
+const ID_PROJ_DEVICE_LIST: WidgetId = WidgetId::named("sidebar.project.devices.list");
 pub const ID_PROJ_TRACK_BASE: WidgetId = WidgetId::named("sidebar.project.track");
 pub const ID_PROJ_DEVICE_BASE: WidgetId = WidgetId::named("sidebar.project.device");
 pub const ID_PROJ_DEVICE_BYPASS_BASE: WidgetId = WidgetId::named("sidebar.project.device.bypass");
@@ -72,8 +77,10 @@ pub struct SidebarHits {
     pub project_save: Rect,
     pub project_tracks_viewport: Rect,
     pub project_tracks: Vec<(u64, Rect)>,
+    project_tracks_thumb: Option<Rect>,
     pub project_devices_viewport: Rect,
     pub project_devices: Vec<(u64, Rect)>,
+    project_devices_thumb: Option<Rect>,
     pub project_device_bypasses: Vec<(u64, Rect)>,
     pub project_export_wav: Rect,
     pub project_export_midi: Rect,
@@ -211,6 +218,14 @@ pub fn clamp_browser_scroll(layout: &SidebarHits, scroll_y: f32) -> f32 {
 }
 
 pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
+    layout_sidebar_with_scroll(rect, vm, &mut ProjectScroll::default())
+}
+
+pub(crate) fn layout_sidebar_with_scroll(
+    rect: Rect,
+    vm: &StudioViewModel,
+    scroll: &mut ProjectScroll,
+) -> SidebarHits {
     let pad = 10.0;
     let inner_w = (rect.width - pad * 2.0).max(0.0);
     let tab_r = Rect::new(rect.x + pad, rect.y + 10.0, inner_w, 28.0);
@@ -344,16 +359,9 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
         inner_w,
         (tracks_sec_h - 22.0).max(24.0),
     );
-    let mut project_tracks = Vec::with_capacity(vm.tracks.len());
-    let mut ty = project_tracks_viewport.y;
-    for tr in &vm.tracks {
-        let r = Rect::new(rect.x + pad, ty, inner_w, 24.0);
-        if r.bottom() > project_tracks_viewport.bottom() + 2.0 {
-            break;
-        }
-        project_tracks.push((tr.id, r));
-        ty += 26.0;
-    }
+    let (project_tracks, project_tracks_thumb) = scroll
+        .tracks
+        .layout(project_tracks_viewport, vm.tracks.iter().map(|t| t.id));
 
     let dev_sec_top = mid_top + tracks_sec_h + 4.0;
     let project_devices_viewport = Rect::new(
@@ -362,19 +370,17 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
         inner_w,
         (export_top - (dev_sec_top + 18.0) - 8.0).max(24.0),
     );
-    let mut project_devices = Vec::with_capacity(vm.devices.len());
-    let mut project_device_bypasses = Vec::with_capacity(vm.devices.len());
-    let mut dy = project_devices_viewport.y;
-    for dev in &vm.devices {
-        let r = Rect::new(rect.x + pad, dy, inner_w, 24.0);
-        if r.bottom() > project_devices_viewport.bottom() + 2.0 {
-            break;
-        }
-        let bypass_r = Rect::new(r.x + 4.0, r.center().y - 8.0, 16.0, 16.0);
-        project_devices.push((dev.id, r));
-        project_device_bypasses.push((dev.id, bypass_r));
-        dy += 26.0;
+    if scroll.track_id != vm.selected_track_id {
+        scroll.track_id = vm.selected_track_id;
+        scroll.devices.offset = 0.0;
     }
+    let (project_devices, project_devices_thumb) = scroll
+        .devices
+        .layout(project_devices_viewport, vm.devices.iter().map(|d| d.id));
+    let project_device_bypasses = project_devices
+        .iter()
+        .map(|&(id, r)| (id, Rect::new(r.x + 2.0, r.center().y - 10.0, 20.0, 20.0)))
+        .collect();
 
     let exp_y1 = export_top + 18.0;
     let exp_y2 = exp_y1 + 28.0;
@@ -410,8 +416,10 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
         project_save,
         project_tracks_viewport,
         project_tracks,
+        project_tracks_thumb,
         project_devices_viewport,
         project_devices,
+        project_devices_thumb,
         project_device_bypasses,
         project_export_wav,
         project_export_midi,
@@ -510,6 +518,16 @@ pub fn register_sidebar_hits(layout: &SidebarHits, ws: &Workspace, hits: &mut Hi
                 .layer(ZLayer::Base)
                 .cursor(CursorIcon::Pointer),
             );
+            if layout.project_tracks_thumb.is_some() {
+                hits.add(
+                    HitRegion::new(
+                        ID_PROJ_TRACK_LIST,
+                        layout.project_tracks_viewport,
+                        Sense::SCROLL,
+                    )
+                    .layer(ZLayer::Base),
+                );
+            }
             hits.push_clip(layout.project_tracks_viewport);
             for &(tid, r) in &layout.project_tracks {
                 hits.add(
@@ -524,6 +542,16 @@ pub fn register_sidebar_hits(layout: &SidebarHits, ws: &Workspace, hits: &mut Hi
             }
             hits.pop_clip();
 
+            if layout.project_devices_thumb.is_some() {
+                hits.add(
+                    HitRegion::new(
+                        ID_PROJ_DEVICE_LIST,
+                        layout.project_devices_viewport,
+                        Sense::SCROLL,
+                    )
+                    .layer(ZLayer::Base),
+                );
+            }
             hits.push_clip(layout.project_devices_viewport);
             for &(did, r) in &layout.project_devices {
                 hits.add(
@@ -544,8 +572,7 @@ pub fn register_sidebar_hits(layout: &SidebarHits, ws: &Workspace, hits: &mut Hi
                         Sense::CLICK | Sense::HOVER,
                     )
                     .layer(ZLayer::Base)
-                    .cursor(CursorIcon::Pointer)
-                    .auto_slop(),
+                    .cursor(CursorIcon::Pointer),
                 );
             }
             hits.pop_clip();

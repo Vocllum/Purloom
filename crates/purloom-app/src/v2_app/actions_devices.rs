@@ -1872,7 +1872,6 @@ impl V2Controller {
     /// Stops any active Cue Bus sample or suggestion audition without touching main transport.
     pub(crate) fn audition_stop(&mut self) {
         self.studio.stop_all_cue_audition();
-        self.last_audition_hint = None;
     }
 
     /// Adds (if missing) a modulator node inside a suite device and wires it to `target_param_key`
@@ -2302,35 +2301,6 @@ impl V2Controller {
             }
         }
         self.record_applied_message(applied.message);
-    }
-
-    pub(super) fn sync_browser_audition(&mut self) {
-        let hint = self.workbench.workspace.hover_hint.clone();
-        if hint == self.last_audition_hint {
-            return;
-        }
-        self.last_audition_hint = hint.clone();
-        let Some(text) = hint else {
-            return;
-        };
-        if text.starts_with("停止试听") {
-            self.audition_stop();
-            return;
-        }
-        if !text.starts_with("试听 ›") {
-            return;
-        }
-        let Some(item_id) = self
-            .workbench
-            .vm
-            .browser_items
-            .iter()
-            .find(|i| i.selected)
-            .map(|i| i.id)
-        else {
-            return;
-        };
-        let _ = self.audition_start(item_id);
     }
 }
 
@@ -3706,6 +3676,89 @@ mod tests {
 
         assert!(ctrl.set_sidechain_source_by_label(bass.0, "None"));
         assert_eq!(ctrl.studio().track_io(bass).sidechain_source, None);
+    }
+
+    #[test]
+    fn project_rail_cue_switches_real_assets_once_per_click_and_never_edits_the_song() {
+        use purloom_features::{sidebar::ID_ITEM_AUDITION_BASE, BrowserCategory};
+        use purloom_ui_core::{InputEvent, Modifiers, PointerButton};
+
+        let scratch = TestScratch::new("project-rail-cue");
+        let dir = scratch.0.join("sample");
+        crate::sample::write_sample_project(&dir).unwrap();
+        let studio = Studio::open_folder(&dir, Services::null(Arc::new(|| {}))).unwrap();
+        let mut ctrl = V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
+        ctrl.dispatch_actions(&[V2Action::SetBrowserCategory(BrowserCategory::Samples)]);
+        ctrl.step(1280, 720, 1.0, 0.016, &[], 0.0);
+        let assets: Vec<_> = ctrl
+            .vm()
+            .browser_items
+            .iter()
+            .filter_map(|item| match ctrl.sync.browser_catalog_target(item.id) {
+                Some(CatalogEntryId::ProjectAsset(asset)) => Some((item.id, *asset)),
+                _ => None,
+            })
+            .take(2)
+            .collect();
+        assert_eq!(assets.len(), 2);
+        assert_ne!(assets[0].1, assets[1].1);
+        let revision = ctrl.studio().revision();
+        for item in &mut ctrl.vm_mut().browser_items {
+            item.name = "和声".into();
+            item.subtitle = "采样".into();
+        }
+        let click = |ctrl: &mut V2Controller, id, time| {
+            let pos = ctrl
+                .workbench()
+                .hit_stack()
+                .get(ID_ITEM_AUDITION_BASE.child(id))
+                .unwrap()
+                .rect
+                .center();
+            let events = [
+                InputEvent::PointerDown {
+                    pos,
+                    button: PointerButton::Primary,
+                    mods: Modifiers::default(),
+                    time,
+                },
+                InputEvent::PointerUp {
+                    pos,
+                    button: PointerButton::Primary,
+                    time: time + 0.02,
+                },
+            ];
+            ctrl.step(1280, 720, 1.0, 0.016, &events, time + 0.02)
+                .frame
+                .actions
+        };
+        for (i, &(id, asset)) in assets.iter().enumerate() {
+            let time = 0.1 + i as f64 * 0.5;
+            let before = ctrl.notices().len();
+            assert_eq!(
+                click(&mut ctrl, id, time),
+                [V2Action::StartBrowserAudition(id)]
+            );
+            assert_eq!(ctrl.studio().preview().map(|p| p.0), Some(asset));
+            let request = ctrl.studio().preview_request();
+            ctrl.step(1280, 720, 1.0, 0.016, &[], time + 0.03);
+            assert_eq!(ctrl.studio().preview_request(), request);
+            assert_eq!(
+                ctrl.notices()[before..]
+                    .iter()
+                    .filter(|s| s.starts_with("Cue audition asset #"))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(
+            click(&mut ctrl, assets[1].0, 1.2),
+            [V2Action::StopBrowserAudition]
+        );
+        assert!(ctrl.studio().preview().is_none());
+        assert_eq!(ctrl.studio().revision(), revision);
+        assert!(ctrl.studio().preview_isolation().master_meters_isolated);
+        assert!(ctrl.studio().preview_isolation().history_isolated);
     }
 
     #[test]

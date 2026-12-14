@@ -927,6 +927,40 @@ fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> 
         open_edit_w,
         22.0,
     );
+    let content = Rect::new(
+        body.x + pad,
+        header_rect.bottom() + 4.0,
+        (body.width - pad * 2.0).max(0.0),
+        (body.bottom() - header_rect.bottom() - 8.0).max(0.0),
+    );
+    if clip.kind == ClipKindVm::Midi {
+        let summary_w = (content.width * 0.36)
+            .clamp(240.0, 360.0)
+            .min((content.width - 270.0).max(76.0));
+        let transpose_knob = Rect::new(
+            content.x,
+            content.y,
+            content.width.min(76.0),
+            content.height.min(78.0),
+        );
+        let preview_rect = Rect::new(
+            content.x + summary_w + 10.0,
+            content.y,
+            (content.width - summary_w - 10.0).max(0.0),
+            content.height,
+        );
+        let docked_piano_roll = (preview_rect.width >= 260.0 && preview_rect.height >= 84.0)
+            .then(|| crate::piano_roll::layout_piano_roll(preview_rect, vm));
+        return Some(ClipDockLayout {
+            clip_id: clip.id,
+            header_rect,
+            open_edit_btn,
+            transpose_knob,
+            preview_rect,
+            docked_piano_roll,
+            ..ClipDockLayout::default()
+        });
+    }
     let loop_w = 64.0_f32.min((open_edit_btn.x - header_rect.x - 6.0).max(0.0));
     let loop_btn = if loop_w >= 28.0 {
         Rect::new(open_edit_btn.x - 6.0 - loop_w, btn_y, loop_w, 22.0)
@@ -945,19 +979,8 @@ fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> 
         Rect::ZERO
     };
 
-    let content = Rect::new(
-        body.x + pad,
-        header_rect.bottom() + 4.0,
-        (body.width - pad * 2.0).max(0.0),
-        (body.bottom() - header_rect.bottom() - 8.0).max(0.0),
-    );
-    let is_midi = clip.kind == ClipKindVm::Midi;
     let (left_w, preview_rect) = if content.width >= 440.0 {
-        let lw = if is_midi {
-            (content.width * 0.36).clamp(240.0, 360.0)
-        } else {
-            (content.width * 0.48).clamp(260.0, 440.0)
-        };
+        let lw = (content.width * 0.48).clamp(260.0, 440.0);
         let gap = 10.0;
         let pr = Rect::new(
             content.x + lw + gap,
@@ -1020,7 +1043,7 @@ fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> 
         (2.0_f32, Rect::ZERO),
     ];
     let mut comp_lane_chips = Vec::new();
-    if !is_midi && row3_y + 20.0 <= content.bottom() + 0.01 && left_w >= 180.0 {
+    if row3_y + 20.0 <= content.bottom() + 0.01 && left_w >= 180.0 {
         let chip_w = 42.0;
         for (i, ratio) in [0.5_f32, 1.0, 2.0].into_iter().enumerate() {
             warp_ratio_chips[i] = (
@@ -1037,13 +1060,6 @@ fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> 
             }
         }
     }
-
-    let docked_piano_roll = if is_midi && preview_rect.width >= 260.0 && preview_rect.height >= 84.0
-    {
-        Some(crate::piano_roll::layout_piano_roll(preview_rect, vm))
-    } else {
-        None
-    };
 
     Some(ClipDockLayout {
         clip_id: clip.id,
@@ -1063,7 +1079,7 @@ fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> 
         follow_action_btn,
         env_link_btn,
         preview_rect,
-        docked_piano_roll,
+        docked_piano_roll: None,
         loop_btn,
         open_edit_btn,
     })
@@ -3569,7 +3585,8 @@ fn paint_clip_dock_editor(
     let fo_n = (fade_out_beats / 4.0).clamp(0.0, 1.0);
     let fo_txt = format!("{:.2} b", fade_out_beats);
 
-    let knob_style = if clip_ed.gain_knob.width < 52.0 || clip_ed.gain_knob.height < 54.0 {
+    let knob_style = if clip_ed.transpose_knob.width < 52.0 || clip_ed.transpose_knob.height < 54.0
+    {
         KnobStyle::Mini
     } else {
         KnobStyle::Standard
@@ -3633,6 +3650,49 @@ fn paint_clip_dock_editor(
                     .readout(ro),
                 WidgetState::from_input(wid, input),
             );
+        }
+    }
+
+    if is_midi && clip.id == vm.selected_clip_id {
+        let x = clip_ed.transpose_knob.right() + 10.0;
+        let width = clip_ed.preview_rect.x - x - 8.0;
+        let y = clip_ed.transpose_knob.y;
+        if width >= 90.0 && clip_ed.transpose_knob.height >= 54.0 {
+            ctx.text.draw_label(
+                &format!("{} 个音符", vm.midi_notes.len()),
+                &type_scale::LABEL_12,
+                Rect::new(x, y + 2.0, width, 16.0),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+            if let Some(first) = vm.midi_notes.first() {
+                let (mut lo, mut hi) = (first.pitch, first.pitch);
+                let (mut soft, mut loud) = (first.velocity, first.velocity);
+                for note in &vm.midi_notes {
+                    lo = lo.min(note.pitch);
+                    hi = hi.max(note.pitch);
+                    soft = soft.min(note.velocity);
+                    loud = loud.max(note.velocity);
+                }
+                let name = |p| crate::piano_roll::pitch_label(p).unwrap_or_default();
+                for (i, text) in [
+                    format!("音域  {} – {}", name(lo), name(hi)),
+                    format!("力度  {soft} – {loud}"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    ctx.text.draw_label(
+                        text,
+                        &type_scale::CAPTION_10,
+                        Rect::new(x, y + 20.0 + i as f32 * 16.0, width, 15.0),
+                        TextAlign::Start,
+                        pal.sub,
+                        ctx.cmds,
+                    );
+                }
+            }
         }
     }
 
@@ -3797,7 +3857,7 @@ fn paint_clip_dock_editor(
             }
         }
 
-        if clip.loop_enabled && length_bars > 0.0 {
+        if !is_midi && clip.loop_enabled && length_bars > 0.0 {
             let ls_frac = (extras.loop_start_bars / length_bars as f32).clamp(0.0, 0.95);
             let ll_frac =
                 (clip.loop_bars.max(0.25) / length_bars as f32).clamp(0.05, 1.0 - ls_frac);
@@ -3810,23 +3870,25 @@ fn paint_clip_dock_editor(
             });
         }
 
-        let env_tag = if extras.envelope_linked {
-            "关联包络"
-        } else {
-            "独立包络"
-        };
-        ctx.text.draw_label(
-            env_tag,
-            &type_scale::CAPTION_10,
-            Rect::new(pr.x + 6.0, ruler_r.y, (pr.width - 12.0).max(0.0), ruler_h),
-            TextAlign::End,
-            if extras.envelope_linked {
-                pal.select
+        if !is_midi {
+            let env_tag = if extras.envelope_linked {
+                "关联包络"
             } else {
-                pal.playhead
-            },
-            ctx.cmds,
-        );
+                "独立包络"
+            };
+            ctx.text.draw_label(
+                env_tag,
+                &type_scale::CAPTION_10,
+                Rect::new(pr.x + 6.0, ruler_r.y, (pr.width - 12.0).max(0.0), ruler_h),
+                TextAlign::End,
+                if extras.envelope_linked {
+                    pal.select
+                } else {
+                    pal.playhead
+                },
+                ctx.cmds,
+            );
+        }
 
         let wave_r = Rect::new(
             pr.x + 4.0,
@@ -3835,6 +3897,14 @@ fn paint_clip_dock_editor(
             (pr.bottom() - ruler_r.bottom() - 8.0).max(8.0),
         );
         if is_midi {
+            let note_bounds = |start: f32, len: f32| {
+                if start >= 1.0 {
+                    return None;
+                }
+                let x = (wave_r.x + start.max(0.0) * wave_r.width).min(wave_r.right() - 2.0);
+                let width = (len * wave_r.width).max(2.0).min(wave_r.right() - x);
+                Some((x, width))
+            };
             if clip.id == vm.selected_clip_id && !vm.midi_notes.is_empty() {
                 let p_lo = vm.midi_notes.iter().map(|n| n.pitch).min().unwrap_or(48);
                 let p_hi = vm
@@ -3848,9 +3918,10 @@ fn paint_clip_dock_editor(
                 let span_p = (p_hi - p_lo + 1).max(1) as f32;
                 let note_h = (wave_r.height / span_p).clamp(2.5, 6.0);
                 for n in &vm.midi_notes {
-                    let nx = wave_r.x + (n.start_beat / span_b).clamp(0.0, 1.0) * wave_r.width;
-                    let nw =
-                        ((n.len_beats / span_b) * wave_r.width).clamp(2.0, wave_r.right() - nx);
+                    let Some((nx, nw)) = note_bounds(n.start_beat / span_b, n.len_beats / span_b)
+                    else {
+                        continue;
+                    };
                     let ny = wave_r.y
                         + ((p_hi - n.pitch) as f32 / span_p) * (wave_r.height - note_h).max(0.0);
                     ctx.cmds.push(Command::Rect {
@@ -3861,8 +3932,9 @@ fn paint_clip_dock_editor(
                 }
             } else if !clip.mini_notes.is_empty() {
                 for n in &clip.mini_notes {
-                    let nx = wave_r.x + n.start_norm.clamp(0.0, 1.0) * wave_r.width;
-                    let nw = (n.len_norm * wave_r.width).clamp(2.0, wave_r.right() - nx);
+                    let Some((nx, nw)) = note_bounds(n.start_norm, n.len_norm) else {
+                        continue;
+                    };
                     let ny = wave_r.y
                         + (1.0 - n.pitch_norm.clamp(0.0, 1.0)) * (wave_r.height - 4.0).max(0.0);
                     ctx.cmds.push(Command::Rect {
@@ -3916,35 +3988,37 @@ fn paint_clip_dock_editor(
             );
         }
 
-        // Linked vs Unlinked Clip Envelope preview curve
-        let mut env_path = PathData::new();
-        let env_pts: &[(f32, f32)] = if extras.envelope_linked {
-            &[(0.0, 0.38), (0.25, 0.25), (0.65, 0.30), (1.0, 0.22)]
-        } else {
-            &[(0.0, 0.60), (0.35, 0.20), (0.70, 0.55), (1.0, 0.32)]
-        };
-        for (i, &(tx, ty)) in env_pts.iter().enumerate() {
-            let pt = Point::new(wave_r.x + tx * wave_r.width, wave_r.y + ty * wave_r.height);
-            if i == 0 {
-                env_path.move_to(pt);
+        if !is_midi {
+            // Linked vs Unlinked Clip Envelope preview curve
+            let mut env_path = PathData::new();
+            let env_pts: &[(f32, f32)] = if extras.envelope_linked {
+                &[(0.0, 0.38), (0.25, 0.25), (0.65, 0.30), (1.0, 0.22)]
             } else {
-                env_path.line_to(pt);
+                &[(0.0, 0.60), (0.35, 0.20), (0.70, 0.55), (1.0, 0.32)]
+            };
+            for (i, &(tx, ty)) in env_pts.iter().enumerate() {
+                let pt = Point::new(wave_r.x + tx * wave_r.width, wave_r.y + ty * wave_r.height);
+                if i == 0 {
+                    env_path.move_to(pt);
+                } else {
+                    env_path.line_to(pt);
+                }
             }
+            let mut env_st = StrokeStyle::new(
+                1.25,
+                if extras.envelope_linked {
+                    pal.select.with_alpha(0.75)
+                } else {
+                    pal.playhead.with_alpha(0.85)
+                },
+            );
+            env_st.cap = LineCapStyle::Round;
+            ctx.cmds.push(Command::Path {
+                path: Arc::new(env_path),
+                fill: None,
+                stroke: Some(env_st),
+            });
         }
-        let mut env_st = StrokeStyle::new(
-            1.25,
-            if extras.envelope_linked {
-                pal.select.with_alpha(0.75)
-            } else {
-                pal.playhead.with_alpha(0.85)
-            },
-        );
-        env_st.cap = LineCapStyle::Round;
-        ctx.cmds.push(Command::Path {
-            path: Arc::new(env_path),
-            fill: None,
-            stroke: Some(env_st),
-        });
 
         // Live Playhead vertical marker inside preview strip
         let ph_norm = (vm.playhead_tick - clip.start_tick) / clip.length_ticks.max(1.0);
@@ -4286,6 +4360,41 @@ mod tests {
     }
 
     #[test]
+    fn bottom_tab_clip_editor_compact_midi_preserves_last_tick() {
+        let mut vm = crate::snapshot::test_fixture_vm();
+        let clip = vm
+            .clips
+            .iter()
+            .find(|c| c.kind == ClipKindVm::Midi)
+            .unwrap();
+        vm.selected_clip_id = clip.id;
+        vm.midi_notes = vec![crate::snapshot::MidiNoteVm {
+            start_beat: ((clip.length_ticks - 1.0) / PPQ) as f32,
+            len_beats: (1.0 / PPQ) as f32,
+            ..Default::default()
+        }];
+        let ws = Workspace {
+            bottom_tab: BottomTab::Clip,
+            ..Workspace::default()
+        };
+        let rect = Rect::new(280.0, 400.0, 520.0, 156.0);
+        let layout = layout_dock(rect, &vm, &ws);
+        let editor = layout.clip_editor.as_ref().unwrap();
+        assert!(editor.docked_piano_roll.is_none());
+        let right = editor.preview_rect.right() - 4.0;
+        let mut text = TextEngine::bundled_only();
+        let craft = ThemeCraft::for_theme(ThemeId::Night);
+        let mut cmds = Vec::new();
+        let mut ctx = PaintCtx::new(ThemeId::Night, &craft, &mut text, &mut cmds);
+        paint_dock(&mut ctx, rect, &layout, &vm, &ws, &InputState::new());
+        assert!(cmds.iter().any(|cmd| matches!(
+            cmd,
+            Command::Rect { rect, .. }
+                if (rect.right() - right).abs() < 0.01 && rect.width > 0.0 && rect.width <= 2.0
+        )));
+    }
+
+    #[test]
     fn bottom_tab_clip_editor_renders_audio_and_midi_across_all_five_themes() {
         let mut vm = crate::snapshot::test_fixture_vm();
         let ws = Workspace {
@@ -4317,9 +4426,12 @@ mod tests {
             let dock_l = layout_dock(dock_r, &vm, &ws);
             let clip_ed = dock_l.clip_editor.as_ref().expect("clip editor layout");
             assert!(!clip_ed.preview_rect.is_empty());
-            assert!(!clip_ed.warp_mode_btn.is_empty());
-            assert!(!clip_ed.follow_action_btn.is_empty());
-            assert!(!clip_ed.env_link_btn.is_empty());
+            let audio = clip_id == audio_id;
+            assert_eq!(!clip_ed.warp_mode_btn.is_empty(), audio);
+            assert_eq!(!clip_ed.follow_action_btn.is_empty(), audio);
+            assert_eq!(!clip_ed.env_link_btn.is_empty(), audio);
+            assert_eq!(clip_ed.docked_piano_roll.is_some(), !audio);
+            assert!(!clip_ed.transpose_knob.is_empty());
             for r in [
                 clip_ed.gain_knob,
                 clip_ed.transpose_knob,
@@ -4334,6 +4446,9 @@ mod tests {
                 clip_ed.env_link_btn,
                 clip_ed.preview_rect,
             ] {
+                if !audio && r.is_empty() {
+                    continue;
+                }
                 assert!(
                     r.x >= dock_l.body.x - 0.01
                         && r.right() <= dock_l.body.right() + 0.01
@@ -4346,12 +4461,22 @@ mod tests {
 
             let mut hits = HitStack::new();
             register_dock_hits(&dock_l, &mut hits);
-            assert!(hits
-                .hit(clip_ed.warp_mode_btn.center(), Sense::CLICK)
-                .is_some());
-            assert!(hits
-                .hit(clip_ed.env_link_btn.center(), Sense::CLICK)
-                .is_some());
+            assert_eq!(hits.get(ID_CLIP_DOCK_WARP_MODE).is_some(), audio);
+            assert_eq!(hits.get(ID_CLIP_DOCK_ENV_LINK).is_some(), audio);
+            if audio {
+                assert_eq!(
+                    hits.hit(clip_ed.warp_mode_btn.center(), Sense::CLICK)
+                        .unwrap()
+                        .id,
+                    ID_CLIP_DOCK_WARP_MODE
+                );
+                assert_eq!(
+                    hits.hit(clip_ed.env_link_btn.center(), Sense::CLICK)
+                        .unwrap()
+                        .id,
+                    ID_CLIP_DOCK_ENV_LINK
+                );
+            }
             assert!(hits
                 .hit(clip_ed.preview_rect.center(), Sense::CLICK)
                 .is_some());

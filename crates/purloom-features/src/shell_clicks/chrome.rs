@@ -443,44 +443,54 @@ impl V2Workbench {
                     return true;
                 }
             }
-            if let Some((item_id, item_name, item_sub, item_cat)) = self
-                .vm
-                .browser_items
-                .iter()
-                .find(|item| {
-                    id == sidebar::ID_ITEM_BASE.child(item.id)
-                        || id == sidebar::ID_ITEM_AUDITION_BASE.child(item.id)
-                })
-                .map(|i| (i.id, i.name.clone(), i.subtitle.clone(), i.category))
-            {
+            if let Some(item) = self.vm.browser_items.iter().find(|item| {
+                id == sidebar::ID_ITEM_BASE.child(item.id)
+                    || id == sidebar::ID_ITEM_AUDITION_BASE.child(item.id)
+            }) {
+                let item_id = item.id;
                 let audition_btn = id == sidebar::ID_ITEM_AUDITION_BASE.child(item_id);
                 if audition_btn {
                     self.input
                         .set_focus(Some(sidebar::ID_ITEM_BASE.child(item_id)), &mut Vec::new());
                 }
+                if !audition_btn && click_count >= 2 {
+                    if item.category == BrowserCategory::Clips
+                        && actions.last() == Some(&V2Action::StartBrowserAudition(item_id))
+                    {
+                        actions.pop();
+                    }
+                    actions.push(V2Action::TriggerBrowserItem(item_id));
+                } else if audition_btn
+                    || matches!(
+                        item.category,
+                        BrowserCategory::Samples | BrowserCategory::Clips | BrowserCategory::Files
+                    )
+                {
+                    let key = if item.entry_key.is_empty() {
+                        format!("row:{:?}:{item_id}", item.category)
+                    } else {
+                        item.entry_key.clone()
+                    };
+                    if audition_btn && self.auditioning_browser_key.as_ref() == Some(&key) {
+                        self.auditioning_browser_key = None;
+                        actions.push(V2Action::StopBrowserAudition);
+                        self.workspace.hover_hint = Some(format!("停止试听 › {}", item.name));
+                    } else {
+                        self.auditioning_browser_key = Some(key);
+                        actions.push(V2Action::StartBrowserAudition(item_id));
+                        self.workspace.hover_hint = Some(format!(
+                            "试听 › {} ({}) · 双击或拖拽到轨道插入",
+                            item.name, item.subtitle
+                        ));
+                    }
+                } else {
+                    self.workspace.hover_hint = Some(format!(
+                        "{} ({}) · 双击或拖拽插入",
+                        item.name, item.subtitle
+                    ));
+                }
                 for it in &mut self.vm.browser_items {
                     it.selected = it.id == item_id;
-                }
-                if audition_btn && self.auditioning_browser_item == Some(item_id) {
-                    self.auditioning_browser_item = None;
-                    self.workspace.hover_hint = Some(format!("停止试听 › {item_name}"));
-                } else {
-                    self.auditioning_browser_item = Some(item_id);
-                    let hint = if audition_btn
-                        || matches!(
-                            item_cat,
-                            BrowserCategory::Samples
-                                | BrowserCategory::Clips
-                                | BrowserCategory::Files
-                        ) {
-                        format!("试听 › {item_name} ({item_sub}) · 双击或拖拽到轨道插入")
-                    } else {
-                        format!("{item_name} ({item_sub}) · 双击或拖拽插入")
-                    };
-                    self.workspace.hover_hint = Some(hint);
-                }
-                if !audition_btn && click_count >= 2 {
-                    actions.push(V2Action::TriggerBrowserItem(item_id));
                 }
                 return true;
             }

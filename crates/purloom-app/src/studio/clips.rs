@@ -242,6 +242,32 @@ impl Studio {
     }
 
     pub fn set_clip_properties(&mut self, clips: &[ClipId], patch: ClipPropertyPatch) -> Applied {
+        self.apply_clip_properties(clips, patch, None)
+    }
+
+    pub(crate) fn set_displayed_clip_properties(
+        &mut self,
+        clip: ClipId,
+        mut patch: ClipPropertyPatch,
+    ) -> Applied {
+        let mut note_pitch = None;
+        if let Some(target) = patch
+            .pitch_semitones
+            .filter(|_| self.project.note_clip(clip).is_some())
+        {
+            let previous = self.clip_mix_props(clip).pitch_semitones.round();
+            patch.pitch_semitones = Some(target - previous);
+            note_pitch = Some(target);
+        }
+        self.apply_clip_properties(&[clip], patch, note_pitch)
+    }
+
+    fn apply_clip_properties(
+        &mut self,
+        clips: &[ClipId],
+        patch: ClipPropertyPatch,
+        note_pitch: Option<f32>,
+    ) -> Applied {
         if !self.is_open() {
             return refused();
         }
@@ -341,6 +367,9 @@ impl Studio {
                     if gain_db.is_finite() {
                         mix.gain_db = gain_db.clamp(CLIP_GAIN_MIN_DB, CLIP_GAIN_MAX_DB);
                     }
+                }
+                if let Some(pitch) = note_pitch {
+                    mix.pitch_semitones = pitch;
                 }
                 if mix != orig_mix {
                     commands.push(Command::SetClipMixProps {

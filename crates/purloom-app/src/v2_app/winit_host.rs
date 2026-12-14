@@ -341,7 +341,6 @@ impl V2App {
             self.controller
                 .workbench_mut()
                 .frame_physical(pw.get(), ph.get(), scale, dt, &events);
-        self.controller.sync_browser_audition();
 
         let mut immediate_dispatched = false;
         if std::mem::take(&mut self.close_after_frame)

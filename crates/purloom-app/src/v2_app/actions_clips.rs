@@ -240,23 +240,9 @@ impl V2Controller {
                     });
                 let gain = gain_db.filter(|v| v.is_finite());
 
-                let mut note_clip_target_pitch = None;
-                let pitch_semitones = if let Some(target_st) = *transpose {
-                    let clamped_st = (target_st as f32)
-                        .clamp(CLIP_PITCH_MIN_SEMITONES, CLIP_PITCH_MAX_SEMITONES);
-                    if is_note_clip {
-                        let prev_st =
-                            self.studio.clip_mix_props(cid).pitch_semitones.round() as i32;
-                        let delta = (clamped_st.round() as i32) - prev_st;
-                        note_clip_target_pitch = Some(clamped_st);
-                        (delta != 0).then_some(delta as f32)
-                    } else {
-                        Some(clamped_st)
-                    }
-                } else {
-                    None
-                };
-
+                let pitch_semitones = transpose.map(|target| {
+                    (target as f32).clamp(CLIP_PITCH_MIN_SEMITONES, CLIP_PITCH_MAX_SEMITONES)
+                });
                 let patch = ClipPropertyPatch {
                     start,
                     length,
@@ -270,26 +256,7 @@ impl V2Controller {
                 self.run_grouped_gesture(
                     ActiveGesture::ClipProperties(*clip_id),
                     *phase,
-                    move |studio| {
-                        let applied = studio.set_clip_properties(&[cid], patch);
-                        if applied.message.is_some() {
-                            return applied;
-                        }
-                        if let Some(target_pitch) = note_clip_target_pitch {
-                            let mut mix = studio.clip_mix_props(cid);
-                            if (mix.pitch_semitones - target_pitch).abs() > 1e-4 {
-                                mix.pitch_semitones = target_pitch;
-                                let mix_applied = studio.commit(CoreCommand::SetClipMixProps {
-                                    clip: cid,
-                                    props: (!mix.is_default()).then_some(mix),
-                                });
-                                if mix_applied.message.is_some() || mix_applied.changed {
-                                    return mix_applied;
-                                }
-                            }
-                        }
-                        applied
-                    },
+                    move |studio| studio.set_displayed_clip_properties(cid, patch),
                 );
             }
             V2Action::SplitSelectedAt(at) => {

@@ -387,7 +387,8 @@ pub struct V2Workbench {
     pub(crate) dock_followed_width: f32,
     pub(crate) dock_spring_track: u64,
     pub(crate) dock_pan: Option<(f32, f32)>,
-    pub(crate) auditioning_browser_item: Option<u64>,
+    project_scroll: sidebar::ProjectScroll,
+    pub(crate) auditioning_browser_key: Option<String>,
     pub(crate) last_frame_layout_passes: usize,
 }
 
@@ -455,7 +456,8 @@ impl V2Workbench {
             dock_followed_width: 0.0,
             dock_spring_track: 0,
             dock_pan: None,
-            auditioning_browser_item: None,
+            project_scroll: sidebar::ProjectScroll::default(),
+            auditioning_browser_key: None,
             last_frame_layout_passes: 0,
         }
     }
@@ -487,6 +489,8 @@ impl V2Workbench {
 
     /// A menu from the previous project must never edit a reused device ID.
     pub fn clear_project_transients(&mut self) {
+        self.project_scroll = sidebar::ProjectScroll::default();
+        self.auditioning_browser_key = None;
         self.context_menu = None;
         self.track_rename = None;
         self.inline_edit = None;
@@ -1051,7 +1055,9 @@ impl V2Workbench {
         let mut insp_l = regions
             .left
             .map(|r| inspector::layout_inspector_for(r, &self.vm, &self.workspace));
-        let mut side_l = regions.right.map(|r| sidebar::layout_sidebar(r, &self.vm));
+        let mut side_l = regions
+            .right
+            .map(|r| sidebar::layout_sidebar_with_scroll(r, &self.vm, &mut self.project_scroll));
         let mut dock_l = regions.bottom.map(|r| {
             device_dock::layout_dock_with_state(r, &self.vm, &self.workspace, &self.mod_dock)
         });
@@ -1506,7 +1512,9 @@ impl V2Workbench {
             insp_l = regions
                 .left
                 .map(|r| inspector::layout_inspector_for(r, &self.vm, &self.workspace));
-            side_l = regions.right.map(|r| sidebar::layout_sidebar(r, &self.vm));
+            side_l = regions.right.map(|r| {
+                sidebar::layout_sidebar_with_scroll(r, &self.vm, &mut self.project_scroll)
+            });
             dock_l = regions.bottom.map(|r| {
                 device_dock::layout_dock_with_state(r, &self.vm, &self.workspace, &self.mod_dock)
             });
@@ -5293,7 +5301,16 @@ mod w2_4_tests {
 
     #[test]
     fn clip_tab_warp_follow_env_link_and_mute_controls_update_state() {
-        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+        let mut vm = crate::snapshot::test_fixture_vm();
+        let audio = vm
+            .clips
+            .iter()
+            .find(|c| c.kind == crate::snapshot::ClipKindVm::Audio)
+            .unwrap();
+        vm.selected_clip_id = audio.id;
+        vm.selected_clip_ids = vec![audio.id];
+        vm.selected_track_id = audio.track_id;
+        let mut wb = V2Workbench::bundled_for_tests(vm);
         wb.workspace.reduced_motion = true;
         wb.workspace.bottom_open = true;
         wb.workspace.bottom_tab = BottomTab::Clip;

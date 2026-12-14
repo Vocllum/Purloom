@@ -718,6 +718,123 @@ fn pv6_02_transport_capsule_follows_all_7_themes_and_custom_json_with_aa_contras
     assert_ne!(night_bg, Color::rgb(0x07, 0x09, 0x0D));
 }
 
+mod lifecycle_support;
+
+fn inspector_midi_session() -> V2HeadlessApp {
+    let mut app = piano_with_selection();
+    let wb = app.workbench_mut();
+    wb.set_view_mode(ViewMode::Arrange);
+    wb.workspace.left_open = true;
+    wb.workspace.bottom_tab = purloom_ui_core::BottomTab::Clip;
+    wb.workspace.bottom_open = true;
+    wb.workspace.bottom_height = 264.0;
+    wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &[]);
+    app
+}
+
+#[test]
+fn inspector_midi_only_offers_applicable_clip_controls() {
+    let mut app = inspector_midi_session();
+    let controls = [
+        inspector::ID_INSP_CLIP_GAIN,
+        inspector::ID_INSP_CLIP_LOOP,
+        device_dock::ID_CLIP_DOCK_GAIN,
+        device_dock::ID_CLIP_DOCK_LOOP,
+        device_dock::ID_CLIP_DOCK_LOOP_START,
+        device_dock::ID_CLIP_DOCK_LOOP_LEN,
+        device_dock::ID_CLIP_DOCK_MUTE,
+        device_dock::ID_CLIP_DOCK_FADE_IN,
+        device_dock::ID_CLIP_DOCK_FADE_OUT,
+        device_dock::ID_CLIP_DOCK_PITCH_FINE,
+        device_dock::ID_CLIP_DOCK_WARP_MODE,
+        device_dock::ID_CLIP_DOCK_STRETCH_RATIO,
+        device_dock::ID_CLIP_DOCK_ENV_LINK,
+        device_dock::ID_CLIP_DOCK_FOLLOW_ACTION,
+    ];
+    for kind in [ClipKindVm::Midi, ClipKindVm::Audio, ClipKindVm::Midi] {
+        let clip = app.vm().clips.iter().find(|c| c.kind == kind).unwrap();
+        app.dispatch_actions(&[
+            V2Action::SelectTrack(clip.track_id),
+            V2Action::SelectClip(clip.id),
+        ]);
+        app.workbench_mut().frame(1920, 1080, 1.0, 1.0 / 60.0, &[]);
+        let hits = app.workbench().hit_stack();
+        assert!(hits.get(inspector::ID_INSP_CLIP_TRANSPOSE).is_some());
+        assert!(hits.get(device_dock::ID_CLIP_DOCK_TRANSPOSE).is_some());
+        assert!(hits.get(device_dock::ID_CLIP_DOCK_OPEN_EDIT).is_some());
+        let wrong: Vec<_> = controls
+            .into_iter()
+            .filter(|id| hits.get(*id).is_some() != (kind == ClipKindVm::Audio))
+            .collect();
+        assert!(wrong.is_empty(), "{kind:?} unexpected controls: {wrong:?}");
+    }
+}
+
+#[test]
+fn inspector_midi_wheel_transpose_undo_redo_reopen_preserves_performance() {
+    let tmp = lifecycle_support::Temp::new("inspector-midi");
+    let mut app = inspector_midi_session();
+    let clip = ClipId(app.vm().selected_clip_id);
+    let notes = |studio: &Studio| studio.project().note_clip(clip).unwrap().notes().to_vec();
+    let before = notes(app.studio());
+    assert!(!before.is_empty());
+    let mix = purloom_core::ClipMixProps {
+        gain_db: -3.5,
+        loop_enabled: true,
+        loop_length_ticks: Some(purloom_core::Tick(960)),
+        ..app.studio().clip_mix_props(clip)
+    };
+    assert!(app.studio_mut().set_clip_mix_props(clip, Some(mix)).changed);
+    app.poll_and_sync(0.1);
+    let pos = app
+        .workbench()
+        .hit_stack()
+        .get(inspector::ID_INSP_CLIP_TRANSPOSE)
+        .unwrap()
+        .rect
+        .center();
+    app.tick(
+        1920,
+        1080,
+        1.0,
+        1.0 / 60.0,
+        &[InputEvent::Wheel {
+            pos,
+            delta: Point::new(0.0, 1.0),
+            mods: Modifiers::default(),
+        }],
+        0.2,
+    );
+    let mut after = before.clone();
+    for note in &mut after {
+        note.key += 1;
+    }
+    let shifted_mix = purloom_core::ClipMixProps {
+        pitch_semitones: mix.pitch_semitones + 1.0,
+        ..mix
+    };
+    assert_eq!(notes(app.studio()), after);
+    assert_eq!(app.studio().clip_mix_props(clip), shifted_mix);
+    app.dispatch_actions(&[V2Action::Undo]);
+    assert_eq!(app.studio().clip_mix_props(clip), mix);
+    assert_eq!(
+        notes(app.studio()),
+        before,
+        "one undo must restore notes and semitone readout"
+    );
+    app.dispatch_actions(&[V2Action::Redo]);
+    assert_eq!(notes(app.studio()), after);
+    assert_eq!(app.studio().clip_mix_props(clip), shifted_mix);
+    let folder = tmp.join("transposed");
+    app.dispatch_actions(&[V2Action::SaveAs {
+        folder: Some(folder.clone()),
+    }]);
+    assert!(!app.studio().is_dirty());
+    let reopened = Studio::open_folder(&folder, null_services()).unwrap();
+    assert_eq!(notes(&reopened), after);
+    assert_eq!(reopened.clip_mix_props(clip), shifted_mix);
+}
+
 #[test]
 fn comp_empty_track_has_no_clip_edit_targets() {
     let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();

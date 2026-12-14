@@ -1,5 +1,5 @@
 use purloom_gfx::{Color, Command, Point, Rect};
-use purloom_ui_core::{radius, type_scale, InputState, TextAlign};
+use purloom_ui_core::{radius, type_scale, InputState, TextAlign, WidgetId};
 use purloom_widgets::{draw_pill_button, Icon, PaintCtx, PillVariant, WidgetState};
 
 use crate::snapshot::{StudioViewModel, TrackKindVm};
@@ -8,6 +8,72 @@ use super::{
     SidebarHits, ID_PROJ_DEVICE_BASE, ID_PROJ_DEVICE_BYPASS_BASE, ID_PROJ_EXPORT_DAWPROJECT,
     ID_PROJ_EXPORT_MIDI, ID_PROJ_EXPORT_WAV, ID_PROJ_SAVE, ID_PROJ_TRACK_BASE,
 };
+
+#[derive(Default)]
+pub(crate) struct ProjectScroll {
+    pub(super) track_id: u64,
+    pub(super) tracks: ListScroll,
+    pub(super) devices: ListScroll,
+}
+
+impl ProjectScroll {
+    pub(crate) fn scroll(&mut self, id: WidgetId, delta_y: f32) -> bool {
+        let pane = if id == super::ID_PROJ_TRACK_LIST {
+            &mut self.tracks
+        } else if id == super::ID_PROJ_DEVICE_LIST {
+            &mut self.devices
+        } else {
+            return false;
+        };
+        if delta_y.is_finite() {
+            pane.offset = (pane.offset - delta_y).clamp(0.0, pane.limit);
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ListScroll {
+    pub(super) offset: f32,
+    limit: f32,
+}
+
+impl ListScroll {
+    pub(super) fn layout(
+        &mut self,
+        viewport: Rect,
+        ids: impl ExactSizeIterator<Item = u64>,
+    ) -> (Vec<(u64, Rect)>, Option<Rect>) {
+        const STEP: f32 = 26.0;
+        const HEIGHT: f32 = 24.0;
+        let content = (ids.len() as f32 * STEP - (STEP - HEIGHT)).max(0.0);
+        self.limit = (content - viewport.height).max(0.0);
+        self.offset = self.offset.clamp(0.0, self.limit);
+        let thumb = (self.limit > 0.0).then(|| {
+            let h = (viewport.height * viewport.height / content)
+                .max(18.0)
+                .min(viewport.height);
+            Rect::new(
+                viewport.right() - 4.0,
+                viewport.y + (viewport.height - h) * (self.offset / self.limit),
+                3.0,
+                h,
+            )
+        });
+        let width = (viewport.width - if thumb.is_some() { 7.0 } else { 0.0 }).max(0.0);
+        let rows = ids
+            .enumerate()
+            .skip((self.offset / STEP) as usize)
+            .map(|(i, id)| {
+                let y = viewport.y + (i as f32 * STEP - self.offset);
+                (id, Rect::new(viewport.x, y, width, HEIGHT))
+            })
+            .take_while(|(_, r)| r.y < viewport.bottom())
+            .filter(|(_, r)| r.bottom() > viewport.y)
+            .collect();
+        (rows, thumb)
+    }
+}
 
 pub(super) fn paint_project_tab(
     ctx: &mut PaintCtx<'_>,
@@ -80,7 +146,7 @@ pub(super) fn paint_project_tab(
         ctx.cmds,
     );
     let stats_line = format!(
-        "{} 轨道 · {} 片段 · Master {:.1} LUFS",
+        "{} 轨道 · {} 片段 · 主输出 {:.1} LUFS",
         vm.tracks.len(),
         vm.clips.len(),
         vm.master_lufs
@@ -161,11 +227,11 @@ pub(super) fn paint_project_tab(
             });
             let kind_tag = match tr.kind {
                 TrackKindVm::Midi => "MIDI",
-                TrackKindVm::Audio => "Audio",
-                TrackKindVm::AudioOrInstrument => "Hybrid",
-                TrackKindVm::Group => "Group",
-                TrackKindVm::Return => "Ret",
-                TrackKindVm::Master => "Master",
+                TrackKindVm::Audio => "音频",
+                TrackKindVm::AudioOrInstrument => "混合",
+                TrackKindVm::Group => "编组",
+                TrackKindVm::Return => "返回",
+                TrackKindVm::Master => "主输出",
             };
             ctx.text.draw_label(
                 &tr.name,
@@ -294,6 +360,17 @@ pub(super) fn paint_project_tab(
         }
     }
     ctx.cmds.push(Command::PopClip);
+
+    for thumb in [layout.project_tracks_thumb, layout.project_devices_thumb]
+        .into_iter()
+        .flatten()
+    {
+        ctx.cmds.push(Command::Rect {
+            rect: thumb,
+            radius: 1.5,
+            color: pal.line_strong.with_alpha(0.85),
+        });
+    }
 
     // 4. Export Actions Footer
     let exp_hdr_y = layout.project_export_wav.y - 18.0;

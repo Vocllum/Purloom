@@ -187,7 +187,6 @@ pub struct V2Controller {
     pub(crate) preferred_sample_rate: Option<u32>,
     pub(crate) preferred_buffer_size: Option<u32>,
     pub(crate) param_mod_overrides: BTreeMap<(u64, String), f32>,
-    pub(crate) last_audition_hint: Option<String>,
     pub(crate) custom_backdrop_source_path: Option<PathBuf>,
     pub(crate) minimized: bool,
     pub(crate) maximized: bool,

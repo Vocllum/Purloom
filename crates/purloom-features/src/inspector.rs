@@ -267,10 +267,12 @@ pub(crate) fn layout_inspector_for(
             }
         }
         // Clip section
-        if inspector_clip(vm).is_some() {
+        if let Some(clip) = inspector_clip(vm) {
             let row2_y = y + 18.0 + 36.0 + 14.0;
-            clip_loop = Rect::new(rect.x + pad, row2_y, cw3, 20.0);
-            clip_gain = Rect::new(rect.x + pad + (cw3 + gap3), row2_y, cw3, 20.0);
+            if clip.kind == ClipKindVm::Audio {
+                clip_loop = Rect::new(rect.x + pad, row2_y, cw3, 20.0);
+                clip_gain = Rect::new(rect.x + pad + (cw3 + gap3), row2_y, cw3, 20.0);
+            }
             clip_transpose = Rect::new(rect.x + pad + (cw3 + gap3) * 2.0, row2_y, cw3, 20.0);
         }
         if show_quantize {
@@ -952,18 +954,29 @@ pub fn paint_inspector(
             ],
         );
         y += 36.0;
+        let midi = inspected_clip.is_some_and(|clip| clip.kind == ClipKindVm::Midi);
         draw_3col_fields_with_ids(
             ctx,
             rect.x + pad,
             y,
             inner_w,
             [
-                ("循环", loop_str.as_str(), Some(ID_INSP_CLIP_LOOP), loop_mix),
-                ("增益", gain_str.as_str(), Some(ID_INSP_CLIP_GAIN), gain_mix),
+                (
+                    "循环",
+                    if midi { "仅音频" } else { &loop_str },
+                    (!layout.clip_loop.is_empty()).then_some(ID_INSP_CLIP_LOOP),
+                    !midi && loop_mix,
+                ),
+                (
+                    "增益",
+                    if midi { "仅音频" } else { &gain_str },
+                    (!layout.clip_gain.is_empty()).then_some(ID_INSP_CLIP_GAIN),
+                    !midi && gain_mix,
+                ),
                 (
                     "移调",
                     trans_str.as_str(),
-                    Some(ID_INSP_CLIP_TRANSPOSE),
+                    (!layout.clip_transpose.is_empty()).then_some(ID_INSP_CLIP_TRANSPOSE),
                     trans_mix,
                 ),
             ],
@@ -1247,7 +1260,9 @@ fn draw_3col_fields_with_ids(
             pal.muted,
             ctx.cmds,
         );
-        let st = wid.map_or(WidgetState::NORMAL, |id| WidgetState::from_input(id, input));
+        let st = wid.map_or(WidgetState::NORMAL.disabled(true), |id| {
+            WidgetState::from_input(id, input)
+        });
         draw_mixed_scrub_field(
             ctx,
             Rect::new(cx, y + 14.0, cw, 20.0),
@@ -1524,7 +1539,16 @@ mod tests {
 
     #[test]
     fn inspector_empty_selection_does_not_edit_first_clip() {
-        let mut wb = crate::V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+        let mut vm = crate::snapshot::test_fixture_vm();
+        let audio = vm
+            .clips
+            .iter()
+            .find(|c| c.kind == ClipKindVm::Audio)
+            .unwrap();
+        vm.selected_track_id = audio.track_id;
+        vm.selected_clip_id = audio.id;
+        vm.selected_clip_ids = vec![audio.id];
+        let mut wb = crate::V2Workbench::bundled_for_tests(vm);
         wb.workspace.left_open = true;
         wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
         let gain = wb.hits.get(ID_INSP_CLIP_GAIN).unwrap().rect.center();
@@ -1604,15 +1628,22 @@ mod tests {
             wb.set_view_mode(mode);
             wb.workspace.left_open = true;
             wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
-            assert!(wb.hits.get(ID_INSP_CLIP_LOOP).is_some());
+            let is_audio = kind == ClipKindVm::Audio;
+            assert_eq!(wb.hits.get(ID_INSP_CLIP_LOOP).is_some(), is_audio);
+            assert_eq!(wb.hits.get(ID_INSP_CLIP_GAIN).is_some(), is_audio);
             assert!(wb.hits.get(ID_INSP_CLIP_TRANSPOSE).is_some());
-            let pos = wb.hits.get(ID_INSP_CLIP_GAIN).unwrap().rect.center();
+            let field = if is_audio {
+                ID_INSP_CLIP_GAIN
+            } else {
+                ID_INSP_CLIP_TRANSPOSE
+            };
+            let pos = wb.hits.get(field).unwrap().rect.center();
             let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[wheel_at(pos)]);
             assert!(
                 out.actions.iter().any(|a| matches!(
                     a,
-                    crate::V2Action::SetClipProperties { clip_id, gain_db: Some(_), .. }
-                        if *clip_id == id
+                    crate::V2Action::SetClipProperties { clip_id, gain_db, transpose, .. }
+                        if *clip_id == id && gain_db.is_some() == is_audio && transpose.is_some() != is_audio
                 )),
                 "{mode:?} {kind:?}"
             );
