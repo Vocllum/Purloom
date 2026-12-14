@@ -198,10 +198,14 @@ impl Studio {
         if slot.bus_id() != track.0 {
             return Err(PluginError::LoadFailed("插件槽与目标轨道不匹配".to_owned()));
         }
-        self.bind_external_plugin(slot)
+        self.bind_external_plugin(slot, None)
     }
 
-    fn bind_external_plugin(&mut self, slot: HostedPluginSlot) -> Result<WorkerFence, PluginError> {
+    fn bind_external_plugin(
+        &mut self,
+        slot: HostedPluginSlot,
+        insert: Option<crate::export::ExportInsert>,
+    ) -> Result<WorkerFence, PluginError> {
         let slot_id = slot.slot_id();
         let track_id = TrackId(slot.bus_id());
         let descriptor = slot.descriptor().clone();
@@ -222,6 +226,7 @@ impl Studio {
                 descriptor,
                 monitor,
                 offline_slot,
+                insert,
             },
         );
         Ok(fence)
@@ -302,6 +307,11 @@ impl Studio {
             }
             state.verified_bytes()?;
         }
+        let insert = crate::export::ExportInsert {
+            config: self.plugin_backend.config().clone(),
+            spec: self.plugin_backend.resolve_spec(&descriptor)?,
+            state: saved.cloned(),
+        };
         let mut slot = HostedPluginSlot::instantiate(
             slot_id,
             track.0,
@@ -324,7 +334,7 @@ impl Studio {
         } else {
             Vec::new()
         };
-        let fence = self.bind_external_plugin(slot)?;
+        let fence = self.bind_external_plugin(slot, Some(insert))?;
         Ok((fence, outcomes))
     }
 
@@ -334,9 +344,9 @@ impl Studio {
             let offline = self
                 .plugin_records
                 .get_mut(&id)
-                .and_then(|r| r.offline_slot.take());
+                .and_then(|r| r.offline_slot.take().map(|slot| (slot, r.insert.clone())));
             let restored = match offline {
-                Some(slot) => self.bind_external_plugin(*slot),
+                Some((slot, insert)) => self.bind_external_plugin(*slot, insert),
                 None => self.recover_external_plugin(id).map(|(fence, _)| fence),
             };
             if let Err(error) = restored {

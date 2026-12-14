@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::ops::Range;
@@ -11,8 +12,9 @@ use purloom_devices::ModuleRegistry;
 
 use crate::plan::MAX_PLAN_FRAMES;
 use crate::{
-    compile_with_edge_fade, compile_with_project_fades, prepare_assets, render_blocks,
-    CompileError, Compiled, Diagnostic, EngineConfig, RenderError,
+    compile_with_edge_fade, compile_with_plugin_latencies, compile_with_project_fades,
+    prepare_assets, render_blocks, BypassPolicy, CompileError, Compiled, Diagnostic,
+    DiagnosticKind, EngineConfig, GraphDiag, HostedPluginSlot, PluginStatus, RenderError,
 };
 
 mod heard;
@@ -141,6 +143,7 @@ pub fn export_project<W: Write>(
         settings,
         None,
         1,
+        Vec::new(),
         out,
     )
 }
@@ -154,6 +157,29 @@ pub fn export_project_with_dag_workers<W: Write>(
     dag_workers: usize,
     out: W,
 ) -> Result<ExportReport, ExportError> {
+    export_project_with_inserts(
+        project,
+        store,
+        registry,
+        engine_rate,
+        settings,
+        dag_workers,
+        Vec::new(),
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_project_with_inserts<W: Write>(
+    project: &Project,
+    store: &mut AssetStore,
+    registry: &ModuleRegistry,
+    engine_rate: u32,
+    settings: &ExportSettings,
+    dag_workers: usize,
+    inserts: Vec<HostedPluginSlot>,
+    out: W,
+) -> Result<ExportReport, ExportError> {
     export(
         project,
         store,
@@ -162,6 +188,7 @@ pub fn export_project_with_dag_workers<W: Write>(
         settings,
         None,
         dag_workers,
+        inserts,
         out,
     )
 }
@@ -184,6 +211,7 @@ pub fn export_project_with_edge_fade<W: Write>(
         settings,
         Some(edge_fade_ms),
         1,
+        Vec::new(),
         out,
     )
 }
@@ -197,15 +225,65 @@ fn export<W: Write>(
     settings: &ExportSettings,
     edge_fade_ms: Option<f64>,
     dag_workers: usize,
+    inserts: Vec<HostedPluginSlot>,
     out: W,
 ) -> Result<ExportReport, ExportError> {
-    let rate = export_rate(settings.rate, engine_rate)?;
+    let rate = settings.rate.resolve(engine_rate)?;
     prepare_assets(project, store, rate)?;
-    let compiled = match edge_fade_ms {
+    let mut latencies = BTreeMap::new();
+    let mut monitors = Vec::with_capacity(inserts.len());
+    for slot in &inserts {
+        let latency = slot.latency_samples();
+        if latencies.insert(slot.bus_id(), latency).is_some() {
+            return Err(io::Error::other("多个外部插件占用同一导出轨道").into());
+        }
+        monitors.push((slot.descriptor().stable_id.clone(), latency, slot.monitor()));
+    }
+    let mut compiled = match edge_fade_ms {
         Some(ms) => compile_with_edge_fade(project, store, registry, rate, ms),
-        None => compile_with_project_fades(project, store, registry, rate),
+        None if latencies.is_empty() => compile_with_project_fades(project, store, registry, rate),
+        None => compile_with_plugin_latencies(
+            project,
+            store,
+            registry,
+            rate,
+            BypassPolicy::LatencyPreservingBypass,
+            &latencies,
+        ),
     }?;
-    let span = export_span(project, &compiled, settings, rate)?;
+    if !inserts.is_empty()
+        && compiled.diagnostics.iter().any(|d| {
+            matches!(
+                d.kind,
+                DiagnosticKind::Graph(GraphDiag::TooLarge("latency"))
+            )
+        })
+    {
+        return Err(io::Error::other("外部插件延迟超过工程补偿上限").into());
+    }
+    for slot in inserts {
+        let bus = slot.bus_id();
+        if !compiled.plan.exchange_plugins(bus, &mut vec![slot]) {
+            return Err(io::Error::other(format!("导出时找不到插件轨道 {bus}")).into());
+        }
+    }
+    let mut span = export_span(project, &compiled, settings, rate)?;
+    // The mixer aligns parallel paths to the latest bus, not to the requested output frame.
+    let mut priming = if latencies.values().any(|delay| *delay != 0) {
+        u64::from(compiled.summary.total_latency_frames)
+    } else {
+        0
+    };
+    if matches!(settings.range, ExportRange::Arrangement) && matches!(settings.tail, Tail::Auto) {
+        span.frames = span
+            .frames
+            .checked_sub(priming)
+            .ok_or(ExportError::TooLarge)?;
+    }
+    let render_frames = span
+        .frames
+        .checked_add(priming)
+        .ok_or(ExportError::TooLarge)?;
     let dither = settings
         .dither
         .unwrap_or_else(|| settings.format.default_dither());
@@ -227,9 +305,27 @@ fn export<W: Write>(
         config,
         compiled.plan,
         span.start,
-        span.frames,
+        render_frames,
         EXPORT_BLOCK_FRAMES,
-        |block| writer.write_frames(block),
+        |block| {
+            for (id, latency, monitor) in &monitors {
+                if monitor.status() != PluginStatus::Ready
+                    || monitor.fault_count() != 0
+                    || monitor.latency_frames() != *latency
+                {
+                    return Err(WavError::Io(io::Error::other(format!(
+                        "插件 {id} 处理失败或延迟已改变，未发布此导出"
+                    ))));
+                }
+            }
+            let discard = priming.min((block.len() / usize::from(EXPORT_CHANNELS)) as u64);
+            priming -= discard;
+            let published = &block[discard as usize * usize::from(EXPORT_CHANNELS)..];
+            if published.is_empty() {
+                return Ok(());
+            }
+            writer.write_frames(published)
+        },
     )
     .map_err(|error| match error {
         RenderError::Sink(error) => wav_error(error),
@@ -246,14 +342,16 @@ fn export<W: Write>(
     })
 }
 
-fn export_rate(rate: ExportRate, engine_rate: u32) -> Result<u32, ExportError> {
-    match rate {
-        ExportRate::Hz(hz) if EXPORT_RATES.contains(&hz) => Ok(hz),
-        ExportRate::Current if (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&engine_rate) => {
-            Ok(engine_rate)
+impl ExportRate {
+    pub fn resolve(self, engine_rate: u32) -> Result<u32, ExportError> {
+        match self {
+            ExportRate::Hz(hz) if EXPORT_RATES.contains(&hz) => Ok(hz),
+            ExportRate::Current if (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&engine_rate) => {
+                Ok(engine_rate)
+            }
+            ExportRate::Hz(hz) => Err(ExportError::Rate(hz)),
+            ExportRate::Current => Err(ExportError::Rate(engine_rate)),
         }
-        ExportRate::Hz(hz) => Err(ExportError::Rate(hz)),
-        ExportRate::Current => Err(ExportError::Rate(engine_rate)),
     }
 }
 

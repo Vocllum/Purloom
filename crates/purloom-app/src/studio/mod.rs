@@ -197,6 +197,7 @@ pub(super) struct HostedPluginRecord {
     pub(super) descriptor: PluginDescriptor,
     pub(super) monitor: Arc<HostedPluginMonitor>,
     pub(super) offline_slot: Option<Box<HostedPluginSlot>>,
+    pub(super) insert: Option<crate::export::ExportInsert>,
 }
 
 pub struct Studio {

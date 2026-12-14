@@ -152,9 +152,17 @@ pub struct PluginWorkerSupervisor {
     pub(super) wire_scratch: Vec<u8>,
     pub(super) planar_scratch: Vec<f32>,
     pub(super) planar_out_scratch: Vec<f32>,
+    offline: bool,
 }
 
 impl PluginWorkerSupervisor {
+    /// Live playback can fall back to dry audio, but offline media must not silently do so.
+    #[must_use]
+    pub fn for_offline_render(mut self) -> Self {
+        self.offline = true;
+        self
+    }
+
     #[must_use]
     pub const fn generation(&self) -> WorkerGeneration {
         self.generation
@@ -491,7 +499,7 @@ impl PluginInstance for PluginWorkerSupervisor {
         audio_in: &[&[f32]],
         audio_out: &mut [&mut [f32]],
         events: &[Event],
-        _param_mods: &[ParamModEvent],
+        param_mods: &[ParamModEvent],
     ) -> Result<(), PluginError> {
         let frames = audio_out
             .first()
@@ -557,6 +565,12 @@ impl PluginInstance for PluginWorkerSupervisor {
             }
         }
 
+        if self.offline && (param_count + midi_count != events.len() || !param_mods.is_empty()) {
+            return Err(PluginError::ProcessFailed(
+                "cannot faithfully forward all offline plugin events".to_owned(),
+            ));
+        }
+        let latency = self.latency_samples;
         let input_buf = std::mem::take(&mut self.planar_scratch);
         let mut output_buf = std::mem::take(&mut self.planar_out_scratch);
         let outcome = self.process_stereo_block_with_events(
@@ -582,6 +596,11 @@ impl PluginInstance for PluginWorkerSupervisor {
         self.planar_scratch = input_buf;
         self.planar_out_scratch = output_buf;
 
+        if self.offline && (outcome.bypassed || outcome.latency_samples != latency) {
+            return Err(PluginError::ProcessFailed(
+                "plugin bypassed or changed latency during offline render".to_owned(),
+            ));
+        }
         match outcome.fault {
             None => Ok(()),
             Some(SupervisorFault::WatchdogTimeout { generation, .. }) => {

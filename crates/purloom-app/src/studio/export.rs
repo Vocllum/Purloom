@@ -6,7 +6,7 @@ use purloom_audio_io::DEFAULT_BUDGET_BYTES;
 use super::lifecycle::BUSY;
 use super::{refused, Studio, StudioEvent};
 use crate::editor::Applied;
-use crate::export::ExportPublication;
+use crate::export::{ExportMix, ExportPublication, MixInsert};
 use crate::export_job::{ExportEnd, ExportJob, ExportProgress, ExportRequest};
 use crate::lifecycle::project_file;
 
@@ -135,15 +135,38 @@ impl Studio {
         if self.lifecycle.replacing_or_closing() {
             return Err(BUSY.to_owned());
         }
+        let mut mix = ExportMix::new(self.dag_workers);
+        for (&slot_id, record) in &self.plugin_records {
+            if record.monitor.status() != purloom_engine::PluginStatus::Ready
+                || record.monitor.is_auto_bypassed()
+            {
+                return Err(format!(
+                    "插件 {} 未正常运行，请先排除故障再导出。",
+                    record.descriptor.name
+                ));
+            }
+            let insert = record.insert.clone().ok_or_else(|| {
+                format!(
+                    "插件 {} 无法独立渲染，未导出未经处理的声音。",
+                    record.descriptor.name
+                )
+            })?;
+            mix.inserts.push(MixInsert {
+                slot_id,
+                bus_id: record.track_id.0,
+                descriptor: record.descriptor.clone(),
+                insert,
+            });
+        }
         let wake = Arc::clone(&self.exec.wake);
-        let job = ExportJob::start_with_options_and_workers(
+        let job = ExportJob::start_with_mix(
             self.isolated_export_project(),
             file,
             request,
             wake,
             asset_budget_bytes,
             publication,
-            self.dag_workers,
+            mix,
         )?;
         self.export = Some(job);
         Ok(())

@@ -4,16 +4,13 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use purloom_audio_io::{AssetStore, Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
+use purloom_audio_io::{Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
 use purloom_core::Project;
-use purloom_engine::{
-    export_project_with_dag_workers, ExportRange, ExportRate, ExportSettings, ModuleRegistry,
-    MAX_DAG_WORKERS,
-};
+use purloom_engine::{ExportRange, ExportRate, ExportSettings};
 
 use crate::export::{
     absolute, begin_with_publication, check_range, describe, run_export, settings_for,
-    ExportAssets, ExportPublication, Failure, Gauge, Pace, PendingFile, Rendered,
+    ExportAssets, ExportMix, ExportPublication, Failure, Gauge, Pace, PendingFile, Rendered,
 };
 use crate::lifecycle::{project_folder, run_guarded};
 
@@ -171,27 +168,27 @@ impl ExportJob {
         asset_budget_bytes: u64,
         publication: ExportPublication,
     ) -> Result<Self, String> {
-        Self::start_with_options_and_workers(
+        Self::start_with_mix(
             project,
             project_file,
             request,
             wake,
             asset_budget_bytes,
             publication,
-            1,
+            ExportMix::new(1),
         )
     }
 
-    pub(crate) fn start_with_options_and_workers(
+    pub(crate) fn start_with_mix(
         project: Project,
         project_file: PathBuf,
         request: ExportRequest,
         wake: Arc<dyn Fn() + Send + Sync>,
         asset_budget_bytes: u64,
         publication: ExportPublication,
-        dag_workers: usize,
+        mix: ExportMix,
     ) -> Result<Self, String> {
-        Self::launch_with_workers(
+        Self::launch_with_mix(
             project,
             project_file,
             request,
@@ -200,7 +197,7 @@ impl ExportJob {
             publication,
             false,
             run_export,
-            dag_workers,
+            mix,
         )
     }
 
@@ -215,7 +212,7 @@ impl ExportJob {
         allow_unavailable: bool,
         run: Run,
     ) -> Result<Self, String> {
-        Self::launch_with_workers(
+        Self::launch_with_mix(
             project,
             project_file,
             request,
@@ -224,12 +221,12 @@ impl ExportJob {
             publication,
             allow_unavailable,
             run,
-            1,
+            ExportMix::new(1),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch_with_workers(
+    fn launch_with_mix(
         project: Project,
         project_file: PathBuf,
         request: ExportRequest,
@@ -238,7 +235,7 @@ impl ExportJob {
         publication: ExportPublication,
         allow_unavailable: bool,
         run: Run,
-        dag_workers: usize,
+        mix: ExportMix,
     ) -> Result<Self, String> {
         let project_file = absolute(&project_file);
         check_range(&request.range).map_err(|failure| failure.into_lines().join("\n"))?;
@@ -246,7 +243,6 @@ impl ExportJob {
             begin_with_publication(&request.output, &project_file, &project, publication)
                 .map_err(|failure| failure.into_lines().join("\n"))?;
         pending.pin();
-        let dag_workers = dag_workers.clamp(1, MAX_DAG_WORKERS);
         let gauge = Arc::new(Gauge::default());
         let (sender, ends) = mpsc::channel();
         let worker_gauge = Arc::clone(&gauge);
@@ -257,7 +253,7 @@ impl ExportJob {
                     gauge: &worker_gauge,
                     wake: wake.as_ref(),
                 };
-                let end = render_with_workers(
+                let end = render_with_mix(
                     &project,
                     &project_file,
                     &request,
@@ -266,7 +262,7 @@ impl ExportJob {
                     pending,
                     pace,
                     run,
-                    dag_workers,
+                    mix,
                 );
                 if sender.send(end).is_ok() {
                     pace.ring();
@@ -364,7 +360,7 @@ fn render(
     pace: Pace<'_>,
     run: Run,
 ) -> ExportEnd {
-    render_with_workers(
+    render_with_mix(
         project,
         project_file,
         request,
@@ -373,12 +369,12 @@ fn render(
         pending,
         pace,
         run,
-        1,
+        ExportMix::new(1),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_with_workers(
+fn render_with_mix(
     project: &Project,
     project_file: &Path,
     request: &ExportRequest,
@@ -387,7 +383,7 @@ fn render_with_workers(
     pending: PendingFile,
     pace: Pace<'_>,
     run: Run,
-    dag_workers: usize,
+    mix: ExportMix,
 ) -> ExportEnd {
     let settings = settings_for(
         request.rate,
@@ -399,48 +395,19 @@ fn render_with_workers(
     let assets = ExportAssets {
         budget_bytes: asset_budget_bytes,
         allow_unavailable,
+        mix,
     };
-    if dag_workers <= 1 {
-        return end_of(run_guarded(|| {
-            Ok(run(
-                project,
-                media_root,
-                request.engine_rate,
-                &settings,
-                assets,
-                pending,
-                pace,
-            )
-            .map(|rendered| summarize(project, &request.output, request.format, rendered)))
-        }));
-    }
     end_of(run_guarded(|| {
-        let out: Result<ExportSummary, Failure> = (|| {
-            if pace.gauge.is_cancelled() {
-                return Err(Failure::Cancelled);
-            }
-            let mut pending = pending;
-            let registry = ModuleRegistry::builtin();
-            let mut store = AssetStore::new(media_root.to_path_buf(), assets.budget_bytes);
-            let report = export_project_with_dag_workers(
-                project,
-                &mut store,
-                &registry,
-                request.engine_rate,
-                &settings,
-                dag_workers,
-                pending.writer(),
-            )
-            .map_err(|err| Failure::Run(err.to_string()))?;
-            let rendered = crate::export::finish_render(project, assets, pending, pace, report)?;
-            Ok(summarize(
-                project,
-                &request.output,
-                request.format,
-                rendered,
-            ))
-        })();
-        Ok(out)
+        Ok(run(
+            project,
+            media_root,
+            request.engine_rate,
+            &settings,
+            assets,
+            pending,
+            pace,
+        )
+        .map(|rendered| summarize(project, &request.output, request.format, rendered)))
     }))
 }
 
@@ -589,7 +556,7 @@ mod tests {
                 fs::write(&request.output, b"already delivered").unwrap();
             }
             let gauge = Gauge::default();
-            let end = render_with_workers(
+            let end = render_with_mix(
                 &project,
                 &file,
                 &request,
@@ -598,7 +565,7 @@ mod tests {
                 pending,
                 quiet(&gauge),
                 run_export,
-                2,
+                ExportMix::new(2),
             );
             if other_won {
                 assert!(matches!(end, ExportEnd::Failed(_)), "{end:?}");

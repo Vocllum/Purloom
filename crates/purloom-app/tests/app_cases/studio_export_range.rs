@@ -216,3 +216,184 @@ fn ranged_exports_leave_the_project_history_and_its_file_untouched() {
     assert_eq!(state(&rig), baseline);
     assert_eq!(fs::read(&project).unwrap(), before);
 }
+
+#[test]
+fn delivery_parallel_progress_is_cancellable_before_replacing_the_previous_master() {
+    let mut rig = Rig::new("dag-progress", Some(1));
+    rig.studio.set_dag_workers(3);
+    let output = rig.out.join("master.wav");
+    fs::write(&output, b"previous mix").unwrap();
+    rig.start("master.wav");
+    rig.probe.reach(1);
+    let progress = rig.studio.export_progress().unwrap();
+    rig.studio.cancel_export();
+    rig.probe.release();
+    let events = rig.settle();
+    assert!(
+        progress.total.is_some_and(|all| progress.written > 0 && progress.written < all),
+        "the first wake must be progress while cancellation can still save the previous mix: {progress:?}"
+    );
+    assert_eq!(events, [StudioEvent::ExportCancelled]);
+    assert_eq!(fs::read(output).unwrap(), b"previous mix");
+    assert!(rig.stray().is_empty());
+}
+
+fn process_worker(rig: &mut Rig, index: usize, spec: purloom_engine::WorkerPluginSpec) {
+    use purloom_engine::{make_mock_descriptor, PluginFormat};
+    let id = (index as u64) + 1;
+    let stable_id = format!("delivery.{id}");
+    let descriptor = make_mock_descriptor(id, &stable_id, PluginFormat::Clap, 0);
+    let track = rig.studio.project().tracks()[index].id;
+    rig.studio.set_plugin_worker_spec(stable_id, spec);
+    rig.studio
+        .insert_external_plugin(id, track, descriptor)
+        .unwrap();
+}
+
+fn delivery_samples(bytes: &[u8]) -> Vec<f32> {
+    let mut wav = WavReader::new(std::io::Cursor::new(bytes)).unwrap();
+    assert_eq!(wav.spec().channels, 2);
+    let mut chunk = [0.0; 1024];
+    let mut output = Vec::new();
+    loop {
+        let frames = wav.read_frames(&mut chunk).unwrap();
+        if frames == 0 {
+            return output;
+        }
+        output.extend_from_slice(&chunk[..frames * 2]);
+    }
+}
+
+#[test]
+fn delivery_replays_each_hosted_insert_with_a_fresh_process_in_serial_and_parallel_exports() {
+    use purloom_audio_io::OutputFormat;
+    use purloom_engine::{PluginStatus, WorkerPluginSpec};
+    let mut rig = Rig::quick("plugin-master");
+    let mut request = rig.request("master.wav");
+    request.format = OutputFormat::Float32;
+    let expected = delivery_samples(&rig.library(&request).0);
+    assert!(expected.iter().any(|x| x.abs() > 0.01));
+    for index in 0..rig.studio.project().tracks().len() {
+        process_worker(&mut rig, index, WorkerPluginSpec::Gain(0.5));
+    }
+    for workers in [1, 3] {
+        rig.studio.set_dag_workers(workers);
+        assert_eq!(rig.studio.start_export(request.clone()), Applied::default());
+        let events = rig.settle();
+        assert!(
+            matches!(events.as_slice(), [StudioEvent::ExportFinished(_)]),
+            "{events:?}"
+        );
+        let actual = delivery_samples(&fs::read(&request.output).unwrap());
+        assert_eq!(expected.len(), actual.len());
+        let error = expected
+            .iter()
+            .zip(&actual)
+            .map(|(dry, wet)| (dry * 0.5 - wet).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            error < 1e-6,
+            "published dry signal instead of the hosted mix, peak error {error}, workers={workers}"
+        );
+        assert_eq!(
+            rig.studio.external_plugin_status(1),
+            Some(PluginStatus::Ready)
+        );
+    }
+}
+
+#[test]
+fn delivery_worker_fault_must_not_turn_into_a_successful_dry_master() {
+    use purloom_engine::{PluginStatus, WorkerPluginSpec};
+    let mut rig = Rig::quick("fault-master");
+    process_worker(&mut rig, 0, WorkerPluginSpec::EmitNanOnBlock(1));
+    let output = rig.out.join("master.wav");
+    fs::write(&output, b"previous mix").unwrap();
+    rig.start("master.wav");
+    let events = rig.settle();
+    assert!(
+        matches!(events.as_slice(), [StudioEvent::ExportFailed(errors)] if errors.iter().any(|e| e.contains("delivery.1"))),
+        "{events:?}"
+    );
+    assert_eq!(fs::read(output).unwrap(), b"previous mix");
+    assert!(rig.stray().is_empty());
+    assert_eq!(
+        rig.studio.external_plugin_status(1),
+        Some(PluginStatus::Ready)
+    );
+}
+
+#[test]
+fn delivery_matches_the_committed_plugin_state_not_a_pending_preset_or_later_override() {
+    use purloom_audio_io::OutputFormat;
+    use purloom_engine::{PluginFormat, PluginOpaqueState, WorkerPluginSpec};
+    let mut rig = Rig::quick("applied-preset");
+    let mut request = rig.request("master.wav");
+    request.format = OutputFormat::Float32;
+    let expected = delivery_samples(&rig.library(&request).0);
+    for index in 0..rig.studio.project().tracks().len() {
+        process_worker(&mut rig, index, WorkerPluginSpec::Gain(1.0));
+        let id = index as u64 + 1;
+        let key = format!("delivery.{id}");
+        let preset = |gain: f32, revision| {
+            PluginOpaqueState::new(
+                PluginFormat::Clap,
+                key.clone(),
+                "1.0.0",
+                gain.to_le_bytes().to_vec(),
+                revision,
+            )
+        };
+        rig.studio.save_external_plugin_state(id, preset(0.25, 12));
+        rig.studio.recover_external_plugin(id).unwrap();
+        rig.studio.save_external_plugin_state(id, preset(0.75, 13));
+        rig.studio
+            .set_plugin_worker_spec(key, WorkerPluginSpec::Gain(0.0));
+    }
+    assert_eq!(rig.studio.start_export(request.clone()), Applied::default());
+    let events = rig.settle();
+    assert!(
+        matches!(events.as_slice(), [StudioEvent::ExportFinished(_)]),
+        "{events:?}"
+    );
+    let actual = delivery_samples(&fs::read(request.output).unwrap());
+    assert_eq!(expected.len(), actual.len());
+    assert!(expected
+        .iter()
+        .zip(&actual)
+        .all(|(dry, wet)| (dry * 0.25 - wet).abs() < 1e-6));
+}
+
+#[test]
+fn delivery_compensates_insert_latency_through_the_last_frame_of_a_range_and_full_master() {
+    use purloom_audio_io::OutputFormat;
+    use purloom_engine::WorkerPluginSpec;
+    let mut rig = Rig::quick("latency-master");
+    process_worker(&mut rig, 0, WorkerPluginSpec::DelayLatency(73));
+    for mut request in [
+        ranged(&rig, "region.wav", 24, 168),
+        rig.request("master.wav"),
+    ] {
+        request.format = OutputFormat::Float32;
+        let expected = delivery_samples(&rig.library(&request).0);
+        assert!(expected.iter().any(|sample| sample.abs() > 0.01));
+        assert_eq!(rig.studio.start_export(request.clone()), Applied::default());
+        let events = rig.settle();
+        assert!(
+            matches!(events.as_slice(), [StudioEvent::ExportFinished(_)]),
+            "{events:?}"
+        );
+        let actual = delivery_samples(&fs::read(&request.output).unwrap());
+        assert_eq!(expected.len(), actual.len(), "{:?}", request.range);
+        let error = expected
+            .iter()
+            .zip(&actual)
+            .map(|(dry, wet)| (dry - wet).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            error < 1e-6,
+            "offline mix delayed or last frames lost: {:?}, max delta {error}",
+            request.range
+        );
+    }
+}

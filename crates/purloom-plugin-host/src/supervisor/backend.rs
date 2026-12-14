@@ -47,7 +47,7 @@ impl WorkerSupervisorBackend {
         &self.config
     }
 
-    fn resolve_spec(&self, desc: &PluginDescriptor) -> Result<WorkerPluginSpec, PluginError> {
+    pub fn resolve_spec(&self, desc: &PluginDescriptor) -> Result<WorkerPluginSpec, PluginError> {
         if let Some(spec) = self.overrides.get(&desc.stable_id) {
             return Ok(spec.clone());
         }

@@ -183,6 +183,7 @@ impl PluginWorkerSupervisor {
             wire_scratch: Vec::with_capacity(4096),
             planar_scratch: vec![0.0; scratch_len],
             planar_out_scratch: vec![0.0; scratch_len],
+            offline: false,
         };
         supervisor.boot_worker(false)?;
         Ok(supervisor)

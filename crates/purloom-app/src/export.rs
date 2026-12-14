@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use purloom_audio_io::{AssetFailure, AssetStore, Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
 use purloom_core::{open_project, Project, MAX_TIME};
 use purloom_engine::{
-    audible_errors, compile, export_project, prepare_assets, Diagnostic, DiagnosticKind,
-    ExportError, ExportRange, ExportRate, ExportReport, ExportSettings, GraphDiag, ModuleRegistry,
-    Severity, Subject, EXPORT_RATES,
+    audible_errors, compile, export_project_with_inserts, prepare_assets, Diagnostic,
+    DiagnosticKind, ExportError, ExportRange, ExportRate, ExportReport, ExportSettings, GraphDiag,
+    HostedPluginSlot, ModuleRegistry, PluginDescriptor, PluginOpaqueState, Severity, Subject,
+    SupervisorConfig, WorkerPluginSpec, EXPORT_RATES, MAX_DAG_WORKERS, MAX_PDC_FRAMES,
 };
 
 use crate::lifecycle::project_folder;
@@ -208,6 +209,7 @@ fn export_to_file(
     let assets = ExportAssets {
         budget_bytes: args.asset_budget_bytes,
         allow_unavailable: args.allow_unavailable,
+        mix: ExportMix::new(1),
     };
     let rendered = run_export(
         &project,
@@ -303,10 +305,77 @@ impl Pace<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+pub(crate) struct ExportInsert {
+    pub(crate) config: SupervisorConfig,
+    pub(crate) spec: WorkerPluginSpec,
+    pub(crate) state: Option<PluginOpaqueState>,
+}
+
+pub(crate) struct MixInsert {
+    pub(crate) slot_id: u64,
+    pub(crate) bus_id: u64,
+    pub(crate) descriptor: PluginDescriptor,
+    pub(crate) insert: ExportInsert,
+}
+
+impl MixInsert {
+    fn instantiate(&self, rate: u32) -> Result<HostedPluginSlot, Failure> {
+        use purloom_plugin_host::PluginWorkerSupervisor;
+
+        let fail = |reason: String| {
+            Failure::Run(format!(
+                "无法离线渲染插件 {}：{reason}",
+                self.descriptor.stable_id
+            ))
+        };
+        let frames = 1024;
+        let config = self.insert.config.clone().with_audio_format(rate, frames);
+        let mut worker = PluginWorkerSupervisor::spawn(config, self.insert.spec.clone())
+            .map_err(|e| fail(e.to_string()))?;
+        if let Some(state) = self.insert.state.as_ref() {
+            if state.format != self.descriptor.format
+                || state.plugin_id != self.descriptor.stable_id
+            {
+                return Err(fail("保存的状态与插件不匹配".to_owned()));
+            }
+            let bytes = state.verified_bytes().map_err(|e| fail(e.to_string()))?;
+            worker.load_state(bytes).map_err(|e| fail(e.to_string()))?;
+        }
+        let latency = worker.query_latency().map_err(|e| fail(e.to_string()))?;
+        if latency > MAX_PDC_FRAMES {
+            return Err(fail("延迟超过补偿上限".to_owned()));
+        }
+        Ok(HostedPluginSlot::new(
+            self.slot_id,
+            self.bus_id,
+            1,
+            self.descriptor.clone(),
+            rate,
+            frames,
+            Box::new(worker.for_offline_render()),
+        ))
+    }
+}
+
+pub(crate) struct ExportMix {
+    dag_workers: usize,
+    pub(crate) inserts: Vec<MixInsert>,
+}
+
+impl ExportMix {
+    pub(crate) fn new(workers: usize) -> Self {
+        Self {
+            dag_workers: workers.clamp(1, MAX_DAG_WORKERS),
+            inserts: Vec::new(),
+        }
+    }
+}
+
 pub(crate) struct ExportAssets {
     pub(crate) budget_bytes: u64,
     pub(crate) allow_unavailable: bool,
+    pub(crate) mix: ExportMix,
 }
 
 pub(crate) fn run_export(
@@ -323,14 +392,14 @@ pub(crate) fn run_export(
         media_root,
         engine_rate,
         settings,
-        assets.budget_bytes,
+        &assets,
         pending.writer(),
         pace,
     )?;
     finish_render(project, assets, pending, pace, report)
 }
 
-pub(crate) fn finish_render(
+fn finish_render(
     project: &Project,
     assets: ExportAssets,
     pending: PendingFile,
@@ -375,7 +444,7 @@ fn render_into<W: Write>(
     media_root: &Path,
     engine_rate: u32,
     settings: &ExportSettings,
-    budget_bytes: u64,
+    assets: &ExportAssets,
     out: W,
     pace: Pace<'_>,
 ) -> Result<ExportReport, Failure> {
@@ -383,13 +452,26 @@ fn render_into<W: Write>(
         return Err(Failure::Cancelled);
     }
     let registry = ModuleRegistry::builtin();
-    let mut store = AssetStore::new(media_root.to_path_buf(), budget_bytes);
-    let exported = export_project(
+    let mut store = AssetStore::new(media_root.to_path_buf(), assets.budget_bytes);
+    let rate = settings
+        .rate
+        .resolve(engine_rate)
+        .map_err(|e| Failure::Run(e.to_string()))?;
+    let mut inserts = Vec::with_capacity(assets.mix.inserts.len());
+    for insert in &assets.mix.inserts {
+        if pace.gauge.is_cancelled() {
+            return Err(Failure::Cancelled);
+        }
+        inserts.push(insert.instantiate(rate)?);
+    }
+    let exported = export_project_with_inserts(
         project,
         &mut store,
         &registry,
         engine_rate,
         settings,
+        assets.mix.dag_workers,
+        inserts,
         ProgressWriter::new(out, pace),
     );
     match exported {
@@ -931,7 +1013,11 @@ pub(crate) mod tests {
             &dir.0,
             48_000,
             &settings,
-            DEFAULT_BUDGET_BYTES,
+            &ExportAssets {
+                budget_bytes: DEFAULT_BUDGET_BYTES,
+                allow_unavailable: false,
+                mix: ExportMix::new(1),
+            },
             FullAfter(100),
             pace,
         );
@@ -951,7 +1037,11 @@ pub(crate) mod tests {
             &dir.0,
             48_000,
             &settings,
-            DEFAULT_BUDGET_BYTES,
+            &ExportAssets {
+                budget_bytes: DEFAULT_BUDGET_BYTES,
+                allow_unavailable: false,
+                mix: ExportMix::new(1),
+            },
             Vec::new(),
             pace,
         );
