@@ -15,7 +15,7 @@ use purloom_core::{
 use purloom_devices::ModuleRegistry;
 use purloom_interchange::ump::{scale_16_to_7_velocity, scale_7_to_16};
 use purloom_interchange::{
-    export_dawproject_file, export_smf, export_ump_midi1, export_ump_midi2,
+    export_dawproject_bytes, export_smf, export_ump_midi1, export_ump_midi2,
     import_dawproject_file_with_resolver, import_smf, import_ump_bytes, import_ump_events,
     AllPluginsUnavailable, ApplicationInfo, AssetIr, AudioClipIr, AutomationCurveShape,
     AutomationLaneIr, AutomationPointIr, AutomationTargetIr, AutomationTargetKind, BuiltinDeviceIr,
@@ -1059,6 +1059,20 @@ fn interchange_to_project_inner(
             path: media_dir.clone(),
             source,
         })?;
+        let metadata =
+            fs::symlink_metadata(&media_dir).map_err(|source| InterchangeStudioError::Io {
+                path: media_dir.clone(),
+                source,
+            })?;
+        if !metadata.is_dir() {
+            return Err(InterchangeStudioError::Io {
+                path: media_dir,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "media must be a local directory, not a link",
+                ),
+            });
+        }
         for (idx, asset_ir) in ir.assets.iter().enumerate() {
             match import_archived_wav(folder, &project, asset_ir, idx) {
                 Ok(wav) => {
@@ -2288,20 +2302,51 @@ pub fn encode_ump_events_bytes(events: &[UmpEvent]) -> Vec<u8> {
     out
 }
 
-pub fn export_project_dawproject(
-    project: &Project,
-    media_root: Option<&Path>,
-    path: &Path,
-) -> Result<LossReport, InterchangeStudioError> {
+fn prepare_interchange_output(path: &Path) -> Result<(), InterchangeStudioError> {
+    use std::io::{Error, ErrorKind};
+
+    let conflict = match fs::symlink_metadata(path) {
+        Ok(_) => Some(Error::new(
+            ErrorKind::AlreadyExists,
+            "output exists; choose a new name",
+        )),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => Some(err),
+    };
+    if let Some(source) = conflict {
+        return Err(InterchangeStudioError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|source| InterchangeStudioError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
     }
+    Ok(())
+}
+
+fn publish_interchange_output(path: &Path, bytes: &[u8]) -> Result<(), InterchangeStudioError> {
+    crate::export::PendingFile::write_new(path, bytes).map_err(|source| {
+        InterchangeStudioError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    })
+}
+
+pub fn export_project_dawproject(
+    project: &Project,
+    media_root: Option<&Path>,
+    path: &Path,
+) -> Result<LossReport, InterchangeStudioError> {
+    prepare_interchange_output(path)?;
     let (ir, mut report) =
         project_to_interchange(project, media_root, NoteTimingMode::ClipRelative);
-    let export_report = export_dawproject_file(path, &ir)?;
+    let (bytes, export_report) = export_dawproject_bytes(&ir)?;
+    publish_interchange_output(path, &bytes)?;
     report.merge(export_report);
     Ok(report)
 }
@@ -2332,19 +2377,11 @@ pub fn export_project_smf(
     path: &Path,
     options: &SmfExportOptions,
 ) -> Result<LossReport, InterchangeStudioError> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|source| InterchangeStudioError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
+    prepare_interchange_output(path)?;
     let (ir, mut report) = project_to_interchange(project, None, NoteTimingMode::SongAbsolute);
     let (bytes, smf_report) = export_smf(&ir, options)?;
     report.merge(smf_report);
-    atomic_write_bytes(path, &bytes).map_err(|source| InterchangeStudioError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    publish_interchange_output(path, &bytes)?;
     Ok(report)
 }
 
@@ -2408,12 +2445,7 @@ pub fn export_project_ump(
     path: &Path,
     midi2: bool,
 ) -> Result<LossReport, InterchangeStudioError> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|source| InterchangeStudioError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
+    prepare_interchange_output(path)?;
     let (ir, mut report) = project_to_interchange(project, None, NoteTimingMode::SongAbsolute);
     let (events, ump_report) = if midi2 {
         export_ump_midi2(&ir)?
@@ -2422,10 +2454,7 @@ pub fn export_project_ump(
     };
     report.merge(ump_report);
     let bytes = encode_ump_events_bytes(&events);
-    atomic_write_bytes(path, &bytes).map_err(|source| InterchangeStudioError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    publish_interchange_output(path, &bytes)?;
     Ok(report)
 }
 

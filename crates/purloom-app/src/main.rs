@@ -18,7 +18,7 @@ use purloom_app::{
     ExportJob, ExportRequest, VERSION,
 };
 use purloom_audio_io::{AssetStore, DEFAULT_BUDGET_BYTES};
-use purloom_core::{open_project, save_atomic, AssetStatus, Project, SendTap, TrackKind};
+use purloom_core::{open_project, save_new_atomic, AssetStatus, Project, SendTap, TrackKind};
 use purloom_devices::ModuleRegistry;
 use purloom_engine::{
     audible_errors, compile, negotiate, prepare_assets, BufferChoice, DeviceFormat, ExportRange,
@@ -694,6 +694,25 @@ fn resolve_output_project_file(path: &Path) -> PathBuf {
     }
 }
 
+fn imported_project_collision(path: &Path) -> String {
+    format!(
+        "cannot save {}: destination exists; choose a new project",
+        path.display()
+    )
+}
+
+fn save_imported_project(project: &Project, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    }
+    match save_new_atomic(project, path) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(imported_project_collision(path)),
+        Err(err) => Err(format!("cannot save {}: {err}", path.display())),
+    }
+}
+
 fn write_interchange_error(
     command: &str,
     kind: &str,
@@ -843,6 +862,22 @@ fn import_dawproject_cli_command(
 
     let input_path = Path::new(&parsed.input);
     let output_file = resolve_output_project_file(Path::new(&parsed.output));
+    let conflict = match fs::symlink_metadata(&output_file) {
+        Ok(_) => Some(imported_project_collision(&output_file)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => Some(format!("cannot inspect {}: {err}", output_file.display())),
+    };
+    if let Some(message) = conflict {
+        return write_interchange_error(
+            "import-dawproject",
+            "save",
+            1,
+            &message,
+            parsed.json,
+            stdout,
+            stderr,
+        );
+    }
     let (project, _, report) = match import_project_dawproject_in_folder(
         input_path,
         project_folder(&output_file),
@@ -862,25 +897,12 @@ fn import_dawproject_cli_command(
         }
     };
 
-    if let Some(parent) = output_file.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Err(err) = fs::create_dir_all(parent) {
-            return write_interchange_error(
-                "import-dawproject",
-                "save",
-                1,
-                &format!("cannot create {}: {err}", parent.display()),
-                parsed.json,
-                stdout,
-                stderr,
-            );
-        }
-    }
-    if let Err(err) = save_atomic(&project, &output_file) {
+    if let Err(message) = save_imported_project(&project, &output_file) {
         return write_interchange_error(
             "import-dawproject",
             "save",
             1,
-            &format!("cannot save {}: {err}", output_file.display()),
+            &message,
             parsed.json,
             stdout,
             stderr,
@@ -1215,25 +1237,12 @@ fn import_midi_cli_command(args: &[String], stdout: &mut dyn Write, stderr: &mut
     };
 
     let output_file = resolve_output_project_file(Path::new(&parsed.output));
-    if let Some(parent) = output_file.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Err(err) = fs::create_dir_all(parent) {
-            return write_interchange_error(
-                "import-midi",
-                "save",
-                1,
-                &format!("cannot create {}: {err}", parent.display()),
-                parsed.json,
-                stdout,
-                stderr,
-            );
-        }
-    }
-    if let Err(err) = save_atomic(&project, &output_file) {
+    if let Err(message) = save_imported_project(&project, &output_file) {
         return write_interchange_error(
             "import-midi",
             "save",
             1,
-            &format!("cannot save {}: {err}", output_file.display()),
+            &message,
             parsed.json,
             stdout,
             stderr,

@@ -973,3 +973,119 @@ fn smf_alternate_policies_ump_sysex8_mt2_scaling_and_xml_depth_limit() {
         .any(|n| n.key == 64 && n.length == Tick::ZERO));
     assert!(!alt_notes.iter().any(|n| n.key == 67));
 }
+
+mod dawproject_staging {
+    use super::{
+        export_dawproject_file, fs, import_dawproject_file, unique_temp_dir, InterchangeProject,
+        PathBuf,
+    };
+    use std::{collections::BTreeSet, path::Path};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn check(label: &str, blocked: bool, seed: impl FnOnce(&Path, &Path)) {
+        let dir = Scratch(unique_temp_dir(label));
+        let dest = dir.0.join("song.dawproject");
+        let neighbor = dir.0.join("song.dawproject.dawproject.tmp");
+        let original = dir.0.join("original.wav");
+        fs::write(&original, b"keep this audio").unwrap();
+        seed(&original, &neighbor);
+        let symlink = neighbor.is_symlink();
+        if blocked {
+            fs::create_dir(&dest).unwrap();
+            fs::write(dest.join("keep"), b"occupied").unwrap();
+        } else {
+            fs::write(&dest, b"previous export").unwrap();
+        }
+        let names = || {
+            fs::read_dir(&dir.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect::<BTreeSet<_>>()
+        };
+        let before = names();
+        let mut song = InterchangeProject::default();
+        song.metadata.title = Some("New take".into());
+        let result = export_dawproject_file(&dest, &song);
+        assert!(fs::read(&original).unwrap() == b"keep this audio");
+        assert_eq!(names(), before);
+        assert_eq!(neighbor.is_symlink(), symlink);
+        assert!(fs::read(&neighbor).unwrap() == b"keep this audio");
+        if blocked {
+            result.expect_err("a directory is not an export file");
+            assert_eq!(fs::read(dest.join("keep")).unwrap(), b"occupied");
+        } else {
+            result.unwrap();
+            assert!(!dest.is_symlink());
+            let (reopened, _) = import_dawproject_file(&dest).unwrap();
+            assert_eq!(reopened.metadata.title, song.metadata.title);
+        }
+    }
+
+    #[test]
+    fn overwrite_preserves_an_existing_temporary_file() {
+        check("plain", false, |_, path| {
+            fs::write(path, b"keep this audio").unwrap()
+        });
+    }
+
+    #[test]
+    fn overwrite_preserves_an_existing_hard_link() {
+        check("hard", false, |src, path| fs::hard_link(src, path).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_preserves_an_existing_symbolic_link() {
+        check("symbolic", false, |src, path| {
+            std::os::unix::fs::symlink(src.file_name().unwrap(), path).unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_replacement_rejects_a_symlink_destination() {
+        let dir = Scratch(unique_temp_dir("destination-alias"));
+        let original = dir.0.join("song.wav");
+        let link = dir.0.join("song.dawproject");
+        fs::write(&original, b"existing audio").unwrap();
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        export_dawproject_file(&link, &InterchangeProject::default()).unwrap_err();
+        assert_eq!(fs::read_link(link).unwrap(), original);
+        assert_eq!(fs::read(original).unwrap(), b"existing audio");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn failed_publish_cleans_only_its_own_staging_file() {
+        check("blocked", true, |src, path| {
+            fs::hard_link(src, path).unwrap()
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refused_rename_after_writing_the_archive_leaves_no_staging_file() {
+        let dir = Scratch(unique_temp_dir("rename-refusal"));
+        let dest = dir.0.join("missing.dawproject/");
+        assert_eq!(
+            fs::symlink_metadata(&dest).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let marker = dir.0.join("existing.wav");
+        fs::write(&marker, b"untouched").unwrap();
+        let rename_error = fs::rename(&marker, &dest).unwrap_err();
+        let result = export_dawproject_file(&dest, &InterchangeProject::default());
+        let super::InterchangeError::AtomicExportFailed(message) = result.unwrap_err() else {
+            panic!("expected the filesystem to refuse the final rename");
+        };
+        assert_eq!(message, rename_error.to_string());
+        assert_eq!(fs::read(marker).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+}

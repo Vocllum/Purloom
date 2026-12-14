@@ -1179,3 +1179,343 @@ fn return_all_to_arranger_launcher_arbitration_and_mod_telemetry_bank_work() {
     );
     assert_eq!(bank.track_peaks.get(&t1), Some(&[0.8, 0.6]));
 }
+
+mod exchange_cli_guard {
+    use super::{
+        build_rich_project, fs, open_project, save_atomic, validate_project, PathBuf,
+        ProcessCommand, SmfImportOptions, Studio, TempDir, Value,
+    };
+    use std::path::Path;
+
+    fn session() -> (TempDir, PathBuf, Vec<u8>) {
+        let dir = TempDir::new("exchange-guard");
+        let src = dir.0.join("project.purloom");
+        let (project, _) = build_rich_project();
+        save_atomic(&project, &src).unwrap();
+        let bytes = fs::read(&src).unwrap();
+        (dir, src, bytes)
+    }
+
+    fn export(src: &Path, dest: &Path, extension: &str) -> Value {
+        let (verb, options): (&str, &[&str]) = match extension {
+            "dawproject" => ("export-dawproject", &[]),
+            "mid" => ("export-midi", &["--format", "1"]),
+            "ump" => ("export-midi", &["--format", "ump2"]),
+            _ => unreachable!(),
+        };
+        let result = ProcessCommand::new(env!("CARGO_BIN_EXE_purloom"))
+            .arg(verb)
+            .arg(src)
+            .arg(dest)
+            .args(options)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap_or_else(|err| {
+            panic!("{verb} {err}: {}", String::from_utf8_lossy(&result.stderr))
+        });
+        assert_eq!(report["command"], verb);
+        assert_eq!(report["exit_code"], result.status.code().unwrap());
+        report
+    }
+
+    fn assert_original(src: &Path, original: &[u8]) {
+        assert!(
+            fs::read(src).unwrap() == original,
+            "export changed the original project"
+        );
+        let opened = open_project(src).unwrap();
+        validate_project(&opened.project).unwrap();
+        assert_eq!(opened.project.tracks().len(), 4);
+        assert_eq!(opened.project.note_clips().len(), 2);
+    }
+
+    fn assert_refused(report: &Value) {
+        assert_eq!(report["status"], "error", "{report}");
+        assert_eq!(report["kind"], "export", "{report}");
+        assert_ne!(report["exit_code"], 0);
+    }
+
+    fn assert_delivery(path: &Path, extension: &str, report: &Value) {
+        assert_eq!(report["status"], "ok", "{report}");
+        assert_eq!(report["exit_code"], 0);
+        assert!(fs::symlink_metadata(path).unwrap().is_file());
+        let (imported, _) = match extension {
+            "dawproject" => Studio::import_dawproject(path),
+            "mid" => Studio::import_smf(path, &SmfImportOptions::default()),
+            "ump" => Studio::import_ump(path),
+            _ => unreachable!(),
+        }
+        .unwrap();
+        validate_project(&imported).unwrap();
+        let mut keys: Vec<_> = imported
+            .note_clips()
+            .values()
+            .flat_map(|clip| clip.notes().iter().map(|note| note.key))
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, [40, 64, 67]);
+    }
+
+    fn protect_project(extension: &str) {
+        let (_dir, src, original) = session();
+        let report = export(&src, &src, extension);
+        assert_original(&src, &original);
+        assert_refused(&report);
+    }
+
+    #[test]
+    fn dawproject_cannot_replace_its_input_project() {
+        protect_project("dawproject");
+    }
+
+    #[test]
+    fn smf_cannot_replace_its_input_project() {
+        protect_project("mid");
+    }
+
+    #[test]
+    fn ump_cannot_replace_its_input_project() {
+        protect_project("ump");
+    }
+
+    fn preserve_delivery(extension: &str) {
+        let (dir, src, original) = session();
+        let path = dir.0.join(format!("delivery.{extension}"));
+        let first = export(&src, &path, extension);
+        assert_delivery(&path, extension, &first);
+        let before = fs::read(&path).unwrap();
+        let retry = export(&src, &path, extension);
+        assert!(
+            fs::read(&path).unwrap() == before,
+            "existing delivery changed"
+        );
+        assert_original(&src, &original);
+        assert_refused(&retry);
+    }
+
+    #[test]
+    fn dawproject_can_be_imported_and_is_not_overwritten_on_retry() {
+        preserve_delivery("dawproject");
+    }
+
+    #[test]
+    fn smf_can_be_imported_and_is_not_overwritten_on_retry() {
+        preserve_delivery("mid");
+    }
+
+    #[test]
+    fn ump_can_be_imported_and_is_not_overwritten_on_retry() {
+        preserve_delivery("ump");
+    }
+
+    #[test]
+    fn dawproject_does_not_touch_an_existing_neighbor_at_the_old_stage_name() {
+        let (dir, src, original) = session();
+        let dest = dir.0.join("delivery.dawproject");
+        let neighbor = dir.0.join("delivery.dawproject.dawproject.tmp");
+        fs::write(&neighbor, b"another unfinished take").unwrap();
+        let result = export(&src, &dest, "dawproject");
+        assert_eq!(fs::read(&neighbor).unwrap(), b"another unfinished take");
+        assert_original(&src, &original);
+        assert_delivery(&dest, "dawproject", &result);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dawproject_does_not_follow_or_move_a_link_at_the_old_stage_name() {
+        use std::os::unix::fs::symlink;
+        let (dir, src, original) = session();
+        let dest = dir.0.join("delivery.dawproject");
+        let neighbor = dir.0.join("delivery.dawproject.dawproject.tmp");
+        symlink(&src, &neighbor).unwrap();
+        let result = export(&src, &dest, "dawproject");
+        assert_original(&src, &original);
+        assert_eq!(fs::read_link(&neighbor).unwrap(), src);
+        assert_delivery(&dest, "dawproject", &result);
+    }
+}
+
+mod import_preservation {
+    use super::{
+        audio_archive, build_rich_project, fs, open_project, save_atomic, AssetStatus, BTreeMap,
+        PathBuf, ProcessCommand, Project, Services, Studio, TempDir, Value,
+    };
+    use std::path::Path;
+
+    #[derive(Clone, Copy)]
+    enum Input {
+        Daw,
+        Smf,
+        Ump,
+    }
+
+    impl Input {
+        fn source(self, dir: &TempDir) -> PathBuf {
+            if matches!(self, Self::Daw) {
+                let a = purloom_app::encode_wav(&[0.25; 9600], 48_000);
+                let b = purloom_app::encode_wav(&[-0.5; 9600], 48_000);
+                return audio_archive(dir, &a, &b);
+            }
+            let studio = Studio::from_project(
+                build_rich_project().0,
+                BTreeMap::new(),
+                dir.0.clone(),
+                Services::headless(),
+            );
+            let path = dir.0.join(if matches!(self, Self::Ump) {
+                "notes.ump"
+            } else {
+                "notes.mid"
+            });
+            if matches!(self, Self::Ump) {
+                studio.export_ump(&path, true).unwrap();
+            } else {
+                studio.export_smf(&path, &Default::default()).unwrap();
+            }
+            path
+        }
+
+        fn run(self, source: &Path, output: &Path, success: bool) {
+            let mut cli = ProcessCommand::new(env!("CARGO_BIN_EXE_purloom"));
+            let command = if matches!(self, Self::Daw) {
+                "import-dawproject"
+            } else {
+                "import-midi"
+            };
+            cli.arg(command).arg(source).arg(output).arg("--json");
+            match self {
+                Self::Daw => {}
+                Self::Smf => {
+                    cli.args(["--format", "smf"]);
+                }
+                Self::Ump => {
+                    cli.args(["--format", "ump"]);
+                }
+            }
+            let result = cli.output().unwrap();
+            let json: Value =
+                serde_json::from_slice(&result.stdout).unwrap_or_else(|_| panic!("{result:?}"));
+            assert_eq!(json["command"], command);
+            assert_eq!(
+                result.status.code(),
+                Some(if success { 0 } else { 1 }),
+                "{json}"
+            );
+            assert_eq!(
+                json["status"],
+                if success { "ok" } else { "error" },
+                "{json}"
+            );
+        }
+    }
+
+    fn preserves_project(input: Input, directory: bool) {
+        let dir = TempDir::new("refuse-import");
+        let source = input.source(&dir);
+        let original = fs::read(&source).unwrap();
+        let folder = dir.0.join("existing");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("project.purloom");
+        let mut prior = Project::new();
+        prior.add_track("Do not replace").unwrap();
+        save_atomic(&prior, &file).unwrap();
+        let bytes = fs::read(&file).unwrap();
+        input.run(&source, if directory { &folder } else { &file }, false);
+        assert!(fs::read(source).unwrap() == original);
+        assert!(fs::read(&file).unwrap() == bytes);
+        assert_eq!(open_project(&file).unwrap().project, prior);
+        assert!(
+            !folder.join("media").exists(),
+            "media was unpacked before checking the destination"
+        );
+        assert!(!folder.join("project.purloom.bak").exists());
+    }
+
+    #[test]
+    fn dawproject_refuses_an_occupied_folder_before_unpacking_audio() {
+        preserves_project(Input::Daw, true);
+    }
+
+    #[test]
+    fn smf_does_not_replace_an_existing_project_file() {
+        preserves_project(Input::Smf, false);
+    }
+
+    #[test]
+    fn ump_does_not_replace_an_existing_project_folder() {
+        preserves_project(Input::Ump, true);
+    }
+
+    #[test]
+    fn the_output_cannot_be_the_input_even_if_it_has_a_project_suffix() {
+        for input in [Input::Daw, Input::Smf, Input::Ump] {
+            let dir = TempDir::new("import-in-place");
+            let source = dir.0.join("project.purloom");
+            fs::rename(input.source(&dir), &source).unwrap();
+            let bytes = fs::read(&source).unwrap();
+            input.run(&source, &source, false);
+            assert!(fs::read(&source).unwrap() == bytes);
+            assert!(!dir.0.join("media").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_symlink_cannot_redirect_an_import_onto_its_source() {
+        let dir = TempDir::new("import-alias");
+        let source = Input::Daw.source(&dir);
+        let bytes = fs::read(&source).unwrap();
+        let output = dir.0.join("project.purloom");
+        std::os::unix::fs::symlink(&source, &output).unwrap();
+        Input::Daw.run(&source, &output, false);
+        assert_eq!(fs::read_link(&output).unwrap(), source);
+        assert!(fs::read(&source).unwrap() == bytes);
+        assert!(!dir.0.join("media").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archived_audio_cannot_escape_into_a_linked_media_directory() {
+        let dir = TempDir::new("media-alias");
+        let source = Input::Daw.source(&dir);
+        let external = dir.0.join("unrelated");
+        fs::create_dir(&external).unwrap();
+        let media = dir.0.join("media");
+        std::os::unix::fs::symlink(&external, &media).unwrap();
+        let output = dir.0.join("project.purloom");
+        Input::Daw.run(&source, &output, false);
+        assert!(!output.exists());
+        assert_eq!(fs::read_link(media).unwrap(), external);
+        assert_eq!(fs::read_dir(external).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn fresh_imports_still_open_in_existing_empty_folders() {
+        for input in [Input::Daw, Input::Smf, Input::Ump] {
+            let dir = TempDir::new("new-import");
+            let source = input.source(&dir);
+            let bytes = fs::read(&source).unwrap();
+            let folder = dir.0.join("new");
+            fs::create_dir(&folder).unwrap();
+            input.run(&source, &folder, true);
+            assert!(fs::read(&source).unwrap() == bytes);
+            let opened = open_project(&folder.join("project.purloom")).unwrap();
+            if matches!(input, Input::Daw) {
+                assert_eq!(opened.asset_statuses.len(), 2);
+                assert!(opened
+                    .asset_statuses
+                    .values()
+                    .all(|s| *s == AssetStatus::Ok));
+            } else {
+                let notes: usize = opened
+                    .project
+                    .note_clips()
+                    .values()
+                    .map(|c| c.notes().len())
+                    .sum();
+                assert_eq!(notes, 3);
+            }
+        }
+    }
+}

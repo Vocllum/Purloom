@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -1634,37 +1634,59 @@ pub fn export_dawproject_bytes(project: &InterchangeProject) -> Result<(Vec<u8>,
     Ok((archive, report))
 }
 
+/// Replaces a regular archive, never an unrelated staging file or a destination link.
 pub fn export_dawproject_file(dest: &Path, project: &InterchangeProject) -> Result<LossReport> {
     let (archive_bytes, report) = export_dawproject_bytes(project)?;
-    let tmp_path = staging_tmp_path(dest);
-
-    let write_res = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        file.write_all(&archive_bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, dest)?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(InterchangeError::AtomicExportFailed(err.to_string()));
-    }
-
+    write_archive(dest, &archive_bytes)
+        .map_err(|err| InterchangeError::AtomicExportFailed(err.to_string()))?;
     Ok(report)
 }
 
-fn staging_tmp_path(dest: &Path) -> PathBuf {
-    let file_name = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("project");
-    dest.with_file_name(format!("{file_name}.dawproject.tmp"))
+fn write_archive(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    match fs::symlink_metadata(dest) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a regular archive"));
+        }
+        Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let (stage, mut file) = create_archive_stage(dest)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&stage, dest)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(stage);
+    }
+    result
+}
+
+fn create_archive_stage(dest: &Path) -> std::io::Result<(PathBuf, File)> {
+    use std::io::{Error, ErrorKind};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..1_024 {
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let stage =
+            dest.with_file_name(format!(".purloom-{}-{serial}.partial", std::process::id()));
+        if stage.file_name() == dest.file_name() {
+            continue;
+        }
+        match File::create_new(&stage) {
+            Ok(file) => return Ok((stage, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(Error::new(
+        ErrorKind::AlreadyExists,
+        "no free archive staging name",
+    ))
 }
 
 fn ensure_unique_id(
