@@ -213,30 +213,47 @@ impl V2Controller {
                 self.record_applied_message(applied.message);
             }
             V2Action::SetBpm { bpm, phase } => {
-                if !self.studio.is_open() || !bpm.is_finite() {
+                if !self.studio.is_open() {
                     return;
                 }
-                let clamped = bpm.clamp(20.0, 400.0);
-                let milli = (clamped * 1000.0).round() as u32;
-                if let Ok(tempo) = Tempo::from_milli_bpm(milli) {
-                    let cmd = CoreCommand::SetTempoMap {
-                        tempo_map: TempoMap::constant(tempo),
+                let map = self.studio.project().tempo_map();
+                let initial = map.tempo_at(Tick::ZERO).bpm();
+                let value =
+                    if *bpm == initial || matches!(phase, purloom_features::ControlPhase::Cancel) {
+                        *bpm
+                    } else {
+                        bpm.clamp(20.0, 400.0)
                     };
-                    if let Some(message) = self.studio.recording_blocks_command(&cmd) {
+                let milli = (value * 1000.0).round() as u32;
+                let tempo_map = Tempo::from_milli_bpm(milli).and_then(|tempo| {
+                    TempoMap::new(tempo, &map.changes().skip(1).collect::<Vec<_>>())
+                });
+                let cmd = match tempo_map {
+                    Ok(tempo_map) if bpm.is_finite() => CoreCommand::SetTempoMap { tempo_map },
+                    _ => {
                         if self.active_gesture == Some(ActiveGesture::Bpm) {
                             self.finish_active_gesture();
                         }
-                        self.workbench.vm.bpm =
-                            self.studio.project().tempo_map().tempo_at(Tick(0)).bpm();
-                        if !matches!(phase, purloom_features::ControlPhase::Update)
-                            || self.last_error() != Some(message)
-                        {
-                            self.record_error(message);
-                        }
+                        self.workbench.vm.bpm = initial;
+                        self.record_error("未修改速度，请检查 BPM 和速度变化点。");
                         return;
                     }
-                    self.commit_grouped_gesture(ActiveGesture::Bpm, *phase, cmd);
+                };
+                if let Some(message) = self.studio.recording_blocks_command(&cmd) {
+                    if self.active_gesture == Some(ActiveGesture::Bpm) {
+                        self.finish_active_gesture();
+                    }
+                    self.workbench.vm.bpm = initial;
+                    if !matches!(phase, purloom_features::ControlPhase::Update)
+                        || self.last_error() != Some(message)
+                    {
+                        self.record_error(message);
+                    }
+                    return;
                 }
+                self.commit_grouped_gesture(ActiveGesture::Bpm, *phase, cmd);
+                self.workbench.vm.bpm =
+                    self.studio.project().tempo_map().tempo_at(Tick::ZERO).bpm();
             }
             V2Action::SetGroovePct { pct, phase } => {
                 if !self.studio.is_open() {
@@ -252,15 +269,23 @@ impl V2Controller {
                 if !self.studio.is_open() {
                     return;
                 }
-                match Meter::new(*num, *den) {
-                    Ok(meter) => {
-                        let applied = self.studio.commit(CoreCommand::SetMeterMap {
-                            meter_map: MeterMap::constant(meter),
-                        });
+                let meter_map = Meter::new(*num, *den).and_then(|meter| {
+                    let mut entries = self.studio.project().meter_map().entries().to_vec();
+                    if let Some((_, first)) = entries.first_mut() {
+                        *first = meter;
+                    }
+                    MeterMap::new(&entries)
+                });
+                match meter_map {
+                    Ok(meter_map) => {
+                        let applied = self.studio.commit(CoreCommand::SetMeterMap { meter_map });
                         self.record_applied_message(applied.message);
                     }
-                    Err(err) => self.record_error(err.to_string()),
+                    Err(err) => self.record_error(format!("未修改拍号：{err}")),
                 }
+                let current = self.studio.project().meter_map().meter_at(Tick::ZERO);
+                self.workbench.vm.meter_num = current.numerator();
+                self.workbench.vm.meter_den = current.denominator();
             }
             V2Action::SetKeySignature(label) => {
                 self.finish_active_gesture();

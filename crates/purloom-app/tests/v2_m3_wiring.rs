@@ -1195,6 +1195,113 @@ fn set_playhead_tick_mid_device_drag_finishes_gesture_cleanly() {
     assert!((app.studio().device_param_value(&addr).unwrap() - 0.90).abs() < 1e-4);
 }
 
+mod transport_initial_map {
+    use super::*;
+    use purloom_core::{Command, Meter, MeterMap, Tempo, TempoMap};
+
+    fn tempos(initial_milli: u32) -> TempoMap {
+        let tempo = |milli| Tempo::from_milli_bpm(milli).unwrap();
+        TempoMap::new(
+            tempo(initial_milli),
+            &[
+                (Tick(15_360), tempo(120_000)),
+                (Tick(15_361), tempo(120_001)),
+                (Tick(15_367), tempo(120_007)),
+                (Tick(16_001), tempo(123_457)),
+                (Tick(22_333), tempo(423_500)),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn meters(initial: Meter) -> MeterMap {
+        MeterMap::new(&[
+            (Tick(0), initial),
+            (Tick(3840), Meter::new(7, 8).unwrap()),
+            (Tick(7777), Meter::new(5, 16).unwrap()),
+        ])
+        .unwrap()
+    }
+
+    fn song(path: &Path) -> V2HeadlessApp {
+        let mut app = V2HeadlessApp::new_starter_in(path.to_owned(), null_services()).unwrap();
+        for cmd in [
+            Command::SetTempoMap {
+                tempo_map: tempos(100_000),
+            },
+            Command::SetMeterMap {
+                meter_map: meters(Meter::COMMON),
+            },
+        ] {
+            assert!(app.studio_mut().commit(cmd).changed);
+        }
+        app.dispatch_actions(&[V2Action::SetPlayheadTick(16_320.0)]);
+        app
+    }
+
+    fn check_maps(app: &V2HeadlessApp, milli: u32, meter: Meter) {
+        let song = app.studio().project();
+        assert_eq!(song.tempo_map(), &tempos(milli));
+        assert_eq!(song.meter_map(), &meters(meter));
+        assert_eq!(app.vm().bpm, f64::from(milli) / 1000.0);
+        assert_eq!(
+            (app.vm().meter_num, app.vm().meter_den),
+            (meter.numerator(), meter.denominator())
+        );
+    }
+
+    fn check_roundtrip(mut app: V2HeadlessApp, path: &Path, milli_bpm: u32, meter: Meter) {
+        check_maps(&app, milli_bpm, meter);
+        app.dispatch_actions(&[V2Action::Undo]);
+        check_maps(&app, 100_000, Meter::COMMON);
+        app.dispatch_actions(&[V2Action::Redo]);
+        check_maps(&app, milli_bpm, meter);
+        app.dispatch_actions(&[V2Action::Save]);
+        assert!(pump_until(&mut app, Duration::from_secs(3), |a| !a
+            .studio()
+            .is_dirty()));
+        drop(app);
+        let reopened = V2HeadlessApp::open_folder(path, null_services()).unwrap();
+        check_maps(&reopened, milli_bpm, meter);
+    }
+
+    #[test]
+    fn bpm_drag_preserves_every_later_tick_and_milli_bpm_in_one_edit() {
+        let tmp = TempDir::new("tempo-segments");
+        let path = tmp.child("song");
+        let mut app = song(&path);
+        let history = app.studio().history().undo_len();
+        for (bpm, phase) in [
+            (100.0, ControlPhase::Begin),
+            (107.125, ControlPhase::Update),
+            (118.75, ControlPhase::Update),
+            (120.0, ControlPhase::End),
+        ] {
+            app.dispatch_actions(&[V2Action::SetBpm { bpm, phase }]);
+            assert_eq!(
+                app.studio().project().tempo_map(),
+                &tempos((bpm * 1000.0).round() as u32)
+            );
+        }
+        assert_eq!(app.studio().history().undo_len(), history + 1);
+        check_roundtrip(app, &path, 120_000, Meter::COMMON);
+    }
+
+    #[test]
+    fn initial_meter_rejects_an_invalid_beat_and_preserves_later_changes_at_their_ticks() {
+        let tmp = TempDir::new("meter-segments");
+        let path = tmp.child("song");
+        let mut app = song(&path);
+        let history = app.studio().history().undo_len();
+        app.dispatch_actions(&[V2Action::SetTimeSignature { num: 7, den: 3 }]);
+        check_maps(&app, 100_000, Meter::COMMON);
+        assert_eq!(app.studio().history().undo_len(), history);
+        app.dispatch_actions(&[V2Action::SetTimeSignature { num: 7, den: 8 }]);
+        assert_eq!(app.studio().history().undo_len(), history + 1);
+        check_roundtrip(app, &path, 100_000, Meter::new(7, 8).unwrap());
+    }
+}
+
 #[test]
 fn dirty_close_window_with_choice_save_waits_for_async_save_and_persists() {
     let tmp = TempDir::new("close_save");
