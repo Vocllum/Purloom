@@ -170,6 +170,15 @@ pub struct V2FrameStep {
     pub close_requested: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PendingProject {
+    Unsaved(crate::studio::Request),
+    TemporaryInserts {
+        generation: crate::lifecycle::Generation,
+        action: Box<V2Action>,
+    },
+}
+
 pub struct V2Controller {
     // Declare `studio` before `owned_starter_dir` and clear it explicitly in `Drop` so worker
     // threads release any file handles inside `owned_starter_dir` before cleanup.
@@ -196,7 +205,7 @@ pub struct V2Controller {
     pub(crate) last_error: Option<String>,
     pub(crate) notices: Vec<String>,
     pub(crate) unsaved_choice: Option<Choice>,
-    pub(crate) pending_project: Option<crate::studio::Request>,
+    pub(crate) pending_project: Option<PendingProject>,
     pub(crate) offered_recovery: Option<RecoverySnapshotInfo>,
     pub(crate) startup_probe: bool,
 }

@@ -20,7 +20,7 @@ use crate::v2_sync::{self, V2SyncState};
 use crate::Applied;
 
 use super::actions_transport::format_key_signature_spec;
-use super::{ActiveGesture, UiLocalVmSnapshot, V2Controller, V2FrameStep};
+use super::{ActiveGesture, PendingProject, UiLocalVmSnapshot, V2Controller, V2FrameStep};
 
 const MIN_CHECKPOINT_INTERVAL_SECS: u32 = 15;
 
@@ -265,6 +265,9 @@ impl V2Controller {
     }
 
     fn offer_recovery(&mut self, folder: &Path, info: &RecoverySnapshotInfo) {
+        if let Some(PendingProject::Unsaved(_)) = self.pending_project.take() {
+            self.studio.answer(Choice::Cancel);
+        }
         self.offered_recovery = Some(info.clone());
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -539,6 +542,17 @@ impl V2Controller {
     pub fn dispatch_actions(&mut self, actions: &[V2Action]) {
         let mut idx = 0;
         while idx < actions.len() {
+            if matches!(
+                self.pending_project,
+                Some(PendingProject::TemporaryInserts { .. })
+            ) {
+                if idx == 0 && self.workbench.temporary_insert_prompt_visible() {
+                    if let V2Action::AnswerUnsaved(choice) = actions[idx] {
+                        self.answer_temporary_inserts(choice);
+                    }
+                }
+                break;
+            }
             if self.pending_project.is_some()
                 && !(matches!(actions[idx], V2Action::AnswerUnsaved(_))
                     || (matches!(actions[idx], V2Action::SaveAs { .. })
@@ -604,7 +618,13 @@ impl V2Controller {
                     self.studio.start_waveforms();
                 }
                 StudioEvent::Saved => {
-                    self.record_notice("Saved");
+                    if self.has_temporary_inserts() {
+                        self.record_notice(
+                            "工程已保存，未保存外部插件。请并轨到新音轨或导出音频。",
+                        );
+                    } else {
+                        self.record_notice("Saved");
+                    }
                 }
                 StudioEvent::ImportFinished { added, skipped } => {
                     self.record_notice(format!("Imported {added} file(s), skipped {skipped}"));
@@ -927,6 +947,30 @@ impl V2Controller {
     }
 
     pub(super) fn apply_action(&mut self, action: &V2Action) {
+        if matches!(
+            action,
+            V2Action::CloseWindow
+                | V2Action::NewProject { .. }
+                | V2Action::OpenProject { .. }
+                | V2Action::ImportDawproject { .. }
+                | V2Action::RecoverLastSession
+        ) && self.has_temporary_inserts()
+        {
+            if !self.prepare_recording_for_project_io() {
+                return;
+            }
+            self.finish_active_gesture();
+            self.pending_project = Some(PendingProject::TemporaryInserts {
+                generation: self.studio.generation(),
+                action: Box::new(action.clone()),
+            });
+            self.workbench.open_temporary_inserts();
+            return;
+        }
+        self.apply_confirmed_action(action)
+    }
+
+    pub(super) fn apply_confirmed_action(&mut self, action: &V2Action) {
         if let V2Action::SelectClip(id) | V2Action::SelectClipForCommand(id) = action {
             if self.workbench.arranger_range.is_some()
                 && (matches!(action, V2Action::SelectClip(_))

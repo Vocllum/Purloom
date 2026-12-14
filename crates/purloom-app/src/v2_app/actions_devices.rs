@@ -1551,10 +1551,8 @@ impl V2Controller {
         descriptor: PluginDescriptor,
         track_id: Option<u64>,
     ) -> Option<u64> {
+        self.check_insert_destination().ok()?;
         self.finish_active_gesture();
-        if !self.studio.is_open() {
-            return None;
-        }
         let Some(target) = self.resolve_target_track(track_id.map(TrackId), true) else {
             self.record_error("no target track available for external CLAP plugin");
             return None;
@@ -1570,7 +1568,7 @@ impl V2Controller {
         {
             Ok(_fence) => {
                 self.workbench.vm.selected_track_id = target.0;
-                self.record_notice(format!("Loaded CLAP plugin: {name}"));
+                self.record_temporary_insert(&name);
                 Some(slot_id)
             }
             Err(err) => {
@@ -1587,6 +1585,7 @@ impl V2Controller {
         uid_or_path: &str,
         track_id: Option<u64>,
     ) -> Option<u64> {
+        self.check_insert_destination().ok()?;
         let trimmed = uid_or_path.trim();
         if trimmed.is_empty() {
             self.record_error("empty CLAP plugin identifier");

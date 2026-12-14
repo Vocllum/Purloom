@@ -58,6 +58,7 @@ pub(crate) const ID_CLAP_BANNER_DISMISS: WidgetId = WidgetId::named("shell.clap_
 const UNSAVED_SAVE: WidgetId = WidgetId::named("shell.unsaved.save");
 const UNSAVED_DISCARD: WidgetId = WidgetId::named("shell.unsaved.discard");
 const UNSAVED_CANCEL: WidgetId = WidgetId::named("shell.unsaved.cancel");
+const LEAVE_TEMPORARY_INSERTS: WidgetId = WidgetId::named("shell.temporary-inserts.leave");
 pub(crate) const ID_DIALOG_CLOSE: WidgetId = WidgetId::named("shell.dialog.close");
 pub(crate) const ID_DIALOG_PRIMARY: WidgetId = WidgetId::named("shell.dialog.primary");
 pub(crate) const ID_DIALOG_SECONDARY: WidgetId = WidgetId::named("shell.dialog.secondary");
@@ -123,6 +124,7 @@ pub enum ShellDialogSlot {
     Preferences { active_tab: u8 },
     CrashRecovery { journal_summary: String },
     UnsavedChanges { save_as: bool },
+    TemporaryInserts,
     PluginScan { status: String },
 }
 
@@ -574,6 +576,19 @@ impl V2Workbench {
     }
 
     pub fn open_unsaved_changes(&mut self, save_as: bool) {
+        self.open_project_prompt(ShellDialogSlot::UnsavedChanges { save_as });
+    }
+
+    pub fn open_temporary_inserts(&mut self) {
+        self.open_project_prompt(ShellDialogSlot::TemporaryInserts);
+    }
+
+    pub fn temporary_insert_prompt_visible(&self) -> bool {
+        matches!(self.active_dialog, Some(ShellDialogSlot::TemporaryInserts))
+            && self.hits.get(LEAVE_TEMPORARY_INSERTS).is_some()
+    }
+
+    fn open_project_prompt(&mut self, prompt: ShellDialogSlot) {
         self.hits = HitStack::new();
         self.close_dialog();
         self.close_command_bar();
@@ -588,22 +603,21 @@ impl V2Workbench {
         self.dock_drag = None;
         self.dock_pan = None;
         self.drag_active = false;
-        self.active_dialog = Some(ShellDialogSlot::UnsavedChanges { save_as });
+        self.active_dialog = Some(prompt);
     }
 
     pub fn open_crash_recovery(&mut self, journal_summary: impl Into<String>) {
-        self.popover = ActivePopover::None;
         let summary = journal_summary.into();
-        self.vm.crash_recovery.open = true;
         if self.vm.crash_recovery.project_title.is_empty() {
             self.vm.crash_recovery.project_title = self.vm.project_title.clone();
         }
         if self.vm.crash_recovery.checkpoint_file.is_empty() {
             self.vm.crash_recovery.checkpoint_file = summary.clone();
         }
-        self.active_dialog = Some(ShellDialogSlot::CrashRecovery {
+        self.open_project_prompt(ShellDialogSlot::CrashRecovery {
             journal_summary: summary,
         });
+        self.vm.crash_recovery.open = true;
     }
 
     pub fn open_plugin_scan(&mut self, status: impl Into<String>) {
@@ -1187,7 +1201,11 @@ impl V2Workbench {
             command_bar_l.as_ref().map(|c| c.rect),
             dialog_l.as_ref().map(ActiveDialogLayout::rect),
         );
-        let prompt_was_visible = self.hits.get(UNSAVED_SAVE).is_some();
+        let prompt_was_visible = self.hits.get(UNSAVED_CANCEL).is_some();
+        let recovery_was_visible = self
+            .hits
+            .get(crate::dialogs_settings::ID_RECOVERY_DISCARD)
+            .is_some();
         self.sync_piano_menu(&mut pr_l, &mut dock_l);
         self.rebuild_hits(&ShellFrameLayouts {
             regions: &regions,
@@ -1223,7 +1241,48 @@ impl V2Workbench {
             if self.handle_track_rename(ev, arr_l.as_ref(), &mut actions) {
                 continue;
             }
-            if let Some(ActiveDialogLayout::Unsaved { save_as, .. }) = &dialog_l {
+            if matches!(dialog_l, Some(ActiveDialogLayout::CrashRecovery(_))) {
+                if matches!(
+                    ev,
+                    InputEvent::Key {
+                        key: Key::Escape,
+                        ..
+                    }
+                ) {
+                    self.close_dialog();
+                    break;
+                }
+                if !recovery_was_visible {
+                    continue;
+                }
+                let action = self
+                    .input
+                    .handle(ev, &self.hits)
+                    .into_iter()
+                    .find_map(|event| {
+                        if let UiEvent::Click {
+                            id,
+                            button: purloom_ui_core::PointerButton::Primary,
+                            ..
+                        } = event
+                        {
+                            crate::dialogs_settings::handle_crash_recovery_click(id)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(action) = action {
+                    self.apply_settings_ui_action(action, &mut actions);
+                    break;
+                }
+                continue;
+            }
+            if let Some(ActiveDialogLayout::Unsaved {
+                save_as,
+                temporary_inserts,
+                ..
+            }) = &dialog_l
+            {
                 if !prompt_was_visible {
                     break;
                 }
@@ -1241,7 +1300,11 @@ impl V2Workbench {
                             key: Key::Enter,
                             focus,
                             ..
-                        } => Some(focus.unwrap_or(UNSAVED_SAVE)),
+                        } => Some(focus.unwrap_or(if *temporary_inserts {
+                            UNSAVED_CANCEL
+                        } else {
+                            UNSAVED_SAVE
+                        })),
                         UiEvent::Key {
                             key: Key::Space,
                             focus,
@@ -1258,6 +1321,10 @@ impl V2Workbench {
                     Some(UNSAVED_CANCEL) => {
                         actions.push(V2Action::AnswerUnsaved(UnsavedChoice::Cancel))
                     }
+                    Some(LEAVE_TEMPORARY_INSERTS) if *temporary_inserts => {
+                        actions.push(V2Action::AnswerUnsaved(UnsavedChoice::Discard))
+                    }
+                    _ if *temporary_inserts => continue,
                     Some(UNSAVED_DISCARD) => {
                         actions.push(V2Action::AnswerUnsaved(UnsavedChoice::Discard))
                     }
@@ -3189,8 +3256,9 @@ enum ActiveDialogLayout {
     CrashRecovery(crate::dialogs_settings::CrashRecoveryModalLayout),
     Unsaved {
         rect: Rect,
-        buttons: [(WidgetId, Rect); 3],
+        buttons: [Option<(WidgetId, Rect)>; 3],
         save_as: bool,
+        temporary_inserts: bool,
     },
     PluginScan(ShellDialogLayout),
 }
@@ -3365,7 +3433,8 @@ fn layout_active_dialog(
         ShellDialogSlot::Preferences { .. } => ActiveDialogLayout::Settings(
             crate::dialogs_settings::layout_settings_modal(win, settings_state, &vm.settings),
         ),
-        ShellDialogSlot::UnsavedChanges { save_as } => {
+        ShellDialogSlot::UnsavedChanges { .. } | ShellDialogSlot::TemporaryInserts => {
+            let temporary_inserts = matches!(dialog, ShellDialogSlot::TemporaryInserts);
             let w = (win.width - 40.0).clamp(260.0, 416.0);
             let h = 154.0;
             let rect = Rect::new(win.center().x - w * 0.5, win.center().y - h * 0.5, w, h);
@@ -3376,12 +3445,21 @@ fn layout_active_dialog(
             let discard = Rect::new(rect.x + 16.0, by, bw, 30.0);
             ActiveDialogLayout::Unsaved {
                 rect,
-                buttons: [
-                    (UNSAVED_SAVE, save),
-                    (UNSAVED_CANCEL, cancel),
-                    (UNSAVED_DISCARD, discard),
-                ],
-                save_as: *save_as,
+                buttons: if temporary_inserts {
+                    [
+                        Some((UNSAVED_CANCEL, save)),
+                        Some((LEAVE_TEMPORARY_INSERTS, cancel)),
+                        None,
+                    ]
+                } else {
+                    [
+                        Some((UNSAVED_SAVE, save)),
+                        Some((UNSAVED_CANCEL, cancel)),
+                        Some((UNSAVED_DISCARD, discard)),
+                    ]
+                },
+                save_as: matches!(dialog, ShellDialogSlot::UnsavedChanges { save_as: true }),
+                temporary_inserts,
             }
         }
         ShellDialogSlot::CrashRecovery { .. } => ActiveDialogLayout::CrashRecovery(
@@ -3413,7 +3491,7 @@ fn register_active_dialog_hits(dl: &ActiveDialogLayout, hits: &mut HitStack) {
             crate::dialogs_settings::register_crash_recovery_hits(l, hits);
         }
         ActiveDialogLayout::Unsaved { buttons, .. } => {
-            for &(id, rect) in buttons {
+            for &(id, rect) in buttons.iter().flatten() {
                 hits.add(
                     HitRegion::new(id, rect, Sense::CLICK | Sense::FOCUS)
                         .layer(ZLayer::Modal)
@@ -3471,6 +3549,7 @@ fn paint_active_dialog(
             rect,
             buttons,
             save_as,
+            temporary_inserts,
         } => {
             let pal = ctx.palette;
             ctx.cmds.push(Command::Rect {
@@ -3487,8 +3566,26 @@ fn paint_active_dialog(
                 ctx.cmds,
             );
             let line = |y| Rect::new(rect.x + 18.0, rect.y + y, rect.width - 36.0, 22.0);
+            let (title, subject, detail) = if *temporary_inserts {
+                (
+                    "离开后，外部插件不会恢复",
+                    "保存工程也不包含这些插件和设置。",
+                    "要保留声音，请先并轨到新音轨或导出音频。",
+                )
+            } else {
+                let detail = if *save_as {
+                    "请另存到空文件夹。不保存会丢失本次更改。"
+                } else {
+                    "如果不保存，上次保存后的更改会丢失。"
+                };
+                (
+                    "要保存当前工程的更改吗？",
+                    vm.project_title.as_str(),
+                    detail,
+                )
+            };
             ctx.text.draw_label(
-                "要保存当前工程的更改吗？",
+                title,
                 &type_scale::TITLE_15,
                 line(15.0),
                 TextAlign::Start,
@@ -3496,18 +3593,13 @@ fn paint_active_dialog(
                 ctx.cmds,
             );
             ctx.text.draw_label(
-                &vm.project_title,
+                subject,
                 &type_scale::BODY_12,
                 line(43.0),
                 TextAlign::Start,
                 pal.ink,
                 ctx.cmds,
             );
-            let detail = if *save_as {
-                "请另存到空文件夹。不保存会丢失本次更改。"
-            } else {
-                "如果不保存，上次保存后的更改会丢失。"
-            };
             ctx.text.draw_label(
                 detail,
                 &type_scale::BODY_12,
@@ -3516,8 +3608,10 @@ fn paint_active_dialog(
                 pal.muted,
                 ctx.cmds,
             );
-            for &(id, button) in buttons {
+            for &(id, button) in buttons.iter().flatten() {
                 let (label, tone) = match id {
+                    UNSAVED_CANCEL if *temporary_inserts => ("返回工程", PillVariant::Primary),
+                    LEAVE_TEMPORARY_INSERTS => ("仍然继续", PillVariant::Neutral),
                     UNSAVED_SAVE => (
                         if *save_as { "另存为…" } else { "保存" },
                         PillVariant::Primary,
@@ -3820,16 +3914,8 @@ impl V2Workbench {
                             }
                             return true;
                         }
-                        ActiveDialogLayout::CrashRecovery(_) => {
-                            if let Some(act) =
-                                crate::dialogs_settings::handle_crash_recovery_click(id)
-                            {
-                                self.apply_settings_ui_action(act, actions);
-                                return true;
-                            }
-                            return true;
-                        }
-                        ActiveDialogLayout::Unsaved { .. } => return true,
+                        ActiveDialogLayout::CrashRecovery(_)
+                        | ActiveDialogLayout::Unsaved { .. } => return true,
                         ActiveDialogLayout::PluginScan(_) => {
                             if id == ID_DIALOG_CLOSE || id == ID_DIALOG_SECONDARY {
                                 self.close_dialog();

@@ -127,7 +127,7 @@ struct V2App {
     wake: Arc<dyn Fn() + Send + Sync>,
     dialog_tx: Sender<DialogResponse>,
     dialog_rx: Receiver<DialogResponse>,
-    dialog_in_flight: Option<(crate::lifecycle::Generation, Option<crate::studio::Request>)>,
+    dialog_in_flight: Option<(crate::lifecycle::Generation, Option<super::PendingProject>)>,
     close_after_frame: bool,
     next_wake_at: Option<f64>,
 }

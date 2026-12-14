@@ -1880,6 +1880,7 @@ impl V2Controller {
         descriptor: PluginDescriptor,
         device_id: Option<u64>,
     ) -> Result<WorkerFence, String> {
+        self.check_insert_destination()?;
         let plugin_name = descriptor.name.clone();
         let stable_id = descriptor.stable_id.clone();
         let fence = self
@@ -1900,10 +1901,7 @@ impl V2Controller {
                 stable_id,
             },
         );
-        self.record_notice(format!(
-            "Loaded CLAP plugin '{plugin_name}' (worker gen {})",
-            fence.worker_generation.0
-        ));
+        self.record_temporary_insert(&plugin_name);
         Ok(fence)
     }
 

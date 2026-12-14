@@ -9,7 +9,7 @@ use crate::export_job::ExportRequest;
 use crate::studio::{Request, Studio};
 
 use super::actions_transport::format_key_signature_spec;
-use super::{create_session_dir, V2Controller};
+use super::{create_session_dir, PendingProject, V2Controller};
 
 impl V2Controller {
     pub(super) fn prepare_recording_for_project_io(&mut self) -> bool {
@@ -57,6 +57,40 @@ impl V2Controller {
         })
     }
 
+    pub(super) fn has_temporary_inserts(&self) -> bool {
+        !self.studio.external_plugin_slot_latencies().is_empty()
+    }
+
+    pub(super) fn check_insert_destination(&mut self) -> Result<(), String> {
+        let jobs = self.studio.jobs();
+        let message = if !self.studio.is_open() {
+            "请先打开工程，再插入外部插件。"
+        } else if self.pending_project.is_some() || jobs.asking || jobs.saving || jobs.opening {
+            "请先完成工程保存或切换，再插入外部插件。"
+        } else {
+            return Ok(());
+        };
+        self.record_error(message);
+        Err(message.to_owned())
+    }
+
+    pub(super) fn record_temporary_insert(&mut self, name: &str) {
+        self.record_notice(format!("外部插件仅本次有效，重开工程不会恢复：{name}"));
+    }
+
+    /// Consent to lose temporary inserts never discards edits to the document.
+    pub(super) fn answer_temporary_inserts(&mut self, choice: UnsavedChoice) {
+        let Some(PendingProject::TemporaryInserts { generation, action }) =
+            self.pending_project.take()
+        else {
+            return;
+        };
+        self.workbench.close_dialog();
+        if choice == UnsavedChoice::Discard && self.studio.generation() == generation {
+            self.apply_confirmed_action(&action);
+        }
+    }
+
     pub(super) fn request_project_transition(&mut self, request: Request) {
         if let Request::New { folder } | Request::Open { folder } = &request {
             if let Err(err) = self.validate_outside_starter(folder) {
@@ -75,7 +109,7 @@ impl V2Controller {
                 let ans = self.studio.answer(choice);
                 self.record_applied_message(ans.message);
             } else {
-                self.pending_project = Some(request);
+                self.pending_project = Some(PendingProject::Unsaved(request));
                 self.workbench
                     .open_unsaved_changes(self.needs_project_destination());
                 return;
@@ -112,7 +146,7 @@ impl V2Controller {
             UnsavedChoice::Save if self.needs_project_destination() => return,
             UnsavedChoice::Save => Choice::Save,
         };
-        let Some(request) = self.pending_project.take() else {
+        let Some(PendingProject::Unsaved(request)) = self.pending_project.take() else {
             return;
         };
         self.workbench.close_dialog();
@@ -201,7 +235,10 @@ impl V2Controller {
             self.record_error(err);
             return;
         }
-        let pending = self.pending_project.take();
+        let pending = match self.pending_project.take() {
+            Some(PendingProject::Unsaved(request)) => Some(request),
+            _ => None,
+        };
         if pending.is_some() {
             self.studio.answer(Choice::Cancel);
             self.workbench.close_dialog();
@@ -644,5 +681,363 @@ impl V2Controller {
         };
         self.workbench.vm.assistant_prompt = trimmed.to_owned();
         self.workbench.vm.assistant_response = response;
+    }
+}
+
+#[cfg(test)]
+mod temporary_insert_tests {
+    use super::*;
+    use crate::lifecycle::NativeV2Dialogs;
+    use crate::studio::Services;
+    use crate::v2_app::{V2HeadlessApp, V2SettingsRuntime};
+    use purloom_engine::{make_mock_descriptor, PluginFormat, WorkerPluginSpec};
+    use purloom_ui_core::{InputEvent, Key, Modifiers, PointerButton, WidgetId};
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    const LEAVE: WidgetId = WidgetId::named("shell.temporary-inserts.leave");
+    const BACK: WidgetId = WidgetId::named("shell.unsaved.cancel");
+    const SAVE: WidgetId = WidgetId::named("shell.unsaved.save");
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn song(format: PluginFormat) -> (Scratch, V2HeadlessApp, u64) {
+        let root = Scratch(create_session_dir("hosted-loss").unwrap());
+        let mut app = V2HeadlessApp::new_starter_in(root.0.join("song"), Services::headless())
+            .unwrap()
+            .with_dialogs(Box::new(NativeV2Dialogs));
+        let track = app
+            .studio()
+            .project()
+            .tracks()
+            .iter()
+            .find(|track| track.kind == purloom_core::TrackKind::AudioOrInstrument)
+            .unwrap()
+            .id;
+        let desc = make_mock_descriptor(1, "test.temporary", format, 0);
+        app.studio_mut()
+            .set_plugin_worker_spec(&desc.stable_id, WorkerPluginSpec::Gain(0.5));
+        let slot = match format {
+            PluginFormat::Vst3 => app
+                .controller_mut()
+                .insert_clap_plugin(desc, Some(track.0))
+                .unwrap(),
+            PluginFormat::Clap => {
+                let mut rt = V2SettingsRuntime::in_memory();
+                app.controller_mut()
+                    .insert_clap_plugin_slot(&mut rt, 13, track, desc, None)
+                    .unwrap();
+                13
+            }
+        };
+        assert!(!app.studio().is_dirty());
+        (root, app, slot)
+    }
+
+    fn finish_save(app: &mut V2HeadlessApp) {
+        let start = Instant::now();
+        while app.studio().jobs().saving && start.elapsed() < Duration::from_secs(3) {
+            app.poll_and_sync(start.elapsed().as_secs_f64());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!app.studio().jobs().saving && !app.studio().is_dirty());
+    }
+
+    fn click(app: &mut V2HeadlessApp, id: WidgetId) {
+        let pos = app
+            .workbench()
+            .hit_stack()
+            .get(id)
+            .expect("dialog button")
+            .rect
+            .center();
+        app.tick(960, 600, 1.0, 0.016, &primary(pos), 0.13);
+    }
+
+    fn primary(pos: purloom_gfx::Point) -> [InputEvent; 3] {
+        [
+            InputEvent::PointerMove { pos, time: 0.10 },
+            InputEvent::PointerDown {
+                pos,
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+                time: 0.11,
+            },
+            InputEvent::PointerUp {
+                pos,
+                button: PointerButton::Primary,
+                time: 0.12,
+            },
+        ]
+    }
+
+    #[test]
+    fn temporary_insert_recovery_only_accepts_a_click_after_the_new_offer_is_painted() {
+        use purloom_features::dialogs_settings::layout_crash_recovery_modal;
+        use purloom_gfx::Rect;
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let wb = app.workbench_mut();
+        let layout =
+            layout_crash_recovery_modal(Rect::new(0.0, 0.0, 960.0, 600.0), &wb.vm.crash_recovery);
+        let click = primary(layout.discard_btn.center());
+        wb.open_crash_recovery("rescue");
+        let before = wb.frame(960, 600, 1.0, 0.016, &click);
+        assert!(wb.vm.crash_recovery.open && !before.actions.contains(&V2Action::DiscardRecovery));
+        wb.open_crash_recovery("newer rescue");
+        let switched = wb.frame(960, 600, 1.0, 0.016, &click);
+        assert!(
+            wb.vm.crash_recovery.open && !switched.actions.contains(&V2Action::DiscardRecovery)
+        );
+        let after = wb.frame(960, 600, 1.0, 0.016, &click);
+        assert!(after.actions.contains(&V2Action::DiscardRecovery));
+        wb.open_crash_recovery("defer");
+        let mut escape = vec![InputEvent::Key {
+            key: Key::Escape,
+            mods: Modifiers::default(),
+        }];
+        escape.extend(click);
+        let canceled = wb.frame(960, 600, 1.0, 0.016, &escape);
+        assert!(!wb.vm.crash_recovery.open && canceled.actions.is_empty());
+    }
+
+    #[test]
+    fn temporary_insert_warns_on_both_insert_paths_and_real_save_events_only() {
+        for format in [PluginFormat::Clap, PluginFormat::Vst3] {
+            let (root, mut app, slot) = song(format);
+            let msg = app.workbench().active_toast().unwrap().message.as_str();
+            assert!(
+                msg.contains("仅本次") && msg.contains("test.temporary"),
+                "{msg}"
+            );
+            app.take_notices();
+            app.dispatch_actions(&[V2Action::Save]);
+            finish_save(&mut app);
+            let copy = root.0.join("copy");
+            app.dispatch_actions(&[V2Action::SaveAs {
+                folder: Some(copy.clone()),
+            }]);
+            assert_eq!(app.studio().folder(), Some(copy.as_path()));
+            assert!(app.studio().external_plugin_monitor(slot).is_some());
+            assert!(Studio::open_folder(&copy, Services::headless())
+                .unwrap()
+                .external_plugin_monitor(slot)
+                .is_none());
+            for _ in 0..3 {
+                app.poll_and_sync(0.5);
+            }
+            let notices = app.take_notices();
+            assert_eq!(
+                notices
+                    .iter()
+                    .filter(|n| n.contains("未保存外部插件"))
+                    .count(),
+                2,
+                "{notices:?}"
+            );
+            assert!(!notices.iter().any(|n| n == "Saved"));
+            assert!(app.studio_mut().remove_external_plugin(slot));
+            app.dispatch_actions(&[V2Action::Save]);
+            finish_save(&mut app);
+            assert!(!app.notices().iter().any(|n| n.contains("外部插件")));
+            app.dispatch_actions(&[V2Action::CloseWindow]);
+            assert!(app.window_state().2);
+        }
+    }
+
+    #[test]
+    fn temporary_insert_clean_close_defaults_to_return_and_requires_deliberate_leave() {
+        let (_root, mut app, slot) = song(PluginFormat::Vst3);
+        for key in [Key::Enter, Key::Escape] {
+            app.dispatch_actions(&[
+                V2Action::CloseWindow,
+                V2Action::AnswerUnsaved(UnsavedChoice::Discard),
+            ]);
+            app.dispatch_actions(&[V2Action::AnswerUnsaved(UnsavedChoice::Discard)]);
+            assert!(
+                !app.window_state().2,
+                "clean close silently lost the insert"
+            );
+            app.tick(960, 600, 1.0, 0.016, &[], 0.02);
+            assert!(app.workbench().hit_stack().get(LEAVE).is_some());
+            assert!(app.workbench().hit_stack().get(SAVE).is_none());
+            assert!(app
+                .workbench()
+                .hit_stack()
+                .get(purloom_features::topbar::ID_PLAY)
+                .is_none());
+            app.tick(
+                960,
+                600,
+                1.0,
+                0.016,
+                &[InputEvent::Key {
+                    key,
+                    mods: Modifiers::default(),
+                }],
+                0.05,
+            );
+            assert!(app.workbench().active_dialog.is_none() && !app.window_state().2);
+            assert!(app.studio().external_plugin_monitor(slot).is_some());
+        }
+        app.dispatch_actions(&[V2Action::CloseWindow]);
+        app.tick(960, 600, 1.0, 0.016, &[], 0.10);
+        click(&mut app, LEAVE);
+        assert!(app.window_state().2);
+    }
+
+    #[test]
+    fn temporary_insert_cancel_preserves_every_replacement_route_before_io() {
+        let (root, mut app, slot) = song(PluginFormat::Clap);
+        let next = root.0.join("next");
+        app.take_notices();
+        for action in [
+            V2Action::NewProject {
+                folder: Some(next.clone()),
+            },
+            V2Action::OpenProject {
+                folder: Some(root.0.join("song")),
+            },
+            V2Action::ImportDawproject {
+                path: Some(root.0.join("missing.dawproject")),
+            },
+            V2Action::RecoverLastSession,
+        ] {
+            app.dispatch_actions(&[action]);
+            app.tick(960, 600, 1.0, 0.016, &[], 0.02);
+            assert!(app.workbench().hit_stack().get(LEAVE).is_some());
+            assert!(!next.exists() && !app.studio().jobs().opening);
+            click(&mut app, BACK);
+            assert!(app.studio().external_plugin_monitor(slot).is_some());
+            assert!(app.workbench().active_dialog.is_none());
+        }
+        assert!(app.notices().is_empty(), "{:?}", app.notices());
+        app.dispatch_actions(&[V2Action::NewProject {
+            folder: Some(next.clone()),
+        }]);
+        app.tick(960, 600, 1.0, 0.016, &[], 0.10);
+        click(&mut app, LEAVE);
+        assert_eq!(app.studio().folder(), Some(next.as_path()));
+        assert!(app.studio().external_plugin_monitor(slot).is_none());
+    }
+
+    #[test]
+    fn temporary_insert_acknowledgement_does_not_discard_a_dirty_song() {
+        let (_root, mut app, slot) = song(PluginFormat::Clap);
+        app.dispatch_actions(&[
+            V2Action::SetBpm {
+                bpm: 143.0,
+                phase: purloom_features::ControlPhase::End,
+            },
+            V2Action::CloseWindow,
+        ]);
+        app.tick(960, 600, 1.0, 0.016, &[], 0.02);
+        let continue_at = app
+            .workbench()
+            .hit_stack()
+            .get(LEAVE)
+            .unwrap()
+            .rect
+            .center();
+        click(&mut app, LEAVE);
+        assert!(app.studio().question().is_some());
+        assert!(app.workbench().hit_stack().get(SAVE).is_some());
+        assert!(app
+            .workbench()
+            .hit_stack()
+            .get(BACK)
+            .unwrap()
+            .rect
+            .contains(continue_at));
+        click(&mut app, BACK);
+        assert!(app.studio().is_dirty() && !app.window_state().2);
+        assert!(app.studio().external_plugin_monitor(slot).is_some());
+        assert!(!app
+            .notices()
+            .iter()
+            .any(|n| n == "Saved" || n.contains("已保存")));
+    }
+
+    #[test]
+    fn temporary_insert_cannot_join_a_song_while_open_or_save_is_in_flight() {
+        for opening in [true, false] {
+            let (root, mut app, slot) = song(PluginFormat::Clap);
+            assert!(app.studio_mut().remove_external_plugin(slot));
+            let ctrl = app.controller_mut();
+            let track = ctrl
+                .studio()
+                .project()
+                .tracks()
+                .iter()
+                .find(|track| track.kind == purloom_core::TrackKind::AudioOrInstrument)
+                .unwrap()
+                .id;
+            let action = if opening {
+                V2Action::OpenProject {
+                    folder: Some(root.0.join("song")),
+                }
+            } else {
+                V2Action::Save
+            };
+            ctrl.dispatch_actions(&[action]);
+            assert!(ctrl.studio().jobs().opening || ctrl.studio().jobs().saving);
+            let desc = make_mock_descriptor(2, "test.temporary", PluginFormat::Clap, 0);
+            let mut runtime = V2SettingsRuntime::in_memory();
+            let direct = ctrl.insert_clap_plugin(desc.clone(), Some(track.0));
+            let registered = ctrl.insert_clap_plugin_slot(&mut runtime, 101, track, desc, None);
+            assert!(direct.is_none() && registered.is_err());
+            assert!(runtime.hosted_slots.is_empty());
+            assert!(ctrl.studio().external_plugin_slot_latencies().is_empty());
+        }
+    }
+
+    #[test]
+    fn temporary_insert_late_recovery_offer_cancels_the_pending_save_question() {
+        let (root, mut app, slot) = song(PluginFormat::Clap);
+        app.controller_mut().startup_probe = false;
+        let folder = root.0.join("song");
+        let info =
+            Studio::write_recovery_checkpoint_to(&folder, app.studio().project(), 7).unwrap();
+        app.dispatch_actions(&[
+            V2Action::SetBpm {
+                bpm: 143.0,
+                phase: purloom_features::ControlPhase::End,
+            },
+            V2Action::CloseWindow,
+        ]);
+        app.tick(960, 600, 1.0, 0.016, &[], 0.02);
+        click(&mut app, LEAVE);
+        assert!(app.studio().question().is_some());
+        app.studio_mut().request_recovery_probe();
+        let limit = Instant::now() + Duration::from_secs(3);
+        while !app.vm().crash_recovery.open && Instant::now() < limit {
+            app.poll_and_sync(0.20);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.vm().crash_recovery.open);
+        assert!(app.studio().question().is_none() && app.controller().pending_project.is_none());
+        app.dispatch_actions(&[V2Action::AnswerUnsaved(UnsavedChoice::Discard)]);
+        app.tick(
+            960,
+            600,
+            1.0,
+            0.016,
+            &[InputEvent::Key {
+                key: Key::Escape,
+                mods: Modifiers::default(),
+            }],
+            0.25,
+        );
+        assert!(!app.vm().crash_recovery.open && !app.window_state().2);
+        assert!(app.studio().is_dirty() && app.studio().external_plugin_monitor(slot).is_some());
+        assert!(Studio::probe_recovery_points(&folder).contains(&info));
+        app.dispatch_actions(&[V2Action::CloseWindow]);
+        app.tick(960, 600, 1.0, 0.016, &[], 0.30);
+        assert!(app.workbench().hit_stack().get(LEAVE).is_some());
     }
 }
