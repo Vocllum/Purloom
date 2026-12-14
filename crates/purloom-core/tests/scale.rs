@@ -12,7 +12,7 @@ use common::TestDirectory;
 use gen::SplitMix64;
 use purloom_core::{
     open_project, save_to_string, AssetId, ClipId, Command, History, IndexStats, Project, Tempo,
-    TempoMap, Tick, TrackId, MAX_TIME,
+    TempoMap, Tick, TrackId, MAX_TEMPO_CHANGES, MAX_TIME,
 };
 use serde_json::{json, Value};
 
@@ -650,7 +650,7 @@ fn release_timing_of_edits_undo_and_queries_with_a_hundred_thousand_clips() {
         started.elapsed()
     );
 
-    let changes: Vec<(Tick, Tempo)> = (1..=10_000_i64)
+    let changes: Vec<(Tick, Tempo)> = (1..=MAX_TEMPO_CHANGES as i64)
         .map(|index| {
             (
                 Tick(index * 4_800),
@@ -676,7 +676,7 @@ fn release_timing_of_edits_undo_and_queries_with_a_hundred_thousand_clips() {
             .unwrap();
     }
     let long_map_time = started.elapsed() / edits;
-    eprintln!("add_clip with a 10000-change tempo map: {long_map_time:?} average over {edits}");
+    eprintln!("add_clip with a {MAX_TEMPO_CHANGES}-change tempo map: {long_map_time:?} average over {edits}");
 
     for limit in [edit_time, undo_time, redo_time, query_time] {
         assert!(limit.as_micros() < 250, "{limit:?}");
