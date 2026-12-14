@@ -1498,8 +1498,8 @@ pub(crate) fn resolve_context_hint(
     // --- Sidebar (Browser / Project) & Command Bar ---
     if id == sidebar::ID_SEARCH || id == sidebar::ID_SEARCH_CLEAR {
         return Some(
-            ContextHint::new("Browser", "搜索设备、预设与采样")
-                .modifiers("Type Filter · Esc Clear"),
+            ContextHint::new("资源浏览器", "搜索设备、预设与采样")
+                .modifiers("↑↓ 选择 · 回车确认 · Esc 退出搜索"),
         );
     }
     if id == sidebar::ID_TAB_ASSISTANT {
@@ -1515,34 +1515,39 @@ pub(crate) fn resolve_context_hint(
         ));
     }
     if id == sidebar::ID_TAB_BROWSER {
-        return Some(ContextHint::new("Sidebar", "资源浏览器标签页").modifiers("Click Switch"));
+        return Some(ContextHint::new("侧栏", "资源浏览器").modifiers("单击切换"));
     }
     if id == sidebar::ID_TAB_PROJECT {
-        return Some(ContextHint::new("Sidebar", "工程概览与导出标签页").modifiers("Click Switch"));
+        return Some(ContextHint::new("侧栏", "工程概览与导出").modifiers("单击切换"));
     }
-    for idx in 0..5_u64 {
-        if id == sidebar::ID_CAT_BASE.child(idx) {
-            return Some(ContextHint::new("Browser", "分类筛选").modifiers("Click Filter"));
-        }
-    }
-    if id == sidebar::ID_SUBCAT_ALL
-        || id == sidebar::ID_SUBCAT_INSTRUMENTS
-        || id == sidebar::ID_SUBCAT_EFFECTS
-    {
-        return Some(ContextHint::new("Browser", "设备子分类").modifiers("Click Filter"));
+    if sidebar::category_for_button(id).is_some() {
+        return Some(
+            ContextHint::new("资源浏览器", "切换分类").modifiers("单击或回车确认 · ↑↓ 选择条目"),
+        );
     }
     for item in &vm.browser_items {
         if id == sidebar::ID_ITEM_BASE.child(item.id) {
             return Some(
-                ContextHint::new("Browser", item.name.clone())
+                ContextHint::new("资源浏览器", item.name.clone())
                     .value(item.subtitle.clone())
-                    .modifiers("Click Audition · DblClick/Drag Insert to Track or Dock"),
+                    .modifiers(
+                        if sidebar::is_auditionable_item(item, vm.browser_category) {
+                            "右方向键试听或停止 · 双击插入"
+                        } else if item.entry_key.starts_with("file:proj:") {
+                            "双击打开工程"
+                        } else if item.entry_key.starts_with("file:midi:") {
+                            "双击导入 MIDI"
+                        } else if item.category == crate::snapshot::BrowserCategory::Presets {
+                            "双击加载预设"
+                        } else {
+                            "双击插入当前轨 · 拖到轨道或机架"
+                        },
+                    ),
             );
         }
         if id == sidebar::ID_ITEM_AUDITION_BASE.child(item.id) {
             return Some(
-                ContextHint::new("Browser / Cue", item.name.clone())
-                    .modifiers("Click Toggle Preview Audition"),
+                ContextHint::new("独立试听", item.name.clone()).modifiers("单击试听或停止"),
             );
         }
     }

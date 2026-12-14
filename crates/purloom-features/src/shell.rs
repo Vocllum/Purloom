@@ -1920,7 +1920,15 @@ impl V2Workbench {
                     Some(&mut overlay),
                 );
             }
-            if let (Some(r), Some(l)) = (regions.right, &side_l) {
+            if let (Some(r), Some(l)) = (regions.right, &mut side_l) {
+                if let Some(key) = self.auditioning_browser_key.as_deref() {
+                    l.cue_target = self
+                        .vm
+                        .browser_items
+                        .iter()
+                        .find(|item| sidebar::cue_key(item) == key)
+                        .map(|item| item.id);
+                }
                 sidebar::paint_sidebar(&mut ctx, r, l, &self.vm, &self.workspace, &self.input);
             }
             foot_l.launcher_in_left_slot = self.launcher_in_left_slot;

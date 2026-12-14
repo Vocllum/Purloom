@@ -319,18 +319,8 @@ impl V2Workbench {
             self.vm.browser_query.clear();
             self.vm.browser_scroll_y = 0.0;
             actions.push(V2Action::SetBrowserQuery(String::new()));
-        } else if id == sidebar::ID_SUBCAT_ALL {
-            self.vm.browser_category = BrowserCategory::Devices;
-            self.vm.browser_scroll_y = 0.0;
-            actions.push(V2Action::SetBrowserCategory(BrowserCategory::Devices));
-        } else if id == sidebar::ID_SUBCAT_INSTRUMENTS {
-            self.vm.browser_category = BrowserCategory::Instruments;
-            self.vm.browser_scroll_y = 0.0;
-            actions.push(V2Action::SetBrowserCategory(BrowserCategory::Instruments));
-        } else if id == sidebar::ID_SUBCAT_EFFECTS {
-            self.vm.browser_category = BrowserCategory::Effects;
-            self.vm.browser_scroll_y = 0.0;
-            actions.push(V2Action::SetBrowserCategory(BrowserCategory::Effects));
+        } else if let Some(category) = sidebar::category_for_button(id) {
+            self.set_browser_category(category, actions);
         } else if id == ID_COMMAND_BAR_BG {
             return true;
         } else if id == ID_COMMAND_BAR_CLOSE {
@@ -426,23 +416,6 @@ impl V2Workbench {
                     return true;
                 }
             }
-            for (i, cat) in [
-                BrowserCategory::Devices,
-                BrowserCategory::Presets,
-                BrowserCategory::Samples,
-                BrowserCategory::Clips,
-                BrowserCategory::Files,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if id == sidebar::ID_CAT_BASE.child(i as u64) {
-                    self.vm.browser_category = cat;
-                    self.vm.browser_scroll_y = 0.0;
-                    actions.push(V2Action::SetBrowserCategory(cat));
-                    return true;
-                }
-            }
             if let Some(item) = self.vm.browser_items.iter().find(|item| {
                 id == sidebar::ID_ITEM_BASE.child(item.id)
                     || id == sidebar::ID_ITEM_AUDITION_BASE.child(item.id)
@@ -458,31 +431,13 @@ impl V2Workbench {
                         && actions.last() == Some(&V2Action::StartBrowserAudition(item_id))
                     {
                         actions.pop();
+                        self.auditioning_browser_key = None;
                     }
                     actions.push(V2Action::TriggerBrowserItem(item_id));
-                } else if audition_btn
-                    || matches!(
-                        item.category,
-                        BrowserCategory::Samples | BrowserCategory::Clips | BrowserCategory::Files
-                    )
+                } else if sidebar::is_auditionable_item(item, self.vm.browser_category)
+                    && (audition_btn || item.category != BrowserCategory::Presets)
                 {
-                    let key = if item.entry_key.is_empty() {
-                        format!("row:{:?}:{item_id}", item.category)
-                    } else {
-                        item.entry_key.clone()
-                    };
-                    if audition_btn && self.auditioning_browser_key.as_ref() == Some(&key) {
-                        self.auditioning_browser_key = None;
-                        actions.push(V2Action::StopBrowserAudition);
-                        self.workspace.hover_hint = Some(format!("停止试听 › {}", item.name));
-                    } else {
-                        self.auditioning_browser_key = Some(key);
-                        actions.push(V2Action::StartBrowserAudition(item_id));
-                        self.workspace.hover_hint = Some(format!(
-                            "试听 › {} ({}) · 双击或拖拽到轨道插入",
-                            item.name, item.subtitle
-                        ));
-                    }
+                    self.cue_browser_item(item_id, audition_btn, actions);
                 } else {
                     self.workspace.hover_hint = Some(format!(
                         "{} ({}) · 双击或拖拽插入",

@@ -1,6 +1,7 @@
 //! Press, drag, scroll, hover-hint, and key dispatch for `V2Workbench`
 //! (clicks live in `shell_clicks`).
 
+mod browser_keys;
 mod dock_scroll;
 mod drag;
 mod hints;
@@ -276,7 +277,11 @@ impl V2Workbench {
         peek_ls: &[PeekLayout],
         actions: &mut Vec<V2Action>,
     ) {
+        let mut browser_focus = None;
         for &ev in events {
+            if !matches!(ev, UiEvent::Key { .. }) {
+                browser_focus = None;
+            }
             match ev {
                 UiEvent::HoverEnter(id) => {
                     self.handle_hover_enter(id);
@@ -308,6 +313,13 @@ impl V2Workbench {
                     }
                 }
                 UiEvent::Key { focus, key, mods } => {
+                    let focus = browser_focus.take().or(focus);
+                    if let (Some(layout), Some(wid)) = (side_l, focus) {
+                        if self.handle_browser_key(layout, wid, key, mods, actions) {
+                            browser_focus = self.input.focus();
+                            continue;
+                        }
+                    }
                     self.handle_key_event(focus, key, mods, actions);
                 }
                 UiEvent::Click {

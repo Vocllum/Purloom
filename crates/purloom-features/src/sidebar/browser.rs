@@ -1,15 +1,14 @@
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{radius, type_scale, InputState, TextAlign};
 use purloom_widgets::{
-    draw_icon, draw_pill_button, draw_well, split_inline_pair, Icon, PaintCtx, PillVariant,
-    WidgetState,
+    draw_icon, draw_pill_button, split_inline_pair, Icon, PaintCtx, PillVariant, WidgetState,
 };
 
 use crate::snapshot::{BrowserCategory, BrowserItemVm, StudioViewModel};
 
 use super::{
-    clamp_browser_scroll, filtered_browser_items, is_auditionable_item, SidebarHits, ID_CAT_BASE,
-    ID_ITEM_AUDITION_BASE, ID_ITEM_BASE, ID_SUBCAT_ALL, ID_SUBCAT_EFFECTS, ID_SUBCAT_INSTRUMENTS,
+    clamp_browser_scroll, is_auditionable_item, SidebarHits, ID_CAT_BASE, ID_ITEM_AUDITION_BASE,
+    ID_ITEM_BASE, ID_SUBCAT_ALL, ID_SUBCAT_EFFECTS, ID_SUBCAT_INSTRUMENTS,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,17 +32,18 @@ pub(super) fn paint_browser(
     input: &InputState,
 ) {
     let pal = ctx.palette;
-    let cats = [
-        (BrowserCategory::Devices, "设备"),
-        (BrowserCategory::Presets, "预设"),
-        (BrowserCategory::Samples, "采样"),
-        (BrowserCategory::Clips, "片段"),
-        (BrowserCategory::Files, "文件"),
-    ];
-    for (i, &(cat, label)) in cats.iter().enumerate() {
+    for (i, &(cat, label)) in super::catalog::CATEGORIES.iter().enumerate() {
         let cr = layout.cat_rects[i];
         let wid = ID_CAT_BASE.child(i as u64);
         let hovered = input.hovered() == Some(wid);
+        if input.focus() == Some(wid) {
+            ctx.cmds.push(Command::Outline {
+                rect: cr.inflate(-1.0),
+                radius: radius::CHIP,
+                width: 1.0,
+                color: pal.select,
+            });
+        }
         let active = vm.browser_category == cat
             || (cat == BrowserCategory::Devices
                 && matches!(
@@ -136,37 +136,49 @@ pub(super) fn paint_browser(
     let items_vp = layout.list_viewport;
     ctx.cmds.push(Command::PushClip(items_vp));
 
-    let items = filtered_browser_items(vm);
+    let items = layout.items(vm).collect::<Vec<_>>();
     if items.is_empty() {
-        let empty_r = Rect::new(items_vp.x, items_vp.y + 8.0, items_vp.width, 68.0);
-        ctx.cmds.push(Command::RoundedRect {
-            rect: empty_r,
-            radii: [radius::CARD; 4],
-            fill: pal.sheet_2.with_alpha(0.65),
-            border_width: 1.0,
-            border_color: pal.line,
-        });
-        let msg = if !vm.browser_query.trim().is_empty() {
-            format!("未找到匹配「{}」的条目", vm.browser_query.trim())
-        } else {
-            empty_category_hint(vm.browser_category).to_owned()
-        };
-        let shaped = ctx.text.shape_wrapped(
-            &msg,
-            &type_scale::SMALL_10_5,
-            (empty_r.width - 18.0).max(40.0),
-        );
-        let ty = empty_r.y + ((empty_r.height - shaped.height) * 0.5).max(8.0);
-        ctx.text.draw(
-            &shaped,
-            Point::new(empty_r.x + 9.0, ty),
-            pal.muted,
-            ctx.cmds,
-        );
-        ctx.cmds.push(Command::PopClip);
-        if let Some(footer_r) = layout.cue_footer {
-            paint_cue_footer(ctx, footer_r, vm, &items, input);
+        if items_vp.height >= 32.0 {
+            let top = items_vp.y + (items_vp.height * 0.20).clamp(6.0, 44.0);
+            let query = vm.browser_query.trim();
+            let title = if query.is_empty() {
+                "暂无内容".to_owned()
+            } else {
+                format!("未找到「{query}」")
+            };
+            ctx.text.draw_label(
+                &title,
+                &type_scale::LABEL_12,
+                Rect::new(items_vp.x + 5.0, top, items_vp.width - 10.0, 20.0),
+                TextAlign::Center,
+                pal.ink,
+                ctx.cmds,
+            );
+            if top + 58.0 <= items_vp.bottom() {
+                let msg = if query.is_empty() {
+                    empty_category_hint(vm.browser_category)
+                } else {
+                    "清空搜索词，或换一个分类"
+                };
+                let label = ctx.text.shape_wrapped(
+                    msg,
+                    &type_scale::SMALL_10_5,
+                    (items_vp.width - 30.0).max(20.0),
+                );
+                if top + 24.0 + label.height <= items_vp.bottom() {
+                    ctx.text.draw(
+                        &label,
+                        Point::new(
+                            items_vp.x + ((items_vp.width - label.width) * 0.5).max(2.0),
+                            top + 24.0,
+                        ),
+                        pal.muted,
+                        ctx.cmds,
+                    );
+                }
+            }
         }
+        ctx.cmds.push(Command::PopClip);
         return;
     }
 
@@ -175,26 +187,32 @@ pub(super) fn paint_browser(
         if hdr_r.y < items_vp.y || hdr_r.bottom() > items_vp.bottom() {
             continue;
         }
-        ctx.cmds.push(Command::RoundedRect {
-            rect: Rect::new(hdr_r.x, hdr_r.y + 2.0, hdr_r.width, hdr_r.height - 4.0),
-            radii: [radius::CHIP; 4],
-            fill: pal.sheet_2.with_alpha(0.65),
-            border_width: 0.0,
-            border_color: Color::TRANSPARENT,
-        });
-        let cnt_str = format!("{count}");
-        let cnt_w = ctx.text.measure(&cnt_str, &type_scale::MONO_10_5).0;
-        let (title_r, count_r) = split_inline_pair(*hdr_r, 6.0, 4.0, cnt_w, 18.0);
+        let count_text = count.to_string();
+        let cap = type_scale::SMALL_10_5.with_weight(600);
+        let title_w = ctx.text.measure(sec_label, &cap).0;
+        let count_w = ctx.text.measure(&count_text, &type_scale::MONO_10_5).0;
+        let (title_r, count_r) = split_inline_pair(*hdr_r, 6.0, 4.0, count_w, 18.0);
+        let line_start = title_r.x + title_w + 8.0;
+        let line_end = count_r.x - 6.0;
+        if line_end > line_start + 8.0 {
+            let y = hdr_r.center().y;
+            ctx.cmds.push(Command::Line {
+                from: Point::new(line_start, y),
+                to: Point::new(line_end, y),
+                width: 0.8,
+                color: pal.line,
+            });
+        }
         ctx.text.draw_label(
             sec_label,
-            &type_scale::CAPTION_10,
+            &cap,
             title_r,
             TextAlign::Start,
             pal.sub,
             ctx.cmds,
         );
         ctx.text.draw_label(
-            &cnt_str,
+            &count_text,
             &type_scale::MONO_10_5,
             count_r,
             TextAlign::End,
@@ -222,6 +240,7 @@ pub(super) fn paint_browser(
         let dragging = input.is_dragging(wid);
         let hovered = input.hovered() == Some(wid) || aud_hovered;
         let selected = item.selected;
+        let focused = input.focus() == Some(wid);
 
         // High-contrast Lake selection wash + dark ink/sub guarantees >=5.6:1 subtitle legibility
         // across Tide, Day, Meadow, Aluminum, and Night (fixes Tide dark-Lake unreadable subtitles).
@@ -231,7 +250,7 @@ pub(super) fn paint_browser(
                 pal.ink,
                 pal.sub,
                 if dragging { pal.ink } else { pal.select },
-                1.25,
+                if dragging { 1.25 } else { 0.0 },
             )
         } else if dragging {
             (pal.sheet_3, pal.ink, pal.sub, pal.select, 1.0)
@@ -255,6 +274,14 @@ pub(super) fn paint_browser(
                 border_color: border,
             });
         }
+        if focused {
+            ctx.cmds.push(Command::Outline {
+                rect: row.inflate(-0.6),
+                radius: radius::CONTROL,
+                width: 1.2,
+                color: pal.select,
+            });
+        }
         if selected {
             ctx.cmds.push(Command::Rect {
                 rect: Rect::new(row.x + 2.0, row.y + 6.0, 2.5, (row.height - 12.0).max(4.0)),
@@ -264,16 +291,22 @@ pub(super) fn paint_browser(
         }
 
         let pres = classify_browser_item(item, vm.browser_category);
-        let icon_col = if selected {
+        let icon_col = if selected || focused {
             pal.select
         } else if pres.is_clap {
             pal.playhead
         } else if hovered {
             pal.sub
         } else {
-            pal.muted
+            let tone = match item.category {
+                BrowserCategory::Instruments => pal.select,
+                BrowserCategory::Effects if item.entry_key.starts_with("mod:") => pal.playhead,
+                BrowserCategory::Effects => pal.run,
+                _ => pal.sub,
+            };
+            pal.sub.mix(tone, 0.48)
         };
-        let icon_rect = Rect::new(row.x + 7.0, row.y + 11.0, 14.0, 14.0);
+        let icon_rect = Rect::new(row.x + 8.0, row.center().y - 8.0, 16.0, 16.0);
         if icon_rect.y >= items_vp.y && icon_rect.bottom() <= items_vp.bottom() {
             if pres.is_clap {
                 draw_clap_plugin_glyph(icon_rect, icon_col, ctx.cmds);
@@ -283,16 +316,9 @@ pub(super) fn paint_browser(
         }
 
         let auditionable = is_auditionable_item(item, vm.browser_category);
-        let show_audition = auditionable && (hovered || selected);
-        let right_reserve = if show_audition {
-            30.0
-        } else if hovered || dragging {
-            16.0
-        } else {
-            8.0
-        };
-
-        let text_x = row.x + 26.0;
+        let show_audition = auditionable && row.width >= 60.0;
+        let right_reserve = if show_audition { 29.0 } else { 16.0 };
+        let text_x = row.x + 30.0;
         let full_text_w = (row.right() - right_reserve - text_x).max(0.0);
         let title_w = if let Some((badge_txt, tone)) = pres.badge.filter(|_| row.width >= 170.0) {
             let bw =
@@ -325,7 +351,7 @@ pub(super) fn paint_browser(
         if sub_r.y >= items_vp.y && sub_r.bottom() <= items_vp.bottom() {
             ctx.text.draw_label(
                 &item.subtitle,
-                &type_scale::CAPTION_10,
+                &type_scale::SMALL_10_5,
                 sub_r,
                 TextAlign::Start,
                 sub_fg,
@@ -342,7 +368,14 @@ pub(super) fn paint_browser(
                     || Rect::new(row.right() - 24.0, row.center().y - 10.0, 20.0, 20.0),
                     |&(_, r)| r,
                 );
-            draw_audition_speaker(ctx, aud_r, selected, aud_hovered, aud_pressed);
+            draw_audition_speaker(
+                ctx,
+                aud_r,
+                selected,
+                aud_hovered,
+                aud_pressed,
+                layout.cue_target == Some(item.id),
+            );
         } else if hovered || dragging {
             // Subtle drag-grip indicator communicating drag-to-insert capability
             let gx = row.right() - 10.0;
@@ -392,7 +425,7 @@ pub(super) fn paint_browser(
     ctx.cmds.push(Command::PopClip);
 
     if let Some(footer_r) = layout.cue_footer {
-        paint_cue_footer(ctx, footer_r, vm, &items, input);
+        paint_cue_footer(ctx, footer_r, vm, &items, input, layout.cue_target);
     }
 }
 
@@ -502,15 +535,25 @@ fn classify_browser_item(item: &BrowserItemVm, active_cat: BrowserCategory) -> I
             badge: Some((if is_midi { "MIDI" } else { "文件" }, BadgeTone::Muted)),
         };
     }
-    let icon = match item.category {
-        BrowserCategory::Instruments => Icon::Synth,
-        BrowserCategory::Effects => {
-            if item.icon_kind == 1 {
-                Icon::Filter
-            } else {
-                Icon::Reverb
-            }
-        }
+    let kind = item.entry_key.split(':').nth(1).unwrap_or_default();
+    let icon = match kind.strip_prefix("purloom.").unwrap_or(kind) {
+        "basic-synth" => Icon::WaveSaw,
+        "drum-kit" | "drum-machine" => Icon::Grid,
+        "mod-matrix-voice" | "fx-selector" => Icon::Remote,
+        "audio-rate-fm" | "fm-synth" | "chorus" => Icon::WaveSine,
+        "wavetable-synth" => Icon::WaveSquare,
+        "sampler" => Icon::TrackAudio,
+        "instrument-layer" | "fx-layer" => Icon::Layers,
+        "compressor" => Icon::Normalize,
+        "gain" | "gain-effect" => Icon::TrackAudio,
+        "feedback-echo" | "delay" => Icon::Duplicate,
+        "lfo" => Icon::WaveTriangle,
+        "step" => Icon::Grid,
+        "macro" => Icon::Remote,
+        "follower" => Icon::Normalize,
+        "adsr" => Icon::Automation,
+        "note" => Icon::TrackMidi,
+        "peak-eq" | "lowpass" => Icon::Filter,
         _ => match item.icon_kind {
             0 => Icon::Synth,
             1 => Icon::Filter,
@@ -591,136 +634,69 @@ fn draw_clap_plugin_glyph(rect: Rect, color: Color, cmds: &mut Vec<Command>) {
 
 fn paint_cue_footer(
     ctx: &mut PaintCtx<'_>,
-    footer_r: Rect,
+    footer: Rect,
     vm: &StudioViewModel,
     items: &[&BrowserItemVm],
     input: &InputState,
+    cue_target: Option<u64>,
 ) {
     let pal = ctx.palette;
-    draw_well(footer_r, radius::CARD, Some(pal.sheet_2), pal, ctx.cmds);
-
-    let selected_item = items
+    let current = items
         .iter()
-        .copied()
-        .find(|it| it.selected)
-        .or_else(|| vm.browser_items.iter().find(|it| it.selected));
-    let auditionable =
-        selected_item.is_some_and(|it| is_auditionable_item(it, vm.browser_category));
-    let aud_pressed = selected_item.is_some_and(|it| {
-        let wid = ID_ITEM_AUDITION_BASE.child(it.id);
-        input.is_pressed(wid) || input.hovered() == Some(wid)
+        .position(|item| input.focus() == Some(ID_ITEM_BASE.child(item.id)))
+        .or_else(|| items.iter().position(|item| item.selected))
+        .unwrap_or(0);
+    let Some(item) = items.get(current) else {
+        return;
+    };
+    ctx.cmds.push(Command::Line {
+        from: Point::new(footer.x, footer.y + 0.5),
+        to: Point::new(footer.right(), footer.y + 0.5),
+        width: 1.0,
+        color: pal.line,
     });
-
-    let top_row = Rect::new(
-        footer_r.x + 8.0,
-        footer_r.y + 6.0,
-        (footer_r.width - 16.0).max(0.0),
-        20.0,
-    );
-    let cue_txt = if auditionable {
-        "Cue 0.0 dB · 自动"
-    } else {
-        "Cue 0.0 dB"
-    };
-    let cue_w = (ctx.text.measure(cue_txt, &type_scale::MONO_10_5).0 + 12.0).min(126.0);
-    let (left_top, right_top) = split_inline_pair(top_row, 0.0, 6.0, cue_w, 64.0);
-
-    // Play/Stop status icon pill on left of CueBus bar
-    let icon_r = Rect::new(left_top.x, left_top.y + 2.0, 16.0, 16.0);
-    let cue_col = if aud_pressed || auditionable {
-        pal.run
-    } else {
-        pal.muted
-    };
-    ctx.cmds.push(Command::RoundedRect {
-        rect: icon_r,
-        radii: [radius::CHIP; 4],
-        fill: cue_col.with_alpha(0.16),
-        border_width: 0.75,
-        border_color: cue_col.with_alpha(0.45),
-    });
-    draw_icon(
-        if aud_pressed { Icon::Stop } else { Icon::Play },
-        icon_r.inflate_xy(-3.0, -3.0),
-        cue_col,
-        ctx.cmds,
-    );
-
-    let sel_title = match selected_item {
-        Some(it) if auditionable => format!("Cue试听 · {}", it.name),
-        Some(it) => format!("已选 · {}", it.name),
-        None => "CueBus · 选定条目试听".to_owned(),
-    };
-    let title_r = Rect::new(
-        icon_r.right() + 6.0,
-        left_top.y,
-        (left_top.right() - icon_r.right() - 6.0).max(0.0),
-        left_top.height,
-    );
+    let top = Rect::new(footer.x + 5.0, footer.y + 6.0, footer.width - 10.0, 18.0);
+    let count = format!("{} / {}", current + 1, items.len());
+    let count_width = ctx.text.measure(&count, &type_scale::MONO_10_5).0 + 3.0;
+    let (title_r, count_r) = split_inline_pair(top, 0.0, 6.0, count_width, 40.0);
     ctx.text.draw_label(
-        &sel_title,
-        &type_scale::SMALL_10_5,
+        &item.name,
+        &type_scale::LABEL_12,
         title_r,
         TextAlign::Start,
-        if selected_item.is_some() {
-            pal.ink
-        } else {
-            pal.muted
-        },
-        ctx.cmds,
-    );
-
-    // Cue volume + auto-audition badge on right
-    let cue_badge = Rect::new(right_top.x, right_top.y + 2.0, right_top.width, 16.0);
-    ctx.cmds.push(Command::RoundedRect {
-        rect: cue_badge,
-        radii: [radius::CHIP; 4],
-        fill: if auditionable {
-            pal.run.with_alpha(0.12)
-        } else {
-            pal.well
-        },
-        border_width: 0.0,
-        border_color: Color::TRANSPARENT,
-    });
-    ctx.text.draw_label(
-        cue_txt,
-        &type_scale::MONO_10_5,
-        cue_badge,
-        TextAlign::Center,
-        if auditionable { pal.run } else { pal.muted },
-        ctx.cmds,
-    );
-
-    // Bottom row: drag/insert guidance + item count
-    let bot_row = Rect::new(
-        footer_r.x + 8.0,
-        footer_r.y + 29.0,
-        (footer_r.width - 16.0).max(0.0),
-        18.0,
-    );
-    let cnt_lbl = format!("{} 项", items.len());
-    let cnt_w = ctx.text.measure(&cnt_lbl, &type_scale::MONO_10_5).0 + 4.0;
-    let (hint_r, count_r) = split_inline_pair(bot_row, 0.0, 6.0, cnt_w, 28.0);
-    let hint = match vm.browser_category {
-        BrowserCategory::Samples | BrowserCategory::Clips => "点右侧喇叭试听 · 拖拽入轨插入",
-        BrowserCategory::Presets => "双击加载至当前设备 · 点喇叭预览",
-        BrowserCategory::Files => "双击打开工程或导入 MIDI 轨",
-        _ => "双击插入当前轨 · 拖拽至轨或机架",
-    };
-    ctx.text.draw_label(
-        hint,
-        &type_scale::CAPTION_10,
-        hint_r,
-        TextAlign::Start,
-        pal.muted,
+        pal.ink,
         ctx.cmds,
     );
     ctx.text.draw_label(
-        &cnt_lbl,
+        &count,
         &type_scale::MONO_10_5,
         count_r,
         TextAlign::End,
+        pal.muted,
+        ctx.cmds,
+    );
+
+    let help = if is_auditionable_item(item, vm.browser_category) {
+        if cue_target == Some(item.id) {
+            "↑↓ 选择 · → 停止试听 · 回车插入"
+        } else {
+            "↑↓ 选择 · → 试听 · 回车插入"
+        }
+    } else if item.entry_key.starts_with("file:proj:") {
+        "↑↓ 选择 · 回车打开工程"
+    } else if item.entry_key.starts_with("file:midi:") {
+        "↑↓ 选择 · 回车导入 MIDI"
+    } else if item.category == BrowserCategory::Presets {
+        "↑↓ 选择 · 回车加载预设"
+    } else {
+        "↑↓ 选择 · 回车插入 · 拖入轨道"
+    };
+    let secondary = Rect::new(top.x, footer.y + 26.0, top.width, 18.0);
+    ctx.text.draw_label(
+        help,
+        &type_scale::SMALL_10_5,
+        secondary,
+        TextAlign::Start,
         pal.sub,
         ctx.cmds,
     );
@@ -732,18 +708,19 @@ fn draw_audition_speaker(
     selected_row: bool,
     hovered: bool,
     pressed: bool,
+    stop: bool,
 ) {
     let pal = ctx.palette;
-    let fill = if pressed {
+    let fill = if pressed || stop {
         pal.run.with_alpha(0.24)
     } else if selected_row {
         pal.select.with_alpha(0.16)
     } else if hovered {
         pal.sheet_3
     } else {
-        pal.sheet_3.with_alpha(0.85)
+        Color::TRANSPARENT
     };
-    let border = if pressed {
+    let border = if pressed || stop {
         pal.run.with_alpha(0.75)
     } else if selected_row {
         pal.select.with_alpha(0.55)
@@ -759,15 +736,15 @@ fn draw_audition_speaker(
         border_width: if border.a > 0.001 { 1.0 } else { 0.0 },
         border_color: border,
     });
-    let fg = if pressed {
+    let fg = if pressed || stop {
         pal.run
     } else if selected_row {
         pal.select
     } else {
-        pal.ink
+        pal.muted
     };
     let c = rect.center();
-    if pressed {
+    if stop {
         ctx.cmds.push(Command::Rect {
             rect: Rect::new(c.x - 4.0, c.y - 4.0, 8.0, 8.0),
             radius: 1.5,

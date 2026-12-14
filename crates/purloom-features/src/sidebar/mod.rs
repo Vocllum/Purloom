@@ -2,8 +2,16 @@
 
 mod assistant;
 mod browser;
+mod catalog;
+use catalog::Catalog;
+pub use catalog::{
+    browser_group_tag, browser_item_matches, browser_section_header, is_auditionable_item,
+};
+pub(crate) use catalog::{category_for_button, cue_key, filtered_browser_items};
 mod project;
 pub(crate) use project::ProjectScroll;
+#[cfg(test)]
+mod browser_navigation_tests;
 #[cfg(test)]
 mod project_tests;
 
@@ -73,6 +81,10 @@ pub struct SidebarHits {
     pub max_scroll_y: f32,
     pub section_headers: Vec<(String, usize, Rect)>,
     pub item_rects: Vec<(u64, Rect)>,
+    item_indices: Vec<usize>,
+    category: BrowserCategory,
+    query: String,
+    pub(crate) cue_target: Option<u64>,
     pub audition_rects: Vec<(u64, Rect)>,
     pub project_save: Rect,
     pub project_tracks_viewport: Rect,
@@ -87,126 +99,54 @@ pub struct SidebarHits {
     pub project_export_dawproject: Rect,
 }
 
-/// Returns the canonical Browser group tag (`Instruments`, `Effects`, `Presets`, `Samples`,
-/// `Clips`, `Files`) for `item` under `active_cat`.
-pub fn browser_group_tag(item: &BrowserItemVm, active_cat: BrowserCategory) -> &'static str {
-    browser_group(item, active_cat).0
-}
-
-fn browser_group(
-    item: &BrowserItemVm,
-    active_cat: BrowserCategory,
-) -> (&'static str, &'static str) {
-    let category = if item.category == BrowserCategory::Devices {
-        active_cat
-    } else {
-        item.category
-    };
-    match category {
-        BrowserCategory::Devices if item.icon_kind == 0 => ("Instruments", "乐器"),
-        BrowserCategory::Instruments => ("Instruments", "乐器"),
-        BrowserCategory::Devices | BrowserCategory::Effects => ("Effects", "效果"),
-        BrowserCategory::Presets => ("Presets", "预设"),
-        BrowserCategory::Samples => ("Samples", "采样"),
-        BrowserCategory::Clips => ("Clips", "片段"),
-        BrowserCategory::Files => ("Files", "文件"),
+impl SidebarHits {
+    pub(crate) fn scroll_to_item(&self, id: u64, current: f32) -> f32 {
+        let scroll = clamp_browser_scroll(self, current);
+        let Some(&(_, row)) = self.item_rects.iter().find(|(rid, _)| *rid == id) else {
+            return scroll;
+        };
+        let Some((_, _, header)) = self.section_headers.first() else {
+            return scroll;
+        };
+        let visible = self.list_viewport.height;
+        let lead = if visible >= SECTION_H + ROW_H
+            && self
+                .section_headers
+                .iter()
+                .any(|(_, _, r)| (r.bottom() - row.y).abs() < 0.1)
+        {
+            SECTION_H
+        } else {
+            0.0
+        };
+        let top = row.y - header.y - lead;
+        let bottom = row.bottom() - header.y;
+        let next = if top < scroll {
+            top
+        } else if bottom > scroll + visible {
+            bottom - visible
+        } else {
+            scroll
+        };
+        clamp_browser_scroll(self, next)
     }
-}
 
-pub fn browser_section_header(item: &BrowserItemVm, active_cat: BrowserCategory) -> String {
-    let (tag, group) = browser_group(item, active_cat);
-    let raw = item.section.trim();
-    if raw.is_empty() || raw.eq_ignore_ascii_case(tag) {
-        group.to_owned()
-    } else if raw.contains(group) {
-        raw.to_owned()
-    } else if let Some(rest) = raw.strip_prefix(tag) {
-        format!("{group}{rest}")
-    } else {
-        format!("{group} · {raw}")
+    pub(crate) fn result_indices(&self, vm: &StudioViewModel) -> std::borrow::Cow<'_, [usize]> {
+        if self.category == vm.browser_category && self.query == vm.browser_query {
+            self.item_indices.as_slice().into()
+        } else {
+            Catalog::new(vm).indices.into()
+        }
     }
-}
 
-pub fn browser_item_matches(
-    item: &BrowserItemVm,
-    category: BrowserCategory,
-    query_lower: &str,
-) -> bool {
-    query_lower.is_empty()
-        || item.name.to_lowercase().contains(query_lower)
-        || item.subtitle.to_lowercase().contains(query_lower)
-        || browser_section_header(item, category)
-            .to_lowercase()
-            .contains(query_lower)
-        || browser_group_tag(item, category)
-            .to_ascii_lowercase()
-            .contains(query_lower)
-}
-
-/// True when `item` supports direct CueBus / sample / preset audition from the Browser row.
-pub fn is_auditionable_item(item: &BrowserItemVm, active_cat: BrowserCategory) -> bool {
-    matches!(
-        item.category,
-        BrowserCategory::Samples
-            | BrowserCategory::Presets
-            | BrowserCategory::Clips
-            | BrowserCategory::Files
-    ) || matches!(
-        active_cat,
-        BrowserCategory::Samples
-            | BrowserCategory::Presets
-            | BrowserCategory::Clips
-            | BrowserCategory::Files
-    ) || item.entry_key.starts_with("asset:")
-        || item.entry_key.starts_with("preset:")
-        || item.entry_key.starts_with("sample:")
-}
-
-/// Returns filtered Browser items grouped contiguously by section header in first-seen order.
-pub(crate) fn filtered_browser_items(vm: &StudioViewModel) -> Vec<&BrowserItemVm> {
-    let q = vm.browser_query.trim().to_lowercase();
-    let mut matched: Vec<&BrowserItemVm> = vm
-        .browser_items
-        .iter()
-        .filter(|item| browser_item_matches(item, vm.browser_category, &q))
-        .collect();
-
-    if matches!(
-        vm.browser_category,
-        BrowserCategory::Instruments | BrowserCategory::Effects
-    ) {
-        let want_inst = vm.browser_category == BrowserCategory::Instruments;
-        let sub_filtered: Vec<&BrowserItemVm> = matched
+    fn items<'a>(
+        &'a self,
+        vm: &'a StudioViewModel,
+    ) -> impl Iterator<Item = &'a BrowserItemVm> + 'a {
+        self.item_indices
             .iter()
-            .copied()
-            .filter(|item| {
-                let is_inst = item.category == BrowserCategory::Instruments
-                    || (item.category == BrowserCategory::Devices && item.icon_kind == 0);
-                is_inst == want_inst
-            })
-            .collect();
-        if !sub_filtered.is_empty() {
-            matched = sub_filtered;
-        }
+            .filter_map(move |&n| vm.browser_items.get(n))
     }
-
-    // Group contiguously by resolved section header in first-seen order so headers never repeat.
-    let mut section_order: Vec<String> = Vec::new();
-    for item in &matched {
-        let key = browser_section_header(item, vm.browser_category);
-        if !section_order.iter().any(|s| s == &key) {
-            section_order.push(key);
-        }
-    }
-    let mut grouped = Vec::with_capacity(matched.len());
-    for sec in &section_order {
-        for item in &matched {
-            if browser_section_header(item, vm.browser_category) == *sec {
-                grouped.push(*item);
-            }
-        }
-    }
-    grouped
 }
 
 /// Clamps a vertical scroll offset against the Browser list's scrollable extent.
@@ -289,16 +229,10 @@ pub(crate) fn layout_sidebar_with_scroll(
     );
 
     // Measure unclipped Browser content height first so scroll_y clamps accurately.
-    let items = filtered_browser_items(vm);
-    let mut sections: Vec<(String, usize)> = Vec::new();
-    for item in &items {
-        let sec = browser_section_header(item, vm.browser_category);
-        if let Some(last) = sections.last_mut().filter(|(s, _)| s == &sec) {
-            last.1 += 1;
-        } else {
-            sections.push((sec, 1));
-        }
-    }
+    let Catalog {
+        indices: item_indices,
+        sections,
+    } = Catalog::new(vm);
     let mut content_h = 0.0_f32;
     for (idx, &(_, count)) in sections.iter().enumerate() {
         if idx > 0 {
@@ -316,7 +250,7 @@ pub(crate) fn layout_sidebar_with_scroll(
     let scrollbar_inset = if max_scroll_y > 1.0 { 7.0 } else { 0.0 };
     let row_w = (inner_w - scrollbar_inset).max(0.0);
     let mut section_headers = Vec::with_capacity(sections.len());
-    let mut item_rects = Vec::with_capacity(items.len());
+    let mut item_rects = Vec::with_capacity(item_indices.len());
     let mut audition_rects = Vec::new();
     let mut y = list_viewport.y - scroll_y;
     let mut cursor_item = 0_usize;
@@ -331,7 +265,7 @@ pub(crate) fn layout_sidebar_with_scroll(
         ));
         y += SECTION_H;
         for _ in 0..count {
-            let item = items[cursor_item];
+            let item = &vm.browser_items[item_indices[cursor_item]];
             cursor_item += 1;
             let row = Rect::new(rect.x + pad, y, row_w, ROW_H);
             item_rects.push((item.id, row));
@@ -412,6 +346,10 @@ pub(crate) fn layout_sidebar_with_scroll(
         max_scroll_y,
         section_headers,
         item_rects,
+        item_indices,
+        category: vm.browser_category,
+        query: vm.browser_query.clone(),
+        cue_target: None,
         audition_rects,
         project_save,
         project_tracks_viewport,
@@ -471,7 +409,7 @@ pub fn register_sidebar_hits(layout: &SidebarHits, ws: &Workspace, hits: &mut Hi
                     (ID_SUBCAT_EFFECTS, subs[2]),
                 ] {
                     hits.add(
-                        HitRegion::new(id, r, Sense::CLICK | Sense::HOVER)
+                        HitRegion::new(id, r, Sense::CLICK | Sense::HOVER | Sense::FOCUS)
                             .layer(ZLayer::Base)
                             .cursor(CursorIcon::Pointer),
                     );
