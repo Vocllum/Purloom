@@ -2523,7 +2523,7 @@ pub(crate) fn loss_summary_zh(report: &LossReport) -> Option<String> {
     if report.items.iter().any(|item| {
         item.domain == LossDomain::PluginState && item.severity == LossSeverity::Dropped
     }) {
-        summary.push_str("，未保留外部插件，保留音色请另导出 WAV");
+        summary.insert_str(0, "未保留外部插件。");
     }
     Some(summary)
 }
@@ -2538,12 +2538,24 @@ pub fn project_summary_counts(project: &Project) -> (usize, usize, usize) {
 impl Studio {
     pub(super) fn with_hosted_plugin_losses(&self, mut report: LossReport) -> LossReport {
         for (slot, record) in &self.plugin_records {
+            if self.project.track(record.track_id).is_none() {
+                continue;
+            }
             report.push(
                 LossSeverity::Dropped,
                 LossDomain::PluginState,
                 format!("Track[{}].HostedPlugin[{slot}]", record.track_id.0),
                 "Live external plug-in instances and their settings are not included",
                 "Bounce to a new audio track or export WAV to keep the sound",
+            );
+        }
+        for (track, slot) in self.disconnected_plugin_slots() {
+            report.push(
+                LossSeverity::Dropped,
+                LossDomain::PluginState,
+                format!("Track[{}].HostedPlugin[{slot}]", track.0),
+                "The external plug-in was disconnected and its settings are not included",
+                "Reinsert the plug-in before printing audio, or explicitly accept its absence",
             );
         }
         report
@@ -2589,6 +2601,7 @@ impl Studio {
         self.set_midi_arm(None);
         self.file_ahead = None;
         self.project = project;
+        self.disconnected_plugins.clear();
         self.revision = self.revision.saturating_add(1);
         self.asset_imports.clear();
         self.history = History::new();

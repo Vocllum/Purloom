@@ -9,7 +9,7 @@ use crate::export_job::ExportRequest;
 use crate::studio::{Request, Studio};
 
 use super::actions_transport::format_key_signature_spec;
-use super::{create_session_dir, PendingProject, V2Controller};
+use super::{create_session_dir, InsertDecision, PendingProject, V2Controller};
 
 impl V2Controller {
     pub(super) fn prepare_recording_for_project_io(&mut self) -> bool {
@@ -78,16 +78,81 @@ impl V2Controller {
         self.record_notice(format!("外部插件仅本次有效，重开工程不会恢复：{name}"));
     }
 
+    pub(super) fn first_disconnected_insert(&self) -> Option<(TrackId, u64)> {
+        self.studio.disconnected_plugin_slots().next()
+    }
+
+    pub(super) fn ask_about_insert(&mut self, action: InsertDecision) {
+        let target = |track: TrackId, slot: u64| {
+            let name = self
+                .studio
+                .project()
+                .track(track)
+                .map_or("", |t| t.name.as_str());
+            format!("槽 {slot} · 轨道 ID {} · {name}", track.0)
+        };
+        match &action {
+            InsertDecision::Leave(_) if self.first_disconnected_insert().is_some() => {
+                self.workbench.open_disconnected_exit()
+            }
+            InsertDecision::Leave(_) => self.workbench.open_temporary_inserts(),
+            InsertDecision::DeleteTrack { track, slot } => self
+                .workbench
+                .open_track_insert_deletion(target(*track, *slot)),
+            InsertDecision::UseWithout { track, slot } => self
+                .workbench
+                .open_disconnected_insert(target(*track, *slot)),
+        }
+        self.pending_project = Some(PendingProject::TemporaryInserts {
+            generation: self.studio.generation(),
+            loss_epoch: self.studio.disconnected_plugin_epoch(),
+            action,
+        });
+    }
+
     /// Consent to lose temporary inserts never discards edits to the document.
     pub(super) fn answer_temporary_inserts(&mut self, choice: UnsavedChoice) {
-        let Some(PendingProject::TemporaryInserts { generation, action }) =
-            self.pending_project.take()
+        let Some(PendingProject::TemporaryInserts {
+            generation,
+            loss_epoch,
+            action,
+        }) = self.pending_project.take()
         else {
             return;
         };
         self.workbench.close_dialog();
-        if choice == UnsavedChoice::Discard && self.studio.generation() == generation {
-            self.apply_confirmed_action(&action);
+        if self.studio.generation() != generation {
+            return;
+        }
+        if choice != UnsavedChoice::Discard {
+            if matches!(action, InsertDecision::UseWithout { .. }) {
+                self.record_notice("未导出。请重新插入失联的插件。");
+            }
+            return;
+        }
+        if self.studio.disconnected_plugin_epoch() != loss_epoch {
+            self.record_notice("插件状态已更改，请重新确认。");
+            return;
+        }
+        match action {
+            InsertDecision::Leave(action) => self.apply_confirmed_action(&action),
+            InsertDecision::DeleteTrack { track, slot } => {
+                if self.insert_on_deletion_target() == Some((track, slot)) {
+                    self.apply_confirmed_action(&V2Action::DeleteSelectedTrack);
+                } else {
+                    self.record_notice("轨道或插件已更改，未删除轨道。");
+                }
+            }
+            InsertDecision::UseWithout { track, slot } => {
+                let text = if !self.studio.acknowledge_disconnected_plugin(track, slot) {
+                    "插件状态已更改，未导出。请再次检查。"
+                } else if self.first_disconnected_insert().is_some() {
+                    "还有其他插件失联。请再次点导出逐一确认。"
+                } else {
+                    "已确认不再使用此插件。请再次点导出 WAV。"
+                };
+                self.record_notice(text);
+            }
         }
     }
 
@@ -449,6 +514,10 @@ impl V2Controller {
             }
             V2Action::ExportWav { path } => {
                 self.finish_active_gesture();
+                if let Some((track, slot)) = self.first_disconnected_insert() {
+                    self.ask_about_insert(InsertDecision::UseWithout { track, slot });
+                    return;
+                }
                 let resolved = path.clone().or_else(|| self.dialogs.pick_export_wav_path());
                 let Some(path) = resolved else {
                     return;
@@ -524,11 +593,18 @@ impl V2Controller {
                                 } else {
                                     ""
                                 };
-                                format!("{name}{audio}，{summary}")
+                                if report.items.iter().any(|item| {
+                                    item.domain == LossDomain::PluginState
+                                        && item.severity == LossSeverity::Dropped
+                                }) {
+                                    format!("{summary}；已导出 {format}：{name}{audio}")
+                                } else {
+                                    format!("已导出 {format}：{name}{audio}，{summary}")
+                                }
                             }
-                            None => out_path.display().to_string(),
+                            None => format!("已导出 {format}：{}", out_path.display()),
                         };
-                        self.record_notice(format!("已导出 {format}：{detail}"));
+                        self.record_notice(detail);
                     }
                     Err(err) => self.record_error(err.to_string()),
                 }
@@ -1039,5 +1115,218 @@ mod temporary_insert_tests {
         app.dispatch_actions(&[V2Action::CloseWindow]);
         app.tick(960, 600, 1.0, 0.016, &[], 0.30);
         assert!(app.workbench().hit_stack().get(LEAVE).is_some());
+    }
+
+    fn other_audio_track(app: &V2HeadlessApp, first: TrackId) -> TrackId {
+        app.studio()
+            .project()
+            .tracks()
+            .iter()
+            .find(|t| t.id != first && t.kind == purloom_core::TrackKind::AudioOrInstrument)
+            .unwrap()
+            .id
+    }
+
+    fn disconnected(app: &V2HeadlessApp) -> Vec<(TrackId, u64)> {
+        app.studio().disconnected_plugin_slots().collect()
+    }
+
+    fn remove_and_undo(studio: &mut Studio, tracks: &[TrackId]) {
+        assert!(studio.remove_tracks(tracks).changed);
+        assert!(studio.undo().changed);
+    }
+
+    #[test]
+    fn temporary_insert_track_deletion_checks_the_visible_target_before_committing() {
+        let (_root, mut app, slot) = song(PluginFormat::Vst3);
+        let track = app.studio().external_plugin_slot_latencies()[&slot].0;
+        let other = other_audio_track(&app, track);
+        let delete = |id: TrackId| [V2Action::SelectTrack(id.0), V2Action::DeleteSelectedTrack];
+        app.dispatch_actions(&delete(other));
+        assert!(app.studio().project().track(other).is_none());
+        assert!(app.workbench().active_dialog.is_none());
+        app.dispatch_actions(&[V2Action::Undo]);
+        let original = app.studio().project().snapshot();
+        let undo = app.studio().history().undo_len();
+        for stale in [false, true] {
+            app.dispatch_actions(&delete(track));
+            app.dispatch_actions(&[V2Action::AnswerUnsaved(UnsavedChoice::Discard)]);
+            assert_eq!(
+                app.studio().project().tracks().len(),
+                original.tracks().len()
+            );
+            app.tick(960, 600, 1.0, 0.016, &[], 0.02);
+            if stale {
+                app.workbench_mut().vm.selected_track_id = other.0;
+                app.dispatch_actions(&[V2Action::AnswerUnsaved(UnsavedChoice::Discard)]);
+            } else {
+                click(&mut app, BACK);
+            }
+            assert!(app.workbench().active_dialog.is_none());
+            assert_eq!(app.studio().history().undo_len(), undo);
+            assert_eq!(app.studio().project(), &original);
+            assert!(app.studio().external_plugin_monitor(slot).is_some());
+        }
+        app.dispatch_actions(&delete(track));
+        app.tick(960, 600, 1.0, 0.016, &[], 0.02);
+        click(&mut app, LEAVE);
+        assert!(app.studio().project().track(track).is_none());
+        assert_eq!(app.studio().history().undo_len(), undo + 1);
+        app.dispatch_actions(&[V2Action::Undo]);
+        assert!(app.studio().project().track(track).is_some());
+        assert!(app.studio().external_plugin_monitor(slot).is_none());
+        assert_eq!(disconnected(&app), [(track, slot)]);
+    }
+
+    #[test]
+    fn temporary_insert_wav_confirmation_only_accepts_one_loss_and_never_starts_a_mix() {
+        let (root, app, slot) = song(PluginFormat::Clap);
+        let track = app.studio().external_plugin_slot_latencies()[&slot].0;
+        let other = other_audio_track(&app, track);
+        let out = root.0.join("master.wav");
+        let mut dialogs = crate::lifecycle::QueuedV2Dialogs::default();
+        dialogs.queue_export_wav(Some(out.clone()));
+        let mut app = app.with_queued_dialogs(dialogs);
+        let desc = make_mock_descriptor(2, "test.temporary", PluginFormat::Clap, 0);
+        app.studio_mut()
+            .insert_external_plugin(14, other, desc)
+            .unwrap();
+        remove_and_undo(app.studio_mut(), &[track, other]);
+        let both = disconnected(&app);
+        assert_eq!(both.len(), 2);
+        app.dispatch_actions(&[V2Action::Export]);
+        app.tick(960, 600, 1.0, 0.016, &[], 0.02);
+        assert!(app.workbench().hit_stack().get(LEAVE).is_some());
+        app.tick(
+            960,
+            600,
+            1.0,
+            0.016,
+            &[InputEvent::Key {
+                key: Key::Enter,
+                mods: Modifiers::default(),
+            }],
+            0.05,
+        );
+        assert_eq!(disconnected(&app), both);
+        assert!(app.notices().last().unwrap().contains("重新插入"));
+        for remaining in [&both[1..], &both[2..]] {
+            app.dispatch_actions(&[V2Action::ExportWav {
+                path: Some(out.clone()),
+            }]);
+            app.tick(960, 600, 1.0, 0.016, &[], 0.02);
+            let (track, slot) = disconnected(&app)[0];
+            let name = &app.studio().project().track(track).unwrap().name;
+            assert!(matches!(
+                app.workbench().active_dialog.as_ref(),
+                Some(purloom_features::shell::ShellDialogSlot::DisconnectedInsert { target })
+                    if target.contains(name) && target.contains(&format!("槽 {slot}"))
+            ));
+            let hits = app.workbench().hit_stack();
+            let confirm = hits.get(LEAVE).unwrap().rect;
+            assert!(confirm.width >= 128.0 && confirm.right() < hits.get(BACK).unwrap().rect.x);
+            click(&mut app, LEAVE);
+            assert_eq!(disconnected(&app), remaining);
+            assert!(app.workbench().active_dialog.is_none());
+            assert!(app.studio().export_progress().is_none() && !out.exists());
+        }
+        assert!(app.notices().last().unwrap().contains("再次"));
+        app.dispatch_actions(&[V2Action::Export]);
+        let start = Instant::now();
+        while app.studio().export_progress().is_some() && start.elapsed() < Duration::from_secs(8) {
+            app.poll_and_sync(start.elapsed().as_secs_f64());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(out.is_file(), "{:?}", app.notices());
+    }
+
+    #[test]
+    fn temporary_insert_one_confirmation_cannot_authorize_a_later_loss_of_the_same_slot() {
+        let (root, mut app, slot) = song(PluginFormat::Clap);
+        let track = app.studio().external_plugin_slot_latencies()[&slot].0;
+        remove_and_undo(app.studio_mut(), &[track]);
+        let path = root.0.join("never.wav");
+        app.dispatch_actions(&[V2Action::ExportWav {
+            path: Some(path.clone()),
+        }]);
+        app.tick(960, 600, 1.0, 0.016, &[], 0.02);
+        assert!(app.workbench().hit_stack().get(LEAVE).is_some());
+
+        let desc = make_mock_descriptor(1, "test.temporary", PluginFormat::Clap, 0);
+        let mut rt = V2SettingsRuntime::in_memory();
+        let ctrl = app.controller_mut();
+        assert!(ctrl
+            .insert_clap_plugin(desc.clone(), Some(track.0))
+            .is_none());
+        assert!(ctrl
+            .insert_clap_plugin_slot(&mut rt, slot, track, desc.clone(), None)
+            .is_err());
+        assert!(rt.hosted_slots.is_empty());
+        let generation = ctrl.studio().generation();
+        ctrl.studio_mut()
+            .insert_external_plugin(slot, track, desc)
+            .unwrap();
+        assert!(ctrl.studio().disconnected_plugin_slots().next().is_none());
+        remove_and_undo(ctrl.studio_mut(), &[track]);
+        assert_eq!(ctrl.studio().generation(), generation);
+        ctrl.dispatch_actions(&[V2Action::AnswerUnsaved(UnsavedChoice::Discard)]);
+        assert_eq!(disconnected(&app), [(track, slot)]);
+        assert!(app.studio().export_progress().is_none() && !path.exists());
+    }
+
+    #[test]
+    fn temporary_insert_stale_consent_cannot_clear_the_same_slot_in_a_reopened_song() {
+        let (root, mut app, slot) = song(PluginFormat::Clap);
+        let track = app.studio().external_plugin_slot_latencies()[&slot].0;
+        remove_and_undo(app.studio_mut(), &[track]);
+        let generation = app.studio().generation();
+        app.dispatch_actions(&[V2Action::ExportWav {
+            path: Some(root.0.join("stale.wav")),
+        }]);
+        app.tick(960, 600, 1.0, 0.016, &[], 0.02);
+        assert!(app.workbench().hit_stack().get(LEAVE).is_some());
+        let s = app.studio_mut();
+        s.request(Request::Open {
+            folder: root.0.join("song"),
+        });
+        if s.question().is_some() {
+            s.answer(Choice::Discard);
+        }
+        let start = Instant::now();
+        while s.jobs().opening && start.elapsed() < Duration::from_secs(3) {
+            s.poll(start.elapsed().as_secs_f64());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_ne!(s.generation(), generation);
+        let desc = make_mock_descriptor(1, "test.temporary", PluginFormat::Clap, 0);
+        s.set_plugin_worker_spec(&desc.stable_id, WorkerPluginSpec::Gain(0.5));
+        s.insert_external_plugin(slot, track, desc).unwrap();
+        remove_and_undo(s, &[track]);
+        app.controller_mut()
+            .dispatch_actions(&[V2Action::AnswerUnsaved(UnsavedChoice::Discard)]);
+        assert_eq!(disconnected(&app), [(track, slot)]);
+    }
+
+    #[test]
+    fn temporary_insert_lost_slot_is_not_an_active_insert_but_saving_and_leaving_warn() {
+        let (_root, mut app, slot) = song(PluginFormat::Clap);
+        let track = app.studio().external_plugin_slot_latencies()[&slot].0;
+        remove_and_undo(app.studio_mut(), &[track]);
+        assert!(!app.controller().has_temporary_inserts());
+        app.take_notices();
+        app.dispatch_actions(&[V2Action::Save]);
+        finish_save(&mut app);
+        assert!(app.notices().iter().any(|n| n.contains("失联")));
+        assert!(!app.notices().iter().any(|n| n == "Saved"));
+        app.dispatch_actions(&[V2Action::CloseWindow]);
+        app.tick(960, 600, 1.0, 0.016, &[], 0.02);
+        assert!(!app.window_state().2);
+        click(&mut app, BACK);
+        assert!(app.workbench().active_dialog.is_none());
+        assert_eq!(disconnected(&app), [(track, slot)]);
+        app.dispatch_actions(&[V2Action::CloseWindow]);
+        app.tick(960, 600, 1.0, 0.016, &[], 0.02);
+        click(&mut app, LEAVE);
+        assert!(app.window_state().2);
     }
 }

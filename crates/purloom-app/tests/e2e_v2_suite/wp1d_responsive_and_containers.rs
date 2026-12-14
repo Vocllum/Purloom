@@ -5952,8 +5952,9 @@ fn pv5_04_native_export_identifies_temporary_plugin_loss() {
     app.studio_mut()
         .insert_external_plugin(1, track, desc)
         .unwrap();
-    for name in ["take.mid", "take.ump", "take.dawproject"] {
-        let path = dir.child(name);
+    for ext in ["mid", "ump", "dawproject"] {
+        let name = format!("{}.{ext}", "long-take-".repeat(8));
+        let path = dir.child(&name);
         let action = if name.ends_with(".dawproject") {
             V2Action::ExportDawproject {
                 path: Some(path.clone()),
@@ -5967,7 +5968,12 @@ fn pv5_04_native_export_identifies_temporary_plugin_loss() {
         assert!(path.is_file(), "{:?}", app.notices());
         let notice = app.notices().last().unwrap();
         assert!(
-            notice.contains(name) && notice.contains("未保留外部插件"),
+            notice.contains(&name)
+                && notice
+                    .chars()
+                    .take(23)
+                    .collect::<String>()
+                    .contains("未保留外部插件"),
             "{notice}"
         );
     }

@@ -229,6 +229,7 @@ impl Studio {
                 insert,
             },
         );
+        self.disconnected_plugins.remove(&track_id);
         Ok(fence)
     }
 
@@ -261,6 +262,8 @@ impl Studio {
                 return true;
             }
             self.plugin_states.remove(id);
+            self.disconnected_plugins.insert(record.track_id, *id);
+            self.disconnected_plugin_epoch = self.disconnected_plugin_epoch.saturating_add(1);
             false
         });
     }
@@ -373,11 +376,57 @@ impl Studio {
             };
             if let Err(error) = restored {
                 self.plugin_states.remove(&id);
+                self.disconnected_plugins.insert(record.track_id, id);
+                self.disconnected_plugin_epoch = self.disconnected_plugin_epoch.saturating_add(1);
                 self.warn(format!(
                     "音频输出已重建，但无法恢复外部插件槽 {id}。{error}"
                 ));
             }
         }
+    }
+
+    pub(crate) fn disconnected_plugin_epoch(&self) -> u64 {
+        self.disconnected_plugin_epoch
+    }
+
+    pub fn disconnected_plugin_slots(&self) -> impl Iterator<Item = (TrackId, u64)> + '_ {
+        let tracks = if self.is_open() && !self.disconnected_plugins.is_empty() {
+            self.project.tracks()
+        } else {
+            &[]
+        };
+        tracks.iter().filter_map(|track| {
+            self.disconnected_plugins
+                .get(&track.id)
+                .map(|&slot| (track.id, slot))
+        })
+    }
+
+    pub fn acknowledge_disconnected_plugin(&mut self, track: TrackId, slot: u64) -> bool {
+        if !self.is_open()
+            || self.project.track(track).is_none()
+            || self.disconnected_plugins.get(&track) != Some(&slot)
+        {
+            return false;
+        }
+        self.disconnected_plugins.remove(&track);
+        true
+    }
+
+    pub(super) fn require_connected_plugins(
+        &self,
+        only_track: Option<TrackId>,
+    ) -> Result<(), String> {
+        if let Some((track, slot)) = self
+            .disconnected_plugin_slots()
+            .find(|(track, _)| only_track.is_none_or(|id| id == *track))
+        {
+            return Err(format!(
+                "轨道 {} 的外部插件槽 {slot} 已失联，请重新插入插件，或在「导出 WAV」时确认不再使用此插件。",
+                track.0
+            ));
+        }
+        Ok(())
     }
 
     /// Returns summed active external hosted plugin latencies per bus (`track_id.0 -> latency_frames`).

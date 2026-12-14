@@ -222,6 +222,11 @@ impl V2App {
         if self.dialog_in_flight.is_some() {
             return true;
         }
+        if matches!(kind, DialogKind::ExportWav)
+            && self.controller.first_disconnected_insert().is_some()
+        {
+            return false;
+        }
         if !matches!(kind, DialogKind::ImportTheme | DialogKind::BackdropImage)
             && !self.controller.prepare_recording_for_project_io()
         {

@@ -684,6 +684,272 @@ fn opening_another_project_with_the_same_track_id_drops_old_slots() {
     assert_aligned(&mut hs, 0);
 }
 
+fn disconnect_delay(hs: &mut HeadlessStudio, wet: TrackId) {
+    attach_delay(hs, wet);
+    hs.port().advance(1200 * MS);
+    assert!(hs.studio.restart_audio().message.is_none());
+    hs.settle_audio();
+    assert!(hs.studio.external_plugin_status(901).is_none());
+    assert!(hs.studio.external_plugin_slot_latencies().is_empty());
+}
+
+fn master_delivery(hs: &HeadlessStudio) -> purloom_app::ExportRequest {
+    purloom_app::ExportRequest {
+        output: hs.temp.join("master.wav"),
+        engine_rate: RATE,
+        rate: purloom_engine::ExportRate::Hz(RATE),
+        format: OutputFormat::Float32,
+        dither: Some(Dither::None),
+        range: purloom_engine::ExportRange::Arrangement,
+    }
+}
+
+fn assert_master_blocked(hs: &mut HeadlessStudio, slot: u64) {
+    let request = master_delivery(hs);
+    let output = request.output.clone();
+    fs::write(&output, b"last approved mix").unwrap();
+    let applied = hs.studio.start_export(request);
+    let message = applied
+        .message
+        .expect("disconnected plug-in allowed a dry master");
+    assert!(
+        message.contains("失联")
+            && message.contains(&slot.to_string())
+            && message.contains("重新插入"),
+        "{message}"
+    );
+    assert!(hs.studio.export_progress().is_none());
+    assert_eq!(fs::read(&output).unwrap(), b"last approved mix");
+}
+
+#[test]
+fn disconnected_plugin_blocks_master_before_publication() {
+    let (mut hs, wet, _) = setup_two_track_impulse_studio("disconnected-master");
+    disconnect_delay(&mut hs, wet);
+    assert_master_blocked(&mut hs, 901);
+}
+
+#[test]
+fn disconnected_plugin_only_blocks_prints_for_the_affected_track() {
+    use purloom_app::studio::{BounceTarget, FreezeOptions, Studio};
+    let (mut hs, wet, dry) = setup_two_track_impulse_studio("disconnected-print");
+    disconnect_delay(&mut hs, wet);
+    let print = |studio: &mut Studio, track| {
+        studio.bounce_range_in_place(
+            track,
+            Tick(0),
+            Tick(80),
+            BounceTarget::NewAudioTrack { name: None },
+            FreezeOptions::default()
+                .with_sample_rate(RATE)
+                .with_tail_seconds(0.0),
+        )
+    };
+    let project = hs.studio.project().snapshot();
+    let failure = print(&mut hs.studio, wet).unwrap_err().to_string();
+    assert!(
+        failure.contains("失联") && failure.contains("901"),
+        "{failure}"
+    );
+    assert_eq!(hs.studio.project(), &project);
+    let report = print(&mut hs.studio, dry).unwrap();
+    assert_eq!(report.source_track_id, dry);
+    assert!((report.peak - 0.5).abs() < 1e-6, "{report:?}");
+}
+
+#[test]
+fn disconnected_plugin_retains_the_source_locator_in_interchange_reports() {
+    use purloom_interchange::{LossDomain, LossSeverity};
+    let (mut hs, wet, _) = setup_two_track_impulse_studio("disconnected-interchange");
+    disconnect_delay(&mut hs, wet);
+    let locator = format!("Track[{}].HostedPlugin[901]", wet.0);
+    for report in [
+        hs.studio
+            .export_smf(&hs.temp.join("take.mid"), &Default::default())
+            .unwrap(),
+        hs.studio.export_ump_events(false).unwrap().1,
+        hs.studio
+            .export_dawproject(&hs.temp.join("take.dawproject"))
+            .unwrap(),
+    ] {
+        let lost = report.items_in_domain(LossDomain::PluginState);
+        assert_eq!(lost.len(), 1, "{report:?}");
+        assert_eq!(lost[0].source_locator, locator);
+        assert_eq!(lost[0].severity, LossSeverity::Dropped);
+        assert!(lost[0].reason.contains("disconnected"), "{lost:?}");
+    }
+}
+
+#[test]
+fn disconnected_plugin_protects_freeze_and_note_prints_but_not_structural_edits() {
+    use purloom_app::studio::{BounceTarget, FreezeError, FreezeOptions};
+    use purloom_core::NewNote;
+    let (mut hs, wet, dry) = setup_two_track_impulse_studio("lost-slot-in-place");
+    let audio = hs.studio.project().clips_on_track(wet).next().unwrap().id;
+    assert!(
+        hs.studio
+            .insert_factory_device("purloom.basic-synth", wet, None)
+            .changed
+    );
+    let notes = hs
+        .studio
+        .create_note_clip(wet, Tick(120), Tick(240))
+        .unwrap();
+    hs.commit(Command::AddNotes {
+        clip: notes,
+        notes: vec![NewNote {
+            start: Tick(0),
+            length: Tick(120),
+            key: 60,
+            velocity: 100,
+        }],
+    });
+    hs.settle_audio();
+    disconnect_delay(&mut hs, wet);
+    let options = FreezeOptions::default().with_tail_seconds(0.0);
+    let project = hs.studio.project().snapshot();
+    let undo = hs.studio.history().undo_len();
+    let freeze = hs.studio.freeze_track(wet, options);
+    assert!(
+        matches!(&freeze, Err(FreezeError::Render(msg)) if msg.contains("失联") && msg.contains("901")),
+        "{freeze:?}"
+    );
+    let print = hs.studio.bounce_range_in_place(
+        wet,
+        Tick(120),
+        Tick(360),
+        BounceTarget::ReplaceOnTrack,
+        options,
+    );
+    assert!(
+        matches!(&print, Err(FreezeError::Render(msg)) if msg.contains("失联") && msg.contains("901")),
+        "{print:?}"
+    );
+    let edit = hs.studio.consolidate_clips(&[notes, audio], None);
+    assert!(
+        !edit.changed
+            && edit
+                .message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("失联") && msg.contains("901")),
+        "{edit:?}"
+    );
+    assert_eq!(hs.studio.project(), &project);
+    assert_eq!(hs.studio.history().undo_len(), undo);
+    assert!(!hs.studio.is_track_frozen(wet));
+    assert!(hs.studio.consolidate_clips(&[audio], None).changed);
+    assert_eq!(hs.studio.project().note_clips(), project.note_clips());
+    let rest = hs
+        .studio
+        .create_note_clip(wet, Tick(360), Tick(120))
+        .unwrap();
+    assert!(hs.studio.consolidate_clips(&[notes, rest], None).changed);
+    assert_eq!(
+        hs.studio
+            .project()
+            .track_note_clips(wet)
+            .next()
+            .unwrap()
+            .notes()
+            .len(),
+        1
+    );
+    hs.studio.freeze_track(dry, options).unwrap();
+}
+
+#[test]
+fn disconnected_plugin_acknowledgement_is_exact_even_after_slot_number_reuse() {
+    use crate::e2e_r2_support::read_wav_f32;
+    use purloom_interchange::LossDomain;
+    let (mut hs, wet, dry) = setup_two_track_impulse_studio("ack-disconnected-slot");
+    disconnect_delay(&mut hs, wet);
+    assert!(!hs.studio.acknowledge_disconnected_plugin(dry, 901));
+    assert!(!hs.studio.acknowledge_disconnected_plugin(wet, 902));
+    disconnect_delay(&mut hs, dry);
+    assert_eq!(hs.studio.disconnected_plugin_slots().count(), 2);
+    assert!(hs.studio.acknowledge_disconnected_plugin(wet, 901));
+    assert!(!hs.studio.acknowledge_disconnected_plugin(wet, 901));
+    assert!(hs.studio.disconnected_plugin_slots().eq([(dry, 901)]));
+    assert_master_blocked(&mut hs, 901);
+    assert!(hs.studio.acknowledge_disconnected_plugin(dry, 901));
+    assert!(hs.studio.disconnected_plugin_slots().next().is_none());
+    assert!(hs.studio.external_plugin_status(901).is_none());
+    assert!(hs
+        .studio
+        .export_ump_events(false)
+        .unwrap()
+        .1
+        .items_in_domain(LossDomain::PluginState)
+        .is_empty());
+
+    let request = master_delivery(&hs);
+    let output = request.output.clone();
+    assert!(hs.studio.start_export(request).message.is_none());
+    hs.until("acknowledged dry master", |s| s.export_progress().is_none());
+    let (_, pcm) = read_wav_f32(&output);
+    assert_eq!(impulse_peak_frames(&pcm, 0.01), [(IMPULSE_FRAME, 1.0)]);
+}
+
+#[test]
+fn disconnected_plugin_only_a_successful_reinsertion_on_that_track_clears_the_loss() {
+    let (mut hs, wet, dry) = setup_two_track_impulse_studio("retry-disconnected-slot");
+    disconnect_delay(&mut hs, wet);
+    saturate_swaps(&hs, dry);
+    hs.studio
+        .attach_external_plugin_slot(wet, delay_slot(902, wet, 32))
+        .unwrap_err();
+    assert!(hs.studio.disconnected_plugin_slots().eq([(wet, 901)]));
+    hs.port().render(512);
+    hs.poll();
+    attach_delay(&mut hs, dry);
+    assert!(hs.studio.disconnected_plugin_slots().eq([(wet, 901)]));
+    hs.studio
+        .attach_external_plugin_slot(wet, delay_slot(902, wet, 32))
+        .unwrap();
+    assert!(hs.studio.disconnected_plugin_slots().next().is_none());
+    assert!(!hs.studio.acknowledge_disconnected_plugin(wet, 901));
+    assert_eq!(hs.studio.external_plugin_slot_latencies()[&902], (wet, 32));
+    assert_eq!(hs.studio.external_plugin_slot_latencies()[&901], (dry, 64));
+}
+
+#[test]
+fn disconnected_plugin_follows_track_undo_and_save_as_but_not_other_documents() {
+    let (mut hs, wet, _) = setup_two_track_impulse_studio("undo-disconnected-slot");
+    hs.studio.request(Request::Save);
+    hs.idle();
+    attach_delay(&mut hs, wet);
+    assert!(hs.studio.remove_tracks(&[wet]).changed);
+    assert!(hs.studio.project().track(wet).is_none());
+    assert!(hs.studio.disconnected_plugin_slots().next().is_none());
+    assert!(!hs.studio.acknowledge_disconnected_plugin(wet, 901));
+    assert!(hs.studio.undo().changed);
+    assert!(hs.studio.disconnected_plugin_slots().eq([(wet, 901)]));
+    assert!(hs.studio.redo().changed);
+    assert!(hs.studio.disconnected_plugin_slots().next().is_none());
+    assert!(hs.studio.undo().changed);
+    hs.settle_audio();
+    hs.studio.save_as(hs.temp.join("copy")).unwrap();
+    hs.settle_audio();
+    assert!(hs.studio.disconnected_plugin_slots().eq([(wet, 901)]));
+    assert_master_blocked(&mut hs, 901);
+
+    hs.studio.request(Request::Open {
+        folder: hs.temp.join("song"),
+    });
+    hs.idle();
+    hs.settle_audio();
+    assert_eq!(hs.studio.folder(), Some(hs.temp.join("song").as_path()));
+    assert!(hs.studio.project().track(wet).is_some());
+    assert!(hs.studio.disconnected_plugin_slots().next().is_none());
+    disconnect_delay(&mut hs, wet);
+    let project = hs.studio.project().snapshot();
+    let statuses = hs.studio.statuses().clone();
+    hs.studio
+        .load_imported_project(project, statuses, hs.temp.join("copy"), "");
+    assert!(hs.studio.project().track(wet).is_some());
+    assert!(hs.studio.disconnected_plugin_slots().next().is_none());
+}
+
 #[cfg(target_os = "linux")]
 mod missing_worker {
     use super::*;
@@ -820,6 +1086,7 @@ mod missing_worker {
         assert!(hs.studio.external_plugin_status(SLOT).is_none());
         assert!(hs.studio.external_plugin_slot_latencies().is_empty());
         assert_aligned(&mut hs, 0);
+        assert_master_blocked(&mut hs, SLOT);
     }
 }
 

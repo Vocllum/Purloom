@@ -1241,6 +1241,7 @@ pub enum V2Action {
     ConsolidateSelectedClips,
     QuantizeSelection,
     BounceSelectionOrTrack,
+    BounceWholeTrack(u64),
     DeleteSelectedClip,
     OpenClipInDock(u64),
     OpenClipPeek(u64),

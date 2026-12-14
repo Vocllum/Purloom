@@ -19,6 +19,31 @@ use crate::v2_sync;
 use super::{default_view_ctx, ActiveGesture, V2Controller};
 
 impl V2Controller {
+    fn deletion_target(&self) -> Option<TrackId> {
+        match self.workbench.vm.selected_track_id {
+            0 => self
+                .studio
+                .editor()
+                .selection()
+                .tracks
+                .iter()
+                .next()
+                .copied(),
+            id => Some(TrackId(id)),
+        }
+    }
+
+    pub(super) fn insert_on_deletion_target(&self) -> Option<(TrackId, u64)> {
+        let target = self.deletion_target()?;
+        if self.studio.project().track(target)?.kind == TrackKind::Master {
+            return None;
+        }
+        self.studio
+            .external_plugin_slot_latencies()
+            .into_iter()
+            .find_map(|(slot, (track, _))| (track == target).then_some((track, slot)))
+    }
+
     pub(super) fn apply_device_action(&mut self, action: &V2Action) {
         match action {
             // D. Tracks, Routing & Mixer (17 variants)
@@ -66,11 +91,7 @@ impl V2Controller {
                 }
             }
             V2Action::DeleteSelectedTrack => {
-                let tid = if self.workbench.vm.selected_track_id != 0 {
-                    TrackId(self.workbench.vm.selected_track_id)
-                } else if let Some(&id) = self.studio.editor().selection().tracks.iter().next() {
-                    id
-                } else {
+                let Some(tid) = self.deletion_target() else {
                     return;
                 };
                 let Some(track) = self.studio.project().track(tid) else {

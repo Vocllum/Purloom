@@ -125,6 +125,9 @@ pub enum ShellDialogSlot {
     CrashRecovery { journal_summary: String },
     UnsavedChanges { save_as: bool },
     TemporaryInserts,
+    DeleteTrackWithInsert { target: String },
+    DisconnectedInsert { target: String },
+    LeaveWithDisconnectedInserts,
     PluginScan { status: String },
 }
 
@@ -583,8 +586,22 @@ impl V2Workbench {
         self.open_project_prompt(ShellDialogSlot::TemporaryInserts);
     }
 
+    pub fn open_track_insert_deletion(&mut self, target: String) {
+        self.open_project_prompt(ShellDialogSlot::DeleteTrackWithInsert { target });
+    }
+
+    pub fn open_disconnected_insert(&mut self, target: String) {
+        self.open_project_prompt(ShellDialogSlot::DisconnectedInsert { target });
+    }
+
+    pub fn open_disconnected_exit(&mut self) {
+        self.open_project_prompt(ShellDialogSlot::LeaveWithDisconnectedInserts);
+    }
+
     pub fn temporary_insert_prompt_visible(&self) -> bool {
-        matches!(self.active_dialog, Some(ShellDialogSlot::TemporaryInserts))
+        self.active_dialog
+            .as_ref()
+            .is_some_and(ShellDialogSlot::is_insert_prompt)
             && self.hits.get(LEAVE_TEMPORARY_INSERTS).is_some()
     }
 
@@ -3423,6 +3440,18 @@ fn paint_mod_map_banner(
     );
 }
 
+impl ShellDialogSlot {
+    fn is_insert_prompt(&self) -> bool {
+        matches!(
+            self,
+            Self::TemporaryInserts
+                | Self::DeleteTrackWithInsert { .. }
+                | Self::DisconnectedInsert { .. }
+                | Self::LeaveWithDisconnectedInserts
+        )
+    }
+}
+
 fn layout_active_dialog(
     win: Rect,
     dialog: &ShellDialogSlot,
@@ -3433,15 +3462,24 @@ fn layout_active_dialog(
         ShellDialogSlot::Preferences { .. } => ActiveDialogLayout::Settings(
             crate::dialogs_settings::layout_settings_modal(win, settings_state, &vm.settings),
         ),
-        ShellDialogSlot::UnsavedChanges { .. } | ShellDialogSlot::TemporaryInserts => {
-            let temporary_inserts = matches!(dialog, ShellDialogSlot::TemporaryInserts);
+        ShellDialogSlot::UnsavedChanges { .. }
+        | ShellDialogSlot::TemporaryInserts
+        | ShellDialogSlot::DeleteTrackWithInsert { .. }
+        | ShellDialogSlot::DisconnectedInsert { .. }
+        | ShellDialogSlot::LeaveWithDisconnectedInserts => {
+            let temporary_inserts = dialog.is_insert_prompt();
             let w = (win.width - 40.0).clamp(260.0, 416.0);
             let h = 154.0;
             let rect = Rect::new(win.center().x - w * 0.5, win.center().y - h * 0.5, w, h);
             let bw = ((w - 48.0) / 3.0).min(88.0);
             let by = rect.bottom() - 46.0;
             let save = Rect::new(rect.right() - 16.0 - bw, by, bw, 30.0);
-            let cancel = Rect::new(save.x - bw - 8.0, by, bw, 30.0);
+            let middle_w = if matches!(dialog, ShellDialogSlot::DisconnectedInsert { .. }) {
+                (save.x - rect.x - 24.0).min(152.0)
+            } else {
+                bw
+            };
+            let cancel = Rect::new(save.x - middle_w - 8.0, by, middle_w, 30.0);
             let discard = Rect::new(rect.x + 16.0, by, bw, 30.0);
             ActiveDialogLayout::Unsaved {
                 rect,
@@ -3566,23 +3604,44 @@ fn paint_active_dialog(
                 ctx.cmds,
             );
             let line = |y| Rect::new(rect.x + 18.0, rect.y + y, rect.width - 36.0, 22.0);
-            let (title, subject, detail) = if *temporary_inserts {
-                (
+            let (title, subject, detail, confirm) = match dialog {
+                ShellDialogSlot::DeleteTrackWithInsert { target } => (
+                    "删除这条轨道和外部插件？",
+                    target.as_str(),
+                    "撤销能恢复轨道，不能恢复插件及设置。",
+                    "确认删除",
+                ),
+                ShellDialogSlot::DisconnectedInsert { target } => (
+                    "外部插件失联，尚未导出",
+                    target.as_str(),
+                    "可返回重插。确认后请再点导出。",
+                    "确认不再使用此插件",
+                ),
+                ShellDialogSlot::LeaveWithDisconnectedInserts => (
+                    "离开后，插件失联记录将丢失",
+                    "工程文件不包含外部插件及失联记录。",
+                    "请先重新插入，再并轨到新轨或导出。",
+                    "仍然离开",
+                ),
+                ShellDialogSlot::TemporaryInserts => (
                     "离开后，外部插件不会恢复",
                     "保存工程也不包含这些插件和设置。",
                     "要保留声音，请先并轨到新音轨或导出音频。",
-                )
-            } else {
-                let detail = if *save_as {
-                    "请另存到空文件夹。不保存会丢失本次更改。"
-                } else {
-                    "如果不保存，上次保存后的更改会丢失。"
-                };
-                (
-                    "要保存当前工程的更改吗？",
-                    vm.project_title.as_str(),
-                    detail,
-                )
+                    "仍然继续",
+                ),
+                _ => {
+                    let detail = if *save_as {
+                        "请另存到空文件夹。不保存会丢失本次更改。"
+                    } else {
+                        "如果不保存，上次保存后的更改会丢失。"
+                    };
+                    (
+                        "要保存当前工程的更改吗？",
+                        vm.project_title.as_str(),
+                        detail,
+                        "",
+                    )
+                }
             };
             ctx.text.draw_label(
                 title,
@@ -3611,7 +3670,7 @@ fn paint_active_dialog(
             for &(id, button) in buttons.iter().flatten() {
                 let (label, tone) = match id {
                     UNSAVED_CANCEL if *temporary_inserts => ("返回工程", PillVariant::Primary),
-                    LEAVE_TEMPORARY_INSERTS => ("仍然继续", PillVariant::Neutral),
+                    LEAVE_TEMPORARY_INSERTS => (confirm, PillVariant::Neutral),
                     UNSAVED_SAVE => (
                         if *save_as { "另存为…" } else { "保存" },
                         PillVariant::Primary,

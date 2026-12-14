@@ -1983,11 +1983,10 @@ impl V2Workbench {
                 true
             }
             ContextMenuActionId::Bounce => {
-                if let ContextTarget::Track { track_id } = target {
-                    self.vm.selected_track_id = *track_id;
-                    actions.push(V2Action::SelectTrack(*track_id));
-                }
-                actions.push(V2Action::BounceSelectionOrTrack);
+                actions.push(match target {
+                    ContextTarget::Track { track_id } => V2Action::BounceWholeTrack(*track_id),
+                    _ => V2Action::BounceSelectionOrTrack,
+                });
                 true
             }
             ContextMenuActionId::Color => {

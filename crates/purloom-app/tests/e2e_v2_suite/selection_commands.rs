@@ -12,6 +12,7 @@ use crate::multi_clip::{
 };
 
 const MENU_SPLIT: usize = 0;
+const MENU_BOUNCE: usize = 2;
 const MENU_DELETE: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
@@ -1050,6 +1051,131 @@ fn mixed_selection_bar_and_menu_process_only_matching_clips_in_one_undo() {
             }
         }
     }
+}
+
+#[test]
+fn track_bounce_header_prints_the_last_hit_but_clip_menu_obeys_the_range() {
+    use purloom_core::{ClipId, Tick};
+
+    for header in [false, true] {
+        let mut app = SilentE2eApp::new();
+        let kick = track_named(&app, "Kick Audio");
+        let pick = select_three(&mut app, Pick::Range);
+        let (_, a, b) = app.workbench().arranger_range.unwrap();
+        let before = app.studio().project().snapshot();
+        let last = &before.clips()[&ClipId(pick.untouched)];
+        let (start, end) = if header {
+            app.right_click_widget(arranger::ID_TRACK_BASE.child(kick));
+            (Tick(0), before.clip_end(last.id).unwrap())
+        } else {
+            app.right_click_widget(clip_widget(pick.selected[1]));
+            (Tick(a.min(b).round() as i64), Tick(a.max(b).round() as i64))
+        };
+        app.click_context_menu_item(MENU_BOUNCE);
+        let p = app.studio().project();
+        assert_eq!(p.tracks().len(), before.tracks().len() + 1);
+        let printed = &p.clips()[&ClipId(app.vm().selected_clip_id)];
+        assert!(before.track(printed.track).is_none());
+        assert_eq!(printed.track.0, app.vm().selected_track_id);
+        assert_eq!(app.vm().effective_selected_clip_ids(), [printed.id.0]);
+        assert!(app.workbench().arranger_range.is_none());
+        let asset = &p.assets()[&printed.asset];
+        let view = before.tempo_map().at_rate(asset.sample_rate).unwrap();
+        let frames = view.frame_at(end) - view.frame_at(start);
+        let tail = purloom_app::studio::FreezeOptions::default().tail_seconds;
+        assert_eq!(printed.start, start);
+        assert_eq!(
+            printed.source_frames,
+            frames + (tail * f64::from(asset.sample_rate)).round() as i64,
+            "header={header}"
+        );
+        let path = app.studio().folder().unwrap().join(&asset.rel_path);
+        let mut reader =
+            purloom_audio_io::WavReader::new(std::fs::File::open(path).unwrap()).unwrap();
+        let last_start = (view.frame_at(last.start) - view.frame_at(start)) as usize;
+        let mut buffer = [0.0; 8192];
+        let mut pos = 0;
+        let mut peak = 0_f32;
+        assert_eq!(reader.spec().channels, 2);
+        loop {
+            let n = reader.read_frames(&mut buffer).unwrap();
+            if n == 0 {
+                break;
+            }
+            let from = last_start.saturating_sub(pos).min(n);
+            for sample in &buffer[2 * from..2 * n] {
+                peak = peak.max(sample.abs());
+            }
+            pos += n;
+        }
+        assert_eq!(pos as i64, printed.source_frames);
+        assert_eq!(peak > 0.01, header, "last Kick clip, peak {peak}");
+        app.click_widget(topbar::ID_UNDO);
+        assert_eq!(app.studio().project().tracks(), before.tracks());
+        assert_eq!(app.studio().project().clips(), before.clips());
+        assert_eq!(app.studio().project().assets(), before.assets());
+    }
+}
+
+#[test]
+fn track_bounce_rejects_groups_returns_and_master_instead_of_printing_drums() {
+    use purloom_features::{footer, mixer};
+
+    for kind in [TrackKindVm::Group, TrackKindVm::Return, TrackKindVm::Master] {
+        let mut app = SilentE2eApp::new();
+        app.set_viewport(1920, 1080, 1.0);
+        app.dispatch(&[V2Action::AddTrack {
+            kind,
+            name: Some("Bus".into()),
+        }]);
+        let bus = track_named(&app, "Bus");
+        let target = if kind == TrackKindVm::Group {
+            arranger::ID_TRACK_BASE.child(bus)
+        } else {
+            app.click_widget(footer::ID_VIEW_MIX);
+            mixer::ID_MIX_STRIP_BASE.child(bus)
+        };
+        app.right_click_widget(target);
+        assert_eq!(app.vm().selected_track_id, bus);
+        assert_eq!(app.context_menu_item_points().len(), 5);
+        let before = app.studio().project().snapshot();
+        let edits = app.studio().edits();
+        let history = app.studio().history().undo_len();
+        let media = app.studio().folder().unwrap().join("media");
+        let files = std::fs::read_dir(&media).unwrap().count();
+        app.click_context_menu_item(MENU_BOUNCE);
+        assert_eq!(
+            app.studio().edits(),
+            edits,
+            "{kind:?}: printed another track"
+        );
+        assert!(app.app().last_error().is_some());
+        app.dispatch(&[V2Action::BounceSelectionOrTrack]);
+        assert_eq!(app.studio().project(), &before);
+        assert_eq!(app.studio().history().undo_len(), history);
+        assert_eq!(std::fs::read_dir(&media).unwrap().count(), files);
+    }
+}
+
+#[test]
+fn track_bounce_virtual_master_cannot_print_the_previously_selected_clip() {
+    use purloom_features::{footer, mixer};
+
+    let mut app = SilentE2eApp::new();
+    app.set_viewport(1920, 1080, 1.0);
+    let clip = kick_clips_in_time_order(&app)[1].0;
+    app.click_widget(clip_widget(clip));
+    app.click_widget(footer::ID_VIEW_MIX);
+    let before = app.studio().project().snapshot();
+    let edits = app.studio().edits();
+    app.right_click_widget(mixer::ID_MIX_STRIP_BASE.child(u64::MAX));
+    app.click_context_menu_item(MENU_BOUNCE);
+    assert_eq!(app.studio().edits(), edits);
+    assert_eq!(app.studio().project(), &before);
+    assert!(app
+        .app()
+        .last_error()
+        .is_some_and(|msg| msg.contains("主输出")));
 }
 
 #[test]

@@ -56,6 +56,7 @@ impl Studio {
         let discarded = self.folder.clone().filter(|_| !reopening && dirty);
         self.set_midi_arm(None);
         self.project = project;
+        self.disconnected_plugins.clear();
         self.revision = self.revision.saturating_add(1);
         self.asset_imports.clear();
         self.history = History::new();

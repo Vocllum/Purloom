@@ -126,9 +126,12 @@ impl Studio {
         &self,
         only_track: Option<purloom_core::TrackId>,
     ) -> Result<ExportMix, String> {
+        self.require_connected_plugins(only_track)?;
         let mut mix = ExportMix::new(self.dag_workers);
         for (&slot_id, record) in &self.plugin_records {
-            if only_track.is_some_and(|track| record.track_id != track) {
+            if self.project.track(record.track_id).is_none()
+                || only_track.is_some_and(|track| record.track_id != track)
+            {
                 continue;
             }
             if record.monitor.status() != purloom_engine::PluginStatus::Ready

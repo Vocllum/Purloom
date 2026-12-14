@@ -365,6 +365,32 @@ impl V2Controller {
             V2Action::BounceSelectionOrTrack => {
                 let _ = self.bounce_in_place(false);
             }
+            V2Action::BounceWholeTrack(id) => {
+                self.finish_active_gesture();
+                let track = TrackId(*id);
+                if self
+                    .studio
+                    .project()
+                    .track(track)
+                    .is_none_or(|source| source.kind != TrackKind::AudioOrInstrument)
+                {
+                    self.record_error("请选择音频轨或乐器轨，组轨、返回轨和主输出暂不支持并轨");
+                    return;
+                }
+                let applied = self.studio.bounce_selection_or_track(track, &[], None);
+                if let Some(&id) = applied
+                    .changes
+                    .created
+                    .iter()
+                    .find(|&&id| self.studio.project().audio_clip(ClipId(id)).is_some())
+                {
+                    self.workbench.arranger_range = None;
+                    self.workbench.delete_key_removes_track = false;
+                    self.select_clip_in_app(id);
+                    self.record_notice("已将整条轨道渲染到新音频轨");
+                }
+                self.record_applied_message(applied.message);
+            }
             V2Action::DeleteSelectedClip => {
                 self.finish_active_gesture();
                 self.select_effective_clips_in_studio();
@@ -1458,8 +1484,12 @@ impl V2Controller {
                 Tick(nc.start.0.saturating_add(nc.length.0)),
             )
         } else {
-            let Some(tid) = self.resolve_target_audio_or_inst_track() else {
-                self.record_error("no track selected to bounce");
+            let selected = self.workbench.vm.selected_track_id;
+            let Some(tid) = self
+                .resolve_target_audio_or_inst_track()
+                .filter(|id| selected == 0 || id.0 == selected)
+            else {
+                self.record_error("请选择要并轨的音频轨或乐器轨");
                 return false;
             };
             let (start, end) = comp_or_track_range(&self.studio, tid);

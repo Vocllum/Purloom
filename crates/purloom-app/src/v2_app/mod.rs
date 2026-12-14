@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use purloom_core::{DeviceId, ParamKey};
+use purloom_core::{DeviceId, ParamKey, TrackId};
 use purloom_features::{
     CompToolMode, CompZoomTab, ExprLaneKind, StudioViewModel, V2Action, V2FrameOutput, V2Workbench,
 };
@@ -175,8 +175,16 @@ pub(crate) enum PendingProject {
     Unsaved(crate::studio::Request),
     TemporaryInserts {
         generation: crate::lifecycle::Generation,
-        action: Box<V2Action>,
+        loss_epoch: u64,
+        action: InsertDecision,
     },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum InsertDecision {
+    Leave(Box<V2Action>),
+    DeleteTrack { track: TrackId, slot: u64 },
+    UseWithout { track: TrackId, slot: u64 },
 }
 
 pub struct V2Controller {

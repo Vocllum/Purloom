@@ -618,7 +618,9 @@ impl V2Controller {
                     self.studio.start_waveforms();
                 }
                 StudioEvent::Saved => {
-                    if self.has_temporary_inserts() {
+                    if self.first_disconnected_insert().is_some() {
+                        self.record_notice("工程已保存，不含外部插件及失联记录。请重新插入。");
+                    } else if self.has_temporary_inserts() {
                         self.record_notice(
                             "工程已保存，未保存外部插件。请并轨到新音轨或导出音频。",
                         );
@@ -954,18 +956,21 @@ impl V2Controller {
                 | V2Action::OpenProject { .. }
                 | V2Action::ImportDawproject { .. }
                 | V2Action::RecoverLastSession
-        ) && self.has_temporary_inserts()
+        ) && (self.has_temporary_inserts() || self.first_disconnected_insert().is_some())
         {
             if !self.prepare_recording_for_project_io() {
                 return;
             }
             self.finish_active_gesture();
-            self.pending_project = Some(PendingProject::TemporaryInserts {
-                generation: self.studio.generation(),
-                action: Box::new(action.clone()),
-            });
-            self.workbench.open_temporary_inserts();
+            self.ask_about_insert(super::InsertDecision::Leave(Box::new(action.clone())));
             return;
+        }
+        if matches!(action, V2Action::DeleteSelectedTrack) {
+            if let Some((track, slot)) = self.insert_on_deletion_target() {
+                self.finish_active_gesture();
+                self.ask_about_insert(super::InsertDecision::DeleteTrack { track, slot });
+                return;
+            }
         }
         self.apply_confirmed_action(action)
     }
@@ -1087,6 +1092,7 @@ impl V2Controller {
             | V2Action::ConsolidateSelectedClips
             | V2Action::QuantizeSelection
             | V2Action::BounceSelectionOrTrack
+            | V2Action::BounceWholeTrack(_)
             | V2Action::DeleteSelectedClip
             | V2Action::DropClips { .. }
             | V2Action::OpenClipInDock(_)
