@@ -256,11 +256,14 @@ fn drain(
         .and_then(|output| output.fault_time_ns())
         .map_or(0, |fault| reader.status().tail_frames_after(fault));
     let frames = writer.frames().saturating_sub(tail);
-    let finished = match result {
-        Ok(()) if frames == 0 => Err(RecordingError::NoAudio),
-        Ok(()) => writer.finish_prefix(frames).map_err(RecordingError::media),
-        Err(error) => Err(error),
-    };
+    // The session can become idle as soon as it receives an error. Consume
+    // the writer first so its staged file is gone even when draining failed.
+    let finished = result.and_then(move |()| {
+        if frames == 0 {
+            return Err(RecordingError::NoAudio);
+        }
+        writer.finish_prefix(frames).map_err(RecordingError::media)
+    });
     if let Err(error) = &finished {
         let _ = shared.failure.set(error.clone());
     }
@@ -407,6 +410,49 @@ mod tests {
             _events: EventSink,
         ) -> Result<Box<dyn RunningStream>, BackendError> {
             Err(BackendError::UnsupportedConfig)
+        }
+    }
+
+    #[test]
+    fn failed_recording_removes_the_partial_before_waking_the_session() {
+        use std::fs;
+
+        let folder =
+            std::env::temp_dir().join(format!("purloom-recording-discard-{}", std::process::id()));
+        for (samples, expected) in [
+            (&[0.25_f32, 0.25][..], RecordingError::NoAudio),
+            (&[0.25_f32][..], RecordingError::MalformedInput),
+        ] {
+            fs::create_dir(&folder).unwrap();
+            let media = folder.join("media");
+            let writer = RecordingWav::create(&folder, 48_000, 1).unwrap();
+            let partial = fs::read_dir(&media)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let spec = CaptureSpec::new(2, &[0]).unwrap();
+            let (mut input, reader) = capture_queue(spec, 48_000, 8);
+            input.push(0, samples, |s| s);
+            let shared = Shared {
+                output: None,
+                skip: AtomicU64::new(1),
+                armed: AtomicBool::new(true),
+                finishing: AtomicBool::new(true),
+                aborted: AtomicBool::new(false),
+                written: AtomicU64::new(0),
+                failure: OnceLock::new(),
+            };
+            let (send, receive) = mpsc::sync_channel(1);
+            let partial_at_wake = OnceLock::new();
+            drain(&shared, reader, writer, 1, &send, &|| {
+                partial_at_wake.set(partial.try_exists().unwrap()).unwrap();
+            });
+            fs::remove_dir(&media).unwrap();
+            fs::remove_dir(&folder).unwrap();
+            assert_eq!(receive.try_recv().unwrap().err(), Some(expected));
+            assert_eq!(partial_at_wake.into_inner(), Some(false));
         }
     }
 
