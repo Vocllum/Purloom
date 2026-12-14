@@ -207,6 +207,13 @@ pub struct FrozenTrackRecord {
 }
 
 impl FrozenTrackRecord {
+    fn needs_asset(&self, asset: AssetId) -> bool {
+        self.original_audio_clips
+            .iter()
+            .any(|clip| clip.asset == asset)
+            || self.original_samples.values().any(|&id| id == asset)
+    }
+
     fn check_frozen_clip(&self, project: &Project) -> Result<(), FreezeError> {
         let Some(clip) = project.clips().get(&self.frozen_clip_id) else {
             return Ok(());
@@ -1928,7 +1935,10 @@ impl Studio {
                 &self.project,
                 record.frozen_asset_id,
                 record.frozen_clip_id,
-            ) {
+            )
+            && !self.frozen_tracks.values().any(|other| {
+                other.track_id != track_id && other.needs_asset(record.frozen_asset_id)
+            }) {
             commands.push(Command::RemoveAsset {
                 id: record.frozen_asset_id,
             });

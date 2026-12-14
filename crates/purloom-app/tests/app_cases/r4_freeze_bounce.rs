@@ -1886,3 +1886,105 @@ fn same_track_pad_only_the_snare_is_triggered_in_the_printed_range() {
         assert_eq!(studio.project().note_clips(), before.note_clips());
     }
 }
+
+fn check_shared_print_order(source_first: bool) {
+    let dir = TempDir::new("shared-freeze");
+    let (mut studio, source, _, _, _) = build_instrument_studio(dir.0.clone());
+    let freeze = || FreezeOptions::default().with_tail_seconds(0.0);
+    let print = studio.freeze_track(source, freeze()).unwrap();
+    let neighbor = add_neighbor(&mut studio);
+    let frames = print.frames / 4;
+    studio
+        .create_audio_clip(neighbor, print.asset_id, Tick(0), frames, frames)
+        .unwrap();
+    let hear_neighbor = |studio: &Studio| {
+        let mut project = studio.project().snapshot();
+        project
+            .apply(Command::SetTrackMix {
+                id: source,
+                mix: purloom_core::TrackMix {
+                    mute: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        render_project_span(&project, &dir.0, print.sample_rate, 0, frames as u64)
+    };
+    let expected = hear_neighbor(&studio);
+    assert!(rms(&expected) > 1e-3);
+    let other = studio.freeze_track(neighbor, freeze()).unwrap();
+    assert_ne!(other.asset_id, print.asset_id);
+    assert!(!studio
+        .project()
+        .clips_on_track(neighbor)
+        .any(|c| c.asset == print.asset_id));
+    assert_eq!(
+        studio
+            .frozen_track_record(neighbor)
+            .unwrap()
+            .original_audio_clips[0]
+            .asset,
+        print.asset_id
+    );
+
+    let (first, second) = if source_first {
+        (source, neighbor)
+    } else {
+        (neighbor, source)
+    };
+    let first_thaw = studio.unfreeze_track(first).unwrap();
+    assert_eq!(
+        first_thaw.removed_asset_id,
+        if source_first {
+            None
+        } else {
+            Some(other.asset_id)
+        }
+    );
+    save_atomic(studio.project(), &dir.0.join("project.purloom")).unwrap();
+    drop(studio);
+    let mut studio = Studio::open_folder(&dir.0, Services::headless()).unwrap();
+    assert_eq!(
+        studio.statuses().get(&print.asset_id),
+        Some(&AssetStatus::Ok)
+    );
+    let second_thaw = studio.unfreeze_track(second).unwrap();
+    assert_eq!(
+        second_thaw.removed_asset_id,
+        if source_first {
+            Some(other.asset_id)
+        } else {
+            None
+        }
+    );
+    let restored = if source_first {
+        second_thaw
+    } else {
+        first_thaw
+    };
+    assert_eq!(restored.restored_audio_clips.len(), 1);
+    let clip = &studio.project().clips()[&restored.restored_audio_clips[0]];
+    assert_eq!(
+        (
+            clip.track,
+            clip.asset,
+            clip.source_offset,
+            clip.source_frames
+        ),
+        (neighbor, print.asset_id, frames, frames)
+    );
+    assert!(!studio.project().assets().contains_key(&other.asset_id));
+    let actual = hear_neighbor(&studio);
+    assert_eq!(actual.len(), expected.len());
+    assert!(max_abs_diff(&expected, &actual) < 1e-5);
+}
+
+#[test]
+fn unfreeze_cross_track_keeps_a_print_referenced_only_by_a_frozen_neighbor() {
+    check_shared_print_order(true);
+}
+
+#[test]
+fn unfreeze_cross_track_keeps_a_print_after_the_neighbor_thaws_first() {
+    check_shared_print_order(false);
+}
