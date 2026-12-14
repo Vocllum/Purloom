@@ -84,11 +84,7 @@ impl Banks {
             note_inputs: plan
                 .buses()
                 .iter()
-                .filter(|bus| {
-                    bus.graph
-                        .as_ref()
-                        .is_some_and(|graph| graph.accepts_notes())
-                })
+                .filter(|bus| bus.accepts_notes())
                 .map(|bus| bus.id)
                 .collect(),
             handles: plan.buses().iter().filter_map(handle).collect(),

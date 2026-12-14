@@ -5,8 +5,7 @@ use std::sync::{Arc, Mutex};
 use purloom_audio_io::{AssetStore, DEFAULT_BUDGET_BYTES};
 use purloom_core::{LauncherClip, Project};
 use purloom_engine::{
-    audible_errors, compile_live_with_plugin_latencies, Diagnostic, ModuleRegistry, Severity,
-    Subject,
+    audible_errors, compile_live_with_insert_layout, Diagnostic, ModuleRegistry, Severity, Subject,
 };
 
 use super::route::model_sync;
@@ -14,7 +13,12 @@ use crate::audio::{lock, tick_position, Built, CompileFn, PlanDiagnostics, Posit
 use crate::export::describe;
 
 pub type Published = Arc<Mutex<Arc<Project>>>;
-pub type PluginLatencies = Arc<Mutex<BTreeMap<u64, u32>>>;
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct InsertLayout {
+    pub(super) latencies: BTreeMap<u64, u32>,
+    pub(super) note_inputs: BTreeSet<u64>,
+}
 
 pub(crate) fn publish(published: &Published, project: &Project) -> Arc<Project> {
     std::mem::replace(&mut *lock(published), Arc::new(project.snapshot()))
@@ -22,25 +26,29 @@ pub(crate) fn publish(published: &Published, project: &Project) -> Arc<Project> 
 
 /// Builds a live plan whose audible problems are reported when the session installs it.
 pub fn live_compile(published: Published, reported: Reported, media_root: PathBuf) -> CompileFn {
-    live_compile_with_plugin_latencies(published, reported, media_root, Arc::default())
+    live_compile_with_insert_layout(published, reported, media_root, Arc::default())
 }
 
-/// Builds a live plan incorporating external hosted plugin latencies (`bus_id -> latency_frames`)
-/// into mixer DAG PDC compensation.
-pub fn live_compile_with_plugin_latencies(
+pub(super) fn live_compile_with_insert_layout(
     published: Published,
     reported: Reported,
     media_root: PathBuf,
-    plugin_latencies: PluginLatencies,
+    insert_layout: Arc<Mutex<InsertLayout>>,
 ) -> CompileFn {
     let registry = ModuleRegistry::builtin();
     let mut store = AssetStore::new(media_root, DEFAULT_BUDGET_BYTES);
     publishing(published, reported, move |project, rate| {
         store.forget_failures();
-        let latencies = lock(&plugin_latencies).clone();
-        let compiled =
-            compile_live_with_plugin_latencies(project, &mut store, &registry, rate, &latencies)
-                .map_err(|error| error.to_string())?;
+        let layout = lock(&insert_layout).clone();
+        let compiled = compile_live_with_insert_layout(
+            project,
+            &mut store,
+            &registry,
+            rate,
+            &layout.latencies,
+            &layout.note_inputs,
+        )
+        .map_err(|error| error.to_string())?;
         let lines = live_diagnostics(project, &compiled.diagnostics);
         let pdc_latency_frames = compiled.summary().total_latency_frames;
         let mut built: Built = compiled.plan.into();

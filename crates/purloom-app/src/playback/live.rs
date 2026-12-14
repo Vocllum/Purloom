@@ -11,7 +11,7 @@ use purloom_engine::{
 
 use super::route::{apply_pending_live, route, route_params, settle, PendingLive, Routed};
 use super::source::{
-    live_compile_with_plugin_latencies, live_position, publish, PluginLatencies, Published,
+    live_compile_with_insert_layout, live_position, publish, InsertLayout, Published,
 };
 use super::tables::{table_builder, EVENT_LIMIT};
 use super::time_map::TimeMap;
@@ -92,6 +92,11 @@ enum LaunchWhen {
     Start(Tick),
 }
 
+struct BusInserts {
+    monitors: Vec<Arc<HostedPluginMonitor>>,
+    accepts_notes: bool,
+}
+
 pub struct LivePlayback {
     backend: BackendFactory,
     clock: Arc<dyn Clock>,
@@ -126,8 +131,8 @@ pub struct LivePlayback {
     stats: LiveStats,
     dag_workers: usize,
     muted: bool,
-    plugin_latencies: PluginLatencies,
-    plugin_monitors: BTreeMap<u64, Vec<Arc<HostedPluginMonitor>>>,
+    insert_layout: Arc<Mutex<InsertLayout>>,
+    bus_inserts: BTreeMap<u64, BusInserts>,
 }
 
 impl LivePlayback {
@@ -179,8 +184,8 @@ impl LivePlayback {
             stats: LiveStats::default(),
             dag_workers: dag_workers.clamp(1, MAX_DAG_WORKERS),
             muted,
-            plugin_latencies: Arc::default(),
-            plugin_monitors: BTreeMap::new(),
+            insert_layout: Arc::default(),
+            bus_inserts: BTreeMap::new(),
         };
         live.begin();
         live
@@ -210,8 +215,8 @@ impl LivePlayback {
 
     fn begin(&mut self) {
         drop(self.session.take());
-        self.plugin_monitors.clear();
-        self.sync_plugin_latencies();
+        self.bus_inserts.clear();
+        self.sync_insert_layout();
         self.last_start = Some(self.clock.now_ns());
         self.seen_notices = 0;
         self.newest_notice = None;
@@ -223,13 +228,13 @@ impl LivePlayback {
                     Some(source) => source(published, reported),
                     None => {
                         let media_root = Arc::clone(&self.media_root);
-                        let latencies = Arc::clone(&self.plugin_latencies);
+                        let layout = Arc::clone(&self.insert_layout);
                         let build = move |folder| {
-                            live_compile_with_plugin_latencies(
+                            live_compile_with_insert_layout(
                                 Arc::clone(&published),
                                 Arc::clone(&reported),
                                 folder,
-                                Arc::clone(&latencies),
+                                Arc::clone(&layout),
                             )
                         };
                         let mut root = lock(&media_root).clone();
@@ -296,8 +301,8 @@ impl LivePlayback {
         self.max_callback_ns = self.max_callback_ns.max(status.snapshot.max_callback_ns);
         self.stats.plan_version = status.plan_version;
         if self.stats.counters.rebuilds != status.counters.rebuilds {
-            self.plugin_monitors.clear();
-            self.edit_pending |= self.sync_plugin_latencies();
+            self.bus_inserts.clear();
+            self.edit_pending |= self.sync_insert_layout();
         }
         self.stats.counters = status.counters;
         self.take_notices(&status);
@@ -441,17 +446,21 @@ impl LivePlayback {
         }
     }
 
-    fn sync_plugin_latencies(&self) -> bool {
-        let mut next = BTreeMap::new();
-        for (&bus, monitors) in &self.plugin_monitors {
-            let total = monitors
+    fn sync_insert_layout(&self) -> bool {
+        let mut next = InsertLayout::default();
+        for (&bus, inserts) in &self.bus_inserts {
+            let total = inserts
+                .monitors
                 .iter()
                 .fold(0_u32, |acc, m| acc.saturating_add(m.latency_frames()));
             if total > 0 {
-                next.insert(bus, total);
+                next.latencies.insert(bus, total);
+            }
+            if inserts.accepts_notes {
+                next.note_inputs.insert(bus);
             }
         }
-        let mut current = lock(&self.plugin_latencies);
+        let mut current = lock(&self.insert_layout);
         if *current != next {
             *current = next;
             true
@@ -563,7 +572,7 @@ impl PlaybackPort for LivePlayback {
     }
 
     fn poll(&mut self) {
-        if self.sync_plugin_latencies() {
+        if self.sync_insert_layout() {
             self.edit_pending = true;
         }
         if let Some(session) = self.session.as_mut() {
@@ -745,7 +754,12 @@ impl PlaybackPort for LivePlayback {
         let Some(session) = self.session.as_mut() else {
             return Err(NO_OUTPUT.to_owned());
         };
-        let monitors: Vec<_> = slots.iter().map(HostedPluginSlot::monitor).collect();
+        let inserts = BusInserts {
+            monitors: slots.iter().map(HostedPluginSlot::monitor).collect(),
+            accepts_notes: slots
+                .iter()
+                .any(|slot| slot.descriptor().supports_note_input),
+        };
         session
             .set_bus_plugins(bus, slots)
             .map_err(|err| match err {
@@ -755,12 +769,12 @@ impl PlaybackPort for LivePlayback {
                 }
                 other => other.to_string(),
             })?;
-        if monitors.is_empty() {
-            self.plugin_monitors.remove(&bus);
+        if inserts.monitors.is_empty() {
+            self.bus_inserts.remove(&bus);
         } else {
-            self.plugin_monitors.insert(bus, monitors);
+            self.bus_inserts.insert(bus, inserts);
         }
-        if self.sync_plugin_latencies() {
+        if self.sync_insert_layout() {
             self.edit_pending = true;
             self.send_pending_request();
         }
