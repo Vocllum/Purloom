@@ -3051,3 +3051,37 @@ fn tide_footer_cpu_meter_keeps_its_tracks_static_and_shows_clipping_only_in_the_
         clipped.frame.overlay.drag_ghosts
     );
 }
+
+#[test]
+fn tide_scene_takes_the_paint_buffer_without_changing_pixels() {
+    use purloom_gfx::{rasterize, Scene};
+
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    wb.workspace.reduced_motion = true;
+    wb.set_theme(ThemeId::Tide);
+    let out = wb.frame_physical(1001, 751, 1.25, 1.0 / 60.0, &[]);
+    let base = &out.frame.base;
+    let mut cmds = base.commands().to_vec();
+    let tail = cmds.pop().unwrap();
+    assert!(!cmds.is_empty());
+    let start = cmds.as_ptr();
+    let mut batch = Scene::from_commands(
+        base.width(),
+        base.height(),
+        base.scale(),
+        base.background(),
+        cmds,
+    );
+    assert_eq!(batch.commands().as_ptr(), start);
+    batch.extend([tail]);
+
+    let mut pushed =
+        Scene::with_scale(base.width(), base.height(), base.scale(), base.background());
+    for cmd in base.commands() {
+        pushed.push(cmd.clone());
+    }
+    assert_eq!(batch, pushed);
+    assert!(rasterize(&batch)
+        .unwrap()
+        .pixels_equal(&rasterize(&pushed).unwrap()));
+}

@@ -708,6 +708,19 @@ impl Scene {
         }
     }
 
+    pub fn from_commands(
+        width: u32,
+        height: u32,
+        scale: f32,
+        background: Color,
+        commands: Vec<Command>,
+    ) -> Self {
+        Self {
+            commands,
+            ..Self::with_scale(width, height, scale, background)
+        }
+    }
+
     pub fn scale(&self) -> f32 {
         self.scale
     }
@@ -1417,6 +1430,8 @@ pub struct FrameScene {
     /// subtracted/clipped from `overlay` so playheads and meters never draw over floats.
     pub overlay_occluders: Vec<Rect>,
     pub backdrop_time_sec: Option<f32>,
+    /// Optional masks to populate on static rebuild, without emitting draw commands.
+    pub overlay_warmup: Option<Arc<[Arc<Mask>]>>,
 }
 
 impl FrameScene {
@@ -1428,6 +1443,7 @@ impl FrameScene {
             overlay: HighFreqOverlay::default(),
             overlay_occluders: Vec::new(),
             backdrop_time_sec: None,
+            overlay_warmup: None,
         }
     }
 

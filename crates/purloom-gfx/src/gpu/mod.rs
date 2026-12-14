@@ -1004,6 +1004,11 @@ impl GpuRenderer {
 
         if !static_hit {
             self.static_pass.clear();
+            if let Some(masks) = &frame.overlay_warmup {
+                for mask in masks.iter() {
+                    let _ = self.atlas.resolve_mask(self.ctx.queue(), mask);
+                }
+            }
             {
                 let mut enc = SceneEncoder::new(
                     (width, height),

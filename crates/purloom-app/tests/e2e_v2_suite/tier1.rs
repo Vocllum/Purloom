@@ -302,6 +302,46 @@ fn t1_f02_mask_scene_emission_non_empty() {
 }
 
 #[test]
+fn t1_f02_live_cpu_changes_reuse_cold_atlas_even_after_dpi_change() {
+    let mut app = SilentE2eApp::new_without_playback();
+    let wb = app.workbench_mut();
+    wb.set_theme(ThemeId::Tide);
+    let ctx = Arc::new(GpuContext::new(WgpuPowerPreference::HighPerformance).expect("gpu ctx"));
+    let mut gpu = GpuRenderer::new(ctx);
+    for scale in [1.0, 1.5] {
+        wb.vm.cpu_pct = 0.0;
+        let cold = wb.frame(1024, 640, scale, 0.0, &[]);
+        let t0 = gpu
+            .render_headless_no_readback(&cold.frame, cold.theme_epoch, cold.playhead_color)
+            .unwrap();
+        assert!(!t0.static_cache_hit && t0.atlas_uploads > 0);
+        let mut seen = HashSet::new();
+        for pct in [7, 13, 89, 246, 579, 901] {
+            wb.vm.cpu_pct = pct as f32;
+            let hot = wb.frame(1024, 640, scale, 0.0, &[]);
+            let glyphs: Vec<_> = hot
+                .frame
+                .overlay
+                .telemetry
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    GfxCommand::Mask { mask, .. } => Some(mask.id()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(glyphs.len(), format!("{pct}%").len());
+            assert!(seen.insert(glyphs), "CPU readout frozen at {pct}%");
+            let overlay = hot.frame.overlay.to_overlay_scene(hot.playhead_color);
+            let (_, t) = gpu
+                .render_overlay_and_backdrop_headless(&overlay, scale, hot.frame.backdrop_time_sec)
+                .unwrap();
+            assert!(t.static_cache_hit);
+            assert_eq!(t.atlas_uploads, 0, "{pct}% at scale {scale}");
+        }
+    }
+}
+
+#[test]
 fn t1_f02_repeated_tick_preserves_scene_hash() {
     let mut app = SilentE2eApp::new_without_playback();
     let s1 = app.tick();

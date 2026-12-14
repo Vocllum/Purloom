@@ -2100,11 +2100,14 @@ impl V2Workbench {
             }
         }
 
-        let mut scene = Scene::with_scale(phys_w, phys_h, scale, effective_pal.desk);
-        for cmd in cmds {
-            scene.push(cmd);
-        }
+        let scene = Scene::from_commands(phys_w, phys_h, scale, effective_pal.desk, cmds);
         let mut frame = FrameScene::new(scene);
+        if !overlay.telemetry.is_empty() {
+            frame.overlay_warmup = Some(
+                self.text
+                    .overlay_masks("0123456789%.ms…", &type_scale::MONO_10_5),
+            );
+        }
         frame.overlay = overlay;
         frame.overlay_occluders = overlay_occluders;
         frame.backdrop_time_sec = backdrop_time_sec;

@@ -298,11 +298,19 @@ fn style_bits(style: &TypeStyle) -> [u32; 5] {
     ]
 }
 
+struct OverlayGlyphs {
+    alphabet: &'static str,
+    style: [u32; 5],
+    pinned: HashMap<CacheKey, RasterGlyph>,
+    masks: Arc<[Arc<Mask>]>,
+}
+
 /// Shared text service; build once at startup (system font scan takes ~100 ms in release).
 pub struct TextEngine {
     fonts: FontSystem,
     swash: SwashCache,
     raster: LruCache<CacheKey, Option<RasterGlyph>>,
+    overlay_glyphs: Option<OverlayGlyphs>,
     shaped: LruCache<ShapeKey, Arc<ShapedText>>,
     scratch_buffer: Buffer,
     scratch_trunc: String,
@@ -353,6 +361,7 @@ impl TextEngine {
             fonts: FontSystem::new_with_locale_and_db(locale.to_owned(), db),
             swash: SwashCache::new(),
             raster: LruCache::with_capacity(RASTER_CACHE_LIMIT),
+            overlay_glyphs: None,
             shaped: LruCache::with_capacity(SHAPE_CACHE_LIMIT),
             scratch_buffer: Buffer::new_empty(Metrics::new(12.0, 12.0)),
             scratch_trunc: String::with_capacity(64),
@@ -370,7 +379,7 @@ impl TextEngine {
         };
         if scale != self.scale {
             self.scale = scale;
-            self.raster.clear();
+            self.clear_raster_cache();
         }
     }
 
@@ -633,9 +642,48 @@ impl TextEngine {
         shaped
     }
 
+    /// Keeps one small readout alphabet resident at all horizontal subpixel positions.
+    pub fn overlay_masks(&mut self, alphabet: &'static str, style: &TypeStyle) -> Arc<[Arc<Mask>]> {
+        use cosmic_text::SubpixelBin::{One, Three, Two, Zero};
+        let bits = style_bits(style);
+        if let Some(set) = &self.overlay_glyphs {
+            if set.style == bits && set.alphabet == alphabet {
+                return Arc::clone(&set.masks);
+            }
+        }
+        let shaped = self.shape_line(alphabet, style, None);
+        let mut pinned = HashMap::new();
+        let mut masks = Vec::new();
+        for glyph in &shaped.glyphs {
+            let mut key = glyph.glyph.physical((0.0, 0.0), self.scale).cache_key;
+            for x_bin in [Zero, One, Two, Three] {
+                key.x_bin = x_bin;
+                if let Some(raster) = self.raster_glyph(key) {
+                    masks.push(Arc::clone(&raster.mask));
+                    pinned.insert(key, raster);
+                }
+            }
+        }
+        let masks = Arc::from(masks);
+        self.overlay_glyphs = Some(OverlayGlyphs {
+            alphabet,
+            style: bits,
+            pinned,
+            masks: Arc::clone(&masks),
+        });
+        masks
+    }
+
     fn raster_glyph(&mut self, key: CacheKey) -> Option<RasterGlyph> {
         if let Some(hit) = self.raster.get(&key) {
             return hit.clone();
+        }
+        if let Some(hit) = self
+            .overlay_glyphs
+            .as_ref()
+            .and_then(|set| set.pinned.get(&key))
+        {
+            return Some(hit.clone());
         }
         let raster = self
             .swash
@@ -660,6 +708,7 @@ impl TextEngine {
 
     /// Drops rasterised glyphs (e.g. after a DPI change).
     pub fn clear_raster_cache(&mut self) {
+        self.overlay_glyphs = None;
         self.raster.clear();
     }
 }
