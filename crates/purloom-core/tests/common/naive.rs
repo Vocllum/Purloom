@@ -577,6 +577,9 @@ impl Model {
                 }
             }
             Command::Batch(_) => unreachable!("batches are expanded before steps are derived"),
+            Command::SetSavedInsert { .. } => {
+                unreachable!("insert snapshots use the independent project diff in changeset.rs")
+            }
             Command::SetEdgeFades(_)
             | Command::CopyToLauncher { .. }
             | Command::CopyToArranger { .. }
@@ -1283,6 +1286,7 @@ impl Model {
             | Command::SetPanelSurface { .. }
             | Command::SetProjectStudioFlags { .. }
             | Command::SetTrackUiMeta { .. }
+            | Command::SetSavedInsert { .. }
             | Command::SetTrackIo { .. }
             | Command::SetClipColor { .. } => return None,
         }

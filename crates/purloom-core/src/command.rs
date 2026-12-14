@@ -386,6 +386,10 @@ pub enum Command {
     SetProjectStudioFlags {
         flags: ProjectStudioFlags,
     },
+    SetSavedInsert {
+        track: TrackId,
+        insert: Option<crate::SavedInsert>,
+    },
     SetTrackUiMeta {
         track: TrackId,
         meta: Option<TrackUiMeta>,
@@ -694,6 +698,10 @@ pub(crate) enum Edit {
     },
     SetProjectStudioFlags {
         flags: ProjectStudioFlags,
+    },
+    SetSavedInsert {
+        track: TrackId,
+        insert: Option<crate::SavedInsert>,
     },
     SetTrackUiMeta {
         track: TrackId,
@@ -1073,6 +1081,10 @@ impl Edit {
             Self::SetProjectStudioFlags { flags } => Self::SetProjectStudioFlags {
                 flags: project.set_studio_flags(flags.clone())?,
             },
+            Self::SetSavedInsert { track, insert } => Self::SetSavedInsert {
+                track: *track,
+                insert: project.set_saved_insert(*track, insert.clone())?,
+            },
             Self::SetTrackUiMeta { track, meta } => Self::SetTrackUiMeta {
                 track: *track,
                 meta: project.set_track_ui_meta(*track, meta.clone())?,
@@ -1347,6 +1359,15 @@ impl Project {
                     }
                 }
             }
+            Command::SetSavedInsert { track, ref insert }
+                if self.index.contains_key(&track)
+                    && self.saved_insert(track) == insert.as_ref() =>
+            {
+                Ok(Applied {
+                    steps: Vec::new(),
+                    key: None,
+                })
+            }
             Command::RemoveTrack { id } => {
                 let mut pre_steps = self.clear_track_production_steps(id);
                 match self.apply_single(Command::RemoveTrack { id }) {
@@ -1588,6 +1609,14 @@ impl Project {
                 step(
                     Edit::SetProjectStudioFlags { flags },
                     Edit::SetProjectStudioFlags { flags: old },
+                )
+            }
+            Command::SetSavedInsert { track, insert } => {
+                let old = self.set_saved_insert(track, insert.clone())?;
+                owned_step(
+                    track,
+                    Edit::SetSavedInsert { track, insert },
+                    Edit::SetSavedInsert { track, insert: old },
                 )
             }
             Command::SetTrackUiMeta { track, meta } => {
@@ -2137,6 +2166,19 @@ impl Project {
         let mut steps = Vec::new();
         for device in device_ids {
             steps.extend(self.clear_device_production_steps(device));
+        }
+        if let Some(old) = self.saved_inserts.remove(&id) {
+            steps.push(owned_step(
+                id,
+                Edit::SetSavedInsert {
+                    track: id,
+                    insert: None,
+                },
+                Edit::SetSavedInsert {
+                    track: id,
+                    insert: Some(old),
+                },
+            ));
         }
         if let Some(old) = self.production.track_ui.remove(&id) {
             steps.push(owned_step(

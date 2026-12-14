@@ -205,7 +205,7 @@ fn min_reader_is_required_for_a_newer_file_and_may_not_be_zero() {
 
 #[test]
 fn a_file_needing_a_newer_reader_is_refused_before_its_structure_is_looked_at() {
-    let too_new = purloom_core::STUDIO_STATE_READER_VERSION + 1;
+    let too_new = purloom_core::SAVED_INSERT_READER_VERSION + 1;
     for (version, min_reader) in [
         (too_new + 1, too_new),
         (too_new, too_new),
@@ -285,7 +285,9 @@ fn newer_file_text() -> String {
 
 #[test]
 fn save_atomic_refuses_to_replace_a_file_from_a_newer_version() {
-    for (version, min_reader, required) in [(2, 1, 2), (2, 2, 2), (11, 11, 11), (3, 5, 5)] {
+    for (version, min_reader, required) in
+        [(2, 1, 2), (2, 2, 2), (11, 11, 11), (12, 12, 12), (3, 5, 5)]
+    {
         let directory = TestDirectory::new();
         let path = directory.path().join("project.purloom");
         let mut value = with_unknown_fields(future(version, min_reader));

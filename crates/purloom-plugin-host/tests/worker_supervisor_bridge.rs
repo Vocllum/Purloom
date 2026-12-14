@@ -24,6 +24,128 @@ fn bridge(
 }
 
 #[test]
+fn state_reader_restores_live_automation_to_an_independent_worker_without_cross_talk() {
+    use purloom_plugin_host::{PluginError, WorkerGeneration, WorkerStateReader};
+
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    fn ready(reader: &WorkerStateReader, expected: f32) -> Vec<u8> {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match reader.snapshot(TIMEOUT) {
+                Ok(bytes) => {
+                    assert_eq!(bytes, expected.to_le_bytes());
+                    return bytes;
+                }
+                Err(PluginError::StateSaveFailed(_)) if Instant::now() < deadline => {
+                    std::thread::yield_now()
+                }
+                Err(err) => panic!("worker failed to provide a current state: {err}"),
+            }
+        }
+    }
+    fn render(
+        instance: &mut dyn PluginInstance,
+        reader: &WorkerStateReader,
+        gain: f32,
+        next: f32,
+    ) -> Vec<u8> {
+        let end_marker = Event {
+            sample_offset: 63,
+            flags: 0,
+            kind: EventKind::ParamValue {
+                param_id: 0,
+                cookie: 0,
+                note_id: -1,
+                port_index: 0,
+                channel: 0,
+                key: 0,
+                value: next.into(),
+            },
+        };
+        let mut left = [0.0; 64];
+        let mut right = [0.0; 64];
+        assert_eq!(instance.latency_frames(), 64);
+        instance
+            .process(
+                &[&[0.5; 64], &[-0.25; 64]],
+                &mut [&mut left, &mut right],
+                &[end_marker],
+                &[],
+            )
+            .unwrap();
+        let bytes = ready(reader, next);
+        instance
+            .process(&[], &mut [&mut left, &mut right], &[], &[])
+            .unwrap();
+        for index in 0..64 {
+            let expected = if index == 63 { next } else { gain };
+            assert_eq!(
+                [left[index], right[index]],
+                [0.5 * expected, -0.25 * expected],
+                "frame {index}"
+            );
+        }
+        assert_eq!(ready(reader, next), bytes);
+        bytes
+    }
+
+    fn assert_reader<T: Clone + Send + Sync>() {}
+    assert_reader::<WorkerStateReader>();
+    let desc = make_mock_descriptor(1, "bridge.state", PluginFormat::Clap, 0);
+    let mut backend = WorkerSupervisorBackend::new(config())
+        .with_spec_override(&desc.stable_id, WorkerPluginSpec::Gain(0.875));
+    assert!(backend.take_state_reader().is_none());
+    let mut source = backend.instantiate(&desc, 48_000, 64).unwrap();
+    let a = backend.take_state_reader().unwrap();
+    assert!(backend.take_state_reader().is_none());
+    let mut destination = backend.instantiate(&desc, 48_000, 64).unwrap();
+    let b = backend.take_state_reader().unwrap();
+    assert_eq!(a.generation(), WorkerGeneration::INITIAL);
+    assert_eq!(a.generation(), b.generation());
+    drop(backend);
+    source.load_opaque_state(&0.375_f32.to_le_bytes()).unwrap();
+    assert_eq!(a.snapshot(TIMEOUT).unwrap(), 0.375_f32.to_le_bytes());
+    let bytes = render(source.as_mut(), &a.clone(), 0.375, 0.625);
+    assert_eq!(b.snapshot(TIMEOUT).unwrap(), 0.875_f32.to_le_bytes());
+    destination.load_opaque_state(&bytes).unwrap();
+    assert_eq!(b.snapshot(TIMEOUT).unwrap(), bytes);
+    let updated = render(destination.as_mut(), &b, 0.625, 0.25);
+    assert_eq!(a.snapshot(TIMEOUT).unwrap(), bytes);
+    drop(source);
+    assert!(a.snapshot(TIMEOUT).is_err());
+    assert_eq!(b.snapshot(TIMEOUT).unwrap(), updated);
+}
+
+#[test]
+fn state_reader_expires_on_bridge_respawn_and_failed_instantiate_clears_the_pending_handoff() {
+    use purloom_plugin_host::{WorkerBridgeInstance, WorkerGeneration};
+
+    let desc = make_mock_descriptor(2, "bridge.retry", PluginFormat::Clap, 0);
+    let mut backend = WorkerSupervisorBackend::new(config())
+        .with_spec_override(&desc.stable_id, WorkerPluginSpec::Gain(0.75));
+    let live = backend.instantiate(&desc, 48_000, 64).unwrap();
+    assert!(backend.instantiate(&desc, 48_000, 0).is_err());
+    assert!(backend.take_state_reader().is_none());
+    let generation = WorkerGeneration(42);
+    let mut bridge =
+        WorkerBridgeInstance::from_instance(live, generation, 64, BypassOnFaultPolicy::Silence)
+            .unwrap();
+    let old = bridge.state_reader();
+    let timeout = Duration::from_secs(3);
+    assert_eq!(old.generation(), generation);
+    assert_eq!(old.snapshot(timeout).unwrap(), 0.75_f32.to_le_bytes());
+    assert_eq!(bridge.respawn().unwrap(), generation.next());
+    bridge.load_opaque_state(&0.125_f32.to_le_bytes()).unwrap();
+    let current = bridge.state_reader();
+    assert_eq!(current.generation(), generation.next());
+    assert_eq!(old.generation(), generation);
+    assert!(
+        matches!(old.snapshot(timeout), Err(purloom_plugin_host::PluginError::StaleGeneration {expected,got}) if expected == generation.next() && got == generation)
+    );
+    assert_eq!(current.snapshot(timeout).unwrap(), 0.125_f32.to_le_bytes());
+}
+
+#[test]
 fn worker_delay_and_bridge_latency_align_wet_and_compensated_dry_impulses() {
     let mut instance = bridge(
         WorkerPluginSpec::DelayLatency(64),

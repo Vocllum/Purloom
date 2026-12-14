@@ -54,6 +54,12 @@ pub enum NoteExprEnvelopeKind {
     Timbre,
 }
 
+pub(super) struct PreparedExternal {
+    pub(super) slot: HostedPluginSlot,
+    pub(super) reader: Option<purloom_plugin_host::WorkerStateReader>,
+    outcomes: Vec<(u64, RestoreDisposition)>,
+}
+
 impl Studio {
     pub fn clip_mix_props(&self, clip: ClipId) -> ClipMixProps {
         if !self.is_open() {
@@ -145,10 +151,12 @@ impl Studio {
     }
 
     pub fn configure_plugin_worker(&mut self, config: SupervisorConfig) {
+        self.plugin_topology_epoch = self.plugin_topology_epoch.saturating_add(1);
         self.plugin_backend = WorkerSupervisorBackend::new(config);
     }
 
     pub fn set_plugin_worker_spec(&mut self, stable_id: impl Into<String>, spec: WorkerPluginSpec) {
+        self.plugin_topology_epoch = self.plugin_topology_epoch.saturating_add(1);
         self.plugin_backend.set_spec_override(stable_id, spec);
     }
 
@@ -169,6 +177,25 @@ impl Studio {
     }
 
     fn check_plugin_target(&self, track: TrackId, slot_id: u64) -> Result<(), PluginError> {
+        if self.project.saved_insert(track).is_some()
+            || self
+                .project
+                .saved_inserts()
+                .values()
+                .any(|s| s.slot_id == slot_id)
+        {
+            return Err(PluginError::LoadFailed(
+                "此轨或槽位有已保存的插件，请先连接或移除原状态。".to_owned(),
+            ));
+        }
+        self.check_available_slot(track, slot_id)
+    }
+
+    pub(super) fn check_available_slot(
+        &self,
+        track: TrackId,
+        slot_id: u64,
+    ) -> Result<(), PluginError> {
         if self.project.track(track).is_none() {
             return Err(PluginError::LoadFailed(format!("轨道 {} 不存在", track.0)));
         }
@@ -198,13 +225,14 @@ impl Studio {
         if slot.bus_id() != track.0 {
             return Err(PluginError::LoadFailed("插件槽与目标轨道不匹配".to_owned()));
         }
-        self.bind_external_plugin(slot, None)
+        self.bind_external_plugin(slot, None, None)
     }
 
-    fn bind_external_plugin(
+    pub(super) fn bind_external_plugin(
         &mut self,
         slot: HostedPluginSlot,
         insert: Option<crate::export::ExportInsert>,
+        reader: Option<purloom_plugin_host::WorkerStateReader>,
     ) -> Result<WorkerFence, PluginError> {
         let slot_id = slot.slot_id();
         let track_id = TrackId(slot.bus_id());
@@ -225,6 +253,7 @@ impl Studio {
                 track_id,
                 descriptor,
                 monitor,
+                reader,
                 offline_slot,
                 insert,
             },
@@ -284,6 +313,22 @@ impl Studio {
                 actual: format!("unknown slot_id {slot_id}"),
             });
         };
+        if self.project.saved_inserts().iter().any(|(&track, saved)| {
+            (saved.slot_id == slot_id || track == record.track_id)
+                && (track != record.track_id
+                    || !record.insert.as_ref().is_some_and(|insert| {
+                        crate::export::matches_saved_insert(
+                            saved,
+                            slot_id,
+                            &record.descriptor,
+                            insert,
+                        )
+                    }))
+        }) {
+            return Err(PluginError::LoadFailed(
+                "插件状态存在冲突，请先核对工程中的记录。".to_owned(),
+            ));
+        }
         self.load_external_plugin(
             slot_id,
             record.track_id,
@@ -299,11 +344,19 @@ impl Studio {
         descriptor: PluginDescriptor,
         generation: WorkerGeneration,
     ) -> Result<(WorkerFence, Vec<(u64, RestoreDisposition)>), PluginError> {
-        // Only an explicit insert or recovery accepts a new preset or worker override.
+        let state = if self.project.saved_insert(track).is_some() {
+            Some(
+                self.verified_project_preset(track, slot_id, &descriptor)
+                    .map_err(PluginError::StateLoadFailed)?,
+            )
+        } else {
+            self.plugin_states.get(&slot_id).cloned()
+        };
         let insert = crate::export::ExportInsert {
             config: self.plugin_backend.config().clone(),
             spec: self.plugin_backend.resolve_spec(&descriptor)?,
-            state: self.plugin_states.get(&slot_id).cloned(),
+            verified_binary_hash: self.plugin_backend.verified_binary_hash(&descriptor),
+            state,
         };
         self.activate_external_plugin(slot_id, track, descriptor, generation, insert)
     }
@@ -320,6 +373,28 @@ impl Studio {
             .audio()
             .and_then(|status| status.rate)
             .unwrap_or(48_000);
+        let prepared = Self::prepare_external_plugin(
+            slot_id,
+            track,
+            descriptor,
+            generation,
+            &insert,
+            self.revision,
+            rate,
+        )?;
+        let fence = self.bind_external_plugin(prepared.slot, Some(insert), prepared.reader)?;
+        Ok((fence, prepared.outcomes))
+    }
+
+    pub(super) fn prepare_external_plugin(
+        slot_id: u64,
+        track: TrackId,
+        descriptor: PluginDescriptor,
+        generation: WorkerGeneration,
+        insert: &crate::export::ExportInsert,
+        revision: u64,
+        rate: u32,
+    ) -> Result<PreparedExternal, PluginError> {
         let saved = insert.state.as_ref();
         if let Some(state) = saved {
             if state.plugin_id != descriptor.stable_id || state.format != descriptor.format {
@@ -329,12 +404,21 @@ impl Studio {
             }
             state.verified_bytes()?;
         }
+        if let Some(pin) = insert.verified_binary_hash {
+            let digest = crate::export::local_insert_hash(&descriptor, &insert.spec)
+                .map_err(PluginError::LoadFailed)?;
+            if digest != pin {
+                return Err(PluginError::LoadFailed(
+                    "本机插件文件已改变，请重新扫描。".to_owned(),
+                ));
+            }
+        }
         let mut backend = WorkerSupervisorBackend::new(insert.config.clone())
             .with_spec_override(descriptor.stable_id.clone(), insert.spec.clone());
         let mut slot = HostedPluginSlot::instantiate(
             slot_id,
             track.0,
-            self.revision.max(1),
+            revision.max(1),
             &mut backend,
             descriptor,
             rate,
@@ -353,8 +437,11 @@ impl Studio {
         } else {
             Vec::new()
         };
-        let fence = self.bind_external_plugin(slot, Some(insert))?;
-        Ok((fence, outcomes))
+        Ok(PreparedExternal {
+            slot,
+            reader: backend.take_state_reader(),
+            outcomes,
+        })
     }
 
     pub(super) fn restore_output_plugins(&mut self) {
@@ -362,7 +449,7 @@ impl Studio {
         // slot without a live instance or a recipe cannot safely be reconstructed.
         for (id, record) in std::mem::take(&mut self.plugin_records) {
             let restored = match (record.offline_slot, record.insert) {
-                (Some(slot), insert) => self.bind_external_plugin(*slot, insert),
+                (Some(slot), insert) => self.bind_external_plugin(*slot, insert, record.reader),
                 (None, Some(insert)) => self
                     .activate_external_plugin(
                         id,
@@ -440,6 +527,14 @@ impl Studio {
         &self,
         only_track: Option<TrackId>,
     ) -> Result<(), String> {
+        if let Some((&track, saved)) = self.project.saved_inserts().iter().find(|(track, _)| {
+            only_track.is_none_or(|id| id == **track) && !self.saved_insert_connected(**track)
+        }) {
+            return Err(format!(
+                "轨道 {} 的插件「{}」尚未连接，请在插件设置中连接或移除保存的状态。",
+                track.0, saved.name
+            ));
+        }
         if let Some((track, slot)) = self
             .disconnected_plugin_slots()
             .find(|(track, _)| only_track.is_none_or(|id| id == *track))

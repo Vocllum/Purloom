@@ -155,6 +155,7 @@ impl Studio {
                 insert,
             });
         }
+        mix.require_saved_inserts(&self.project, only_track)?;
         Ok(mix)
     }
 

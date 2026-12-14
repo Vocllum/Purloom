@@ -7,6 +7,7 @@ mod actions_project;
 mod actions_settings;
 mod actions_transport;
 mod controller;
+mod plugin_scan;
 mod winit_host;
 
 use std::collections::BTreeMap;
@@ -205,6 +206,7 @@ pub struct V2Controller {
     pub(crate) workbench: V2Workbench,
     pub(crate) sync: V2SyncState,
     pub(crate) settings_runtime: actions_settings::V2SettingsRuntime,
+    plugin_scan: Option<plugin_scan::PluginScanJob>,
     pub(crate) dialogs: Box<dyn V2FileDialogs>,
     pub(crate) owned_starter_dir: Option<PathBuf>,
     pub(crate) active_gesture: Option<ActiveGesture>,

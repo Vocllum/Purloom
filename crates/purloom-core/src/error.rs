@@ -79,6 +79,7 @@ pub enum InvariantViolation {
     SurfaceOverlap,
     StudioState,
     TrackIo,
+    SavedInsert,
 }
 
 #[derive(Debug)]

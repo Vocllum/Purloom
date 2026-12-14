@@ -73,6 +73,13 @@ pub const ID_SETTINGS_REDUCE_TRANSPARENCY: WidgetId =
     WidgetId::named("settings.theme.reduce_transparency");
 
 // Extensions / CLAP tab
+const ID_SETTINGS_INSERT_CARD: WidgetId = WidgetId::named("settings.insert.card");
+pub const ID_SETTINGS_INSERT_SNAPSHOT: WidgetId = WidgetId::named("settings.insert.snapshot");
+pub const ID_SETTINGS_INSERT_RESTORE: WidgetId = WidgetId::named("settings.insert.restore");
+pub const ID_SETTINGS_INSERT_FORGET: WidgetId = WidgetId::named("settings.insert.forget");
+pub const ID_SETTINGS_INSERT_RELEASE: WidgetId = WidgetId::named("settings.insert.release");
+pub const ID_SETTINGS_INSERT_CANCEL: WidgetId = WidgetId::named("settings.insert.cancel");
+pub const ID_SETTINGS_INSERT_CONFIRM: WidgetId = WidgetId::named("settings.insert.confirm");
 pub const ID_SETTINGS_CLAP_DEFAULT_PATHS: WidgetId = WidgetId::named("settings.clap.default_paths");
 pub const ID_SETTINGS_CLAP_REMOVE_PATH_BASE: WidgetId =
     WidgetId::named("settings.clap.remove_path");
@@ -182,10 +189,21 @@ pub struct SettingsModalState {
     pub shortcut_scope: usize,
     pub capturing_action_id: Option<String>,
     pub scroll_y: f32,
+    pending_release: Option<SelectedInsertVm>,
 }
 
 impl SettingsModalState {
+    pub(super) fn retain_insert_release(&mut self, selected: Option<&SelectedInsertVm>) {
+        if !self.open
+            || self.tab != SettingsTab::Extensions
+            || self.pending_release.as_ref() != selected
+        {
+            self.pending_release = None;
+        }
+    }
+
     pub fn open_tab(&mut self, tab: SettingsTab) {
+        self.pending_release = None;
         self.open = true;
         self.tab = tab;
         self.capturing_action_id = None;
@@ -193,6 +211,7 @@ impl SettingsModalState {
     }
 
     pub fn close(&mut self) {
+        self.pending_release = None;
         self.open = false;
         self.capturing_action_id = None;
     }
@@ -264,6 +283,70 @@ pub struct ClapCrashBannerVm {
     pub details_open: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InsertConflictVm {
+    pub live_track: u64,
+    pub live_slot: u64,
+    pub epoch: u64,
+    pub revision: u64,
+    pub live_name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectedInsertVm {
+    pub track: u64,
+    pub slot_id: u64,
+    pub track_name: String,
+    pub plugin_name: String,
+    pub saved: bool,
+    pub connected: bool,
+    pub can_snapshot: bool,
+    pub busy: bool,
+    pub conflict: Option<InsertConflictVm>,
+}
+
+impl SelectedInsertVm {
+    fn disabled(&self) -> bool {
+        self.busy
+            || self.track == 0
+            || self.conflict.as_ref().is_some_and(|c| {
+                !self.saved || self.connected || self.can_snapshot || c.live_track == 0
+            })
+    }
+
+    fn controls(&self, confirming: bool) -> [Option<WidgetId>; 2] {
+        if let Some(c) = &self.conflict {
+            let ids = if confirming {
+                [
+                    Some(ID_SETTINGS_INSERT_CANCEL),
+                    Some(ID_SETTINGS_INSERT_CONFIRM),
+                ]
+            } else {
+                [Some(ID_SETTINGS_INSERT_RELEASE), None]
+            };
+            return ids.map(|id| {
+                id.map(|key| {
+                    key.child(self.track)
+                        .child(self.slot_id)
+                        .child(c.live_track)
+                        .child(c.live_slot)
+                        .child(c.epoch)
+                        .child(c.revision)
+                })
+            });
+        }
+        let primary = if self.connected && self.can_snapshot {
+            Some(ID_SETTINGS_INSERT_SNAPSHOT)
+        } else if !self.connected && self.saved {
+            Some(ID_SETTINGS_INSERT_RESTORE)
+        } else {
+            None
+        };
+        [primary, self.saved.then_some(ID_SETTINGS_INSERT_FORGET)]
+            .map(|id| id.map(|id| id.child(self.track).child(self.slot_id)))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsDialogVm {
     // General
@@ -301,6 +384,7 @@ pub struct SettingsDialogVm {
     pub include_default_clap_paths: bool,
     pub clap_scan_summary: Option<String>,
     pub clap_plugins: Vec<ClapPluginEntryVm>,
+    pub selected_insert: Option<SelectedInsertVm>,
 }
 
 impl Default for SettingsDialogVm {
@@ -336,6 +420,7 @@ impl Default for SettingsDialogVm {
             include_default_clap_paths: true,
             clap_scan_summary: None,
             clap_plugins: Vec::new(),
+            selected_insert: None,
         }
     }
 }
@@ -376,6 +461,10 @@ pub enum SettingsUiAction {
     ToggleDefaultClapPaths,
     RemoveClapSearchPath(usize),
     RescanClapPlugins,
+    SnapshotExternalInsert { track: u64, slot_id: u64 },
+    RestoreSavedInsert { track: u64, slot_id: u64 },
+    ForgetSavedInsert { track: u64, slot_id: u64 },
+    ReleaseInsertConflict(u64, u64, InsertConflictVm),
     ReloadClapWorker(u64),
     UnquarantineClapPlugin(String),
     RecoverLastSession,
@@ -391,6 +480,59 @@ pub struct SettingsNavGroupLayout {
     pub heading: &'static str,
     pub heading_rect: Rect,
     pub items: Vec<(usize, SettingsTab, Rect)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SelectedInsertLayout {
+    rect: Rect,
+    info_width: f32,
+    buttons: [Option<(WidgetId, Rect)>; 2],
+    disabled: bool,
+    confirming: bool,
+}
+
+impl SelectedInsertLayout {
+    pub(super) fn has_button(&self, id: WidgetId) -> bool {
+        self.buttons.iter().flatten().any(|(key, _)| *key == id)
+    }
+
+    fn new(body: Rect, selected: &SelectedInsertVm, confirming: bool) -> Self {
+        let ids = selected.controls(confirming);
+        let conflict = selected.conflict.is_some();
+        let count = if conflict {
+            2.0
+        } else {
+            ids.iter().flatten().count() as f32
+        };
+        let width = 110.0_f32.min((body.width - 32.0) * 0.5);
+        let occupied = count * (width + 8.0);
+        let stacked = body.width - occupied < 276.0 && count > 0.0;
+        let rect = Rect::new(
+            body.x,
+            body.y,
+            body.width,
+            (if stacked { 86.0 } else { 56.0 }) + if conflict { 20.0 } else { 0.0 },
+        );
+        let info_width = rect.width - 24.0 - if stacked { 0.0 } else { occupied };
+        let mut x = rect.right() - 4.0 - occupied;
+        let y = if stacked {
+            rect.bottom() - 36.0
+        } else {
+            rect.center().y - 13.0
+        };
+        let buttons = ids.map(|id| {
+            let result = (id?, Rect::new(x, y, width, 26.0));
+            x += width + 8.0;
+            Some(result)
+        });
+        Self {
+            rect,
+            info_width,
+            buttons,
+            disabled: selected.disabled(),
+            confirming,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -443,6 +585,7 @@ pub struct SettingsModalLayout {
     pub clap_remove_paths: Vec<(usize, Rect)>,
     pub clap_rescan_btn: Option<Rect>,
     pub clap_rows: Vec<ClapRowLayout>,
+    pub selected_insert: Option<SelectedInsertLayout>,
 }
 
 #[derive(Clone, Debug)]
@@ -647,6 +790,7 @@ pub fn layout_settings_modal(
         clap_remove_paths: Vec::new(),
         clap_rescan_btn: None,
         clap_rows: Vec::new(),
+        selected_insert: None,
     };
 
     match state.tab {
@@ -1147,6 +1291,15 @@ pub fn layout_settings_modal(
         }
         SettingsTab::Extensions => {
             let mut y = body.y;
+            if let Some(selected) = &vm.selected_insert {
+                let row = SelectedInsertLayout::new(
+                    body,
+                    selected,
+                    state.pending_release.as_ref() == Some(selected),
+                );
+                y = row.rect.bottom() + 10.0;
+                out.selected_insert = Some(row);
+            }
             let hero_h = 66.0;
             out.clap_default_paths_toggle = Some(Rect::new(body.x + 12.0, y + 36.0, 220.0, 22.0));
             out.clap_rescan_btn = Some(Rect::new(body.right() - 166.0, y + 20.0, 154.0, 26.0));
@@ -1343,6 +1496,16 @@ pub fn register_settings_modal_hits(layout: &SettingsModalLayout, hits: &mut Hit
         add_btn(ID_SETTINGS_REDUCE_TRANSPARENCY, r, hits);
     }
 
+    if let Some(row) = &layout.selected_insert {
+        hits.add(
+            HitRegion::new(ID_SETTINGS_INSERT_CARD, row.rect, Sense::CLICK).layer(ZLayer::Modal),
+        );
+        if !row.disabled {
+            for &(id, rect) in row.buttons.iter().flatten() {
+                add_btn(id, rect, hits);
+            }
+        }
+    }
     if let Some(r) = layout.clap_default_paths_toggle {
         add_btn(ID_SETTINGS_CLAP_DEFAULT_PATHS, r, hits);
     }
@@ -1375,6 +1538,7 @@ pub fn handle_settings_modal_click(
     layout: &SettingsModalLayout,
     vm: &SettingsDialogVm,
 ) -> Option<SettingsUiAction> {
+    let pending = state.pending_release.take();
     if id == ID_SETTINGS_CLOSE || id == ID_SETTINGS_DONE || id == ID_SETTINGS_BG {
         state.close();
         return Some(SettingsUiAction::CloseModal);
@@ -1513,6 +1677,42 @@ pub fn handle_settings_modal_click(
     }
     if id == ID_SETTINGS_REDUCE_TRANSPARENCY {
         return Some(SettingsUiAction::ToggleReduceTransparency);
+    }
+    if let (Some(row), Some(current)) = (&layout.selected_insert, &vm.selected_insert) {
+        if state.open
+            && state.tab == SettingsTab::Extensions
+            && !row.disabled
+            && !current.disabled()
+            && row.has_button(id)
+        {
+            let confirming = pending.as_ref() == Some(current);
+            let [primary, secondary] = current.controls(confirming);
+            let track = current.track;
+            let slot_id = current.slot_id;
+            if let Some(conflict) = &current.conflict {
+                if confirming && row.confirming && secondary == Some(id) {
+                    return Some(SettingsUiAction::ReleaseInsertConflict(
+                        track,
+                        slot_id,
+                        conflict.clone(),
+                    ));
+                }
+                if !confirming && !row.confirming && primary == Some(id) {
+                    state.pending_release = Some(current.clone());
+                }
+                return None;
+            }
+            if primary == Some(id) {
+                return Some(if current.connected {
+                    SettingsUiAction::SnapshotExternalInsert { track, slot_id }
+                } else {
+                    SettingsUiAction::RestoreSavedInsert { track, slot_id }
+                });
+            }
+            if secondary == Some(id) {
+                return Some(SettingsUiAction::ForgetSavedInsert { track, slot_id });
+            }
+        }
     }
     if id == ID_SETTINGS_CLAP_DEFAULT_PATHS {
         return Some(SettingsUiAction::ToggleDefaultClapPaths);
@@ -3731,6 +3931,107 @@ fn paint_theme_tab(
     }
 }
 
+fn paint_selected_insert(
+    ctx: &mut PaintCtx<'_>,
+    layout: &SelectedInsertLayout,
+    selected: &SelectedInsertVm,
+    input: &InputState,
+) {
+    let pal = ctx.palette;
+    let r = layout.rect;
+    draw_settings_card(ctx, r, false);
+    let track_width = (layout.info_width * 0.5).min(180.0);
+    ctx.text.draw_label(
+        &format!("选中轨 · {}", selected.track_name),
+        &type_scale::LABEL_12.with_weight(600),
+        Rect::new(r.x + 12.0, r.y + 7.0, track_width, 18.0),
+        TextAlign::Start,
+        pal.ink,
+        ctx.cmds,
+    );
+    ctx.text.draw_label(
+        &selected.plugin_name,
+        &type_scale::LABEL_12,
+        Rect::new(
+            r.x + 20.0 + track_width,
+            r.y + 7.0,
+            layout.info_width - track_width - 8.0,
+            18.0,
+        ),
+        TextAlign::Start,
+        pal.ink,
+        ctx.cmds,
+    );
+    let status = if let Some(conflict) = &selected.conflict {
+        ctx.text.draw_label(
+            &format!("临时插件 · {}", conflict.live_name),
+            &type_scale::LABEL_12.with_weight(600),
+            Rect::new(r.x + 12.0, r.y + 46.0, layout.info_width, 18.0),
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
+        );
+        "音色冲突 · 断开会丢失临时设置"
+    } else if selected.busy {
+        "正在处理插件状态…"
+    } else if selected.saved && !selected.connected {
+        "未连接 · 请先扫描本机插件 · 移除可撤销"
+    } else if selected.saved {
+        "已连接 · 移除记录可撤销，不卸载插件"
+    } else if selected.connected && selected.can_snapshot {
+        "仅本次可用 · 保存插件状态后请保存工程"
+    } else {
+        "当前插件无法保存状态"
+    };
+    ctx.text.draw_label(
+        status,
+        &type_scale::CAPTION_10,
+        Rect::new(r.x + 12.0, r.y + 27.0, layout.info_width, 16.0),
+        TextAlign::Start,
+        if selected.conflict.is_some() {
+            pal.record
+        } else {
+            pal.muted
+        },
+        ctx.cmds,
+    );
+    let labels = if selected.conflict.is_some() {
+        if layout.confirming {
+            [
+                ("取消", PillVariant::Neutral),
+                ("确认断开", PillVariant::Tinted(pal.record)),
+            ]
+        } else {
+            [
+                ("断开临时插件", PillVariant::Neutral),
+                ("", PillVariant::Neutral),
+            ]
+        }
+    } else {
+        let primary = if selected.connected {
+            "保存插件状态"
+        } else {
+            "重新连接"
+        };
+        [
+            (primary, PillVariant::Primary),
+            ("移除保存记录", PillVariant::Neutral),
+        ]
+    };
+    for (button, (label, variant)) in layout.buttons.iter().zip(labels) {
+        if let Some((id, rect)) = *button {
+            draw_pill_button(
+                ctx,
+                rect,
+                Some(label),
+                None,
+                variant,
+                WidgetState::from_input(id, input).disabled(layout.disabled),
+            );
+        }
+    }
+}
+
 fn paint_extensions_tab(
     ctx: &mut PaintCtx<'_>,
     layout: &SettingsModalLayout,
@@ -3739,6 +4040,10 @@ fn paint_extensions_tab(
 ) {
     let pal = ctx.palette;
     let mut y = layout.body.y;
+    if let (Some(row), Some(selected)) = (&layout.selected_insert, &vm.selected_insert) {
+        paint_selected_insert(ctx, row, selected, input);
+        y = row.rect.bottom() + 10.0;
+    }
     let hero_r = Rect::new(layout.body.x, y, layout.body.width, 66.0);
     draw_settings_card(ctx, hero_r, false);
     let summary_text = vm
@@ -4417,6 +4722,354 @@ mod tests {
             ],
             ..SettingsDialogVm::default()
         }
+    }
+
+    fn selected_insert(connected: bool) -> SelectedInsertVm {
+        SelectedInsertVm {
+            track: 17,
+            slot_id: 901,
+            track_name: "主唱".repeat(40),
+            plugin_name: "Chorus".repeat(32),
+            saved: true,
+            connected,
+            can_snapshot: connected,
+            busy: false,
+            conflict: None,
+        }
+    }
+
+    #[test]
+    fn selected_insert_buttons_send_the_exact_track_and_slot_from_the_plugin_page() {
+        use crate::shell::V2Workbench;
+        use crate::snapshot::{test_fixture_vm, V2Action};
+        use purloom_ui_core::{InputEvent, Modifiers, PointerButton};
+
+        for (width, height, connected, control, expected) in [
+            (
+                760,
+                480,
+                true,
+                ID_SETTINGS_INSERT_SNAPSHOT,
+                V2Action::SnapshotExternalInsert {
+                    track: 17,
+                    slot_id: 901,
+                },
+            ),
+            (
+                960,
+                600,
+                false,
+                ID_SETTINGS_INSERT_RESTORE,
+                V2Action::RestoreSavedInsert {
+                    track: 17,
+                    slot_id: 901,
+                },
+            ),
+            (
+                1440,
+                900,
+                true,
+                ID_SETTINGS_INSERT_FORGET,
+                V2Action::ForgetSavedInsert {
+                    track: 17,
+                    slot_id: 901,
+                },
+            ),
+        ] {
+            let mut wb = V2Workbench::bundled_for_tests(test_fixture_vm());
+            let mut settings = sample_vm();
+            settings.selected_insert = Some(selected_insert(connected));
+            settings
+                .clap_plugins
+                .resize(100, settings.clap_plugins[0].clone());
+            wb.vm.settings = settings;
+            wb.open_preferences_tab(SettingsTab::Extensions);
+            let _ = wb.frame(width, height, 1., 1. / 60., &[]);
+            let hits = wb.hit_stack();
+            let id = control.child(17).child(901);
+            let button = hits.get(id).unwrap().rect;
+            let primary = if connected {
+                ID_SETTINGS_INSERT_SNAPSHOT
+            } else {
+                ID_SETTINGS_INSERT_RESTORE
+            };
+            let primary = hits.get(primary.child(17).child(901)).unwrap().rect;
+            let forget = hits
+                .get(ID_SETTINGS_INSERT_FORGET.child(17).child(901))
+                .unwrap()
+                .rect;
+            assert!(primary.intersect(forget).is_empty());
+            let scan = hits.get(ID_SETTINGS_CLAP_RESCAN).unwrap().rect;
+            for rect in [primary, forget] {
+                assert!(rect.x >= 0. && rect.right() <= width as f32 && rect.bottom() < scan.y);
+            }
+            let pos = button.center();
+            assert_eq!(hits.hit(pos, Sense::CLICK).unwrap().id, id);
+            let out = wb.frame(
+                width,
+                height,
+                1.,
+                1. / 60.,
+                &[
+                    InputEvent::PointerDown {
+                        pos,
+                        button: PointerButton::Primary,
+                        mods: Modifiers::default(),
+                        time: 0.1,
+                    },
+                    InputEvent::PointerUp {
+                        pos,
+                        button: PointerButton::Primary,
+                        time: 0.12,
+                    },
+                ],
+            );
+            assert_eq!(out.actions, [expected]);
+        }
+    }
+
+    fn conflicting_insert() -> SelectedInsertVm {
+        SelectedInsertVm {
+            conflict: Some(InsertConflictVm {
+                live_track: 23,
+                live_slot: 901,
+                epoch: 4,
+                revision: 55,
+                live_name: "鼓组 · 临时合成器".to_owned(),
+            }),
+            ..selected_insert(false)
+        }
+    }
+
+    #[test]
+    fn selected_insert_conflict_requires_two_distinct_primary_clicks_on_the_same_target() {
+        use crate::shell::V2Workbench;
+        use crate::snapshot::{test_fixture_vm, V2Action};
+        use purloom_ui_core::{InputEvent, PointerButton};
+
+        for (width, height) in [(760, 480), (1440, 900)] {
+            let mut wb = V2Workbench::bundled_for_tests(test_fixture_vm());
+            wb.vm.settings.selected_insert = Some(conflicting_insert());
+            wb.open_preferences_tab(SettingsTab::Extensions);
+            let draw = |wb: &mut V2Workbench| {
+                let _ = wb.frame(width, height, 1., 1. / 60., &[]);
+            };
+            let click = |wb: &mut V2Workbench, pos, button, time: f64| {
+                wb.frame(
+                    width,
+                    height,
+                    1.,
+                    1. / 60.,
+                    &[
+                        InputEvent::PointerDown {
+                            pos,
+                            button,
+                            mods: Modifiers::default(),
+                            time,
+                        },
+                        InputEvent::PointerUp {
+                            pos,
+                            button,
+                            time: time + 0.01,
+                        },
+                    ],
+                )
+                .actions
+            };
+            let key = |id: WidgetId| {
+                id.child(17)
+                    .child(901)
+                    .child(23)
+                    .child(901)
+                    .child(4)
+                    .child(55)
+            };
+            draw(&mut wb);
+            let start = wb
+                .hit_stack()
+                .get(key(ID_SETTINGS_INSERT_RELEASE))
+                .unwrap()
+                .rect;
+            for id in [
+                ID_SETTINGS_INSERT_SNAPSHOT,
+                ID_SETTINGS_INSERT_RESTORE,
+                ID_SETTINGS_INSERT_FORGET,
+            ] {
+                assert!(wb.hit_stack().get(id.child(17).child(901)).is_none());
+            }
+            let primary = PointerButton::Primary;
+            assert!(click(&mut wb, start.center(), primary, 0.10).is_empty());
+            draw(&mut wb);
+            let confirm = wb
+                .hit_stack()
+                .get(key(ID_SETTINGS_INSERT_CONFIRM))
+                .unwrap()
+                .rect;
+            assert!(start.intersect(confirm).is_empty());
+            assert_eq!(
+                wb.hit_stack()
+                    .get(key(ID_SETTINGS_INSERT_CANCEL))
+                    .unwrap()
+                    .rect,
+                start
+            );
+            assert!(click(&mut wb, start.center(), primary, 0.17).is_empty());
+            draw(&mut wb);
+            assert!(wb
+                .hit_stack()
+                .get(key(ID_SETTINGS_INSERT_CONFIRM))
+                .is_none());
+            assert!(click(&mut wb, start.center(), primary, 0.60).is_empty());
+            wb.vm.settings.selected_insert = None;
+            draw(&mut wb);
+            wb.vm.settings.selected_insert = Some(conflicting_insert());
+            draw(&mut wb);
+            assert!(wb
+                .hit_stack()
+                .get(key(ID_SETTINGS_INSERT_CONFIRM))
+                .is_none());
+            assert!(click(&mut wb, start.center(), primary, 1.0).is_empty());
+            assert!(click(&mut wb, confirm.center(), PointerButton::Secondary, 1.3).is_empty());
+            assert_eq!(
+                click(&mut wb, confirm.center(), primary, 1.6),
+                [V2Action::ReleaseInsertConflict {
+                    track: 17,
+                    slot_id: 901,
+                    live_track: 23,
+                    live_slot: 901,
+                    epoch: 4,
+                    revision: 55,
+                }]
+            );
+            draw(&mut wb);
+            assert!(wb
+                .hit_stack()
+                .get(key(ID_SETTINGS_INSERT_CONFIRM))
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn selected_insert_conflict_never_uses_an_old_confirmation() {
+        let mut state = SettingsModalState::default();
+        let mut vm = sample_vm();
+        let win = Rect::new(0., 0., 960., 600.);
+        for case in [
+            "track",
+            "slot",
+            "live_track",
+            "live_slot",
+            "epoch",
+            "revision",
+            "name",
+            "busy",
+            "close",
+            "tab",
+        ] {
+            state.open_tab(SettingsTab::Extensions);
+            vm.selected_insert = Some(conflicting_insert());
+            let row = layout_settings_modal(win, &state, &vm);
+            let start = row.selected_insert.as_ref().unwrap().buttons[0].unwrap().0;
+            assert_eq!(
+                handle_settings_modal_click(start, &mut state, &row, &vm),
+                None
+            );
+            let armed = layout_settings_modal(win, &state, &vm);
+            let confirm = armed.selected_insert.as_ref().unwrap().buttons[1]
+                .unwrap()
+                .0;
+            let current = vm.selected_insert.as_mut().unwrap();
+            let conflict = current.conflict.as_mut().unwrap();
+            match case {
+                "track" => current.track += 1,
+                "slot" => current.slot_id += 1,
+                "live_track" => conflict.live_track += 1,
+                "live_slot" => conflict.live_slot += 1,
+                "epoch" => conflict.epoch += 1,
+                "revision" => conflict.revision += 1,
+                "name" => conflict.live_name.push('X'),
+                "busy" => current.busy = true,
+                "close" => {
+                    state.close();
+                    state.open_tab(SettingsTab::Extensions);
+                }
+                "tab" => {
+                    state.open_tab(SettingsTab::Audio);
+                    state.open_tab(SettingsTab::Extensions);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                handle_settings_modal_click(confirm, &mut state, &armed, &vm),
+                None,
+                "{case}"
+            );
+            vm.selected_insert = Some(conflicting_insert());
+            assert_eq!(
+                handle_settings_modal_click(confirm, &mut state, &armed, &vm),
+                None,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn selected_insert_rejects_stale_busy_or_unavailable_controls() {
+        let mut state = SettingsModalState::default();
+        state.open_tab(SettingsTab::Extensions);
+        let mut vm = sample_vm();
+        let win = Rect::new(0., 0., 960., 600.);
+        let snapshot = ID_SETTINGS_INSERT_SNAPSHOT.child(17).child(901);
+        let forget = ID_SETTINGS_INSERT_FORGET.child(17).child(901);
+        let restore = ID_SETTINGS_INSERT_RESTORE.child(17).child(901);
+        vm.selected_insert = Some(selected_insert(true));
+        let layout = layout_settings_modal(win, &state, &vm);
+        for target in [
+            SelectedInsertVm {
+                track: 18,
+                ..selected_insert(true)
+            },
+            SelectedInsertVm {
+                slot_id: 902,
+                ..selected_insert(true)
+            },
+            SelectedInsertVm {
+                busy: true,
+                ..selected_insert(true)
+            },
+        ] {
+            vm.selected_insert = Some(target);
+            for id in [snapshot, forget, restore] {
+                assert_eq!(
+                    handle_settings_modal_click(id, &mut state, &layout, &vm),
+                    None
+                );
+            }
+        }
+        let mut hits = HitStack::new();
+        register_settings_modal_hits(&layout_settings_modal(win, &state, &vm), &mut hits);
+        assert!(hits.get(snapshot).is_none() && hits.get(forget).is_none());
+        vm.selected_insert = Some(SelectedInsertVm {
+            saved: false,
+            ..selected_insert(true)
+        });
+        let mut hits = HitStack::new();
+        register_settings_modal_hits(&layout_settings_modal(win, &state, &vm), &mut hits);
+        assert!(
+            hits.get(snapshot).is_some()
+                && hits.get(forget).is_none()
+                && hits.get(restore).is_none()
+        );
+        vm.selected_insert.as_mut().unwrap().can_snapshot = false;
+        assert_eq!(
+            handle_settings_modal_click(snapshot, &mut state, &layout, &vm),
+            None
+        );
+        vm.selected_insert = None;
+        assert_eq!(
+            handle_settings_modal_click(forget, &mut state, &layout, &vm),
+            None
+        );
     }
 
     #[test]

@@ -1,9 +1,9 @@
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle, Thread};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::ipc::ParamChange;
 use crate::types::{
@@ -203,6 +203,10 @@ impl SpscSlotRing {
 struct BridgeShared {
     max_frames: usize,
     req_ring: SpscSlotRing,
+    processed: AtomicUsize,
+    controls: AtomicU64,
+    read_in_flight: AtomicBool,
+    idle_save: AtomicBool,
     rep_ring: SpscSlotRing,
     active_generation: AtomicU64,
     latency_samples: AtomicU32,
@@ -228,7 +232,171 @@ impl BridgeShared {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SnapshotBoundary {
+    submitted: usize,
+    controls: u64,
+}
+
+impl BridgeShared {
+    fn snapshot_boundary(
+        &self,
+        generation: WorkerGeneration,
+    ) -> Result<SnapshotBoundary, PluginError> {
+        let current = WorkerGeneration(self.active_generation.load(Ordering::Acquire));
+        if current != generation {
+            return Err(PluginError::StaleGeneration {
+                expected: current,
+                got: generation,
+            });
+        }
+        if self.shutdown.load(Ordering::Acquire)
+            || self.fault_kind.load(Ordering::Acquire) != FAULT_NONE
+        {
+            return Err(PluginError::StateSaveFailed(
+                "plugin bridge unavailable".into(),
+            ));
+        }
+        let controls = self.controls.load(Ordering::Acquire);
+        let submitted = self.req_ring.head.load(Ordering::Acquire);
+        if controls & 1 != 0 || self.release_pending.load(Ordering::Acquire) {
+            return Err(PluginError::StateSaveFailed("plugin bridge busy".into()));
+        }
+        Ok(SnapshotBoundary {
+            submitted,
+            controls,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SnapshotTicket {
+    generation: WorkerGeneration,
+    boundary: SnapshotBoundary,
+    deadline: Instant,
+    at_rest: bool,
+}
+
+struct SnapshotLease(Arc<BridgeShared>);
+
+impl Drop for SnapshotLease {
+    fn drop(&mut self) {
+        self.0.idle_save.store(false, Ordering::Release);
+        self.0.read_in_flight.store(false, Ordering::Release);
+    }
+}
+
+impl SnapshotTicket {
+    fn check(self, shared: &BridgeShared, preflight: bool) -> Result<(), PluginError> {
+        if Instant::now() >= self.deadline {
+            return Err(PluginError::WorkerTimedOut {
+                generation: self.generation,
+            });
+        }
+        let current = shared.snapshot_boundary(self.generation)?;
+        if current != self.boundary {
+            if preflight && self.at_rest && current.controls == self.boundary.controls {
+                return Err(PluginError::StateSaveFailed(
+                    WorkerStateReader::AUDIO_PENDING.into(),
+                ));
+            }
+            return Err(PluginError::StateSaveFailed(
+                "plugin state changed during snapshot".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct WorkerStateReader {
+    shared: Weak<BridgeShared>,
+    generation: WorkerGeneration,
+    control: Sender<BridgeControlReq>,
+    worker: Thread,
+}
+
+impl WorkerStateReader {
+    const AUDIO_PENDING: &'static str = "plugin audio pending at snapshot";
+
+    /// Only an unsettled audio boundary at preflight can be retried. No Save was sent.
+    #[must_use]
+    pub fn is_busy(err: &PluginError) -> bool {
+        matches!(err, PluginError::StateSaveFailed(reason) if reason == Self::AUDIO_PENDING)
+    }
+
+    #[must_use]
+    pub fn generation(&self) -> WorkerGeneration {
+        self.generation
+    }
+
+    /// Non-RT only. Reads one idle worker generation; never retries. Waits at most five seconds.
+    pub fn snapshot(&self, timeout: Duration) -> Result<Vec<u8>, PluginError> {
+        self.read_snapshot(timeout, false)
+    }
+
+    /// Non-RT only. Caller must fence transport and recording for the entire request.
+    pub fn snapshot_at_rest(&self, timeout: Duration) -> Result<Vec<u8>, PluginError> {
+        self.read_snapshot(timeout, true)
+    }
+
+    fn read_snapshot(&self, timeout: Duration, at_rest: bool) -> Result<Vec<u8>, PluginError> {
+        let deadline = Instant::now() + timeout.min(Duration::from_secs(5));
+        let closed = || PluginError::StateSaveFailed("plugin bridge stopped".into());
+        let shared = self.shared.upgrade().ok_or_else(closed)?;
+        let ticket = SnapshotTicket {
+            generation: self.generation,
+            boundary: shared.snapshot_boundary(self.generation)?,
+            deadline,
+            at_rest,
+        };
+        ticket.check(&shared, true)?;
+        if ticket.boundary.submitted != shared.processed.load(Ordering::Acquire) {
+            if shared.read_in_flight.load(Ordering::Acquire) {
+                return Err(PluginError::StateSaveFailed(
+                    "plugin snapshot already pending".into(),
+                ));
+            }
+            return Err(PluginError::StateSaveFailed(Self::AUDIO_PENDING.into()));
+        }
+        shared
+            .read_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| PluginError::StateSaveFailed("plugin snapshot already pending".into()))?;
+        let (reply, response) = mpsc::channel();
+        if self
+            .control
+            .send(BridgeControlReq::Snapshot { ticket, reply })
+            .is_err()
+        {
+            shared.read_in_flight.store(false, Ordering::Release);
+            return Err(closed());
+        }
+        self.worker.unpark();
+        let (result, _lease) = response
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|e| {
+                shared.idle_save.store(false, Ordering::Release);
+                match e {
+                    mpsc::RecvTimeoutError::Timeout => PluginError::WorkerTimedOut {
+                        generation: self.generation,
+                    },
+                    mpsc::RecvTimeoutError::Disconnected => closed(),
+                }
+            })?;
+        let bytes = result?;
+        ticket.check(&shared, false)?;
+        Ok(bytes)
+    }
+}
+
+type SnapshotResponse = (Result<Vec<u8>, PluginError>, SnapshotLease);
+
 enum BridgeControlReq {
+    Snapshot {
+        ticket: SnapshotTicket,
+        reply: Sender<SnapshotResponse>,
+    },
     SaveState {
         generation: WorkerGeneration,
         reply: Sender<Result<Vec<u8>, PluginError>>,
@@ -302,11 +470,46 @@ impl BridgeWorker {
     }
 }
 
+#[derive(Default)]
+struct RestHistory {
+    silent: u64,
+    next_frame: u64,
+    unchanged_since: Option<Instant>,
+}
+
+impl RestHistory {
+    fn may_hold(&mut self, rate: u32, cap: usize, latency: u32) -> Result<bool, PluginError> {
+        let needed = u64::from(rate)
+            .saturating_add(cap as u64)
+            .saturating_add(u64::from(latency));
+        if self.silent >= needed {
+            return Ok(true);
+        }
+        if self.next_frame != 0
+            && self
+                .unchanged_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                < Duration::from_millis(150)
+        {
+            return Err(PluginError::StateSaveFailed(
+                WorkerStateReader::AUDIO_PENDING.into(),
+            ));
+        }
+        Ok(false)
+    }
+}
+
 fn run_bridge_thread(
     mut worker: BridgeWorker,
     shared: Arc<BridgeShared>,
     control_rx: Receiver<BridgeControlReq>,
 ) {
+    let rate = match &worker {
+        BridgeWorker::Supervisor(sup) => sup.config.sample_rate,
+        BridgeWorker::Instance { .. } => super::SupervisorConfig::default().sample_rate,
+    };
+    let mut rest = RestHistory::default();
     let cap = shared.max_frames.saturating_mul(2);
     let mut block_in = vec![0.0_f32; cap];
     let mut block_out = vec![0.0_f32; cap];
@@ -331,6 +534,40 @@ fn run_bridge_thread(
             did_work = true;
             let current_gen = worker.generation();
             match req {
+                BridgeControlReq::Snapshot { ticket, reply } => {
+                    let lease = SnapshotLease(Arc::clone(&shared));
+                    let result = if current_gen != ticket.generation {
+                        Err(PluginError::StaleGeneration {
+                            expected: current_gen,
+                            got: ticket.generation,
+                        })
+                    } else {
+                        ticket.check(&shared, true).and_then(|()| {
+                            if ticket.at_rest
+                                && rest.may_hold(
+                                    rate,
+                                    shared.max_frames,
+                                    worker.latency_samples(),
+                                )?
+                            {
+                                shared.idle_save.store(true, Ordering::Release);
+                                ticket.check(&shared, true)?;
+                            }
+                            let bytes = worker.save_state().map_err(|err| {
+                                if WorkerStateReader::is_busy(&err) {
+                                    PluginError::StateSaveFailed(
+                                        "plugin refused state snapshot".into(),
+                                    )
+                                } else {
+                                    err
+                                }
+                            })?;
+                            ticket.check(&shared, false)?;
+                            Ok(bytes)
+                        })
+                    };
+                    let _ = reply.send((result, lease));
+                }
                 BridgeControlReq::SaveState { generation, reply } => {
                     if generation != current_gen {
                         shared
@@ -358,7 +595,11 @@ fn run_bridge_thread(
                             got: generation,
                         }));
                     } else {
+                        shared.controls.fetch_add(1, Ordering::AcqRel);
+                        shared.idle_save.store(false, Ordering::Release);
+                        rest = RestHistory::default();
                         let res = worker.load_state(&bytes);
+                        shared.controls.fetch_add(1, Ordering::Release);
                         shared
                             .latency_samples
                             .store(worker.latency_samples(), Ordering::Release);
@@ -378,6 +619,9 @@ fn run_bridge_thread(
                             got: expected_generation,
                         }));
                     } else {
+                        shared.controls.fetch_add(1, Ordering::AcqRel);
+                        shared.idle_save.store(false, Ordering::Release);
+                        rest = RestHistory::default();
                         let res = worker.respawn();
                         if let Ok(new_gen) = res {
                             shared.active_generation.store(new_gen.0, Ordering::Release);
@@ -387,6 +631,7 @@ fn run_bridge_thread(
                             shared.fault_generation.store(new_gen.0, Ordering::Release);
                             shared.fault_kind.store(FAULT_NONE, Ordering::Release);
                         }
+                        shared.controls.fetch_add(1, Ordering::Release);
                         let _ = reply.send(res);
                     }
                 }
@@ -449,6 +694,9 @@ fn run_bridge_thread(
                 break;
             }
             did_work = true;
+            rest.unchanged_since = None;
+            let previous = std::mem::take(&mut rest.silent);
+            let latency = shared.latency_samples.load(Ordering::Acquire);
             let current_gen = worker.generation();
             if req_gen != current_gen {
                 shared
@@ -642,9 +890,26 @@ fn run_bridge_thread(
                 }
             }
             if release {
+                shared.controls.fetch_add(2, Ordering::Release);
                 shared.release_pending.store(false, Ordering::Release);
                 continue;
             }
+            if event_count == 0
+                && param_mod_count == 0
+                && latency == shared.latency_samples.load(Ordering::Acquire)
+                && block_in[..sample_count]
+                    .iter()
+                    .chain(&block_out[..sample_count])
+                    .all(|&s| s == 0.0)
+            {
+                let prefix = if start_frame == rest.next_frame {
+                    previous
+                } else {
+                    0
+                };
+                rest.silent = prefix.saturating_add(frames as u64);
+            }
+            rest.next_frame = start_frame.saturating_add(frames as u64);
             let _ = shared.rep_ring.try_push(|rep| {
                 rep.generation = req_gen;
                 rep.start_frame = start_frame;
@@ -653,7 +918,11 @@ fn run_bridge_thread(
             });
         }
 
-        if !did_work && !shared.shutdown.load(Ordering::Acquire) {
+        if did_work {
+            // SPSC tail advances on copy, before the plug-in processes the block.
+            let tail = shared.req_ring.tail.load(Ordering::Relaxed);
+            shared.processed.store(tail, Ordering::Release);
+        } else if !shared.shutdown.load(Ordering::Acquire) {
             thread::park_timeout(Duration::from_millis(2));
         }
     }
@@ -719,6 +988,10 @@ impl WorkerBridgeInstance {
         let shared = Arc::new(BridgeShared {
             max_frames,
             req_ring: SpscSlotRing::new(max_frames),
+            processed: AtomicUsize::new(0),
+            controls: AtomicU64::new(0),
+            read_in_flight: AtomicBool::new(false),
+            idle_save: AtomicBool::new(false),
             rep_ring: SpscSlotRing::new(max_frames),
             active_generation: AtomicU64::new(generation.0),
             latency_samples: AtomicU32::new(latency),
@@ -765,6 +1038,16 @@ impl WorkerBridgeInstance {
     #[must_use]
     pub fn generation(&self) -> WorkerGeneration {
         WorkerGeneration(self.shared.active_generation.load(Ordering::Acquire))
+    }
+
+    #[must_use]
+    pub fn state_reader(&self) -> WorkerStateReader {
+        WorkerStateReader {
+            shared: Arc::downgrade(&self.shared),
+            generation: self.generation(),
+            control: self.control_tx.clone(),
+            worker: self.bridge_thread.clone(),
+        }
     }
 
     #[must_use]
@@ -816,12 +1099,20 @@ impl WorkerBridgeInstance {
         Ok(generation)
     }
 
+    fn revoke_idle_save(&self) {
+        if self.shared.idle_save.load(Ordering::Acquire) {
+            self.shared.controls.fetch_add(2, Ordering::AcqRel);
+            self.shared.idle_save.store(false, Ordering::Release);
+        }
+    }
+
     fn reject_packet(
         &mut self,
         audio_out: &mut [&mut [f32]],
         events: &[Event],
         mods: &[ParamModEvent],
     ) -> Result<(), PluginError> {
+        self.revoke_idle_save();
         self.shared.count_dropped(events.len(), mods.len());
         // Never scan an unbounded tail on the RT thread: a release may be its last event.
         if events.len() <= BRIDGE_MAX_EVENTS
@@ -970,6 +1261,23 @@ impl PluginInstance for WorkerBridgeInstance {
             })
         {
             return self.reject_packet(audio_out, events, param_mods);
+        }
+        // RT: keep the reply clock running, but leave the four request slots free for a live wake-up.
+        if self.shared.idle_save.load(Ordering::Acquire) {
+            if events.is_empty()
+                && param_mods.is_empty()
+                && audio_in
+                    .iter()
+                    .take(2)
+                    .all(|ch| ch.iter().take(frames).all(|&s| s == 0.0))
+                && audio_out
+                    .iter()
+                    .take(2)
+                    .all(|ch| ch.iter().take(frames).all(|&s| s == 0.0))
+            {
+                return Ok(());
+            }
+            self.revoke_idle_save();
         }
         let pushed = self.shared.req_ring.try_push(|req| {
             req.generation = active_gen;
@@ -1736,5 +2044,365 @@ mod midi_backlog {
         let mut events = [ON; BRIDGE_MAX_EVENTS + 1];
         events[BRIDGE_MAX_EVENTS].kind = EventKind::AllSoundOff;
         check_rejected(bridge, resume, &events);
+    }
+}
+
+#[cfg(test)]
+mod n3a_state_reader {
+    use super::*;
+    use std::time::Instant;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    #[derive(PartialEq)]
+    enum Hold {
+        Process,
+        Save,
+        Load,
+        Refuse,
+        Tail,
+    }
+
+    struct Probe {
+        hold: Hold,
+        entered: Option<Sender<()>>,
+        resume: Receiver<()>,
+        saves: Arc<AtomicUsize>,
+        value: u8,
+    }
+
+    impl Probe {
+        fn pause(&mut self, op: Hold) {
+            if self.hold == op {
+                if let Some(entered) = self.entered.take() {
+                    entered.send(()).unwrap();
+                    self.resume.recv_timeout(WAIT).unwrap();
+                }
+            }
+        }
+    }
+
+    impl PluginInstance for Probe {
+        fn latency_frames(&self) -> u32 {
+            0
+        }
+        fn process(
+            &mut self,
+            _: &[&[f32]],
+            out: &mut [&mut [f32]],
+            _: &[Event],
+            _: &[ParamModEvent],
+        ) -> Result<(), PluginError> {
+            self.pause(Hold::Process);
+            if self.hold == Hold::Tail && self.value == 55 {
+                out[0][0] = 0.00001;
+            }
+            self.value += 1;
+            Ok(())
+        }
+        fn save_opaque_state(&mut self) -> Result<Vec<u8>, PluginError> {
+            self.saves.fetch_add(1, Ordering::Relaxed);
+            if self.hold == Hold::Refuse {
+                return Err(PluginError::StateSaveFailed(
+                    WorkerStateReader::AUDIO_PENDING.into(),
+                ));
+            }
+            self.pause(Hold::Save);
+            Ok(vec![self.value])
+        }
+        fn load_opaque_state(&mut self, bytes: &[u8]) -> Result<(), PluginError> {
+            self.pause(Hold::Load);
+            self.value = bytes[0];
+            Ok(())
+        }
+        fn open_editor(&mut self, _: RawWindowHandle, _: f32) -> Result<(), PluginError> {
+            unreachable!()
+        }
+        fn close_editor(&mut self) {}
+    }
+
+    struct Gate {
+        entered: Receiver<()>,
+        resume: Sender<()>,
+        saves: Arc<AtomicUsize>,
+    }
+
+    fn paused(hold: Hold) -> (WorkerBridgeInstance, Gate) {
+        paused_with_frames(hold, 16)
+    }
+
+    fn paused_with_frames(hold: Hold, frames: u32) -> (WorkerBridgeInstance, Gate) {
+        let (entered, started) = mpsc::channel();
+        let (resume, released) = mpsc::channel();
+        let saves = Arc::new(AtomicUsize::new(0));
+        let instance = Probe {
+            hold,
+            entered: Some(entered),
+            resume: released,
+            saves: saves.clone(),
+            value: 0,
+        };
+        let bridge = WorkerBridgeInstance::from_instance(
+            Box::new(instance),
+            WorkerGeneration(4),
+            frames,
+            BypassOnFaultPolicy::Silence,
+        )
+        .unwrap();
+        (
+            bridge,
+            Gate {
+                entered: started,
+                resume,
+                saves,
+            },
+        )
+    }
+
+    fn settled(reader: &crate::WorkerStateReader) -> Vec<u8> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match reader.snapshot(WAIT) {
+                Err(PluginError::StateSaveFailed(_)) if Instant::now() < deadline => {
+                    thread::yield_now()
+                }
+                result => return result.unwrap(),
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_refusal_never_looks_like_retryable_queued_audio() {
+        let (bridge, gate) = paused(Hold::Refuse);
+        let err = bridge.state_reader().snapshot(WAIT).unwrap_err();
+        assert!(matches!(err, PluginError::StateSaveFailed(_)));
+        assert!(!WorkerStateReader::is_busy(&err));
+        assert_eq!(gate.saves.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn neither_popped_nor_queued_audio_can_appear_idle() {
+        let (mut bridge, gate) = paused(Hold::Process);
+        let reader = bridge.state_reader();
+        bridge.process(&[], &mut [&mut [0.0]], &[], &[]).unwrap();
+        gate.entered.recv_timeout(WAIT).unwrap();
+        assert!(WorkerStateReader::is_busy(
+            &reader.snapshot(WAIT).unwrap_err()
+        ));
+        bridge.process(&[], &mut [&mut [0.0]], &[], &[]).unwrap();
+        assert!(WorkerStateReader::is_busy(
+            &reader.snapshot(WAIT).unwrap_err()
+        ));
+        gate.resume.send(()).unwrap();
+        assert_eq!(settled(&reader), [2]);
+        assert_eq!(gate.saves.load(Ordering::Relaxed), 1);
+    }
+
+    fn quiet_host() -> (WorkerBridgeInstance, Gate) {
+        warm_host(Hold::Save)
+    }
+
+    fn warm_host(hold: Hold) -> (WorkerBridgeInstance, Gate) {
+        let (mut bridge, gate) = paused_with_frames(hold, 1024);
+        let deadline = Instant::now() + WAIT;
+        for _ in 0..56 {
+            bridge
+                .process(&[&[0.0; 1024]], &mut [&mut [0.0; 1024]], &[], &[])
+                .unwrap();
+            let submitted = bridge.shared.req_ring.head.load(Ordering::Acquire);
+            while bridge.shared.processed.load(Ordering::Acquire) != submitted {
+                assert!(Instant::now() < deadline, "silent warm-up stalled");
+                thread::yield_now();
+            }
+        }
+        (bridge, gate)
+    }
+
+    #[test]
+    fn n3p_requires_a_full_second_plus_latency_without_any_wet_tail() {
+        let mut rest = RestHistory {
+            silent: 48_000 + 1024 + 256 - 1,
+            next_frame: 0,
+            unchanged_since: None,
+        };
+        assert!(!rest.may_hold(48_000, 1024, 256).unwrap());
+        rest.silent += 1;
+        assert!(rest.may_hold(48_000, 1024, 256).unwrap());
+        assert!(!rest.may_hold(u32::MAX, usize::MAX, u32::MAX).unwrap());
+        let (bridge, gate) = warm_host(Hold::Tail);
+        let err = bridge.state_reader().snapshot_at_rest(WAIT).unwrap_err();
+        assert!(WorkerStateReader::is_busy(&err));
+        assert_eq!(gate.saves.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn n3p_stopped_silent_callbacks_do_not_starve_a_slow_snapshot() {
+        let (mut bridge, gate) = quiet_host();
+        let reader = bridge.state_reader();
+        let ticket = reader.clone();
+        let request = thread::spawn(move || ticket.snapshot_at_rest(WAIT));
+        gate.entered.recv_timeout(WAIT).unwrap();
+        let start = bridge.next_frame;
+        for _ in 0..32 {
+            let mut out = [1.0; 64];
+            bridge
+                .process(&[&[0.0; 64]], &mut [&mut out], &[], &[])
+                .unwrap();
+            assert_eq!(out, [0.0; 64]);
+        }
+        gate.resume.send(()).unwrap();
+        assert_eq!(request.join().unwrap().unwrap(), [56]);
+        assert_eq!(bridge.next_frame, start + 32 * 64);
+        assert_eq!(gate.saves.load(Ordering::Relaxed), 1);
+        bridge
+            .process(&[], &mut [&mut [0.0; 64]], &[], &[])
+            .unwrap();
+        assert_eq!(settled(&reader), [57]);
+    }
+
+    #[test]
+    fn n3p_input_note_automation_modulation_or_delayed_output_revokes_rest() {
+        for kind in ["input", "note", "automation", "mod", "delayed"] {
+            let (mut bridge, gate) = quiet_host();
+            let reader = bridge.state_reader();
+            let ticket = reader.clone();
+            let request = thread::spawn(move || ticket.snapshot_at_rest(WAIT));
+            gate.entered.recv_timeout(WAIT).unwrap();
+            for _ in 0..8 {
+                bridge
+                    .process(&[], &mut [&mut [0.0; 64]], &[], &[])
+                    .unwrap();
+            }
+            let mut input = [0.0; 64];
+            let mut out = [0.0; 64];
+            let mut event = EMPTY_EVENT;
+            if kind == "input" {
+                input[63] = -0.001;
+            }
+            if kind == "delayed" {
+                let at = (bridge.next_frame as usize + 47) % bridge.output.len();
+                bridge.output[at][0] = 0.25;
+            }
+            if kind == "note" {
+                event.kind = EventKind::NoteOn {
+                    channel: 0,
+                    key: 66,
+                    note_id: -1,
+                    velocity: 0.8,
+                };
+            }
+            if kind == "automation" {
+                event.kind = EventKind::ParamValue {
+                    param_id: 7,
+                    value: 0.25,
+                    cookie: 0,
+                    note_id: -1,
+                    port_index: -1,
+                    channel: -1,
+                    key: -1,
+                };
+            }
+            let events = if matches!(kind, "note" | "automation") {
+                std::slice::from_ref(&event)
+            } else {
+                &[]
+            };
+            let mods = if kind == "mod" {
+                std::slice::from_ref(&EMPTY_PARAM_MOD)
+            } else {
+                &[]
+            };
+            let processed = bridge.process(&[&input], &mut [&mut out], events, mods);
+            gate.resume.send(()).unwrap();
+            assert!(processed.is_ok(), "{kind}: {processed:?}");
+            assert!(
+                matches!(
+                    request.join().unwrap(),
+                    Err(PluginError::StateSaveFailed(_))
+                ),
+                "{kind}"
+            );
+            if kind == "delayed" {
+                assert_eq!(out[47], 0.25);
+            }
+            assert_eq!(settled(&reader), [57], "{kind}");
+            assert_eq!(bridge.dropped_events(), 0);
+            assert_eq!(bridge.dropped_param_mods(), 0);
+        }
+    }
+
+    #[test]
+    fn racing_audio_never_waits_for_or_accepts_the_snapshot() {
+        let (mut bridge, gate) = paused(Hold::Save);
+        let reader = bridge.state_reader();
+        let other = reader.clone();
+        let request = thread::spawn(move || other.snapshot(WAIT));
+        gate.entered.recv_timeout(WAIT).unwrap();
+        bridge.process(&[], &mut [&mut [0.0]], &[], &[]).unwrap();
+        gate.resume.send(()).unwrap();
+        assert!(matches!(
+            request.join().unwrap(),
+            Err(ref err @ PluginError::StateSaveFailed(_)) if !WorkerStateReader::is_busy(err)
+        ));
+        assert_eq!(settled(&reader), [1]);
+        assert_eq!(gate.saves.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn timeout_does_not_reopen_a_busy_reader_or_queue_another_save() {
+        let (bridge, gate) = paused(Hold::Save);
+        let reader = bridge.state_reader();
+        let other = reader.clone();
+        let first = thread::spawn(move || other.snapshot(Duration::from_millis(500)));
+        gate.entered.recv_timeout(WAIT).unwrap();
+        assert!(matches!(
+            reader.snapshot(WAIT),
+            Err(ref err @ PluginError::StateSaveFailed(_)) if !WorkerStateReader::is_busy(err)
+        ));
+        assert_eq!(
+            first.join().unwrap(),
+            Err(PluginError::WorkerTimedOut {
+                generation: WorkerGeneration(4)
+            })
+        );
+        assert!(matches!(
+            bridge.state_reader().snapshot(WAIT),
+            Err(PluginError::StateSaveFailed(_))
+        ));
+        gate.resume.send(()).unwrap();
+        assert_eq!(settled(&reader), [0]);
+        assert_eq!(gate.saves.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn restoration_and_respawn_fence_the_same_reader() {
+        let (mut bridge, gate) = paused(Hold::Load);
+        let reader = bridge.state_reader();
+        assert_eq!(reader.generation(), WorkerGeneration(4));
+        let owner = thread::spawn(move || {
+            bridge.load_opaque_state(&[73]).unwrap();
+            bridge
+        });
+        gate.entered.recv_timeout(WAIT).unwrap();
+        assert!(matches!(
+            reader.snapshot(WAIT),
+            Err(ref err @ PluginError::StateSaveFailed(_)) if !WorkerStateReader::is_busy(err)
+        ));
+        gate.resume.send(()).unwrap();
+        let mut bridge = owner.join().unwrap();
+        assert_eq!(reader.snapshot(WAIT).unwrap(), [73]);
+        let generation = bridge.respawn().unwrap();
+        assert_eq!(
+            reader.snapshot(WAIT),
+            Err(PluginError::StaleGeneration {
+                expected: generation,
+                got: WorkerGeneration(4),
+            })
+        );
+        let current = bridge.state_reader();
+        assert_eq!(current.generation(), generation);
+        drop(bridge);
+        assert!(current.snapshot(WAIT).is_err());
+        assert_eq!(gate.saves.load(Ordering::Relaxed), 1);
     }
 }

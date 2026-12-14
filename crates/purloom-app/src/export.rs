@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use purloom_audio_io::{AssetFailure, AssetStore, Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
 use purloom_core::{open_project, Project, MAX_TIME};
 use purloom_engine::{
-    audible_errors, compile, export_project_with_inserts, prepare_assets, Diagnostic,
+    audible_errors, compile, export_project_with_render_inserts, prepare_assets, Diagnostic,
     DiagnosticKind, ExportError, ExportRange, ExportRate, ExportReport, ExportSettings, GraphDiag,
-    HostedPluginSlot, ModuleRegistry, PluginDescriptor, PluginOpaqueState, Severity, Subject,
-    SupervisorConfig, WorkerPluginSpec, EXPORT_RATES, MAX_DAG_WORKERS, MAX_PDC_FRAMES,
+    HostedPluginSlot, ModuleRegistry, PluginDescriptor, PluginOpaqueState, RenderInsert, Severity,
+    Subject, SupervisorConfig, WorkerPluginSpec, EXPORT_RATES, MAX_DAG_WORKERS,
 };
 
 use crate::lifecycle::{project_folder, resolve_input_project_file};
@@ -311,6 +311,26 @@ pub(crate) struct ExportInsert {
     pub(crate) config: SupervisorConfig,
     pub(crate) spec: WorkerPluginSpec,
     pub(crate) state: Option<PluginOpaqueState>,
+    /// Pinned by an explicit local scan and activation, never populated from a project.
+    pub(crate) verified_binary_hash: Option<[u8; 32]>,
+}
+
+pub(crate) use purloom_engine::local_insert_hash;
+
+pub(crate) fn matches_saved_insert(
+    saved: &purloom_core::SavedInsert,
+    slot_id: u64,
+    desc: &PluginDescriptor,
+    insert: &ExportInsert,
+) -> bool {
+    RenderInsert::matches_recipe(
+        saved,
+        slot_id,
+        desc,
+        &insert.spec,
+        insert.verified_binary_hash,
+        insert.state.as_ref(),
+    )
 }
 
 pub(crate) struct MixInsert {
@@ -322,40 +342,27 @@ pub(crate) struct MixInsert {
 
 impl MixInsert {
     pub(crate) fn instantiate(&self, rate: u32) -> Result<HostedPluginSlot, Failure> {
-        use purloom_plugin_host::PluginWorkerSupervisor;
+        self.instantiate_for_render(rate)
+            .map(RenderInsert::into_slot)
+    }
 
-        let fail = |reason: String| {
+    fn instantiate_for_render(&self, rate: u32) -> Result<RenderInsert, Failure> {
+        RenderInsert::instantiate(
+            self.slot_id,
+            self.bus_id,
+            &self.descriptor,
+            rate,
+            &self.insert.config,
+            &self.insert.spec,
+            self.insert.state.as_ref(),
+            self.insert.verified_binary_hash,
+        )
+        .map_err(|reason| {
             Failure::Run(format!(
                 "无法离线渲染插件 {}：{reason}",
                 self.descriptor.stable_id
             ))
-        };
-        let frames = 1024;
-        let config = self.insert.config.clone().with_audio_format(rate, frames);
-        let mut worker = PluginWorkerSupervisor::spawn(config, self.insert.spec.clone())
-            .map_err(|e| fail(e.to_string()))?;
-        if let Some(state) = self.insert.state.as_ref() {
-            if state.format != self.descriptor.format
-                || state.plugin_id != self.descriptor.stable_id
-            {
-                return Err(fail("保存的状态与插件不匹配".to_owned()));
-            }
-            let bytes = state.verified_bytes().map_err(|e| fail(e.to_string()))?;
-            worker.load_state(bytes).map_err(|e| fail(e.to_string()))?;
-        }
-        let latency = worker.query_latency().map_err(|e| fail(e.to_string()))?;
-        if latency > MAX_PDC_FRAMES {
-            return Err(fail("延迟超过补偿上限".to_owned()));
-        }
-        Ok(HostedPluginSlot::new(
-            self.slot_id,
-            self.bus_id,
-            1,
-            self.descriptor.clone(),
-            rate,
-            frames,
-            Box::new(worker.for_offline_render()),
-        ))
+        })
     }
 }
 
@@ -365,6 +372,40 @@ pub(crate) struct ExportMix {
 }
 
 impl ExportMix {
+    /// A saved insert is part of the sound, not a missing sample that can be waived.
+    pub(crate) fn require_saved_inserts(
+        &self,
+        project: &Project,
+        only_track: Option<purloom_core::TrackId>,
+    ) -> Result<(), String> {
+        if project.saved_inserts().is_empty() {
+            return Ok(());
+        }
+        let mut linked = std::collections::BTreeMap::new();
+        for slot in &self.inserts {
+            if linked
+                .insert(purloom_core::TrackId(slot.bus_id), slot)
+                .is_some()
+            {
+                return Err(format!("轨道 {} 有重复的外部插件连接。", slot.bus_id));
+            }
+        }
+        for (&track, saved) in project.saved_inserts() {
+            if only_track.is_some_and(|id| id != track) {
+                continue;
+            }
+            if !linked.get(&track).is_some_and(|slot| {
+                matches_saved_insert(saved, slot.slot_id, &slot.descriptor, &slot.insert)
+            }) {
+                return Err(format!(
+    "轨道 {} 的已保存外部插件槽 {} 未连接或状态不匹配，请先在本机重新连接后再导出。",
+    track.0, saved.slot_id
+));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(workers: usize) -> Self {
         Self {
             dag_workers: workers.clamp(1, MAX_DAG_WORKERS),
@@ -452,6 +493,10 @@ fn render_into<W: Write>(
     if pace.gauge.is_cancelled() {
         return Err(Failure::Cancelled);
     }
+    assets
+        .mix
+        .require_saved_inserts(project, None)
+        .map_err(Failure::Run)?;
     let registry = ModuleRegistry::builtin();
     let mut store = AssetStore::new(media_root.to_path_buf(), assets.budget_bytes);
     let rate = settings
@@ -463,9 +508,9 @@ fn render_into<W: Write>(
         if pace.gauge.is_cancelled() {
             return Err(Failure::Cancelled);
         }
-        inserts.push(insert.instantiate(rate)?);
+        inserts.push(insert.instantiate_for_render(rate)?);
     }
-    let exported = export_project_with_inserts(
+    let exported = export_project_with_render_inserts(
         project,
         &mut store,
         &registry,
@@ -981,6 +1026,164 @@ pub(crate) mod tests {
         };
         history.do_(&mut project, clip).unwrap();
         project
+    }
+
+    fn local_fixture(
+        path: PathBuf,
+        format: purloom_engine::PluginFormat,
+        track: TrackId,
+        bytes: Vec<u8>,
+    ) -> (purloom_core::SavedInsert, MixInsert) {
+        use purloom_core::{SavedInsert, SavedInsertFormat};
+        use purloom_engine::{make_mock_descriptor, PluginFormat};
+        let mut descriptor = make_mock_descriptor(98, "test.verified", format, 0);
+        descriptor.path = path.clone();
+        let stable_id = descriptor.stable_id.clone();
+        let state = PluginOpaqueState::new(format, &stable_id, &descriptor.version, bytes, 3);
+        let binary_hash = *purloom_audio_io::ContentDigest::from_bytes(b"local binary").as_bytes();
+        let (kind, spec) = match format {
+            PluginFormat::Clap => (
+                SavedInsertFormat::Clap,
+                WorkerPluginSpec::Clap { path, stable_id },
+            ),
+            PluginFormat::Vst3 => (
+                SavedInsertFormat::Vst3,
+                WorkerPluginSpec::Vst3 { path, stable_id },
+            ),
+        };
+        let saved = SavedInsert {
+            slot_id: 98,
+            format: kind,
+            stable_id: descriptor.stable_id.clone(),
+            name: descriptor.name.clone(),
+            version: descriptor.version.clone(),
+            binary_hash,
+            state: state.blob.clone(),
+            state_hash: state.blake3_hash,
+        };
+        let insert = ExportInsert {
+            config: SupervisorConfig::default()
+                .with_worker_binary(descriptor.path.with_extension("no-worker")),
+            spec,
+            state: Some(state),
+            verified_binary_hash: Some(binary_hash),
+        };
+        (
+            saved,
+            MixInsert {
+                slot_id: 98,
+                bus_id: track.0,
+                descriptor,
+                insert,
+            },
+        )
+    }
+
+    #[test]
+    fn saved_insert_requires_local_native_identity_and_exact_verified_state_even_when_empty() {
+        use purloom_engine::PluginFormat;
+        for format in [PluginFormat::Clap, PluginFormat::Vst3] {
+            let path = absolute(&std::env::temp_dir()).join("unopened local plug-in");
+            let (saved, slot) = local_fixture(path, format, TrackId(8), vec![]);
+            let desc = &slot.descriptor;
+            let live = &slot.insert;
+            assert!(matches_saved_insert(&saved, 98, desc, live));
+            assert!(!matches_saved_insert(&saved, 99, desc, live));
+            let mut newer = desc.clone();
+            newer.version.push('2');
+            assert!(!matches_saved_insert(&saved, 98, &newer, live));
+            let mut other = desc.clone();
+            other.path.set_file_name("unverified alias");
+            assert!(!matches_saved_insert(&saved, 98, &other, live));
+            let mut replaced = live.clone();
+            replaced.spec = WorkerPluginSpec::Gain(1.0);
+            assert!(!matches_saved_insert(&saved, 98, desc, &replaced));
+            let mut unverified = live.clone();
+            unverified.verified_binary_hash = None;
+            assert!(!matches_saved_insert(&saved, 98, desc, &unverified));
+            unverified.verified_binary_hash = Some([0; 32]);
+            assert!(!matches_saved_insert(&saved, 98, desc, &unverified));
+            let mut wrong_version = live.clone();
+            wrong_version.state.as_mut().unwrap().version.push('2');
+            assert!(!matches_saved_insert(&saved, 98, desc, &wrong_version));
+            let mut absent = live.clone();
+            absent.state = None;
+            assert!(!matches_saved_insert(&saved, 98, desc, &absent));
+            let mut corrupt = saved.clone();
+            corrupt.state = vec![9].into();
+            assert!(!matches_saved_insert(&corrupt, 98, desc, live));
+            let mut forged = live.clone();
+            forged.state.as_mut().unwrap().blob = corrupt.state.clone();
+            // Equal bytes and equal stored hashes still don't prove the bytes are valid.
+            assert!(!matches_saved_insert(&corrupt, 98, desc, &forged));
+        }
+    }
+
+    #[test]
+    fn saved_insert_job_rechecks_the_actual_binary_before_starting_a_worker() {
+        use crate::{ExportEnd, ExportJob, ExportRequest};
+        use purloom_engine::PluginFormat;
+        let dir = absolute(&std::env::temp_dir())
+            .join(format!("purloom-export-binary-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let dir = Dir(dir);
+        let mut project = audible_project(&dir.0);
+        let track = project.tracks()[0].id;
+        let path = dir.0.join("source.clap");
+        fs::write(&path, b"local binary").unwrap();
+        let (saved, slot) = local_fixture(path.clone(), PluginFormat::Clap, track, vec![1, 2, 3]);
+        assert_eq!(
+            local_insert_hash(&slot.descriptor, &slot.insert.spec).unwrap(),
+            saved.binary_hash
+        );
+        project
+            .apply(Command::SetSavedInsert {
+                track,
+                insert: Some(saved),
+            })
+            .unwrap();
+        let mut mix = ExportMix::new(1);
+        mix.inserts.push(slot);
+        mix.inserts[0].bus_id += 1;
+        assert!(mix.require_saved_inserts(&project, None).is_err());
+        mix.inserts[0].bus_id = track.0;
+        mix.require_saved_inserts(&project, None).unwrap();
+
+        // The project and scan still agree in memory, but a same-size replacement is now on disk.
+        fs::write(&path, b"other binary").unwrap();
+        let output = dir.0.join("approved.wav");
+        fs::write(&output, b"approved").unwrap();
+        let request = ExportRequest {
+            output: output.clone(),
+            engine_rate: 48_000,
+            rate: ExportRate::Current,
+            format: OutputFormat::Float32,
+            dither: None,
+            range: ExportRange::Arrangement,
+        };
+        let mut job = ExportJob::start_with_mix(
+            project,
+            dir.0.join("song.purloom"),
+            request,
+            std::sync::Arc::new(|| {}),
+            DEFAULT_BUDGET_BYTES,
+            ExportPublication::Replace,
+            mix,
+        )
+        .unwrap();
+        let result = job.wait();
+        assert!(
+            matches!(&result, Some(ExportEnd::Failed(lines)) if lines.iter().any(|line|
+                line.contains("二进制已变更") && line.contains("test.verified")
+            )),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(output).unwrap(), b"approved");
+        assert!(!fs::read_dir(&dir.0).unwrap().any(|f| f
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|s| s == "partial")));
     }
 
     #[test]

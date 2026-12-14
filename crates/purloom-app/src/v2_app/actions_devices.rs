@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::legacy_domain::views::ArrangementAction;
 use purloom_core::{
@@ -1572,6 +1572,21 @@ impl V2Controller {
         applied.changed
     }
 
+    fn available_plugin_slot(&self) -> Option<u64> {
+        let project = self.studio.project();
+        let saved = project
+            .saved_inserts()
+            .values()
+            .map(|insert| insert.slot_id);
+        let disconnected = self
+            .studio
+            .disconnected_plugin_slots()
+            .map(|(_, slot)| slot);
+        next_plugin_slot(project.next_id(), saved.chain(disconnected), |slot| {
+            self.studio.external_plugin_monitor(slot).is_some()
+        })
+    }
+
     /// Hosts an external CLAP plugin descriptor on `track_id` (or the active track) via `Studio`.
     pub(crate) fn insert_clap_plugin(
         &mut self,
@@ -1584,10 +1599,10 @@ impl V2Controller {
             self.record_error("no target track available for external CLAP plugin");
             return None;
         };
-        let mut slot_id = self.studio.project().next_id().max(1);
-        while self.studio.external_plugin_monitor(slot_id).is_some() {
-            slot_id = slot_id.saturating_add(1);
-        }
+        let Some(slot_id) = self.available_plugin_slot() else {
+            self.record_error("没有可用的外部插件槽位。");
+            return None;
+        };
         let name = descriptor.name.clone();
         match self
             .studio
@@ -1618,33 +1633,18 @@ impl V2Controller {
             self.record_error("empty CLAP plugin identifier");
             return None;
         }
-        let mut search_paths: Vec<PathBuf> = Vec::new();
         let candidate = Path::new(trimmed);
-        if candidate.exists() {
-            search_paths.push(candidate.to_path_buf());
+        let by_path = candidate.exists();
+        let search_paths = if by_path {
+            vec![candidate.to_path_buf()]
         } else {
-            search_paths.extend(purloom_plugin_host::default_clap_search_paths());
-        }
+            purloom_plugin_host::default_clap_search_paths()
+        };
         let found = self.studio.scan_external_plugins(&search_paths);
-        let descriptor = found
-            .into_iter()
-            .find(|desc| {
-                desc.stable_id == trimmed
-                    || desc.path.to_string_lossy() == trimmed
-                    || desc.name.eq_ignore_ascii_case(trimmed)
-            })
-            .or_else(|| {
-                if candidate.exists() {
-                    self.studio
-                        .scan_external_plugins(&[candidate.to_path_buf()])
-                        .into_iter()
-                        .next()
-                } else {
-                    None
-                }
-            });
-        let Some(desc) = descriptor else {
-            self.record_error(format!("CLAP plugin not found: {trimmed}"));
+        let Some(desc) = manual_plugin(&found, trimmed, by_path).cloned() else {
+            self.record_error(format!(
+                "无法唯一匹配外部插件，请指定确切的插件 ID 或文件路径：{trimmed}"
+            ));
             return None;
         };
         self.insert_clap_plugin(desc, track_id)
@@ -2328,6 +2328,47 @@ impl V2Controller {
         }
         self.record_applied_message(applied.message);
     }
+}
+
+fn next_plugin_slot(
+    start: u64,
+    reserved: impl IntoIterator<Item = u64>,
+    mut hosted: impl FnMut(u64) -> bool,
+) -> Option<u64> {
+    let reserved: HashSet<_> = reserved.into_iter().collect();
+    let mut slot = start.max(1);
+    while reserved.contains(&slot) || hosted(slot) {
+        slot = slot.checked_add(1)?;
+    }
+    Some(slot)
+}
+
+fn manual_plugin<'a>(
+    found: &'a [PluginDescriptor],
+    id: &str,
+    by_path: bool,
+) -> Option<&'a PluginDescriptor> {
+    let mut matches = found.iter().filter(|desc| {
+        if by_path {
+            desc.path.as_os_str() == Path::new(id).as_os_str()
+        } else {
+            desc.stable_id == id
+        }
+    });
+    let desc = matches.next()?;
+    if matches.next().is_some() || desc.stable_id.trim().is_empty() {
+        return None;
+    }
+    if desc.format == purloom_engine::PluginFormat::Vst3
+        && found.iter().any(|other| {
+            other.path == desc.path
+                && other.stable_id != desc.stable_id
+                && other.name == desc.stable_id
+        })
+    {
+        return None;
+    }
+    Some(desc)
 }
 
 fn db_to_linear_gain(db: f32) -> f32 {
@@ -3545,7 +3586,7 @@ mod tests {
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    struct TestScratch(PathBuf);
+    struct TestScratch(std::path::PathBuf);
 
     impl TestScratch {
         fn new(name: &str) -> Self {
@@ -3848,6 +3889,97 @@ mod tests {
 
         ctrl.audition_stop();
         assert!(ctrl.studio().preview().is_none());
+    }
+
+    #[test]
+    fn n3f_slot_selection_reserves_a_saved_slot_beside_the_hosted_one() {
+        use purloom_core::{SavedInsert, SavedInsertFormat};
+        use purloom_engine::{HostedPluginSlot, MockPluginBackend, PluginOpaqueState};
+
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let ctrl = app.controller_mut();
+        let tracks: Vec<_> = ctrl
+            .studio()
+            .project()
+            .tracks()
+            .iter()
+            .filter(|t| t.kind == TrackKind::AudioOrInstrument)
+            .take(2)
+            .map(|t| t.id)
+            .collect();
+        let first = ctrl.studio().project().next_id();
+        let desc = make_mock_descriptor(1, "test.live", PluginFormat::Clap, 0);
+        let mut backend = MockPluginBackend::new();
+        backend.register_plugin(desc.clone(), 1.0);
+        let slot =
+            HostedPluginSlot::instantiate(first, tracks[0].0, 1, &mut backend, desc, 48_000, 64)
+                .unwrap();
+        ctrl.studio_mut()
+            .attach_external_plugin_slot(tracks[0], slot)
+            .unwrap();
+        let state = PluginOpaqueState::new(PluginFormat::Clap, "test.saved", "1.0", vec![1], 1);
+        let applied = ctrl.studio_mut().commit(CoreCommand::SetSavedInsert {
+            track: tracks[1],
+            insert: Some(SavedInsert {
+                slot_id: first + 1,
+                format: SavedInsertFormat::Clap,
+                stable_id: state.plugin_id,
+                name: "Saved".into(),
+                version: state.version,
+                binary_hash: [3; 32],
+                state: state.blob,
+                state_hash: state.blake3_hash,
+            }),
+        });
+        assert!(applied.changed);
+        assert_eq!(ctrl.available_plugin_slot(), Some(first + 2));
+        assert_eq!(ctrl.studio().project().next_id(), first);
+    }
+
+    #[test]
+    fn n3f_slot_selection_skips_sparse_reservations_and_never_repeats_the_limit() {
+        let mut probes = Vec::new();
+        let result = next_plugin_slot(u64::MAX - 1, [], |id| {
+            probes.push(id);
+            probes.len() <= 2
+        });
+        assert_eq!(result, None);
+        assert_eq!(probes, [u64::MAX - 1, u64::MAX]);
+        assert_eq!(next_plugin_slot(u64::MAX, [], |_| false), Some(u64::MAX));
+        assert_eq!(next_plugin_slot(u64::MAX, [u64::MAX], |_| false), None);
+        assert_eq!(next_plugin_slot(0, [3, 1, 9, 3], |id| id == 2), Some(4));
+    }
+
+    #[test]
+    fn n3f_manual_insert_requires_unique_exact_id_or_path_not_a_name_or_directory() {
+        let mut actual = make_mock_descriptor(1, "test.one", PluginFormat::Clap, 0);
+        actual.path = "fixtures/actual.clap".into();
+        let mut other = make_mock_descriptor(2, "test.two", PluginFormat::Clap, 0);
+        other.path = "fixtures/other.clap".into();
+        other.name = actual.stable_id.clone();
+        let found = [other.clone(), actual.clone()];
+        assert_eq!(manual_plugin(&found, "test.one", false), Some(&actual));
+        assert_eq!(
+            manual_plugin(&found, "fixtures/other.clap", true),
+            Some(&other)
+        );
+        assert!(manual_plugin(&found, &actual.name, false).is_none());
+        assert!(manual_plugin(&found, "fixtures", true).is_none());
+        other.stable_id = actual.stable_id.clone();
+        assert!(manual_plugin(&[other.clone(), actual.clone()], "test.one", false).is_none());
+        other.stable_id = "test.two".into();
+        other.path = actual.path.clone();
+        assert!(manual_plugin(
+            &[other.clone(), actual.clone()],
+            "fixtures/actual.clap",
+            true
+        )
+        .is_none());
+        actual.format = PluginFormat::Vst3;
+        other.format = PluginFormat::Vst3;
+        assert!(manual_plugin(&[other, actual.clone()], "test.one", false).is_none());
+        actual.stable_id.clear();
+        assert!(manual_plugin(&[actual], "fixtures/actual.clap", true).is_none());
     }
 
     #[test]

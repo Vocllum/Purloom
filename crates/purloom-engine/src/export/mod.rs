@@ -18,6 +18,10 @@ use crate::{
 };
 
 mod heard;
+mod insert;
+
+use insert::ExportSlots;
+pub use insert::{local_insert_hash, RenderInsert};
 
 pub use heard::audible_errors;
 
@@ -143,7 +147,7 @@ pub fn export_project<W: Write>(
         settings,
         None,
         1,
-        Vec::new(),
+        ExportSlots::Raw(Vec::new()),
         out,
     )
 }
@@ -169,6 +173,7 @@ pub fn export_project_with_dag_workers<W: Write>(
     )
 }
 
+/// Raw slots carry no proof of the binary or state loaded for a saved insert.
 #[allow(clippy::too_many_arguments)]
 pub fn export_project_with_inserts<W: Write>(
     project: &Project,
@@ -188,7 +193,32 @@ pub fn export_project_with_inserts<W: Write>(
         settings,
         None,
         dag_workers,
-        inserts,
+        ExportSlots::Raw(inserts),
+        out,
+    )
+}
+
+/// Saved inserts require a freshly instantiated local worker for the same rate and state.
+#[allow(clippy::too_many_arguments)]
+pub fn export_project_with_render_inserts<W: Write>(
+    project: &Project,
+    store: &mut AssetStore,
+    registry: &ModuleRegistry,
+    engine_rate: u32,
+    settings: &ExportSettings,
+    dag_workers: usize,
+    inserts: Vec<RenderInsert>,
+    out: W,
+) -> Result<ExportReport, ExportError> {
+    export(
+        project,
+        store,
+        registry,
+        engine_rate,
+        settings,
+        None,
+        dag_workers,
+        ExportSlots::Prepared(inserts),
         out,
     )
 }
@@ -211,7 +241,7 @@ pub fn export_project_with_edge_fade<W: Write>(
         settings,
         Some(edge_fade_ms),
         1,
-        Vec::new(),
+        ExportSlots::Raw(Vec::new()),
         out,
     )
 }
@@ -311,10 +341,11 @@ fn export<W: Write>(
     settings: &ExportSettings,
     edge_fade_ms: Option<f64>,
     dag_workers: usize,
-    inserts: Vec<HostedPluginSlot>,
+    inserts: ExportSlots,
     out: W,
 ) -> Result<ExportReport, ExportError> {
     let rate = settings.rate.resolve(engine_rate)?;
+    let inserts = inserts.resolve(project, rate)?;
     prepare_assets(project, store, rate)?;
     let (compiled, guard) = match edge_fade_ms {
         Some(ms) => (

@@ -190,6 +190,7 @@ pub fn command_kind(command: &Command) -> usize {
         | Command::SetPanelSurface { .. }
         | Command::SetProjectStudioFlags { .. }
         | Command::SetTrackUiMeta { .. }
+        | Command::SetSavedInsert { .. }
         | Command::SetTrackIo { .. }
         | Command::SetClipColor { .. } => {
             unreachable!("the legacy generator does not produce this command")

@@ -152,6 +152,9 @@ impl Studio {
     }
 
     pub fn save_as(&mut self, folder: std::path::PathBuf) -> Result<(), String> {
+        if self.insert_job_pending() {
+            return Err(super::saved_insert::SAVE_BUSY.to_owned());
+        }
         if !self.is_open() {
             return Err(super::NO_PROJECT.to_owned());
         }

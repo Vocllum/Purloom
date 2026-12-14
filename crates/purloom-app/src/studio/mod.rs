@@ -28,6 +28,7 @@ pub mod recovery;
 #[cfg(test)]
 mod replacement;
 mod routing;
+mod saved_insert;
 mod suggestions;
 mod suites;
 
@@ -196,6 +197,7 @@ pub(super) struct HostedPluginRecord {
     pub(super) track_id: TrackId,
     pub(super) descriptor: PluginDescriptor,
     pub(super) monitor: Arc<HostedPluginMonitor>,
+    pub(super) reader: Option<purloom_plugin_host::WorkerStateReader>,
     pub(super) offline_slot: Option<Box<HostedPluginSlot>>,
     pub(super) insert: Option<crate::export::ExportInsert>,
 }
@@ -225,6 +227,7 @@ pub struct Studio {
     dag_workers: usize,
     click_mix: ClickMix,
     pending_graph_commits: Vec<loom_stage::PendingGraphCommit>,
+    insert_job: Option<saved_insert::InsertJob>,
     plugin_backend: WorkerSupervisorBackend,
     plugin_records: BTreeMap<u64, HostedPluginRecord>,
     plugin_states: BTreeMap<u64, PluginOpaqueState>,
@@ -290,6 +293,7 @@ impl Studio {
             plugin_records: BTreeMap::new(),
             plugin_states: BTreeMap::new(),
             disconnected_plugins: BTreeMap::new(),
+            insert_job: None,
             plugin_topology_epoch: 0,
             frozen_tracks: BTreeMap::new(),
             comp_audition: CompAuditionState::default(),
@@ -311,6 +315,12 @@ impl Studio {
         self.plugin_states.clear();
         self.meter_bank.rt_probe_attached = false;
         self.refresh_frozen_tracks();
+        if !self.project.saved_inserts().is_empty() {
+            self.warn(format!(
+                "工程含 {} 条插件记录，尚未加载。选轨后请在扩展设置中扫描并连接。",
+                self.project.saved_inserts().len()
+            ));
+        }
         if let Some(folder) = self.folder.as_deref() {
             self.audio.create(folder, &self.project);
             self.audio.set_dag_workers(self.dag_workers);

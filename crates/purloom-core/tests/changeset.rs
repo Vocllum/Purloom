@@ -280,6 +280,11 @@ fn diff(a: &Project, b: &Project) -> ChangeSet {
         transport: a.loop_range() != b.loop_range(),
         ..ChangeSet::default()
     };
+    for &track in a.saved_inserts().keys().chain(b.saved_inserts().keys()) {
+        if a.saved_insert(track) != b.saved_insert(track) {
+            set.tracks.insert(track);
+        }
+    }
     let mut params = BTreeMap::new();
     for new in b.tracks() {
         let Some(old) = a.tracks().iter().find(|t| t.id == new.id) else {
@@ -461,5 +466,53 @@ fn seeded_streams_give_exactly_the_independent_diff_of_every_command_undo_and_re
                 "{seed:#x} {what}: {count} of {steps}"
             );
         }
+    }
+}
+
+#[test]
+fn saved_insert_changes_touch_only_the_actual_owners_through_undo_and_redo() {
+    use purloom_core::{SavedInsert, SavedInsertFormat};
+
+    let save = |track, slot_id, byte: u8| Command::SetSavedInsert {
+        track,
+        insert: Some(SavedInsert {
+            slot_id,
+            format: SavedInsertFormat::Clap,
+            stable_id: "org.example.synth".into(),
+            name: "Synth".into(),
+            version: "1".into(),
+            binary_hash: [17; 32],
+            state: [byte].into(),
+            state_hash: *blake3::hash(&[byte]).as_bytes(),
+        }),
+    };
+    let clear = |track| Command::SetSavedInsert {
+        track,
+        insert: None,
+    };
+    let mut project = world();
+    project.apply(save(A, 51, 6)).unwrap();
+    let mut history = History::new();
+
+    for (command, expected) in [
+        (save(B, 52, 6), "track=B"),
+        (save(B, 52, 8), "track=B"),
+        (clear(B), "track=B"),
+        (save(B, 52, 8), "track=B"),
+        (Command::Batch(vec![clear(B), save(C, 52, 8)]), "track=B,C"),
+        (Command::RemoveTrack { id: C }, "global track=C"),
+    ] {
+        let before = project.snapshot();
+        let done = history.do_changes(&mut project, command).unwrap();
+        let after = project.snapshot();
+        assert_eq!(done, spec(expected));
+        assert_eq!(done, diff(&before, &after));
+        assert_eq!(
+            history.undo_changes(&mut project).unwrap(),
+            Some(diff(&after, &before))
+        );
+        assert!(project == before);
+        assert_eq!(history.redo_changes(&mut project).unwrap(), Some(done));
+        assert!(project == after);
     }
 }

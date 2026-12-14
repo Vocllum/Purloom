@@ -26,6 +26,7 @@ const MIN_CHECKPOINT_INTERVAL_SECS: u32 = 15;
 
 impl Drop for V2Controller {
     fn drop(&mut self) {
+        self.plugin_scan = None;
         self.finish_active_gesture();
         if self.owned_starter_dir.is_some() && !self.studio.is_dirty() {
             let _ = self.studio.mark_recovery_clean_shutdown();
@@ -81,6 +82,7 @@ impl V2Controller {
             workbench,
             sync,
             settings_runtime,
+            plugin_scan: None,
             dialogs,
             owned_starter_dir,
             active_gesture: None,
@@ -130,6 +132,7 @@ impl V2Controller {
     }
 
     pub fn set_settings_runtime(&mut self, runtime: super::actions_settings::V2SettingsRuntime) {
+        self.invalidate_plugin_scan();
         self.apply_settings_profile_to_runtime(&runtime);
         self.settings_runtime = runtime;
     }
@@ -228,6 +231,7 @@ impl V2Controller {
             (Some(audio), Some(checkpoint)) => Some(audio.min(checkpoint)),
             (audio, checkpoint) => audio.or(checkpoint),
         };
+        self.poll_plugin_scan(now_s, &mut polled);
         self.update_auto_record_transport();
 
         v2_sync::sync_from_studio(
@@ -484,6 +488,8 @@ impl V2Controller {
         let hosted_reports = self.poll_hosted_clap_slots(&self.settings_runtime);
         self.settings_runtime
             .sync_to_vm(&mut self.workbench.vm, &hosted_reports);
+        self.workbench.vm.settings.selected_insert = self.selected_insert_vm();
+        self.sync_plugin_scan_status();
     }
 
     pub fn step(
@@ -622,7 +628,9 @@ impl V2Controller {
                     self.studio.start_waveforms();
                 }
                 StudioEvent::Saved => {
-                    if self.first_disconnected_insert().is_some() {
+                    if !self.studio.project().saved_inserts().is_empty() {
+                        self.record_notice("工程已保存。只包含已收录的插件状态，新改动请重新收录；重开需手动连接。");
+                    } else if self.first_disconnected_insert().is_some() {
                         self.record_notice("工程已保存，不含外部插件及失联记录。请重新插入。");
                     } else if self.has_temporary_inserts() {
                         self.record_notice(
@@ -1241,6 +1249,10 @@ impl V2Controller {
             | V2Action::ResetAllShortcuts
             | V2Action::ToggleDefaultClapPaths
             | V2Action::RemoveClapSearchPath(_)
+            | V2Action::ReleaseInsertConflict { .. }
+            | V2Action::SnapshotExternalInsert { .. }
+            | V2Action::RestoreSavedInsert { .. }
+            | V2Action::ForgetSavedInsert { .. }
             | V2Action::RescanClapPlugins
             | V2Action::ReloadClapWorker(_)
             | V2Action::UnquarantineClapPlugin(_)

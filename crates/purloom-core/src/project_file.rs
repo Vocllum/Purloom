@@ -24,6 +24,7 @@ pub(crate) const SHARING_CONTAINER_READER_VERSION: u64 = 8;
 pub(crate) const MIXING_HIERARCHY_READER_VERSION: u64 = 9;
 pub const PRODUCTION_EXTENSIONS_READER_VERSION: u64 = 10;
 pub const STUDIO_STATE_READER_VERSION: u64 = 11;
+pub const SAVED_INSERT_READER_VERSION: u64 = 12;
 const MAX_SHOWN_FORMAT_CHARS: usize = 64;
 pub const MAX_PROJECT_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TREE_FILE_BYTES: usize = 32 * 1024 * 1024;
@@ -93,6 +94,9 @@ pub(crate) fn excerpt(text: &str) -> String {
 
 /// Oldest reader format version that can read everything the project holds.
 pub fn required_reader(project: &Project) -> u64 {
+    if !project.saved_inserts().is_empty() {
+        return SAVED_INSERT_READER_VERSION;
+    }
     if !project.production().is_v10_only()
         || project
             .take_lanes()
@@ -210,6 +214,7 @@ fn load_with_reader(source: &str, reader_version: u64) -> Result<Project> {
             Err(error) if source.len() > MAX_TREE_FILE_BYTES => return Err(error.into()),
             Err(_) => {
                 tree_cost::check(source)?;
+                crate::saved_insert_dto::check_before_pruning(source)?;
                 let mut value: Value = serde_json::from_str(source)?;
                 prune_unknown_fields(&mut value);
                 serde_json::from_value(value)?

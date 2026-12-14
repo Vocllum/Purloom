@@ -262,6 +262,11 @@ impl Edit {
             | Self::SetClipColor { .. } => {
                 out.presentation |= self != before;
             }
+            Self::SetSavedInsert { .. } => {
+                if self != before {
+                    out.touch(track);
+                }
+            }
             Self::SetTrackIo { .. } => {
                 if self != before {
                     out.touch(track);
@@ -383,6 +388,7 @@ impl Edit {
             | Self::SetProjectStudioFlags { .. }
             | Self::SetTrackUiMeta { .. }
             | Self::SetTrackIo { .. }
+            | Self::SetSavedInsert { .. }
             | Self::SetClipColor { .. } => Vec::new(),
         }
     }

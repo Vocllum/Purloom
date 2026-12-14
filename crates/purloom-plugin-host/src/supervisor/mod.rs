@@ -19,7 +19,9 @@ mod bridge;
 mod process;
 
 pub use backend::WorkerSupervisorBackend;
-pub use bridge::{decode_midi_channel_message, DecodedMidiMessage, WorkerBridgeInstance};
+pub use bridge::{
+    decode_midi_channel_message, DecodedMidiMessage, WorkerBridgeInstance, WorkerStateReader,
+};
 pub use process::resolve_worker_binary;
 
 use bridge::{BRIDGE_MAX_EVENTS, BRIDGE_MAX_PARAM_CHANGES};

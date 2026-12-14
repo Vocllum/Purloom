@@ -18,7 +18,9 @@ use purloom_audio_io::{
 };
 use purloom_core::{AssetStatus, ClipId, Command, NewNote, Tick, TrackId};
 use purloom_engine::{ExportRange, ExportRate};
-use purloom_plugin_host::{resolve_worker_binary, PluginFormat, SupervisorConfig};
+use purloom_plugin_host::{
+    resolve_worker_binary, PluginDescriptor, PluginFormat, PluginOpaqueState, SupervisorConfig,
+};
 
 const RATE: u32 = 48_000;
 const END: Tick = Tick(480);
@@ -92,6 +94,10 @@ fn write_phrase(song: &mut HeadlessStudio) -> (TrackId, ClipId) {
 }
 
 fn assert_phrase(path: &Path, format: SampleFormat) {
+    assert_phrase_at_gain(path, format, 0.5);
+}
+
+fn assert_phrase_at_gain(path: &Path, format: SampleFormat, gain: f32) {
     let (spec, pcm) = read_wav_f32(path);
     assert_eq!(
         (spec.sample_rate, spec.channels, spec.format),
@@ -108,7 +114,7 @@ fn assert_phrase(path: &Path, format: SampleFormat) {
             7950..9750 => 100 * 55,
             _ => 0,
         };
-        let value = 0.5 * weighted_velocity as f32 / (127.0 * 128.0);
+        let value = gain * weighted_velocity as f32 / (127.0 * 128.0);
         assert!(
             (pair[0] - value).abs() <= 2.0 / 8388608.0
                 && (pair[1] + value).abs() <= 2.0 / 8388608.0,
@@ -118,6 +124,10 @@ fn assert_phrase(path: &Path, format: SampleFormat) {
 }
 
 fn export_master(song: &mut HeadlessStudio) {
+    export_master_at_gain(song, 0.5, ExportRange::Arrangement);
+}
+
+fn export_master_at_gain(song: &mut HeadlessStudio, gain: f32, range: ExportRange) {
     let output = song.temp.join("reopened.wav");
     let result = song.studio.start_export(ExportRequest {
         output: output.clone(),
@@ -125,7 +135,7 @@ fn export_master(song: &mut HeadlessStudio) {
         rate: ExportRate::Hz(RATE),
         format: OutputFormat::Pcm24,
         dither: Some(Dither::None),
-        range: ExportRange::Arrangement,
+        range,
     });
     assert!(result.message.is_none(), "{result:?}");
     song.until("master after reopening", |s| s.export_progress().is_none());
@@ -142,7 +152,7 @@ fn export_master(song: &mut HeadlessStudio) {
         (0, 0, 0)
     );
     assert_eq!(summary.frames, FRAMES as u64);
-    assert_phrase(&output, SampleFormat::Int24);
+    assert_phrase_at_gain(&output, SampleFormat::Int24, gain);
 }
 
 fn native_song() -> (HeadlessStudio, TempDir, TrackId, ClipId) {
@@ -356,4 +366,309 @@ fn isolated_vst3_print_survives_reopening_and_master_export_without_the_plugin()
         AssetIntegrity::Ok { .. }
     ));
     export_master(&mut song);
+}
+
+fn synth_descriptor(song: &mut HeadlessStudio, plugins: &TempDir) -> PluginDescriptor {
+    let [desc]: [PluginDescriptor; 1] = song
+        .studio
+        .scan_external_plugins(&[plugins.path().to_path_buf()])
+        .try_into()
+        .unwrap();
+    assert_eq!(desc.path, plugins.join("TestSynth.vst3"));
+    desc
+}
+
+fn native_preset(desc: &PluginDescriptor, gain: f32, revision: u64) -> PluginOpaqueState {
+    use purloom_plugin_host::{
+        ParamChange, PluginWorkerSupervisor, Vst3StateEnvelope, WorkerPluginSpec,
+    };
+
+    let mut worker = PluginWorkerSupervisor::spawn(
+        SupervisorConfig::default()
+            .with_worker_binary(resolve_worker_binary(None).unwrap())
+            .with_audio_format(RATE, 64)
+            .with_process_timeout(Duration::from_secs(5)),
+        WorkerPluginSpec::Vst3 {
+            path: desc.path.clone(),
+            stable_id: desc.stable_id.clone(),
+        },
+    )
+    .unwrap();
+    let result = worker.process_stereo_block(
+        &[0.0; 128],
+        &mut [0.0; 128],
+        &[ParamChange {
+            sample_offset: 0,
+            param_id: 0,
+            value: gain.into(),
+        }],
+    );
+    assert_eq!(result.fault, None);
+    let bytes = worker.save_state().unwrap();
+    let state = Vst3StateEnvelope::decode(&bytes).unwrap();
+    assert_eq!(&state.component_state[4..8], &gain.to_le_bytes());
+    assert_eq!(&state.controller_state[..4], b"TCTR");
+    PluginOpaqueState::new(desc.format, &desc.stable_id, &desc.version, bytes, revision)
+}
+
+fn refuse_untrusted_restore(song: &mut HeadlessStudio, track: TrackId, desc: PluginDescriptor) {
+    let project = song.studio.project().snapshot();
+    song.events();
+    if song
+        .studio
+        .request_saved_insert_restore(track, desc)
+        .is_ok()
+    {
+        song.until("refuse untrusted plugin", |s| !s.insert_job_pending());
+        assert_insert_warning(song);
+    }
+    assert!(!song.studio.insert_job_pending());
+    assert!(!song.studio.saved_insert_connected(track));
+    assert!(song.studio.external_plugin_status(SLOT).is_none());
+    assert_eq!(song.studio.project(), &project);
+    assert!(!song.studio.is_dirty());
+}
+
+fn assert_insert_warning(song: &mut HeadlessStudio) {
+    use purloom_app::studio::NoticeKind;
+    let events = song.events();
+    let warned = events.iter().any(|e| {
+        matches!(
+            e,
+            StudioEvent::Notice {
+                kind: NoticeKind::Warning | NoticeKind::Error,
+                text,
+            } if !text.is_empty()
+        )
+    });
+    assert!(warned, "{events:?}");
+}
+
+#[test]
+fn saved_insert_requires_a_local_scan_then_restores_the_audible_native_preset() {
+    let (mut song, plugins, track, clip) = native_song();
+    let desc = synth_descriptor(&mut song, &plugins);
+    let folder = song.studio.folder().unwrap().to_path_buf();
+    let original = song.studio.project().note_clip(clip).unwrap().clone();
+    let gain = 0.375;
+    let applied = native_preset(&desc, gain, 7);
+    song.studio
+        .save_external_plugin_state(SLOT, applied.clone());
+    song.studio.recover_external_plugin(SLOT).unwrap();
+    song.settle_audio();
+    let queued = native_preset(&desc, 0.625, 8);
+    song.studio.save_external_plugin_state(SLOT, queued);
+    assert!(song.studio.project().saved_insert(track).is_none());
+    let history = song.studio.history().undo_len();
+    song.studio.request_insert_snapshot(SLOT).unwrap();
+    assert!(song.studio.insert_job_pending());
+    assert!(song.studio.project().saved_insert(track).is_none());
+    song.until("snapshot live VST3", |s| !s.insert_job_pending());
+    assert!(
+        song.studio.saved_insert_connected(track),
+        "{:?}",
+        song.events()
+    );
+    let saved = song.studio.project().saved_insert(track).unwrap().clone();
+    assert_eq!(saved.slot_id, SLOT);
+    assert_eq!(saved.format, purloom_core::SavedInsertFormat::Vst3);
+    assert_eq!(saved.stable_id, desc.stable_id);
+    assert_eq!(saved.version, desc.version);
+    assert_eq!(saved.state.as_ref(), applied.verified_bytes().unwrap());
+    assert_eq!(saved.state_hash, applied.blake3_hash);
+    assert_eq!(song.studio.history().undo_len(), history + 1);
+    song.studio.request(Request::Save);
+    song.idle();
+    assert!(!song.studio.is_dirty());
+    drop(song.studio);
+    drop(song.playback.borrow_mut().take());
+    let trace = plugins.join("test_synth_vst3.rs.trace");
+    fs::write(&trace, "").unwrap();
+    song.studio = Studio::open_folder(&folder, Services::headless()).unwrap();
+    song.idle();
+    assert_eq!(song.studio.project().saved_insert(track), Some(&saved));
+    assert_eq!(song.studio.project().note_clip(clip), Some(&original));
+    assert!(!song.studio.saved_insert_connected(track));
+    assert!(song.studio.external_plugin_status(SLOT).is_none());
+    assert!(!song.studio.insert_job_pending());
+
+    let outputs = song.temp.join("blocked");
+    fs::create_dir(&outputs).unwrap();
+    let refused = song.studio.start_export(ExportRequest {
+        output: outputs.join("unresolved.wav"),
+        engine_rate: RATE,
+        rate: ExportRate::Hz(RATE),
+        format: OutputFormat::Pcm24,
+        dither: Some(Dither::None),
+        range: ExportRange::Arrangement,
+    });
+    assert!(refused.message.is_some(), "{refused:?}");
+    assert!(song.studio.export_progress().is_none());
+    assert_eq!(fs::read_dir(&outputs).unwrap().count(), 0);
+    song.studio.configure_plugin_worker(
+        SupervisorConfig::default()
+            .with_worker_binary(resolve_worker_binary(None).unwrap())
+            .with_process_timeout(Duration::from_secs(5)),
+    );
+    refuse_untrusted_restore(&mut song, track, desc);
+    assert_eq!(fs::read_to_string(&trace).unwrap(), "");
+    let verified = synth_descriptor(&mut song, &plugins);
+    let mut wrong = verified.clone();
+    wrong.stable_id.push_str(".wrong");
+    refuse_untrusted_restore(&mut song, track, wrong);
+    let mut wrong = verified.clone();
+    wrong.version.push_str(".wrong");
+    refuse_untrusted_restore(&mut song, track, wrong);
+    let mut wrong = verified.clone();
+    wrong.path = plugins.join("unscanned.vst3");
+    refuse_untrusted_restore(&mut song, track, wrong);
+    let history = song.studio.history().undo_len();
+    song.studio
+        .request_saved_insert_restore(track, verified)
+        .unwrap();
+    assert!(song.studio.insert_job_pending());
+    assert!(!song.studio.saved_insert_connected(track));
+    song.until("restore native VST3", |s| !s.insert_job_pending());
+    assert!(
+        song.studio.saved_insert_connected(track),
+        "{:?}",
+        song.events()
+    );
+    assert_eq!(
+        song.studio.external_plugin_status(SLOT),
+        Some(purloom_plugin_host::PluginStatus::Ready)
+    );
+    assert!(fs::read_to_string(&trace).unwrap().contains("processing"));
+    assert_eq!(song.studio.project().saved_insert(track), Some(&saved));
+    assert_eq!(song.studio.history().undo_len(), history);
+    assert!(!song.studio.is_dirty());
+    let generation = song.studio.external_plugin_generation(SLOT).unwrap();
+    let (fence, restores) = song.studio.recover_external_plugin(SLOT).unwrap();
+    assert_eq!(fence.worker_generation, generation.next());
+    assert_eq!(restores.len(), 1, "worker restart lost the project state");
+    assert!(song.studio.saved_insert_connected(track));
+    assert_eq!(song.studio.history().undo_len(), history);
+    export_master_at_gain(&mut song, gain, ExportRange::Ticks(Tick(0)..END));
+}
+
+#[test]
+fn saved_insert_rejects_a_stale_snapshot_even_if_undo_restores_the_track_id() {
+    let (mut song, _plugins, track, clip) = native_song();
+    let history = song.studio.history().undo_len();
+    song.studio.request_insert_snapshot(SLOT).unwrap();
+    assert!(song.studio.insert_job_pending());
+    assert!(song.studio.remove_tracks(&[track]).changed);
+    assert!(song.studio.project().track(track).is_none());
+    assert!(song.studio.undo().changed);
+    song.until("reject snapshot after delete and undo", |s| {
+        !s.insert_job_pending()
+    });
+    assert!(song.studio.project().note_clip(clip).is_some());
+    assert!(song.studio.project().saved_insert(track).is_none());
+    assert!(!song.studio.saved_insert_connected(track));
+    assert!(song.studio.external_plugin_status(SLOT).is_none());
+    assert_eq!(song.studio.history().undo_len(), history);
+    assert!(song.studio.can_redo());
+}
+
+#[test]
+fn saved_insert_snapshot_failure_leaves_the_last_good_preset_and_history_intact() {
+    let (mut song, plugins, track, _) = native_song();
+    let desc = synth_descriptor(&mut song, &plugins);
+    let preset = native_preset(&desc, 0.75, 7);
+    song.studio.save_external_plugin_state(SLOT, preset);
+    song.studio.recover_external_plugin(SLOT).unwrap();
+    song.studio.request_insert_snapshot(SLOT).unwrap();
+    song.until("first native snapshot", |s| !s.insert_job_pending());
+    assert!(song.studio.project().saved_insert(track).is_some());
+    let project = song.studio.project().snapshot();
+    let history = song.studio.history().undo_len();
+    let revision = song.studio.revision();
+    fs::write(
+        plugins.join("test_synth_vst3.rs.fault"),
+        "get-component-state",
+    )
+    .unwrap();
+    song.events();
+    song.studio.request_insert_snapshot(SLOT).unwrap();
+    assert!(song.studio.insert_job_pending());
+    song.until("refused native snapshot", |s| !s.insert_job_pending());
+    assert_insert_warning(&mut song);
+    assert_eq!(song.studio.project(), &project);
+    assert_eq!(song.studio.history().undo_len(), history);
+    assert_eq!(song.studio.revision(), revision);
+    assert!(song.studio.saved_insert_connected(track));
+}
+
+#[test]
+fn saved_insert_capture_does_not_let_a_save_publish_an_outdated_project() {
+    let (mut song, _plugins, track, _) = native_song();
+    let dest = song.temp.join("stale");
+    let original = song.studio.folder().unwrap().to_path_buf();
+    song.studio.request_insert_snapshot(SLOT).unwrap();
+    let save = song.studio.request(Request::Save);
+    assert!(save.message.is_some_and(|m| m.contains("插件")));
+    assert!(!song.studio.jobs().saving);
+    assert!(song.studio.save_as(dest.clone()).is_err());
+    assert!(!dest.exists());
+    assert_eq!(song.studio.folder().unwrap(), original);
+    song.until("await explicit capture", |s| !s.insert_job_pending());
+    assert!(song.studio.saved_insert_connected(track));
+    assert!(song.studio.is_dirty());
+    song.studio.save_as(dest.clone()).unwrap();
+    let opened = Studio::open_folder(&dest, Services::headless()).unwrap();
+    assert_eq!(
+        opened.project().saved_insert(track),
+        song.studio.project().saved_insert(track)
+    );
+}
+
+#[test]
+fn saved_insert_reload_without_scan_authority_preserves_the_current_worker() {
+    let (mut song, _plugins, track, _) = native_song();
+    song.studio.request_insert_snapshot(SLOT).unwrap();
+    song.until("capture before scan revoked", |s| !s.insert_job_pending());
+    assert!(song.studio.saved_insert_connected(track));
+    let generation = song.studio.external_plugin_generation(SLOT);
+    assert!(song.studio.scan_external_plugins(&[]).is_empty());
+    assert!(
+        song.studio.recover_external_plugin(SLOT).is_err(),
+        "reload must not bypass the project pin"
+    );
+    assert_eq!(song.studio.external_plugin_generation(SLOT), generation);
+    assert!(song.studio.saved_insert_connected(track));
+}
+
+#[test]
+fn saved_insert_capture_is_cancelled_by_a_play_stop_pair_between_polls() {
+    use purloom_app::legacy_domain::timeline::{GridMode, Viewport};
+    use purloom_app::{AppAction, ViewContext};
+    let (mut song, _plugins, track, _) = native_song();
+    let context = ViewContext {
+        viewport: Viewport {
+            left: 0.0,
+            scale: 4.0,
+        },
+        width_px: 1200.0,
+        grid: GridMode {
+            adaptive: false,
+            step: 15,
+        },
+        mac: false,
+    };
+    let revision = song.studio.revision();
+    song.studio.request_insert_snapshot(SLOT).unwrap();
+    for _ in 0..2 {
+        assert!(song
+            .studio
+            .perform(AppAction::PlayStop, context)
+            .message
+            .is_none());
+    }
+    assert_eq!(song.studio.revision(), revision);
+    song.until("reject stale capture after transport", |s| {
+        !s.insert_job_pending()
+    });
+    assert!(song.studio.project().saved_insert(track).is_none());
+    assert_eq!(song.studio.revision(), revision);
 }

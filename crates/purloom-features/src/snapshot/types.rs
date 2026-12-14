@@ -1496,6 +1496,26 @@ pub enum V2Action {
     ToggleDefaultClapPaths,
     RemoveClapSearchPath(usize),
     RescanClapPlugins,
+    SnapshotExternalInsert {
+        track: u64,
+        slot_id: u64,
+    },
+    RestoreSavedInsert {
+        track: u64,
+        slot_id: u64,
+    },
+    ForgetSavedInsert {
+        track: u64,
+        slot_id: u64,
+    },
+    ReleaseInsertConflict {
+        track: u64,
+        slot_id: u64,
+        live_track: u64,
+        live_slot: u64,
+        epoch: u64,
+        revision: u64,
+    },
     ReloadClapWorker(u64),
     UnquarantineClapPlugin(String),
     BypassClapSlot(u64),

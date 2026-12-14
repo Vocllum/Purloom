@@ -254,3 +254,90 @@ fn project_folder_plays_the_same_samples_as_its_explicit_file() {
     assert!(folder.rendered == direct.rendered);
     assert_eq!(folder.sim.live_streams(), 0);
 }
+
+fn saved_insert_song(format: purloom_core::SavedInsertFormat) -> Scene {
+    use purloom_core::{SavedInsert, SavedInsertFormat};
+    use purloom_engine::{PluginFormat, PluginOpaqueState};
+
+    let mut scene = Scene::new("saved-insert");
+    let (asset, _) = scene.wav(9_600, 48_000);
+    scene.clip(asset, 9_600);
+    let track = scene.project.tracks()[0].id;
+    let plugin = match format {
+        SavedInsertFormat::Clap => PluginFormat::Clap,
+        SavedInsertFormat::Vst3 => PluginFormat::Vst3,
+    };
+    let opaque = PluginOpaqueState::new(plugin, "test.unavailable", "1", Vec::new(), 1);
+    scene.run(Command::SetSavedInsert {
+        track,
+        insert: Some(SavedInsert {
+            slot_id: 791,
+            format,
+            stable_id: opaque.plugin_id,
+            name: "Unavailable".into(),
+            version: opaque.version,
+            binary_hash: [31; 32],
+            state: opaque.blob,
+            state_hash: opaque.blake3_hash,
+        }),
+    });
+    scene
+        .project
+        .save_atomic(scene.dir.join("project.purloom"))
+        .unwrap();
+    scene
+}
+
+#[test]
+fn saved_insert_play_refuses_dry_audio_before_probing_even_when_muted() {
+    use purloom_core::SavedInsertFormat;
+    for format in [SavedInsertFormat::Clap, SavedInsertFormat::Vst3] {
+        let scene = saved_insert_song(format);
+        let file = scene.dir.join("project.purloom");
+        let before = fs::read(&file).unwrap();
+        for (path, mute, seconds) in [(&file, false, None), (&scene.dir, true, Some(0.1))] {
+            let played = play(path, DeviceSelector::Default, mute, seconds);
+            assert_eq!(played.code, 1, "{}", played.err);
+            assert!(
+                played.err.contains("saved external plugin slot 791")
+                    && played.err.contains("Studio"),
+                "{}",
+                played.err
+            );
+            assert!(played.out.is_empty() && played.rendered.is_empty());
+            assert!(played.sim.probes().is_empty() && played.sim.opens().is_empty());
+        }
+        assert_eq!(fs::read(file).unwrap(), before);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", feature = "linux-audio")))]
+#[test]
+fn saved_insert_play_cli_reports_the_unconnected_slot_before_backend_setup() {
+    use std::process::Command as Process;
+
+    let scene = saved_insert_song(purloom_core::SavedInsertFormat::Clap);
+    let binary = env!("CARGO_BIN_EXE_purloom");
+    let run = |command: &str, flags: &[&str]| {
+        Process::new(binary)
+            .arg(command)
+            .arg(&scene.dir)
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let inspect = run("inspect", &["--json"]);
+    assert!(inspect.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(report["status"], "ok");
+    let usage = run("play", &["--json"]);
+    assert_eq!(usage.status.code(), Some(2));
+    let result = run("play", &["--mute", "--seconds", "1"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    let message = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        message.contains("saved external plugin slot 791"),
+        "{message}"
+    );
+}

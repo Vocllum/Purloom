@@ -225,6 +225,13 @@ impl Edit {
                 flags.snap_division.as_ref().map_or(0, String::len)
                     + flags.grid_division.as_ref().map_or(0, String::len)
             }
+            Self::SetSavedInsert { insert, .. } => insert.as_ref().map_or(0, |s| {
+                s.state.len()
+                    + 2 * size_of::<usize>()
+                    + s.stable_id.capacity()
+                    + s.name.capacity()
+                    + s.version.capacity()
+            }),
             Self::SetTrackUiMeta { meta, .. } => meta
                 .as_ref()
                 .and_then(|m| m.active_automation_target.as_ref())

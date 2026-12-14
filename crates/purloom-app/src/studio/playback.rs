@@ -351,6 +351,7 @@ impl Studio {
         if let Err(error) = admitted {
             return Applied::failed(&error);
         }
+        self.invalidate_insert_job_for_transport();
         self.audio.play_requested |= starts_transport;
         self.audio.restart_polls = RESTART_POLLS;
         Applied::default()
@@ -487,6 +488,7 @@ impl Studio {
         self.drain_worker();
         self.poll_preview();
         self.poll_waveforms();
+        self.poll_insert_job();
         self.poll_export();
         let due = now.is_finite()
             && self
@@ -505,7 +507,8 @@ impl Studio {
 
     fn polled(&self) -> Polled {
         let jobs = self.jobs();
-        let working = jobs.saving
+        let working = self.insert_job_pending()
+            || jobs.saving
             || jobs.opening
             || jobs.importing > 0
             || jobs.suite_files > 0
@@ -649,6 +652,7 @@ impl Studio {
             .ok_or(super::RecordingError::TransportUnavailable)?;
         port.play_after_count_in(marker, spec)
             .map_err(|_| super::RecordingError::TransportUnavailable)?;
+        self.invalidate_insert_job_for_transport();
         self.audio.play_requested = true;
         self.audio.restart_polls = RESTART_POLLS;
         Ok(())
@@ -664,6 +668,7 @@ impl Studio {
     pub(super) fn start_recording_transport(&mut self, marker: Tick) {
         if let Some(port) = self.audio.port.as_mut() {
             port.play_from(marker);
+            self.invalidate_insert_job_for_transport();
             self.audio.play_requested = true;
             self.audio.restart_polls = RESTART_POLLS;
         }
@@ -716,6 +721,7 @@ impl Studio {
             port.seek(start);
             Some(start)
         };
+        self.invalidate_insert_job_for_transport();
         if let Some(start) = start {
             self.editor.set_play_start(start.0 as f64);
         }

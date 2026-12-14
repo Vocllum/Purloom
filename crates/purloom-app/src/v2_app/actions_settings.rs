@@ -515,6 +515,7 @@ impl V2SettingsRuntime {
                 .map(|p| p.display().to_string())
                 .collect(),
             include_default_clap_paths: self.profile.include_default_clap_paths,
+            selected_insert: None,
             clap_scan_summary: self.scan_summary(),
             clap_plugins,
         };
@@ -793,6 +794,88 @@ fn clean_custom_theme_base(raw: &str, fallback: &str) -> String {
 }
 
 impl V2Controller {
+    pub(super) fn selected_insert_vm(
+        &self,
+    ) -> Option<purloom_features::dialogs_settings::SelectedInsertVm> {
+        let track = TrackId(self.workbench.vm.selected_track_id);
+        let target = self.studio.project().track(track)?;
+        let card = self.studio.selected_insert(track)?;
+        Some(purloom_features::dialogs_settings::SelectedInsertVm {
+            track: track.0,
+            slot_id: card.slot_id,
+            track_name: target.name.clone(),
+            plugin_name: card.plugin_name.to_owned(),
+            conflict: card.conflict.map(|live| {
+                let name = self
+                    .studio
+                    .project()
+                    .track(live.live_track)
+                    .map(|t| t.name.as_str())
+                    .unwrap_or("未知轨道");
+                purloom_features::dialogs_settings::InsertConflictVm {
+                    live_track: live.live_track.0,
+                    live_slot: live.live_slot,
+                    epoch: self.studio.plugin_topology_epoch(),
+                    revision: self.studio.revision(),
+                    live_name: format!("{name} · {}", live.name),
+                }
+            }),
+            saved: card.saved,
+            connected: card.connected,
+            can_snapshot: card.can_snapshot,
+            busy: card.busy || self.plugin_scan.is_some(),
+        })
+    }
+
+    fn apply_insert_state_action(
+        &mut self,
+        action: &V2Action,
+        track: u64,
+        slot_id: u64,
+    ) -> Result<(), String> {
+        let current = self
+            .selected_insert_vm()
+            .filter(|vm| vm.track == track && vm.slot_id == slot_id && !vm.busy && track != 0)
+            .ok_or("轨道、插件或当前任务已变更，请重新选择。")?;
+        match action {
+            V2Action::SnapshotExternalInsert { .. }
+                if current.connected && current.can_snapshot =>
+            {
+                self.studio.request_insert_snapshot(slot_id)
+            }
+            V2Action::ReleaseInsertConflict {
+                live_track,
+                live_slot,
+                epoch,
+                revision,
+                ..
+            } => {
+                self.studio.release_insert_conflict(
+                    TrackId(track),
+                    slot_id,
+                    TrackId(*live_track),
+                    *live_slot,
+                    *epoch,
+                    *revision,
+                )?;
+                self.record_notice("临时插件已断开。请在插件页重新连接已保存的音色。");
+                Ok(())
+            }
+            _ if current.conflict.is_some() => {
+                Err("当前插件与原记录冲突，请先核对要保留的音色。".to_owned())
+            }
+            V2Action::RestoreSavedInsert { .. } if current.saved && !current.connected => {
+                self.studio.restore_scanned_insert(TrackId(track), slot_id)
+            }
+            V2Action::ForgetSavedInsert { .. } if current.saved => {
+                self.studio.forget_saved_insert(TrackId(track), slot_id)?;
+                self.record_notice("已移除工程中的插件记录，可撤销。已连接的实例不受影响。");
+                Ok(())
+            }
+            _ => Err("插件当前不可执行此操作，请先检查连接和状态。".to_owned()),
+        }
+    }
+
     pub(super) fn apply_settings_action(&mut self, action: &V2Action) {
         match action {
             // I. Audio Settings & Window Controls (5 variants)
@@ -831,6 +914,9 @@ impl V2Controller {
                     return;
                 }
                 self.finish_active_gesture();
+                if self.plugin_scan.is_some() {
+                    self.invalidate_plugin_scan();
+                }
                 self.request_project_transition(Request::Close);
             }
 
@@ -988,6 +1074,9 @@ impl V2Controller {
                 self.settings_runtime = rt;
             }
             V2Action::ToggleDefaultClapPaths => {
+                self.invalidate_plugin_scan();
+                self.settings_runtime.last_scan_report = None;
+                self.settings_runtime.last_scan_error = None;
                 self.settings_runtime.profile.include_default_clap_paths =
                     !self.settings_runtime.profile.include_default_clap_paths;
                 let _ = self.settings_runtime.persist_profile();
@@ -998,12 +1087,15 @@ impl V2Controller {
                 let _ = self.remove_clap_search_path(&mut rt, *idx);
                 self.settings_runtime = rt;
             }
-            V2Action::RescanClapPlugins => {
-                let mut rt =
-                    std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
-                let _ = self.scan_clap_plugins(&mut rt);
-                self.settings_runtime = rt;
+            V2Action::ReleaseInsertConflict { track, slot_id, .. }
+            | V2Action::SnapshotExternalInsert { track, slot_id }
+            | V2Action::RestoreSavedInsert { track, slot_id }
+            | V2Action::ForgetSavedInsert { track, slot_id } => {
+                if let Err(err) = self.apply_insert_state_action(action, *track, *slot_id) {
+                    self.record_error(err);
+                }
             }
+            V2Action::RescanClapPlugins => self.start_plugin_scan(),
             V2Action::ReloadClapWorker(slot_id) => {
                 let rt =
                     std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
@@ -1011,6 +1103,10 @@ impl V2Controller {
                 self.settings_runtime = rt;
             }
             V2Action::UnquarantineClapPlugin(path) => {
+                if self.plugin_scan.is_some() {
+                    self.record_notice("请等待扫描结束后再解除隔离。");
+                    return;
+                }
                 let mut rt =
                     std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
                 let _ = self.unquarantine_clap_plugin(&mut rt, Path::new(path));
@@ -1813,12 +1909,7 @@ impl V2Controller {
         &mut self,
         runtime: &mut V2SettingsRuntime,
     ) -> Result<ScanReport, String> {
-        let mut config = ScannerConfig::default()
-            .with_custom_paths(runtime.profile.clap_search_paths.clone())
-            .with_include_default_paths(runtime.profile.include_default_clap_paths);
-        if let Some(path) = runtime.scan_cache_path.as_deref() {
-            config = config.with_cache_path(path);
-        }
+        let config = runtime.plugin_scan_config();
         let probe = OutOfProcessWorkerProbe::new(config.probe_timeout);
         self.scan_clap_plugins_with_probe(runtime, config, probe)
     }
@@ -1829,6 +1920,9 @@ impl V2Controller {
         config: ScannerConfig,
         probe: P,
     ) -> Result<ScanReport, String> {
+        if self.plugin_scan.is_some() {
+            self.invalidate_plugin_scan();
+        }
         let mut scanner = match PluginScanner::with_probe(config, probe) {
             Ok(s) => s,
             Err(err) => {
@@ -1848,6 +1942,8 @@ impl V2Controller {
                     let _ = runtime.scan_cache.save_atomic(path);
                 }
                 runtime.last_scan_error = None;
+                self.studio
+                    .use_local_insert_scan(&runtime.scan_cache, &report);
                 runtime.last_scan_report = Some(report.clone());
                 self.record_notice(format!(
                     "CLAP scan complete: {} verified, {} quarantined",
@@ -1871,6 +1967,9 @@ impl V2Controller {
         path: PathBuf,
     ) -> Result<(), String> {
         if !path.as_os_str().is_empty() && !runtime.profile.clap_search_paths.contains(&path) {
+            self.invalidate_plugin_scan();
+            runtime.last_scan_report = None;
+            runtime.last_scan_error = None;
             runtime.profile.clap_search_paths.push(path);
             runtime.persist_profile()?;
         }
@@ -1883,6 +1982,9 @@ impl V2Controller {
         index: usize,
     ) -> Result<(), String> {
         if index < runtime.profile.clap_search_paths.len() {
+            self.invalidate_plugin_scan();
+            runtime.last_scan_report = None;
+            runtime.last_scan_error = None;
             runtime.profile.clap_search_paths.remove(index);
             runtime.persist_profile()?;
         }
@@ -1894,6 +1996,9 @@ impl V2Controller {
         runtime: &mut V2SettingsRuntime,
         plugin_path: &Path,
     ) -> Result<bool, String> {
+        if self.plugin_scan.is_some() {
+            self.invalidate_plugin_scan();
+        }
         let removed = runtime.scan_cache.unquarantine(plugin_path);
         if removed {
             if let Some(cache_path) = runtime.scan_cache_path.as_deref() {
@@ -2490,6 +2595,25 @@ mod tests {
     }
 
     #[test]
+    fn n3l_rescan_does_not_publish_inside_the_ui_action() {
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let ctrl = app.controller_mut();
+        ctrl.settings_runtime.profile.include_default_clap_paths = false;
+        ctrl.settings_runtime.profile.clap_search_paths.clear();
+        assert!(ctrl.settings_runtime.scan_cache_path.is_none());
+        ctrl.dispatch_actions(&[V2Action::RescanClapPlugins]);
+        assert!(ctrl.settings_runtime.last_scan_report.is_none());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ctrl.settings_runtime.last_scan_report.is_none() {
+            assert!(Instant::now() < deadline, "{:?}", ctrl.last_error());
+            ctrl.poll_and_sync(1.0);
+            std::thread::yield_now();
+        }
+        let report = ctrl.settings_runtime.last_scan_report.as_ref().unwrap();
+        assert_eq!(report.discovered_candidates, 0);
+    }
+
+    #[test]
     fn clap_scan_quarantine_and_worker_reload_work_end_to_end() {
         let dir = TempSettingsDir::new("clap");
         let clap_dir = dir.0.join("clap");
@@ -2950,5 +3074,167 @@ mod tests {
             assert_eq!(reloaded.pack.name, expected);
             assert_eq!(reloaded.pack.id, pack.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod selected_insert_controller_tests {
+    use crate::studio::Services;
+    use crate::v2_app::V2HeadlessApp;
+    use purloom_audio_io::ContentDigest;
+    use purloom_core::{Command, History, SavedInsert, SavedInsertFormat, TrackId, TrackKind};
+    use purloom_features::dialogs_settings::SettingsTab;
+    use purloom_features::V2Action;
+
+    fn put(app: &mut V2HeadlessApp, track: TrackId, slot_id: u64, format: SavedInsertFormat) {
+        let bytes = slot_id.to_le_bytes();
+        let insert = SavedInsert {
+            slot_id,
+            format,
+            stable_id: format!("test.unscanned.{slot_id}"),
+            name: format!("未连接音源 {slot_id}"),
+            version: "1.0".into(),
+            binary_hash: [77; 32],
+            state_hash: *ContentDigest::from_bytes(&bytes).as_bytes(),
+            state: std::sync::Arc::from(bytes.as_slice()),
+        };
+        assert!(
+            app.studio_mut()
+                .commit(Command::SetSavedInsert {
+                    track,
+                    insert: Some(insert)
+                })
+                .changed
+        );
+    }
+
+    fn song() -> (V2HeadlessApp, TrackId, TrackId) {
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let mut tracks = app
+            .studio()
+            .project()
+            .tracks()
+            .iter()
+            .filter(|track| track.kind == TrackKind::AudioOrInstrument)
+            .map(|track| track.id);
+        let a = tracks.next().unwrap();
+        let b = tracks.next().unwrap();
+        put(&mut app, a, 901, SavedInsertFormat::Vst3);
+        put(&mut app, b, 902, SavedInsertFormat::Clap);
+        app.workbench_mut()
+            .open_preferences_tab(SettingsTab::Extensions);
+        app.dispatch_actions(&[V2Action::SelectTrack(a.0)]);
+        (app, a, b)
+    }
+
+    fn check_card(app: &V2HeadlessApp, track: TrackId, slot_id: u64) {
+        let card = app
+            .vm()
+            .settings
+            .selected_insert
+            .as_ref()
+            .expect("selected insert");
+        assert_eq!(
+            (app.vm().selected_track_id, card.track, card.slot_id),
+            (track.0, track.0, slot_id)
+        );
+        assert_eq!(
+            card.track_name,
+            app.studio().project().track(track).unwrap().name
+        );
+        assert_eq!(
+            card.plugin_name,
+            app.studio().project().saved_insert(track).unwrap().name
+        );
+        assert!(card.saved && !card.connected && !card.can_snapshot && !card.busy);
+        assert!(!app.studio().saved_insert_connected(track));
+        assert!(!app.studio().insert_job_pending());
+        assert!(app.studio().external_plugin_slot_latencies().is_empty());
+    }
+
+    fn rejected(app: &mut V2HeadlessApp, actions: &[V2Action]) {
+        let before = app.studio().project().snapshot();
+        let revision = app.studio().revision();
+        let undo = app.studio().history().undo_len();
+        app.dispatch_actions(actions);
+        assert_eq!(app.studio().project(), &before, "{actions:?}");
+        assert_eq!(app.studio().revision(), revision);
+        assert_eq!(app.studio().history().undo_len(), undo);
+        assert!(!app.studio().insert_job_pending());
+        assert!(app.studio().external_plugin_slot_latencies().is_empty());
+    }
+
+    #[test]
+    fn selected_insert_controller_requires_a_real_local_match_and_live_worker() {
+        let (mut app, a, b) = song();
+        for (track, slot_id) in [(a, 901), (b, 902)] {
+            app.dispatch_actions(&[V2Action::SelectTrack(track.0)]);
+            check_card(&app, track, slot_id);
+            for action in [
+                V2Action::RestoreSavedInsert {
+                    track: track.0,
+                    slot_id,
+                },
+                V2Action::SnapshotExternalInsert {
+                    track: track.0,
+                    slot_id,
+                },
+            ] {
+                let notices = app.controller().notices().len();
+                rejected(&mut app, &[action]);
+                assert!(
+                    app.controller().notices().len() > notices,
+                    "missing explanation for unavailable plugin"
+                );
+                check_card(&app, track, slot_id);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_insert_controller_revalidates_track_and_slot_before_one_undoable_forget() {
+        let (mut app, a, b) = song();
+        check_card(&app, a, 901);
+        let forget = |track: TrackId, slot_id| V2Action::ForgetSavedInsert {
+            track: track.0,
+            slot_id,
+        };
+        rejected(&mut app, &[V2Action::SelectTrack(b.0), forget(a, 901)]);
+        check_card(&app, b, 902);
+        rejected(&mut app, &[forget(a, 901)]);
+        rejected(&mut app, &[forget(TrackId(u64::MAX), 902)]);
+        rejected(&mut app, &[forget(b, 901)]);
+        app.dispatch_actions(&[V2Action::SelectTrack(a.0)]);
+        check_card(&app, a, 901);
+        put(&mut app, a, 903, SavedInsertFormat::Vst3);
+        rejected(&mut app, &[forget(a, 901)]);
+        check_card(&app, a, 903);
+
+        let before = app.studio().project().snapshot();
+        let mut without = before.snapshot();
+        History::new()
+            .do_changes(
+                &mut without,
+                Command::SetSavedInsert {
+                    track: a,
+                    insert: None,
+                },
+            )
+            .unwrap();
+        let undo = app.studio().history().undo_len();
+        app.dispatch_actions(&[forget(a, 903), forget(a, 903)]);
+        assert_eq!(app.studio().project(), &without);
+        assert_eq!(app.studio().history().undo_len(), undo + 1);
+        assert!(app.vm().settings.selected_insert.is_none());
+        app.dispatch_actions(&[V2Action::Undo]);
+        assert_eq!(app.studio().project(), &before);
+        assert_eq!(app.studio().history().undo_len(), undo);
+        assert_eq!(app.studio().history().redo_len(), 1);
+        check_card(&app, a, 903);
+        app.dispatch_actions(&[V2Action::Redo]);
+        assert_eq!(app.studio().project(), &without);
+        assert!(app.vm().settings.selected_insert.is_none());
+        app.dispatch_actions(&[V2Action::SelectTrack(b.0)]);
+        check_card(&app, b, 902);
     }
 }

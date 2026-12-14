@@ -789,3 +789,100 @@ fn the_error_messages_state_what_is_wrong() {
     assert!(std::error::Error::source(&compile).is_some());
     assert!(std::error::Error::source(&ExportError::TooLarge).is_none());
 }
+
+mod saved_insert_export {
+    use super::*;
+    use purloom_core::{SavedInsert, SavedInsertFormat};
+    use purloom_engine::{
+        export_project_with_dag_workers, export_project_with_edge_fade,
+        export_project_with_inserts, make_mock_descriptor, HostedPluginSlot, MockPluginBackend,
+        PluginDescriptor, PluginFormat, PluginOpaqueState,
+    };
+
+    fn pending() -> (Studio, TrackId, PluginDescriptor) {
+        let (mut studio, _, track) = one_clip(4800);
+        let desc = make_mock_descriptor(98, "test.synth", PluginFormat::Clap, 0);
+        let state =
+            PluginOpaqueState::new(desc.format, &desc.stable_id, &desc.version, vec![14, 27], 1);
+        studio
+            .project
+            .apply(Command::SetSavedInsert {
+                track,
+                insert: Some(SavedInsert {
+                    slot_id: 71,
+                    format: SavedInsertFormat::Clap,
+                    stable_id: desc.stable_id.clone(),
+                    name: desc.name.clone(),
+                    version: desc.version.clone(),
+                    binary_hash: *purloom_audio_io::ContentDigest::from_bytes(
+                        b"trusted local binary",
+                    )
+                    .as_bytes(),
+                    state: state.blob,
+                    state_hash: state.blake3_hash,
+                }),
+            })
+            .unwrap();
+        (studio, track, desc)
+    }
+
+    #[test]
+    fn all_wav_writers_refuse_a_silent_dry_fallback_before_asset_io() {
+        let (studio, _, _) = pending();
+        let project = &studio.project;
+        let registry = registry();
+        let settings = float_settings();
+        for route in ["plain", "dag", "fade", "slots"] {
+            let mut store = studio.store(BUDGET);
+            let mut out = Vec::new();
+            let result = match route {
+                "plain" => {
+                    export_project(project, &mut store, &registry, RATE, &settings, &mut out)
+                }
+                "dag" => export_project_with_dag_workers(
+                    project, &mut store, &registry, RATE, &settings, 2, &mut out,
+                ),
+                "fade" => export_project_with_edge_fade(
+                    project, &mut store, &registry, RATE, &settings, 1.0, &mut out,
+                ),
+                _ => export_project_with_inserts(
+                    project,
+                    &mut store,
+                    &registry,
+                    RATE,
+                    &settings,
+                    1,
+                    vec![],
+                    &mut out,
+                ),
+            };
+            let error = result.expect_err(route);
+            assert!(error.to_string().contains("71"), "{route}: {error}");
+            assert!(out.is_empty(), "{route}");
+            assert_eq!(store.resident_bytes(), 0, "{route}");
+        }
+    }
+
+    #[test]
+    fn a_matching_slot_id_and_descriptor_are_not_a_verified_render() {
+        let (studio, track, desc) = pending();
+        let mut backend = MockPluginBackend::new();
+        let _control = backend.register_plugin(desc.clone(), 0.5);
+        let impostor =
+            HostedPluginSlot::instantiate(71, track.0, 1, &mut backend, desc, RATE, 1024).unwrap();
+        let mut out = Vec::new();
+        let error = export_project_with_inserts(
+            &studio.project,
+            &mut studio.store(BUDGET),
+            &registry(),
+            RATE,
+            &float_settings(),
+            1,
+            vec![impostor],
+            &mut out,
+        )
+        .expect_err("unproven worker must not replace saved sound");
+        assert!(error.to_string().contains("71"), "{error}");
+        assert!(out.is_empty());
+    }
+}

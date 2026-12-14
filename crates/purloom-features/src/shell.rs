@@ -1130,6 +1130,13 @@ impl V2Workbench {
         if self.active_dialog.is_some() {
             self.sync_settings_vm_from_workspace();
         }
+        self.settings_state
+            .retain_insert_release(match self.active_dialog {
+                Some(ShellDialogSlot::Preferences { .. }) => {
+                    self.vm.settings.selected_insert.as_ref()
+                }
+                _ => None,
+            });
         let mut dialog_l = self
             .active_dialog
             .as_ref()
@@ -3619,7 +3626,7 @@ fn paint_active_dialog(
                 ShellDialogSlot::DeleteTrackWithInsert { target } => (
                     "删除这条轨道和外部插件？",
                     target.as_str(),
-                    "撤销能恢复轨道，不能恢复插件及设置。",
+                    "撤销可恢复轨道和已收录的状态，不会恢复现场实例。",
                     "确认删除",
                 ),
                 ShellDialogSlot::HistoryWithInserts { redo, target } => (
@@ -3629,7 +3636,7 @@ fn paint_active_dialog(
                         "撤销会移除外部插件"
                     },
                     target.as_str(),
-                    "恢复轨道也无法找回插件及设置。",
+                    "现场实例不会恢复，请先收录当前状态或并轨。",
                     if *redo {
                         "确认重做"
                     } else {
@@ -3644,14 +3651,14 @@ fn paint_active_dialog(
                 ),
                 ShellDialogSlot::LeaveWithDisconnectedInserts => (
                     "离开后，插件失联记录将丢失",
-                    "工程文件不包含外部插件及失联记录。",
-                    "请先重新插入，再并轨到新轨或导出。",
+                    "工程文件只保留已收录的插件状态。",
+                    "请先在扩展设置中重新连接或检查。",
                     "仍然离开",
                 ),
                 ShellDialogSlot::TemporaryInserts => (
-                    "离开后，外部插件不会恢复",
-                    "保存工程也不包含这些插件和设置。",
-                    "要保留声音，请先并轨到新音轨或导出音频。",
+                    "离开后，现场插件会断开",
+                    "只有已收录的状态可以在重开后手动连接。",
+                    "请在扩展设置中收录改动，或先并轨到新音轨。",
                     "仍然继续",
                 ),
                 _ => {
@@ -3935,6 +3942,25 @@ impl V2Workbench {
             SA::ToggleDefaultClapPaths => actions.push(V2Action::ToggleDefaultClapPaths),
             SA::RemoveClapSearchPath(idx) => actions.push(V2Action::RemoveClapSearchPath(idx)),
             SA::RescanClapPlugins => actions.push(V2Action::RescanClapPlugins),
+            SA::SnapshotExternalInsert { track, slot_id } => {
+                actions.push(V2Action::SnapshotExternalInsert { track, slot_id })
+            }
+            SA::RestoreSavedInsert { track, slot_id } => {
+                actions.push(V2Action::RestoreSavedInsert { track, slot_id })
+            }
+            SA::ForgetSavedInsert { track, slot_id } => {
+                actions.push(V2Action::ForgetSavedInsert { track, slot_id })
+            }
+            SA::ReleaseInsertConflict(track, slot_id, conflict) => {
+                actions.push(V2Action::ReleaseInsertConflict {
+                    track,
+                    slot_id,
+                    live_track: conflict.live_track,
+                    live_slot: conflict.live_slot,
+                    epoch: conflict.epoch,
+                    revision: conflict.revision,
+                });
+            }
             SA::ReloadClapWorker(slot) | SA::CrashBannerReload(slot) => {
                 actions.push(V2Action::ReloadClapWorker(slot));
             }
@@ -3983,10 +4009,24 @@ impl V2Workbench {
                 }
                 true
             }
-            UiEvent::Click { id, .. } => {
+            UiEvent::Click { id, button, .. } => {
                 if let Some(dl) = dialog_l {
                     match dl {
                         ActiveDialogLayout::Settings(sl) => {
+                            if button != purloom_ui_core::PointerButton::Primary
+                                && sl
+                                    .selected_insert
+                                    .as_ref()
+                                    .is_some_and(|row| row.has_button(id))
+                                && self
+                                    .vm
+                                    .settings
+                                    .selected_insert
+                                    .as_ref()
+                                    .is_some_and(|v| v.conflict.is_some())
+                            {
+                                return true;
+                            }
                             if let Some(act) = crate::dialogs_settings::handle_settings_modal_click(
                                 id,
                                 &mut self.settings_state,

@@ -599,6 +599,38 @@ mod faults {
     }
 
     #[test]
+    fn state_reader_does_not_substitute_cached_bytes_when_the_worker_cannot_save_vst3_state() {
+        let fixture = Fixture::new("worker-state-reader");
+        let desc = Vst3Library::load(&fixture.bundle)
+            .unwrap()
+            .descriptors(&fixture.bundle)
+            .unwrap()
+            .remove(0);
+        let mut backend = WorkerSupervisorBackend::new(
+            SupervisorConfig::default().with_worker_binary(worker_bin()),
+        );
+        let mut live = backend.instantiate(&desc, 48_000, 64).unwrap();
+        let reader = backend.take_state_reader().unwrap();
+        let timeout = Duration::from_secs(3);
+        let mut envelope = Vst3StateEnvelope::decode(&reader.snapshot(timeout).unwrap()).unwrap();
+        envelope.component_state[4..8].copy_from_slice(&0.75_f32.to_le_bytes());
+        envelope.controller_state[4..8].copy_from_slice(&0x42ABCDEF_u32.to_le_bytes());
+        let saved = envelope.encode();
+        live.load_opaque_state(&saved).unwrap();
+        assert_eq!(reader.snapshot(timeout).unwrap(), saved);
+        let flag = fixture.root.path().join("test_synth_vst3.rs.fault");
+        for fault in ["get-component-state", "get-controller-state"] {
+            fs::write(&flag, fault).unwrap();
+            assert!(
+                reader.snapshot(timeout).is_err(),
+                "returned old state on {fault}"
+            );
+            fs::write(&flag, "").unwrap();
+            assert_eq!(reader.snapshot(timeout).unwrap(), saved);
+        }
+    }
+
+    #[test]
     fn nonempty_state_must_be_restorable_and_resavable() {
         let fixture = Fixture::new("state");
         let mut first = fixture.instantiate("").unwrap();

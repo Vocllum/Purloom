@@ -75,7 +75,9 @@ impl V2Controller {
     }
 
     pub(super) fn record_temporary_insert(&mut self, name: &str) {
-        self.record_notice(format!("外部插件仅本次有效，重开工程不会恢复：{name}"));
+        self.record_notice(format!(
+            "外部插件「{name}」默认仅本次有效。要保留设置，请在「设置 → 扩展」收录状态或并轨。"
+        ));
     }
 
     pub(super) fn first_disconnected_insert(&self) -> Option<(TrackId, u64)> {

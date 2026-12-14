@@ -869,3 +869,119 @@ fn project_folder_protects_offline_dangling_asset_link() {
 fn project_folder_protects_offline_dangling_asset_link_json() {
     protect_offline_asset(true, Some("../external/take.wav"));
 }
+
+fn saved_insert_project(tag: &str) -> (Scene, TrackId, TrackId) {
+    use purloom_core::{SavedInsert, SavedInsertFormat};
+    use purloom_engine::{PluginFormat, PluginOpaqueState};
+    let mut scene = Scene::new(tag);
+    let (asset, _) = scene.wav("loop.wav", 1, 2400, 2, 48_000);
+    let wet = scene.track();
+    let dry = scene.track();
+    scene.clip(wet, asset, 0, 2400);
+    scene.clip(dry, asset, 0, 2400);
+    let opaque = PluginOpaqueState::new(
+        PluginFormat::Clap,
+        "test.local.echo",
+        "1.0.0",
+        vec![1, 2, 3, 4],
+        1,
+    );
+    scene.run(Command::SetSavedInsert {
+        track: wet,
+        insert: Some(SavedInsert {
+            slot_id: 917,
+            format: SavedInsertFormat::Clap,
+            stable_id: opaque.plugin_id,
+            name: "Echo".into(),
+            version: opaque.version,
+            binary_hash: [0x51; 32],
+            state: opaque.blob,
+            state_hash: opaque.blake3_hash,
+        }),
+    });
+    scene
+        .project
+        .save_atomic(scene.path("project.purloom"))
+        .unwrap();
+    (scene, wet, dry)
+}
+
+#[test]
+fn saved_insert_cannot_be_waived_as_unavailable_media_in_plain_or_json_wav_export() {
+    let (scene, _, _) = saved_insert_project("offline-saved-insert-cli");
+    let target = scene.path("approved.wav");
+    fs::write(&target, b"approved master").unwrap();
+    let before = scene.names();
+    for json in [false, true] {
+        for allow in [false, true] {
+            let out = Process::new(env!("CARGO_BIN_EXE_purloom"))
+                .args(["export", text(&scene.dir), text(&target)])
+                .args(json.then_some("--json"))
+                .args(allow.then_some("--allow-unavailable"))
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            if json {
+                let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(report["exit_code"], 1);
+                assert!(
+                    report.get("summary").is_none() && report.to_string().contains("917"),
+                    "{report}"
+                );
+            } else {
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("917"),
+                    "{out:?}"
+                );
+            }
+            assert_eq!(fs::read(&target).unwrap(), b"approved master");
+            assert_eq!(scene.names(), before);
+        }
+    }
+}
+
+#[test]
+fn saved_insert_after_reopen_blocks_dry_master_and_wet_print_not_unrelated_track() {
+    use purloom_app::studio::{BounceTarget, FreezeOptions, Services, Studio};
+    let (scene, wet, dry) = saved_insert_project("offline-saved-insert-studio");
+    let mut studio = Studio::open_folder(&scene.dir, Services::headless()).unwrap();
+    let snapshot = studio.project().snapshot();
+    assert!(snapshot.saved_insert(wet).is_some());
+    let target = scene.path("master.wav");
+    let result = studio.start_export(crate::export_job_common::request(target.clone()));
+    assert!(
+        result.message.is_some() && studio.export_progress().is_none(),
+        "{result:?}"
+    );
+    assert!(!target.exists());
+    let print = |s: &mut Studio, track| {
+        s.bounce_range_in_place(
+            track,
+            Tick(0),
+            Tick(80),
+            BounceTarget::NewAudioTrack { name: None },
+            FreezeOptions::default()
+                .with_sample_rate(48_000)
+                .with_tail_seconds(0.0),
+        )
+    };
+    let media = || fs::read_dir(scene.path("media")).unwrap().count();
+    let count = media();
+    let undo = studio.history().undo_len();
+    assert!(print(&mut studio, wet).is_err());
+    assert_eq!(studio.project(), &snapshot);
+    assert_eq!(studio.history().undo_len(), undo);
+    assert_eq!(media(), count);
+    let report = print(&mut studio, dry).unwrap();
+    assert_eq!(report.source_track_id, dry);
+    assert!(report.peak > 0.1, "{report:?}");
+    assert_eq!(
+        studio.project().saved_insert(wet),
+        snapshot.saved_insert(wet)
+    );
+    // An explicitly lossy interchange is not a promise to deliver the plug-in sound.
+    studio.export_ump_events(false).unwrap();
+    studio
+        .export_dawproject(&scene.path("exchange.dawproject"))
+        .unwrap();
+}

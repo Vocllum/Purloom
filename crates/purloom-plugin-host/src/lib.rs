@@ -34,7 +34,8 @@ pub use scanner::{
 };
 pub use supervisor::{
     resolve_worker_binary, PluginWorkerSupervisor, ProcessOutcome, SupervisorConfig,
-    SupervisorFault, WorkerBridgeInstance, WorkerSupervisorBackend, WORKER_BINARY_NAME,
+    SupervisorFault, WorkerBridgeInstance, WorkerStateReader, WorkerSupervisorBackend,
+    WORKER_BINARY_NAME,
 };
 pub use types::{
     sort_combined_events, sort_descriptors, sort_events_in_place, EditorSize, Event, EventKind,

@@ -71,6 +71,12 @@ pub(crate) struct FileV1 {
     pub(crate) take_lanes: Vec<TakeLaneDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) production: Option<ProductionMetaDto>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::saved_insert_dto"
+    )]
+    pub(crate) saved_inserts: BTreeMap<TrackId, crate::SavedInsert>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -302,7 +308,7 @@ pub(crate) struct ClipDto {
     pub(crate) stretch_length: Option<i64>,
 }
 
-const ROOT_KEYS: [&str; 21] = [
+const ROOT_KEYS: [&str; 22] = [
     "format",
     "version",
     "min_reader",
@@ -324,6 +330,7 @@ const ROOT_KEYS: [&str; 21] = [
     "containers",
     "take_lanes",
     "production",
+    "saved_inserts",
 ];
 const TEMPO_MAP_KEYS: [&str; 2] = ["initial_milli_bpm", "changes"];
 const TEMPO_CHANGE_KEYS: [&str; 2] = ["tick", "milli_bpm"];
@@ -570,11 +577,16 @@ impl FileV1 {
                 })
                 .collect(),
             production: production_dto(&project.production),
+            saved_inserts: project.saved_inserts.clone(),
         }
     }
 
     pub(crate) fn into_project(self) -> Result<Project> {
-        if self.min_reader == 0 || self.min_reader > self.version {
+        if self.min_reader == 0
+            || self.min_reader > self.version
+            || (!self.saved_inserts.is_empty()
+                && self.min_reader < crate::SAVED_INSERT_READER_VERSION)
+        {
             return Err(Error::InvariantViolation(InvariantViolation::MinReader));
         }
         let edge_fades = self
@@ -787,6 +799,7 @@ impl FileV1 {
             take_lanes,
             cue_routing,
             production,
+            saved_inserts: self.saved_inserts,
             asset_refs: BTreeMap::new(),
             ids,
             stats: Default::default(),
@@ -1275,6 +1288,7 @@ mod tests {
                 "color": [255, 128, 0, 255]
             }]
         });
+        value["saved_inserts"] = serde_json::json!([]);
         expect(&value, &ROOT_KEYS);
         expect(
             &value["production"],

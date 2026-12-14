@@ -143,6 +143,7 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
     validate_clip_pools(project)?;
     validate_containers(project)?;
     validate_take_lanes(project)?;
+    project.validate_saved_inserts()?;
     validate_production(project)
 }
 

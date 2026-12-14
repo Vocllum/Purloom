@@ -283,21 +283,10 @@ pub fn play_command(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
             return 2;
         }
     };
-    let backend = match real_backend() {
-        Ok(backend) => backend,
-        Err(message) => {
-            let _ = writeln!(stderr, "{message}");
-            return 1;
-        }
-    };
-    let (midi, midi_notice) = real_midi();
-    if let Some(notice) = midi_notice {
-        let _ = writeln!(stderr, "notice: {notice}");
-    }
-    play_project(
+    play_project_with(
         &parsed,
-        backend,
-        midi,
+        real_backend,
+        real_midi,
         Arc::new(MonotonicClock::new()),
         stdout,
         stderr,
@@ -310,6 +299,26 @@ pub fn play_project(
     args: &PlayArgs,
     backend: Box<dyn Backend>,
     midi: Option<Box<dyn MidiBackend>>,
+    clock: Arc<dyn Clock>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    pause: &mut dyn FnMut(),
+) -> u8 {
+    play_project_with(
+        args,
+        || Ok(backend),
+        || (midi, None),
+        clock,
+        out,
+        err,
+        pause,
+    )
+}
+
+fn play_project_with(
+    args: &PlayArgs,
+    open_backend: impl FnOnce() -> Result<Box<dyn Backend>, String>,
+    open_midi: impl FnOnce() -> (Option<Box<dyn MidiBackend>>, Option<String>),
     clock: Arc<dyn Clock>,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -328,6 +337,25 @@ pub fn play_project(
         }
     };
     let project = opened.project;
+    if let Some((track, insert)) = project.saved_inserts().first_key_value() {
+        let _ = writeln!(
+            err,
+            "play failed: track {} has a saved external plugin slot {} that is not connected. Open the project in Studio and reconnect the plugin to play it there.",
+            track.0, insert.slot_id
+        );
+        return 1;
+    }
+    let backend = match open_backend() {
+        Ok(backend) => backend,
+        Err(message) => {
+            let _ = writeln!(err, "{message}");
+            return 1;
+        }
+    };
+    let (midi, midi_notice) = open_midi();
+    if let Some(notice) = midi_notice {
+        let _ = writeln!(err, "notice: {notice}");
+    }
     let media_root = project_folder(&project_file).to_path_buf();
     let tempo = project.tempo_map().clone();
     let extent: Arc<Mutex<Option<Extent>>> = Arc::default();

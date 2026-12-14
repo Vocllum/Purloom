@@ -228,6 +228,7 @@ pub struct Project {
     pub(crate) take_lanes: BTreeMap<LaneId, TakeLane>,
     pub(crate) cue_routing: CueRouting,
     pub(crate) production: ProductionMeta,
+    pub(crate) saved_inserts: BTreeMap<TrackId, crate::SavedInsert>,
     pub(crate) index: BTreeMap<TrackId, TrackIndex>,
     pub(crate) asset_refs: BTreeMap<AssetId, usize>,
     pub(crate) ids: IdIndex,
@@ -256,6 +257,7 @@ impl PartialEq for Project {
             take_lanes,
             cue_routing,
             production,
+            saved_inserts,
             index: _,
             asset_refs: _,
             ids: _,
@@ -279,6 +281,7 @@ impl PartialEq for Project {
             && *take_lanes == other.take_lanes
             && *cue_routing == other.cue_routing
             && *production == other.production
+            && *saved_inserts == other.saved_inserts
     }
 }
 
@@ -304,6 +307,7 @@ impl Default for Project {
             take_lanes: BTreeMap::new(),
             cue_routing: CueRouting::default(),
             production: ProductionMeta::default(),
+            saved_inserts: BTreeMap::new(),
             index: BTreeMap::new(),
             asset_refs: BTreeMap::new(),
             ids: IdIndex::default(),
@@ -593,6 +597,7 @@ impl Project {
             take_lanes: self.take_lanes.clone(),
             cue_routing: self.cue_routing.clone(),
             production: self.production.clone(),
+            saved_inserts: self.saved_inserts.clone(),
             index: self.index.clone(),
             asset_refs: self.asset_refs.clone(),
             ids: self.ids.clone(),
@@ -906,6 +911,7 @@ impl Project {
     pub(crate) fn remove_track(&mut self, id: TrackId) -> Result<(Track, usize)> {
         let position = self.track_position(id)?;
         if self.index.get(&id).is_some_and(|index| !index.is_empty())
+            || self.saved_inserts.contains_key(&id)
             || self.note_clips.values().any(|clip| clip.track == id)
             || self.launcher_on_track(id).next().is_some()
             || self

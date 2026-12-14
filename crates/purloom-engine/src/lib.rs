@@ -51,8 +51,9 @@ pub use cue::{ClickMix, ClickRoute, CueMix};
 pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};
 pub use export::{
     audible_errors, compile_offline_mix, export_project, export_project_with_dag_workers,
-    export_project_with_edge_fade, export_project_with_inserts, ExportError, ExportRange,
-    ExportRate, ExportReport, ExportSettings, OfflineInsertGuard, Tail, EXPORT_RATES,
+    export_project_with_edge_fade, export_project_with_inserts, export_project_with_render_inserts,
+    local_insert_hash, ExportError, ExportRange, ExportRate, ExportReport, ExportSettings,
+    OfflineInsertGuard, RenderInsert, Tail, EXPORT_RATES,
 };
 pub use graph::{
     BeatMap, BeatSegment, Built, FlatEnd, FlatGraph, FlatKey, FlatNode, FlatWire, GraphDiag,
