@@ -521,3 +521,117 @@ fn live_click_follows_the_cue_track_set_across_plan_swaps() {
         }
     }
 }
+
+fn check_live_send_gain(tap: SendTap) {
+    use purloom_core::EdgeFades;
+    use purloom_engine::compile_live;
+
+    const BEAT: usize = RATE as usize / 2;
+    const FADE: usize = (RATE as usize + 50) / 100;
+    const START: f32 = 0.0625;
+    const END: f32 = 0.84375;
+
+    let mut studio = Studio::new();
+    studio.run(Command::SetEdgeFades(EdgeFades {
+        length_us: 0,
+        ..EdgeFades::LEGACY
+    }));
+    let bass = studio.track();
+    let ret = add_track_kind(&mut studio, "Return", TrackKind::Return, None);
+    let beat: Vec<_> = (0..BEAT)
+        .flat_map(|i| {
+            let phase = std::f32::consts::TAU * 60.0 * i as f32 / RATE as f32;
+            [0.25, 0.2 * phase.cos()]
+        })
+        .collect();
+    let asset = studio.float("bass.wav", &beat, 2, RATE);
+    add_audio_clip(&mut studio, bass, asset, 0, BEAT as i64);
+    studio.mix(bass, 0.5, 0.0, false, false);
+    let mut store = studio.store(BUDGET);
+    let registry = ModuleRegistry::builtin();
+    let mut plan = |gain| {
+        studio.run(Command::SetTrackSends {
+            id: bass,
+            sends: vec![SendSpec {
+                target: ret,
+                gain,
+                tap,
+                enabled: true,
+            }],
+        });
+        compile_live(&studio.project, &mut store, &registry, RATE)
+            .unwrap()
+            .plan
+    };
+    let config = PumpConfig {
+        stage_frames: 73,
+        declick: false,
+        ..PumpConfig::new(DeviceFormat::F32, 2)
+    };
+    let (mut control, mut pump) = host_pair(
+        EngineConfig::new(RATE),
+        config,
+        plan(START),
+        Arc::new(ManualClock::new(0)),
+    )
+    .unwrap();
+    let start = BEAT - 257;
+    control.set_loop(Some(0..BEAT as i64)).unwrap();
+    control.seek(start as i64).unwrap();
+    control.play().unwrap();
+
+    let ramp = |a: f32, b: f32| (1..=FADE).map(move |i| a + (b - a) * i as f32 / FADE as f32);
+    let mut expected = std::iter::repeat_n(START, 137)
+        .chain(ramp(START, 1.0))
+        .chain(std::iter::repeat_n(1.0, 37))
+        .chain(ramp(1.0, 0.0).take(300))
+        .chain(ramp(1.0 - 300.0 / FADE as f32, END))
+        .chain(std::iter::repeat_n(END, 83));
+    let wet = if tap == SendTap::PreFader { 1.0 } else { 0.5 };
+    let mut position = 0;
+    for (gain, n) in [
+        (START, 137),
+        (1.0, 173),
+        (1.0, FADE - 173 + 37),
+        (0.0, 300),
+        (END, FADE + 83),
+    ] {
+        if position != 0 {
+            control.swap_plan(plan(gain)).unwrap();
+        }
+        let mut pcm = vec![f32::NAN; n * 2];
+        for block in pcm.chunks_mut(2 * 109) {
+            pump.render(block);
+            assert!(!control.poll().faulted);
+        }
+        for frame in pcm.chunks_exact(2) {
+            let i = 2 * ((start + position) % BEAT);
+            let mix = 0.5 + wet * expected.next().unwrap();
+            for (ch, &sample) in frame.iter().enumerate() {
+                let want = beat[i + ch] * mix;
+                assert!(
+                    (sample - want).abs() < 4e-6,
+                    "{tap:?} frame {position} ch {ch}: {sample} vs {want}"
+                );
+            }
+            position += 1;
+        }
+    }
+    assert!(expected.next().is_none());
+    assert_eq!(control.telemetry().clipped(), 0);
+    let delivery = compile(&studio.project, &store, &registry, RATE).unwrap();
+    let printed = render_offline(EngineConfig::new(RATE), delivery.plan, FADE).unwrap();
+    for (out, raw) in printed.iter().zip(beat) {
+        assert!((out - raw * (0.5 + wet * END)).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn live_send_gain_pre_fader_tracks_the_fade_across_swaps_and_loop_wrap() {
+    check_live_send_gain(SendTap::PreFader);
+}
+
+#[test]
+fn live_send_gain_post_fader_tracks_the_fade_across_swaps_and_loop_wrap() {
+    check_live_send_gain(SendTap::PostFader);
+}

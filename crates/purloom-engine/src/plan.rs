@@ -373,10 +373,24 @@ pub(crate) enum MixSendTap {
 pub(crate) struct CompiledSend {
     pub(crate) target_bus: u32,
     pub(crate) target_id: u64,
-    pub(crate) gain: f32,
+    pub(crate) gain: purloom_dsp::Ramp,
     pub(crate) tap: MixSendTap,
     pub(crate) enabled: bool,
     pub(crate) delay: Option<PdcDelay>,
+}
+
+impl CompiledSend {
+    fn adopt(&mut self, previous: &mut Self, fade_frames: u32) {
+        if !self.enabled || !previous.enabled || self.tap != previous.tap {
+            return;
+        }
+        let target = self.gain.target();
+        self.gain = previous.gain;
+        if self.gain.target() != target || fade_frames == 0 {
+            self.gain.set_target(target, fade_frames);
+        }
+        adopt_delay_slot(&mut self.delay, &mut previous.delay, fade_frames);
+    }
 }
 
 #[derive(Debug)]
@@ -675,11 +689,7 @@ impl RenderPlan {
                                 Ordering::Less => old_s += 1,
                                 Ordering::Greater => new_s += 1,
                                 Ordering::Equal => {
-                                    adopt_delay_slot(
-                                        &mut new_send.delay,
-                                        &mut old_send.delay,
-                                        fade_frames,
-                                    );
+                                    new_send.adopt(old_send, fade_frames);
                                     old_s += 1;
                                     new_s += 1;
                                 }

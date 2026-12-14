@@ -472,7 +472,7 @@ fn compile_limited(
                     compiled_sends.push(CompiledSend {
                         target_bus: target_idx,
                         target_id: send.target.0,
-                        gain: send.gain,
+                        gain: purloom_dsp::Ramp::new(send.gain),
                         tap: match send.tap {
                             purloom_core::SendTap::PreFader => crate::plan::MixSendTap::PreFader,
                             purloom_core::SendTap::PostFader => crate::plan::MixSendTap::PostFader,

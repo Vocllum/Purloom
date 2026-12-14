@@ -13,7 +13,8 @@ use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::live::{LiveEvent, LiveState};
 use crate::monitor_click::MonitorClick;
 use crate::plan::{
-    BusMixRoute, LaneSlot, MixDest, MixPlan, MixSendTap, PlanBus, MAX_PLAN_FRAMES, MIX_BLOCK_FRAMES,
+    BusMixRoute, CompiledSend, LaneSlot, MixDest, MixPlan, MixSendTap, PlanBus, MAX_PLAN_FRAMES,
+    MIX_BLOCK_FRAMES,
 };
 use crate::plugin_node::HostedPluginSlot;
 use crate::scheduler::ParallelMixWorkspace;
@@ -1211,6 +1212,54 @@ fn apply_route_fader<const METER: bool>(
     }
 }
 
+fn mix_send(
+    send: &mut CompiledSend,
+    src_l: &[f32],
+    src_r: &[f32],
+    dst_l: &mut [f32],
+    dst_r: &mut [f32],
+    audible: bool,
+) {
+    let gain = send.gain.value();
+    if gain == send.gain.target() {
+        if !audible || gain == 0.0 {
+            if let Some(delay) = send.delay.as_mut() {
+                for (&l, &r) in src_l.iter().zip(src_r) {
+                    let [left, right] = if audible { [l, r] } else { [0.0; 2] };
+                    delay.process_sample(left, right);
+                }
+            }
+        } else if let Some(delay) = send.delay.as_mut() {
+            delay.process_into_add(src_l, src_r, dst_l, dst_r, gain, gain);
+        } else {
+            for ((dl, dr), (&sl, &sr)) in dst_l
+                .iter_mut()
+                .zip(dst_r.iter_mut())
+                .zip(src_l.iter().zip(src_r))
+            {
+                *dl += sl * gain;
+                *dr += sr * gain;
+            }
+        }
+        return;
+    }
+    for ((dl, dr), (&sl, &sr)) in dst_l
+        .iter_mut()
+        .zip(dst_r.iter_mut())
+        .zip(src_l.iter().zip(src_r))
+    {
+        let gain = send.gain.next_value();
+        let mut pair = if audible { [sl, sr] } else { [0.0; 2] };
+        if let Some(delay) = send.delay.as_mut() {
+            pair = delay.process_sample(pair[0], pair[1]);
+        }
+        if audible && gain > 0.0 {
+            *dl += pair[0] * gain;
+            *dr += pair[1] * gain;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn route_bus_outputs(
     idx: usize,
@@ -1241,6 +1290,7 @@ fn route_bus_outputs(
             d.reset();
         }
         for send in route.sends.iter_mut() {
+            send.gain.jump(send.gain.target());
             if let Some(d) = send.delay.as_mut() {
                 d.reset();
             }
@@ -1277,34 +1327,6 @@ fn route_bus_outputs(
         }
     }
 
-    if pre_audible {
-        for send in route.sends.iter_mut() {
-            if !send.enabled || send.tap != MixSendTap::PreFader || send.gain <= 0.0 {
-                continue;
-            }
-            let target = send.target_bus as usize;
-            if let (Some(dst_l), Some(dst_r)) = (
-                accum_left.get_mut(target).and_then(|b| b.get_mut(..frames)),
-                accum_right
-                    .get_mut(target)
-                    .and_then(|b| b.get_mut(..frames)),
-            ) {
-                if let Some(delay) = send.delay.as_mut() {
-                    delay.process_into_add(pre_l, pre_r, dst_l, dst_r, send.gain, send.gain);
-                } else {
-                    for ((dl, dr), (&sl, &sr)) in dst_l
-                        .iter_mut()
-                        .zip(dst_r.iter_mut())
-                        .zip(pre_l.iter().zip(pre_r.iter()))
-                    {
-                        *dl += sl * send.gain;
-                        *dr += sr * send.gain;
-                    }
-                }
-            }
-        }
-    }
-
     if has_cue_out && cue_plan.is_some_and(|cp| cp.cues(idx)) {
         let gl = if cue_gains[0] > 0.0 {
             cue_gains[0]
@@ -1330,10 +1352,7 @@ fn route_bus_outputs(
         }
     }
 
-    for send in route.sends.iter_mut() {
-        if !send.enabled || send.tap != MixSendTap::PostFader || send.gain <= 0.0 {
-            continue;
-        }
+    for send in route.sends.iter_mut().filter(|send| send.enabled) {
         let target = send.target_bus as usize;
         if let (Some(dst_l), Some(dst_r)) = (
             accum_left.get_mut(target).and_then(|b| b.get_mut(..frames)),
@@ -1341,17 +1360,9 @@ fn route_bus_outputs(
                 .get_mut(target)
                 .and_then(|b| b.get_mut(..frames)),
         ) {
-            if let Some(delay) = send.delay.as_mut() {
-                delay.process_into_add(post_l, post_r, dst_l, dst_r, send.gain, send.gain);
-            } else {
-                for ((dl, dr), (&sl, &sr)) in dst_l
-                    .iter_mut()
-                    .zip(dst_r.iter_mut())
-                    .zip(post_l.iter().zip(post_r.iter()))
-                {
-                    *dl += sl * send.gain;
-                    *dr += sr * send.gain;
-                }
+            match send.tap {
+                MixSendTap::PreFader => mix_send(send, pre_l, pre_r, dst_l, dst_r, pre_audible),
+                MixSendTap::PostFader => mix_send(send, post_l, post_r, dst_l, dst_r, true),
             }
         }
     }
