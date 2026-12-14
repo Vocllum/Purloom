@@ -407,7 +407,7 @@ pub(crate) fn format_param_readout(p: &DeviceParamVm, norm: f32) -> String {
             } else {
                 fader_norm_to_db(t)
             };
-            if db <= -59.5 {
+            if !has_real_range && db <= -59.5 {
                 "-inf dB".to_owned()
             } else if p.bipolar || db > 0.05 {
                 format!("{db:+.1} dB")
@@ -2288,6 +2288,24 @@ mod tests {
     use crate::arranger;
     use crate::mixer;
     use purloom_ui_core::{InputEvent, Key, Modifiers, PointerButton};
+
+    #[test]
+    fn gain_readouts_do_not_replace_real_quiet_parameters_with_fader_silence() {
+        let mut p = crate::snapshot::test_fixture_vm()
+            .devices
+            .remove(0)
+            .params
+            .remove(0);
+        p.key = "gain_db".into();
+        p.unit = "dB".into();
+        p.min = -120.0;
+        p.max = 24.0;
+        p.bipolar = true;
+        for db in [-119.0, -90.0, -60.0, -24.0, -3.0, 3.0] {
+            p.value = (db - p.min) / (p.max - p.min);
+            assert_eq!(format_param_readout(&p, p.value), format!("{db:+.1} dB"));
+        }
+    }
 
     fn drag_seq(from: Point, to: Point, mods: Modifiers) -> [InputEvent; 4] {
         let mid = Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5);

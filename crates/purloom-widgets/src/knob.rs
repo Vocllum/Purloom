@@ -127,6 +127,22 @@ pub fn draw_knob(
     spec: &KnobSpec<'_>,
     state: WidgetState,
 ) -> Rect {
+    draw_knob_with_zero(ctx, rect, spec, state, 0.5)
+}
+
+/// Draws a bipolar range whose zero and reset detent are not necessarily the same.
+pub fn draw_knob_with_zero(
+    ctx: &mut PaintCtx<'_>,
+    rect: Rect,
+    spec: &KnobSpec<'_>,
+    state: WidgetState,
+    zero_norm: f32,
+) -> Rect {
+    let zero = if zero_norm.is_finite() {
+        zero_norm.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
     if rect.is_empty() {
         return Rect::ZERO;
     }
@@ -252,7 +268,8 @@ pub fn draw_knob(
                 let norm = f32::from(step) * 0.1;
                 let a = knob_angle(norm);
                 let (dx, dy) = (a.cos(), a.sin());
-                let is_major = step == 0 || step == 10 || (spec.bipolar && step == 5);
+                let is_major =
+                    step == 0 || step == 10 || (spec.bipolar && (norm - zero).abs() < 0.02);
                 let (r1, w, col) = if is_major {
                     (tick_major_r1, 1.15, pal.muted.with_alpha(0.85 * alpha_mul))
                 } else {
@@ -271,7 +288,7 @@ pub fn draw_knob(
             }
             if spec.default_value > 0.01
                 && spec.default_value < 0.99
-                && !(spec.bipolar && (spec.default_value - 0.5).abs() < 0.02)
+                && !(spec.bipolar && (spec.default_value - zero).abs() < 0.02)
             {
                 let da = knob_angle(spec.default_value);
                 let (ddx, ddy) = (da.cos(), da.sin());
@@ -287,10 +304,10 @@ pub fn draw_knob(
             }
         }
         KnobStyle::Mini if outer_d >= 14.0 => {
-            for norm in [0.0_f32, 0.5, 1.0] {
+            for norm in [0.0_f32, if spec.bipolar { zero } else { 0.5 }, 1.0] {
                 let a = knob_angle(norm);
                 let (dx, dy) = (a.cos(), a.sin());
-                let is_center_bipolar = spec.bipolar && (norm - 0.5).abs() < 0.01;
+                let is_center_bipolar = spec.bipolar && (norm - zero).abs() < 0.01;
                 let base_c = if is_center_bipolar {
                     pal.muted
                 } else {
@@ -305,7 +322,7 @@ pub fn draw_knob(
             }
             if spec.default_value > 0.01
                 && spec.default_value < 0.99
-                && (spec.default_value - 0.5).abs() >= 0.02
+                && (spec.default_value - if spec.bipolar { zero } else { 0.5 }).abs() >= 0.02
             {
                 let da = knob_angle(spec.default_value);
                 let (ddx, ddy) = (da.cos(), da.sin());
@@ -337,9 +354,24 @@ pub fn draw_knob(
         }
     }
 
+    if spec.bipolar
+        && spec.style == KnobStyle::Standard
+        && outer_d >= 22.0
+        && ((zero * 10.0).round() * 0.1 - zero).abs() >= 0.02
+    {
+        let a = knob_angle(zero);
+        let tick = |r: f32| Point::new(center.x + a.cos() * r, center.y + a.sin() * r);
+        ctx.cmds.push(Command::Line {
+            from: tick(tick_r0),
+            to: tick(tick_major_r1 + 0.4),
+            width: 1.35,
+            color: pal.ink.with_alpha(0.9 * alpha_mul),
+        });
+    }
+
     // 2. Active value sweep arc
     let (sweep_start, sweep_len) = if spec.bipolar {
-        let mid = knob_angle(0.5);
+        let mid = knob_angle(zero);
         let target = knob_angle(val);
         if target >= mid {
             (mid, target - mid)

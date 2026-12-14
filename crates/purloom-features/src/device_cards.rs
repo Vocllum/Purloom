@@ -12,10 +12,11 @@ use purloom_ui_core::{
     radius, type_scale, Elevation, FontRole, InputState, Palette, TextAlign, TextEngine, TypeStyle,
 };
 use purloom_widgets::curve::{freq_hz_to_norm, norm_to_freq_hz};
+use purloom_widgets::knob::draw_knob_with_zero;
 use purloom_widgets::{
-    draw_eq_curve, draw_knob, draw_osc_display, draw_pill_button, draw_well, draw_well_crafted,
-    EqCurveSpec, FilterMode, Icon, KnobSpec, KnobStyle, OscDisplaySpec, OscWave, PaintCtx,
-    PillVariant, WidgetState, KNOB_START_ANGLE, KNOB_SWEEP_ANGLE,
+    draw_eq_curve, draw_osc_display, draw_pill_button, draw_well, draw_well_crafted, EqCurveSpec,
+    FilterMode, Icon, KnobSpec, KnobStyle, OscDisplaySpec, OscWave, PaintCtx, PillVariant,
+    WidgetState, KNOB_START_ANGLE, KNOB_SWEEP_ANGLE,
 };
 
 use crate::device_dock::{
@@ -898,6 +899,14 @@ fn draw_compact_mode_pill(ctx: &mut PaintCtx<'_>, rect: Rect, label: &str, state
     );
 }
 
+fn bipolar_zero(p: &DeviceParamVm) -> f32 {
+    if p.bipolar && has_real_range(p) && p.min < 0.0 && p.max > 0.0 {
+        -p.min / (p.max - p.min)
+    } else {
+        0.5
+    }
+}
+
 fn draw_fitted_knob(
     ctx: &mut PaintCtx<'_>,
     kr: Rect,
@@ -929,7 +938,7 @@ fn draw_fitted_knob(
         if show_readout {
             spec = spec.readout(&p.readout);
         }
-        let _ = draw_knob(ctx, kr, &spec, state);
+        let _ = draw_knob_with_zero(ctx, kr, &spec, state, bipolar_zero(p));
         return;
     }
 
@@ -959,7 +968,7 @@ fn draw_fitted_knob(
         .default_value(p.default)
         .mod_range(p.mod_range)
         .style(knob_style);
-    let _ = draw_knob(ctx, cap_r, &spec, state);
+    let _ = draw_knob_with_zero(ctx, cap_r, &spec, state, bipolar_zero(p));
 
     if show_label {
         let lr = Rect::new(kr.x + 1.0, kr.y + v_pad, text_w, label_h);
@@ -3001,52 +3010,86 @@ fn paint_gain_meter_viewport(ctx: &mut PaintCtx<'_>, r: Rect, dev: &DeviceVm, ac
         rect: well_r,
         radius: radius::CONTROL,
     });
-    let gain_n = find_param_norm(dev, &["gain", "level", "trim"], 0.5);
-    let readout = dev
+    let gain = dev
         .params
-        .first()
-        .map_or_else(|| "0.0 dB".to_owned(), |p| p.readout.clone());
-    ctx.text.draw_label(
-        &format!("Gain · {readout}"),
-        &type_scale::CAPTION_10,
-        Rect::new(well_r.x + 8.0, well_r.y + 4.0, well_r.width - 16.0, 14.0),
-        TextAlign::Start,
-        pal.sub,
-        ctx.cmds,
-    );
-    let track = Rect::new(
-        well_r.x + 8.0,
-        well_r.center().y + 2.0,
-        (well_r.width - 16.0).max(8.0),
-        8.0,
-    );
+        .iter()
+        .find(|p| {
+            matches!(
+                p.key.rsplit('.').next(),
+                Some("gain_db" | "gain" | "level" | "trim")
+            )
+        })
+        .or_else(|| dev.params.first());
+    let db = gain.map_or(0.0, |p| {
+        let span = if has_real_range(p) {
+            p.max - p.min
+        } else {
+            48.0
+        };
+        (p.value.clamp(0.0, 1.0) - bipolar_zero(p)) * span
+    });
+    let show_labels = well_r.height >= 44.0 && well_r.width >= 82.0;
+    let cy = well_r.center().y + if show_labels { 6.5 } else { 0.0 };
+    let track = Rect::new(well_r.x + 8.0, cy - 3.0, well_r.width - 16.0, 6.0);
+    let mid = track.center().x;
+    let level_x = |db: f32| mid + db / (6.0 + db.abs()) * track.width * 0.5;
     ctx.cmds.push(Command::RoundedRect {
         rect: track,
-        radii: [4.0; 4],
+        radii: [3.0; 4],
         fill: pal.sheet_2,
         border_width: 0.75,
         border_color: pal.line,
     });
-    let mid_x = track.center().x;
-    let val_x = track.x + gain_n * track.width;
-    let (fx, fw) = if val_x >= mid_x {
-        (mid_x, (val_x - mid_x).max(2.0))
-    } else {
-        (val_x, (mid_x - val_x).max(2.0))
-    };
-    ctx.cmds.push(Command::RoundedRect {
-        rect: Rect::new(fx, track.y + 1.0, fw, track.height - 2.0),
-        radii: [3.0; 4],
-        fill: accent,
-        border_width: 0.0,
-        border_color: Color::TRANSPARENT,
-    });
-    ctx.cmds.push(Command::Line {
-        from: Point::new(mid_x, track.y - 2.0),
-        to: Point::new(mid_x, track.bottom() + 2.0),
-        width: 1.0,
-        color: pal.ink.with_alpha(0.6),
-    });
+    if db.is_finite() && db.abs() > 0.0001 {
+        let x = level_x(db);
+        let w = (x - mid).abs().max(1.0);
+        ctx.cmds.push(Command::RoundedRect {
+            rect: Rect::new(
+                if db < 0.0 { mid - w } else { mid },
+                track.y,
+                w,
+                track.height,
+            ),
+            radii: [(w * 0.5).min(3.0); 4],
+            fill: accent,
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        });
+    }
+    if show_labels {
+        for (mark, text) in [(-12.0, "−12"), (0.0, "0"), (12.0, "+12")] {
+            let x = level_x(mark);
+            ctx.text.draw_label(
+                text,
+                &type_scale::MONO_10_5,
+                Rect::new(x - 12.0, track.y - 18.5, 24.0, 14.0),
+                TextAlign::Center,
+                pal.sub,
+                ctx.cmds,
+            );
+        }
+    }
+    for mark in [-24.0, -12.0, -6.0, -3.0, 0.0, 3.0, 6.0, 12.0, 24.0] {
+        if track.width < 48.0 && mark != 0.0 {
+            continue;
+        }
+        let x = level_x(mark);
+        let (y0, y1, ink) = if mark == 0.0 {
+            (track.y - 2.5, track.bottom() + 5.0, pal.ink)
+        } else {
+            (
+                track.bottom() + 1.5,
+                track.bottom() + if mark.abs() == 12.0 { 5.0 } else { 3.5 },
+                pal.muted,
+            )
+        };
+        ctx.cmds.push(Command::Line {
+            from: Point::new(x, y0),
+            to: Point::new(x, y1),
+            width: 1.0,
+            color: ink,
+        });
+    }
     ctx.cmds.push(Command::PopClip);
 }
 
@@ -3090,6 +3133,125 @@ mod tests {
     use crate::device_dock::layout_dock;
     use crate::snapshot::{DeviceParamVm, StudioViewModel};
     use purloom_ui_core::{ThemeCraft, ThemeId, Workspace};
+
+    fn gain_param(db: f32) -> DeviceParamVm {
+        DeviceParamVm {
+            id: 10,
+            key: "gain_db".into(),
+            label: "Gain".into(),
+            unit: "dB".into(),
+            min: -120.0,
+            max: 24.0,
+            default: 5.0 / 6.0,
+            value: (db + 120.0) / 144.0,
+            bipolar: true,
+            mod_range: None,
+            readout: format!("{db:+.1} dB"),
+        }
+    }
+
+    #[test]
+    fn gain_arc_starts_at_actual_zero_db_not_halfway_or_the_reset_value() {
+        let theme = ThemeId::Day;
+        let craft = ThemeCraft::for_theme(theme);
+        let mut text = TextEngine::bundled_only();
+        let accent = Color::rgb(35, 121, 167);
+        for (db, width) in [
+            (-3.0, 96.0),
+            (0.0, 96.0),
+            (3.0, 96.0),
+            (-24.0, 42.0),
+            (12.0, 42.0),
+        ] {
+            let mut cmds = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+            let mut param = gain_param(db);
+            param.default = 0.7;
+            draw_fitted_knob(
+                &mut ctx,
+                Rect::new(0.0, 0.0, width, 88.0),
+                &param,
+                accent,
+                KnobStyle::Standard,
+                WidgetState::NORMAL,
+            );
+            let active = cmds.iter().find_map(|cmd| match cmd {
+                Command::Arc {
+                    start,
+                    sweep,
+                    color,
+                    ..
+                } if *color == accent => Some((*start, *sweep)),
+                _ => None,
+            });
+            if db == 0.0 {
+                assert!(
+                    active.is_none(),
+                    "0 dB must leave no colored arc: {active:?}"
+                );
+                continue;
+            }
+            let (start, sweep) = active.expect("unity-to-value arc");
+            let zero = purloom_widgets::knob::knob_angle(5.0 / 6.0);
+            let value = purloom_widgets::knob::knob_angle(param.value);
+            assert!(
+                (start - zero.min(value)).abs() < 1.0e-4
+                    && (start + sweep - zero.max(value)).abs() < 1.0e-4,
+                "{db} dB should connect {value} to {zero}, found {start} to {}",
+                start + sweep
+            );
+        }
+    }
+
+    #[test]
+    fn gain_trim_meter_places_attenuation_left_and_amplification_right_of_unity() {
+        let theme = ThemeId::Day;
+        let craft = ThemeCraft::for_theme(theme);
+        let mut text = TextEngine::bundled_only();
+        let accent = Color::rgb(35, 121, 167);
+        for (db, h) in [
+            (-3.0, 214.0),
+            (3.0, 214.0),
+            (0.0, 214.0),
+            (-90.0, 115.0),
+            (12.0, 115.0),
+        ] {
+            let mut dev = crate::snapshot::test_fixture_vm().devices.remove(0);
+            dev.kind = DeviceKindVm::Gain;
+            dev.params = vec![gain_param(db)];
+            let mut cmds = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+            let card = Rect::new(8.0, 10.0, 108.0, h);
+            paint_gain_meter_viewport(&mut ctx, card, &dev, accent);
+            let well = device_viewport_rect(card, &dev.kind).unwrap();
+            let bar = cmds.iter().find_map(|cmd| match cmd {
+                Command::RoundedRect { rect, fill, .. } if *fill == accent => Some(*rect),
+                _ => None,
+            });
+            if db == 0.0 {
+                assert!(bar.is_none());
+                continue;
+            }
+            let bar = bar.expect("gain bar");
+            assert!(
+                bar.x >= well.x
+                    && bar.right() <= well.right()
+                    && bar.y >= well.y
+                    && bar.bottom() <= well.bottom()
+            );
+            if db < 0.0 {
+                assert!(
+                    bar.right() <= well.center().x + 0.01,
+                    "negative trim grows right: {bar:?}"
+                );
+            } else {
+                assert!(
+                    bar.x >= well.center().x - 0.01,
+                    "positive trim grows left: {bar:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn parallel_subtext_renders_wet_24_without_ellipsis_at_1440_and_1280_hidpi() {
