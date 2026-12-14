@@ -1273,9 +1273,6 @@ pub fn register_settings_modal_hits(layout: &SettingsModalLayout, hits: &mut Hit
     if let Some(r) = layout.met_routing {
         add_btn(ID_SETTINGS_METRONOME_ROUTING, r, hits);
     }
-    if let Some(r) = layout.count_in {
-        add_btn(ID_SETTINGS_COUNT_IN, r, hits);
-    }
     if let Some(r) = layout.dag_workers {
         add_btn(ID_SETTINGS_DAG_WORKERS, r, hits);
     }
@@ -2393,7 +2390,7 @@ fn paint_audio_tab(
             let card = Rect::new(r_col_x, y, r_col_w, row3_h);
             draw_settings_card(ctx, card, false);
             ctx.text.draw_label(
-                "节拍器路由与预备拍",
+                "节拍器路由 · 预备拍暂不可用",
                 &type_scale::LABEL_12.with_weight(600),
                 Rect::new(card.x + 12.0, card.y + 10.0, card.width - 24.0, 16.0),
                 TextAlign::Start,
@@ -2414,7 +2411,7 @@ fn paint_audio_tab(
                 ctx,
                 count_in,
                 &count_lbl,
-                WidgetState::from_input(ID_SETTINGS_COUNT_IN, input),
+                WidgetState::from_input(ID_SETTINGS_COUNT_IN, input).disabled(true),
             );
         }
         y += row3_h + gap;
@@ -2560,19 +2557,29 @@ fn paint_audio_tab(
         if let (Some(routing), Some(count_in)) = (layout.met_routing, layout.count_in) {
             let row = Rect::new(body.x, y, body.width, row_h);
             paint_setting_row_frame(ctx, row);
-            paint_row_labels(ctx, row, "Routing & Count-In", "Pre-roll", routing.x);
+            paint_row_labels(
+                ctx,
+                row,
+                "Routing & Count-In",
+                "Count-in unavailable",
+                routing.x,
+            );
             draw_select_chip(
                 ctx,
                 routing,
                 &vm.metronome_routing,
                 WidgetState::from_input(ID_SETTINGS_METRONOME_ROUTING, input),
             );
-            let count_lbl = format!("{} Bar", vm.count_in_bars);
+            let count_lbl = match vm.count_in_bars {
+                0 => "Off".to_owned(),
+                1 => "1 bar".to_owned(),
+                n => format!("{n} bars"),
+            };
             draw_select_chip(
                 ctx,
                 count_in,
                 &count_lbl,
-                WidgetState::from_input(ID_SETTINGS_COUNT_IN, input),
+                WidgetState::from_input(ID_SETTINGS_COUNT_IN, input).disabled(true),
             );
             y += row_h + 6.0;
         }
@@ -4447,6 +4454,21 @@ mod tests {
                     "Settings modal on {theme:?} / {tab:?} must never blur over text"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn settings_count_in_is_visible_but_not_interactive_in_both_layouts() {
+        let vm = sample_vm();
+        let mut state = SettingsModalState::default();
+        state.open_tab(SettingsTab::Audio);
+        for width in [860.0, 1440.0] {
+            let layout = layout_settings_modal(Rect::new(0.0, 0.0, width, 900.0), &state, &vm);
+            assert!(layout.count_in.is_some());
+            let mut hits = HitStack::new();
+            register_settings_modal_hits(&layout, &mut hits);
+            assert!(hits.get(ID_SETTINGS_COUNT_IN).is_none());
+            assert!(hits.get(ID_SETTINGS_METRONOME_ROUTING).is_some());
         }
     }
 

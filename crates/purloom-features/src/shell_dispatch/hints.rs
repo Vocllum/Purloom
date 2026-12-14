@@ -366,7 +366,7 @@ pub(crate) fn resolve_context_hint(
     }
     if id == topbar::ID_METRONOME {
         return Some(
-            ContextHint::new("走带", "节拍器 / 预备拍")
+            ContextHint::new("走带", "节拍器")
                 .value(if vm.metronome { "开" } else { "关" })
                 .modifiers("单击切换"),
         );

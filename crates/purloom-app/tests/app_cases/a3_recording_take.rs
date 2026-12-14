@@ -790,6 +790,55 @@ fn loop_capture_flatten_never_deletes_an_ordinary_clip_beside_an_empty_lane() {
 }
 
 #[test]
+fn workbench_count_in_never_opens_input_or_changes_the_song_when_unavailable() {
+    use purloom_app::{lifecycle::NativeV2Dialogs, V2Controller};
+    use purloom_features::V2Action;
+    let rig = Rig::open("a3-no-false-count-in", 48_000);
+    let port = rig.port();
+    let mut app = V2Controller::new(rig.studio, None, true, Box::new(NativeV2Dialogs));
+    app.dispatch_actions(&[V2Action::SelectTrack(rig.track.0)]);
+    for enabled in [false, true] {
+        app.studio_mut().set_metronome_enabled(enabled);
+        let song = app.studio().project().snapshot();
+        let revision = app.studio().revision();
+        for bars in [1, 4] {
+            app.dispatch_actions(&[V2Action::TriggerCountInRecord { bars }]);
+            assert_eq!(app.studio().recording_activity(), RecordingActivity::Idle);
+            assert!(locked(&rig.input.capture).is_none());
+            assert_eq!(app.studio().metronome_enabled(), enabled);
+            assert_eq!(app.studio().project(), &song);
+            assert_eq!(app.studio().revision(), revision);
+            assert!(app
+                .last_error()
+                .is_some_and(|s| s.contains("预备拍") && s.contains("不可用")));
+            port.advance(BLOCK_NS);
+            port.render(480);
+            assert!(!port.out.telemetry().is_playing());
+        }
+    }
+}
+
+#[test]
+fn workbench_count_in_zero_starts_an_immediate_take_without_enabling_the_click() {
+    use purloom_app::{lifecycle::NativeV2Dialogs, V2Controller};
+    use purloom_features::V2Action;
+    let rig = Rig::open("a3-zero-count-in", 48_000);
+    let port = rig.port();
+    let mut app = V2Controller::new(rig.studio, None, true, Box::new(NativeV2Dialogs));
+    app.dispatch_actions(&[
+        V2Action::SelectTrack(rig.track.0),
+        V2Action::TriggerCountInRecord { bars: 0 },
+    ]);
+    assert_eq!(app.studio().recording_status().unwrap().track, rig.track);
+    assert!(locked(&rig.input.capture).is_some());
+    port.advance(BLOCK_NS);
+    port.render(480);
+    assert!(port.out.telemetry().is_playing());
+    assert!(!app.studio().metronome_enabled());
+    assert!(app.studio_mut().cancel_recording());
+}
+
+#[test]
 fn workbench_record_blocks_mid_loop_punch_in_without_opening_input() {
     use purloom_app::{lifecycle::NativeV2Dialogs, V2Controller};
     use purloom_features::V2Action;

@@ -643,19 +643,16 @@ impl V2Controller {
 
     #[allow(dead_code)]
     pub(super) fn trigger_count_in_record(&mut self, bars: u8) {
-        self.finish_active_gesture();
         if !self.studio.is_open() {
             self.record_error("no project is open");
             return;
         }
-        let clamped_bars = bars.clamp(1, 4);
-        if !self.studio.metronome_enabled() {
-            let applied = self.studio.set_metronome_enabled(true);
-            self.record_applied_message(applied.message);
+        if bars > 0 {
+            self.record_error("预备拍录音暂不可用。");
+            return;
         }
-        self.workbench.vm.metronome = self.studio.metronome_enabled();
-        self.record_notice(format!("Count-in ({clamped_bars} bar)"));
         if self.studio.recording_activity() == RecordingActivity::Idle {
+            self.finish_active_gesture();
             self.apply_transport_action(&V2Action::ToggleRecord);
         }
     }
