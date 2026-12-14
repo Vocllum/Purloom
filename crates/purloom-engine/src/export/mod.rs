@@ -1,4 +1,3 @@
-use crate::compile::compile_with_insert_layout;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Write};
@@ -13,9 +12,9 @@ use purloom_devices::ModuleRegistry;
 
 use crate::plan::MAX_PLAN_FRAMES;
 use crate::{
-    compile_with_edge_fade, compile_with_project_fades, prepare_assets, render_blocks,
-    BypassPolicy, CompileError, Compiled, Diagnostic, DiagnosticKind, EngineConfig, GraphDiag,
-    HostedPluginSlot, PluginStatus, RenderError,
+    compile_with_edge_fade, compile_with_insert_layout, compile_with_project_fades, prepare_assets,
+    render_blocks, BypassPolicy, CompileError, Compiled, Diagnostic, DiagnosticKind, EngineConfig,
+    GraphDiag, HostedPluginSlot, PluginStatus, RenderError,
 };
 
 mod heard;

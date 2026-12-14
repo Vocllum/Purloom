@@ -732,11 +732,11 @@ impl<'a> Pass<'a> {
             placed.warps,
             effects.chain,
             target,
+            hosted_notes && effects.graph.is_none(),
         )
         .expect("every clip of the bus was checked against its audio and the timeline");
         let (mut bus, live) = match effects.graph {
             Some((plan, handle)) => (bus.with_graph(plan, handle.clone()), Some(handle)),
-            None if hosted_notes => (bus.with_event_feed(), None),
             None => (bus, None),
         };
         if hosted_notes {

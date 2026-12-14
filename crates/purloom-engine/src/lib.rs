@@ -27,6 +27,7 @@ pub use bus::fill_feed;
 pub use bus::ClipMap;
 #[doc(hidden)]
 pub use compile::compile as compile_with_project_fades;
+pub(crate) use compile::compile_with_insert_layout;
 pub use compile::{
     check_connection, compile, compile_events, compile_events_within, compile_lanes, compile_live,
     compile_live_with_insert_layout, compile_live_with_plugin_latencies, compile_sidechain_plan,

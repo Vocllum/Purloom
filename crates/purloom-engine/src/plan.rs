@@ -170,8 +170,10 @@ mod bus_alloc {
         warps: Option<Vec<BusWarpClip>>,
         chain: Vec<Box<dyn StereoEffect>>,
         target: [f32; 2],
+        hosted_feed: bool,
     ) -> Result<PlanBus, PlanError> {
         check_target(target)?;
+        let capacity = if hosted_feed { EVENT_CAP_GLOBAL } else { 0 };
         let clips = clips.into_boxed_slice();
         let (warps, map, warp_scratch_l, warp_scratch_r) = match warps {
             None => (
@@ -205,8 +207,8 @@ mod bus_alloc {
             hosted_notes: None,
             lanes: None,
             target,
-            feed: Vec::new(),
-            staged: Vec::new(),
+            feed: Vec::with_capacity(capacity),
+            staged: Vec::with_capacity(capacity),
             launcher: Launcher::default(),
             warps,
             warp_scratch_l,
@@ -226,7 +228,7 @@ impl PlanBus {
         chain: Vec<Box<dyn StereoEffect>>,
         target: [f32; 2],
     ) -> Result<Self, PlanError> {
-        bus_alloc::new(id, clips, None, chain, target)
+        bus_alloc::new(id, clips, None, chain, target, false)
     }
 
     pub(crate) fn new_with_warps(
@@ -235,8 +237,9 @@ impl PlanBus {
         warps: Vec<BusWarpClip>,
         chain: Vec<Box<dyn StereoEffect>>,
         target: [f32; 2],
+        hosted_feed: bool,
     ) -> Result<Self, PlanError> {
-        bus_alloc::new(id, clips, Some(warps), chain, target)
+        bus_alloc::new(id, clips, Some(warps), chain, target, hosted_feed)
     }
 
     pub fn launcher_report(&self) -> Option<&Arc<LauncherReport>> {
@@ -246,7 +249,9 @@ impl PlanBus {
     pub fn with_graph(mut self, graph: Box<GraphPlan>, live: LiveHandle) -> Self {
         self.graph = Some(graph);
         self.live = Some(live);
-        self.with_event_feed()
+        self.feed = Vec::with_capacity(EVENT_CAP_GLOBAL);
+        self.staged = Vec::with_capacity(EVENT_CAP_GLOBAL);
+        self
     }
 
     /// The compiled note routing intent, including slots inserted later by the audio thread.
@@ -264,12 +269,6 @@ impl PlanBus {
                 .plugin_slots
                 .iter()
                 .any(|s| s.descriptor().supports_note_input)
-    }
-
-    pub(crate) fn with_event_feed(mut self) -> Self {
-        self.feed = Vec::with_capacity(EVENT_CAP_GLOBAL);
-        self.staged = Vec::with_capacity(EVENT_CAP_GLOBAL);
-        self
     }
 
     pub(crate) fn with_lanes(mut self, lanes: BusLanes) -> Self {
