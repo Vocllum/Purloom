@@ -323,12 +323,23 @@ fn refill(
     samples: &mut Vec<f32>,
     channels: usize,
 ) -> usize {
-    let discard = (*skip).min(reader.available() as u64) as usize;
+    let available = reader.available();
+    refill_available(reader, available, skip, samples, channels)
+}
+
+fn refill_available(
+    reader: &mut CaptureReader,
+    available: usize,
+    skip: &mut u64,
+    samples: &mut Vec<f32>,
+    channels: usize,
+) -> usize {
+    let discard = (*skip).min(available as u64) as usize;
     for _ in 0..discard {
         reader.pop();
     }
     *skip -= discard as u64;
-    for _ in 0..reader.available().min(WRITE_FRAMES) {
+    for _ in 0..(available - discard).min(WRITE_FRAMES) {
         let Some(frame) = reader.pop() else { break };
         samples.extend_from_slice(&frame[..channels]);
     }
@@ -509,5 +520,40 @@ mod tests {
             input_choice(&mut inverted_only, &route, 48_000).err(),
             Some(RecordingError::InvalidInput)
         );
+    }
+}
+
+#[cfg(test)]
+mod lead_in_snapshot {
+    use super::{capture_queue, refill, refill_available, CaptureSpec};
+
+    #[test]
+    fn a_block_arriving_during_refill_cannot_bypass_the_remaining_lead_in() {
+        let spec = CaptureSpec::new(2, &[0, 1]).unwrap();
+        let (mut input, mut reader) = capture_queue(spec, 8_000, 4);
+        input.push(1_000_000, &[0.125, -0.125], |s| s);
+        let available = reader.available();
+        assert_eq!(available, 1);
+
+        reader.stop_at(1_375_000);
+        let next = [0.25, -0.25, 0.5, -0.5, 0.75, -0.75];
+        input.push(1_125_000, &next, |s| s);
+        assert!(reader.ended());
+        assert_eq!(reader.available(), 3);
+
+        let mut skip = 2;
+        let mut samples = Vec::new();
+        let taken = refill_available(&mut reader, available, &mut skip, &mut samples, 2);
+        assert!(samples.is_empty(), "premature recording: {samples:?}");
+        assert_eq!((taken, skip, reader.available()), (1, 1, 2));
+
+        let taken = refill(&mut reader, &mut skip, &mut samples, 2);
+        assert_eq!((taken, skip, reader.available()), (2, 0, 0));
+        assert_eq!(samples, [0.5, -0.5]);
+        assert_eq!(reader.first_sample_ns(), Some(1_000_000));
+        assert_eq!(reader.last_sample_block_ns(), 1_125_000);
+        samples.clear();
+        assert_eq!(refill(&mut reader, &mut skip, &mut samples, 2), 0);
+        assert!(samples.is_empty());
     }
 }
