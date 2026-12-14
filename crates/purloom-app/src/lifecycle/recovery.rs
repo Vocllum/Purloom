@@ -21,6 +21,7 @@ pub const RECOVERY_JOURNAL_FILE: &str = "journal.json";
 const JOURNAL_FORMAT: &str = "purloom-recovery-journal";
 const JOURNAL_VERSION: u32 = 1;
 const MAX_JOURNAL_BYTES: u64 = 1024 * 1024;
+const SCOPE_CHANGED: &str = "恢复检查点已变化，请重新打开工程后再试";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +41,8 @@ struct RecoveryJournalManifest {
     checkpoint_file: Option<String>,
     checkpoint_blake3: Option<String>,
     checkpoint_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +77,7 @@ pub struct RecoveredProject {
 #[derive(Debug)]
 pub enum JournalError {
     NotAvailable,
+    Changed(String),
     Corrupted(String),
     Io { path: PathBuf, source: io::Error },
     Core(purloom_core::Error),
@@ -83,6 +87,7 @@ impl fmt::Display for JournalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAvailable => f.write_str("no dirty crash-recovery journal is present"),
+            Self::Changed(reason) => f.write_str(reason),
             Self::Corrupted(reason) => write!(f, "corrupted crash-recovery journal: {reason}"),
             Self::Io { path, source } => {
                 write!(f, "recovery I/O error at {}: {source}", path.display())
@@ -179,6 +184,264 @@ fn is_safe_checkpoint_filename(name: &str) -> bool {
         && name.ends_with(".purloom")
 }
 
+const SESSIONS_DIR_NAME: &str = "sessions";
+
+fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn new_session_id() -> String {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{}-{serial}", std::process::id(), now_epoch_ms())
+}
+
+enum Marker {
+    Acquired(fs::File),
+    Held,
+    Missing,
+}
+
+/// Opens `<dir>/.purloom-session.lock` and takes the lease when `create` is set.
+fn open_lock(dir: &Path, create: bool) -> Result<Marker, JournalError> {
+    let marker = dir.join(SLOT_LOCK);
+    if create {
+        ensure_regular_recovery_dir(dir)?;
+    }
+    let mut missing = false;
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(JournalError::Io {
+                path: marker,
+                source: io::Error::new(ErrorKind::InvalidInput, "恢复锁文件不可用"),
+            })
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound && !create => return Ok(Marker::Missing),
+        Err(err) if err.kind() == ErrorKind::NotFound => missing = true,
+        Err(err) => return Err(io_at(&marker)(err)),
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true);
+    if missing {
+        options.create_new(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let file = match options.open(&marker) {
+        Ok(file) => file,
+        #[cfg(windows)]
+        Err(_err) if !create => return Ok(Marker::Held),
+        Err(err) => return Err(io_at(&marker)(err)),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        // SAFETY: The file owns this live descriptor throughout the nonblocking flock call.
+        if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+            let error = io::Error::last_os_error();
+            if !create && error.kind() == ErrorKind::WouldBlock {
+                return Ok(Marker::Held);
+            }
+            return Err(io_at(&marker)(error));
+        }
+        if create {
+            let held = file.metadata().map_err(io_at(&marker))?;
+            let current = fs::symlink_metadata(&marker).map_err(io_at(&marker))?;
+            if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+                return Err(JournalError::Io {
+                    path: marker,
+                    source: io::Error::new(ErrorKind::WouldBlock, "恢复锁文件已变更"),
+                });
+            }
+        }
+    }
+    Ok(Marker::Acquired(file))
+}
+
+fn scope_held(dir: &Path) -> bool {
+    match open_lock(dir, false) {
+        Ok(Marker::Acquired(file)) => {
+            drop(file);
+            false
+        }
+        Ok(Marker::Held) | Err(_) => true,
+        Ok(Marker::Missing) => false,
+    }
+}
+
+fn recovery_root(project_dir: &Path) -> Option<PathBuf> {
+    let recovery = project_dir.join(RECOVERY_DIR_NAME);
+    match fs::symlink_metadata(&recovery) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Some(recovery),
+        _ => None,
+    }
+}
+
+fn session_scopes(recovery: &Path) -> Vec<PathBuf> {
+    let mut scopes = Vec::new();
+    let parent = recovery.join(SESSIONS_DIR_NAME);
+    if !fs::symlink_metadata(&parent).is_ok_and(|m| m.is_dir()) {
+        return scopes;
+    }
+    let Ok(entries) = fs::read_dir(parent) else {
+        return scopes;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_valid_session_id(&name) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            scopes.push(path);
+        }
+    }
+    scopes
+}
+
+fn scope_dirs(project_dir: &Path) -> Vec<PathBuf> {
+    let Some(recovery) = recovery_root(project_dir) else {
+        return Vec::new();
+    };
+    let mut scopes = vec![recovery.clone()];
+    scopes.extend(session_scopes(&recovery));
+    scopes
+}
+
+enum ScopeState {
+    Empty,
+    Clean,
+    Available(RecoverySnapshotInfo),
+    Corrupted(String),
+}
+
+fn probe_scope(scope: &Path) -> ScopeState {
+    let journal_path = scope.join(RECOVERY_JOURNAL_FILE);
+    let manifest = match read_manifest(&journal_path) {
+        Ok(Some(manifest)) => manifest,
+        Ok(None) => return ScopeState::Empty,
+        Err(reason) => return ScopeState::Corrupted(reason),
+    };
+    if manifest.state == RecoveryState::CleanShutdown {
+        return ScopeState::Clean;
+    }
+    match verify_and_load_checkpoint(scope, &journal_path, &manifest) {
+        Ok((_project, info)) => ScopeState::Available(info),
+        Err(reason) => ScopeState::Corrupted(reason),
+    }
+}
+
+fn newest(
+    best: &mut Option<RecoverySnapshotInfo>,
+    damaged: &mut Option<(String, PathBuf)>,
+    clean: &mut bool,
+    scope: &Path,
+) {
+    match probe_scope(scope) {
+        ScopeState::Available(info) => {
+            let newer = best.as_ref().is_none_or(|other| {
+                (info.timestamp_ms, info.revision) > (other.timestamp_ms, other.revision)
+            });
+            if newer {
+                *best = Some(info);
+            }
+        }
+        ScopeState::Corrupted(reason) => {
+            if damaged.is_none() {
+                *damaged = Some((reason, scope.join(RECOVERY_JOURNAL_FILE)));
+            }
+        }
+        ScopeState::Clean => *clean = true,
+        ScopeState::Empty => {}
+    }
+}
+
+fn probe_result(
+    best: Option<RecoverySnapshotInfo>,
+    damaged: Option<(String, PathBuf)>,
+    clean: bool,
+) -> RecoveryProbe {
+    if let Some(info) = best {
+        return RecoveryProbe::Available(info);
+    }
+    if let Some((reason, journal_path)) = damaged {
+        return RecoveryProbe::Corrupted {
+            reason,
+            journal_path,
+        };
+    }
+    if clean {
+        RecoveryProbe::Clean
+    } else {
+        RecoveryProbe::None
+    }
+}
+
+fn clear_scope_files(dir: &Path) -> Result<(), JournalError> {
+    match fs::symlink_metadata(dir) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(io_at(dir)(err)),
+        Ok(meta) if !meta.is_dir() => {
+            return Err(io_at(dir)(io::Error::new(
+                ErrorKind::InvalidInput,
+                "恢复会话目录不可用",
+            )))
+        }
+        Ok(_) => {}
+    }
+    let journal = dir.join(RECOVERY_JOURNAL_FILE);
+    match fs::remove_file(&journal) {
+        Err(err) if err.kind() != ErrorKind::NotFound => return Err(io_at(&journal)(err)),
+        _ => {}
+    }
+    cleanup_stale_checkpoints(dir, None);
+    Ok(())
+}
+
+fn retire_empty_scope(dir: &Path) {
+    let _ = fs::remove_file(dir.join(SLOT_LOCK));
+    let _ = fs::remove_dir(dir);
+}
+
+fn remove_empty_dir(dir: PathBuf) {
+    let _ = fs::remove_dir(dir);
+}
+
+fn acquire_lock(dir: &Path) -> Option<fs::File> {
+    match open_lock(dir, true) {
+        Ok(Marker::Acquired(file)) => Some(file),
+        _ => None,
+    }
+}
+
+fn sweep_empty_sessions(recovery: &Path) {
+    for scope in session_scopes(recovery) {
+        if scope_held(&scope) || scope.join(RECOVERY_JOURNAL_FILE).exists() {
+            continue;
+        }
+        retire_empty_scope(&scope);
+    }
+}
+
 fn cleanup_stale_checkpoints(dir: &Path, keep_file: Option<&str>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -186,7 +449,8 @@ fn cleanup_stale_checkpoints(dir: &Path, keep_file: Option<&str>) {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let is_checkpoint = name.starts_with("checkpoint-rev-") && name.ends_with(".purloom");
-        let is_orphan_tmp = name.ends_with(".s2tmp");
+        let is_orphan_tmp = name.ends_with(".s2tmp")
+            && (name.starts_with(".checkpoint-rev-") || name.starts_with(".journal.json."));
         if (is_checkpoint && keep_file != Some(name.as_str())) || is_orphan_tmp {
             let _ = fs::remove_file(entry.path());
         }
@@ -309,26 +573,34 @@ pub fn write_checkpoint(
 ) -> Result<RecoverySnapshotInfo, JournalError> {
     let project_dir = resolve_project_dir(project_path);
     let _lease = lease_if_slot(&project_dir)?;
-    publish_checkpoint(&project_dir, project, revision)
+    let recovery_dir = project_dir.join(RECOVERY_DIR_NAME);
+    publish_checkpoint(
+        &recovery_dir,
+        &project_identity_for(&project_dir),
+        project,
+        revision,
+        None,
+    )
 }
 
 fn publish_checkpoint(
-    project_dir: &Path,
+    scope_dir: &Path,
+    project_identity: &str,
     project: &Project,
     revision: u64,
+    session: Option<&str>,
 ) -> Result<RecoverySnapshotInfo, JournalError> {
-    let recovery_dir = project_dir.join(RECOVERY_DIR_NAME);
-    ensure_regular_recovery_dir(&recovery_dir)?;
+    ensure_regular_recovery_dir(scope_dir)?;
 
     let serialized = save_to_string(project);
     let checkpoint_bytes = serialized.len() as u64;
     let mut checkpoint_file = format!("checkpoint-rev-{revision}.purloom");
-    let mut checkpoint_path = recovery_dir.join(&checkpoint_file);
+    let mut checkpoint_path = scope_dir.join(&checkpoint_file);
     let mut sequence = 0_u64;
     while is_regular_non_symlink(&checkpoint_path).map_err(io_at(&checkpoint_path))? {
         sequence += 1;
         checkpoint_file = format!("checkpoint-rev-{revision}-{sequence}.purloom");
-        checkpoint_path = recovery_dir.join(&checkpoint_file);
+        checkpoint_path = scope_dir.join(&checkpoint_file);
     }
 
     let mut hook = NoopWriteHook;
@@ -342,7 +614,7 @@ fn publish_checkpoint(
         source,
     })?;
 
-    let project_identity = project_identity_for(project_dir);
+    let project_identity = project_identity.to_owned();
     let timestamp_ms = now_epoch_ms();
     let manifest = RecoveryJournalManifest {
         format: JOURNAL_FORMAT.to_owned(),
@@ -354,18 +626,19 @@ fn publish_checkpoint(
         checkpoint_file: Some(checkpoint_file.clone()),
         checkpoint_blake3: Some(checkpoint_blake3.clone()),
         checkpoint_bytes: Some(checkpoint_bytes),
+        session: session.map(str::to_owned),
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|err| JournalError::Io {
-        path: recovery_dir.join(RECOVERY_JOURNAL_FILE),
+        path: scope_dir.join(RECOVERY_JOURNAL_FILE),
         source: io::Error::other(err),
     })?;
-    let journal_path = recovery_dir.join(RECOVERY_JOURNAL_FILE);
+    let journal_path = scope_dir.join(RECOVERY_JOURNAL_FILE);
     atomic_write_bytes(&journal_path, &manifest_bytes).map_err(|source| JournalError::Io {
         path: journal_path.clone(),
         source,
     })?;
 
-    cleanup_stale_checkpoints(&recovery_dir, Some(&checkpoint_file));
+    cleanup_stale_checkpoints(scope_dir, Some(&checkpoint_file));
 
     Ok(RecoverySnapshotInfo {
         project_identity,
@@ -379,25 +652,25 @@ fn publish_checkpoint(
     })
 }
 
-pub fn mark_clean_shutdown(project_path: &Path, revision: u64) -> Result<(), JournalError> {
-    let project_dir = resolve_project_dir(project_path);
-    let _lease = lease_if_slot(&project_dir)?;
-    let recovery_dir = project_dir.join(RECOVERY_DIR_NAME);
-    if !recovery_dir.exists() {
-        return Ok(());
-    }
-    ensure_regular_recovery_dir(&recovery_dir)?;
-    let journal_path = recovery_dir.join(RECOVERY_JOURNAL_FILE);
+fn write_clean_manifest(
+    scope_dir: &Path,
+    project_identity: &str,
+    revision: u64,
+    session: Option<&str>,
+) -> Result<(), JournalError> {
+    ensure_regular_recovery_dir(scope_dir)?;
+    let journal_path = scope_dir.join(RECOVERY_JOURNAL_FILE);
     let manifest = RecoveryJournalManifest {
         format: JOURNAL_FORMAT.to_owned(),
         version: JOURNAL_VERSION,
-        project_identity: project_identity_for(&project_dir),
+        project_identity: project_identity.to_owned(),
         state: RecoveryState::CleanShutdown,
         revision,
         timestamp_ms: now_epoch_ms(),
         checkpoint_file: None,
         checkpoint_blake3: None,
         checkpoint_bytes: None,
+        session: session.map(str::to_owned),
     };
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|err| JournalError::Io {
         path: journal_path.clone(),
@@ -406,66 +679,300 @@ pub fn mark_clean_shutdown(project_path: &Path, revision: u64) -> Result<(), Jou
     atomic_write_bytes(&journal_path, &bytes).map_err(|source| JournalError::Io {
         path: journal_path,
         source,
-    })?;
+    })
+}
+
+pub fn mark_clean_shutdown(project_path: &Path, revision: u64) -> Result<(), JournalError> {
+    let project_dir = resolve_project_dir(project_path);
+    let _lease = lease_if_slot(&project_dir)?;
+    let recovery_dir = project_dir.join(RECOVERY_DIR_NAME);
+    if !recovery_dir.exists() {
+        return Ok(());
+    }
+    if scope_held(&recovery_dir) {
+        return Ok(());
+    }
+    if let Ok(Some(manifest)) = read_manifest(&recovery_dir.join(RECOVERY_JOURNAL_FILE)) {
+        if manifest.state == RecoveryState::Dirty && manifest.session.is_some() {
+            // A named window owns this point; a clean shutdown of another
+            // session must not retire it.
+            return Ok(());
+        }
+    }
+    write_clean_manifest(
+        &recovery_dir,
+        &project_identity_for(&project_dir),
+        revision,
+        None,
+    )?;
     cleanup_stale_checkpoints(&recovery_dir, None);
     Ok(())
 }
 
 pub fn probe(project_path: &Path) -> RecoveryProbe {
-    let recovery_dir = recovery_dir_for(project_path);
-    let journal_path = recovery_dir.join(RECOVERY_JOURNAL_FILE);
-    let manifest = match read_manifest(&journal_path) {
-        Ok(Some(manifest)) => manifest,
-        Ok(None) => return RecoveryProbe::None,
-        Err(reason) => {
-            return RecoveryProbe::Corrupted {
-                reason,
-                journal_path,
+    let project_dir = resolve_project_dir(project_path);
+    let (mut best, mut damaged, mut clean) = (None, None, false);
+    for scope in scope_dirs(&project_dir) {
+        newest(&mut best, &mut damaged, &mut clean, &scope);
+    }
+    probe_result(best, damaged, clean)
+}
+
+/// Probes the scopes that no live window still holds; a scope held by a running
+/// window is an edit in progress, not a crash to offer.
+pub fn probe_recoverable(project_path: &Path) -> RecoveryProbe {
+    let project_dir = resolve_project_dir(project_path);
+    let (mut best, mut damaged, mut clean) = (None, None, false);
+    for scope in scope_dirs(&project_dir) {
+        if scope_held(&scope) {
+            continue;
+        }
+        newest(&mut best, &mut damaged, &mut clean, &scope);
+    }
+    probe_result(best, damaged, clean)
+}
+
+pub fn probe_all(project_path: &Path) -> Vec<RecoverySnapshotInfo> {
+    let project_dir = resolve_project_dir(project_path);
+    let mut points: Vec<RecoverySnapshotInfo> = scope_dirs(&project_dir)
+        .into_iter()
+        .filter_map(|scope| match probe_scope(&scope) {
+            ScopeState::Available(info) => Some(info),
+            _ => None,
+        })
+        .collect();
+    points.sort_by(|left, right| {
+        (right.timestamp_ms, right.revision).cmp(&(left.timestamp_ms, left.revision))
+    });
+    points
+}
+
+pub fn resume_project(
+    project_dir: &Path,
+    offered: Option<&RecoverySnapshotInfo>,
+) -> Result<(RecoveredProject, RecoverySession), JournalError> {
+    let latest;
+    let info = match offered {
+        Some(info) => info,
+        None => {
+            latest = match probe_recoverable(project_dir) {
+                RecoveryProbe::Available(info) => info,
+                RecoveryProbe::Corrupted { reason, .. } => {
+                    return Err(JournalError::Corrupted(reason))
+                }
+                RecoveryProbe::Clean | RecoveryProbe::None => {
+                    return Err(JournalError::NotAvailable)
+                }
             };
+            &latest
         }
     };
-
-    if manifest.state == RecoveryState::CleanShutdown {
-        return RecoveryProbe::Clean;
+    let (scope, lease, manifest) = lock_offered_scope(info)?;
+    let (project, info) = verify_and_load_checkpoint(&scope, &info.journal_path, &manifest)
+        .map_err(JournalError::Corrupted)?;
+    let mut session = RecoverySession::new(project_dir);
+    if scope == session.recovery_dir() {
+        *lock_handle(&session.primary_lease) = Some(lease);
+    } else {
+        let id = scope
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|id| is_valid_session_id(id))
+            .ok_or(JournalError::NotAvailable)?;
+        session.id = id.to_owned();
+        if session.scope_dir() != scope {
+            return Err(JournalError::NotAvailable);
+        }
+        session.pinned = true;
+        *lock_handle(&session.session_lease) = Some(lease);
     }
-
-    match verify_and_load_checkpoint(&recovery_dir, &journal_path, &manifest) {
-        Ok((_project, info)) => RecoveryProbe::Available(info),
-        Err(reason) => RecoveryProbe::Corrupted {
-            reason,
-            journal_path,
-        },
-    }
+    Ok((RecoveredProject { project, info }, session))
 }
 
 pub fn recover(project_path: &Path) -> Result<RecoveredProject, JournalError> {
-    let project_dir = resolve_project_dir(project_path);
-    let _lease = lease_if_slot(&project_dir)?;
-    load_checkpoint(&project_dir)
+    match probe(project_path) {
+        RecoveryProbe::Available(info) => recover_at(&info.journal_path),
+        RecoveryProbe::Corrupted { reason, .. } => Err(JournalError::Corrupted(reason)),
+        RecoveryProbe::Clean | RecoveryProbe::None => Err(JournalError::NotAvailable),
+    }
 }
 
-fn load_checkpoint(project_dir: &Path) -> Result<RecoveredProject, JournalError> {
-    let recovery_dir = project_dir.join(RECOVERY_DIR_NAME);
-    let journal_path = recovery_dir.join(RECOVERY_JOURNAL_FILE);
-    let manifest = match read_manifest(&journal_path) {
-        Ok(Some(manifest)) => manifest,
-        Ok(None) => return Err(JournalError::NotAvailable),
-        Err(reason) => return Err(JournalError::Corrupted(reason)),
+pub fn recover_at(journal_path: &Path) -> Result<RecoveredProject, JournalError> {
+    let scope_dir = journal_path.parent().ok_or(JournalError::NotAvailable)?;
+    let lease = match open_lock(scope_dir, false) {
+        Ok(Marker::Acquired(file)) => Some(file),
+        _ => None,
     };
-
+    let manifest = match read_manifest(journal_path).map_err(JournalError::Corrupted)? {
+        Some(manifest) => manifest,
+        None => return Err(JournalError::NotAvailable),
+    };
     if manifest.state == RecoveryState::CleanShutdown {
         return Err(JournalError::NotAvailable);
     }
-
-    let (project, info) = verify_and_load_checkpoint(&recovery_dir, &journal_path, &manifest)
+    let (project, info) = verify_and_load_checkpoint(scope_dir, journal_path, &manifest)
         .map_err(JournalError::Corrupted)?;
+    drop(lease);
     Ok(RecoveredProject { project, info })
+}
+
+fn load_checkpoint(project_dir: &Path) -> Result<RecoveredProject, JournalError> {
+    recover_at(
+        &project_dir
+            .join(RECOVERY_DIR_NAME)
+            .join(RECOVERY_JOURNAL_FILE),
+    )
 }
 
 pub fn clear(project_path: &Path) -> Result<(), JournalError> {
     let project_dir = resolve_project_dir(project_path);
     let _lease = lease_if_slot(&project_dir)?;
-    clear_checkpoint(&project_dir)
+    clear_dead_scopes(&project_dir)
+}
+
+/// Retires only the shared primary journal; every other window keeps its own scope.
+pub fn clear_primary(project_path: &Path) -> Result<(), JournalError> {
+    let project_dir = resolve_project_dir(project_path);
+    let _lease = lease_if_slot(&project_dir)?;
+    let Some(recovery_dir) = existing_recovery_dir(&project_dir)? else {
+        return Ok(());
+    };
+    if scope_held(&recovery_dir) {
+        return Ok(());
+    }
+    if let Ok(Some(manifest)) = read_manifest(&recovery_dir.join(RECOVERY_JOURNAL_FILE)) {
+        if manifest.state == RecoveryState::Dirty && manifest.session.is_some() {
+            // Only unnamed journals are retired here; a named one belongs to a window.
+            return Ok(());
+        }
+    }
+    clear_scope_files(&recovery_dir)?;
+    let _ = fs::remove_file(recovery_dir.join(SLOT_LOCK));
+    remove_empty_dir(recovery_dir.join(SESSIONS_DIR_NAME));
+    remove_empty_dir(recovery_dir);
+    Ok(())
+}
+
+/// Removes only the point the prompt showed; a point that changed since then is kept.
+pub fn discard_point(info: &RecoverySnapshotInfo) -> Result<(), JournalError> {
+    let (scope, lease, _) = lock_offered_scope(info)?;
+    if scope
+        .file_name()
+        .is_some_and(|name| name == RECOVERY_DIR_NAME)
+    {
+        clear_scope_files(&scope)?;
+        drop(lease);
+        let _ = fs::remove_file(scope.join(SLOT_LOCK));
+        if let Some(project_dir) = scope.parent() {
+            remove_empty_dir(project_dir.join(RECOVERY_DIR_NAME).join(SESSIONS_DIR_NAME));
+            remove_empty_dir(project_dir.join(RECOVERY_DIR_NAME));
+        }
+    } else {
+        clear_scope_files(&scope)?;
+        drop(lease);
+        retire_empty_scope(&scope);
+        if let Some(recovery) = scope.parent().and_then(Path::parent) {
+            remove_empty_dir(recovery.join(SESSIONS_DIR_NAME));
+            remove_empty_dir(recovery.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+pub fn project_dir_of_journal(journal_path: &Path) -> Option<PathBuf> {
+    let scope = journal_path.parent()?;
+    if scope.file_name()? == RECOVERY_DIR_NAME {
+        return scope.parent().map(Path::to_path_buf);
+    }
+    if scope.parent()?.file_name()? != SESSIONS_DIR_NAME {
+        return None;
+    }
+    let recovery = scope.parent()?.parent()?;
+    if recovery.file_name()? != RECOVERY_DIR_NAME {
+        return None;
+    }
+    recovery.parent().map(Path::to_path_buf)
+}
+
+fn lock_offered_scope(
+    info: &RecoverySnapshotInfo,
+) -> Result<(PathBuf, fs::File, RecoveryJournalManifest), JournalError> {
+    let scope = info
+        .journal_path
+        .parent()
+        .ok_or(JournalError::NotAvailable)?
+        .to_path_buf();
+    match fs::symlink_metadata(&scope) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(JournalError::Io {
+                path: scope,
+                source: io::Error::new(ErrorKind::InvalidInput, "恢复目录不可用"),
+            })
+        }
+        Err(source) => {
+            return Err(JournalError::Io {
+                path: scope,
+                source,
+            })
+        }
+    }
+    let lease =
+        acquire_lock(&scope).ok_or_else(|| JournalError::Changed(SCOPE_CHANGED.to_owned()))?;
+    let manifest = read_manifest(&info.journal_path)
+        .map_err(JournalError::Corrupted)?
+        .filter(|manifest| matches_offer(manifest, info))
+        .ok_or_else(|| JournalError::Changed(SCOPE_CHANGED.to_owned()))?;
+    Ok((scope, lease, manifest))
+}
+
+fn matches_offer(manifest: &RecoveryJournalManifest, info: &RecoverySnapshotInfo) -> bool {
+    manifest.state == RecoveryState::Dirty
+        && manifest.revision == info.revision
+        && manifest.checkpoint_file.as_deref() == Some(info.checkpoint_file.as_str())
+        && manifest
+            .checkpoint_blake3
+            .as_deref()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&info.checkpoint_blake3))
+}
+
+fn existing_recovery_dir(project_dir: &Path) -> Result<Option<PathBuf>, JournalError> {
+    let recovery_dir = project_dir.join(RECOVERY_DIR_NAME);
+    match fs::symlink_metadata(&recovery_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(JournalError::Io {
+            path: recovery_dir,
+            source: io::Error::new(
+                ErrorKind::InvalidInput,
+                "recovery path is a symlink or non-directory",
+            ),
+        }),
+        Ok(_) => Ok(Some(recovery_dir)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(JournalError::Io {
+            path: recovery_dir,
+            source,
+        }),
+    }
+}
+
+fn clear_dead_scopes(project_dir: &Path) -> Result<(), JournalError> {
+    let Some(recovery_dir) = existing_recovery_dir(project_dir)? else {
+        return Ok(());
+    };
+    for scope in session_scopes(&recovery_dir) {
+        if scope_held(&scope) {
+            continue;
+        }
+        clear_scope_files(&scope)?;
+        retire_empty_scope(&scope);
+    }
+    if !scope_held(&recovery_dir) {
+        clear_scope_files(&recovery_dir)?;
+        let _ = fs::remove_file(recovery_dir.join(SLOT_LOCK));
+    }
+    remove_empty_dir(recovery_dir.join(SESSIONS_DIR_NAME));
+    remove_empty_dir(recovery_dir);
+    Ok(())
 }
 
 fn clear_checkpoint(project_dir: &Path) -> Result<(), JournalError> {
@@ -545,21 +1052,206 @@ pub fn next_unsaved_recovery_slot(root: &Path) -> PathBuf {
     ))
 }
 
+#[derive(Debug, Clone)]
+pub enum CheckpointTarget {
+    Unsaved(UnsavedSlot),
+    Project(RecoverySession),
+}
+
+impl CheckpointTarget {
+    pub(crate) fn write(
+        &self,
+        folder: &Path,
+        project: &Project,
+        revision: u64,
+    ) -> Result<RecoverySnapshotInfo, JournalError> {
+        match self {
+            Self::Unsaved(slot) => slot.write(folder, project, revision),
+            Self::Project(session) => session.write(project, revision),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecoverySession {
+    project_dir: PathBuf,
+    id: String,
+    pinned: bool,
+    session_lease: Arc<Mutex<Option<fs::File>>>,
+    primary_lease: Arc<Mutex<Option<fs::File>>>,
+}
+
+fn lock_handle(lease: &Mutex<Option<fs::File>>) -> std::sync::MutexGuard<'_, Option<fs::File>> {
+    lease
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl RecoverySession {
+    pub fn new(project_dir: &Path) -> Self {
+        Self {
+            project_dir: project_dir.to_owned(),
+            id: new_session_id(),
+            pinned: false,
+            session_lease: Arc::default(),
+            primary_lease: Arc::default(),
+        }
+    }
+
+    pub fn project_dir(&self) -> &Path {
+        &self.project_dir
+    }
+
+    fn recovery_dir(&self) -> PathBuf {
+        recovery_dir_for(&self.project_dir)
+    }
+
+    fn scope_dir(&self) -> PathBuf {
+        self.recovery_dir().join(SESSIONS_DIR_NAME).join(&self.id)
+    }
+
+    fn ensure_scope(&self) -> Result<(), JournalError> {
+        ensure_regular_recovery_dir(&self.recovery_dir())?;
+        ensure_regular_recovery_dir(&self.recovery_dir().join(SESSIONS_DIR_NAME))?;
+        ensure_regular_recovery_dir(&self.scope_dir())
+    }
+
+    fn ensure_session_lease(&self) -> Result<(), JournalError> {
+        let mut lease = lock_handle(&self.session_lease);
+        if lease.is_some() {
+            return Ok(());
+        }
+        self.ensure_scope()?;
+        match open_lock(&self.scope_dir(), true)? {
+            Marker::Acquired(file) => {
+                *lease = Some(file);
+                Ok(())
+            }
+            Marker::Held | Marker::Missing => Err(JournalError::Io {
+                path: self.scope_dir(),
+                source: io::Error::new(ErrorKind::WouldBlock, "恢复会话已被占用"),
+            }),
+        }
+    }
+
+    fn try_claim_primary(&self) -> Result<(), JournalError> {
+        if self.pinned || self.holds_primary() {
+            return Ok(());
+        }
+        let recovery = self.recovery_dir();
+        ensure_regular_recovery_dir(&recovery)?;
+        let Some(file) = acquire_lock(&recovery) else {
+            return Ok(());
+        };
+        if self.foreign_journal(&recovery) {
+            return Ok(());
+        }
+        *lock_handle(&self.primary_lease) = Some(file);
+        Ok(())
+    }
+
+    /// A closed window may still have a pending recovery offer.
+    fn foreign_journal(&self, recovery: &Path) -> bool {
+        match read_manifest(&recovery.join(RECOVERY_JOURNAL_FILE)) {
+            Ok(Some(manifest)) => {
+                manifest.state == RecoveryState::Dirty
+                    && manifest.session.as_deref() != Some(self.id.as_str())
+            }
+            _ => false,
+        }
+    }
+
+    fn holds_primary(&self) -> bool {
+        lock_handle(&self.primary_lease).is_some()
+    }
+
+    pub fn write(
+        &self,
+        project: &Project,
+        revision: u64,
+    ) -> Result<RecoverySnapshotInfo, JournalError> {
+        self.ensure_session_lease()?;
+        self.try_claim_primary()?;
+        let identity = project_identity_for(&self.project_dir);
+        if self.holds_primary() {
+            let info = publish_checkpoint(
+                &self.recovery_dir(),
+                &identity,
+                project,
+                revision,
+                Some(&self.id),
+            )?;
+            sweep_empty_sessions(&self.recovery_dir());
+            clear_scope_files(&self.scope_dir())?;
+            Ok(info)
+        } else {
+            publish_checkpoint(
+                &self.scope_dir(),
+                &identity,
+                project,
+                revision,
+                Some(&self.id),
+            )
+        }
+    }
+
+    pub fn mark_clean_shutdown(&self, revision: u64) -> Result<(), JournalError> {
+        if self.holds_primary() {
+            let identity = project_identity_for(&self.project_dir);
+            write_clean_manifest(&self.recovery_dir(), &identity, revision, Some(&self.id))?;
+            cleanup_stale_checkpoints(&self.recovery_dir(), None);
+            lock_handle(&self.primary_lease).take();
+        }
+        self.retire_scope()
+    }
+
+    pub fn clear(&self) -> Result<(), JournalError> {
+        if self.holds_primary() {
+            clear_scope_files(&self.recovery_dir())?;
+            lock_handle(&self.primary_lease).take();
+        }
+        self.retire_scope()
+    }
+
+    fn retire_scope(&self) -> Result<(), JournalError> {
+        let mut lease = lock_handle(&self.session_lease);
+        if lease.is_some() {
+            let dir = self.scope_dir();
+            clear_scope_files(&dir)?;
+            lease.take();
+            retire_empty_scope(&dir);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub enum Cleanup {
     Clear(PathBuf),
+    ClearSession(RecoverySession),
     Reset(UnsavedSlot),
     Remove(UnsavedSlot),
-    CleanShutdown { folder: PathBuf, revision: u64 },
+    CleanShutdown {
+        folder: PathBuf,
+        revision: u64,
+    },
+    CleanShutdownSession {
+        session: RecoverySession,
+        revision: u64,
+    },
 }
 
 impl Cleanup {
     pub(crate) fn run(self) -> Result<(), JournalError> {
         match self {
-            Self::Clear(folder) => clear(&folder),
+            Self::Clear(folder) => clear_primary(&folder),
+            Self::ClearSession(session) => session.clear(),
             Self::Reset(slot) => clear_checkpoint(&slot.path),
             Self::Remove(slot) => slot.remove(),
             Self::CleanShutdown { folder, revision } => mark_clean_shutdown(&folder, revision),
+            Self::CleanShutdownSession { session, revision } => {
+                session.mark_clean_shutdown(revision)
+            }
         }
     }
 }
@@ -575,51 +1267,28 @@ fn io_at(path: &Path) -> impl FnOnce(io::Error) -> JournalError + '_ {
 
 fn try_lease(slot: &Path, fresh: bool) -> Result<fs::File, JournalError> {
     let marker = slot.join(SLOT_LOCK);
-    let open = || -> io::Result<fs::File> {
-        if !fs::symlink_metadata(slot)?.is_dir() {
-            return Err(io::Error::new(ErrorKind::InvalidInput, "恢复目录不可用"));
-        }
-        let mut options = fs::OpenOptions::new();
-        options.read(true).write(true);
-        match fs::symlink_metadata(&marker) {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => return Err(io::Error::new(ErrorKind::InvalidInput, "恢复锁文件不可用")),
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                if !fresh && !fs::symlink_metadata(slot.join(RECOVERY_DIR_NAME))?.is_dir() {
-                    return Err(io::Error::new(ErrorKind::InvalidInput, "恢复目录不可用"));
-                }
-                options.create_new(true);
-            }
-            Err(error) => return Err(error),
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.share_mode(0);
-        }
-        let file = options.open(&marker)?;
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            use std::os::unix::fs::MetadataExt;
-            const LOCK_EX: i32 = 2;
-            const LOCK_NB: i32 = 4;
-            extern "C" {
-                fn flock(fd: i32, operation: i32) -> i32;
-            }
-            // SAFETY: The file owns this live descriptor throughout the nonblocking flock call.
-            if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let held = file.metadata()?;
-            let current = fs::symlink_metadata(&marker)?;
-            if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
-                return Err(io::Error::new(ErrorKind::WouldBlock, "恢复槽已变更"));
-            }
-        }
-        Ok(file)
-    };
-    open().map_err(io_at(&marker))
+    if !fs::symlink_metadata(slot).map_err(io_at(&marker))?.is_dir() {
+        return Err(JournalError::Io {
+            path: marker,
+            source: io::Error::new(ErrorKind::InvalidInput, "恢复目录不可用"),
+        });
+    }
+    if !fresh
+        && fs::symlink_metadata(&marker).is_err()
+        && !fs::symlink_metadata(slot.join(RECOVERY_DIR_NAME)).is_ok_and(|meta| meta.is_dir())
+    {
+        return Err(JournalError::Io {
+            path: marker,
+            source: io::Error::new(ErrorKind::InvalidInput, "恢复目录不可用"),
+        });
+    }
+    match open_lock(slot, true)? {
+        Marker::Acquired(file) => Ok(file),
+        Marker::Held | Marker::Missing => Err(JournalError::Io {
+            path: marker,
+            source: io::Error::new(ErrorKind::WouldBlock, "恢复槽已被占用"),
+        }),
+    }
 }
 
 fn lease_if_slot(dir: &Path) -> Result<Option<fs::File>, JournalError> {
@@ -690,7 +1359,13 @@ impl UnsavedSlot {
             let target = assets.join(&asset.content_hash);
             copy_verified(&source, &target, &asset.content_hash).map_err(io_at(&source))?;
         }
-        let info = publish_checkpoint(&self.path, project, revision)?;
+        let info = publish_checkpoint(
+            &recovery,
+            &project_identity_for(&self.path),
+            project,
+            revision,
+            None,
+        )?;
         let keep: std::collections::HashSet<_> = project
             .assets()
             .values()

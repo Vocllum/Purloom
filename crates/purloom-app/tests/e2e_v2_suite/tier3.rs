@@ -783,3 +783,43 @@ fn arrange_track_name_edit_is_local_until_commit_and_undoes_once() {
     let reopened = SilentE2eApp::open_folder(&song).unwrap();
     assert_eq!(name(&reopened), "主旋律 A");
 }
+
+#[test]
+fn returning_from_mix_keeps_clip_playhead_and_short_loop_even_at_960() {
+    for (width, height) in [(960, 600), (1280, 720), (1920, 1080)] {
+        for kind in [ClipKindVm::Midi, ClipKindVm::Audio] {
+            let mut app = SilentE2eApp::new();
+            app.set_viewport(width, height, 1.0);
+            let clip = app.vm().clips.iter().find(|c| c.kind == kind).unwrap();
+            let (cid, tid) = (clip.id, clip.track_id);
+            app.dispatch(&[
+                V2Action::SelectTrack(tid),
+                V2Action::SelectClip(cid),
+                V2Action::SetPlayheadTick(1020.),
+                V2Action::LoopSelectedRange {
+                    start_tick: 960.,
+                    end_tick: 1200.,
+                },
+            ]);
+            let edits = app.studio().edits();
+            for (button, view) in [
+                (footer::ID_VIEW_MIX, ViewMode::Mix),
+                (footer::ID_VIEW_ARRANGE, ViewMode::Arrange),
+            ] {
+                app.click_widget(button);
+                assert_eq!(app.vm().view_mode, view);
+                assert_eq!(
+                    (app.vm().selected_track_id, app.vm().selected_clip_id),
+                    (tid, cid)
+                );
+                assert_eq!(app.studio().playhead_tick(), Tick(1020));
+                assert!(app.vm().loop_enabled);
+                assert_eq!(
+                    (app.vm().loop_start_tick, app.vm().loop_end_tick),
+                    (960., 1200.)
+                );
+                assert_eq!(app.studio().edits(), edits);
+            }
+        }
+    }
+}

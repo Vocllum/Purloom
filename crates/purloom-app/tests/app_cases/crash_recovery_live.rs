@@ -2236,3 +2236,380 @@ fn recovery_escape_then_edit_does_not_overwrite_the_pending_offer() {
     pump_for(app.controller_mut(), 120.0, SETTLE);
     assert_eq!(checkpoint_revision(app.controller(), &folder), Some(7));
 }
+
+// Two windows can edit one project at the same time. Each window keeps its own
+// recovery point, and nothing one window does to its own point may discard the other's.
+
+fn checkpoint_window(ctrl: &mut V2Controller, folder: &Path) {
+    let before = Studio::probe_recovery_points(folder).len();
+    assert!(
+        pump_until(ctrl, 1.0, |_| {
+            Studio::probe_recovery_points(folder).len() > before
+        }),
+        "the window never wrote its own recovery point: {:?}",
+        ctrl.notices()
+    );
+}
+
+fn opened_editor() -> (TempDir, PathBuf, V2Controller) {
+    let dir = TempDir::new("two-editor-setup");
+    let folder = project_folder(&dir, "song");
+    let mut first = controller(&folder, true);
+    pump_for(&mut first, 0.0, SETTLE);
+    assert!(!first.vm().crash_recovery.open);
+    (dir, folder, first)
+}
+
+fn tracks_at(journal_path: &Path) -> Vec<String> {
+    Studio::recover_from_journal_at(journal_path)
+        .expect("a recovery point that probe listed could not be loaded")
+        .project
+        .tracks()
+        .iter()
+        .map(|track| track.name.clone())
+        .collect()
+}
+
+#[test]
+fn two_windows_editing_one_project_keep_one_recovery_point_each() {
+    let (_dir, folder, mut first) = opened_editor();
+    let mut second = controller(&folder, true);
+    pump_for(&mut second, 0.0, SETTLE);
+    assert_eq!(Studio::probe_recovery_points(&folder).len(), 0);
+
+    add_track(&mut first, "First window");
+    checkpoint_window(&mut first, &folder);
+    add_track(&mut second, "Second window");
+    checkpoint_window(&mut second, &folder);
+
+    let points = Studio::probe_recovery_points(&folder);
+    assert_eq!(
+        points.len(),
+        2,
+        "one window replaced the other's recovery point"
+    );
+    let mut recovered: Vec<Vec<String>> = points
+        .iter()
+        .map(|info| tracks_at(&info.journal_path))
+        .collect();
+    recovered.sort();
+    assert_eq!(
+        recovered,
+        vec![
+            vec!["First window".to_owned()],
+            vec!["Second window".to_owned()]
+        ],
+        "each window's recovery point must hold that window's own edits"
+    );
+}
+
+#[test]
+fn saving_in_one_window_keeps_the_other_windows_recovery_point() {
+    let (_dir, folder, mut saver) = opened_editor();
+    let mut editor = controller(&folder, true);
+    pump_for(&mut editor, 0.0, SETTLE);
+
+    add_track(&mut editor, "Editor take");
+    checkpoint_window(&mut editor, &folder);
+    add_track(&mut saver, "Saved take");
+    checkpoint_window(&mut saver, &folder);
+
+    saver.dispatch_actions(&[V2Action::Save]);
+    assert!(
+        pump_until(&mut saver, 1.0, |ctrl| !ctrl.studio().is_dirty()),
+        "the save never finished"
+    );
+
+    let points = Studio::probe_recovery_points(&folder);
+    assert_eq!(
+        points.len(),
+        1,
+        "saving in one window discarded another window's recovery point"
+    );
+    let tracks = tracks_at(&points[0].journal_path);
+    assert!(tracks.iter().any(|name| name == "Editor take"));
+    assert!(
+        !tracks.iter().any(|name| name == "Saved take"),
+        "saving must clear the saved window's own point: {tracks:?}"
+    );
+}
+
+#[test]
+fn closing_one_window_keeps_the_other_windows_recovery_point() {
+    let (_dir, folder, mut closer) = opened_editor();
+    let mut editor = controller(&folder, true);
+    pump_for(&mut editor, 0.0, SETTLE);
+
+    add_track(&mut editor, "Editor take");
+    checkpoint_window(&mut editor, &folder);
+    add_track(&mut closer, "Closed take");
+    checkpoint_window(&mut closer, &folder);
+
+    closer.set_unsaved_choice(Choice::Discard);
+    closer.dispatch_actions(&[V2Action::CloseWindow]);
+    assert!(closer.should_close());
+
+    let points = Studio::probe_recovery_points(&folder);
+    assert_eq!(
+        points.len(),
+        1,
+        "closing one window discarded another window's recovery point"
+    );
+    let tracks = tracks_at(&points[0].journal_path);
+    assert!(tracks.iter().any(|name| name == "Editor take"));
+    assert!(
+        !tracks.iter().any(|name| name == "Closed take"),
+        "a clean shutdown must clear that window's own point: {tracks:?}"
+    );
+}
+
+#[test]
+fn crashed_windows_can_be_recovered_one_after_the_other() {
+    let (_dir, folder, mut first) = opened_editor();
+    let mut second = controller(&folder, true);
+    pump_for(&mut second, 0.0, SETTLE);
+    add_track(&mut first, "First window");
+    checkpoint_window(&mut first, &folder);
+    add_track(&mut second, "Second window");
+    checkpoint_window(&mut second, &folder);
+    assert_eq!(Studio::probe_recovery_points(&folder).len(), 2);
+    drop(first);
+    drop(second);
+
+    let mut app = V2HeadlessApp::open_folder(&folder, Services::headless()).unwrap();
+    assert!(
+        app_until(&mut app, |app| app.vm().crash_recovery.open),
+        "the crash left no recovery point to offer"
+    );
+    app.dispatch_actions(&[V2Action::RecoverLastSession]);
+    let recovered_here = ["First window", "Second window"]
+        .into_iter()
+        .find(|name| has_track(app.studio(), name))
+        .expect("the recovery brought back neither window's edit")
+        .to_owned();
+    assert_eq!(
+        app.studio().project().tracks().len(),
+        1,
+        "the recovery mixed the two windows' edits"
+    );
+    app.dispatch_actions(&[V2Action::Save]);
+    assert!(app_until(&mut app, |app| !app.studio().is_dirty()));
+    assert_eq!(Studio::probe_recovery_points(&folder).len(), 1);
+    drop(app);
+
+    let remaining = ["First window", "Second window"]
+        .into_iter()
+        .find(|name| *name != recovered_here)
+        .unwrap();
+    let mut next = V2HeadlessApp::open_folder(&folder, Services::headless()).unwrap();
+    assert!(
+        app_until(&mut next, |app| app.vm().crash_recovery.open),
+        "the other window's recovery point was not offered after the first recovery"
+    );
+    next.dispatch_actions(&[V2Action::RecoverLastSession]);
+    assert!(
+        has_track(next.studio(), remaining),
+        "the second recovery did not bring back {remaining:?}"
+    );
+}
+
+#[test]
+fn a_crashed_window_keeps_its_recovery_point_while_the_other_keeps_working() {
+    let (_dir, folder, mut crashed) = opened_editor();
+    let mut other = controller(&folder, true);
+    pump_for(&mut other, 0.0, SETTLE);
+    add_track(&mut crashed, "Crashed take");
+    checkpoint_window(&mut crashed, &folder);
+    add_track(&mut other, "Other take");
+    checkpoint_window(&mut other, &folder);
+    drop(crashed);
+
+    add_track(&mut other, "Later take");
+    let revision = other.studio().revision();
+    assert!(
+        pump_until(&mut other, 62.0, |_| {
+            Studio::probe_recovery_points(&folder)
+                .iter()
+                .any(|info| info.revision >= revision)
+        }),
+        "the surviving window never wrote another checkpoint: {:?}",
+        other.notices()
+    );
+    other.dispatch_actions(&[V2Action::Save]);
+    assert!(
+        pump_until(&mut other, 1.0, |ctrl| !ctrl.studio().is_dirty()),
+        "the save never finished"
+    );
+
+    let keeps_crashed = Studio::probe_recovery_points(&folder)
+        .into_iter()
+        .filter_map(|info| Studio::recover_from_journal_at(&info.journal_path).ok())
+        .any(|recovered| {
+            recovered
+                .project
+                .tracks()
+                .iter()
+                .any(|track| track.name == "Crashed take")
+        });
+    assert!(
+        keeps_crashed,
+        "the surviving window overwrote or cleared the crashed window's recovery point"
+    );
+}
+
+#[test]
+fn discarding_one_crashed_window_keeps_the_other_recovery_point() {
+    let (_dir, folder, mut first) = opened_editor();
+    let mut second = controller(&folder, true);
+    pump_for(&mut second, 0.0, SETTLE);
+    add_track(&mut first, "First window");
+    checkpoint_window(&mut first, &folder);
+    add_track(&mut second, "Second window");
+    checkpoint_window(&mut second, &folder);
+    drop(first);
+    drop(second);
+
+    let mut app = V2HeadlessApp::open_folder(&folder, Services::headless()).unwrap();
+    assert!(app_until(&mut app, |app| app.vm().crash_recovery.open));
+    let mut now = 1.0;
+    click(&mut app, ID_RECOVERY_DISCARD, &mut now);
+
+    let points = Studio::probe_recovery_points(&folder);
+    assert_eq!(
+        points.len(),
+        1,
+        "discarding one window's point discarded the other window's point too"
+    );
+    let tracks = tracks_at(&points[0].journal_path);
+    assert_eq!(tracks.len(), 1, "{tracks:?}");
+    assert!(
+        tracks[0] == "First window" || tracks[0] == "Second window",
+        "{tracks:?}"
+    );
+}
+
+#[test]
+fn recovering_brings_back_the_offered_point_not_a_live_windows_edits() {
+    let (_dir, folder, mut crashed) = opened_editor();
+    let mut live = controller(&folder, true);
+    pump_for(&mut live, 0.0, SETTLE);
+    add_track(&mut crashed, "Crashed take");
+    checkpoint_window(&mut crashed, &folder);
+    add_track(&mut live, "Live take");
+    checkpoint_window(&mut live, &folder);
+    drop(crashed);
+
+    let mut app = V2HeadlessApp::open_folder(&folder, Services::headless()).unwrap();
+    assert!(
+        app_until(&mut app, |app| app.vm().crash_recovery.open),
+        "the crashed window's point was not offered"
+    );
+    app.dispatch_actions(&[V2Action::RecoverLastSession]);
+
+    assert!(
+        has_track(app.studio(), "Crashed take"),
+        "the recovery did not bring back the offered point"
+    );
+    assert!(
+        !has_track(app.studio(), "Live take"),
+        "the recovery took a running window's in-progress edits"
+    );
+}
+
+#[test]
+fn discarding_a_point_that_changed_since_the_prompt_keeps_every_point() {
+    let dir = TempDir::new("discard-changed");
+    let (mut app, crashed) = open_crashed(&dir);
+    let offered = app.vm().crash_recovery.revision;
+    Studio::write_recovery_checkpoint_to(&crashed, &Project::new(), offered + 92).unwrap();
+
+    let _ = app.take_notices();
+    let mut now = 1.0;
+    click(&mut app, ID_RECOVERY_DISCARD, &mut now);
+
+    let notices = app.take_notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].starts_with("丢弃失败："), "{notices:?}");
+    match Studio::probe_recovery(&crashed) {
+        RecoveryProbe::Available(info) => assert_eq!(info.revision, offered + 92),
+        other => panic!("the changed point was cleared: {other:?}"),
+    }
+}
+
+#[test]
+fn retiring_window_checkpoints_preserves_unrelated_files() {
+    let (_dir, folder, mut first) = opened_editor();
+    let mut second = controller(&folder, true);
+    pump_for(&mut second, 0.0, SETTLE);
+    add_track(&mut first, "First edit");
+    checkpoint_window(&mut first, &folder);
+    add_track(&mut second, "Second edit");
+    checkpoint_window(&mut second, &folder);
+    let points = Studio::probe_recovery_points(&folder);
+    assert_eq!(points.len(), 2);
+    let mut retained = Vec::new();
+    for point in &points {
+        let scope = point.journal_path.parent().unwrap();
+        fs::create_dir(scope.join("notes")).unwrap();
+        for name in ["take.wav", "notes/lyrics.txt"] {
+            let path = scope.join(name);
+            fs::write(&path, b"retain").unwrap();
+            retained.push(path);
+        }
+    }
+    for window in [&mut second, &mut first] {
+        window.dispatch_actions(&[V2Action::Save]);
+        assert!(pump_until(window, 1.0, |ctrl| !ctrl.studio().is_dirty()));
+    }
+    assert!(Studio::probe_recovery_points(&folder).is_empty());
+    for path in retained {
+        assert_eq!(fs::read(&path).unwrap_or_default(), b"retain", "{path:?}");
+    }
+}
+
+#[test]
+fn saving_after_a_queued_checkpoint_leaves_no_stale_recovery_point() {
+    let dir = TempDir::new("checkpoint-then-save");
+    let folder = project_folder(&dir, "song");
+    let (mut ctrl, turnstile, _release) = held_worker_after_a_first_checkpoint(&folder);
+    add_track(&mut ctrl, "Second edit");
+    assert!(ctrl.studio_mut().checkpoint_if_due(61.0, 60.0));
+    ctrl.studio_mut().request(Request::Save);
+    assert!(ctrl.studio().jobs().saving);
+    turnstile.release();
+    assert!(pump_until(&mut ctrl, 62.0, |ctrl| !ctrl
+        .studio()
+        .is_dirty()));
+    drop(ctrl);
+    assert!(Studio::probe_recovery_points(&folder).is_empty());
+    let reopened = Studio::open_folder(&folder, Services::headless()).unwrap();
+    assert!(has_track(&reopened, "Second edit"));
+}
+
+#[test]
+fn only_one_window_can_resume_an_offered_checkpoint_without_rewriting_it() {
+    let dir = TempDir::new("two-recovery-prompts");
+    let (mut owner, folder) = open_crashed(&dir);
+    let mut other = V2HeadlessApp::open_folder(&folder, Services::headless()).unwrap();
+    assert!(app_until(&mut other, |app| app.vm().crash_recovery.open));
+    let before = Studio::probe_recovery_points(&folder);
+    assert_eq!(before.len(), 1);
+    owner.dispatch_actions(&[V2Action::RecoverLastSession]);
+    assert!(has_track(owner.studio(), "Recovered Pad"));
+    assert_eq!(Studio::probe_recovery_points(&folder), before);
+    other.dispatch_actions(&[V2Action::RecoverLastSession]);
+    assert!(!has_track(other.studio(), "Recovered Pad"));
+    assert!(!other.studio().is_dirty());
+    assert_eq!(Studio::probe_recovery_points(&folder), before);
+    assert!(owner.studio().is_dirty());
+}
+
+#[test]
+fn a_window_cannot_discard_another_projects_unoffered_checkpoint() {
+    let (dir, _, mut app) = opened_editor();
+    let other = folder_with_dirty_journal(&dir, "other");
+    let before = Studio::probe_recovery_points(&other);
+    assert_eq!(before.len(), 1);
+    assert!(app.discard_crash_recovery(&other).is_err());
+    assert_eq!(Studio::probe_recovery_points(&other), before);
+}

@@ -1984,3 +1984,50 @@ fn fixed_grid_lanes_toggle_and_one_click_parallel_branch_build_real_suite_and_un
         actions_menu::ActionsMenuZone::Arrange
     );
 }
+
+#[test]
+fn right_sidebar_assistant_reports_selected_track_and_project_without_edits() {
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+    for track in [0, 1] {
+        let id = app.vm().tracks[track].id;
+        let name = app.vm().tracks[track].name.clone();
+        app.dispatch_actions(&[V2Action::SelectTrack(id)]);
+        app.dispatch_actions(&[V2Action::RunAssistantPrompt("延迟检查".into())]);
+        assert!(app.vm().assistant_response.contains(&name));
+        assert!(app.vm().assistant_response.contains("延迟"));
+    }
+    app.dispatch_actions(&[V2Action::RunAssistantPrompt("工程概览".into())]);
+    assert!(app
+        .vm()
+        .assistant_response
+        .contains(&format!("{} 条轨道", app.vm().tracks.len())));
+    app.dispatch_actions(&[V2Action::RunAssistantPrompt("混音响度".into())]);
+    assert!(app.vm().assistant_response.contains("主总线"));
+    app.dispatch_actions(&[V2Action::RunAssistantPrompt("和弦分析".into())]);
+    assert!(app.vm().assistant_response.contains("和弦"));
+    app.dispatch_actions(&[V2Action::RunAssistantPrompt("帮我生成一段旋律".into())]);
+    assert!(app.vm().assistant_response.contains("未识别"));
+    assert!(!app.studio().is_dirty());
+}
+
+#[test]
+fn browser_group_search_reaches_the_live_instrument_catalog() {
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+    app.dispatch_actions(&[V2Action::SetBrowserCategory(BrowserCategory::Devices)]);
+    let mut instruments = Vec::new();
+    for query in ["乐器", "Instruments", "合成器"] {
+        app.dispatch_actions(&[V2Action::SetBrowserQuery(query.into())]);
+        let items = &app.vm().browser_items;
+        assert!(!items.is_empty());
+        assert!(items
+            .iter()
+            .all(|i| i.category == BrowserCategory::Instruments));
+        let keys: Vec<_> = items.iter().map(|i| i.entry_key.clone()).collect();
+        if instruments.is_empty() {
+            instruments = keys;
+        } else {
+            assert_eq!(keys, instruments);
+        }
+    }
+    assert!(!app.studio().is_dirty());
+}

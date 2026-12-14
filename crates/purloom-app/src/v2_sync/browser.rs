@@ -120,8 +120,6 @@ pub(super) fn sync_browser_items(
             if !is_browser_visible_device(kind) {
                 continue;
             }
-            let id = *next_id;
-            *next_id += 1;
             let (section, category, key_prefix) = match entry.category {
                 CatalogCategory::Instruments => {
                     ("合成器与乐器", BrowserCategory::Instruments, "inst")
@@ -129,12 +127,9 @@ pub(super) fn sync_browser_items(
                 CatalogCategory::Modulators => ("调制器", BrowserCategory::Effects, "mod"),
                 _ => ("效果器", BrowserCategory::Effects, "fx"),
             };
+            let id = *next_id;
             let icon_kind = browser_icon_for_device(kind, entry.category);
-            if let Some(bid) = suite_browser_ids.get(kind) {
-                sync.browser_map.insert(id, bid.clone());
-            }
-            sync.browser_catalog_map.insert(id, entry.id.clone());
-            items.push(BrowserItemVm {
+            let item = BrowserItemVm {
                 id,
                 entry_key: format!("{key_prefix}:{kind}:{version}"),
                 section: section.to_owned(),
@@ -143,7 +138,16 @@ pub(super) fn sync_browser_items(
                 icon_kind,
                 selected: selected_browser_id == Some(id),
                 category,
-            });
+            };
+            if !purloom_features::sidebar::browser_item_matches(&item, category, &query_lower) {
+                continue;
+            }
+            *next_id += 1;
+            if let Some(bid) = suite_browser_ids.get(kind) {
+                sync.browser_map.insert(id, bid.clone());
+            }
+            sync.browser_catalog_map.insert(id, entry.id.clone());
+            items.push(item);
         }
     };
 
@@ -154,17 +158,17 @@ pub(super) fn sync_browser_items(
                 CatalogCategory::Effects,
                 CatalogCategory::Modulators,
             ] {
-                let entries = studio.catalog_entries(query, cat);
+                let entries = studio.catalog_entries("", cat);
                 push_device_entries(entries, &mut items, &mut next_id, sync);
             }
         }
         BrowserCategory::Instruments => {
-            let entries = studio.catalog_entries(query, CatalogCategory::Instruments);
+            let entries = studio.catalog_entries("", CatalogCategory::Instruments);
             push_device_entries(entries, &mut items, &mut next_id, sync);
         }
         BrowserCategory::Effects => {
             for cat in [CatalogCategory::Effects, CatalogCategory::Modulators] {
-                let entries = studio.catalog_entries(query, cat);
+                let entries = studio.catalog_entries("", cat);
                 push_device_entries(entries, &mut items, &mut next_id, sync);
             }
         }

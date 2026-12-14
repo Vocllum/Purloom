@@ -110,7 +110,7 @@ struct V2App {
     controller: V2Controller,
     window: Option<Arc<Window>>,
     window_project_title: String,
-    track_ime: bool,
+    ime_enabled: bool,
     target: Option<V2Target>,
     gpu_ctx: Option<Arc<GpuContext>>,
     events: Vec<InputEvent>,
@@ -145,7 +145,7 @@ impl V2App {
         let now = Instant::now();
         Self {
             window_project_title: controller.vm().project_title.clone(),
-            track_ime: false,
+            ime_enabled: false,
             controller,
             window: None,
             target: None,
@@ -384,10 +384,10 @@ impl V2App {
         let compose_us = compose_start.elapsed().as_micros() as u64;
         self.next_wake_at = polled.wake_at;
 
-        let editing = self.controller.workbench().editing_track_name();
-        if editing != self.track_ime {
+        let editing = self.controller.workbench().text_input_active();
+        if editing != self.ime_enabled {
             window.set_ime_allowed(editing);
-            self.track_ime = editing;
+            self.ime_enabled = editing;
         }
         let title = &self.controller.vm().project_title;
         if title != &self.window_project_title {
@@ -698,7 +698,7 @@ impl ApplicationHandler<V2UserEvent> for V2App {
                 });
                 self.dirty = true;
             }
-            WindowEvent::Ime(winit::event::Ime::Commit(text)) if self.track_ime => {
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) if self.ime_enabled => {
                 self.events
                     .extend(
                         text.chars()

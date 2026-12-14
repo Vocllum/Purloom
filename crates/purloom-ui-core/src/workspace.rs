@@ -44,6 +44,7 @@ pub enum RightTab {
     #[default]
     Browser,
     Project,
+    Assistant,
 }
 
 /// What a floating Peek shows (stable project IDs, never indices).
@@ -158,6 +159,10 @@ pub struct Workspace {
     pub left_open: bool,
     pub left_width: f32,
     pub left_tab: LeftTab,
+    pub inspector_sections: [bool; 4],
+    pub inspector_collapsed: bool,
+    #[serde(skip)]
+    pub inspector_scroll: [f32; 2],
     pub bottom_open: bool,
     pub bottom_height: f32,
     #[serde(default)]
@@ -207,6 +212,9 @@ impl Default for Workspace {
             left_open: true,
             left_width: LEFT_WIDTH.1,
             left_tab: LeftTab::Inspector,
+            inspector_sections: [true; 4],
+            inspector_collapsed: false,
+            inspector_scroll: [0.0; 2],
             bottom_open: true,
             bottom_height: BOTTOM_HEIGHT.1,
             bottom_height_before_lanes_expand: None,

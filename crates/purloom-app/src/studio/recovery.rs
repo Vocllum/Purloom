@@ -8,14 +8,16 @@ use purloom_core::Project;
 
 use super::exec::Flight;
 use super::{Input, NoticeKind, Studio, StudioEvent, NO_PROJECT};
-use crate::lifecycle::recovery::{self as journal, Cleanup, JournalError, UnsavedSlot};
+use crate::lifecycle::recovery::{
+    self as journal, CheckpointTarget, Cleanup, JournalError, RecoverySession, UnsavedSlot,
+};
 use crate::lifecycle::{Generation, Job};
 
 pub use crate::lifecycle::recovery::{
-    next_unsaved_recovery_slot, probe_latest_unsaved_recovery, recovery_dir_for,
-    remove_unsaved_recovery_slot, resolve_project_dir, unsaved_recovery_root, RecoveredProject,
-    RecoveryProbe, RecoverySnapshotInfo, RecoveryState, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE,
-    UNSAVED_RECOVERY_DIR_NAME,
+    next_unsaved_recovery_slot, probe_latest_unsaved_recovery, project_dir_of_journal,
+    recovery_dir_for, remove_unsaved_recovery_slot, resolve_project_dir, unsaved_recovery_root,
+    RecoveredProject, RecoveryProbe, RecoverySnapshotInfo, RecoveryState, RECOVERY_DIR_NAME,
+    RECOVERY_JOURNAL_FILE, UNSAVED_RECOVERY_DIR_NAME,
 };
 
 const CHECKPOINT_SETTLE_LIMIT: Duration = Duration::from_secs(3);
@@ -25,6 +27,7 @@ pub enum RecoveryError {
     NoProject,
     NoFolder,
     NotAvailable,
+    Changed(String),
     Corrupted(String),
     Io { path: PathBuf, source: io::Error },
     Core(purloom_core::Error),
@@ -36,6 +39,7 @@ impl fmt::Display for RecoveryError {
             Self::NoProject => f.write_str(NO_PROJECT),
             Self::NoFolder => f.write_str("project has no backing folder on disk"),
             Self::NotAvailable => f.write_str("no dirty crash-recovery journal is present"),
+            Self::Changed(reason) => f.write_str(reason),
             Self::Corrupted(reason) => write!(f, "corrupted crash-recovery journal: {reason}"),
             Self::Io { path, source } => {
                 write!(f, "recovery I/O error at {}: {source}", path.display())
@@ -57,6 +61,7 @@ impl From<JournalError> for RecoveryError {
     fn from(value: JournalError) -> Self {
         match value {
             JournalError::NotAvailable => Self::NotAvailable,
+            JournalError::Changed(reason) => Self::Changed(reason),
             JournalError::Corrupted(reason) => Self::Corrupted(reason),
             JournalError::Io { path, source } => Self::Io { path, source },
             JournalError::Core(error) => Self::Core(error),
@@ -73,6 +78,7 @@ pub(super) struct Checkpointing {
     attempted_s: Option<f64>,
     written_revision: Option<u64>,
     slot: Option<UnsavedSlot>,
+    session: Option<RecoverySession>,
     offered: Arc<OnceLock<UnsavedSlot>>,
 }
 
@@ -88,7 +94,10 @@ impl Checkpointing {
     }
 
     fn has_checkpoint(&self) -> bool {
-        self.in_flight || self.written_revision.is_some() || self.slot.is_some()
+        self.in_flight
+            || self.written_revision.is_some()
+            || self.slot.is_some()
+            || self.session.is_some()
     }
 
     fn due(&self, now_s: f64, interval_s: f64) -> bool {
@@ -139,11 +148,13 @@ impl Studio {
         Ok(UnsavedSlot::claim(path)?)
     }
 
-    pub(crate) fn resume_unsaved_slot(&mut self, slot: UnsavedSlot) {
-        let current = self.revision;
+    pub(crate) fn resume_checkpoint(&mut self, target: CheckpointTarget) {
         let state = self.checkpoint_state();
-        state.slot = Some(slot);
-        state.written_revision = Some(current);
+        match target {
+            CheckpointTarget::Unsaved(slot) => state.slot = Some(slot),
+            CheckpointTarget::Project(session) => state.session = Some(session),
+        }
+        self.accept_project_checkpoint();
     }
 
     pub fn recovery_folder(&self) -> Option<&Path> {
@@ -157,14 +168,25 @@ impl Studio {
         if self.checkpoint_state().pending_project_offer {
             return Err(RecoveryError::NotAvailable);
         }
-        let folder = self.folder.as_deref().ok_or(RecoveryError::NoFolder)?;
-        let info = if let Some(slot) = self.unsaved_slot() {
-            slot.write(folder, &self.project, self.revision)?
-        } else {
-            Self::write_recovery_checkpoint_to(folder, &self.project, self.revision)?
-        };
+        let folder = self.folder.clone().ok_or(RecoveryError::NoFolder)?;
+        let target = self.checkpoint_target(&folder);
+        let info = target.write(&folder, &self.project, self.revision)?;
         self.accept_project_checkpoint();
         Ok(info)
+    }
+
+    fn checkpoint_target(&mut self, folder: &Path) -> CheckpointTarget {
+        if let Some(slot) = self.unsaved_slot() {
+            return CheckpointTarget::Unsaved(slot.clone());
+        }
+        let state = self.checkpoint_state();
+        let session = state
+            .session
+            .get_or_insert_with(|| RecoverySession::new(folder));
+        if session.project_dir() != folder {
+            *session = RecoverySession::new(folder);
+        }
+        CheckpointTarget::Project(session.clone())
     }
 
     pub fn write_recovery_checkpoint_to(
@@ -178,6 +200,11 @@ impl Studio {
     pub fn mark_recovery_clean_shutdown(&mut self) -> Result<(), RecoveryError> {
         let cleanup = if let Some(slot) = self.checkpoint_state().slot.take() {
             Cleanup::Remove(slot)
+        } else if let Some(session) = self.checkpoint.session.take() {
+            Cleanup::CleanShutdownSession {
+                session,
+                revision: self.revision,
+            }
         } else {
             let folder = self.folder.clone().ok_or(RecoveryError::NoFolder)?;
             Cleanup::CleanShutdown {
@@ -189,10 +216,12 @@ impl Studio {
     }
 
     pub(super) fn retire_previous_recovery(&mut self, left: Option<PathBuf>) {
-        let cleanup = match (self.checkpoint.slot.take(), left) {
-            (Some(slot), _) => Cleanup::Remove(slot),
-            (None, Some(folder)) if self.checkpoint.has_checkpoint() => Cleanup::Clear(folder),
-            (None, _) => return,
+        let session = self.checkpoint.session.take();
+        let cleanup = match (self.checkpoint.slot.take(), session, left) {
+            (Some(slot), _, _) => Cleanup::Remove(slot),
+            (None, Some(session), Some(_)) => Cleanup::ClearSession(session),
+            (None, _, Some(folder)) if self.checkpoint.has_checkpoint() => Cleanup::Clear(folder),
+            (None, _, _) => return,
         };
         if let Err(error) = self.finish_recovery(cleanup) {
             self.warn(format!("清除恢复检查点失败：{error}"));
@@ -228,12 +257,46 @@ impl Studio {
         journal::probe(project_path)
     }
 
+    pub fn probe_recovery_points(project_path: &Path) -> Vec<RecoverySnapshotInfo> {
+        journal::probe_all(project_path)
+    }
+
+    pub fn recover_from_journal_at(journal_path: &Path) -> Result<RecoveredProject, RecoveryError> {
+        Ok(journal::recover_at(journal_path)?)
+    }
+
     pub fn recover_from_journal(project_path: &Path) -> Result<RecoveredProject, RecoveryError> {
         Ok(journal::recover(project_path)?)
     }
 
+    pub(crate) fn resume_project(
+        folder: &Path,
+        offered: Option<&RecoverySnapshotInfo>,
+    ) -> Result<(RecoveredProject, CheckpointTarget), RecoveryError> {
+        let (recovered, session) = journal::resume_project(folder, offered)?;
+        Ok((recovered, CheckpointTarget::Project(session)))
+    }
+
     pub fn clear_recovery(project_path: &Path) -> Result<(), RecoveryError> {
         Ok(journal::clear(project_path)?)
+    }
+
+    pub(crate) fn clear_recovery_primary(project_path: &Path) -> Result<(), RecoveryError> {
+        Ok(journal::clear_primary(project_path)?)
+    }
+
+    pub fn discard_recovery_point(info: &RecoverySnapshotInfo) -> Result<(), RecoveryError> {
+        Ok(journal::discard_point(info)?)
+    }
+
+    pub(crate) fn clear_own_recovery(&mut self) -> Result<(), RecoveryError> {
+        if let Some(session) = self.checkpoint.session.take() {
+            session.clear()?;
+        } else if let Some(folder) = self.folder.clone() {
+            Self::clear_recovery_primary(&folder)?;
+        }
+        self.forget_written_checkpoint();
+        Ok(())
     }
 
     pub(crate) fn mark_unsaved(&mut self) {
@@ -328,6 +391,8 @@ impl Studio {
         if self.checkpoint_stale() {
             if let Some(slot) = self.unsaved_slot() {
                 self.queue_cleanup(Cleanup::Reset(slot.clone()), None);
+            } else if let Some(session) = self.checkpoint.session.clone() {
+                self.queue_cleanup(Cleanup::ClearSession(session), None);
             } else if let Some(folder) = self.folder.clone() {
                 self.queue_cleanup(Cleanup::Clear(folder), None);
             }
@@ -341,6 +406,7 @@ impl Studio {
         let Some(folder) = self.folder.clone() else {
             return false;
         };
+        let target = self.checkpoint_target(&folder);
         let state = self.checkpoint_state();
         state.in_flight = true;
         state.attempted_s = Some(now_s);
@@ -349,7 +415,7 @@ impl Studio {
             revision,
             snapshot: self.project.snapshot(),
             folder,
-            slot: self.unsaved_slot().cloned(),
+            target,
         };
         let landed = self.exec.dispatch(
             job,

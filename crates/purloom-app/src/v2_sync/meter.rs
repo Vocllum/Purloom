@@ -428,7 +428,7 @@ fn sync_live_state_inner(
         if status.playing {
             sync.play_pending = false;
         }
-        vm.playing = status.playing || sync.play_pending;
+        vm.playing = studio.play_requested() && (status.playing || sync.play_pending);
         vm.playhead_tick = studio.playhead_tick().0 as f64;
         vm.buffer_frames = status.buffer_frames;
         let buffer_ms = status

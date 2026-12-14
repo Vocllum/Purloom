@@ -233,16 +233,16 @@ pub struct Palette {
 
 #[rustfmt::skip]
 pub const DAY: Palette = Palette {
-    desk: hex(0xE2E5EC), sheet: hex(0xF4F5F7), sheet_2: hex(0xEAEDF2), sheet_3: hex(0xDFE3EA),
-    canvas: hex(0xF9FAFC), well: hex(0xDFE3EC), raised: hex(0xFFFFFF),
-    line: hex(0xCFD4DE), line_strong: hex(0xAEB6C4),
-    ink: hex(0x16181D), sub: hex(0x3A404B), muted: hex(0x4F5663), on_primary: hex(0xFDFCF9),
+    desk: hex(0xE8E5DE), sheet: hex(0xF3F1EB), sheet_2: hex(0xEFECE5), sheet_3: hex(0xE6E2DA),
+    canvas: hex(0xF9F7F2), well: hex(0xEAE6DE), raised: hex(0xFFFFFF),
+    line: hex(0xD9D5CB), line_strong: hex(0xB8B2A7),
+    ink: hex(0x201F1B), sub: hex(0x42403A), muted: hex(0x59564F), on_primary: hex(0xFDFCF9),
     primary: hex(0xA44D37), primary_soft: hex(0xF3DDD4), select: hex(0x24627A),
     play: hex(0x1F232B), play_on: hex(0xFAFAFA),
     run: hex(0x367443), playhead: hex(0x8A6416), record: hex(0xB83928),
-    shade: hexa(0x12161F2A), shade_2: hexa(0x12161F18), shade_3: hexa(0x12161F0D), light: hexa(0xFFFFFFFA),
-    footer_bg: hex(0xEAEDF2), footer_icon: hex(0x4F5663), footer_icon_on: hex(0x16181D),
-    footer_icon_on_bg: hex(0xFFFFFF), control_track: hex(0xB4BCC9),
+    shade: hexa(0x2B251B2A), shade_2: hexa(0x2B251B18), shade_3: hexa(0x2B251B0D), light: hexa(0xFFFFFFFA),
+    footer_bg: hex(0xEFECE5), footer_icon: hex(0x59564F), footer_icon_on: hex(0x201F1B),
+    footer_icon_on_bg: hex(0xFFFFFF), control_track: hex(0xBDB7AC),
 };
 
 #[rustfmt::skip]

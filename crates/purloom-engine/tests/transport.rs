@@ -191,3 +191,20 @@ fn plans_cross_to_an_audio_thread_and_all_come_back() {
     assert_eq!(engine.plans_in_flight(), 0);
     assert!(processor.notes_started() > 0);
 }
+
+#[test]
+fn a_single_block_can_wrap_a_short_loop_many_times() {
+    let (mut engine, mut processor) =
+        Engine::new(EngineConfig::new(RATE), plan_with_notes([104])).unwrap();
+    engine.set_loop(Some(100..125)).unwrap();
+    engine.seek(100).unwrap();
+    engine.play().unwrap();
+    let mut block = [0.0; 2 * 256];
+    processor.process(&mut block);
+    assert_eq!(processor.position(), 106);
+    assert_eq!(processor.notes_started(), 11);
+    assert!(block.iter().all(|sample| sample.is_finite()));
+    processor.process(&mut block);
+    assert_eq!(processor.position(), 112);
+    assert_eq!(processor.notes_started(), 21);
+}

@@ -48,9 +48,12 @@ impl Studio {
                 )
             }
         };
-        let discarded = self.folder.clone().filter(|left| {
-            !same_folder(left, &folder) && (self.history.is_dirty() || self.file_ahead.is_some())
-        });
+        let reopening = self
+            .folder
+            .as_deref()
+            .is_some_and(|left| same_folder(left, &folder));
+        let dirty = self.history.is_dirty() || self.file_ahead.is_some();
+        let discarded = self.folder.clone().filter(|_| !reopening && dirty);
         self.set_midi_arm(None);
         self.project = project;
         self.revision = self.revision.saturating_add(1);
@@ -72,7 +75,11 @@ impl Studio {
         self.events.push(StudioEvent::Opened { folder });
         self.warn_batch(notices);
         if let Some(probe) = recovery {
-            self.offer_recovery(probe);
+            if reopening && dirty {
+                self.request_recovery_probe();
+            } else {
+                self.offer_recovery(probe);
+            }
         }
     }
 
@@ -148,7 +155,6 @@ impl Studio {
         self.file_ahead = None;
         self.history.mark_saved();
         self.lifecycle.replace_open();
-        let _ = Self::clear_recovery(&folder);
         self.retire_previous_recovery(left.filter(|left| !same_folder(left, &folder)));
         self.revision = self.revision.saturating_add(1);
         self.seed_library_roots();

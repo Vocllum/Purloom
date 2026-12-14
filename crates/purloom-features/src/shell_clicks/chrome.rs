@@ -1,14 +1,14 @@
 //! Topbar, sidebar, inspector, and footer chrome click handlers.
 
-use purloom_ui_core::{BottomTab, LeftTab, RightTab, WidgetId, WorkspaceMsg};
+use purloom_ui_core::{BottomTab, RightTab, WidgetId, WorkspaceMsg};
 
 use crate::actions_menu::{self, ACTION_TILES};
 use crate::device_dock;
 use crate::footer;
 use crate::inspector;
 use crate::shell::{
-    ActivePopover, V2Workbench, ASSISTANT_QUICK_PROMPTS, ID_COMMAND_BAR_ACTION_BASE,
-    ID_COMMAND_BAR_BG, ID_COMMAND_BAR_CLOSE, ID_COMMAND_BAR_SEND,
+    ActivePopover, V2Workbench, ID_COMMAND_BAR_ACTION_BASE, ID_COMMAND_BAR_BG,
+    ID_COMMAND_BAR_CLOSE, ID_COMMAND_BAR_SEND,
 };
 use crate::sidebar;
 use crate::snapshot::{
@@ -96,6 +96,10 @@ impl V2Workbench {
             actions.push(V2Action::ToggleFreezeSelectedTrack);
         } else if id == topbar::ID_TOPBAR_ACTIONS {
             self.toggle_actions_menu();
+        } else if id == topbar::ID_ASSISTANT {
+            self.popover = ActivePopover::None;
+            self.workspace
+                .update(WorkspaceMsg::SetRightTab(RightTab::Assistant));
         } else if id == topbar::ID_TOPBAR_COMMAND_BAR {
             if self.command_bar_open {
                 self.close_command_bar();
@@ -193,12 +197,12 @@ impl V2Workbench {
             self.switch_mode(next, actions);
         } else if id == footer::ID_TOGGLE_LAYOUT_EDIT {
             self.workspace.update(WorkspaceMsg::ToggleLayoutEdit);
-        } else if id == inspector::ID_TAB_INSPECTOR {
-            self.workspace
-                .update(WorkspaceMsg::SetLeftTab(LeftTab::Inspector));
-        } else if id == inspector::ID_TAB_TRACK {
-            self.workspace
-                .update(WorkspaceMsg::SetLeftTab(LeftTab::Track));
+        } else if inspector::handle_panel_click(id, &mut self.workspace, &self.vm) {
+            if id != inspector::ID_TAB_TRACK && id != inspector::ID_TAB_INSPECTOR {
+                actions.push(V2Action::SaveInspectorLayout);
+            }
+            self.popover = ActivePopover::None;
+            self.vm.color_picker_open = false;
         } else if id == inspector::ID_CLIP_SWATCH {
             self.vm.color_picker_open = !self.vm.color_picker_open;
         } else if id == inspector::ID_INSP_CLIP_LOOP || id == device_dock::ID_CLIP_DOCK_LOOP {
@@ -291,12 +295,26 @@ impl V2Workbench {
             } else {
                 ActivePopover::AutoTargetMenu
             };
-        } else if id == sidebar::ID_TAB_BROWSER {
-            self.workspace
-                .update(WorkspaceMsg::SetRightTab(RightTab::Browser));
-        } else if id == sidebar::ID_TAB_PROJECT {
-            self.workspace
-                .update(WorkspaceMsg::SetRightTab(RightTab::Project));
+        } else if let Some((_, tab, _)) = sidebar::TABS.into_iter().find(|item| item.0 == id) {
+            if self.workspace.right_tab != tab {
+                self.workspace.update(WorkspaceMsg::SetRightTab(tab));
+            }
+        } else if id == sidebar::ID_ASSISTANT_EXPAND {
+            self.open_command_bar();
+        } else if id == sidebar::ID_ASSISTANT_CLEAR {
+            self.vm.assistant_prompt.clear();
+            self.input
+                .set_focus(Some(sidebar::ID_ASSISTANT_INPUT), &mut Vec::new());
+        } else if let Some((_, prompt)) =
+            sidebar::QUICK_PROMPTS.iter().enumerate().find(|(i, _)| {
+                id == sidebar::ID_ASSISTANT_QUICK.child(*i as u64)
+                    || id == ID_COMMAND_BAR_ACTION_BASE.child(*i as u64)
+            })
+        {
+            self.vm.assistant_prompt = (*prompt).to_owned();
+            actions.push(V2Action::RunAssistantPrompt(
+                self.vm.assistant_prompt.clone(),
+            ));
         } else if id == sidebar::ID_SEARCH_CLEAR {
             self.vm.browser_query.clear();
             self.vm.browser_scroll_y = 0.0;
@@ -317,7 +335,7 @@ impl V2Workbench {
             return true;
         } else if id == ID_COMMAND_BAR_CLOSE {
             self.close_command_bar();
-        } else if id == ID_COMMAND_BAR_SEND {
+        } else if id == ID_COMMAND_BAR_SEND || id == sidebar::ID_ASSISTANT_SEND {
             let prompt = self.vm.assistant_prompt.trim().to_owned();
             if !prompt.is_empty() {
                 actions.push(V2Action::RunAssistantPrompt(prompt));
@@ -384,13 +402,6 @@ impl V2Workbench {
                     self.vm.multi_select.hist_offset_delta = 0.0;
                     self.vm.multi_select.hist_spread_pct = 100.0;
                     self.vm.multi_select.hist_humanize_pct = 0.0;
-                    return true;
-                }
-            }
-            for (i, &(_, prompt)) in ASSISTANT_QUICK_PROMPTS.iter().enumerate() {
-                if id == ID_COMMAND_BAR_ACTION_BASE.child(i as u64) {
-                    self.vm.assistant_prompt = prompt.to_owned();
-                    actions.push(V2Action::RunAssistantPrompt(prompt.to_owned()));
                     return true;
                 }
             }

@@ -401,7 +401,18 @@ fn preserve_ui_only_state(
     next.edit_tool = prev.edit_tool;
     next.expr_lane = prev.expr_lane;
     next.follow_playhead = prev.follow_playhead;
-    next.visible_bars = prev.visible_bars;
+    if gen_changed {
+        let end = next
+            .clips
+            .iter()
+            .map(|c| c.start_tick + c.length_ticks)
+            .fold(0., f64::max);
+        if end > 0.0 {
+            next.visible_bars = ((end / next.bar_ticks()).ceil() as u32).clamp(8, 48);
+        }
+    } else {
+        next.visible_bars = prev.visible_bars;
+    }
     next.arr_snap_enabled = prev.arr_snap_enabled;
 
     // Persisted snap/grid labels come from Studio when explicitly stored; otherwise keep UI choice.

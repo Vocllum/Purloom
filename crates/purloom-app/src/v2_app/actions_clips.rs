@@ -1230,7 +1230,7 @@ impl V2Controller {
                     self.auto_record.arm_target(target, init_val);
                 }
             }
-            if write_enabled && self.studio.audio().is_some_and(|s| s.playing) {
+            if write_enabled && self.studio.play_requested() {
                 self.auto_record
                     .start_transport(self.studio.playhead_tick());
             }
@@ -2103,7 +2103,7 @@ impl V2Controller {
             Target::Param(_) => f64::from(value.clamp(0.0, 1.0)),
         };
         let point_tick = Tick((tick.round() as i64).clamp(0, MAX_TIME - 1));
-        if self.studio.audio().is_some_and(|s| s.playing)
+        if self.studio.play_requested()
             && self.studio.automation_write_enabled()
             && !matches!(
                 self.auto_record.mode(),

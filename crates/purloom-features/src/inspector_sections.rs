@@ -94,7 +94,7 @@ pub(crate) fn draw_mixed_scrub_field(
     align: TextAlign,
     state: WidgetState,
 ) {
-    let display = if is_mixed { "Mixed" } else { value };
+    let display = if is_mixed { "混合" } else { value };
     draw_scrub_field(ctx, rect, display, None, align, state);
     if is_mixed {
         draw_mixed_striping(ctx, rect, radius::CONTROL);
@@ -108,7 +108,7 @@ pub(crate) fn draw_mixed_select_chip(
     is_mixed: bool,
     state: WidgetState,
 ) {
-    let display = if is_mixed { "Mixed" } else { value };
+    let display = if is_mixed { "混合" } else { value };
     draw_select_chip(ctx, rect, display, state);
     if is_mixed {
         draw_mixed_striping(ctx, rect, radius::CONTROL);
@@ -291,13 +291,13 @@ pub(crate) fn paint_histogram_section(
     );
     let stats_txt = if hist.count > 0 {
         format!(
-            "Min {}  Avg {}  Max {}",
+            "最小 {}  均值 {}  最大 {}",
             format_hist_value(hist.min, active_target),
             format_hist_value(hist.mean, active_target),
             format_hist_value(hist.max, active_target)
         )
     } else {
-        "No values".to_owned()
+        "暂无数值".to_owned()
     };
     ctx.text.draw_label(
         &stats_txt,
@@ -374,19 +374,19 @@ pub(crate) fn paint_histogram_section(
     let hum_str = format!("{:.0}%", humanize_pct);
     for (label, val, field_r, wid) in [
         (
-            "Offset",
+            "偏移",
             off_str.as_str(),
             layout.hist_offset,
             ID_INSP_HIST_OFFSET,
         ),
         (
-            "Spread",
+            "分散",
             spr_str.as_str(),
             layout.hist_spread,
             ID_INSP_HIST_SPREAD,
         ),
         (
-            "Humanize",
+            "人性化",
             hum_str.as_str(),
             layout.hist_humanize,
             ID_INSP_HIST_HUMANIZE,
@@ -418,107 +418,51 @@ pub(crate) fn paint_lower_sections(
     pad: f32,
     inner_w: f32,
     half: f32,
-    y: f32,
     track_color: Color,
     layout: &InspectorHits,
     vm: &StudioViewModel,
     input: &InputState,
 ) {
     let pal = ctx.palette;
-    let dev_hdr = if vm.view_mode == ViewMode::Comp {
-        "插入"
-    } else {
-        "设备"
-    };
-    let dev_cnt_lbl = format!("{} 个设备", vm.devices.len());
-    draw_section_header(ctx, rect.x + pad, y, inner_w, dev_hdr, Some(&dev_cnt_lbl));
-
-    for &(dev_id, row) in &layout.device_rows {
-        if row.bottom() > rect.bottom() - 2.0 {
-            continue;
-        }
-        let (d_name, d_preset) = if let Some(d) = vm.devices.iter().find(|d| d.id == dev_id) {
-            (d.name.as_str(), d.preset.as_str())
+    if !layout.add_device.is_empty() {
+        let y = layout.panels.section_y[1];
+        let dev_hdr = if vm.view_mode == ViewMode::Comp {
+            "插入"
         } else {
-            ("Device", "")
+            "设备"
         };
-        let is_sel = vm.selected_device_id == dev_id;
-        let hov = input.hovered() == Some(ID_DEVICE_ROW_BASE.child(dev_id));
-        if is_sel || hov {
-            ctx.cmds.push(Command::RoundedRect {
-                rect: row,
-                radii: [radius::CONTROL; 4],
-                fill: if is_sel {
-                    pal.select.with_alpha(0.14)
-                } else {
-                    pal.sheet_2
-                },
-                border_width: 0.0,
-                border_color: Color::TRANSPARENT,
-            });
-        }
-        if is_sel {
-            ctx.cmds.push(Command::Rect {
-                rect: Rect::new(row.x + 2.0, row.y + 5.0, 2.5, (row.height - 10.0).max(4.0)),
-                radius: 1.25,
-                color: pal.select,
-            });
-        } else {
-            ctx.cmds.push(Command::Line {
-                from: Point::new(row.x + 4.0, row.bottom()),
-                to: Point::new(row.right() - 4.0, row.bottom()),
-                width: 1.0,
-                color: pal.line.with_alpha(0.42),
-            });
-        }
-        ctx.text.draw_label(
-            d_name,
-            &type_scale::LABEL_12,
-            Rect::new(row.x + 8.0, row.y, row.width * 0.54, row.height),
-            TextAlign::Start,
-            pal.ink,
-            ctx.cmds,
-        );
-        ctx.text.draw_label(
-            d_preset,
-            &type_scale::SMALL_10_5,
-            Rect::new(
-                row.x + row.width * 0.52,
-                row.y,
-                row.width * 0.44,
-                row.height,
-            ),
-            TextAlign::End,
-            pal.muted,
-            ctx.cmds,
-        );
-    }
-    if layout.add_device.bottom() <= rect.bottom() - 2.0 {
-        draw_pill_button(
-            ctx,
-            layout.add_device,
-            Some("添加设备"),
-            Some(Icon::Plus),
-            PillVariant::Neutral,
-            WidgetState::from_input(ID_ADD_DEVICE, input),
-        );
-    }
+        let dev_cnt_lbl = format!("{} 个设备", vm.devices.len());
+        draw_section_header(ctx, rect.x + pad, y, inner_w, dev_hdr, Some(&dev_cnt_lbl));
 
-    let send_hdr_y = layout.add_device.bottom() + 12.0;
-    if send_hdr_y + 40.0 >= rect.bottom() {
-        return;
-    }
-    draw_section_header(ctx, rect.x + pad, send_hdr_y, inner_w, "发送", None);
-    for (i, &(sid, knob_r)) in layout.send_knobs.iter().enumerate() {
-        if let Some(s) = vm.sends.get(i) {
-            let row = Rect::new(rect.x + pad, knob_r.y - 2.0, inner_w, 26.0);
-            if input.hovered() == Some(ID_SEND_KNOB_BASE.child(sid)) {
+        for &(dev_id, row) in &layout.device_rows {
+            if !layout.panels.lower.intersects(row) {
+                continue;
+            }
+            let (d_name, d_preset) = if let Some(d) = vm.devices.iter().find(|d| d.id == dev_id) {
+                (d.name.as_str(), d.preset.as_str())
+            } else {
+                ("设备", "")
+            };
+            let is_sel = vm.selected_device_id == dev_id;
+            let hov = input.hovered() == Some(ID_DEVICE_ROW_BASE.child(dev_id));
+            if is_sel || hov {
                 ctx.cmds.push(Command::RoundedRect {
                     rect: row,
                     radii: [radius::CONTROL; 4],
-                    fill: pal.sheet_2,
+                    fill: if is_sel {
+                        pal.select.with_alpha(0.14)
+                    } else {
+                        pal.sheet_2
+                    },
                     border_width: 0.0,
                     border_color: Color::TRANSPARENT,
+                });
+            }
+            if is_sel {
+                ctx.cmds.push(Command::Rect {
+                    rect: Rect::new(row.x + 2.0, row.y + 5.0, 2.5, (row.height - 10.0).max(4.0)),
+                    radius: 1.25,
+                    color: pal.select,
                 });
             } else {
                 ctx.cmds.push(Command::Line {
@@ -529,32 +473,90 @@ pub(crate) fn paint_lower_sections(
                 });
             }
             ctx.text.draw_label(
-                &s.name,
+                d_name,
                 &type_scale::LABEL_12,
-                Rect::new(row.x + 8.0, row.y, row.width - 90.0, row.height),
+                Rect::new(row.x + 8.0, row.y, row.width * 0.52 - 12.0, row.height),
                 TextAlign::Start,
                 pal.ink,
                 ctx.cmds,
             );
-            let spec = KnobSpec::new(s.norm, track_color).style(KnobStyle::Mini);
-            let _ = draw_knob(
-                ctx,
-                knob_r,
-                &spec,
-                WidgetState::from_input(ID_SEND_KNOB_BASE.child(sid), input),
-            );
-            let db_txt = format!("{:.1} dB", s.db);
             ctx.text.draw_label(
-                &db_txt,
-                &type_scale::MONO_10_5,
-                Rect::new(knob_r.right() + 4.0, row.y, 58.0, row.height),
+                d_preset,
+                &type_scale::SMALL_10_5,
+                Rect::new(
+                    row.x + row.width * 0.52,
+                    row.y,
+                    row.width * 0.44,
+                    row.height,
+                ),
                 TextAlign::End,
-                pal.sub,
+                pal.muted,
                 ctx.cmds,
             );
         }
+
+        draw_pill_button(
+            ctx,
+            layout.add_device,
+            Some("添加设备"),
+            Some(Icon::Plus),
+            PillVariant::Neutral,
+            WidgetState::from_input(ID_ADD_DEVICE, input),
+        );
     }
-    if layout.add_send.bottom() <= rect.bottom() - 2.0 {
+
+    if !layout.add_send.is_empty() {
+        let send_hdr_y = layout.panels.section_y[2];
+        draw_section_header(ctx, rect.x + pad, send_hdr_y, inner_w, "发送", None);
+        for (i, &(sid, knob_r)) in layout.send_knobs.iter().enumerate() {
+            if let Some(s) = vm.sends.get(i) {
+                let row = Rect::new(rect.x + pad, knob_r.y - 2.0, inner_w, 26.0);
+                if !layout.panels.lower.intersects(row) {
+                    continue;
+                }
+                if input.hovered() == Some(ID_SEND_KNOB_BASE.child(sid)) {
+                    ctx.cmds.push(Command::RoundedRect {
+                        rect: row,
+                        radii: [radius::CONTROL; 4],
+                        fill: pal.sheet_2,
+                        border_width: 0.0,
+                        border_color: Color::TRANSPARENT,
+                    });
+                } else {
+                    ctx.cmds.push(Command::Line {
+                        from: Point::new(row.x + 4.0, row.bottom()),
+                        to: Point::new(row.right() - 4.0, row.bottom()),
+                        width: 1.0,
+                        color: pal.line.with_alpha(0.42),
+                    });
+                }
+                ctx.text.draw_label(
+                    &s.name,
+                    &type_scale::LABEL_12,
+                    Rect::new(row.x + 8.0, row.y, row.width - 90.0, row.height),
+                    TextAlign::Start,
+                    pal.ink,
+                    ctx.cmds,
+                );
+                let spec = KnobSpec::new(s.norm, track_color).style(KnobStyle::Mini);
+                let _ = draw_knob(
+                    ctx,
+                    knob_r,
+                    &spec,
+                    WidgetState::from_input(ID_SEND_KNOB_BASE.child(sid), input),
+                );
+                let db_txt = format!("{:.1} dB", s.db);
+                ctx.text.draw_label(
+                    &db_txt,
+                    &type_scale::MONO_10_5,
+                    Rect::new(knob_r.right() + 4.0, row.y, 58.0, row.height),
+                    TextAlign::End,
+                    pal.sub,
+                    ctx.cmds,
+                );
+            }
+        }
+
         draw_pill_button(
             ctx,
             layout.add_send,
@@ -565,8 +567,8 @@ pub(crate) fn paint_lower_sections(
         );
     }
 
-    let auto_y = layout.add_send.bottom() + 12.0;
-    if auto_y + 52.0 < rect.bottom() {
+    if !layout.auto_mode.is_empty() {
+        let auto_y = layout.panels.section_y[3];
         draw_section_header(ctx, rect.x + pad, auto_y, inner_w, "自动化", None);
         let fy = auto_y + 18.0;
         let tr = vm.selected_track();
@@ -585,8 +587,8 @@ pub(crate) fn paint_lower_sections(
         );
         draw_select_chip(
             ctx,
-            Rect::new(rect.x + pad, fy + 14.0, half, 22.0),
-            auto_lbl,
+            layout.auto_target,
+            crate::snapshot::automation_label(auto_lbl),
             WidgetState::from_input(ID_INSP_AUTO_TARGET, input),
         );
         ctx.text.draw_label(
@@ -599,7 +601,7 @@ pub(crate) fn paint_lower_sections(
         );
         draw_select_chip(
             ctx,
-            Rect::new(rect.x + pad + half + 6.0, fy + 14.0, half, 22.0),
+            layout.auto_mode,
             auto_mode,
             WidgetState::from_input(ID_INSP_AUTO_MODE, input),
         );

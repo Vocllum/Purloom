@@ -460,10 +460,9 @@ impl Studio {
                 self.file_ahead = None;
                 self.history.mark_saved();
                 if self.has_session_checkpoint() {
-                    if let Some(folder) = self.folder.as_deref() {
-                        let _ = Self::clear_recovery(folder);
+                    if let Err(error) = self.clear_own_recovery() {
+                        self.warn(format!("清除恢复检查点失败：{error}"));
                     }
-                    self.forget_written_checkpoint();
                 }
                 self.events.push(StudioEvent::Saved);
                 Vec::new()

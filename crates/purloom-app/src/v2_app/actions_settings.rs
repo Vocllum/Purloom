@@ -30,7 +30,10 @@ use crate::preferences::{
     preferences_path, AmbientBackdropModePreference, ControlStylePreference, Preferences,
     ThemePresetPreference,
 };
-use crate::studio::{resolve_project_dir, RecoveryProbe, RecoverySnapshotInfo, Request, Studio};
+use crate::studio::{
+    project_dir_of_journal, resolve_project_dir, RecoveryProbe, RecoverySnapshotInfo, Request,
+    Studio,
+};
 
 use super::V2Controller;
 
@@ -70,6 +73,8 @@ pub struct V2SettingsProfile {
     pub clap_search_paths: Vec<PathBuf>,
     pub include_default_clap_paths: bool,
     pub pinned_actions: Vec<String>,
+    pub inspector_sections: [bool; 4],
+    pub inspector_collapsed: bool,
 }
 
 impl Default for V2SettingsProfile {
@@ -107,6 +112,8 @@ impl Default for V2SettingsProfile {
             clap_search_paths: Vec::new(),
             include_default_clap_paths: true,
             pinned_actions: purloom_ui_core::workspace::default_pinned_actions(),
+            inspector_sections: [true; 4],
+            inspector_collapsed: false,
         }
     }
 }
@@ -1103,6 +1110,21 @@ impl V2Controller {
             V2Action::CreateThemeFromCurrent => {
                 let _ = self.create_theme_from_current();
             }
+            V2Action::SaveInspectorLayout => {
+                let ws = &self.workbench.workspace;
+                let profile = &mut self.settings_runtime.profile;
+                if profile.inspector_sections != ws.inspector_sections
+                    || profile.inspector_collapsed != ws.inspector_collapsed
+                {
+                    profile.inspector_sections = ws.inspector_sections;
+                    profile.inspector_collapsed = ws.inspector_collapsed;
+                    if let Some(path) = self.settings_runtime.v2_settings_path.as_deref() {
+                        if let Err(err) = profile.save_to_path(path) {
+                            self.record_error(format!("无法保存检查器布局：{err}"));
+                        }
+                    }
+                }
+            }
             V2Action::TogglePinnedAction(action_id) => {
                 use purloom_features::{actions_menu, topbar};
                 let ws = &self.workbench.workspace;
@@ -1173,6 +1195,9 @@ impl V2Controller {
             return Err(message.to_owned());
         }
         let project_dir = resolve_project_dir(project_path);
+        let offered = self.offered_recovery.clone().filter(|info| {
+            project_dir_of_journal(&info.journal_path).as_deref() == Some(project_dir.as_path())
+        });
         let result = if let Some(root) = self
             .owned_starter_dir
             .as_deref()
@@ -1186,10 +1211,15 @@ impl V2Controller {
                         .folder()
                         .ok_or(crate::studio::RecoveryError::NoFolder)?;
                     let (project, folder, next) = slot.restore(root, starter)?;
-                    Ok((project, folder, Some(next)))
+                    Ok((
+                        project,
+                        folder,
+                        crate::lifecycle::recovery::CheckpointTarget::Unsaved(next),
+                    ))
                 })
         } else {
-            Studio::recover_from_journal(project_path).map(|project| (project, project_dir, None))
+            Studio::resume_project(&project_dir, offered.as_ref())
+                .map(|(project, target)| (project, project_dir, target))
         };
         let (recovered, working_dir, resumed) = result.map_err(|e| {
             let msg = format!("恢复失败：{e}");
@@ -1215,13 +1245,15 @@ impl V2Controller {
         self.was_playing = false;
         self.studio
             .load_imported_project(recovered.project, statuses, working_dir, "");
-        if let Some(slot) = resumed {
-            self.studio.resume_unsaved_slot(slot);
-        } else {
-            self.studio.accept_project_checkpoint();
+        if matches!(
+            resumed,
+            crate::lifecycle::recovery::CheckpointTarget::Project(_)
+        ) {
             self.replace_owned_dir(None);
         }
+        self.studio.resume_checkpoint(resumed);
         self.studio.mark_unsaved();
+        self.offered_recovery = None;
         self.record_notice(format!(
             "已恢复未保存的更改：{}（修订 {}）",
             recovered.info.project_identity, recovered.info.revision
@@ -1231,6 +1263,9 @@ impl V2Controller {
 
     pub fn discard_crash_recovery(&mut self, project_path: &Path) -> Result<(), String> {
         let project_dir = resolve_project_dir(project_path);
+        let offered = self.offered_recovery.clone().filter(|info| {
+            project_dir_of_journal(&info.journal_path).as_deref() == Some(project_dir.as_path())
+        });
         let clear_res = if !crate::lifecycle::project_file(&project_dir).is_file()
             && self.studio.unsaved_recovery_root().is_some()
         {
@@ -1238,8 +1273,12 @@ impl V2Controller {
                 .take_recovery_offer(&project_dir)
                 .and_then(|slot| slot.remove().map_err(Into::into))
                 .map_err(|e| e.to_string())
+        } else if let Some(info) = offered {
+            Studio::discard_recovery_point(&info).map_err(|e| e.to_string())
+        } else if self.studio.folder() == Some(project_dir.as_path()) {
+            self.studio.clear_own_recovery().map_err(|e| e.to_string())
         } else {
-            Studio::clear_recovery(project_path).map_err(|e| e.to_string())
+            Err("请先打开对应工程，核对要丢弃的恢复版本".to_owned())
         };
         clear_res.map_err(|e| {
             let msg = format!("丢弃失败：{e}");
@@ -1249,6 +1288,7 @@ impl V2Controller {
         if self.studio.folder() == Some(project_dir.as_path()) {
             self.studio.dismiss_project_checkpoint();
         }
+        self.offered_recovery = None;
         self.record_notice("已丢弃崩溃恢复检查点");
         Ok(())
     }
@@ -1297,6 +1337,9 @@ impl V2Controller {
         self.workbench
             .workspace
             .update(WorkspaceMsg::SetPinnedActions(p.pinned_actions.clone()));
+        self.workbench.workspace.inspector_sections = p.inspector_sections;
+        self.workbench.workspace.inspector_collapsed = p.inspector_collapsed;
+        self.workbench.workspace.inspector_scroll = [0.0; 2];
         self.workbench.sync_settings_vm_from_workspace();
     }
 
@@ -2017,6 +2060,7 @@ mod tests {
         }
 
         // Simulate restart into a fresh controller and recover unsaved session
+        drop(ctrl);
         let fresh_studio =
             Studio::create_starter(dir.0.join("fresh"), Services::headless()).unwrap();
         let mut fresh_ctrl = V2Controller::new(
@@ -2036,6 +2080,81 @@ mod tests {
 
         fresh_ctrl.discard_crash_recovery(&dir.0).unwrap();
         assert_eq!(fresh_ctrl.probe_crash_recovery(&dir.0), RecoveryProbe::None);
+    }
+
+    #[test]
+    fn dock_inspector_choices_survive_a_restart_without_changing_the_song() {
+        use purloom_ui_core::{InputEvent, PointerButton, WidgetId};
+        let dir = TempSettingsDir::new("inspector");
+        let load = || {
+            let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+            app.controller_mut()
+                .set_settings_runtime(V2SettingsRuntime::in_directory(&dir.0));
+            app.tick(1440, 900, 1.0, 0.016, &[], 0.);
+            app
+        };
+        let click = |app: &mut V2HeadlessApp, id| {
+            let pos = app.workbench().hit_stack().get(id).unwrap().rect.center();
+            let events = [
+                InputEvent::PointerDown {
+                    pos,
+                    button: PointerButton::Primary,
+                    mods: Modifiers::default(),
+                    time: 0.1,
+                },
+                InputEvent::PointerUp {
+                    pos,
+                    button: PointerButton::Primary,
+                    time: 0.12,
+                },
+            ];
+            app.tick(1440, 900, 1.0, 0.016, &events, 0.12);
+        };
+        let mut app = load();
+        click(&mut app, WidgetId::named("inspector.routing"));
+        click(&mut app, WidgetId::named("inspector.collapse"));
+        assert!(!app.studio().is_dirty());
+        assert!(app.workbench().workspace.inspector_collapsed);
+        drop(app);
+        let mut reopened = load();
+        assert!(reopened.workbench().workspace.inspector_collapsed);
+        click(&mut reopened, WidgetId::named("inspector.collapse"));
+        assert!(!reopened.workbench().workspace.inspector_sections[0]);
+        assert!(reopened
+            .workbench()
+            .hit_stack()
+            .get(purloom_features::inspector::ID_INSP_IO_OUT)
+            .is_none());
+        click(&mut reopened, WidgetId::named("inspector.reset"));
+        assert!(!reopened.studio().is_dirty());
+        drop(reopened);
+        let reset = load();
+        assert!(reset
+            .workbench()
+            .hit_stack()
+            .get(purloom_features::inspector::ID_INSP_IO_OUT)
+            .is_some());
+    }
+
+    #[test]
+    fn dock_short_arrangement_starts_framed_and_keeps_manual_zoom() {
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let end = app
+            .vm()
+            .clips
+            .iter()
+            .map(|c| c.start_tick + c.length_ticks)
+            .fold(0.0, f64::max);
+        let bars = end / app.vm().bar_ticks();
+        assert!(bars > 0. && bars <= 16.);
+        assert_eq!(app.vm().visible_bars, (bars.ceil() as u32).max(8));
+        app.workbench_mut().vm.visible_bars = 20;
+        app.dispatch_actions(&[V2Action::SetBpm {
+            bpm: 127.,
+            phase: purloom_features::ControlPhase::End,
+        }]);
+        app.poll_and_sync(0.1);
+        assert_eq!(app.vm().visible_bars, 20);
     }
 
     #[test]

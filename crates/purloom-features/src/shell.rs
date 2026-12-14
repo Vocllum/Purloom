@@ -207,16 +207,6 @@ pub(crate) enum ActivePopover {
     },
 }
 
-pub(crate) const ASSISTANT_QUICK_PROMPTS: &[(&str, &str)] = &[
-    ("量化与律动", "对当前选中轨道执行量化并匹配工程律动"),
-    (
-        "响度与平衡",
-        "分析当前主总线响度与各轨电平，提出混音平衡建议",
-    ),
-    ("推荐效果链", "为当前轨道推荐并建议添加匹配的效果器链"),
-    ("整理与并轨", "检查当前编排选区并准备整合或并轨提案"),
-];
-
 pub(crate) const INPUT_OPTIONS: &[&str] = &[
     "立体声输入 1–2",
     "单声道输入 1",
@@ -232,10 +222,26 @@ pub(crate) const HYBRID_AUDIO_OPTIONS: &[&str] =
     &["立体声输入 1–2", "立体声输入 3–4", "单声道输入 1", "无输入"];
 
 pub(crate) const AUTO_MODE_OPTIONS: &[(TopBarAutoMode, &str, &str)] = &[
-    (TopBarAutoMode::Read, "Read", "仅读取自动化"),
-    (TopBarAutoMode::Touch, "Touch", "触碰写入后回弹"),
-    (TopBarAutoMode::Latch, "Latch", "锁定写入当前值"),
-    (TopBarAutoMode::Write, "Write", "覆盖写入轨迹"),
+    (
+        TopBarAutoMode::Read,
+        TopBarAutoMode::Read.label(),
+        "仅读取自动化",
+    ),
+    (
+        TopBarAutoMode::Touch,
+        TopBarAutoMode::Touch.label(),
+        "触碰写入后回弹",
+    ),
+    (
+        TopBarAutoMode::Latch,
+        TopBarAutoMode::Latch.label(),
+        "锁定写入当前值",
+    ),
+    (
+        TopBarAutoMode::Write,
+        TopBarAutoMode::Write.label(),
+        "覆盖写入轨迹",
+    ),
 ];
 
 #[derive(Clone, Debug)]
@@ -302,7 +308,7 @@ pub(crate) const ADD_DEVICE_MENU_ITEMS: &[(&str, &str)] = &[
 ];
 
 pub(crate) const THEME_MENU_ITEMS: &[(ThemeId, &str, &str)] = &[
-    (ThemeId::Day, "Day", "中性纸白"),
+    (ThemeId::Day, "Day", "暖纸白"),
     (ThemeId::Night, "Night", "月夜深灰"),
     (ThemeId::Meadow, "Meadow", "草甸亚麻"),
     (ThemeId::Tide, "Tide", "潮汐岩灰"),
@@ -633,6 +639,17 @@ impl V2Workbench {
 
     pub fn active_toast(&self) -> Option<&ToastNotice> {
         self.toast.as_ref()
+    }
+
+    pub fn text_input_active(&self) -> bool {
+        self.editing_track_name() || Self::is_text_field(self.input.focus())
+    }
+
+    pub(crate) fn is_text_field(id: Option<WidgetId>) -> bool {
+        matches!(
+            id,
+            Some(ID_COMMAND_BAR_INPUT | sidebar::ID_ASSISTANT_INPUT | sidebar::ID_SEARCH)
+        )
     }
 
     pub fn focused_widget(&self) -> Option<WidgetId> {
@@ -1268,6 +1285,7 @@ impl V2Workbench {
                         || self.popover != ActivePopover::None
                         || self.vm.color_picker_open
                         || self.command_bar_open
+                        || self.text_input_active()
                     {
                         // Let UiEvent::Escape close the active overlay/popover first
                         // without clearing arranger_range (V-01 T19).
@@ -1283,6 +1301,7 @@ impl V2Workbench {
                     }
                 } else if key == Key::Enter
                     && mods.shift
+                    && !self.text_input_active()
                     && self.active_dialog.is_none()
                     && self.inline_edit.is_none()
                 {
@@ -1382,6 +1401,7 @@ impl V2Workbench {
         };
         self.dispatch_ui_events(
             &remaining_events,
+            insp_l.as_ref(),
             &arr_l,
             &effective_pr_l,
             &comp_l,
@@ -2570,7 +2590,11 @@ fn layout_active_popover(
                 .into_iter()
                 .map(|t| {
                     let active = cur == t;
-                    (t, String::new(), active)
+                    (
+                        crate::snapshot::automation_label(&t).to_owned(),
+                        String::new(),
+                        active,
+                    )
                 })
                 .collect();
             (OVL_AUTO_TARGET_MENU, anchor, items, 176.0_f32, Side::Right)
@@ -2967,14 +2991,28 @@ fn compute_shell_regions(tree: &mut LayoutTree, win: Rect, ws: &Workspace) -> Sh
     compute_shell_regions_for(tree, win, ws, false, 196.0, false, false)
 }
 
+fn sidebar_widths(width: f32, ws: &Workspace) -> (f32, f32) {
+    use purloom_ui_core::workspace::{LEFT_WIDTH, RIGHT_WIDTH};
+
+    let left = ws.left_width.min(width * 0.28);
+    let right = ws.right_width.min(width * 0.28);
+    if !ws.left_open || !ws.right_open {
+        return (left, right);
+    }
+    let min_center = arranger::TRACK_HEADER_W + 8.0 * 30.0;
+    let extra =
+        (width - 4.0 * space::DESK_GUTTER - min_center - LEFT_WIDTH.0 - RIGHT_WIDTH.0).max(0.0);
+    let left_extra = (extra * 0.5).floor();
+    (
+        left.min(LEFT_WIDTH.0 + left_extra),
+        right.min(RIGHT_WIDTH.0 + extra - left_extra),
+    )
+}
+
 fn launcher_shares_left_slot(width: f32, ws: &Workspace, launcher_width: f32) -> bool {
     let gutter = space::DESK_GUTTER;
-    let right = if ws.right_open {
-        ws.right_width.min(width * 0.28) + gutter
-    } else {
-        0.0
-    };
-    let left = ws.left_width.min(width * 0.28);
+    let (left, right) = sidebar_widths(width, ws);
+    let right = if ws.right_open { right + gutter } else { 0.0 };
     let launcher = launcher_width.clamp(140.0, (width * 0.28).max(140.0));
     let center = width - 4.0 * gutter - left - right - launcher;
     arranger::selection_bar_monotonic_budget(center) < 7.0 * 64.0 + 84.0
@@ -2993,22 +3031,16 @@ fn compute_shell_regions_for(
     let g = space::DESK_GUTTER;
     let topbar_n = tree.leaf(sty::basis(TOPBAR_H)).expect("taffy leaf");
     let footer_n = tree.leaf(sty::basis(FOOTER_H)).expect("taffy leaf");
+    let (left_width, right_width) = sidebar_widths(win.width, ws);
     let shared_slot = launcher_open && launcher_shares_left_slot(win.width, ws, launcher_width);
-    let left_n = (ws.left_open && !shared_slot).then(|| {
-        tree.leaf(sty::basis(ws.left_width.min(win.width * 0.28)))
-            .expect("left")
-    });
-    let right_n = ws.right_open.then(|| {
-        tree.leaf(sty::basis(ws.right_width.min(win.width * 0.28)))
-            .expect("right")
-    });
+    let left_n =
+        (ws.left_open && !shared_slot).then(|| tree.leaf(sty::basis(left_width)).expect("left"));
+    let right_n = ws
+        .right_open
+        .then(|| tree.leaf(sty::basis(right_width)).expect("right"));
     let clap_banner_n = clap_banner_open.then(|| tree.leaf(sty::basis(32.0)).expect("clap_banner"));
     let launcher_n = launcher_open.then(|| {
-        let right = if ws.right_open {
-            ws.right_width.min(win.width * 0.28) + g
-        } else {
-            0.0
-        };
+        let right = if ws.right_open { right_width + g } else { 0.0 };
         let available = win.width - 3.0 * g - right - arranger::TOOLBAR_HIDE_LAUNCHER_W;
         let max_width = (win.width * 0.28).min(available).max(140.0);
         tree.leaf(sty::basis(launcher_width.clamp(140.0, max_width)))
@@ -4891,7 +4923,7 @@ fn paint_command_bar(
 
     let pad = 14.0;
     ctx.text.draw_label(
-        "Loom 助手命令栏",
+        "AI 助手 · 本地分析 · 模型未连接",
         &type_scale::LABEL_13,
         Rect::new(layout.rect.x + pad, layout.rect.y + 10.0, 220.0, 20.0),
         TextAlign::Start,
@@ -4937,7 +4969,7 @@ fn paint_command_bar(
     }
     let prompt_empty = vm.assistant_prompt.is_empty();
     let prompt_display = if prompt_empty {
-        "输入混音平衡、和弦分析、效果链或冻结检查指令..."
+        "输入工程、和弦、混音或延迟，按回车分析"
     } else {
         vm.assistant_prompt.as_str()
     };
@@ -4958,7 +4990,7 @@ fn paint_command_bar(
         WidgetState::from_input(ID_COMMAND_BAR_SEND, input),
     );
 
-    for (idx, &(lbl, _)) in ASSISTANT_QUICK_PROMPTS.iter().enumerate() {
+    for (idx, &lbl) in sidebar::QUICK_PROMPTS.iter().enumerate() {
         draw_pill_button(
             ctx,
             layout.quick_actions[idx],

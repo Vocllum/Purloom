@@ -2343,7 +2343,7 @@ fn topbar_and_inspector_auto_mode_sync_without_clobbering_auto_source_or_truncat
         .as_deref()
         .expect("auto_mode hover hint");
     assert!(
-        hint.contains("Click Open Menu"),
+        hint.contains("单击打开菜单"),
         "expected menu hint, got {hint}"
     );
 
@@ -2462,4 +2462,320 @@ fn wave5_curated_backdrop_auto_and_curated_craft_reset() {
         &mut actions,
     );
     assert_eq!(wb.workspace.active_craft().backdrop_variant, Some(4));
+}
+
+#[test]
+fn inspector_lower_modules_scroll_toggle_collapse_and_reset_independently() {
+    use purloom_ui_core::WidgetId;
+    let mut vm = crate::snapshot::test_fixture_vm();
+    vm.devices = (1..=32)
+        .map(|i| {
+            let mut device = vm.devices[0].clone();
+            device.id = i;
+            device
+        })
+        .collect();
+    let mut wb = V2Workbench::bundled_for_tests(vm);
+    wb.workspace.left_open = true;
+    wb.workspace.left_width = 220.0;
+    let frame = |wb: &mut V2Workbench, events: &[InputEvent]| {
+        wb.frame(1440, 900, 1.0, 1.0 / 60.0, events);
+    };
+    let click = |wb: &mut V2Workbench, id: WidgetId| {
+        let at = wb
+            .hits
+            .get(id)
+            .expect("visible inspector control")
+            .rect
+            .center();
+        frame(wb, &click_at(at));
+    };
+    frame(&mut wb, &[]);
+    let upper = wb.hits.get(inspector::ID_INSP_QUANTIZE).unwrap().rect;
+    let lower = WidgetId::named("inspector.lower");
+    let at = wb.hits.get(lower).unwrap().rect.center();
+    assert!(wb.hits.get(inspector::ID_INSP_AUTO_MODE).is_none());
+    let scroll = |wb: &mut V2Workbench, dy| {
+        frame(
+            wb,
+            &[InputEvent::Wheel {
+                pos: at,
+                delta: Point::new(0.0, dy),
+                mods: Modifiers::default(),
+            }],
+        );
+    };
+    let first_y = wb.hits.get(inspector::ID_INSP_IO_OUT).unwrap().rect.y;
+    scroll(&mut wb, -24.0);
+    assert_eq!(
+        wb.hits.get(inspector::ID_INSP_IO_OUT).unwrap().rect.y,
+        first_y - 24.0
+    );
+    scroll(&mut wb, -1800.);
+    assert_eq!(
+        wb.hits.get(inspector::ID_INSP_QUANTIZE).unwrap().rect,
+        upper
+    );
+    assert!(wb.hits.get(inspector::ID_INSP_AUTO_MODE).is_some());
+    assert!(wb.hits.get(inspector::ID_INSP_IO_OUT).is_none());
+    let automation = WidgetId::named("inspector.automation");
+    click(&mut wb, automation);
+    assert!(wb.hits.get(inspector::ID_INSP_AUTO_MODE).is_none());
+    click(&mut wb, inspector::ID_TAB_TRACK);
+    assert!(wb.hits.get(inspector::ID_INSP_QUANTIZE).is_none());
+    assert!(wb.hits.get(inspector::ID_ADD_SEND).is_some());
+    click(&mut wb, automation);
+    assert!(wb.hits.get(inspector::ID_INSP_AUTO_MODE).is_some());
+    click(&mut wb, WidgetId::named("inspector.collapse"));
+    assert!(wb.hits.get(lower).is_none());
+    assert!(wb.hits.get(inspector::ID_ADD_SEND).is_none());
+    click(&mut wb, WidgetId::named("inspector.reset"));
+    assert_eq!(
+        wb.hits.get(inspector::ID_INSP_QUANTIZE).unwrap().rect,
+        upper
+    );
+    assert!(wb.hits.get(inspector::ID_INSP_IO_OUT).is_some());
+}
+
+#[test]
+fn right_sidebar_assistant_runs_local_queries_and_preserves_browser_state() {
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    wb.workspace.right_open = true;
+    wb.workspace.reduced_motion = true;
+    wb.vm.browser_query = "rev".into();
+    let frame =
+        |wb: &mut V2Workbench, events: &[InputEvent]| wb.frame(1440, 840, 1.0, 1.0 / 60.0, events);
+    let click = |wb: &mut V2Workbench, id| {
+        frame(wb, &[]);
+        let center = wb
+            .hits
+            .get(id)
+            .expect("visible sidebar control")
+            .rect
+            .center();
+        frame(wb, &click_at(center))
+    };
+    let assistant = sidebar::ID_TAB_ASSISTANT;
+    click(&mut wb, assistant);
+    click(&mut wb, sidebar::ID_ASSISTANT_INPUT);
+    assert!(wb.hits.get(sidebar::ID_SEARCH).is_none());
+    for key in [Key::Char('混'), Key::Space, Key::Delete, Key::Char('音')] {
+        let result = frame(&mut wb, &key_ev(key, Modifiers::default()));
+        assert!(result.actions.is_empty());
+    }
+    let result = frame(&mut wb, &key_ev(Key::Enter, Modifiers::default()));
+    assert!(result
+        .actions
+        .contains(&V2Action::RunAssistantPrompt("混音".into())));
+    click(&mut wb, sidebar::ID_TAB_PROJECT);
+    frame(&mut wb, &[]);
+    assert!(wb.hits.get(sidebar::ID_PROJ_SAVE).is_some());
+    click(&mut wb, sidebar::ID_TAB_BROWSER);
+    frame(&mut wb, &[]);
+    assert!(wb.hits.get(sidebar::ID_SEARCH).is_some());
+    assert_eq!(wb.vm.browser_query, "rev");
+    click(&mut wb, assistant);
+    assert_eq!(wb.vm.assistant_prompt, "混音");
+    let result = click(&mut wb, sidebar::ID_ASSISTANT_QUICK.child(1));
+    assert!(result
+        .actions
+        .contains(&V2Action::RunAssistantPrompt("和弦分析".into())));
+}
+
+#[test]
+fn right_sidebar_assistant_controls_fit_and_open_full_result_at_narrow_width() {
+    use purloom_ui_core::{RightTab, Sense};
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    wb.workspace.right_open = true;
+    wb.workspace.right_tab = RightTab::Assistant;
+    wb.workspace.right_width = 200.0;
+    wb.workspace.reduced_motion = true;
+    wb.vm.assistant_response = "当前工程的延迟检查结果".repeat(10);
+    wb.vm.assistant_prompt = "延迟检查".into();
+    wb.frame(960, 600, 1.0, 1.0 / 60.0, &[]);
+    let panel = crate::shell::compute_shell_regions_for_vm(
+        Rect::new(0.0, 0.0, 960.0, 600.0),
+        &wb.workspace,
+        &wb.vm,
+    )
+    .right
+    .unwrap();
+    let expand = sidebar::ID_ASSISTANT_EXPAND;
+    for id in [
+        sidebar::ID_TAB_ASSISTANT,
+        sidebar::ID_TAB_BROWSER,
+        sidebar::ID_TAB_PROJECT,
+        sidebar::ID_ASSISTANT_INPUT,
+        sidebar::ID_ASSISTANT_CLEAR,
+        sidebar::ID_ASSISTANT_SEND,
+        sidebar::ID_ASSISTANT_QUICK.child(3),
+        expand,
+    ] {
+        let r = wb.hits.get(id).unwrap().rect;
+        assert!(
+            r.x >= panel.x
+                && r.right() <= panel.right()
+                && r.y >= panel.y
+                && r.bottom() <= panel.bottom()
+        );
+        assert_eq!(wb.hits.hit(r.center(), Sense::CLICK).unwrap().id, id);
+    }
+    let center = wb.hits.get(expand).unwrap().rect.center();
+    wb.frame(960, 600, 1.0, 1.0 / 60.0, &click_at(center));
+    assert!(wb.command_bar_open);
+}
+
+#[test]
+fn dock_topbar_reopens_assistant_from_hidden_sidebar() {
+    use purloom_ui_core::{RightTab, WidgetId};
+    for width in [1280, 1440, 1920] {
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+        wb.workspace.right_open = false;
+        wb.vm.browser_query = "bass".into();
+        wb.frame(width, 720, 1., 0.016, &[]);
+        let at = wb
+            .hit_stack()
+            .get(WidgetId::named("topbar.assistant"))
+            .expect("assistant shortcut")
+            .rect
+            .center();
+        wb.frame(width, 720, 1., 0.016, &click_at(at));
+        assert!(wb.workspace.right_open);
+        assert_eq!(wb.workspace.right_tab, RightTab::Assistant);
+        assert!(wb.hit_stack().get(sidebar::ID_ASSISTANT_INPUT).is_some());
+        assert_eq!(wb.vm.browser_query, "bass");
+    }
+}
+
+#[test]
+fn text_fields_own_edit_shortcuts_and_do_not_change_the_song() {
+    for id in [
+        sidebar::ID_SEARCH,
+        sidebar::ID_ASSISTANT_INPUT,
+        super::ID_COMMAND_BAR_INPUT,
+    ] {
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+        if id == sidebar::ID_ASSISTANT_INPUT {
+            wb.workspace.right_tab = purloom_ui_core::RightTab::Assistant;
+        } else if id == super::ID_COMMAND_BAR_INPUT {
+            wb.open_command_bar();
+        }
+        let frame =
+            |wb: &mut V2Workbench, events: &[InputEvent]| wb.frame(1280, 720, 1., 0.016, events);
+        frame(&mut wb, &[]);
+        let pos = wb.hit_stack().get(id).unwrap().rect.center();
+        frame(&mut wb, &click_at(pos));
+        assert!(wb.text_input_active());
+        assert_ne!(wb.vm.selected_clip_id, 0);
+        let mode = wb.vm.view_mode;
+        for (key, mods) in [
+            (
+                Key::Delete,
+                Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                Key::Delete,
+                Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                Key::Char('z'),
+                Modifiers {
+                    meta: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                Key::Char('z'),
+                Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                Key::Enter,
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let out = frame(&mut wb, &key_ev(key, mods));
+            assert!(
+                out.actions.is_empty(),
+                "{id:?} {key:?} {mods:?}: {:?}",
+                out.actions
+            );
+            assert_eq!(wb.vm.view_mode, mode);
+        }
+    }
+}
+
+#[test]
+fn middle_click_never_resets_the_inspector_or_erases_input() {
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    wb.workspace.inspector_sections[0] = false;
+    wb.workspace.right_tab = purloom_ui_core::RightTab::Assistant;
+    wb.vm.assistant_prompt = "混音".into();
+    wb.frame(1280, 720, 1., 0.016, &[]);
+    for id in [
+        purloom_ui_core::WidgetId::named("inspector.reset"),
+        sidebar::ID_ASSISTANT_CLEAR,
+    ] {
+        let pos = wb.hit_stack().get(id).unwrap().rect.center();
+        let button = PointerButton::Middle;
+        let events = [
+            InputEvent::PointerDown {
+                pos,
+                button,
+                mods: Modifiers::default(),
+                time: 0.1,
+            },
+            InputEvent::PointerUp {
+                pos,
+                button,
+                time: 0.12,
+            },
+        ];
+        let out = wb.frame(1280, 720, 1., 0.016, &events);
+        assert!(out.actions.is_empty(), "{:?}", out.actions);
+        assert!(!wb.workspace.inspector_sections[0]);
+        assert_eq!(wb.vm.assistant_prompt, "混音");
+    }
+}
+
+#[test]
+fn compact_desk_keeps_eight_bars_editable_with_both_sidebars_open() {
+    let vm = crate::snapshot::test_fixture_vm();
+    let ws = purloom_ui_core::Workspace::default();
+    let layout = |width| {
+        crate::shell::compute_shell_regions_for_vm(Rect::new(0.0, 0.0, width, 600.0), &ws, &vm)
+    };
+    let small = layout(960.0);
+    assert!(small.left.unwrap().width >= purloom_ui_core::workspace::LEFT_WIDTH.0);
+    assert!(small.right.unwrap().width >= purloom_ui_core::workspace::RIGHT_WIDTH.0);
+    let timeline = arranger::layout_arranger(small.center, &vm).timeline_rect;
+    assert!(timeline.width >= 8.0 * 30.0, "{timeline:?}");
+    let full = layout(1280.0);
+    assert_eq!(full.left.unwrap().width, ws.left_width);
+    assert_eq!(full.right.unwrap().width, ws.right_width);
+}
+
+#[test]
+fn browser_chinese_headings_support_search_by_localized_and_canonical_names() {
+    let mut vm = crate::snapshot::test_fixture_vm();
+    vm.browser_category = BrowserCategory::Devices;
+    let layout = sidebar::layout_sidebar(Rect::new(0., 0., 240., 520.), &vm);
+    assert!(layout.section_headers[0].0.starts_with("乐器"));
+    for query in ["乐器", "Instruments"] {
+        vm.browser_query = query.into();
+        assert!(filtered_browser_items(&vm)
+            .iter()
+            .any(|item| item.name == "Poly Synth"));
+    }
 }

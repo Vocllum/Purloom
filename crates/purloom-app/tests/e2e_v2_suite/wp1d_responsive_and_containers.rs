@@ -782,6 +782,8 @@ fn t23_widening_the_window_with_the_launcher_open_never_hides_extra_midi_actions
 fn select_empty_time_on_another_track(app: &mut SilentE2eApp) -> u64 {
     app.set_viewport(960, 600, 1.0);
     let original = select_midi_clip(app);
+    app.click_widget(arranger::ID_ZOOM_OUT);
+    app.click_widget(arranger::ID_ZOOM_OUT);
     app.click_widget(arranger::ID_TOOL_RANGE);
     let arr = arranger::layout_arranger(app.shell_regions().center, app.vm());
     let row = arr
@@ -2430,13 +2432,33 @@ fn pv5_04_instrument_layer_stages_remain_reachable_with_both_side_panels() {
             assert!(gain.right() <= dock.body.right() + 0.01);
         }
     };
-    check(&app, last);
-    app.click_widget(device_dock::ID_CONTAINER_PREV_STAGES_BASE.child(layer));
-    app.tick();
     check(&app, first);
-    app.click_widget(device_dock::ID_CONTAINER_NEXT_STAGES_BASE.child(layer));
-    app.tick();
     check(&app, last);
+    let prev = device_dock::ID_CONTAINER_PREV_STAGES_BASE.child(layer);
+    let next = device_dock::ID_CONTAINER_NEXT_STAGES_BASE.child(layer);
+    assert!(app.hit_rect(prev).is_none() && app.hit_rect(next).is_none());
+
+    for _ in 0..2 {
+        app.click_widget(device_dock::ID_CONTAINER_ADD_STAGE_BASE.child(layer));
+        app.tick();
+    }
+    let rack = fx_matrix(&app, owner.0);
+    let cells = &rack.layers[2].cells;
+    let count = cells.len();
+    assert_eq!(count, 4);
+    let last = layer_cell(owner.0, cells[count - 1].node_id);
+    check(&app, last);
+    for (button, target) in [(prev, first), (next, last)] {
+        assert!(app.hit_rect(target).is_none());
+        for _ in 1..count {
+            app.click_widget(button);
+            app.tick();
+            if app.hit_rect(target).is_some() {
+                break;
+            }
+        }
+        check(&app, target);
+    }
 }
 
 fn parallel_choice(app: &SilentE2eApp, owner_id: u64) -> V2Action {

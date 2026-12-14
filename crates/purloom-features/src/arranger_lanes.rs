@@ -896,7 +896,7 @@ fn paint_auto_lane(
     let label_rect = Rect::new(row.header.x + 26.0, row.header.y + 8.0, 96.0, 16.0);
     if label_rect.y >= body_vp.y && label_rect.bottom() <= body_vp.bottom() {
         ctx.text.draw_label(
-            &tr.auto_label,
+            crate::snapshot::automation_label(&tr.auto_label),
             &type_scale::LABEL_12,
             label_rect,
             TextAlign::Start,

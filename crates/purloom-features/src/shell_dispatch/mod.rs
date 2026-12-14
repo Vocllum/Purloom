@@ -267,6 +267,7 @@ impl V2Workbench {
     pub(crate) fn dispatch_ui_events(
         &mut self,
         events: &[UiEvent],
+        inspector: Option<&crate::inspector::InspectorHits>,
         arr_l: &Option<ArrangerLayout>,
         pr_l: &Option<PianoRollLayout>,
         comp_l: &Option<CompLayout>,
@@ -294,7 +295,10 @@ impl V2Workbench {
                         self.vm.color_picker_open = false;
                     } else if self.command_bar_open {
                         self.close_command_bar();
-                    } else if self.input.focus() == Some(sidebar::ID_SEARCH) {
+                    } else if matches!(
+                        self.input.focus(),
+                        Some(sidebar::ID_SEARCH | sidebar::ID_ASSISTANT_INPUT)
+                    ) {
                         let mut dummy = Vec::new();
                         self.input.set_focus(None, &mut dummy);
                     } else if let Some(oid) = self.overlays.escape() {
@@ -361,6 +365,11 @@ impl V2Workbench {
                 UiEvent::Scroll { id, delta, mods } => {
                     if self.drag_active
                         && matches!(self.drag.as_ref(), Some(ActiveDrag::Knob { .. }))
+                    {
+                        continue;
+                    }
+                    if inspector
+                        .is_some_and(|layout| layout.scroll(&mut self.workspace, id, delta.y))
                     {
                         continue;
                     }

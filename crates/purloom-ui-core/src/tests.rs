@@ -24,7 +24,9 @@ fn up(x: f32, y: f32, time: f64) -> InputEvent {
 
 #[test]
 fn palettes_match_figma_and_roles_hold() {
-    assert_eq!(ThemeId::Day.palette().sheet, Color::rgb(0xF4, 0xF5, 0xF7));
+    assert_eq!(DAY.sheet, Color::rgb(0xF3, 0xF1, 0xEB));
+    assert_eq!(DAY.canvas, Color::rgb(0xF9, 0xF7, 0xF2));
+    assert_eq!(DAY.sheet_2, Color::rgb(0xEF, 0xEC, 0xE5));
     assert_eq!(ThemeId::Day.palette().primary, Color::rgb(0xA4, 0x4D, 0x37));
     assert_eq!(ThemeId::Night.palette().sheet, Color::rgb(0x14, 0x17, 0x1C));
     assert_eq!(

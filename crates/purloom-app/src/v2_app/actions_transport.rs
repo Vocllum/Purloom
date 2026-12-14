@@ -19,8 +19,7 @@ impl V2Controller {
             // B. Transport & Global Timing (13 variants)
             V2Action::TogglePlay => {
                 if self.studio.is_open() {
-                    let was_playing =
-                        self.studio.audio().is_some_and(|s| s.playing) || self.sync.play_pending;
+                    let was_playing = self.studio.play_requested();
                     let tick = self.studio.playhead_tick();
                     if was_playing {
                         self.flush_auto_record_session();
@@ -170,10 +169,7 @@ impl V2Controller {
                     ) {
                         self.auto_record.set_mode(AutoWriteMode::Touch);
                     }
-                    if self.studio.audio().is_some_and(|s| s.playing)
-                        || self.sync.play_pending
-                        || self.workbench.vm.playing
-                    {
+                    if self.studio.play_requested() {
                         self.auto_record
                             .start_transport(self.studio.playhead_tick());
                     }
@@ -360,30 +356,33 @@ impl V2Controller {
                 start_tick,
                 end_tick,
             } => {
-                self.finish_active_gesture();
                 if !self.studio.is_open() || !start_tick.is_finite() || !end_tick.is_finite() {
                     return;
                 }
                 let lo = start_tick.min(*end_tick).max(0.0).round() as i64;
-                let hi = start_tick
-                    .max(*end_tick)
-                    .round()
-                    .max((lo + 120) as f64)
-                    .min(MAX_TIME as f64) as i64;
-                let applied = self
-                    .studio
-                    .commit(CoreCommand::SetLoopRange(Some(LoopRange {
-                        start: Tick(lo),
-                        end: Tick(hi),
-                    })));
-                self.record_applied_message(applied.message);
+                let hi = start_tick.max(*end_tick).min(MAX_TIME as f64).round() as i64;
+                if hi <= lo {
+                    return;
+                }
+                self.finish_active_gesture();
+                let range = LoopRange {
+                    start: Tick(lo),
+                    end: Tick(hi),
+                };
+                if self.studio.project().loop_range() != Some(range) {
+                    let applied = self.studio.commit(CoreCommand::SetLoopRange(Some(range)));
+                    self.record_applied_message(applied.message);
+                    if !applied.changed {
+                        return;
+                    }
+                }
                 if !self.studio.editor().loop_enabled() {
                     let t = self
                         .studio
                         .perform(AppAction::ToggleLoop, default_view_ctx());
                     self.record_applied_message(t.message);
                 }
-                self.workbench.vm.loop_enabled = true;
+                self.workbench.vm.loop_enabled = self.studio.editor().loop_enabled();
                 self.workbench.vm.loop_start_tick = lo as f64;
                 self.workbench.vm.loop_end_tick = hi as f64;
             }

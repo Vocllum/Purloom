@@ -44,6 +44,7 @@ pub struct FooterLayout {
     pub toggle_layout_edit: Rect,
     pub hint_rect: Rect,
     pub pass_badge: Option<Rect>,
+    pub master_meter: Rect,
     pub engine_rect: Rect,
     pub cpu_badge: Rect,
     pub pdc_badge: Rect,
@@ -713,13 +714,20 @@ pub fn layout_footer(rect: Rect, _is_comp: bool) -> FooterLayout {
     } else {
         100.0
     };
+    let meter_width = if rect.width >= 1120.0 {
+        64.0
+    } else if rect.width >= 960.0 {
+        36.0
+    } else {
+        0.0
+    };
     let left_w = 172.0 + 10.0 + 5.0 * 22.0 + 18.0;
 
     let mut tree = LayoutTree::new();
     let left_n = tree.leaf(sty::basis(left_w)).expect("footer_left");
     let mid_n = tree.leaf(sty::grow()).expect("footer_mid");
     let right_n = tree
-        .leaf(sty::basis(engine_w + 16.0))
+        .leaf(sty::basis(engine_w + meter_width))
         .expect("footer_right");
     let root = tree
         .node(
@@ -753,7 +761,22 @@ pub fn layout_footer(rect: Rect, _is_comp: bool) -> FooterLayout {
     x += btn_w + 2.0;
     let toggle_layout_edit = Rect::new(x, y, btn_w, h);
 
-    let engine_rect = Rect::new(right_r.right() - engine_w, rect.y, engine_w, rect.height);
+    let engine_rect = Rect::new(
+        right_r.right() - engine_w - meter_width,
+        rect.y,
+        engine_w,
+        rect.height,
+    );
+    let master_meter = if meter_width > 0.0 {
+        Rect::new(
+            engine_rect.right() + 8.0,
+            rect.center().y - 5.0,
+            meter_width - 8.0,
+            10.0,
+        )
+    } else {
+        Rect::ZERO
+    };
     let (cpu_badge, pdc_badge, rate_badge) = if rect.width >= 960.0 {
         let cpu_w = 60.0;
         let pdc_w = 88.0;
@@ -794,6 +817,7 @@ pub fn layout_footer(rect: Rect, _is_comp: bool) -> FooterLayout {
         hint_rect,
         pass_badge: None,
         engine_rect,
+        master_meter,
         cpu_badge,
         pdc_badge,
         rate_badge,
@@ -919,7 +943,7 @@ pub fn default_hint_for_vm(vm: &StudioViewModel) -> HintSegments {
     match vm.view_mode {
         ViewMode::Arrange => {
             if let Some(d) = vm.selected_device() {
-                let tr_name = vm.selected_track().map_or("Track", |t| t.name.as_str());
+                let tr_name = vm.selected_track().map_or("轨道", |t| t.name.as_str());
                 if let Some(container) = &d.container {
                     return HintSegments {
                         target_path: format!("{tr_name} / {}", d.name),
@@ -936,14 +960,14 @@ pub fn default_hint_for_vm(vm: &StudioViewModel) -> HintSegments {
                 if let Some(p) = d.params.first() {
                     let mod_str = p
                         .mod_range
-                        .map(|m| format!(" · Mod {:+.0}%", m * 100.0))
+                        .map(|m| format!(" · 调制 {:+.0}%", m * 100.0))
                         .unwrap_or_default();
                     return HintSegments {
                         target_path: format!("{tr_name} / {}", d.name),
                         control_name: p.label.clone(),
                         value_mod: format!("{}{mod_str}", p.readout),
                         is_modulated: p.mod_range.is_some(),
-                        modifiers: "Shift Fine · Alt Mod · DblClick Type · Space Play".to_owned(),
+                        modifiers: "Shift 精调 · Alt 调制 · 双击输入 · Space 播放".to_owned(),
                     };
                 }
                 return HintSegments {
@@ -951,16 +975,16 @@ pub fn default_hint_for_vm(vm: &StudioViewModel) -> HintSegments {
                     control_name: d.name.clone(),
                     value_mod: d.subtitle.clone(),
                     is_modulated: false,
-                    modifiers: "Shift+Click Peek · Space Play · 1–4 View".to_owned(),
+                    modifiers: "Shift+单击预览 · Space 播放 · 1–4 切换视图".to_owned(),
                 };
             }
             if let Some(t) = vm.selected_track() {
                 return HintSegments {
-                    target_path: "Arranger".to_owned(),
+                    target_path: "编排".to_owned(),
                     control_name: t.name.clone(),
                     value_mod: format!("{:.1} dB", t.gain_db),
                     is_modulated: false,
-                    modifiers: "Space Play · Ctrl+Scroll Zoom · Alt+Drag Dup".to_owned(),
+                    modifiers: "Space 播放 · Ctrl+滚轮缩放 · Alt+拖拽复制".to_owned(),
                 };
             }
             HintSegments {
@@ -968,31 +992,29 @@ pub fn default_hint_for_vm(vm: &StudioViewModel) -> HintSegments {
                 control_name: "就绪".to_owned(),
                 value_mod: format!("{:.2} BPM", vm.bpm),
                 is_modulated: false,
-                modifiers: "Space Play · 1–4 View · T Theme".to_owned(),
+                modifiers: "Space 播放 · 1–4 切换视图 · T 切换主题".to_owned(),
             }
         }
         ViewMode::Mix => {
             if let Some(t) = vm.selected_track() {
                 return HintSegments {
-                    target_path: format!("Mixer / {}", t.name),
-                    control_name: "Fader".to_owned(),
-                    value_mod: format!("{:.1} dB · Pk {:.1}", t.gain_db, t.peak_db),
+                    target_path: format!("混音台 / {}", t.name),
+                    control_name: "推子".to_owned(),
+                    value_mod: format!("{:.1} dB · 峰值 {:.1}", t.gain_db, t.peak_db),
                     is_modulated: false,
-                    modifiers: "Shift Fine · DblClick Reset · RClick Menu".to_owned(),
+                    modifiers: "Shift 精调 · 双击重置 · 右键菜单".to_owned(),
                 };
             }
             HintSegments {
-                target_path: "Mixer".to_owned(),
-                control_name: "Console".to_owned(),
+                target_path: "混音台".to_owned(),
+                control_name: "控制台".to_owned(),
                 value_mod: format!("M {:.1} LUFS", vm.master_lufs),
                 is_modulated: false,
-                modifiers: "Shift Fine · Click Meter Clear Clip".to_owned(),
+                modifiers: "Shift 精调 · 单击电平表清除过载".to_owned(),
             }
         }
         ViewMode::Edit => {
-            let clip_name = vm
-                .selected_clip()
-                .map_or("Piano Roll", |c| c.title.as_str());
+            let clip_name = vm.selected_clip().map_or("钢琴卷帘", |c| c.title.as_str());
             let sel_cnt = vm.midi_notes.iter().filter(|n| n.selected).count();
             let lane_lbl = match vm.expr_lane {
                 ExprLaneKind::Velocity => "力度",
@@ -1009,30 +1031,30 @@ pub fn default_hint_for_vm(vm: &StudioViewModel) -> HintSegments {
                 format!("{} 音符 · {lane_lbl}", vm.midi_notes.len())
             };
             HintSegments {
-                target_path: "Piano Roll".to_owned(),
+                target_path: "钢琴卷帘".to_owned(),
                 control_name: clip_name.to_owned(),
                 value_mod: val,
                 is_modulated: false,
-                modifiers: "DblClick Add Note · Shift+Click Multi · Del Remove".to_owned(),
+                modifiers: "双击添加音符 · Shift+单击多选 · Del 删除".to_owned(),
             }
         }
         ViewMode::Comp => {
-            let tr_name = vm.selected_track().map_or("Comp", |t| t.name.as_str());
+            let tr_name = vm.selected_track().map_or("合成", |t| t.name.as_str());
             let used = vm
                 .comp_takes
                 .iter()
                 .filter(|t| !t.active_ranges.is_empty())
                 .count();
             HintSegments {
-                target_path: format!("Comp / {tr_name}"),
-                control_name: "Take Lanes".to_owned(),
+                target_path: format!("合成 / {tr_name}"),
+                control_name: "录音分轨".to_owned(),
                 value_mod: format!(
-                    "{used} / {} 遍 · XFade {:.0} ms",
+                    "{used} / {} 遍 · 交叉淡化 {:.0} ms",
                     vm.comp_takes.len(),
                     vm.comp_crossfade_ms
                 ),
                 is_modulated: false,
-                modifiers: "Drag Swipe · Click Solo · Space Audition".to_owned(),
+                modifiers: "拖拽选择 · 单击独奏 · Space 试听".to_owned(),
             }
         }
     }
@@ -1458,6 +1480,49 @@ fn paint_engine_badges(
     }
 }
 
+fn paint_master_meter(ctx: &mut PaintCtx<'_>, rect: Rect, vm: &StudioViewModel) {
+    if rect.is_empty() {
+        return;
+    }
+    let pal = ctx.palette;
+    let channels = [
+        (vm.master_peak_hold_l, vm.master_clip_l),
+        (vm.master_peak_hold_r, vm.master_clip_r),
+    ];
+    for (row, (peak, clipped)) in channels.into_iter().enumerate() {
+        let y = rect.y + row as f32 * 6.0;
+        let track = Rect::new(rect.x, y, rect.width - 5.0, 4.0);
+        ctx.cmds.push(Command::Rect {
+            rect: track,
+            radius: 1.0,
+            color: pal.line,
+        });
+        let width = track.width * peak.clamp(0.0, 1.0);
+        if width >= 0.5 {
+            ctx.cmds.push(Command::Rect {
+                rect: Rect::new(track.x, y, width, track.height),
+                radius: 1.0,
+                color: if clipped {
+                    pal.record
+                } else if peak > 0.92 {
+                    pal.playhead
+                } else {
+                    pal.run
+                },
+            });
+        }
+        ctx.cmds.push(Command::Rect {
+            rect: Rect::new(rect.right() - 3.0, y, 3.0, track.height),
+            radius: 0.75,
+            color: if clipped {
+                pal.record
+            } else {
+                pal.line_strong.with_alpha(0.5)
+            },
+        });
+    }
+}
+
 pub fn paint_footer(
     ctx: &mut PaintCtx<'_>,
     rect: Rect,
@@ -1567,6 +1632,7 @@ pub fn paint_footer(
 
     // Right: real-time Audio Engine status badges (CPU %, PDC ms/smp, SampleRate / Buffer)
     paint_engine_badges(ctx, rect, layout, vm, input);
+    paint_master_meter(ctx, layout.master_meter, vm);
 }
 
 #[cfg(test)]

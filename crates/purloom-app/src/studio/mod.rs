@@ -124,8 +124,8 @@ pub use recording::{
     RecordingInputChoice, RecordingInputChoices, RecordingPhase, RecordingStatus,
 };
 pub use recovery::{
-    recovery_dir_for, resolve_project_dir, RecoveredProject, RecoveryError, RecoveryProbe,
-    RecoverySnapshotInfo, RecoveryState, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE,
+    project_dir_of_journal, recovery_dir_for, resolve_project_dir, RecoveredProject, RecoveryError,
+    RecoveryProbe, RecoverySnapshotInfo, RecoveryState, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE,
 };
 pub use routing::{
     SendSpec, SendTap, TrackGroupSummary, TrackInputSource, TrackIoRoute, TrackKind,

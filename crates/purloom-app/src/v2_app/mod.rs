@@ -20,7 +20,7 @@ use purloom_features::{
 use purloom_ui_core::InputEvent;
 
 use crate::lifecycle::{Choice, QueuedV2Dialogs, V2FileDialogs};
-use crate::studio::{AutoRecordSession, Polled, Services, Studio};
+use crate::studio::{AutoRecordSession, Polled, RecoverySnapshotInfo, Services, Studio};
 use crate::v2_sync::V2SyncState;
 use crate::ViewContext;
 
@@ -198,6 +198,7 @@ pub struct V2Controller {
     pub(crate) notices: Vec<String>,
     pub(crate) unsaved_choice: Option<Choice>,
     pub(crate) pending_project: Option<crate::studio::Request>,
+    pub(crate) offered_recovery: Option<RecoverySnapshotInfo>,
     pub(crate) startup_probe: bool,
 }
 

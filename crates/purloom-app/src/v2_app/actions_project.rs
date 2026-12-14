@@ -40,7 +40,7 @@ impl V2Controller {
         if !self.flush_auto_record_session() {
             return false;
         }
-        if self.studio.audio().is_some_and(|s| s.playing) {
+        if self.studio.play_requested() {
             self.auto_record
                 .start_transport(self.studio.playhead_tick());
         }
@@ -534,7 +534,7 @@ impl V2Controller {
         let selected_track_name = project
             .track(selected_tid)
             .map(|t| t.name.as_str())
-            .unwrap_or("None");
+            .unwrap_or("未选轨道");
         let devices = self.studio.track_devices_rich(selected_tid);
         let frozen = self.studio.is_track_frozen(selected_tid);
         let chords = self
@@ -548,22 +548,33 @@ impl V2Controller {
                     .detect_clip_key_signature(ClipId(self.workbench.vm.selected_clip_id))
             })
             .map(format_key_signature_spec)
-            .unwrap_or_else(|| "Unset".to_owned());
+            .unwrap_or_else(|| "未设置".to_owned());
         let pdc_ms = self.sync.total_pdc_latency_ms();
         let lower = trimmed.to_lowercase();
 
         let response = if lower.contains("chord")
             || lower.contains("harmony")
             || lower.contains("和弦")
-            || lower.contains("调")
+            || lower.contains("调性")
+            || lower.contains("调号")
+            || lower == "调"
+            || lower == "key"
         {
-            if chords.is_empty() {
-                format!(
-                    "Key: {key_sig} · No chord progression detected in selected clip on '{selected_track_name}'."
-                )
+            let clip = self
+                .workbench
+                .vm
+                .selected_clip()
+                .map_or("未选片段", |c| c.title.as_str());
+            if project
+                .note_clip(ClipId(self.workbench.vm.selected_clip_id))
+                .is_none()
+            {
+                format!("调性 {key_sig} · 请先选择一个 MIDI 片段，再分析和弦。")
+            } else if chords.is_empty() {
+                format!("{clip} · 调性 {key_sig} · 未识别到和弦。")
             } else {
                 let seq: Vec<&str> = chords.iter().map(|c| c.label.as_str()).take(8).collect();
-                format!("Key: {key_sig} · Detected chords: {}", seq.join(" → "))
+                format!("{clip} · 调性 {key_sig} · 和弦 {}", seq.join(" → "))
             }
         } else if lower.contains("mix")
             || lower.contains("loud")
@@ -572,43 +583,63 @@ impl V2Controller {
             || lower.contains("混音")
             || lower.contains("响度")
         {
-            let clip_warn = if meter.clip_l || meter.clip_r {
-                "CLIPPING — lower master or hot bus"
+            if meter == Default::default() {
+                "主总线尚无可用信号，无法判断响度或削波。".to_owned()
             } else {
-                "headroom OK"
-            };
-            format!(
-                "Master: {:.1} LUFS (short {:.1}, peak {:.1} dBTP, {clip_warn}) · PDC {:.1} ms across {track_count} tracks.",
-                meter.integrated_lufs, meter.short_term_lufs, meter.true_peak_dbtp, pdc_ms
-            )
+                let clip_warn = if meter.clip_l || meter.clip_r {
+                    "检测到削波，请降低总线增益"
+                } else {
+                    "未检测到削波"
+                };
+                format!(
+                    "主总线综合响度 {:.1} LUFS，短时 {:.1} LUFS，真峰值 {:.1} dBTP。{clip_warn}。",
+                    meter.integrated_lufs, meter.short_term_lufs, meter.true_peak_dbtp
+                )
+            }
         } else if lower.contains("cpu")
             || lower.contains("freeze")
             || lower.contains("latency")
             || lower.contains("冻结")
             || lower.contains("延迟")
         {
-            let frozen_label = if frozen { "frozen" } else { "live" };
+            let frozen_label = if frozen { "已冻结" } else { "未冻结" };
             format!(
-                "Track '{selected_track_name}' ({frozen_label}, {} devices) · Total PDC {:.1} ms ({} samples) · CPU {:.1}%.",
+                "{selected_track_name} · {frozen_label} · {} 台设备。工程延迟补偿 {:.1} ms（{} 个采样）· CPU {:.1}%。",
                 devices.len(),
                 pdc_ms,
                 self.sync.total_pdc_latency_frames(),
                 self.workbench.vm.cpu_pct
             )
-        } else {
+        } else if [
+            "概览",
+            "概况",
+            "工程信息",
+            "项目概况",
+            "overview",
+            "summary",
+            "bpm",
+        ]
+        .iter()
+        .any(|key| lower.contains(key))
+        {
             let dev_names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).take(4).collect();
             let chain = if dev_names.is_empty() {
-                "empty chain".to_owned()
+                "无设备".to_owned()
             } else {
                 dev_names.join(" → ")
             };
             format!(
-                "Project: {:.1} BPM {}/{}, key {key_sig}, groove {}%, {track_count} tracks, {clip_count} clips. Selected '{selected_track_name}' ({chain}), PDC {:.1} ms.",
+                "工程概览 · {:.1} BPM · {}/{} · 调性 {key_sig} · 律动 {}% · {track_count} 条轨道 · {clip_count} 个片段。{selected_track_name}（{chain}）· 延迟补偿 {:.1} ms。",
                 self.workbench.vm.bpm,
                 self.workbench.vm.meter_num,
                 self.workbench.vm.meter_den,
                 self.studio.groove_pct(),
                 pdc_ms
+            )
+        } else {
+            format!(
+                "未识别这条指令。目前支持：{}。",
+                purloom_features::sidebar::QUICK_PROMPTS.join("、")
             )
         };
         self.workbench.vm.assistant_prompt = trimmed.to_owned();

@@ -1,7 +1,7 @@
 //! 48px single-row desk Top Bar built directly over the workspace desk:
 //! - Left: Menu, Purloom mark, project title + save status, undo/redo/save, export
-//! - Center: Transport, recessed 32px `I1Well` LCD readout, loop pill, metronome
-//! - Right: Automation arm/mode, groove, borderless `I1Well` master meter, theme menu, settings, window controls
+//! - Center: Transport, recessed 32px `I1Well` LCD readout, loop pill, metronome, automation and groove
+//! - Right: Theme, workspace actions, command search, settings and window controls
 
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
@@ -9,7 +9,7 @@ use purloom_ui_core::{
     TextAlign, WidgetId, Workspace, ZLayer,
 };
 use purloom_widgets::{
-    draw_pill_button, draw_sheet, draw_transport_button, draw_well, Icon, PaintCtx, PillVariant,
+    draw_pill_button, draw_sheet, draw_transport_button, Icon, PaintCtx, PillVariant,
     TransportKind, WidgetState,
 };
 
@@ -36,6 +36,7 @@ pub const ID_AUTO_MODE: WidgetId = WidgetId::named("topbar.auto_mode");
 pub const ID_GROOVE: WidgetId = WidgetId::named("topbar.groove");
 pub const ID_FREEZE_TRACK: WidgetId = WidgetId::named("topbar.freeze_track");
 pub const ID_TOPBAR_ACTIONS: WidgetId = WidgetId::named("topbar.actions");
+pub const ID_ASSISTANT: WidgetId = WidgetId::named("topbar.assistant");
 pub const ID_TOPBAR_COMMAND_BAR: WidgetId = WidgetId::named("topbar.command_bar");
 pub const ID_TOPBAR_PINNED_BASE: WidgetId = WidgetId::named("topbar.pinned");
 pub const ID_SETTINGS: WidgetId = WidgetId::named("topbar.settings");
@@ -45,7 +46,6 @@ pub const ID_WIN_MIN: WidgetId = WidgetId::named("topbar.win_min");
 pub const ID_WIN_MAX: WidgetId = WidgetId::named("topbar.win_max");
 pub const ID_WIN_CLOSE: WidgetId = WidgetId::named("topbar.win_close");
 
-/// Global automation write mode displayed in the Topbar pill (`Read` / `Touch` / `Latch` / `Write`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TopBarAutoMode {
     #[default]
@@ -58,10 +58,10 @@ pub enum TopBarAutoMode {
 impl TopBarAutoMode {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Read => "Read",
-            Self::Touch => "Touch",
-            Self::Latch => "Latch",
-            Self::Write => "Write",
+            Self::Read => "读取",
+            Self::Touch => "触碰",
+            Self::Latch => "锁定",
+            Self::Write => "写入",
         }
     }
 
@@ -157,8 +157,8 @@ pub struct TopBarLayout {
     pub auto_mode: Rect,
     pub groove: Rect,
     pub freeze_track: Rect,
-    pub master_meter: Rect,
     pub actions_btn: Rect,
+    pub assistant_btn: Rect,
     pub command_bar_btn: Rect,
     pub settings: Rect,
     pub preset_btn: Rect,
@@ -193,8 +193,23 @@ pub fn layout_topbar_with_pins(rect: Rect, requested_pins: usize) -> TopBarLayou
     rx = win_min.x - if compact_center { 6.0 } else { 9.0 };
     let settings = Rect::new(rx - 24.0, y_btn, 24.0, btn_h);
     rx = settings.x - 4.0;
-    let command_bar_btn = if w >= 1340.0 {
-        let r = Rect::new(rx - 54.0, y_btn, 54.0, btn_h);
+    let command_bar_btn = if w >= 1040.0 {
+        let command_w = if w >= 1600.0 {
+            128.0
+        } else if w >= 1500.0 {
+            64.0
+        } else {
+            26.0
+        };
+        let r = Rect::new(rx - command_w, y_btn, command_w, btn_h);
+        rx = r.x - 4.0;
+        r
+    } else {
+        Rect::ZERO
+    };
+    let assistant_btn = if w >= 1280.0 {
+        let width = if w >= 1440.0 { 64.0 } else { 28.0 };
+        let r = Rect::new(rx - width, y_btn, width, btn_h);
         rx = r.x - 4.0;
         r
     } else {
@@ -218,42 +233,17 @@ pub fn layout_topbar_with_pins(rect: Rect, requested_pins: usize) -> TopBarLayou
     );
     rx = preset_btn.x - if compact_right { 5.0 } else { 8.0 };
 
-    let master_meter = if w >= 1180.0 {
-        let r = Rect::new(rx - 62.0, cy - 11.0, 62.0, 22.0);
-        rx = r.x - 6.0;
-        r
-    } else if w >= 1100.0 {
-        let r = Rect::new(rx - 44.0, cy - 11.0, 44.0, 22.0);
-        rx = r.x - 6.0;
-        r
+    let right_min = rx;
+    let show_groove = w >= 1380.0;
+    let show_auto_mode = w >= 760.0;
+    let show_automation = w >= 720.0;
+    let auto_gap = if compact_center { 6.0 } else { 10.0 };
+    let auto_width = if show_automation {
+        auto_gap + 24.0
     } else {
-        Rect::ZERO
-    };
-
-    let groove = if w >= 1380.0 {
-        let r = Rect::new(rx - 76.0, y_btn, 76.0, btn_h);
-        rx = r.x - 4.0;
-        r
-    } else {
-        Rect::ZERO
-    };
-
-    let auto_mode = if w >= 760.0 {
-        let r = Rect::new(rx - 52.0, y_btn, 52.0, btn_h);
-        rx = r.x - 4.0;
-        r
-    } else {
-        Rect::ZERO
-    };
-
-    let automation = if w >= 720.0 {
-        let r = Rect::new(rx - 24.0, y_btn, 24.0, btn_h);
-        rx = r.x;
-        r
-    } else {
-        Rect::ZERO
-    };
-    let right_min = rx.min(settings.x);
+        0.0
+    } + if show_auto_mode { 52.0 } else { 0.0 }
+        + if show_groove { 80.0 } else { 0.0 };
 
     let mut lx = rect.x + 8.0;
     let menu = Rect::new(lx, y_btn, 24.0, btn_h);
@@ -300,9 +290,9 @@ pub fn layout_topbar_with_pins(rect: Rect, requested_pins: usize) -> TopBarLayou
     } else {
         0.0
     };
-    let zone_b_w = transport_w + gap_c + lcd_w + loop_metro_w;
+    let zone_b_w = transport_w + gap_c + lcd_w + loop_metro_w + auto_width;
 
-    let show_save_text = w >= 1440.0;
+    let show_save_text = w >= 1560.0;
     let show_title = w >= 1040.0;
     let export_w = if compact_center { 24.0 } else { 58.0 };
     let show_history_tools = w >= 660.0;
@@ -315,15 +305,15 @@ pub fn layout_topbar_with_pins(rect: Rect, requested_pins: usize) -> TopBarLayou
         0.0
     };
     let save_area_w = if show_save_text {
-        58.0
+        76.0
     } else if show_title {
         16.0
     } else {
         10.0
     };
     let title_gap_after = if show_title { 6.0 } else { 2.0 };
-    let min_title_w = if w >= 1260.0 {
-        64.0
+    let min_title_w = if w >= 1280.0 {
+        136.0
     } else if show_title {
         48.0
     } else {
@@ -333,10 +323,26 @@ pub fn layout_topbar_with_pins(rect: Rect, requested_pins: usize) -> TopBarLayou
     let min_bx = lx + min_title_w + save_area_w + title_gap_after + left_tools_w + tools_outer;
     let max_bx = (right_min - zone_b_w - outer_gap).max(lx);
     let mut bx = (rect.center().x - zone_b_w * 0.5).clamp(min_bx.min(max_bx), max_bx);
+    let auto_x = bx + zone_b_w - auto_width + auto_gap;
+    let automation = if show_automation {
+        Rect::new(auto_x, y_btn, 24.0, btn_h)
+    } else {
+        Rect::ZERO
+    };
+    let auto_mode = if show_auto_mode {
+        Rect::new(automation.right(), y_btn, 52.0, btn_h)
+    } else {
+        Rect::ZERO
+    };
+    let groove = if show_groove {
+        Rect::new(auto_mode.right() + 4.0, y_btn, 76.0, btn_h)
+    } else {
+        Rect::ZERO
+    };
 
     let title_avail = (bx - tools_outer - lx).max(0.0);
     let title_w = if show_title {
-        (title_avail - left_tools_w - save_area_w - title_gap_after).clamp(min_title_w, 168.0)
+        (title_avail - left_tools_w - save_area_w - title_gap_after).clamp(min_title_w, 188.0)
     } else {
         0.0
     };
@@ -348,7 +354,7 @@ pub fn layout_topbar_with_pins(rect: Rect, requested_pins: usize) -> TopBarLayou
     let title_right = if title_w > 0.0 { title.right() } else { lx };
     let save_dot = Point::new(title_right + if show_title { 8.0 } else { 3.0 }, cy);
     let save_text = if show_save_text && title_w > 0.0 {
-        Rect::new(title_right + 14.0, rect.y, 42.0, rect.height)
+        Rect::new(title_right + 14.0, rect.y, save_area_w - 16.0, rect.height)
     } else {
         Rect::ZERO
     };
@@ -465,8 +471,8 @@ pub fn layout_topbar_with_pins(rect: Rect, requested_pins: usize) -> TopBarLayou
         auto_mode,
         groove,
         freeze_track: Rect::ZERO,
-        master_meter,
         actions_btn,
+        assistant_btn,
         command_bar_btn,
         settings,
         preset_btn,
@@ -543,6 +549,7 @@ pub fn register_topbar_hits(layout: &TopBarLayout, hits: &mut HitStack) {
         );
     }
     add_btn(hits, ID_TOPBAR_ACTIONS, layout.actions_btn);
+    add_btn(hits, ID_ASSISTANT, layout.assistant_btn);
     add_btn(hits, ID_TOPBAR_COMMAND_BAR, layout.command_bar_btn);
     add_btn(hits, ID_SETTINGS, layout.settings);
     if !layout.preset_btn.is_empty() {
@@ -669,13 +676,14 @@ pub fn paint_topbar_with_auto_mode(
         );
     }
 
+    let mut save_dot = layout.save_dot;
     if !layout.title.is_empty() {
         let title_style = if vm.project_title.is_ascii() {
             &type_scale::TITLE_15
         } else {
             &type_scale::LABEL_13
         };
-        ctx.text.draw_label(
+        let title = ctx.text.draw_label(
             &vm.project_title,
             title_style,
             layout.title,
@@ -683,17 +691,20 @@ pub fn paint_topbar_with_auto_mode(
             pal.ink,
             ctx.cmds,
         );
+        save_dot.x = save_dot.x.min(layout.title.x + title.width + 8.0);
     }
     ctx.cmds.push(Command::Circle {
-        center: layout.save_dot,
+        center: save_dot,
         radius: 2.5,
         color: if vm.is_dirty { pal.playhead } else { pal.run },
     });
-    if !layout.save_text.is_empty() {
+    let status_x = save_dot.x + 6.0;
+    let status_width = layout.undo.x - status_x - 4.0;
+    if !layout.title.is_empty() && status_width >= 52.0 {
         ctx.text.draw_label(
             &vm.save_status,
             &type_scale::SMALL_10_5,
-            layout.save_text,
+            Rect::new(status_x, layout.title.y, status_width, layout.title.height),
             TextAlign::Start,
             pal.muted,
             ctx.cmds,
@@ -795,7 +806,7 @@ pub fn paint_topbar_with_auto_mode(
         layout.capture_midi,
         None,
         Some(Icon::TrackMidi),
-        PillVariant::Neutral,
+        PillVariant::Ghost,
         WidgetState::from_input(ID_CAPTURE_MIDI, input),
     );
 
@@ -959,7 +970,6 @@ pub fn paint_topbar_with_auto_mode(
         WidgetState::from_input(ID_METRONOME, input).active(vm.metronome),
     );
 
-    // Right: Automation + Groove + Master Peak + Theme + Settings + Window Controls
     let auto_armed = vm.automation_arm || auto_mode != TopBarAutoMode::Read;
     draw_pill_button(
         ctx,
@@ -1001,8 +1011,6 @@ pub fn paint_topbar_with_auto_mode(
         WidgetState::from_input(ID_GROOVE, input).active(vm.groove_pct > 0),
     );
 
-    draw_compact_master_peak(ctx, layout.master_meter, vm);
-
     let theme_lbl = format!("{} ⌄", ws.active_theme_name());
     let theme_state = WidgetState::from_input(ID_LAYOUT_PRESET, input);
     let theme_hovered = theme_state.hovered || input.hovered() == Some(ID_THEME_MENU_BTN);
@@ -1012,7 +1020,7 @@ pub fn paint_topbar_with_auto_mode(
         layout.preset_btn,
         Some(&theme_lbl),
         None,
-        PillVariant::Neutral,
+        PillVariant::Ghost,
         theme_state.hovered(theme_hovered).pressed(theme_pressed),
     );
     draw_pill_button(
@@ -1025,9 +1033,30 @@ pub fn paint_topbar_with_auto_mode(
     );
     draw_pill_button(
         ctx,
+        layout.assistant_btn,
+        Some(if layout.assistant_btn.width >= 60. {
+            "AI 助手"
+        } else {
+            "AI"
+        }),
+        None,
+        PillVariant::Ghost,
+        WidgetState::from_input(ID_ASSISTANT, input)
+            .active(ws.right_open && ws.right_tab == purloom_ui_core::RightTab::Assistant),
+    );
+    draw_pill_button(
+        ctx,
         layout.command_bar_btn,
-        Some("⌘K"),
-        Some(Icon::Search),
+        if layout.command_bar_btn.width >= 120. {
+            Some(if cfg!(target_os = "macos") {
+                "命令   ⌘K"
+            } else {
+                "命令   Ctrl+K"
+            })
+        } else {
+            (layout.command_bar_btn.width >= 60.).then_some("命令")
+        },
+        Some(Icon::Expand),
         PillVariant::Ghost,
         WidgetState::from_input(ID_TOPBAR_COMMAND_BAR, input),
     );
@@ -1116,68 +1145,70 @@ fn pinned_action_icon_and_active(
     }
 }
 
-fn draw_compact_master_peak(ctx: &mut PaintCtx<'_>, rect: Rect, vm: &StudioViewModel) {
-    if rect.is_empty() {
-        return;
-    }
-    let pal = ctx.palette;
-    draw_well(rect, radius::CHIP, Some(pal.well), pal, ctx.cmds);
-    let bar_x = rect.x + 4.0;
-    let bar_w = (rect.width - 14.0).max(8.0);
-    let clip_r = Rect::new(rect.right() - 7.0, rect.y + 3.0, 4.0, rect.height - 6.0);
-    let clipped = vm.master_clip_l || vm.master_clip_r;
-    ctx.cmds.push(Command::Rect {
-        rect: clip_r,
-        radius: 1.0,
-        color: if clipped {
-            pal.record
-        } else {
-            pal.line_strong.with_alpha(0.45)
-        },
-    });
-    let (fallback_l, fallback_r) = vm.master_peaks.last().copied().unwrap_or((0.0, 0.0));
-    let peak_l = if vm.master_peak_hold_l > 0.0 {
-        vm.master_peak_hold_l
-    } else {
-        fallback_l
-    };
-    let peak_r = if vm.master_peak_hold_r > 0.0 {
-        vm.master_peak_hold_r
-    } else {
-        fallback_r
-    };
-    for (idx, peak) in [peak_l, peak_r].iter().enumerate() {
-        let level = peak.clamp(0.0, 1.0);
-        let y = rect.y + 4.5 + idx as f32 * 7.5;
-        let track_r = Rect::new(bar_x, y, bar_w, 5.0);
-        ctx.cmds.push(Command::Rect {
-            rect: track_r,
-            radius: 1.0,
-            color: pal.line.with_alpha(0.35),
-        });
-        let fill_w = (bar_w * level).min(bar_w);
-        if fill_w > 0.5 {
-            let col = if level > 0.92 {
-                pal.record
-            } else if level > 0.72 {
-                pal.playhead
-            } else {
-                pal.run
-            };
-            ctx.cmds.push(Command::Rect {
-                rect: Rect::new(bar_x, y, fill_w, 5.0),
-                radius: 1.0,
-                color: col,
-            });
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use purloom_ui_core::{TextEngine, ThemeCraft, ThemeId};
 
     use super::*;
+
+    #[test]
+    fn master_levels_change_the_footer_not_the_transport() {
+        use crate::footer::{layout_footer, paint_footer, FOOTER_H};
+        let ws = Workspace::default();
+        let input = InputState::new();
+        let mut te = TextEngine::bundled_only();
+        let craft = ThemeCraft::for_theme(ThemeId::Day);
+        for width in [960., 1280., 1920.] {
+            let mut vm = crate::snapshot::test_fixture_vm();
+            let top = Rect::new(0., 0., width, TOPBAR_H);
+            let bottom = Rect::new(0., 660., width, FOOTER_H);
+            let mut render = |vm: &StudioViewModel| {
+                let mut cmds = Vec::new();
+                let mut ctx = PaintCtx::new(ThemeId::Day, &craft, &mut te, &mut cmds);
+                paint_topbar(&mut ctx, top, &layout_topbar(top), vm, &ws, &input);
+                let split = ctx.cmds.len();
+                paint_footer(
+                    &mut ctx,
+                    bottom,
+                    &layout_footer(bottom, false),
+                    vm,
+                    &ws,
+                    &input,
+                );
+                let footer = cmds.split_off(split);
+                (cmds, footer)
+            };
+            vm.master_peak_hold_l = 0.;
+            vm.master_peak_hold_r = 0.;
+            vm.master_clip_l = false;
+            let (idle_top, idle_footer) = render(&vm);
+            vm.master_peak_hold_l = 0.95;
+            vm.master_peak_hold_r = 0.35;
+            vm.master_clip_l = true;
+            let (active_top, active_footer) = render(&vm);
+            assert!(idle_top == active_top, "top bar reacts to peaks at {width}");
+            assert!(
+                idle_footer != active_footer,
+                "missing output meter in footer at {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_and_automation_form_one_group_on_desktop() {
+        for width in [1280., 1440., 1920., 2560.] {
+            let l = layout_topbar(Rect::new(0., 0., width, TOPBAR_H));
+            let gap = l.automation.x - l.metronome.right();
+            assert!(
+                (0.0..=18.0).contains(&gap),
+                "detached automation: {gap} at {width}"
+            );
+            assert!(
+                l.command_bar_btn.width >= 24.,
+                "command search missing at {width}"
+            );
+        }
+    }
 
     #[test]
     fn topbar_1440_and_1280_layout_has_no_clipping_or_overlap() {
@@ -1217,9 +1248,9 @@ mod tests {
                 l.automation,
                 l.auto_mode,
                 l.groove,
-                l.master_meter,
                 l.preset_btn,
                 l.actions_btn,
+                l.assistant_btn,
                 l.command_bar_btn,
                 l.settings,
                 l.win_min,
@@ -1310,8 +1341,14 @@ mod tests {
                     );
                     assert!(!title_shaped.truncated, "title truncated at {width}");
                 }
-                for mode_lbl in ["Read", "Touch", "Latch", "Write"] {
-                    let shaped = te.shape_line(
+                for mode in [
+                    TopBarAutoMode::Read,
+                    TopBarAutoMode::Touch,
+                    TopBarAutoMode::Latch,
+                    TopBarAutoMode::Write,
+                ] {
+                    let mode_lbl = mode.label();
+                    let shaped = te_sys.shape_line(
                         mode_lbl,
                         &type_scale::LABEL_12,
                         Some(l.auto_mode.width - 12.0),

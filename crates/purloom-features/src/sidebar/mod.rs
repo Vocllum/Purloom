@@ -1,7 +1,6 @@
-//! Right 260–292px Sidebar Sheet: top search input (`搜索设备、预设、采样`), `浏览器 | 项目`
-//! tabs (per D28/D21), grouped & scrollable Browser with drag-ready rows
-//! and audition indicators, and real Project overview/export tab.
+//! Right sidebar for local analysis, browsing and project actions.
 
+mod assistant;
 mod browser;
 mod project;
 
@@ -11,14 +10,24 @@ use purloom_ui_core::{
     ZLayer,
 };
 use purloom_widgets::{
-    draw_layout_edit_outline, draw_search_field, draw_segmented_control, draw_sheet, PaintCtx,
-    SegmentItem, WidgetState,
+    draw_layout_edit_outline, draw_pill_button, draw_search_field, draw_sheet, draw_well, PaintCtx,
+    PillVariant, WidgetState,
 };
 
 use crate::snapshot::{BrowserCategory, BrowserItemVm, StudioViewModel};
 
 pub const ID_SEARCH: WidgetId = WidgetId::named("sidebar.search");
 pub const ID_SEARCH_CLEAR: WidgetId = WidgetId::named("sidebar.search.clear");
+pub use assistant::{
+    ID_ASSISTANT_CLEAR, ID_ASSISTANT_EXPAND, ID_ASSISTANT_INPUT, ID_ASSISTANT_QUICK,
+    ID_ASSISTANT_SEND, QUICK_PROMPTS,
+};
+pub const ID_TAB_ASSISTANT: WidgetId = WidgetId::named("sidebar.tab.assistant");
+pub(crate) const TABS: [(WidgetId, RightTab, &str); 3] = [
+    (ID_TAB_ASSISTANT, RightTab::Assistant, "AI 助手"),
+    (ID_TAB_BROWSER, RightTab::Browser, "浏览器"),
+    (ID_TAB_PROJECT, RightTab::Project, "项目"),
+];
 pub const ID_TAB_BROWSER: WidgetId = WidgetId::named("sidebar.tab.browser");
 pub const ID_TAB_PROJECT: WidgetId = WidgetId::named("sidebar.tab.project");
 pub const ID_CAT_BASE: WidgetId = WidgetId::named("sidebar.cat");
@@ -47,7 +56,9 @@ const SECTION_GAP: f32 = 8.0;
 pub struct SidebarHits {
     pub search_rect: Rect,
     pub search_clear: Option<Rect>,
-    pub tab_rects: [Rect; 2],
+    pub tab_rects: [Rect; 3],
+    tab_bar: Rect,
+    assistant: assistant::Layout,
     pub cat_rects: [Rect; 5],
     pub subcat_rects: Option<[Rect; 3]>,
     pub list_viewport: Rect,
@@ -70,43 +81,57 @@ pub struct SidebarHits {
 /// Returns the canonical Browser group tag (`Instruments`, `Effects`, `Presets`, `Samples`,
 /// `Clips`, `Files`) for `item` under `active_cat`.
 pub fn browser_group_tag(item: &BrowserItemVm, active_cat: BrowserCategory) -> &'static str {
-    match item.category {
-        BrowserCategory::Instruments => "Instruments",
-        BrowserCategory::Effects => "Effects",
-        BrowserCategory::Presets => "Presets",
-        BrowserCategory::Samples => "Samples",
-        BrowserCategory::Clips => "Clips",
-        BrowserCategory::Files => "Files",
-        BrowserCategory::Devices => match active_cat {
-            BrowserCategory::Presets => "Presets",
-            BrowserCategory::Samples => "Samples",
-            BrowserCategory::Clips => "Clips",
-            BrowserCategory::Files => "Files",
-            BrowserCategory::Instruments => "Instruments",
-            BrowserCategory::Effects => "Effects",
-            BrowserCategory::Devices => {
-                if item.icon_kind == 0 {
-                    "Instruments"
-                } else {
-                    "Effects"
-                }
-            }
-        },
+    browser_group(item, active_cat).0
+}
+
+fn browser_group(
+    item: &BrowserItemVm,
+    active_cat: BrowserCategory,
+) -> (&'static str, &'static str) {
+    let category = if item.category == BrowserCategory::Devices {
+        active_cat
+    } else {
+        item.category
+    };
+    match category {
+        BrowserCategory::Devices if item.icon_kind == 0 => ("Instruments", "乐器"),
+        BrowserCategory::Instruments => ("Instruments", "乐器"),
+        BrowserCategory::Devices | BrowserCategory::Effects => ("Effects", "效果"),
+        BrowserCategory::Presets => ("Presets", "预设"),
+        BrowserCategory::Samples => ("Samples", "采样"),
+        BrowserCategory::Clips => ("Clips", "片段"),
+        BrowserCategory::Files => ("Files", "文件"),
     }
 }
 
-/// Formats a grouped Browser section header label combining canonical group tags
-/// (`Instruments`/`Effects`/`Presets`/`Samples`/`Files`) with any sub-section caption.
 pub fn browser_section_header(item: &BrowserItemVm, active_cat: BrowserCategory) -> String {
-    let group = browser_group_tag(item, active_cat);
+    let (tag, group) = browser_group(item, active_cat);
     let raw = item.section.trim();
-    if raw.is_empty() || raw.eq_ignore_ascii_case(group) {
+    if raw.is_empty() || raw.eq_ignore_ascii_case(tag) {
         group.to_owned()
-    } else if raw.starts_with(group) {
+    } else if raw.contains(group) {
         raw.to_owned()
+    } else if let Some(rest) = raw.strip_prefix(tag) {
+        format!("{group}{rest}")
     } else {
         format!("{group} · {raw}")
     }
+}
+
+pub fn browser_item_matches(
+    item: &BrowserItemVm,
+    category: BrowserCategory,
+    query_lower: &str,
+) -> bool {
+    query_lower.is_empty()
+        || item.name.to_lowercase().contains(query_lower)
+        || item.subtitle.to_lowercase().contains(query_lower)
+        || browser_section_header(item, category)
+            .to_lowercase()
+            .contains(query_lower)
+        || browser_group_tag(item, category)
+            .to_ascii_lowercase()
+            .contains(query_lower)
 }
 
 /// True when `item` supports direct CueBus / sample / preset audition from the Browser row.
@@ -134,17 +159,7 @@ pub(crate) fn filtered_browser_items(vm: &StudioViewModel) -> Vec<&BrowserItemVm
     let mut matched: Vec<&BrowserItemVm> = vm
         .browser_items
         .iter()
-        .filter(|item| {
-            if q.is_empty() {
-                true
-            } else {
-                let sec = browser_section_header(item, vm.browser_category).to_lowercase();
-                item.name.to_lowercase().contains(&q)
-                    || item.subtitle.to_lowercase().contains(&q)
-                    || item.section.to_lowercase().contains(&q)
-                    || sec.contains(&q)
-            }
-        })
+        .filter(|item| browser_item_matches(item, vm.browser_category, &q))
         .collect();
 
     if matches!(
@@ -196,22 +211,8 @@ pub fn clamp_browser_scroll(layout: &SidebarHits, scroll_y: f32) -> f32 {
 pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
     let pad = 10.0;
     let inner_w = (rect.width - pad * 2.0).max(0.0);
-    let inline_tabs = inner_w >= 196.0;
-    let (search_rect, tab_r) = if inline_tabs {
-        let tab_w = 78.0;
-        let sr = Rect::new(
-            rect.x + pad,
-            rect.y + 10.0,
-            (inner_w - tab_w - 6.0).max(60.0),
-            26.0,
-        );
-        let tr = Rect::new(sr.right() + 6.0, rect.y + 11.0, tab_w, 24.0);
-        (sr, tr)
-    } else {
-        let sr = Rect::new(rect.x + pad, rect.y + 10.0, inner_w, 28.0);
-        let tr = Rect::new(rect.x + pad, sr.bottom() + 8.0, inner_w, 24.0);
-        (sr, tr)
-    };
+    let tab_r = Rect::new(rect.x + pad, rect.y + 10.0, inner_w, 28.0);
+    let search_rect = Rect::new(tab_r.x, tab_r.bottom() + 8.0, inner_w, 26.0);
     let search_clear = (!vm.browser_query.is_empty()).then(|| {
         Rect::new(
             search_rect.right() - 8.0 - 14.0,
@@ -221,13 +222,10 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
         )
     });
 
-    let tw = (tab_r.width - 4.0) * 0.5;
-    let tab_rects = [
-        Rect::new(tab_r.x + 2.0, tab_r.y + 2.0, tw, 20.0),
-        Rect::new(tab_r.x + 2.0 + tw, tab_r.y + 2.0, tw, 20.0),
-    ];
-
-    let cat_y = search_rect.bottom().max(tab_r.bottom()) + 8.0;
+    let tw = (tab_r.width - 4.0).max(0.0) / 3.0;
+    let tab_rects =
+        std::array::from_fn(|i| Rect::new(tab_r.x + 2.0 + tw * i as f32, tab_r.y + 2.0, tw, 24.0));
+    let cat_y = search_rect.bottom() + 8.0;
     let cw = inner_w / 5.0;
     let cat_rects = [
         Rect::new(rect.x + pad, cat_y, cw, 22.0),
@@ -321,7 +319,7 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
         }
     }
 
-    let content_y = search_rect.bottom().max(tab_r.bottom()) + 8.0;
+    let content_y = tab_r.bottom() + 8.0;
     let meta_h = 74.0;
     let project_save = Rect::new(rect.right() - pad - 60.0, content_y + 8.0, 52.0, 22.0);
     let export_h = 76.0;
@@ -379,6 +377,16 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
         search_rect,
         search_clear,
         tab_rects,
+        tab_bar: tab_r,
+        assistant: assistant::Layout::new(
+            Rect::new(
+                tab_r.x,
+                content_y,
+                inner_w,
+                (rect.bottom() - pad - content_y).max(0.0),
+            ),
+            vm,
+        ),
         cat_rects,
         subcat_rects,
         list_viewport,
@@ -400,23 +408,7 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
 }
 
 pub fn register_sidebar_hits(layout: &SidebarHits, ws: &Workspace, hits: &mut HitStack) {
-    hits.add(
-        HitRegion::new(ID_SEARCH, layout.search_rect, Sense::CLICK | Sense::FOCUS)
-            .layer(ZLayer::Base)
-            .cursor(CursorIcon::Text),
-    );
-    if let Some(cr) = layout.search_clear {
-        hits.add(
-            HitRegion::new(ID_SEARCH_CLEAR, cr, Sense::CLICK | Sense::HOVER)
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::Pointer)
-                .auto_slop(),
-        );
-    }
-    for (id, r) in [
-        (ID_TAB_BROWSER, layout.tab_rects[0]),
-        (ID_TAB_PROJECT, layout.tab_rects[1]),
-    ] {
+    for ((id, _, _), r) in TABS.into_iter().zip(layout.tab_rects) {
         hits.add(
             HitRegion::new(id, r, Sense::CLICK | Sense::HOVER | Sense::FOCUS)
                 .layer(ZLayer::Base)
@@ -425,7 +417,22 @@ pub fn register_sidebar_hits(layout: &SidebarHits, ws: &Workspace, hits: &mut Hi
     }
 
     match ws.right_tab {
+        RightTab::Assistant => layout.assistant.register(hits),
         RightTab::Browser => {
+            hits.add(
+                HitRegion::new(ID_SEARCH, layout.search_rect, Sense::CLICK | Sense::FOCUS)
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Text),
+            );
+            if let Some(cr) = layout.search_clear {
+                hits.add(
+                    HitRegion::new(ID_SEARCH_CLEAR, cr, Sense::CLICK | Sense::HOVER)
+                        .layer(ZLayer::Base)
+                        .cursor(CursorIcon::Pointer)
+                        .auto_slop(),
+                );
+            }
+
             for (i, &r) in layout.cat_rects.iter().enumerate() {
                 hits.add(
                     HitRegion::new(
@@ -568,55 +575,36 @@ pub fn paint_sidebar(
         radius: radius::SHEET,
     });
 
-    let _ = draw_search_field(
-        ctx,
-        layout.search_rect,
-        &vm.browser_query,
-        "搜索设备、预设、采样",
-        WidgetState::from_input(ID_SEARCH, input),
+    draw_well(
+        layout.tab_bar,
+        radius::CONTROL + 2.0,
+        Some(ctx.palette.well),
+        ctx.palette,
+        ctx.cmds,
     );
-
-    let tab_bar = Rect::new(
-        layout.tab_rects[0].x - 2.0,
-        layout.tab_rects[0].y - 2.0,
-        layout.tab_rects[0].width + layout.tab_rects[1].width + 4.0,
-        24.0,
-    );
-    let active_idx = match ws.right_tab {
-        RightTab::Browser => 0,
-        RightTab::Project => 1,
-    };
-    let hovered = [ID_TAB_BROWSER, ID_TAB_PROJECT]
-        .iter()
-        .position(|&id| input.hovered() == Some(id));
-    let pressed = [ID_TAB_BROWSER, ID_TAB_PROJECT]
-        .iter()
-        .position(|&id| input.is_pressed(id));
-    let (lbl_a, lbl_b) = if tab_bar.width <= 90.0 {
-        ("库", "工程")
-    } else {
-        ("浏览器", "项目")
-    };
-    let _ = draw_segmented_control(
-        ctx,
-        tab_bar,
-        &[SegmentItem::text(lbl_a), SegmentItem::text(lbl_b)],
-        active_idx,
-        hovered,
-        pressed,
-        false,
-    );
-
+    for ((id, tab, label), r) in TABS.into_iter().zip(layout.tab_rects) {
+        let state = WidgetState {
+            active: ws.right_tab == tab,
+            ..WidgetState::from_input(id, input)
+        };
+        draw_pill_button(ctx, r, Some(label), None, PillVariant::Ghost, state);
+    }
     match ws.right_tab {
-        RightTab::Browser => browser::paint_browser(ctx, rect, layout, vm, input),
-        RightTab::Project => project::paint_project_tab(
-            ctx,
-            rect,
-            layout.search_rect.bottom().max(tab_bar.bottom()) + 8.0,
-            layout,
-            vm,
-            input,
-        ),
+        RightTab::Assistant => layout.assistant.paint(ctx, vm, input),
+        RightTab::Browser => {
+            let _ = draw_search_field(
+                ctx,
+                layout.search_rect,
+                &vm.browser_query,
+                "搜索设备、预设、采样",
+                WidgetState::from_input(ID_SEARCH, input),
+            );
+
+            browser::paint_browser(ctx, rect, layout, vm, input);
+        }
+        RightTab::Project => {
+            project::paint_project_tab(ctx, rect, layout.tab_bar.bottom() + 8.0, layout, vm, input)
+        }
     }
 
     ctx.cmds.push(Command::PopClip);

@@ -1088,3 +1088,71 @@ fn multi_bounce_creates_one_audio_track_per_source_and_undoes_together() {
     assert_eq!(app.studio().project().tracks(), before.tracks());
     assert_eq!(app.studio().project().assets(), before.assets());
 }
+
+#[test]
+fn loop_selection_keeps_sub_beat_edges_in_both_directions() {
+    let mut app = SilentE2eApp::new();
+    app.set_viewport(3840, 2160, 1.0);
+    app.click_widget(arranger::ID_TOOL_RANGE);
+    app.workbench_mut().vm.arr_snap_enabled = false;
+    app.workbench_mut().vm.visible_bars = 8;
+    app.tick();
+    for (a, b) in [(960., 1200.), (1980., 1920.)] {
+        let layout = arranger::layout_arranger(app.shell_regions().center, app.vm());
+        let y = layout
+            .rows
+            .iter()
+            .find(|row| !row.is_auto_lane)
+            .unwrap()
+            .lane
+            .center()
+            .y;
+        let at = |tick| Point::new(layout.viewport.tick_to_x(tick), y);
+        assert!(
+            (at(a).x - at(b).x).abs() > 3.0,
+            "drag below pointer threshold"
+        );
+        app.drag_from_to(at(a), at(b), Modifiers::default());
+        let (_, lo, hi) = app
+            .workbench()
+            .arranger_range
+            .unwrap_or_else(|| panic!("missing range after drag {a} to {b}"));
+        assert_eq!((lo.round(), hi.round()), (a.min(b), a.max(b)));
+        app.click_widget(selection_bar::ID_SELBAR_LOOP_RANGE);
+        app.tick();
+        let range = app.studio().project().loop_range().unwrap();
+        assert_eq!(
+            (range.start.0, range.end.0),
+            (a.min(b) as i64, a.max(b) as i64)
+        );
+        assert!(app.vm().loop_enabled);
+        assert_eq!(
+            (app.vm().loop_start_tick, app.vm().loop_end_tick),
+            (a.min(b), a.max(b))
+        );
+    }
+}
+
+#[test]
+fn loop_selection_rejects_empty_ranges_without_changing_transport() {
+    let mut app = SilentE2eApp::new();
+    let original = app.studio().project().loop_range();
+    let enabled = app.studio().editor().loop_enabled();
+    let edits = app.studio().edits();
+    for (a, b) in [
+        (320., 320.),
+        (-20., -10.),
+        (f64::MAX, f64::MAX),
+        (f64::NAN, 100.),
+        (0., f64::INFINITY),
+    ] {
+        app.dispatch(&[V2Action::LoopSelectedRange {
+            start_tick: a,
+            end_tick: b,
+        }]);
+        app.tick();
+        assert_eq!(app.studio().project().loop_range(), original);
+        assert_eq!(app.vm().loop_enabled, enabled);
+        assert_eq!(app.studio().edits(), edits);
+    }
+}

@@ -102,6 +102,7 @@ impl V2Controller {
             notices: Vec::new(),
             unsaved_choice: None,
             pending_project: None,
+            offered_recovery: None,
             startup_probe,
         };
         controller.reconcile_vm_with_studio();
@@ -262,6 +263,7 @@ impl V2Controller {
     }
 
     fn offer_recovery(&mut self, folder: &Path, info: &RecoverySnapshotInfo) {
+        self.offered_recovery = Some(info.clone());
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
@@ -277,7 +279,8 @@ impl V2Controller {
     }
 
     fn update_auto_record_transport(&mut self) {
-        let playing_now = self.studio.audio().is_some_and(|s| s.playing);
+        let playing_now =
+            self.studio.play_requested() && self.studio.audio().is_some_and(|s| s.playing);
         let armed = self.studio.automation_write_enabled();
         let tick = self.studio.playhead_tick();
         if playing_now {
@@ -586,6 +589,7 @@ impl V2Controller {
                     self.workbench.show_notice(text, is_error);
                 }
                 StudioEvent::Opened { folder } => {
+                    self.offered_recovery = None;
                     // Open can finish on a later poll. Keep the demo alive until the new
                     // song actually loads, then allow its own recovery journal to run.
                     if self.studio.folder() == Some(folder.as_path())
@@ -818,7 +822,7 @@ impl V2Controller {
     }
 
     fn recording_mode(&self) -> Option<AutoWriteMode> {
-        if !self.studio.audio().is_some_and(|s| s.playing) && !self.workbench.vm.playing {
+        if !self.studio.play_requested() {
             return None;
         }
         match self.auto_record.mode() {
@@ -1171,6 +1175,7 @@ impl V2Controller {
             | V2Action::SetCustomBackdropImage { .. }
             | V2Action::ImportCustomTheme { .. }
             | V2Action::CreateThemeFromCurrent
+            | V2Action::SaveInspectorLayout
             | V2Action::TogglePinnedAction(_) => self.apply_settings_action(action),
         }
     }
@@ -1351,6 +1356,59 @@ mod tests {
         assert_eq!(at(86_400), "1 天前");
         assert_eq!(at(172_800), "2 天前");
         assert_eq!(age_label(1_000, 9_000), "刚刚");
+    }
+
+    #[test]
+    fn a_late_playing_status_after_stop_cannot_restart_automation() {
+        use crate::playback::{PlaybackPort, PlaybackStatus};
+        use crate::studio::AutoWriteMode;
+        use purloom_core::{ChangeSet, LoopRange, Project, Tick};
+        use std::{cell::Cell, rc::Rc};
+
+        struct LaggingPort(PlaybackStatus, Rc<Cell<bool>>);
+        impl PlaybackPort for LaggingPort {
+            fn play_from(&mut self, tick: Tick) {
+                self.0.position = tick;
+                self.1.set(true);
+            }
+            fn stop(&mut self) -> Tick {
+                self.0.position
+            }
+            fn seek(&mut self, tick: Tick) {
+                self.0.position = tick;
+            }
+            fn set_loop(&mut self, _: Option<LoopRange>) {}
+            fn project_changed(&mut self, _: &Project, _: &ChangeSet) {}
+            fn poll(&mut self) {}
+            fn status(&mut self) -> PlaybackStatus {
+                self.0.playing = self.1.get();
+                self.0.clone()
+            }
+            fn take_peaks(&mut self) -> [f32; 2] {
+                [0.; 2]
+            }
+        }
+        let mut app =
+            V2HeadlessApp::new_starter(Services::null(std::sync::Arc::new(|| {}))).unwrap();
+        app.poll_and_sync(0.);
+        let status = app.studio().audio().unwrap().clone();
+        let reported = Rc::new(Cell::new(false));
+        app.studio_mut()
+            .attach_playback(Box::new(LaggingPort(status, reported.clone())));
+        app.poll_and_sync(0.1);
+        app.controller_mut()
+            .set_auto_write_mode(AutoWriteMode::Write);
+        let before = app.studio().project().lanes().clone();
+        app.dispatch_actions(&[V2Action::TogglePlay, V2Action::Stop]);
+        app.poll_and_sync(0.2);
+        assert!(app.studio().audio().unwrap().playing);
+        assert!(!app.vm().playing);
+        assert_ne!(app.studio().project().lanes(), &before);
+        reported.set(false);
+        app.dispatch_actions(&[V2Action::Undo]);
+        app.poll_and_sync(0.3);
+        assert!(!app.studio().audio().unwrap().playing);
+        assert_eq!(app.studio().project().lanes(), &before);
     }
 
     #[test]

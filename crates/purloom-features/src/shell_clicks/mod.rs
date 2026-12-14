@@ -111,7 +111,7 @@ impl V2Workbench {
         if self.handle_popover_click(id, arr_l, actions) {
             return;
         }
-        if self.handle_chrome_click(id, click_count, actions)
+        if (button == PointerButton::Primary && self.handle_chrome_click(id, click_count, actions))
             || self.handle_peek_click(id, peek_ls, actions)
         {
             return;

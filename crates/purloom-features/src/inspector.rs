@@ -2,8 +2,11 @@
 //! Edit-mode MPE note parameters, Hybrid `AudioOrInstrument` badge & dual MIDI/Audio routing,
 //! multi-selection mixed-state striping & statistical Histograms, devices, sends, automation.
 
+#[path = "inspector_panels.rs"]
+mod panels;
 #[path = "inspector_sections.rs"]
 mod sections;
+pub(crate) use panels::{handle_panel_click, panel_hint};
 
 use purloom_gfx::{Command, Rect};
 use purloom_ui_core::{
@@ -152,6 +155,7 @@ fn select_histogram(
 
 #[derive(Clone, Debug, Default)]
 pub struct InspectorHits {
+    panels: panels::Panels,
     pub rect: Rect,
     pub tab_rects: [Rect; 2],
     pub swatch_rect: Rect,
@@ -201,7 +205,27 @@ pub(crate) fn layout_inspector_for(
         Rect::new(tab_bar.x + 2.0 + tw, tab_bar.y + 2.0, tw, 20.0),
     ];
 
-    let card_y = tab_bar.bottom() + 10.0;
+    let is_hybrid = summary.tracks.count <= 1
+        && vm
+            .selected_track()
+            .is_some_and(|t| t.kind == TrackKindVm::AudioOrInstrument);
+    let upper_content =
+        64.0 + if ws.left_tab == LeftTab::Track {
+            66.0
+        } else {
+            136.0
+                + if vm.view_mode == ViewMode::Edit {
+                    100.0
+                } else {
+                    0.0
+                }
+        } + if matches!(hist_ctx, HistContext::Notes | HistContext::Tracks) {
+            sections::HISTOGRAM_SECTION_HEIGHT
+        } else {
+            0.0
+        };
+    let panels = panels::Panels::new(rect, vm, ws, is_hybrid, upper_content);
+    let card_y = tab_bar.bottom() + 10.0 - panels.offset[0];
     let card_r = Rect::new(rect.x + pad, card_y, inner_w, 50.0);
     let swatch_rect = Rect::new(card_r.right() - 32.0, card_r.center().y - 11.0, 22.0, 22.0);
 
@@ -248,60 +272,64 @@ pub(crate) fn layout_inspector_for(
         y += 18.0 + 36.0 + 12.0;
     }
 
-    // Track I/O
-    let is_hybrid = summary.tracks.count <= 1
-        && vm
-            .selected_track()
-            .is_some_and(|t| t.kind == TrackKindVm::AudioOrInstrument);
-    let io_y = y + 18.0 + 14.0;
-    let (io_in, io_midi_in, io_audio_in, io_out, next_y) = if is_hybrid {
+    if hist_ctx == HistContext::Tracks {
+        let hb = layout_histogram_block(rect.x + pad, y, inner_w, targets_for_context(hist_ctx));
+        hist_targets = hb.targets;
+        hist_canvas = hb.canvas;
+        hist_offset = hb.offset;
+        hist_spread = hb.spread;
+        hist_humanize = hb.humanize;
+    }
+    let [routing, devices, sends, automation] = ws.inspector_sections;
+    let [io_top, device_top, send_top, auto_top] = panels.section_y;
+    let io_y = io_top + 32.0;
+    let (io_in, io_midi_in, io_audio_in, io_out) = if !routing {
+        (Rect::ZERO, Rect::ZERO, Rect::ZERO, Rect::ZERO)
+    } else if is_hybrid {
         let midi_in = Rect::new(rect.x + pad, io_y, half, 22.0);
         let audio_in = Rect::new(rect.x + pad + half + 6.0, io_y, half, 22.0);
         let out_y = io_y + 40.0;
         let out = Rect::new(rect.x + pad, out_y, half, 22.0);
-        (midi_in, midi_in, audio_in, out, y + 18.0 + 40.0 + 44.0)
+        (midi_in, midi_in, audio_in, out)
     } else {
         let in_r = Rect::new(rect.x + pad, io_y, half, 22.0);
         let out_r = Rect::new(rect.x + pad + half + 6.0, io_y, half, 22.0);
-        (in_r, Rect::ZERO, Rect::ZERO, out_r, y + 18.0 + 48.0)
+        (in_r, Rect::ZERO, Rect::ZERO, out_r)
     };
-    y = next_y;
-
     let mut device_rows = Vec::new();
-    y += 18.0; // Devices header
-    for d in &vm.devices {
-        let row = Rect::new(rect.x + pad, y, inner_w, 26.0);
-        device_rows.push((d.id, row));
-        y += 28.0;
+    let mut add_device = Rect::ZERO;
+    if devices {
+        y = device_top + 18.0;
+        for d in &vm.devices {
+            device_rows.push((d.id, Rect::new(rect.x + pad, y, inner_w, 26.0)));
+            y += 28.0;
+        }
+        add_device = Rect::new(rect.x + pad, y + 2.0, inner_w, 24.0);
     }
-    let add_device = Rect::new(rect.x + pad, y + 2.0, inner_w, 24.0);
-    y = add_device.bottom() + 12.0;
-
     let mut send_knobs = Vec::new();
     let mut add_send = Rect::ZERO;
-    let mut auto_target = Rect::ZERO;
-    let mut auto_mode = Rect::ZERO;
-
-    let send_hdr_y = y;
-    if send_hdr_y + 40.0 < rect.bottom() {
-        y += 18.0; // Sends header
-        for s in &vm.sends {
-            let row = Rect::new(rect.x + pad, y, inner_w, 26.0);
-            let knob_r = Rect::new(row.right() - 88.0, row.y + 2.0, 22.0, 22.0);
-            send_knobs.push((s.id, knob_r));
+    if sends {
+        y = send_top + 18.0;
+        for send in &vm.sends {
+            send_knobs.push((
+                send.id,
+                Rect::new(rect.right() - pad - 88.0, y + 2.0, 22.0, 22.0),
+            ));
             y += 28.0;
         }
         add_send = Rect::new(rect.x + pad, y + 2.0, inner_w, 24.0);
-        let auto_y = add_send.bottom() + 12.0;
-        if auto_y + 52.0 < rect.bottom() {
-            let auto_fy = auto_y + 18.0 + 14.0;
-            auto_target = Rect::new(rect.x + pad, auto_fy, half, 22.0);
-            auto_mode = Rect::new(rect.x + pad + half + 6.0, auto_fy, half, 22.0);
-        }
     }
-
+    let (auto_target, auto_mode) = if automation {
+        (
+            Rect::new(rect.x + pad, auto_top + 32.0, half, 22.0),
+            Rect::new(rect.x + pad + half + 6.0, auto_top + 32.0, half, 22.0),
+        )
+    } else {
+        (Rect::ZERO, Rect::ZERO)
+    };
     InspectorHits {
         rect,
+        panels,
         tab_rects,
         swatch_rect,
         device_rows,
@@ -329,6 +357,7 @@ pub(crate) fn layout_inspector_for(
 
 pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
     hits.push_clip(layout.rect);
+    layout.panels.register(hits);
     hits.add(
         HitRegion::new(
             ID_TAB_INSPECTOR,
@@ -347,6 +376,7 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
         .layer(ZLayer::Base)
         .cursor(CursorIcon::Pointer),
     );
+    hits.push_clip(layout.panels.upper);
     hits.add(
         HitRegion::new(
             ID_CLIP_SWATCH,
@@ -355,39 +385,6 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
         )
         .layer(ZLayer::Base)
         .cursor(CursorIcon::Pointer),
-    );
-    for &(id, r) in &layout.device_rows {
-        hits.add(
-            HitRegion::new(ID_DEVICE_ROW_BASE.child(id), r, Sense::CLICK | Sense::FOCUS)
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::Pointer),
-        );
-    }
-    hits.add(
-        HitRegion::new(
-            ID_ADD_DEVICE,
-            layout.add_device,
-            Sense::CLICK | Sense::FOCUS,
-        )
-        .layer(ZLayer::Base)
-        .cursor(CursorIcon::Pointer),
-    );
-    for &(id, r) in &layout.send_knobs {
-        hits.add(
-            HitRegion::new(
-                ID_SEND_KNOB_BASE.child(id),
-                r,
-                Sense::CLICK | Sense::DRAG | Sense::FOCUS,
-            )
-            .layer(ZLayer::Base)
-            .cursor(CursorIcon::ResizeNs)
-            .slop(SMALL_TARGET_SLOP),
-        );
-    }
-    hits.add(
-        HitRegion::new(ID_ADD_SEND, layout.add_send, Sense::CLICK | Sense::FOCUS)
-            .layer(ZLayer::Base)
-            .cursor(CursorIcon::Pointer),
     );
     for (idx, &(_, r)) in layout.hist_targets.iter().enumerate() {
         if r.width > 1.0 && r.height > 1.0 {
@@ -399,12 +396,6 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
             );
         }
     }
-    let has_hybrid_io = layout.io_midi_in.width > 1.0 && layout.io_audio_in.width > 1.0;
-    let io_in_region = if has_hybrid_io {
-        Rect::ZERO
-    } else {
-        layout.io_in
-    };
     for (id, r, sense, cur) in [
         (
             ID_INSP_CLIP_LOOP,
@@ -435,42 +426,6 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
             layout.groove_field,
             Sense::CLICK | Sense::DRAG | Sense::SCROLL,
             CursorIcon::ResizeNs,
-        ),
-        (
-            ID_INSP_IO_IN,
-            io_in_region,
-            Sense::CLICK,
-            CursorIcon::Pointer,
-        ),
-        (
-            ID_INSP_IO_MIDI_IN,
-            layout.io_midi_in,
-            Sense::CLICK,
-            CursorIcon::Pointer,
-        ),
-        (
-            ID_INSP_IO_AUDIO_IN,
-            layout.io_audio_in,
-            Sense::CLICK,
-            CursorIcon::Pointer,
-        ),
-        (
-            ID_INSP_IO_OUT,
-            layout.io_out,
-            Sense::CLICK,
-            CursorIcon::Pointer,
-        ),
-        (
-            ID_INSP_AUTO_TARGET,
-            layout.auto_target,
-            Sense::CLICK,
-            CursorIcon::Pointer,
-        ),
-        (
-            ID_INSP_AUTO_MODE,
-            layout.auto_mode,
-            Sense::CLICK,
-            CursorIcon::Pointer,
         ),
         (
             ID_INSP_HIST_CANVAS,
@@ -507,6 +462,88 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
         }
     }
     hits.pop_clip();
+    hits.push_clip(layout.panels.lower);
+    for &(id, r) in &layout.device_rows {
+        hits.add(
+            HitRegion::new(ID_DEVICE_ROW_BASE.child(id), r, Sense::CLICK | Sense::FOCUS)
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer),
+        );
+    }
+    hits.add(
+        HitRegion::new(
+            ID_ADD_DEVICE,
+            layout.add_device,
+            Sense::CLICK | Sense::FOCUS,
+        )
+        .layer(ZLayer::Base)
+        .cursor(CursorIcon::Pointer),
+    );
+    for &(id, r) in &layout.send_knobs {
+        hits.add(
+            HitRegion::new(
+                ID_SEND_KNOB_BASE.child(id),
+                r,
+                Sense::CLICK | Sense::DRAG | Sense::FOCUS,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::ResizeNs)
+            .slop(SMALL_TARGET_SLOP),
+        );
+    }
+    hits.add(
+        HitRegion::new(ID_ADD_SEND, layout.add_send, Sense::CLICK | Sense::FOCUS)
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::Pointer),
+    );
+    let has_hybrid_io = layout.io_midi_in.width > 1.0 && layout.io_audio_in.width > 1.0;
+    let io_in_region = if has_hybrid_io {
+        Rect::ZERO
+    } else {
+        layout.io_in
+    };
+    for (id, r, sense, cur) in [
+        (
+            ID_INSP_IO_IN,
+            io_in_region,
+            Sense::CLICK,
+            CursorIcon::Pointer,
+        ),
+        (
+            ID_INSP_IO_MIDI_IN,
+            layout.io_midi_in,
+            Sense::CLICK,
+            CursorIcon::Pointer,
+        ),
+        (
+            ID_INSP_IO_AUDIO_IN,
+            layout.io_audio_in,
+            Sense::CLICK,
+            CursorIcon::Pointer,
+        ),
+        (
+            ID_INSP_IO_OUT,
+            layout.io_out,
+            Sense::CLICK,
+            CursorIcon::Pointer,
+        ),
+        (
+            ID_INSP_AUTO_TARGET,
+            layout.auto_target,
+            Sense::CLICK,
+            CursorIcon::Pointer,
+        ),
+        (
+            ID_INSP_AUTO_MODE,
+            layout.auto_mode,
+            Sense::CLICK,
+            CursorIcon::Pointer,
+        ),
+    ] {
+        hits.add(HitRegion::new(id, r, sense).layer(ZLayer::Base).cursor(cur));
+    }
+    hits.pop_clip();
+    hits.pop_clip();
 }
 
 /// Returns the `(title, subtitle)` header pair shown in the Context Inspector card.
@@ -536,7 +573,7 @@ pub fn inspector_header_texts(vm: &StudioViewModel) -> (String, String) {
         )
     } else if let Some(c) = vm.selected_clip() {
         let sub = if vm.view_mode == ViewMode::Edit && summary.notes.count > 1 {
-            format!("{} notes · {}", summary.notes.count, tr_name)
+            format!("{} 个音符 · {}", summary.notes.count, tr_name)
         } else {
             match c.kind {
                 ClipKindVm::Midi => {
@@ -548,7 +585,7 @@ pub fn inspector_header_texts(vm: &StudioViewModel) -> (String, String) {
         (c.title.clone(), sub)
     } else if let Some(t) = tr {
         let sub = if t.kind == TrackKindVm::AudioOrInstrument {
-            "Hybrid 混合轨 (MIDI + Audio)".to_owned()
+            "混合轨（MIDI 和音频）".to_owned()
         } else {
             "未选择片段".to_owned()
         };
@@ -597,7 +634,7 @@ pub fn paint_inspector(
     let _ = draw_segmented_control(
         ctx,
         tab_bar,
-        &[SegmentItem::text("检查器"), SegmentItem::text("轨道")],
+        &[SegmentItem::text("选区"), SegmentItem::text("轨道")],
         active_tab,
         hovered,
         pressed,
@@ -605,7 +642,15 @@ pub fn paint_inspector(
     );
 
     // Selected clip/track borderless header block (2.5px track-color bar + subtle bottom hairline)
-    let card_r = Rect::new(rect.x + pad, tab_bar.bottom() + 10.0, inner_w, 50.0);
+    layout.panels.paint(ctx, ws, input);
+    ctx.cmds.push(Command::PushClip(layout.panels.upper));
+    let upper_start = ctx.cmds.len();
+    let card_r = Rect::new(
+        rect.x + pad,
+        tab_bar.bottom() + 10.0 - layout.panels.offset[0],
+        inner_w,
+        50.0,
+    );
     let track_color = vm.track_color(vm.selected_track_id, ctx.theme);
     ctx.cmds.push(Command::Rect {
         rect: Rect::new(card_r.x + 2.0, card_r.y + 6.0, 2.5, card_r.height - 14.0),
@@ -623,16 +668,23 @@ pub fn paint_inspector(
     let is_hybrid =
         summary.tracks.count <= 1 && tr.is_some_and(|t| t.kind == TrackKindVm::AudioOrInstrument);
     let multi_badge = if summary.tracks.count > 1 {
-        Some(format!("{} tracks", summary.tracks.count))
+        Some(format!("{} 条轨道", summary.tracks.count))
     } else if summary.clips.count > 1 {
-        Some(format!("{} clips", summary.clips.count))
+        Some(format!("{} 个片段", summary.clips.count))
     } else if vm.view_mode == ViewMode::Edit && summary.notes.count > 1 {
-        Some(format!("{} notes", summary.notes.count))
+        Some(format!("{} 个音符", summary.notes.count))
     } else {
         None
     };
 
-    let (clip_title, clip_sub) = inspector_header_texts(vm);
+    let (clip_title, clip_sub) = if ws.left_tab == LeftTab::Track && summary.tracks.count <= 1 {
+        tr.map_or_else(
+            || ("未选择轨道".to_owned(), String::new()),
+            |t| (t.name.clone(), format!("输出 · {}", t.routing_label)),
+        )
+    } else {
+        inspector_header_texts(vm)
+    };
 
     let right_reserve = if is_hybrid || multi_badge.is_some() {
         100.0
@@ -671,7 +723,7 @@ pub fn paint_inspector(
         draw_badge_pill(ctx, br, badge, pal.sub);
     } else if is_hybrid {
         let br = Rect::new(layout.swatch_rect.x - 52.0, card_r.y + 8.0, 46.0, 16.0);
-        draw_badge_pill(ctx, br, "HYBRID", pal.sub);
+        draw_badge_pill(ctx, br, "混合轨", pal.sub);
     }
     draw_color_swatch(
         layout.swatch_rect,
@@ -693,19 +745,19 @@ pub fn paint_inspector(
             } else if note_count == 1 {
                 "已选 1".to_owned()
             } else {
-                format!("{note_count} notes")
+                format!("{note_count} 个音符")
             };
             let (vel_str, vel_mix) = if note_count == 0 {
                 ("—".to_owned(), false)
             } else if summary.notes.velocity.is_mixed {
-                ("Mixed".to_owned(), true)
+                ("混合".to_owned(), true)
             } else {
                 (format!("{:.0}", summary.notes.velocity.mean.round()), false)
             };
             let (rel_str, rel_mix) = if note_count == 0 {
                 ("—".to_owned(), false)
             } else if summary.notes.release_velocity.is_mixed {
-                ("Mixed".to_owned(), true)
+                ("混合".to_owned(), true)
             } else {
                 (
                     format!("{:.0}", summary.notes.release_velocity.mean.round()),
@@ -715,14 +767,14 @@ pub fn paint_inspector(
             let (chance_str, chance_mix) = if note_count == 0 {
                 ("—".to_owned(), false)
             } else if summary.notes.chance.is_mixed {
-                ("Mixed".to_owned(), true)
+                ("混合".to_owned(), true)
             } else {
                 (format!("{:.0}%", summary.notes.chance.mean.round()), false)
             };
             let (pitch_str, pitch_mix) = if note_count == 0 {
                 ("—".to_owned(), false)
             } else if summary.notes.pitch_bend_cents.is_mixed {
-                ("Mixed".to_owned(), true)
+                ("混合".to_owned(), true)
             } else {
                 let transpose = vm.selected_clip().map_or(0, |c| c.transpose) as f32
                     + summary.notes.pitch_bend_cents.mean / 100.0;
@@ -731,7 +783,7 @@ pub fn paint_inspector(
             let (press_str, press_mix) = if note_count == 0 {
                 ("—".to_owned(), false)
             } else if summary.notes.pressure.is_mixed {
-                ("Mixed".to_owned(), true)
+                ("混合".to_owned(), true)
             } else {
                 (
                     format!("{:.0}%", summary.notes.pressure.mean.round()),
@@ -741,7 +793,7 @@ pub fn paint_inspector(
             let (slide_str, slide_mix) = if note_count == 0 {
                 ("—".to_owned(), false)
             } else if summary.notes.timbre.is_mixed {
-                ("Mixed".to_owned(), true)
+                ("混合".to_owned(), true)
             } else {
                 (format!("{:.0}%", summary.notes.timbre.mean.round()), false)
             };
@@ -754,9 +806,9 @@ pub fn paint_inspector(
                 y,
                 inner_w,
                 [
-                    ("Velocity", vel_str.as_str(), vel_mix),
-                    ("Release", rel_str.as_str(), rel_mix),
-                    ("Chance", chance_str.as_str(), chance_mix),
+                    ("力度", vel_str.as_str(), vel_mix),
+                    ("释放力度", rel_str.as_str(), rel_mix),
+                    ("概率", chance_str.as_str(), chance_mix),
                 ],
             );
             y += 36.0;
@@ -766,15 +818,15 @@ pub fn paint_inspector(
                 y,
                 inner_w,
                 [
-                    ("Pitch", pitch_str.as_str(), pitch_mix),
-                    ("Pressure", press_str.as_str(), press_mix),
-                    ("Slide", slide_str.as_str(), slide_mix),
+                    ("音高", pitch_str.as_str(), pitch_mix),
+                    ("压力", press_str.as_str(), press_mix),
+                    ("滑动", slide_str.as_str(), slide_mix),
                 ],
             );
             y += 46.0;
 
             if hist_ctx == HistContext::Notes {
-                let hist_title = format!("分布 · {note_count} notes");
+                let hist_title = format!("分布 · {note_count} 个音符");
                 paint_histogram_section(
                     ctx,
                     rect.x + pad,
@@ -810,7 +862,7 @@ pub fn paint_inspector(
         } else {
             "片段"
         };
-        let clip_right = (clip_count > 1).then(|| format!("{clip_count} clips"));
+        let clip_right = (clip_count > 1).then(|| format!("{clip_count} 个片段"));
         draw_section_header(
             ctx,
             rect.x + pad,
@@ -916,18 +968,12 @@ pub fn paint_inspector(
         let (l1, v1, l2, v2, v2_mix): (&str, String, &str, String, bool) =
             if vm.view_mode == ViewMode::Comp {
                 let elastic = if inspected_clip.is_some() {
-                    "Elastic · Mono".to_owned()
+                    "单声道伸缩".to_owned()
                 } else {
                     "—".to_owned()
                 };
                 let pitch_ct = inspected_clip.map_or(0, |c| c.transpose * 100);
-                (
-                    "伸缩",
-                    elastic,
-                    "Pitch",
-                    format!("{pitch_ct} ct"),
-                    trans_mix,
-                )
+                ("伸缩", elastic, "音高", format!("{pitch_ct} ct"), trans_mix)
             } else {
                 (
                     "量化",
@@ -972,18 +1018,18 @@ pub fn paint_inspector(
         // LeftTab::Track — Track overview controls
         let multi_track = summary.tracks.count > 1;
         let tr_title = if multi_track {
-            format!("{} tracks", summary.tracks.count)
+            format!("{} 条轨道", summary.tracks.count)
         } else {
             tr.map_or("未选择轨道", |t| t.name.as_str()).to_owned()
         };
         let tr_state = if multi_track {
-            format!("{} tracks", summary.tracks.count)
+            format!("{} 条轨道", summary.tracks.count)
         } else {
             tr.map_or_else(
                 || "—".to_owned(),
                 |t| {
                     let prefix = if t.kind == TrackKindVm::AudioOrInstrument {
-                        "Hybrid · "
+                        "混合 · "
                     } else {
                         ""
                     };
@@ -991,7 +1037,7 @@ pub fn paint_inspector(
                         "{prefix}{}{}{}",
                         if t.mute { "M " } else { "" },
                         if t.solo { "S " } else { "" },
-                        if t.arm { "Arm" } else { "空闲" }
+                        if t.arm { "待录" } else { "空闲" }
                     )
                 },
             )
@@ -1027,130 +1073,8 @@ pub fn paint_inspector(
         y += 48.0;
     }
 
-    // Track I/O
-    let half = (inner_w - 6.0) * 0.5;
-    let multi_track = summary.tracks.count > 1;
-    let tr_hdr = if multi_track {
-        format!("轨道 · {} tracks", summary.tracks.count)
-    } else {
-        tr.map_or_else(
-            || "轨道 · 未选择".to_owned(),
-            |t| format!("轨道 · {}", t.name),
-        )
-    };
-    let io_badge = is_hybrid.then_some("Hybrid");
-    draw_section_header(ctx, rect.x + pad, y, inner_w, &tr_hdr, io_badge);
-    y += 18.0;
-
-    let in_lbl = tr
-        .map(|t| t.input_label.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| tr.map_or("—", |t| t.kind.default_input_label()));
-    let out_lbl = tr.map_or("—", |t| t.routing_label.as_str());
-    let in_mix = multi_track && summary.tracks.input_mixed;
-    let out_mix = multi_track && summary.tracks.output_mixed;
-
-    if is_hybrid {
-        let (midi_in, audio_in) = split_hybrid_input_labels(in_lbl);
-        ctx.text.draw_label(
-            "MIDI 输入",
-            &type_scale::CAPTION_10,
-            Rect::new(rect.x + pad, y, half, 13.0),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
-        draw_select_chip(
-            ctx,
-            layout.io_midi_in,
-            &midi_in,
-            WidgetState::from_input(ID_INSP_IO_MIDI_IN, input),
-        );
-        ctx.text.draw_label(
-            "音频输入",
-            &type_scale::CAPTION_10,
-            Rect::new(rect.x + pad + half + 6.0, y, half, 13.0),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
-        draw_select_chip(
-            ctx,
-            layout.io_audio_in,
-            &audio_in,
-            WidgetState::from_input(ID_INSP_IO_AUDIO_IN, input),
-        );
-        y += 40.0;
-
-        ctx.text.draw_label(
-            "输出",
-            &type_scale::CAPTION_10,
-            Rect::new(rect.x + pad, y, half, 13.0),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
-        draw_select_chip(
-            ctx,
-            layout.io_out,
-            out_lbl,
-            WidgetState::from_input(ID_INSP_IO_OUT, input),
-        );
-        let sc_lbl = tr
-            .map(|t| t.sidechain_label.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("无");
-        ctx.text.draw_label(
-            "侧链",
-            &type_scale::CAPTION_10,
-            Rect::new(rect.x + pad + half + 6.0, y, half, 13.0),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
-        draw_select_chip(
-            ctx,
-            Rect::new(rect.x + pad + half + 6.0, y + 14.0, half, 22.0),
-            sc_lbl,
-            WidgetState::NORMAL.disabled(sc_lbl == "无"),
-        );
-        y += 44.0;
-    } else {
-        ctx.text.draw_label(
-            "输入",
-            &type_scale::CAPTION_10,
-            Rect::new(rect.x + pad, y, half, 13.0),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
-        draw_mixed_select_chip(
-            ctx,
-            Rect::new(rect.x + pad, y + 14.0, half, 22.0),
-            in_lbl,
-            in_mix,
-            WidgetState::from_input(ID_INSP_IO_IN, input),
-        );
-        ctx.text.draw_label(
-            "输出",
-            &type_scale::CAPTION_10,
-            Rect::new(rect.x + pad + half + 6.0, y, half, 13.0),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
-        draw_mixed_select_chip(
-            ctx,
-            Rect::new(rect.x + pad + half + 6.0, y + 14.0, half, 22.0),
-            out_lbl,
-            out_mix,
-            WidgetState::from_input(ID_INSP_IO_OUT, input),
-        );
-        y += 48.0;
-    }
-
-    if ws.left_tab == LeftTab::Inspector && hist_ctx == HistContext::Tracks {
-        let hist_title = format!("分布 · {} tracks", summary.tracks.count);
+    if hist_ctx == HistContext::Tracks {
+        let hist_title = format!("分布 · {} 条轨道", summary.tracks.count);
         paint_histogram_section(
             ctx,
             rect.x + pad,
@@ -1166,22 +1090,151 @@ pub fn paint_inspector(
             layout,
             input,
         );
-        y += sections::HISTOGRAM_SECTION_HEIGHT;
     }
 
+    panels::finish_pane(ctx, upper_start, layout.panels.upper);
+    if layout.panels.lower.is_empty() {
+        ctx.cmds.push(Command::PopClip);
+        return;
+    }
+    ctx.cmds.push(Command::PushClip(layout.panels.lower));
+    let lower_start = ctx.cmds.len();
+    let half = (inner_w - 6.0) * 0.5;
+    if !layout.io_in.is_empty() {
+        y = layout.panels.section_y[0];
+        // Track I/O
+
+        let multi_track = summary.tracks.count > 1;
+        let tr_hdr = if multi_track {
+            format!("轨道 · {} 条轨道", summary.tracks.count)
+        } else {
+            tr.map_or_else(
+                || "轨道 · 未选择".to_owned(),
+                |t| format!("轨道 · {}", t.name),
+            )
+        };
+        let io_badge = is_hybrid.then_some("混合轨");
+        draw_section_header(ctx, rect.x + pad, y, inner_w, &tr_hdr, io_badge);
+        y += 18.0;
+
+        let in_lbl = tr
+            .map(|t| t.input_label.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| tr.map_or("—", |t| t.kind.default_input_label()));
+        let out_lbl = tr.map_or("—", |t| t.routing_label.as_str());
+        let in_mix = multi_track && summary.tracks.input_mixed;
+        let out_mix = multi_track && summary.tracks.output_mixed;
+
+        if is_hybrid {
+            let (midi_in, audio_in) = split_hybrid_input_labels(in_lbl);
+            ctx.text.draw_label(
+                "MIDI 输入",
+                &type_scale::CAPTION_10,
+                Rect::new(rect.x + pad, y, half, 13.0),
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+            draw_select_chip(
+                ctx,
+                layout.io_midi_in,
+                &midi_in,
+                WidgetState::from_input(ID_INSP_IO_MIDI_IN, input),
+            );
+            ctx.text.draw_label(
+                "音频输入",
+                &type_scale::CAPTION_10,
+                Rect::new(rect.x + pad + half + 6.0, y, half, 13.0),
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+            draw_select_chip(
+                ctx,
+                layout.io_audio_in,
+                &audio_in,
+                WidgetState::from_input(ID_INSP_IO_AUDIO_IN, input),
+            );
+            y += 40.0;
+
+            ctx.text.draw_label(
+                "输出",
+                &type_scale::CAPTION_10,
+                Rect::new(rect.x + pad, y, half, 13.0),
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+            draw_select_chip(
+                ctx,
+                layout.io_out,
+                out_lbl,
+                WidgetState::from_input(ID_INSP_IO_OUT, input),
+            );
+            let sc_lbl = tr
+                .map(|t| t.sidechain_label.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("无");
+            ctx.text.draw_label(
+                "侧链",
+                &type_scale::CAPTION_10,
+                Rect::new(rect.x + pad + half + 6.0, y, half, 13.0),
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+            draw_select_chip(
+                ctx,
+                Rect::new(rect.x + pad + half + 6.0, y + 14.0, half, 22.0),
+                sc_lbl,
+                WidgetState::NORMAL.disabled(sc_lbl == "无"),
+            );
+        } else {
+            ctx.text.draw_label(
+                "输入",
+                &type_scale::CAPTION_10,
+                Rect::new(rect.x + pad, y, half, 13.0),
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+            draw_mixed_select_chip(
+                ctx,
+                Rect::new(rect.x + pad, y + 14.0, half, 22.0),
+                in_lbl,
+                in_mix,
+                WidgetState::from_input(ID_INSP_IO_IN, input),
+            );
+            ctx.text.draw_label(
+                "输出",
+                &type_scale::CAPTION_10,
+                Rect::new(rect.x + pad + half + 6.0, y, half, 13.0),
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+            draw_mixed_select_chip(
+                ctx,
+                Rect::new(rect.x + pad + half + 6.0, y + 14.0, half, 22.0),
+                out_lbl,
+                out_mix,
+                WidgetState::from_input(ID_INSP_IO_OUT, input),
+            );
+        }
+    }
     sections::paint_lower_sections(
         ctx,
         rect,
         pad,
         inner_w,
         half,
-        y,
         track_color,
         layout,
         vm,
         input,
     );
 
+    panels::finish_pane(ctx, lower_start, layout.panels.lower);
     ctx.cmds.push(Command::PopClip);
 }
 
@@ -1479,6 +1532,74 @@ mod tests {
         let (m_in, a_in) = split_hybrid_input_labels(&vm.tracks[0].input_label);
         assert_eq!(m_in, "MIDI 2");
         assert_eq!(a_in, "立体声输入 3–4");
+    }
+
+    #[test]
+    fn inspector_short_window_keeps_both_scroll_panes_and_section_controls() {
+        let vm = crate::snapshot::test_fixture_vm();
+        let rect = Rect::new(8.0, 56.0, 220.0, 280.0);
+        for left_tab in [LeftTab::Inspector, LeftTab::Track] {
+            let ws = Workspace {
+                left_tab,
+                ..Workspace::default()
+            };
+            let layout = layout_inspector_for(rect, &vm, &ws);
+            let mut hits = HitStack::default();
+            register_inspector_hits(&layout, &mut hits);
+            let upper = hits
+                .get(WidgetId::named("inspector.upper"))
+                .expect("scrollable selection");
+            let lower = hits
+                .get(WidgetId::named("inspector.lower"))
+                .expect("scrollable track controls");
+            assert!(upper.rect.bottom() < lower.rect.y);
+            let toggle = hits
+                .get(WidgetId::named("inspector.automation"))
+                .expect("automation toggle");
+            assert!(toggle.rect.y >= upper.rect.bottom() && toggle.rect.bottom() <= lower.rect.y);
+            assert!(hits.get(ID_INSP_IO_OUT).is_some());
+        }
+    }
+
+    #[test]
+    fn inspector_scrolled_glyphs_stay_in_pane_and_clip_stack_balances() {
+        let mut vm = crate::snapshot::test_fixture_vm();
+        vm.view_mode = ViewMode::Edit;
+        let mut text = TextEngine::bundled_only();
+        let theme = ThemeId::ALL[0];
+        let craft = ThemeCraft::for_theme(theme);
+        let rect = Rect::new(8.0, 56.0, 220.0, 280.0);
+        for scale in [1.0, 1.5, 2.0] {
+            text.set_scale(scale);
+            let ws = Workspace {
+                inspector_scroll: [39.0, 75.0],
+                ..Workspace::default()
+            };
+            let layout = layout_inspector_for(rect, &vm, &ws);
+            let mut cmds = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+            paint_inspector(&mut ctx, rect, &layout, &vm, &ws, &InputState::default());
+            let mut clips = Vec::new();
+            for cmd in &cmds {
+                match cmd {
+                    Command::PushClip(r) | Command::PushRoundedClip { rect: r, .. } => {
+                        clips.push(*r)
+                    }
+                    Command::PopClip => {
+                        clips.pop().unwrap();
+                    }
+                    Command::Mask { y, mask, .. } if clips.len() >= 2 => {
+                        let bound = clips[1].to_device(scale);
+                        assert!(
+                            *y >= bound.y
+                                && i64::from(*y) + i64::from(mask.height()) <= bound.bottom()
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            assert!(clips.is_empty());
+        }
     }
 
     #[test]

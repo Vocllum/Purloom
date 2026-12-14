@@ -305,6 +305,14 @@ pub struct SendVm {
     pub norm: f32,
 }
 
+pub(crate) fn automation_label(target: &str) -> &str {
+    match target {
+        "Volume" => "音量",
+        "Pan" => "声像",
+        other => other,
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TrackVm {
     pub id: u64,
@@ -616,16 +624,16 @@ impl HistogramTargetKind {
 
     pub const fn short_tab(self) -> &'static str {
         match self {
-            Self::NoteVelocity => "Vel",
-            Self::NotePitch => "Pitch",
-            Self::NoteTimingOffset => "Time",
-            Self::NoteDuration => "Dur",
-            Self::ClipGain => "Gain",
-            Self::ClipTranspose => "Pitch",
-            Self::ClipPan => "Pan",
-            Self::ClipFades => "Fade",
-            Self::TrackGain => "Gain",
-            Self::TrackPan => "Pan",
+            Self::NoteVelocity => "力度",
+            Self::NotePitch => "音高",
+            Self::NoteTimingOffset => "时间",
+            Self::NoteDuration => "时长",
+            Self::ClipGain => "增益",
+            Self::ClipTranspose => "音高",
+            Self::ClipPan => "声像",
+            Self::ClipFades => "淡化",
+            Self::TrackGain => "增益",
+            Self::TrackPan => "声像",
         }
     }
 
@@ -1544,6 +1552,7 @@ pub enum V2Action {
         phase: ControlPhase,
     },
 
+    SaveInspectorLayout,
     TogglePinnedAction(String),
     LoopSelectedRange {
         start_tick: f64,

@@ -259,15 +259,18 @@ pub(crate) fn resolve_context_hint(
     // --- Transport & Topbar controls ---
     if id == topbar::ID_TOPBAR_ACTIONS {
         return Some(
-            ContextHint::new("Topbar", "Actions 工具抽屉")
+            ContextHint::new("顶栏", "定制快捷操作")
                 .value("展开全部工具并可固定到顶栏")
-                .modifiers("Click Toggle"),
+                .modifiers("单击切换"),
         );
+    }
+    if id == topbar::ID_ASSISTANT {
+        return Some(ContextHint::new("顶栏", "AI 助手").modifiers("单击打开或收起右侧助手"));
     }
     if id == topbar::ID_TOPBAR_COMMAND_BAR {
         return Some(
-            ContextHint::new("Topbar", "命令面板")
-                .value("搜索命令 / 轨道 / 设备")
+            ContextHint::new("顶栏", "命令面板")
+                .value("展开本地分析和结果")
                 .modifiers("Ctrl+K"),
         );
     }
@@ -282,72 +285,70 @@ pub(crate) fn resolve_context_hint(
         return Some(
             ContextHint::new("Arranger", "触发器面板")
                 .value("展开/收起混合触发网格")
-                .modifiers("Click Toggle"),
+                .modifiers("单击切换"),
         );
     }
     if id == topbar::ID_MENU {
         return Some(
-            ContextHint::new("Topbar", "工程菜单")
+            ContextHint::new("顶栏", "工程菜单")
                 .value("新建 / 打开 / 保存 / 导入")
-                .modifiers("Click Open · Ctrl+N / Ctrl+O"),
+                .modifiers("Ctrl+N 新建 · Ctrl+O 打开"),
         );
     }
     if id == topbar::ID_UNDO {
-        return Some(ContextHint::new("History", "撤销 (Undo)").modifiers("Click / Ctrl+Z"));
+        return Some(ContextHint::new("历史", "撤销").modifiers("Ctrl+Z"));
     }
     if id == topbar::ID_REDO {
-        return Some(
-            ContextHint::new("History", "重做 (Redo)").modifiers("Click / Ctrl+Shift+Z / Ctrl+Y"),
-        );
+        return Some(ContextHint::new("历史", "重做").modifiers("Ctrl+Shift+Z / Ctrl+Y"));
     }
     if id == topbar::ID_SAVE {
         return Some(
-            ContextHint::new("Project", "保存工程")
+            ContextHint::new("工程", "保存工程")
                 .value(if vm.is_dirty {
                     "有未保存更改"
                 } else {
                     "已同步"
                 })
-                .modifiers("Click / Ctrl+S"),
+                .modifiers("Ctrl+S"),
         );
     }
     if id == topbar::ID_EXPORT {
         return Some(
-            ContextHint::new("Project", "导出")
+            ContextHint::new("工程", "导出")
                 .value("WAV / MIDI / DAWproject")
-                .modifiers("Click Menu"),
+                .modifiers("单击打开菜单"),
         );
     }
     if id == topbar::ID_REWIND {
         return Some(
-            ContextHint::new("Transport", "回到起点")
+            ContextHint::new("走带", "回到起点")
                 .value("1.1.1")
-                .modifiers("Click Rewind"),
+                .modifiers("单击回到起点"),
         );
     }
     if id == topbar::ID_STOP {
         return Some(
-            ContextHint::new("Transport", "停止")
+            ContextHint::new("走带", "停止")
                 .value(if vm.playing { "运行中" } else { "已停止" })
-                .modifiers("Click Stop · Space Toggle"),
+                .modifiers("单击停止 · Space 播放或暂停"),
         );
     }
     if id == topbar::ID_PLAY {
         return Some(
-            ContextHint::new("Transport", "播放 / 暂停")
-                .value(if vm.playing { "Playing" } else { "Paused" })
-                .modifiers("Space Play/Pause"),
+            ContextHint::new("走带", "播放 / 暂停")
+                .value(if vm.playing { "播放中" } else { "已暂停" })
+                .modifiers("Space 播放或暂停"),
         );
     }
     if id == topbar::ID_RECORD {
         return Some(
-            ContextHint::new("Transport", "录音")
+            ContextHint::new("走带", "录音")
                 .value(if vm.recording {
-                    "Recording"
+                    "录音中"
                 } else {
-                    "Armed Ready"
+                    "未录音"
                 })
-                .modifiers("Click Record"),
+                .modifiers("单击开始或停止录音"),
         );
     }
     if id == topbar::ID_LOOP {
@@ -355,83 +356,81 @@ pub(crate) fn resolve_context_hint(
         let b0 = (vm.loop_start_tick / bar_ticks).round() as u32 + 1;
         let b1 = (vm.loop_end_tick / bar_ticks).round() as u32 + 1;
         return Some(
-            ContextHint::new("Transport", "循环区间")
+            ContextHint::new("走带", "循环区间")
                 .value(format!(
                     "{b0}–{b1} ({})",
                     if vm.loop_enabled { "开" } else { "关" }
                 ))
-                .modifiers("Click Toggle Loop"),
+                .modifiers("单击切换循环"),
         );
     }
     if id == topbar::ID_METRONOME {
         return Some(
-            ContextHint::new("Transport", "节拍器 / 预备拍")
+            ContextHint::new("走带", "节拍器 / 预备拍")
                 .value(if vm.metronome { "开" } else { "关" })
-                .modifiers("Click Toggle"),
+                .modifiers("单击切换"),
         );
     }
     if id == topbar::ID_AUTOMATION {
         let mode = topbar::TopBarAutoMode::from_vm(vm);
         return Some(
-            ContextHint::new("Transport", "自动化写入开关")
+            ContextHint::new("走带", "自动化写入开关")
                 .value(if vm.automation_arm {
-                    format!("Armed ({})", mode.label())
+                    format!("已启用 · {}", mode.label())
                 } else {
-                    "Read".to_owned()
+                    "读取".to_owned()
                 })
-                .modifiers("Click Toggle Arm"),
+                .modifiers("单击切换写入"),
         );
     }
     if id == ID_TOPBAR_AUTO_MODE {
         let mode = topbar::TopBarAutoMode::from_vm(vm);
         return Some(
-            ContextHint::new("Transport", "自动化写入模式 (Read/Touch/Latch/Write)")
+            ContextHint::new("走带", "自动化写入模式")
                 .value(mode.label())
-                .modifiers("Click Open Menu"),
+                .modifiers("单击打开菜单"),
         );
     }
     if id == ID_TOPBAR_CAPTURE_MIDI {
         return Some(
-            ContextHint::new("Transport", "Capture MIDI (追溯捕获)")
+            ContextHint::new("走带", "回溯捕获 MIDI")
                 .value("常驻环形缓冲")
-                .modifiers("Click Capture Recent MIDI"),
+                .modifiers("单击捕获最近演奏"),
         );
     }
     if id == topbar::ID_BPM_FIELD {
         return Some(
-            ContextHint::new("Transport", "速度 (Tempo)")
+            ContextHint::new("走带", "速度")
                 .value(format!(
                     "{:.2} BPM · {}/{}",
                     vm.bpm, vm.meter_num, vm.meter_den
                 ))
-                .modifiers("Drag Scrub · Shift Fine · DblClick Type/Reset"),
+                .modifiers("拖拽调整 · Shift 精调 · 双击输入或重置"),
         );
     }
     if id == topbar::ID_GROOVE || id == inspector::ID_INSP_GROOVE {
         return Some(
-            ContextHint::new("Transport", "全局律动 (Groove)")
+            ContextHint::new("走带", "全局律动")
                 .value(format!("{}%", vm.groove_pct))
-                .modifiers("Click Step · Drag Adjust · Shift Fine · DblClick Type/Reset"),
+                .modifiers("单击步进 · 拖拽调整 · Shift 精调 · 双击输入或重置"),
         );
     }
     if id == topbar::ID_POS_FIELD {
         return Some(
-            ContextHint::new("Transport", "播放头位置")
+            ContextHint::new("走带", "播放头位置")
                 .value(vm.format_playhead_bar_beat())
-                .modifiers("Drag Scrub · Shift Fine"),
+                .modifiers("拖拽调整 · Shift 精调"),
         );
     }
     if id == topbar::ID_LAYOUT_PRESET {
         return Some(
-            ContextHint::new("Appearance", "切换主题")
+            ContextHint::new("外观", "切换主题")
                 .value("Day / Night / Meadow / Tide")
-                .modifiers("Click Cycle · T Key"),
+                .modifiers("单击切换 · T"),
         );
     }
     if id == topbar::ID_THEME_MENU_BTN {
-        return Some(
-            ContextHint::new("Appearance", "主题选择菜单").modifiers("Click Open Palette"),
-        );
+        return Some(ContextHint::new("外观", "主题选择菜单").modifiers("单击选择主题"));
     }
     if id == topbar::ID_WIN_MIN || id == topbar::ID_WIN_MAX || id == topbar::ID_WIN_CLOSE {
         let name = if id == topbar::ID_WIN_MIN {
@@ -1190,9 +1189,12 @@ pub(crate) fn resolve_context_hint(
                 tr.auto_label.as_str()
             };
             return Some(
-                ContextHint::new(format!("Automation / {}", tr.name), target)
-                    .value(format!("{} 点", tr.auto_points.len()))
-                    .modifiers("Click/Drag Edit Breakpoint · Esc Cancel"),
+                ContextHint::new(
+                    format!("自动化 / {}", tr.name),
+                    crate::snapshot::automation_label(target),
+                )
+                .value(format!("{} 点", tr.auto_points.len()))
+                .modifiers("单击或拖动编辑节点 · Esc 取消"),
             );
         }
         if id == arranger::ID_TRACK_BASE.child(tr.id) || id == mixer::ID_MIX_STRIP_BASE.child(tr.id)
@@ -1374,6 +1376,9 @@ pub(crate) fn resolve_context_hint(
     }
 
     // --- Inspector & Multi-Selection Histograms ---
+    if let Some(label) = inspector::panel_hint(id) {
+        return Some(ContextHint::new("检查器", label));
+    }
     if id == inspector::ID_TAB_INSPECTOR {
         return Some(ContextHint::new("Inspector", "检查器标签页").modifiers("Click Switch"));
     }
@@ -1430,21 +1435,21 @@ pub(crate) fn resolve_context_hint(
             }
         });
         return Some(
-            ContextHint::new("Inspector / Automation", "自动化目标参数")
-                .value(target)
-                .modifiers("Click Open Menu"),
+            ContextHint::new("检查器 / 自动化", "自动化目标参数")
+                .value(crate::snapshot::automation_label(target))
+                .modifiers("单击打开菜单"),
         );
     }
     if id == inspector::ID_INSP_AUTO_MODE {
         let mode = topbar::TopBarAutoMode::from_vm(vm);
         return Some(
-            ContextHint::new("Inspector / Automation", "自动化写入")
+            ContextHint::new("检查器 / 自动化", "自动化写入")
                 .value(if vm.automation_arm {
-                    format!("Armed ({})", mode.label())
+                    format!("写入已启用（{}）", mode.label())
                 } else {
-                    "Read".to_owned()
+                    "读取".to_owned()
                 })
-                .modifiers("Click Open Menu"),
+                .modifiers("单击打开菜单"),
         );
     }
     for (hist_id, label) in [
@@ -1556,6 +1561,18 @@ pub(crate) fn resolve_context_hint(
                 .modifiers("Type Filter · Esc Clear"),
         );
     }
+    if id == sidebar::ID_TAB_ASSISTANT {
+        return Some(ContextHint::new(
+            "AI 助手",
+            "使用本地工具分析当前工程和选区",
+        ));
+    }
+    if id == sidebar::ID_ASSISTANT_INPUT || id == sidebar::ID_ASSISTANT_SEND {
+        return Some(ContextHint::new(
+            "本地分析",
+            "输入工程、和弦、混音或延迟，按回车执行",
+        ));
+    }
     if id == sidebar::ID_TAB_BROWSER {
         return Some(ContextHint::new("Sidebar", "资源浏览器标签页").modifiers("Click Switch"));
     }
@@ -1590,18 +1607,15 @@ pub(crate) fn resolve_context_hint(
     }
     if id == crate::shell::ID_COMMAND_BAR_INPUT || id == crate::shell::ID_COMMAND_BAR_SEND {
         return Some(
-            ContextHint::new("Loom Command Bar", "发送编曲或分析指令")
-                .modifiers("Enter Run · Esc Close"),
+            ContextHint::new("助手命令栏", "执行本地分析").modifiers("Enter 执行 · Esc 关闭"),
         );
     }
     if id == crate::shell::ID_COMMAND_BAR_CLOSE {
-        return Some(ContextHint::new("Loom Command Bar", "关闭命令栏").modifiers("Click / Esc"));
+        return Some(ContextHint::new("助手命令栏", "关闭命令栏").modifiers("单击关闭 / Esc"));
     }
     for idx in 0..4_u64 {
         if id == crate::shell::ID_COMMAND_BAR_ACTION_BASE.child(idx) {
-            return Some(
-                ContextHint::new("Loom Command Bar", "快捷分析指令").modifiers("Click Run"),
-            );
+            return Some(ContextHint::new("助手命令栏", "快捷分析指令").modifiers("单击执行"));
         }
     }
     if id == sidebar::ID_PROJ_SAVE {

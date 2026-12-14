@@ -101,7 +101,7 @@ pub enum Job {
         revision: u64,
         snapshot: Project,
         folder: PathBuf,
-        slot: Option<recovery::UnsavedSlot>,
+        target: recovery::CheckpointTarget,
     },
     Probe {
         generation: Generation,
@@ -305,16 +305,14 @@ fn run(job: Job) -> Done {
             revision,
             snapshot,
             folder,
-            slot,
+            target,
         } => Done::Checkpointed {
             generation,
             revision,
             result: run_guarded(|| {
-                match slot {
-                    Some(slot) => slot.write(&folder, &snapshot, revision),
-                    None => recovery::write_checkpoint(&folder, &snapshot, revision),
-                }
-                .map_err(|error| error.to_string())
+                target
+                    .write(&folder, &snapshot, revision)
+                    .map_err(|error| error.to_string())
             }),
         },
         Job::Probe {
@@ -325,7 +323,7 @@ fn run(job: Job) -> Done {
             generation,
             probe: run_guarded(|| {
                 let Some(claim) = claim else {
-                    return Ok(recovery::probe(&folder));
+                    return Ok(recovery::probe_recoverable(&folder));
                 };
                 let Some((slot, probe)) = recovery::claim_latest_unsaved(&folder, None) else {
                     return Ok(RecoveryProbe::None);
@@ -431,7 +429,7 @@ fn open(file: &Path) -> Result<Opened, String> {
         folder: folder.to_path_buf(),
         project: opened.project,
         statuses,
-        recovery: recovery::probe(folder),
+        recovery: recovery::probe_recoverable(folder),
     })
 }
 

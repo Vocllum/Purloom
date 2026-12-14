@@ -130,6 +130,7 @@ const KNOWN_WIDGET_NAMES: &[&str] = &[
     "selbar.open_fx",
     "selbar.reverse",
     "topbar.actions",
+    "topbar.assistant",
     "topbar.command_bar",
     "topbar.pinned",
     "clap_banner.bg",
@@ -228,6 +229,12 @@ const KNOWN_WIDGET_NAMES: &[&str] = &[
     "graph.wire",
     "inspector.add_device",
     "inspector.add_send",
+    "inspector.routing",
+    "inspector.devices",
+    "inspector.sends",
+    "inspector.automation",
+    "inspector.collapse",
+    "inspector.reset",
     "inspector.clip.gain",
     "inspector.clip.groove",
     "inspector.clip.loop",
@@ -235,6 +242,8 @@ const KNOWN_WIDGET_NAMES: &[&str] = &[
     "inspector.clip.swatch",
     "inspector.clip.transpose",
     "inspector.device",
+    "inspector.upper",
+    "inspector.lower",
     "inspector.hist.canvas",
     "inspector.hist.chance",
     "inspector.hist.humanize",
@@ -374,6 +383,11 @@ const KNOWN_WIDGET_NAMES: &[&str] = &[
     "shell.split.left",
     "shell.split.right",
     "shell.toast.dismiss",
+    "sidebar.assistant.clear",
+    "sidebar.assistant.expand",
+    "sidebar.assistant.input",
+    "sidebar.assistant.quick",
+    "sidebar.assistant.send",
     "sidebar.browser.list",
     "sidebar.cat",
     "sidebar.item",
@@ -390,6 +404,7 @@ const KNOWN_WIDGET_NAMES: &[&str] = &[
     "sidebar.subcat.all",
     "sidebar.subcat.effects",
     "sidebar.subcat.instruments",
+    "sidebar.tab.assistant",
     "sidebar.tab.browser",
     "sidebar.tab.project",
     "topbar.auto_mode",
@@ -435,6 +450,8 @@ const CONTAINER_WIDGET_NAMES: &[&str] = &[
     "sidebar.browser.list",
     "launcher.body",
     "peek.body",
+    "inspector.upper",
+    "inspector.lower",
     "inspector.hist.canvas",
     "dock.eq.curve",
     "dock.mod.strip",
@@ -1809,6 +1826,7 @@ fn craft_gate_wave3_themepack_security_large_backdrop_and_tide_ocean_rendering()
     let _ = ctrl.poll_and_sync(0.0);
     ctrl.workbench_mut().workspace.reduced_motion = true;
     ctrl.workbench_mut().set_theme(ThemeId::Tide);
+    ctrl.workbench_mut().vm.visible_bars = 24;
     let out_tide = ctrl.workbench_mut().frame(1280, 720, 1.0, 1.0 / 60.0, &[]);
     let flat_tide = out_tide.frame.flatten(out_tide.playhead_color);
     assert!(

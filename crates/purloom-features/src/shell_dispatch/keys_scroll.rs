@@ -69,6 +69,13 @@ impl V2Workbench {
             }
             return;
         }
+        if Self::is_text_field(focus)
+            && ((mods.ctrl || mods.meta || mods.alt)
+                && !matches!(key, Key::Char('s' | 'S' | '\u{13}') if (mods.ctrl || mods.meta) && !mods.alt)
+                || (key == Key::Enter && mods.shift))
+        {
+            return;
+        }
         if mods.ctrl || mods.meta {
             match key {
                 Key::Char('n' | 'N' | '\u{0e}') if !mods.shift => {
@@ -144,8 +151,8 @@ impl V2Workbench {
             return;
         }
 
-        if self.command_bar_open
-            && focus == Some(crate::shell::ID_COMMAND_BAR_INPUT)
+        if ((self.command_bar_open && focus == Some(crate::shell::ID_COMMAND_BAR_INPUT))
+            || focus == Some(sidebar::ID_ASSISTANT_INPUT))
             && !mods.ctrl
             && !mods.alt
             && !mods.meta
@@ -311,8 +318,7 @@ impl V2Workbench {
         }
         if id == sidebar::ID_BROWSER_LIST {
             let max_y = side_l.as_ref().map_or(0.0, |s| s.max_scroll_y);
-            self.vm.browser_scroll_y =
-                (self.vm.browser_scroll_y - delta.y * 32.0).clamp(0.0, max_y);
+            self.vm.browser_scroll_y = (self.vm.browser_scroll_y - delta.y).clamp(0.0, max_y);
             return;
         }
         if delta.y.abs() >= delta.x.abs() && delta.y != 0.0 {

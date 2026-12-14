@@ -64,25 +64,14 @@ impl V2Workbench {
             self.workspace.bottom_open = true;
             self.workspace.bottom_tab = BottomTab::Devices;
         } else if id == crate::selection_bar::ID_SELBAR_LOOP_RANGE {
-            if let Some((_, t0, t1)) = self.arranger_range {
-                let s = t0.min(t1).max(0.0);
-                let e = t0.max(t1).max(s + self.vm.beat_ticks());
-                self.vm.loop_start_tick = s;
-                self.vm.loop_end_tick = e;
-                self.vm.loop_enabled = true;
+            let bounds = self.arranger_range.map(|(_, a, b)| (a, b)).or_else(|| {
+                let clip = self.vm.selected_clip()?;
+                Some((clip.start_tick, clip.start_tick + clip.length_ticks))
+            });
+            if let Some((start_tick, end_tick)) = bounds {
                 actions.push(V2Action::LoopSelectedRange {
-                    start_tick: s,
-                    end_tick: e,
-                });
-            } else if let Some(c) = self.vm.selected_clip().cloned() {
-                let s = c.start_tick.max(0.0);
-                let e = (c.start_tick + c.length_ticks).max(s + self.vm.beat_ticks());
-                self.vm.loop_start_tick = s;
-                self.vm.loop_end_tick = e;
-                self.vm.loop_enabled = true;
-                actions.push(V2Action::LoopSelectedRange {
-                    start_tick: s,
-                    end_tick: e,
+                    start_tick,
+                    end_tick,
                 });
             }
         } else if id == crate::selection_bar::ID_SELBAR_MORE {
