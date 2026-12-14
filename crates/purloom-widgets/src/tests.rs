@@ -2198,3 +2198,57 @@ fn tide_sand_header_contrast_passes_aa_across_all_16_hues_and_renders_seaglass()
         .iter()
         .any(|c| matches!(c, Command::ClipSeaGlassBody { .. })));
 }
+
+#[test]
+fn mixer_scale_maintains_legible_label_separation_with_unity_at_all_heights() {
+    let theme = ThemeId::Day;
+    let craft = ThemeCraft::for_theme(theme);
+    let mut text = make_text();
+    for h in [24.0, 40.0, 55.0, 72.0, 90.0, 120.0, 180.0, 256.0] {
+        let mut cmds = Vec::new();
+        let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+        let spec = FaderSpec {
+            db: 0.0,
+            accent: theme.palette().play,
+            show_ticks: true,
+            readout: None,
+        };
+        let geometry = draw_vertical_fader(
+            &mut ctx,
+            Rect::new(0.0, 12.0, 68.0, h),
+            &spec,
+            WidgetState::default(),
+        );
+        let mut labels = Vec::new();
+        let mut y = None;
+        for cmd in &cmds {
+            match cmd {
+                Command::Line { from, to, .. }
+                    if to.x <= geometry.slot.x && (to.x - from.x).abs() > 3.0 =>
+                {
+                    y = Some(from.y)
+                }
+                Command::Mask { x, .. } if (*x as f32) < geometry.slot.x => {
+                    if let Some(c) = y.take() {
+                        labels.push(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+        labels.sort_by(f32::total_cmp);
+        assert!(
+            labels
+                .iter()
+                .any(|y| (*y - geometry.cap.center().y).abs() < 0.1),
+            "h={h} unity missing {labels:?}"
+        );
+        assert!(
+            labels.windows(2).all(|pair| pair[1] - pair[0] >= 11.99),
+            "h={h} labels={labels:?}"
+        );
+        if h >= 120.0 {
+            assert_eq!(labels.len(), 5);
+        }
+    }
+}
