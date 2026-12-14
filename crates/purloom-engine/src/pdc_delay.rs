@@ -1,3 +1,4 @@
+use std::borrow::BorrowMut;
 use std::f64::consts::PI;
 
 pub(crate) const DEFAULT_PDC_CROSSFADE_FRAMES: u32 = 128;
@@ -82,10 +83,12 @@ impl PdcDelay {
     }
 
     pub(crate) fn reset(&mut self) {
-        self.left.fill(0.0);
-        self.right.fill(0.0);
+        // RT: invalidate pre-seek history without clearing an entire delay ring.
+        if let Some((target, _)) = self.pending_fade {
+            self.delay = target;
+        }
         self.write_pos = 0;
-        self.history_frames = self.max_delay;
+        self.history_frames = 0;
         self.prev_delay = self.delay;
         self.fade_pos = 0;
         self.fade_len = 0;
@@ -198,18 +201,27 @@ impl PdcDelay {
         // Keep playing the old tap until the new one has actual history.
         let history = self.history_frames;
         self.history_frames = (history + 1).min(self.max_delay);
-        if history < self.delay && self.is_crossfading() {
-            let old_pos = (self.write_pos + cap - self.prev_delay) & self.mask;
+        let old = || {
+            if history < self.prev_delay {
+                return [0.0; 2];
+            }
+            let pos = (self.write_pos + cap - self.prev_delay) & self.mask;
+            [self.left[pos], self.right[pos]]
+        };
+        if history < self.delay {
+            let out = if self.is_crossfading() {
+                old()
+            } else {
+                [0.0; 2]
+            };
             self.write_pos = (self.write_pos + 1) & self.mask;
-            return [self.left[old_pos], self.right[old_pos]];
+            return out;
         }
         let cur_pos = (self.write_pos + cap - self.delay) & self.mask;
         let cur_l = self.left[cur_pos];
         let cur_r = self.right[cur_pos];
         let out = if self.fade_pos < self.fade_len {
-            let old_pos = (self.write_pos + cap - self.prev_delay) & self.mask;
-            let old_l = self.left[old_pos];
-            let old_r = self.right[old_pos];
+            let [old_l, old_r] = old();
             self.fade_pos += 1;
             let t = f64::from(self.fade_pos) / f64::from(self.fade_len);
             let alpha = 0.5 * (1.0 - (PI * t).cos());
@@ -319,23 +331,25 @@ impl PdcDelay {
 }
 
 /// Real-time safe slot adoption across plan swaps (`Some<->Some`, `Some->None`, `None->Some`).
-pub(crate) fn adopt_delay_slot(
-    to: &mut Option<PdcDelay>,
-    from: &mut Option<PdcDelay>,
+pub(crate) fn adopt_delay_slot<T: BorrowMut<PdcDelay>>(
+    to: &mut Option<T>,
+    from: &mut Option<T>,
     fade_frames: u32,
 ) {
     match (to.as_mut(), from.as_mut()) {
         (Some(new_d), Some(old_d)) => {
-            new_d.adopt_with_fade(old_d, fade_frames);
+            new_d
+                .borrow_mut()
+                .adopt_with_fade(old_d.borrow_mut(), fade_frames);
         }
         (None, Some(_)) => {
             if let Some(mut old_d) = from.take() {
-                old_d.set_delay_crossfaded(0, fade_frames);
+                old_d.borrow_mut().set_delay_crossfaded(0, fade_frames);
                 *to = Some(old_d);
             }
         }
         (Some(new_d), None) => {
-            new_d.start_fade_from_zero(fade_frames);
+            new_d.borrow_mut().start_fade_from_zero(fade_frames);
         }
         (None, None) => {}
     }
@@ -366,6 +380,21 @@ mod tests {
         let mut zr = [0.0, 0.0, 0.0];
         delay.process_stereo_in_place(&mut z, &mut zr);
         assert_eq!(z, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn seek_followed_by_retargeting_cannot_revive_old_ring_data() {
+        for target in [0, 1, 7, 64] {
+            let mut tap = PdcDelay::with_capacity(64, 32);
+            for _ in 0..256 {
+                tap.process_sample(1.0, -1.0);
+            }
+            tap.reset();
+            tap.set_delay_crossfaded(target, 16);
+            for _ in 0..128 {
+                assert_eq!(tap.process_sample(0.0, 0.0), [0.0; 2]);
+            }
+        }
     }
 
     #[test]

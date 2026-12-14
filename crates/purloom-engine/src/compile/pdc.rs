@@ -16,6 +16,7 @@ pub(crate) struct MixerPdcOutput {
     pub delay_plan: DelayPlan,
     pub root_delays: Vec<u32>,
     pub edge_delays: Vec<u32>,
+    pub cue_delays: Vec<u32>,
     pub send_delays: Vec<Vec<(usize, u32)>>,
 }
 
@@ -299,6 +300,22 @@ pub(crate) fn solve_mixer_pdc(
         }
     }
 
+    let cue_delays = if total_latency == 0 || project.cue_routing().cued_tracks.is_empty() {
+        Vec::new()
+    } else {
+        (0..n)
+            .map(|i| {
+                if !solved.active[i] {
+                    return 0;
+                }
+                solved.downstream[i]
+                    .saturating_sub(intrinsic[i])
+                    .saturating_add(solved.root_align[i])
+                    .saturating_sub(root_delays[i])
+            })
+            .collect()
+    };
+
     MixerPdcOutput {
         delay_plan: DelayPlan {
             bypass_policy: policy,
@@ -307,6 +324,7 @@ pub(crate) fn solve_mixer_pdc(
         },
         root_delays,
         edge_delays,
+        cue_delays,
         send_delays,
     }
 }

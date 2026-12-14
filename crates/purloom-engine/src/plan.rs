@@ -390,6 +390,7 @@ pub(crate) struct BusMixRoute {
     pub(crate) solo_safe_target: [f32; 2],
     pub(crate) root_delay: Option<PdcDelay>,
     pub(crate) edge_delay: Option<PdcDelay>,
+    pub(crate) cue_delay: Option<Box<PdcDelay>>,
     pub(crate) sends: Box<[CompiledSend]>,
     pub(crate) send_order: Box<[u32]>,
     pub(crate) sidechain_sends: Box<[CompiledSidechainSend]>,
@@ -487,6 +488,14 @@ impl RenderPlan {
     pub fn monitor_click_available(&self) -> bool {
         self.launcher_grid.is_some()
             && (self.delay_plan.total_latency_frames == 0 || self.click_delay.is_some())
+    }
+
+    /// False only when the selected track Cue mix could not reserve its latency compensation.
+    pub fn monitor_cue_available(&self) -> bool {
+        !self
+            .cue_plan
+            .as_ref()
+            .is_some_and(|cue| cue.delay_budget_exceeded)
     }
 
     pub fn delay_plan(&self) -> &DelayPlan {
@@ -634,6 +643,15 @@ impl RenderPlan {
                             &mut old_route.edge_delay,
                             fade_frames,
                         );
+                        if self.cue_plan.as_ref().is_some_and(|c| c.cues(new_idx))
+                            && previous.cue_plan.as_ref().is_some_and(|c| c.cues(old_idx))
+                        {
+                            adopt_delay_slot(
+                                &mut new_route.cue_delay,
+                                &mut old_route.cue_delay,
+                                fade_frames,
+                            );
+                        }
                         let (mut old_s, mut new_s) = (0, 0);
                         while old_s < old_route.send_order.len()
                             && new_s < new_route.send_order.len()

@@ -122,6 +122,17 @@ pub(crate) struct CuePlan {
     pub output_pair: Option<u16>,
     pub cued_bus_indices: Box<[u32]>,
     pub cued_flags: Box<[bool]>,
+    pub delay_budget_exceeded: bool,
+}
+
+impl CuePlan {
+    pub(crate) fn cues(&self, index: usize) -> bool {
+        !self.delay_budget_exceeded && self.cued_flags.get(index).copied().unwrap_or(false)
+    }
+
+    pub(crate) fn has_cued_tracks(&self) -> bool {
+        !self.delay_budget_exceeded && !self.cued_bus_indices.is_empty()
+    }
 }
 
 #[derive(Debug)]

@@ -298,9 +298,7 @@ impl Processor {
 
     pub(crate) fn needs_cue_render(&self) -> bool {
         (self.metronome_enabled && self.plan.launcher_grid.is_some())
-            || self
-                .cue_plan()
-                .is_some_and(|plan| !plan.cued_bus_indices.is_empty())
+            || self.cue_plan().is_some_and(CuePlan::has_cued_tracks)
     }
 
     pub(crate) fn cue_plan(&self) -> Option<&CuePlan> {
@@ -537,11 +535,7 @@ impl Processor {
                 slice.fill(0.0);
             }
         }
-        let cue_out = cue_out.filter(|_| {
-            cue_plan
-                .as_ref()
-                .is_some_and(|plan| !plan.cued_bus_indices.is_empty())
-        });
+        let cue_out = cue_out.filter(|_| cue_plan.as_ref().is_some_and(CuePlan::has_cued_tracks));
         let has_cue_out = cue_out.is_some();
         if has_cue_out {
             mix.cue_left[..frames].fill(0.0);
@@ -1240,6 +1234,9 @@ fn route_bus_outputs(
     block: &mut [f32],
 ) {
     if restart_kind == RestartKind::Seek {
+        if let Some(delay) = route.cue_delay.as_deref_mut() {
+            delay.reset();
+        }
         if let Some(d) = route.edge_delay.as_mut() {
             d.reset();
         }
@@ -1308,7 +1305,7 @@ fn route_bus_outputs(
         }
     }
 
-    if has_cue_out && cue_plan.is_some_and(|cp| cp.cued_flags.get(idx).copied().unwrap_or(false)) {
+    if has_cue_out && cue_plan.is_some_and(|cp| cp.cues(idx)) {
         let gl = if cue_gains[0] > 0.0 {
             cue_gains[0]
         } else {
@@ -1324,8 +1321,12 @@ fn route_bus_outputs(
             .zip(cue_right[..frames].iter_mut())
             .zip(pre_l.iter().zip(pre_r.iter()))
         {
-            *cl += sl * gl;
-            *cr += sr * gr;
+            let mut pair = [sl * gl, sr * gr];
+            if let Some(delay) = route.cue_delay.as_deref_mut() {
+                pair = delay.process_sample(pair[0], pair[1]);
+            }
+            *cl += pair[0];
+            *cr += pair[1];
         }
     }
 

@@ -38,6 +38,34 @@ fn reserve_click_delay(frames: u32, budget: &mut Budget) -> Option<PdcDelay> {
     Some(PdcDelay::new(frames))
 }
 
+fn cue_delay_bytes(frames: u32) -> u64 {
+    PdcDelay::estimate_bytes(frames) + std::mem::size_of::<PdcDelay>() as u64
+}
+
+fn reserve_cue_delays(plan: &mut RenderPlan, delays: &[u32], budget: &mut Budget) {
+    let (Some(cue), Some(mix)) = (plan.cue_plan.as_mut(), plan.mix_plan.as_deref_mut()) else {
+        return;
+    };
+    let taps = delays
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(i, frames)| frames > 0 && cue.cued_flags[i]);
+    let bytes = taps.clone().try_fold(0u64, |bytes, (_, frames)| {
+        if frames > crate::MAX_PDC_FRAMES {
+            return None;
+        }
+        bytes.checked_add(cue_delay_bytes(frames))
+    });
+    if bytes.is_none_or(|cost| budget.admit_bytes(cost).is_err()) {
+        cue.delay_budget_exceeded = true;
+        return;
+    }
+    for (i, frames) in taps {
+        mix.routes[i].cue_delay = Some(Box::new(PdcDelay::new(frames)));
+    }
+}
+
 /// Compiles a render plan from prepared assets without reading disk.
 pub fn compile(
     project: &Project,
@@ -337,6 +365,7 @@ fn compile_limited(
         output_pair: cue_output_pair,
         cued_bus_indices: cued_bus_indices.into_boxed_slice(),
         cued_flags: cued_flags.into_boxed_slice(),
+        delay_budget_exceeded: false,
     });
 
     for (bus, track) in buses.iter_mut().zip(project.tracks().iter()) {
@@ -472,6 +501,7 @@ fn compile_limited(
                 soloed: track.mix.solo,
                 solo_safe_state: solo_safe.then(|| BusState::new(solo_safe_target)),
                 solo_safe_target,
+                cue_delay: None,
                 root_delay: (mixer_pdc.root_delays[i] > 0)
                     .then(|| PdcDelay::new(mixer_pdc.root_delays[i])),
                 edge_delay: (mixer_pdc.edge_delays[i] > 0)
@@ -601,6 +631,7 @@ fn compile_limited(
             meter: project.meter_map().clone(),
         });
     }
+    reserve_cue_delays(&mut plan, &mixer_pdc.cue_delays, &mut budget);
     report_dangling_lanes(project, &mut diagnostics);
     diagnostics::sort(&mut diagnostics);
     let tail_frames = tail
@@ -905,6 +936,85 @@ mod click_budget {
             pump.render(&mut pcm);
             let first = pcm.chunks_exact(2).position(|pair| pair != [0.0, 0.0]);
             assert_eq!(first, admitted.then_some(Q as usize));
+        }
+    }
+
+    #[test]
+    fn cue_budget_admits_all_selected_delays_or_none_for_prepared_and_live_plans() {
+        use super::{
+            compile_live_with_plugin_latencies, compile_with_plugin_latencies, cue_delay_bytes,
+            reserve_cue_delays, AssetStore, BTreeMap, BypassPolicy, ModuleRegistry, Project,
+        };
+        use purloom_core::{Command, CueRouting, History};
+        const Q: u32 = 256;
+        let mut project = Project::new();
+        let mut history = History::new();
+        for name in ["dry A", "dry B", "delayed", "not cued"] {
+            history
+                .do_(&mut project, Command::AddTrack { name: name.into() })
+                .unwrap();
+        }
+        let ids: Vec<_> = project.tracks().iter().map(|track| track.id).collect();
+        let latencies = BTreeMap::from([(ids[2].0, Q)]);
+        let mut store = AssetStore::new(Default::default(), 1024);
+        let registry = ModuleRegistry::builtin();
+        let live = |project: &Project, store: &mut AssetStore| {
+            compile_live_with_plugin_latencies(project, store, &registry, 48_000, &latencies)
+                .unwrap()
+                .plan
+        };
+        assert!(live(&project, &mut store).monitor_cue_available());
+        history
+            .do_(
+                &mut project,
+                Command::SetCueRouting {
+                    cue: CueRouting {
+                        cued_tracks: ids[..3].iter().copied().collect(),
+                        ..CueRouting::default()
+                    },
+                },
+            )
+            .unwrap();
+        let extract = |plan: &mut RenderPlan| {
+            plan.mix_plan
+                .as_mut()
+                .unwrap()
+                .routes
+                .iter_mut()
+                .map(|r| r.cue_delay.take().map(|tap| tap.delay_frames()))
+                .collect::<Vec<_>>()
+        };
+        let mut offline = compile_with_plugin_latencies(
+            &project,
+            &store,
+            &registry,
+            48_000,
+            BypassPolicy::LatencyPreservingBypass,
+            &latencies,
+        )
+        .unwrap()
+        .plan;
+        assert!(offline.monitor_cue_available());
+        assert_eq!(extract(&mut offline), [Some(Q), Some(Q), None, None]);
+
+        let bytes = cue_delay_bytes(Q) * 2;
+        for available in [bytes - 1, bytes] {
+            let mut plan = live(&project, &mut store);
+            let selected = [Some(Q), Some(Q), None, None];
+            assert_eq!(extract(&mut plan), selected);
+            let mut budget = Budget::remaining(MAX_PLAN_BYTES - available);
+            let left = if available == bytes { 0 } else { available };
+            reserve_cue_delays(&mut plan, &[Q, Q, 0, Q], &mut budget);
+            let admitted = available == bytes;
+            assert_eq!(plan.monitor_cue_available(), admitted);
+            assert_eq!(plan.cue_plan.as_ref().unwrap().has_cued_tracks(), admitted);
+            assert!(plan.monitor_click_available());
+            assert_eq!(plan.delay_plan(), offline.delay_plan());
+            assert_eq!(budget, Budget::remaining(MAX_PLAN_BYTES - left));
+            assert_eq!(
+                extract(&mut plan),
+                if admitted { selected } else { [None; 4] }
+            );
         }
     }
 }

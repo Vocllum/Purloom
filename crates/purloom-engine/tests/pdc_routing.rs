@@ -1296,3 +1296,506 @@ fn live_metronome_pdc_256_matches_both_impulses() {
 fn live_metronome_pdc_4096_matches_both_impulses() {
     check_live_click_after_mixer_pdc(4096);
 }
+
+mod compile_common;
+
+#[derive(Clone, Copy, Debug)]
+enum CueTap {
+    Dry,
+    Wet,
+    Both,
+    GroupChild,
+    GroupOutput,
+}
+
+fn check_cue_pdc(tap: CueTap, live: bool) {
+    use purloom_audio_io::Pcm;
+    use purloom_core::{CueRouting, EdgeFades};
+    use purloom_engine::{
+        compile_live, host_pair, CueMix, DeviceFormat, ManualClock, MetronomeSynth, PumpConfig,
+    };
+    use std::sync::Arc;
+
+    const Q: usize = 4_096;
+    const TAIL: usize = 2_000;
+    const PREVIEW: usize = 37;
+    let mut studio = compile_common::Studio::new();
+    studio.run(Command::SetEdgeFades(EdgeFades {
+        length_us: 0,
+        ..EdgeFades::LEGACY
+    }));
+    let dry = studio.track();
+    let wet = studio.track();
+    for (id, name, amp) in [(dry, "dry.wav", 0.25), (wet, "wet.wav", 0.5)] {
+        let mut impulse = vec![0.0; 2 * (Q + TAIL)];
+        impulse[..2].fill(amp);
+        let asset = studio.float(name, &impulse, 2, RATE);
+        studio.clip(id, asset, 0, 0, (Q + TAIL) as i64);
+    }
+    studio.device(wet, "test.lat4096", 1, true, &[]);
+    let grouped = matches!(tap, CueTap::GroupChild | CueTap::GroupOutput);
+    let workers = if grouped { 2 } else { 1 };
+    let tap_track = if grouped {
+        let group = studio.track();
+        studio.run(Command::SetTrackKind {
+            id: group,
+            kind: TrackKind::Group,
+        });
+        studio.run(Command::SetTrackParent {
+            id: dry,
+            parent: Some(group),
+        });
+        studio.device(group, "test.lat64", 1, true, &[]);
+        if matches!(tap, CueTap::GroupOutput) {
+            group
+        } else {
+            dry
+        }
+    } else {
+        dry
+    };
+    let mut routing = CueRouting::default();
+    let expected_cue = match tap {
+        CueTap::Dry => {
+            routing.cued_tracks.insert(dry);
+            0.25
+        }
+        CueTap::Wet => {
+            routing.cued_tracks.insert(wet);
+            0.5
+        }
+        CueTap::Both | CueTap::GroupChild | CueTap::GroupOutput => {
+            routing.cued_tracks.extend([tap_track, wet]);
+            0.75
+        }
+    };
+    studio.run(Command::SetCueRouting { cue: routing });
+    let mut store = studio.store(DEFAULT_BUDGET_BYTES);
+    let compiled = if live {
+        compile_live(&studio.project, &mut store, &pdc_registry(), RATE).unwrap()
+    } else {
+        purloom_engine::prepare_assets(&studio.project, &mut store, RATE).unwrap();
+        compile(&studio.project, &store, &pdc_registry(), RATE).unwrap()
+    };
+    assert!(compiled.plan.monitor_cue_available());
+    let delays = compiled.plan.delay_plan();
+    assert_eq!(delays.total_latency_frames, Q as u32);
+    assert_eq!(
+        delays.buses[&dry.0].edge_delay_frames,
+        if grouped { 4032 } else { 4096 }
+    );
+    assert_eq!(delays.buses[&wet.0].edge_delay_frames, 0);
+    let config = PumpConfig {
+        stage_frames: 113,
+        declick: false,
+        ..PumpConfig::new(DeviceFormat::F32, 4)
+    };
+    let (mut control, mut pump) = host_pair(
+        EngineConfig::new(RATE).with_dag_workers(workers),
+        config,
+        compiled.plan,
+        Arc::new(ManualClock::new(0)),
+    )
+    .unwrap();
+    control.set_cue_mix(CueMix {
+        output_pair: Some(1),
+        ..CueMix::default()
+    });
+    control.set_metronome_enabled(live);
+    let mut preview = vec![0.0; TAIL * 2];
+    preview[2 * PREVIEW..2 * PREVIEW + 2].fill(0.125);
+    control
+        .preview_start(1, Arc::new(Pcm::new(2, preview.into()).unwrap()))
+        .unwrap();
+    control.play().unwrap();
+    let mut pcm = vec![f32::NAN; 4 * (Q + TAIL)];
+    for chunk in pcm.chunks_mut(257 * 4) {
+        pump.render(chunk);
+        assert!(!control.poll().faulted);
+    }
+
+    let mut synth = MetronomeSynth::new(RATE);
+    synth.set_enabled(live);
+    synth.set_gain(0.2);
+    let mut cue = vec![0.0; Q + TAIL];
+    synth.render_clicks(&mut cue[Q..], &mut [0.0; TAIL], true);
+    cue[Q] += expected_cue;
+    cue[PREVIEW] = 0.125;
+    for (i, (frame, monitor)) in pcm.chunks_exact(4).zip(cue).enumerate() {
+        let master = if i == Q { 0.75 } else { 0.0 };
+        for (sample, expected) in frame.iter().zip([master, master, monitor, monitor]) {
+            assert!((sample - expected).abs() < 1e-6,
+                "{tap:?}, frame {i}, {workers} workers: {frame:?}, expected master {master}, cue {monitor}");
+        }
+    }
+    assert_eq!(control.telemetry().take_peaks(), [0.75; 2]);
+}
+
+#[test]
+fn live_cue_pdc_dry_track_waits_for_the_master_and_click() {
+    check_cue_pdc(CueTap::Dry, true);
+}
+
+#[test]
+fn live_cue_pdc_wet_track_is_not_compensated_twice() {
+    check_cue_pdc(CueTap::Wet, true);
+}
+
+#[test]
+fn live_cue_pdc_combined_tracks_arrive_together_without_delaying_preview() {
+    check_cue_pdc(CueTap::Both, true);
+}
+
+#[test]
+fn live_cue_pdc_parallel_group_accounts_for_its_own_latency() {
+    check_cue_pdc(CueTap::GroupChild, true);
+    check_cue_pdc(CueTap::GroupOutput, true);
+}
+
+#[test]
+fn prepared_plan_sent_to_a_live_host_aligns_cue_without_a_launcher() {
+    check_cue_pdc(CueTap::Dry, false);
+}
+
+mod cue_transitions {
+    use super::{compile_common, pdc_registry, Command, EngineConfig, Project, RATE};
+    use purloom_core::{CueRouting, EdgeFades};
+    use purloom_engine::{compile_live, host_pair, CueMix, DeviceFormat, ManualClock, PumpConfig};
+    use std::sync::Arc;
+
+    const Q: usize = 256;
+    const CUT: usize = 61;
+    const BEFORE: [f32; 2] = [0.25, -0.375];
+    const AFTER: [f32; 2] = [-0.5, 0.125];
+
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Swap,
+        Seek,
+        Loop,
+    }
+
+    fn check(change: Change) {
+        let mut studio = compile_common::Studio::new();
+        studio.run(Command::SetEdgeFades(EdgeFades {
+            length_us: 0,
+            ..EdgeFades::LEGACY
+        }));
+        let dry = studio.track();
+        let slow = studio.track();
+        let mut samples = vec![0.0; 2 * 1600];
+        samples[2 * 19..2 * 20].copy_from_slice(&BEFORE);
+        samples[2 * 538..2 * 539].copy_from_slice(&AFTER);
+        let asset = studio.float("guide.wav", &samples, 2, RATE);
+        studio.clip(dry, asset, 0, 0, 1600);
+        studio.device(slow, "test.lat256", 1, true, &[]);
+        studio.run(Command::SetCueRouting {
+            cue: CueRouting {
+                cued_tracks: [dry].into(),
+                ..CueRouting::default()
+            },
+        });
+        let mut store = studio.store(compile_common::BUDGET);
+        let registry = pdc_registry();
+        let mut compile = |project: &Project| {
+            let plan = compile_live(project, &mut store, &registry, RATE)
+                .unwrap()
+                .plan;
+            assert_eq!(plan.delay_plan().buses[&dry.0].edge_delay_frames, Q as u32);
+            plan
+        };
+        let (mut control, mut pump) = host_pair(
+            EngineConfig::new(RATE),
+            PumpConfig {
+                stage_frames: 37,
+                declick: false,
+                ..PumpConfig::new(DeviceFormat::F32, 4)
+            },
+            compile(&studio.project),
+            Arc::new(ManualClock::new(0)),
+        )
+        .unwrap();
+        control.set_cue_mix(CueMix {
+            output_pair: Some(1),
+            ..CueMix::default()
+        });
+        if matches!(change, Change::Loop) {
+            control.set_loop(Some(7..98)).unwrap();
+            control.seek(7).unwrap();
+        }
+        control.play().unwrap();
+        let mut pcm = vec![f32::NAN; 4 * 900];
+        pump.render(&mut pcm[..4 * CUT]);
+        match change {
+            Change::Swap => {
+                studio.track();
+                control.swap_plan(compile(&studio.project)).unwrap();
+            }
+            Change::Seek => control.seek(512).unwrap(),
+            Change::Loop => {}
+        }
+        for block in pcm[4 * CUT..].chunks_mut(4 * 103) {
+            pump.render(block);
+            assert!(!control.poll().faulted);
+        }
+        for (frame, quad) in pcm.chunks_exact(4).enumerate() {
+            let [l, r] = match change {
+                Change::Swap if frame == Q + 19 => BEFORE,
+                Change::Swap if frame == Q + 538 => AFTER,
+                Change::Seek if frame == CUT + Q + (538 - 512) => AFTER,
+                Change::Loop if frame >= Q && (frame - Q) % 91 == 19 - 7 => BEFORE,
+                _ => [0.0; 2],
+            };
+            assert_eq!(quad, [l, r, l, r], "{change:?}, frame {frame}");
+        }
+    }
+
+    #[test]
+    fn live_cue_pdc_same_latency_swap_keeps_the_queued_stereo_hit() {
+        check(Change::Swap);
+    }
+
+    #[test]
+    fn live_cue_pdc_seek_drops_the_queued_hit_not_the_new_one() {
+        check(Change::Seek);
+    }
+
+    #[test]
+    fn live_cue_pdc_short_loop_preserves_each_pending_hit_once() {
+        check(Change::Loop);
+    }
+}
+
+mod cue_retarget {
+    use super::{compile_common, BTreeMap, Command, EngineConfig, ModuleRegistry, RATE};
+    use purloom_core::{CueRouting, EdgeFades};
+    use purloom_engine::{
+        compile_live_with_plugin_latencies, host_pair, DeviceFormat, ManualClock, PumpConfig,
+    };
+    use std::sync::Arc;
+    use Pick::*;
+
+    const BLOCK: usize = 5_117;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Pick {
+        Guide,
+        Other,
+        Off,
+    }
+
+    fn check(steps: &[(u32, Pick)]) {
+        let mut studio = compile_common::Studio::new();
+        studio.run(Command::SetEdgeFades(EdgeFades {
+            length_us: 0,
+            ..EdgeFades::LEGACY
+        }));
+        let guide = studio.track();
+        let other = studio.track();
+        let plugin = studio.track();
+        let frames = BLOCK * (steps.len() + 1);
+        let signal: Vec<_> = (0..frames)
+            .flat_map(|i| {
+                let phase = std::f32::consts::TAU * (i % 261) as f32 / 261.0;
+                [0.25, 0.5 + 0.125 * phase.cos()]
+            })
+            .collect();
+        let dry = studio.float("guide.wav", &signal, 2, RATE);
+        let alternate = studio.float("other.wav", &[-0.125, -0.375].repeat(frames), 2, RATE);
+        studio.clip(guide, dry, 0, 0, frames as i64);
+        studio.clip(other, alternate, 0, 0, frames as i64);
+        studio.mix(other, 1.0, 0.0, true, false);
+
+        let mut store = studio.store(compile_common::BUDGET);
+        let registry = ModuleRegistry::builtin();
+        let mut plan = |(q, pick)| {
+            let mut cue = CueRouting {
+                output_bus: Some(guide),
+                ..CueRouting::default()
+            };
+            match pick {
+                Guide => {
+                    cue.cued_tracks.insert(guide);
+                }
+                Other => {
+                    cue.cued_tracks.insert(other);
+                }
+                Off => {}
+            }
+            if *studio.project.cue_routing() != cue {
+                studio.run(Command::SetCueRouting { cue });
+            }
+            let map = BTreeMap::from([(plugin.0, q)]);
+            let compiled = compile_live_with_plugin_latencies(
+                &studio.project,
+                &mut store,
+                &registry,
+                RATE,
+                &map,
+            )
+            .unwrap();
+            assert_eq!(compiled.plan.delay_plan().total_latency_frames, q);
+            compiled.plan
+        };
+        let (mut control, mut pump) = host_pair(
+            EngineConfig::new(RATE),
+            PumpConfig {
+                stage_frames: 83,
+                declick: false,
+                ..PumpConfig::new(DeviceFormat::F32, 4)
+            },
+            plan(steps[0]),
+            Arc::new(ManualClock::new(0)),
+        )
+        .unwrap();
+        control.play().unwrap();
+        let mut pcm = vec![f32::NAN; 4 * BLOCK];
+        let mut previous: Option<f32> = None;
+        for (round, &(q, pick)) in steps.iter().enumerate() {
+            if round > 0 {
+                control.swap_plan(plan((q, pick))).unwrap();
+            }
+            let new_send = round == 0 || steps[round - 1].1 != pick;
+            for chunk in pcm.chunks_mut(4 * 239) {
+                pump.render(chunk);
+                assert!(!control.poll().faulted);
+            }
+            let q = q as usize;
+            for (i, frame) in pcm.chunks_exact(4).enumerate() {
+                let expected = match pick {
+                    _ if new_send && i < q => [0.0, 0.0],
+                    Guide => [frame[0], frame[1]],
+                    Other => [-0.125, -0.375],
+                    Off => [0.0, 0.0],
+                };
+                assert_eq!(
+                    &frame[2..],
+                    expected,
+                    "block {round}, Q{q}, {pick:?}, frame {i}"
+                );
+                if round > 0 || i >= q {
+                    assert_eq!(frame[0], 0.25);
+                    if let Some(last) = previous {
+                        assert!(
+                            (frame[1] - last).abs() < 0.01,
+                            "master jump at block {round}, frame {i}"
+                        );
+                    }
+                    previous = Some(frame[1]);
+                }
+            }
+            let t = (round + 1) * BLOCK - 1 - q;
+            assert_eq!(
+                &pcm[4 * BLOCK - 4..4 * BLOCK - 2],
+                &signal[2 * t..2 * t + 2]
+            );
+        }
+    }
+
+    #[test]
+    fn live_cue_pdc_stays_continuous_when_the_first_long_delay_appears_and_disappears() {
+        check(&[(0, Guide), (4096, Guide), (0, Guide)]);
+    }
+    #[test]
+    fn live_cue_pdc_follows_a_growing_tap_without_a_hole() {
+        check(&[(256, Guide), (4096, Guide), (0, Guide)]);
+    }
+    #[test]
+    fn live_cue_pdc_a_new_selection_cannot_inherit_another_tracks_ring() {
+        check(&[(256, Guide), (256, Other), (256, Off), (256, Guide)]);
+    }
+}
+
+#[test]
+#[ignore = "release callback timing; run on an idle machine"]
+fn six_passes_of_delayed_cue_and_click_at_a_128_frame_device_period() {
+    use purloom_core::{CueRouting, EdgeFades};
+    use purloom_engine::{
+        compile_live, host_pair, CueMix, DeviceFormat, ManualClock, MetronomeSynth, PumpConfig,
+    };
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const BAR: usize = 96_000;
+    const Q: usize = 4_096;
+    const PERIOD: usize = 128;
+    const BLOCKS: usize = (6 * BAR + Q) / PERIOD;
+
+    let mut studio = compile_common::Studio::new();
+    studio.run(Command::SetEdgeFades(EdgeFades {
+        length_us: 0,
+        ..EdgeFades::LEGACY
+    }));
+    let wave: Vec<_> = (0..BAR)
+        .map(|i| {
+            let phase = std::f64::consts::TAU * 997.0 * (i as f64) / f64::from(RATE);
+            (0.0125 * phase.sin()) as f32
+        })
+        .collect();
+    let stereo: Vec<_> = wave.iter().flat_map(|&s| [s, -s]).collect();
+    let asset = studio.float("loop.wav", &stereo, 2, RATE);
+    let mut cue = CueRouting::default();
+    for i in 0..16 {
+        let track = studio.track();
+        studio.clip(track, asset, 0, 0, BAR as i64);
+        cue.cued_tracks.insert(track);
+        if i == 0 {
+            studio.device(track, "test.lat4096", 1, true, &[]);
+        }
+    }
+    studio.run(Command::SetCueRouting { cue });
+    let mut store = studio.store(DEFAULT_BUDGET_BYTES);
+    let compiled = compile_live(&studio.project, &mut store, &pdc_registry(), RATE).unwrap();
+    assert_eq!(compiled.plan.delay_plan().total_latency_frames, Q as u32);
+    let (mut control, mut pump) = host_pair(
+        EngineConfig::new(RATE),
+        PumpConfig {
+            stage_frames: PERIOD,
+            declick: false,
+            ..PumpConfig::new(DeviceFormat::F32, 4)
+        },
+        compiled.plan,
+        Arc::new(ManualClock::new(0)),
+    )
+    .unwrap();
+    control.set_cue_mix(CueMix {
+        output_pair: Some(1),
+        ..CueMix::default()
+    });
+    control.set_loop(Some(0..BAR as i64)).unwrap();
+    control.set_metronome_enabled(true);
+    control.play().unwrap();
+    let mut times = Vec::with_capacity(BLOCKS);
+    let mut output = vec![f32::NAN; BLOCKS * PERIOD * 4];
+    for block in output.chunks_exact_mut(PERIOD * 4) {
+        let start = Instant::now();
+        pump.render(block);
+        times.push(start.elapsed());
+        assert!(!control.poll().faulted);
+    }
+    let mut synth = MetronomeSynth::new(RATE);
+    synth.set_enabled(true);
+    synth.set_gain(0.2);
+    let mut click = vec![0.0; BAR];
+    synth.render_clicks(&mut click, &mut vec![0.0; BAR], true);
+    for (frame, sample) in output.chunks_exact(4).enumerate() {
+        let (dry, beat) = if frame < Q {
+            (0.0, 0.0)
+        } else {
+            let i = (frame - Q) % BAR;
+            (16.0 * wave[i], click[i])
+        };
+        for (&got, want) in sample.iter().zip([dry, -dry, dry + beat, -dry + beat]) {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "frame {frame}: {sample:?}, dry {dry}, click {beat}"
+            );
+        }
+    }
+    let deadline = Duration::from_secs_f64(PERIOD as f64 / f64::from(RATE));
+    times.sort_unstable();
+    let total: Duration = times.iter().sum();
+    let late = times.iter().filter(|&&t| t > deadline).count();
+    eprintln!("16 tracks + 4 outs, {BLOCKS} callbacks, {total:?} render, p50 {:?}, p95 {:?}, p99 {:?}, max {:?}; {late} over {deadline:?}",
+        times[BLOCKS/2], times[BLOCKS*95/100], times[BLOCKS*99/100], times[BLOCKS-1]);
+    assert!(total < deadline * BLOCKS as u32);
+}

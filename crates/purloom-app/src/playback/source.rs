@@ -56,6 +56,12 @@ pub(super) fn live_compile_with_insert_layout(
                 "节拍器监听已停用：延迟补偿所需内存超出预算。工程音频不受影响。".to_owned(),
             );
         }
+        if !compiled.plan.monitor_cue_available() {
+            lines.insert(
+                0,
+                "轨道预听已停用：延迟补偿所需内存超出预算。主输出和素材试听不受影响。".to_owned(),
+            );
+        }
         let pdc_latency_frames = compiled.summary().total_latency_frames;
         let mut built: Built = compiled.plan.into();
         built.pdc_latency_frames = pdc_latency_frames;
