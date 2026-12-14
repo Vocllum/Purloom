@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -25,8 +25,8 @@ use purloom_app::{
 use purloom_audio_io::{encode_wav, Dither, OutputFormat, WavReader, WavSpec};
 use purloom_core::{AssetId, Command, Project, Tick, TrackId};
 use purloom_engine::{
-    BufferCaps, CapRange, CaptureInput, Choice, Clock, DeviceCaps, DeviceFormat, ManualClock, Pump,
-    Telemetry,
+    BufferCaps, CapRange, CaptureInput, Choice, ClickMix, Clock, DeviceCaps, DeviceFormat,
+    ManualClock, Pump, Telemetry,
 };
 use purloom_gfx::Rect;
 
@@ -340,6 +340,7 @@ impl Backend for SimOutBackend {
 #[derive(Clone)]
 pub struct SimPlaybackPort {
     pub live: Rc<RefCell<LivePlayback>>,
+    pub click_mix: Rc<Cell<ClickMix>>,
     pub out: SimOut,
     pub clock: Arc<ManualClock>,
 }
@@ -357,7 +358,12 @@ impl SimPlaybackPort {
                 folder.to_path_buf(),
             );
             let live = Rc::new(RefCell::new(LivePlayback::start(config, project)));
-            let handle = SimPlaybackPort { live, out, clock };
+            let handle = SimPlaybackPort {
+                live,
+                click_mix: Rc::new(Cell::new(ClickMix::default())),
+                out,
+                clock,
+            };
             *holder.borrow_mut() = Some(handle.clone());
             Box::new(PortAdapter(handle))
         })
@@ -509,6 +515,11 @@ impl PlaybackPort for PortAdapter {
 
     fn preview_ran_dry(&self, request: u64) -> bool {
         self.0.live.borrow().preview_ran_dry(request)
+    }
+
+    fn set_click_mix(&mut self, mix: ClickMix) {
+        self.0.live.borrow_mut().set_click_mix(mix);
+        self.0.click_mix.set(mix);
     }
 
     fn set_preview_gain(&mut self, linear: f32) {

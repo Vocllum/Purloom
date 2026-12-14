@@ -105,7 +105,11 @@ impl V2Controller {
             startup_probe,
         };
         controller.reconcile_vm_with_studio();
-        if !bundled_text {
+        if bundled_text {
+            controller
+                .studio
+                .set_click_mix(controller.settings_runtime.profile.click_mix());
+        } else {
             let rt = std::mem::replace(
                 &mut controller.settings_runtime,
                 super::actions_settings::V2SettingsRuntime::in_memory(),

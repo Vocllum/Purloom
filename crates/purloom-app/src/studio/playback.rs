@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, Tick, TrackId};
-use purloom_engine::HostedPluginSlot;
+use purloom_engine::{ClickMix, HostedPluginSlot};
 
 use super::{refused, NoticeKind, RecordingActivity, Studio, StudioEvent};
 use crate::audio::{MidiRouting, PreviewOutput};
@@ -209,11 +209,23 @@ impl Audio {
 }
 
 impl Studio {
+    pub fn set_click_mix(&mut self, mix: ClickMix) {
+        self.click_mix = mix;
+        self.publish_click_mix();
+    }
+
+    pub(super) fn publish_click_mix(&mut self) {
+        if let Some(port) = self.audio.port() {
+            port.set_click_mix(self.click_mix);
+        }
+    }
+
     pub fn attach_playback(&mut self, port: Box<dyn PlaybackPort>) {
         self.interrupt_recording_clock();
         self.audio.attach(port);
         self.meter_bank.rt_probe_attached = false;
         self.audio.set_dag_workers(self.dag_workers);
+        self.publish_click_mix();
         let whole = ChangeSet {
             global: true,
             ..ChangeSet::default()

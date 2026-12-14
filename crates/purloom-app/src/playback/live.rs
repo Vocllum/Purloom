@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use purloom_audio_io::Pcm;
 use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, Tick, TrackId};
 use purloom_engine::{
-    Clock, EngineError, HostedPluginMonitor, HostedPluginSlot, Preference, PreviewStream,
+    ClickMix, Clock, EngineError, HostedPluginMonitor, HostedPluginSlot, Preference, PreviewStream,
     MAX_DAG_WORKERS, MAX_PLAN_FRAMES,
 };
 
@@ -132,6 +132,7 @@ pub struct LivePlayback {
     dag_workers: usize,
     muted: bool,
     metronome_enabled: bool,
+    click_mix: ClickMix,
     insert_layout: Arc<Mutex<InsertLayout>>,
     bus_inserts: BTreeMap<u64, BusInserts>,
 }
@@ -186,6 +187,7 @@ impl LivePlayback {
             dag_workers: dag_workers.clamp(1, MAX_DAG_WORKERS),
             muted,
             metronome_enabled: project.studio_flags().metronome_enabled,
+            click_mix: ClickMix::default(),
             insert_layout: Arc::default(),
             bus_inserts: BTreeMap::new(),
         };
@@ -280,6 +282,7 @@ impl LivePlayback {
                 };
                 let mut session =
                     Session::start_workbench(inputs, tables).with_dag_workers(self.dag_workers);
+                session.set_click_mix(self.click_mix);
                 session.set_metronome_enabled(self.metronome_enabled);
                 session.arm_midi(self.midi_arm.map(|track| track.0));
                 self.session = Some(session);
@@ -851,6 +854,15 @@ impl PlaybackPort for LivePlayback {
         self.session
             .as_ref()
             .is_some_and(|session| session.preview_ran_dry(request))
+    }
+
+    fn set_click_mix(&mut self, mix: ClickMix) {
+        if self.click_mix != mix {
+            self.click_mix = mix;
+            if let Some(session) = self.session.as_mut() {
+                session.set_click_mix(mix);
+            }
+        }
     }
 
     fn set_preview_gain(&mut self, linear: f32) {

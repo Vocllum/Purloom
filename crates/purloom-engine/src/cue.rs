@@ -1,5 +1,65 @@
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+
+pub(crate) struct MonitorBuffers<'a> {
+    pub(crate) cue: &'a mut [f32],
+    pub(crate) click: &'a mut [f32],
+}
+
+impl MonitorBuffers<'_> {
+    pub(crate) fn slice(&mut self, frames: std::ops::Range<usize>) -> MonitorBuffers<'_> {
+        let range = frames.start * 2..frames.end * 2;
+        MonitorBuffers {
+            cue: &mut self.cue[range.clone()],
+            click: &mut self.click[range],
+        }
+    }
+}
+
+/// Physical monitoring destinations only, never a signal in a project bus or export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickRoute {
+    Master,
+    Cue,
+    Both,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClickMix {
+    pub gain: f32,
+    pub route: ClickRoute,
+}
+
+impl Default for ClickMix {
+    fn default() -> Self {
+        Self {
+            gain: 0.2,
+            route: ClickRoute::Cue,
+        }
+    }
+}
+
+impl ClickMix {
+    fn pack(self) -> u64 {
+        (u64::from(self.gain.clamp(0.0, 1.0).to_bits()) << 32)
+            | match self.route {
+                ClickRoute::Master => 0,
+                ClickRoute::Cue => 1,
+                ClickRoute::Both => 2,
+            }
+    }
+
+    fn unpack(word: u64) -> Self {
+        Self {
+            gain: f32::from_bits((word >> 32) as u32),
+            route: match word as u32 {
+                0 => ClickRoute::Master,
+                1 => ClickRoute::Cue,
+                _ => ClickRoute::Both,
+            },
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CueMix {
@@ -49,6 +109,7 @@ pub(crate) struct CueShared {
     output_pair: AtomicI32,
     overridden: AtomicBool,
     metronome: AtomicBool,
+    click_mix: AtomicU64,
 }
 
 impl Default for CueShared {
@@ -59,6 +120,7 @@ impl Default for CueShared {
             output_pair: AtomicI32::new(-1),
             overridden: AtomicBool::new(false),
             metronome: AtomicBool::new(false),
+            click_mix: AtomicU64::new(ClickMix::default().pack()),
         }
     }
 }
@@ -70,6 +132,12 @@ impl CueShared {
 
     pub(crate) fn set_metronome_enabled(&self, enabled: bool) {
         self.metronome.store(enabled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_click_mix(&self, mix: ClickMix) {
+        if mix.gain.is_finite() && mix.gain >= 0.0 {
+            self.click_mix.store(mix.pack(), Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn set(&self, mix: CueMix) {
@@ -116,6 +184,10 @@ impl CueBus {
 
     pub(crate) fn metronome_enabled(&self) -> bool {
         self.shared.metronome.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn click_mix(&self) -> ClickMix {
+        ClickMix::unpack(self.shared.click_mix.load(Ordering::Relaxed))
     }
 
     pub(crate) fn current_mix(&self, plan: Option<&CuePlan>) -> CueMix {

@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::cue::MonitorBuffers;
 use crate::launcher::LauncherAction;
 use crate::live::LiveEvent;
 use crate::midi::take_events;
@@ -264,7 +265,7 @@ impl Declick {
         &mut self,
         processor: &mut Processor,
         block: &mut [f32],
-        mut cue_block: Option<&mut [f32]>,
+        mut monitors: Option<MonitorBuffers<'_>>,
         events: &mut [(usize, LiveEvent)],
         telemetry: &Telemetry,
     ) {
@@ -275,9 +276,7 @@ impl Declick {
             match self.phase {
                 Phase::Steady => {
                     let rest = take_events(events, &mut taken, done, frames - done);
-                    let cue_piece = cue_block
-                        .as_deref_mut()
-                        .map(|c| &mut c[done * 2..frames * 2]);
+                    let cue_piece = monitors.as_mut().map(|m| m.slice(done..frames));
                     processor.render_with_cue::<true>(
                         &mut block[done * 2..frames * 2],
                         cue_piece,
@@ -288,9 +287,7 @@ impl Declick {
                 Phase::Down => {
                     let span = (frames - done).min(self.level as usize);
                     let piece = &mut block[done * 2..(done + span) * 2];
-                    let cue_piece = cue_block
-                        .as_deref_mut()
-                        .map(|c| &mut c[done * 2..(done + span) * 2]);
+                    let cue_piece = monitors.as_mut().map(|m| m.slice(done..done + span));
                     let batch = take_events(events, &mut taken, done, span);
                     processor.render_with_cue::<true>(piece, cue_piece, batch);
                     self.fade_down(piece);
@@ -305,9 +302,7 @@ impl Declick {
                 Phase::Up => {
                     let span = (frames - done).min((self.ramp - self.level) as usize);
                     let piece = &mut block[done * 2..(done + span) * 2];
-                    let cue_piece = cue_block
-                        .as_deref_mut()
-                        .map(|c| &mut c[done * 2..(done + span) * 2]);
+                    let cue_piece = monitors.as_mut().map(|m| m.slice(done..done + span));
                     let batch = take_events(events, &mut taken, done, span);
                     processor.render_with_cue::<true>(piece, cue_piece, batch);
                     self.fade_up(piece);

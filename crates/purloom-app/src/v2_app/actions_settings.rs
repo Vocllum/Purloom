@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use purloom_audio_io::atomic_write_bytes;
 use purloom_core::{AssetStatus, Command as CoreCommand, EdgeFadeMode, EdgeFades, TrackId};
-use purloom_engine::{PluginDescriptor, PluginStatus, WorkerFence};
+use purloom_engine::{ClickMix, ClickRoute, PluginDescriptor, PluginStatus, WorkerFence};
 use purloom_features::{
     ClapPluginEntryVm, ClapPluginStatusVm, SettingsDialogVm, ShortcutEntryVm, V2Action,
 };
@@ -117,6 +117,28 @@ impl Default for V2SettingsProfile {
 }
 
 impl V2SettingsProfile {
+    fn click_db(&self) -> f32 {
+        if self.metronome_volume_db.is_finite() {
+            self.metronome_volume_db.clamp(-48.0, 0.0)
+        } else {
+            -6.0
+        }
+    }
+
+    pub(super) fn click_mix(&self) -> ClickMix {
+        let gain = if self.metronome_muted {
+            0.0
+        } else {
+            0.2 * 10.0_f32.powf((self.click_db() + 6.0) / 20.0)
+        };
+        let route = match self.metronome_routing.trim() {
+            "Cue Bus" => ClickRoute::Cue,
+            "Master + Cue" => ClickRoute::Both,
+            _ => ClickRoute::Master,
+        };
+        ClickMix { gain, route }
+    }
+
     pub fn sanitized(mut self) -> Self {
         self.autosave_interval_secs = self.autosave_interval_secs.clamp(15, 3600);
         self.default_fade_ms = if self.default_fade_ms.is_finite() {
@@ -126,11 +148,7 @@ impl V2SettingsProfile {
         };
         self.sample_rate = self.sample_rate.clamp(22_050, 384_000);
         self.buffer_size = self.buffer_size.clamp(32, 4_096);
-        self.metronome_volume_db = if self.metronome_volume_db.is_finite() {
-            self.metronome_volume_db.clamp(-48.0, 0.0)
-        } else {
-            -6.0
-        };
+        self.metronome_volume_db = self.click_db();
         self.count_in_bars = self.count_in_bars.min(8);
         self.dag_workers = self.dag_workers.clamp(1, purloom_engine::MAX_DAG_WORKERS);
         if self.audio_driver.trim().is_empty() {
@@ -139,9 +157,12 @@ impl V2SettingsProfile {
         if self.output_device.trim().is_empty() {
             self.output_device = "System Default Output".to_owned();
         }
-        if self.metronome_routing.trim().is_empty() {
-            self.metronome_routing = "Master".to_owned();
-        }
+        self.metronome_routing = METRONOME_ROUTINGS
+            .iter()
+            .copied()
+            .find(|&route| route == self.metronome_routing.trim())
+            .unwrap_or("Master")
+            .to_owned();
         if self
             .custom_theme_id
             .as_deref()
@@ -875,20 +896,30 @@ impl V2Controller {
             V2Action::AdjustMetronomeVolumeDb(db) => {
                 let mut rt =
                     std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
-                let _ = self.set_metronome_preferences(&mut rt, Some(*db), None, None, None);
+                if let Err(error) =
+                    self.set_metronome_preferences(&mut rt, Some(*db), None, None, None)
+                {
+                    self.record_error(error);
+                }
                 self.settings_runtime = rt;
             }
             V2Action::ToggleMetronomeMute => {
                 let next = !self.settings_runtime.profile.metronome_muted;
                 let mut rt =
                     std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
-                let _ = self.set_metronome_preferences(&mut rt, None, Some(next), None, None);
+                if let Err(error) =
+                    self.set_metronome_preferences(&mut rt, None, Some(next), None, None)
+                {
+                    self.record_error(error);
+                }
                 self.settings_runtime = rt;
             }
             V2Action::CycleMetronomeRouting => {
                 let mut rt =
                     std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
-                let _ = self.cycle_metronome_routing(&mut rt);
+                if let Err(error) = self.cycle_metronome_routing(&mut rt) {
+                    self.record_error(error);
+                }
                 self.settings_runtime = rt;
             }
             V2Action::CycleCountInBars => {
@@ -1337,6 +1368,7 @@ impl V2Controller {
         self.workbench.vm.latency_ms = lat;
         self.workbench.vm.audio_summary.latency_ms = lat;
 
+        self.studio.set_click_mix(p.click_mix());
         self.studio.set_dag_workers(p.dag_workers);
         self.custom_backdrop_source_path = None;
         self.workbench.set_theme(p.theme);
@@ -1594,13 +1626,14 @@ impl V2Controller {
             runtime.profile.metronome_muted = m;
         }
         if let Some(r) = routing {
-            if !r.trim().is_empty() {
+            if METRONOME_ROUTINGS.contains(&r.trim()) {
                 runtime.profile.metronome_routing = r.trim().to_owned();
             }
         }
         if let Some(bars) = count_in_bars {
             runtime.profile.count_in_bars = bars.min(8);
         }
+        self.studio.set_click_mix(runtime.profile.click_mix());
         runtime.persist_profile()
     }
 
@@ -1641,8 +1674,7 @@ impl V2Controller {
             .position(|&r| r == runtime.profile.metronome_routing)
             .map_or(0, |i| (i + 1) % METRONOME_ROUTINGS.len());
         let next = METRONOME_ROUTINGS[idx].to_owned();
-        runtime.profile.metronome_routing = next.clone();
-        runtime.persist_profile()?;
+        self.set_metronome_preferences(runtime, None, None, Some(next.clone()), None)?;
         Ok(next)
     }
 

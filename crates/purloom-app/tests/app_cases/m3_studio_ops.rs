@@ -758,7 +758,7 @@ fn mpe_chords_key_detection_clip_inspector_quantize_consolidate_and_bounce() {
 
 mod metronome_live {
     use super::write_sine_wav;
-    use crate::e2e_r2_support::{read_wav_f32, HeadlessStudio};
+    use crate::e2e_r2_support::{read_wav_f32, HeadlessStudio, SimPlaybackPort};
     use crate::studio_e2e_support::gestures::ctx;
     use purloom_app::studio::Request;
     use purloom_app::{AppAction, Applied, ExportRequest};
@@ -818,14 +818,18 @@ mod metronome_live {
     }
 
     fn pull(hs: &mut HeadlessStudio, frames: usize) -> Vec<f32> {
-        let port = hs.port();
+        let pcm = render(&hs.port(), frames);
+        hs.poll();
+        pcm
+    }
+
+    fn render(port: &SimPlaybackPort, frames: usize) -> Vec<f32> {
         let mut pcm = Vec::with_capacity(2 * frames);
         for at in (0..frames).step_by(511) {
             let n = (frames - at).min(511);
             pcm.extend(port.render(n));
             port.advance(n as u64 * 1_000_000_000 / u64::from(RATE));
         }
-        hs.poll();
         assert!(pcm.iter().all(|x| x.is_finite()));
         pcm
     }
@@ -939,5 +943,147 @@ mod metronome_live {
         assert!(hs.studio.metronome_enabled());
         play(&mut hs);
         click(&pull(&mut hs, 64), 0);
+    }
+
+    mod preferences {
+        use super::*;
+        use crate::e2e_r2_support::MS;
+        use purloom_app::studio::{Services, Studio};
+        use purloom_app::{v2_app::V2SettingsRuntime, QueuedV2Dialogs, V2Controller};
+        use purloom_engine::ClickRoute;
+        use purloom_features::V2Action;
+        use std::path::Path;
+
+        fn session(tag: &str) -> HeadlessStudio {
+            let mut hs = silent_song(tag);
+            assert!(hs.studio.set_metronome_enabled(true).changed);
+            hs.studio.request(Request::Save);
+            hs.idle();
+            assert!(!hs.studio.is_dirty());
+            play(&mut hs);
+            hs
+        }
+
+        fn controls(studio: Studio, dir: &Path) -> V2Controller {
+            let mut app =
+                V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
+            app.set_settings_runtime(V2SettingsRuntime::in_directory(dir));
+            app
+        }
+
+        fn peak(pcm: &[f32]) -> f32 {
+            click(pcm, 0);
+            pcm[..512].iter().fold(0.0_f32, |p, x| p.max(x.abs()))
+        }
+
+        fn expect_db(regular: f32, pcm: &[f32], db: f32) {
+            let measured = peak(pcm) / regular;
+            let expected = 10.0_f32.powf((db + 6.0) / 20.0);
+            assert!(
+                (measured - expected).abs() < 1e-5,
+                "{db} dB: ratio {measured}, expected {expected}"
+            );
+        }
+
+        #[test]
+        fn volume_and_mute_change_the_live_signal_without_editing_or_restarting() {
+            let hs = session("click-live-prefs");
+            let port = hs.port();
+            let mut app = controls(hs.studio, hs.temp.path());
+            let snapshot = app.studio().project().snapshot();
+            let history = app.studio().history().undo_len();
+            let before = port.live.borrow().stats();
+            let clock = port.out.telemetry();
+
+            click(&render(&port, BEAT), 0);
+            let normal = peak(&render(&port, BEAT));
+            app.dispatch_actions(&[V2Action::AdjustMetronomeVolumeDb(-9.0)]);
+            expect_db(normal, &render(&port, BEAT), -9.0);
+            app.dispatch_actions(&[V2Action::AdjustMetronomeVolumeDb(-3.0)]);
+            expect_db(normal, &render(&port, 256), -3.0);
+            app.dispatch_actions(&[V2Action::ToggleMetronomeMute]);
+            silent(&render(&port, BEAT));
+
+            app.poll_and_sync(hs.now + 2.1);
+            assert!(clock.is_playing());
+            assert_eq!(clock.position(), (4 * BEAT + 256) as i64);
+            assert!(app.studio().metronome_enabled());
+            assert_eq!(app.studio().project(), &snapshot);
+            assert_eq!(app.studio().history().undo_len(), history);
+            assert!(!app.studio().is_dirty());
+            let after = port.live.borrow().stats();
+            assert_eq!(after.requests, before.requests);
+            assert_eq!(after.plan_version, before.plan_version);
+            assert_eq!(after.restarts, before.restarts);
+        }
+
+        #[test]
+        fn route_cycle_reaches_the_port_and_never_doubles_a_shared_stereo_pair() {
+            let hs = session("click-stereo-routes");
+            let port = hs.port();
+            let mut app = controls(hs.studio, hs.temp.path());
+            click(&render(&port, BEAT), 0);
+            assert_eq!(port.click_mix.get().route, ClickRoute::Master);
+            let normal = peak(&render(&port, BEAT));
+            for (name, route) in [
+                ("Cue Bus", ClickRoute::Cue),
+                ("Master + Cue", ClickRoute::Both),
+            ] {
+                app.dispatch_actions(&[V2Action::CycleMetronomeRouting]);
+                assert_eq!(port.click_mix.get().route, route);
+                assert_eq!(
+                    V2SettingsRuntime::in_directory(hs.temp.path())
+                        .profile
+                        .metronome_routing,
+                    name
+                );
+                expect_db(normal, &render(&port, BEAT), -6.0);
+            }
+            app.dispatch_actions(&[V2Action::CycleMetronomeRouting]);
+            assert_eq!(port.click_mix.get().route, ClickRoute::Master);
+            assert!(!app.studio().is_dirty());
+        }
+
+        #[test]
+        fn saved_mute_and_level_are_applied_on_load_and_survive_rebuilding_live_audio() {
+            let mut hs = session("click-load-restart");
+            let port = hs.port();
+            let studio = std::mem::replace(&mut hs.studio, Studio::empty(Services::headless()));
+            let mut app = controls(studio, hs.temp.path());
+            app.dispatch_actions(&[
+                V2Action::AdjustMetronomeVolumeDb(-12.0),
+                V2Action::CycleMetronomeRouting,
+                V2Action::ToggleMetronomeMute,
+            ]);
+            let saved = V2SettingsRuntime::in_directory(hs.temp.path());
+            assert_eq!(saved.profile.metronome_volume_db, -12.0);
+            assert_eq!(saved.profile.metronome_routing, "Cue Bus");
+            assert!(saved.profile.metronome_muted);
+            app.set_settings_runtime(V2SettingsRuntime::in_memory());
+            click(&render(&port, BEAT), 0);
+            let normal = peak(&render(&port, BEAT));
+            app.set_settings_runtime(saved);
+            silent(&render(&port, BEAT));
+            app.dispatch_actions(&[V2Action::ToggleMetronomeMute]);
+            assert_eq!(port.click_mix.get().route, ClickRoute::Cue);
+            expect_db(normal, &render(&port, 256), -12.0);
+
+            std::mem::swap(&mut hs.studio, app.studio_mut());
+            drop(app);
+            assert_eq!(
+                hs.studio.perform(AppAction::StopOrHome, ctx()),
+                Applied::default()
+            );
+            pull(&mut hs, 512);
+            let restarts = port.live.borrow().stats().restarts;
+            port.advance(1200 * MS);
+            assert!(hs.studio.restart_audio().message.is_none());
+            hs.settle_audio();
+            assert_eq!(port.live.borrow().stats().restarts, restarts + 1);
+            play(&mut hs);
+            let pcm = pull(&mut hs, BEAT + 256);
+            expect_db(normal, &pcm[2 * BEAT..], -12.0);
+            assert!(!hs.studio.is_dirty());
+        }
     }
 }

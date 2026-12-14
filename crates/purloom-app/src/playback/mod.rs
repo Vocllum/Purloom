@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use purloom_audio_io::Pcm;
 use purloom_core::{ChangeSet, LoopRange, Project, Tick, TrackId};
-use purloom_engine::{HostedPluginSlot, PreviewStream};
+use purloom_engine::{ClickMix, HostedPluginSlot, PreviewStream};
 pub use purloom_engine::{
     LaunchTiming, LauncherAction, LauncherSource, LauncherState, PreviewPhase,
 };
@@ -171,6 +171,7 @@ pub trait PlaybackPort {
     fn preview_ran_dry(&self, _request: u64) -> bool {
         false
     }
+    fn set_click_mix(&mut self, _mix: ClickMix) {}
     fn set_preview_gain(&mut self, _linear: f32) {}
     fn preview_played_frames(&self, _request: u64, _output: PreviewOutput) -> Option<u64> {
         None

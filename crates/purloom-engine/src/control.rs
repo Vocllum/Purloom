@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::bus_peaks::BusPeakReader;
-use crate::cue::{CueMix, CueShared};
+use crate::cue::{ClickMix, CueMix, CueShared};
 use crate::dsp_probe::DspProbeConsumer;
 use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::preview::{preview_channel, PreviewError, PreviewPhase, PreviewSender, PreviewStream};
@@ -73,9 +73,14 @@ impl HostControl {
         self.preview.in_flight()
     }
 
-    /// Enable the live transport click on the cue bus without changing the render plan.
+    /// Enable the live monitor click without changing the render plan.
     pub fn set_metronome_enabled(&self, enabled: bool) {
         self.cue_shared.set_metronome_enabled(enabled);
+    }
+
+    /// Set the monitor click independently of track cueing and file preview.
+    pub fn set_click_mix(&self, mix: ClickMix) {
+        self.cue_shared.set_click_mix(mix);
     }
 
     pub fn set_cue_mix(&self, mix: CueMix) {

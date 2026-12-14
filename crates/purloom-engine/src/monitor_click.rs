@@ -49,6 +49,10 @@ impl MonitorClick {
         }
     }
 
+    pub(crate) fn set_gain(&mut self, gain: f32) {
+        self.voice.set_gain(gain);
+    }
+
     pub(crate) fn reset(&mut self) {
         self.voice.reset_grid();
         self.next_frame = None;

@@ -4,7 +4,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use crate::cue::{CueBus, CueShared};
+use crate::cue::{ClickRoute, CueBus, CueShared, MonitorBuffers};
 use crate::midi::{take_events, MidiConsumers, MidiIntake, Window};
 use crate::panic_hook;
 use crate::plan::{MAX_ENGINE_RATE, MIN_ENGINE_RATE};
@@ -164,6 +164,7 @@ pub struct Pump {
     processor: Processor,
     stage: Box<[f32]>,
     cue_stage: Box<[f32]>,
+    click_stage: Box<[f32]>,
     cue_bus: CueBus,
     telemetry: Arc<Telemetry>,
     clock: Arc<dyn Clock>,
@@ -199,6 +200,7 @@ impl Pump {
             processor,
             stage: vec![0.0; config.stage_frames * 2].into_boxed_slice(),
             cue_stage: vec![0.0; config.stage_frames * 2].into_boxed_slice(),
+            click_stage: vec![0.0; config.stage_frames * 2].into_boxed_slice(),
             cue_bus: CueBus::new(CueShared::new()),
             telemetry: Arc::new(Telemetry::new()),
             clock,
@@ -328,19 +330,20 @@ impl Pump {
     fn process_all<T: DeviceSample>(&mut self, out: &mut [T]) -> Rendered {
         self.declick.drain(&mut self.processor, &self.telemetry);
         self.processor.apply_commands();
-        self.processor
-            .set_metronome_enabled(self.cue_bus.metronome_enabled());
+        let mix = self.cue_bus.click_mix();
+        let click = (self.cue_bus.metronome_enabled() && mix.gain > 0.0).then_some(mix.route);
+        self.processor.set_metronome(click.is_some(), mix.gain);
         self.processor.clear_bus_peaks();
         if let Some(preview) = self.preview.as_mut() {
             preview.begin();
         }
         let exit = if self.channels == 2 {
             match T::as_f32_mut(out) {
-                Some(samples) => self.render_direct(samples),
-                None => self.render_staged(out),
+                Some(samples) => self.render_direct(samples, click),
+                None => self.render_staged(out, click),
             }
         } else {
-            self.render_staged(out)
+            self.render_staged(out, click)
         };
         if self.telemetry.is_muted() {
             out.fill(T::SILENCE);
@@ -356,7 +359,7 @@ impl Pump {
         }
     }
 
-    fn render_direct(&mut self, out: &mut [f32]) -> Exit {
+    fn render_direct(&mut self, out: &mut [f32], click: Option<ClickRoute>) -> Exit {
         let (body, tail) = out.split_at_mut(out.len() / 2 * 2);
         tail.fill(0.0);
         let has_cued = self.processor.needs_cue_render();
@@ -374,7 +377,10 @@ impl Pump {
                 self.declick.process_with_cue(
                     &mut self.processor,
                     slice,
-                    Some(cue_slice),
+                    Some(MonitorBuffers {
+                        cue: cue_slice,
+                        click: &mut self.click_stage[..piece * 2],
+                    }),
                     batch,
                     &self.telemetry,
                 );
@@ -383,9 +389,18 @@ impl Pump {
                     preview.mix(cue_slice);
                 }
                 let cue_mix = self.cue_bus.current_mix(self.processor.cue_plan());
+                if let Some(route) = click {
+                    route_click(
+                        route,
+                        cue_mix.output_pair,
+                        &self.click_stage[..piece * 2],
+                        slice,
+                        cue_slice,
+                    );
+                }
                 let cue_peaks = self.cue_bus.process(cue_slice, cue_mix);
                 self.telemetry.raise_cue_peaks(cue_peaks);
-                if cue_mix.output_pair.is_none() && cue_peaks != [0.0, 0.0] {
+                if cue_mix.output_pair.unwrap_or(0) == 0 && cue_peaks != [0.0, 0.0] {
                     mix_cue_into(slice, cue_slice);
                 }
                 done += piece;
@@ -407,7 +422,7 @@ impl Pump {
                 }
                 let cue_peaks = self.cue_bus.process(cue_slice, cue_mix);
                 self.telemetry.raise_cue_peaks(cue_peaks);
-                if cue_mix.output_pair.is_none() && cue_peaks != [0.0, 0.0] {
+                if cue_mix.output_pair.unwrap_or(0) == 0 && cue_peaks != [0.0, 0.0] {
                     mix_cue_into(chunk, cue_slice);
                 }
             }
@@ -415,7 +430,7 @@ impl Pump {
         exit
     }
 
-    fn render_staged<T: DeviceSample>(&mut self, out: &mut [T]) -> Exit {
+    fn render_staged<T: DeviceSample>(&mut self, out: &mut [T], click: Option<ClickRoute>) -> Exit {
         let channels = self.channels;
         let frames = out.len() / channels;
         let (body, tail) = out.split_at_mut(frames * channels);
@@ -434,7 +449,10 @@ impl Pump {
                 self.declick.process_with_cue(
                     &mut self.processor,
                     stage,
-                    Some(cue_stage),
+                    Some(MonitorBuffers {
+                        cue: cue_stage,
+                        click: &mut self.click_stage[..piece * 2],
+                    }),
                     batch,
                     &self.telemetry,
                 );
@@ -448,6 +466,15 @@ impl Pump {
                 preview.mix(cue_stage);
             }
             let cue_mix = self.cue_bus.current_mix(self.processor.cue_plan());
+            if let Some(route) = click.filter(|_| has_cued) {
+                route_click(
+                    route,
+                    cue_mix.output_pair,
+                    &self.click_stage[..piece * 2],
+                    stage,
+                    cue_stage,
+                );
+            }
             let cue_peaks = self.cue_bus.process(cue_stage, cue_mix);
             self.telemetry.raise_cue_peaks(cue_peaks);
             if let Some(pair) = cue_mix
@@ -463,7 +490,7 @@ impl Pump {
                     self.output_frames + done as u64,
                 );
             } else {
-                if cue_peaks != [0.0, 0.0] {
+                if cue_mix.output_pair.unwrap_or(0) == 0 && cue_peaks != [0.0, 0.0] {
                     mix_cue_into(stage, cue_stage);
                 }
                 convert(
@@ -543,6 +570,24 @@ fn clamp_stereo(block: &mut [f32]) -> Exit {
         }
     }
     exit
+}
+
+// Monitor the click after the master meter and DSP taps, once per physical pair.
+fn route_click(
+    route: ClickRoute,
+    pair: Option<u16>,
+    click: &[f32],
+    master: &mut [f32],
+    cue: &mut [f32],
+) {
+    if route != ClickRoute::Cue {
+        mix_cue_into(master, click);
+    }
+    if route == ClickRoute::Cue || (route == ClickRoute::Both && pair.unwrap_or(0) != 0) {
+        for (sample, tone) in cue.iter_mut().zip(click) {
+            *sample += tone;
+        }
+    }
 }
 
 fn mix_cue_into(master: &mut [f32], cue: &[f32]) {

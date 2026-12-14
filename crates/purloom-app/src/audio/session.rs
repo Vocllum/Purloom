@@ -11,10 +11,10 @@ use std::sync::Arc;
 use purloom_audio_io::Pcm;
 use purloom_core::TempoMap;
 use purloom_engine::{
-    host_with_midi, BufferChoice, BusMix, Choice, Clock, DeviceCaps, DriverEvent, DspProbeConsumer,
-    EngineConfig, EngineError, FaultCause, HostControl, HostedPluginSlot, LaunchTiming,
-    LauncherAction, LauncherState, PanicLocation, Preference, PreviewError, PreviewPhase,
-    PreviewStream, PumpConfig, Telemetry, MAX_DAG_WORKERS, MAX_PLAN_FRAMES,
+    host_with_midi, BufferChoice, BusMix, Choice, ClickMix, Clock, DeviceCaps, DriverEvent,
+    DspProbeConsumer, EngineConfig, EngineError, FaultCause, HostControl, HostedPluginSlot,
+    LaunchTiming, LauncherAction, LauncherState, PanicLocation, Preference, PreviewError,
+    PreviewPhase, PreviewStream, PumpConfig, Telemetry, MAX_DAG_WORKERS, MAX_PLAN_FRAMES,
 };
 
 use super::backend::{driver_bits, Backend, BackendError, EventSink, RunningStream};
@@ -199,6 +199,7 @@ struct Intent {
     looping: Option<Range<i64>>,
     muted: bool,
     metronome_enabled: bool,
+    click_mix: ClickMix,
 }
 
 /// Drives a backend, the engine and a compile closure from one control thread; the owner calls `tick` about every 100 ms.
@@ -285,6 +286,7 @@ impl Session {
                 looping: None,
                 muted,
                 metronome_enabled: false,
+                click_mix: ClickMix::default(),
             },
             counters: SessionCounters::default(),
             callback_telemetry: Arc::new(CallbackTelemetry::new()),
@@ -472,6 +474,13 @@ impl Session {
             host.control.set_muted(muted);
         }
         self.intent.muted = muted;
+    }
+
+    pub(crate) fn set_click_mix(&mut self, mix: ClickMix) {
+        self.intent.click_mix = mix;
+        if let Some(host) = self.host.as_ref() {
+            host.control.set_click_mix(mix);
+        }
     }
 
     pub(crate) fn set_metronome_enabled(&mut self, enabled: bool) {
@@ -1032,6 +1041,7 @@ impl Session {
         }
         self.intent.rate = rate;
         control.set_muted(self.intent.muted);
+        control.set_click_mix(self.intent.click_mix);
         control.set_metronome_enabled(self.intent.metronome_enabled);
         let mut refused = Vec::new();
         if self.intent.position != 0 {

@@ -176,6 +176,110 @@ fn blocks(count: usize, frames: usize) -> Vec<Callback> {
     vec![Callback::frames(frames); count]
 }
 
+fn check_live_click_routes<T: DeviceSample + Default + Into<f32>>(channels: u16, scale: f32) {
+    use purloom_devices::ModuleRegistry;
+    use purloom_engine::{compile_live, ClickMix, ClickRoute, CueMix, MetronomeSynth};
+
+    const FRAMES: usize = 521;
+    let studio = compile_common::Studio::new();
+    let plan = compile_live(
+        &studio.project,
+        &mut studio.store(compile_common::BUDGET),
+        &ModuleRegistry::builtin(),
+        common::RATE,
+    )
+    .unwrap()
+    .plan;
+    let config = PumpConfig {
+        stage_frames: 79,
+        declick: false,
+        ..PumpConfig::new(T::FORMAT, channels)
+    };
+    let (mut control, mut pump) = host_pair(
+        common::config(),
+        config,
+        plan,
+        Arc::new(ManualClock::new(0)),
+    )
+    .unwrap();
+    let mut tone = [0.0; FRAMES];
+    let mut synth = MetronomeSynth::new(common::RATE);
+    synth.set_enabled(true);
+    synth.set_gain(0.2);
+    synth.render_clicks(&mut tone, &mut [0.0; FRAMES], true);
+    assert!(tone.iter().any(|v| v.abs() > 0.01));
+
+    let width = usize::from(channels);
+    let mut pcm = vec![T::default(); FRAMES * width];
+    let tolerance = if T::FORMAT == DeviceFormat::I16 {
+        1.51
+    } else {
+        1e-6
+    };
+    control.set_metronome_enabled(true);
+    control.play().unwrap();
+    for output_pair in [None, Some(0), Some(1)] {
+        let folded = if output_pair == Some(1) { 0.0 } else { 1.0 };
+        let separate = 1.0 - folded;
+        let mut check = |case: &str, route, gain, cue_gain, mute, pairs: [f32; 2]| {
+            control.set_cue_mix(CueMix {
+                output_pair,
+                gain: cue_gain,
+                mute,
+            });
+            control.set_click_mix(ClickMix { gain, route });
+            control.seek(0).unwrap();
+            assert_eq!(heap_events_during(|| pump.render(&mut pcm)), 0);
+            assert_eq!(
+                control.telemetry().take_peaks(),
+                [0.0; 2],
+                "{case} leaked into master meters"
+            );
+            assert_eq!(control.telemetry().clipped(), 0);
+            for (index, &sample) in pcm.iter().enumerate() {
+                let frame = index / width;
+                let channel = index % width;
+                let expected = tone[frame] * pairs[channel / 2] * scale;
+                let got: f32 = sample.into();
+                assert!((got - expected).abs() <= tolerance,
+                    "{case}: {:?} {width}ch cue {output_pair:?} frame {frame} channel {channel}: {got} instead of {expected}", T::FORMAT);
+            }
+        };
+        use ClickRoute::{Both, Cue, Master};
+        check("cue", Cue, 0.2, 1.0, false, [folded, separate]);
+        check(
+            "cue trim",
+            Cue,
+            0.2,
+            0.5,
+            false,
+            [0.5 * folded, 0.5 * separate],
+        );
+        check("cue mute", Cue, 0.2, 1.0, true, [0.0; 2]);
+        check("master", Master, 0.2, 1.0, false, [1.0, 0.0]);
+        check("master with muted cue", Master, 0.1, 0.0, true, [0.5, 0.0]);
+        check("both", Both, 0.2, 1.0, false, [1.0, separate]);
+        check("both with muted cue", Both, 0.2, 1.0, true, [1.0, 0.0]);
+        check("zero click gain", Both, 0.0, 1.0, false, [0.0; 2]);
+    }
+}
+
+#[test]
+fn live_metronome_routes_direct_stereo_without_doubling_or_folding_missing_outputs() {
+    check_live_click_routes::<f32>(2, 1.0);
+}
+
+#[test]
+fn live_metronome_routes_staged_stereo_without_doubling_or_folding_missing_outputs() {
+    check_live_click_routes::<i16>(2, 32_768.0);
+}
+
+#[test]
+fn live_metronome_routes_each_monitor_pair_on_four_channel_outputs() {
+    check_live_click_routes::<f32>(4, 1.0);
+    check_live_click_routes::<i16>(4, 32_768.0);
+}
+
 #[test]
 fn bus_peaks_span_one_staged_callback_and_follow_plan_and_bus_swaps_without_heap_events() {
     let mut first_left = [0.0; 700];

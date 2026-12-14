@@ -4,7 +4,7 @@ use rtrb::{Consumer, Producer, PushError};
 
 use crate::arm::{all_notes_off, Arm};
 use crate::bus;
-use crate::cue::CuePlan;
+use crate::cue::{CuePlan, MonitorBuffers};
 use crate::dsp_probe::{
     DspProbeConsumer, DspProbePacket, DspProbeProducer, DspProbeRing, DSP_PROBE_SPECTRUM_BANDS,
 };
@@ -248,7 +248,8 @@ impl Processor {
         self.midi_fallback = false;
     }
 
-    pub(crate) fn set_metronome_enabled(&mut self, enabled: bool) {
+    pub(crate) fn set_metronome(&mut self, enabled: bool, gain: f32) {
+        self.monitor_click.set_gain(gain);
         if self.metronome_enabled != enabled {
             self.monitor_click.reset();
             self.metronome_enabled = enabled;
@@ -316,7 +317,7 @@ impl Processor {
     pub(crate) fn render_with_cue<const METER: bool>(
         &mut self,
         out: &mut [f32],
-        mut cue_out: Option<&mut [f32]>,
+        mut monitors: Option<MonitorBuffers<'_>>,
         events: &[(usize, LiveEvent)],
     ) {
         // Real-time: no allocation, locks or frees. Each span consumes frames and each event is applied once.
@@ -325,8 +326,9 @@ impl Processor {
             self.schedule_launcher(action, LaunchTiming::Immediate);
         }
         out.fill(0.0);
-        if let Some(cue) = cue_out.as_deref_mut() {
-            cue.fill(0.0);
+        if let Some(monitor) = monitors.as_mut() {
+            monitor.cue.fill(0.0);
+            monitor.click.fill(0.0);
         }
         let frames = out.len() / 2;
         let mut done = 0;
@@ -360,14 +362,18 @@ impl Processor {
             for voice in self.voices.iter_mut().filter(|voice| voice.is_active()) {
                 voice.render(block);
             }
-            let mut cue_block = cue_out
-                .as_deref_mut()
-                .map(|cue| &mut cue[done * 2..(done + span) * 2]);
-            self.mix_buses_with_cue::<METER>(block, cue_block.as_deref_mut());
-            if self.playing && self.metronome_enabled {
-                if let (Some(grid), Some(cue)) = (&self.plan.launcher_grid, cue_block) {
-                    self.monitor_click.mix(grid, self.position, cue);
+            let monitor = monitors
+                .as_mut()
+                .map(|output| output.slice(done..done + span));
+            if let Some(monitor) = monitor {
+                self.mix_buses_with_cue::<METER>(block, Some(monitor.cue));
+                if self.playing && self.metronome_enabled {
+                    if let Some(grid) = &self.plan.launcher_grid {
+                        self.monitor_click.mix(grid, self.position, monitor.click);
+                    }
                 }
+            } else {
+                self.mix_buses_with_cue::<METER>(block, None);
             }
             sanitise(block, &mut self.stats);
             done += span;
@@ -493,6 +499,11 @@ impl Processor {
                 slice.fill(0.0);
             }
         }
+        let cue_out = cue_out.filter(|_| {
+            cue_plan
+                .as_ref()
+                .is_some_and(|plan| !plan.cued_bus_indices.is_empty())
+        });
         let has_cue_out = cue_out.is_some();
         if has_cue_out {
             mix.cue_left[..frames].fill(0.0);

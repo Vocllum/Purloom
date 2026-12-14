@@ -41,7 +41,7 @@ use purloom_core::{
     Project, Target, TrackId,
 };
 use purloom_engine::{
-    HostedPluginMonitor, HostedPluginSlot, PluginDescriptor, PluginOpaqueState,
+    ClickMix, HostedPluginMonitor, HostedPluginSlot, PluginDescriptor, PluginOpaqueState,
     WorkerSupervisorBackend,
 };
 use purloom_gfx::Point;
@@ -223,6 +223,7 @@ pub struct Studio {
     pending_proposals: BTreeMap<ProposalId, ProposalStageSession>,
     next_proposal_id: ProposalId,
     dag_workers: usize,
+    click_mix: ClickMix,
     pending_graph_commits: Vec<loom_stage::PendingGraphCommit>,
     plugin_backend: WorkerSupervisorBackend,
     plugin_records: BTreeMap<u64, HostedPluginRecord>,
@@ -283,6 +284,7 @@ impl Studio {
             pending_proposals: BTreeMap::new(),
             next_proposal_id: 1,
             dag_workers: 1,
+            click_mix: ClickMix::default(),
             pending_graph_commits: Vec::new(),
             plugin_backend: WorkerSupervisorBackend::default(),
             plugin_records: BTreeMap::new(),
@@ -312,6 +314,7 @@ impl Studio {
         if let Some(folder) = self.folder.as_deref() {
             self.audio.create(folder, &self.project);
             self.audio.set_dag_workers(self.dag_workers);
+            self.publish_click_mix();
             self.sync_loop();
             self.publish_preview_gain();
         }
