@@ -409,7 +409,7 @@ impl Processor {
                     },
                     |bus, state, left, right, local_stats| {
                         merge_stats(stats_out, local_stats);
-                        bus::accumulate_bus::<METER>(bus, state, &at, block, left, right);
+                        bus::accumulate_bus::<METER>(bus, state, &time, block, left, right);
                     },
                 );
                 return;
@@ -555,7 +555,7 @@ impl Processor {
                             state,
                             route,
                             any_solo_val,
-                            &at,
+                            &time,
                             pre_l,
                             pre_r,
                             post_l,
@@ -650,7 +650,7 @@ impl Processor {
                     state,
                     route,
                     any_solo_val,
-                    &at,
+                    &time,
                     left,
                     right,
                     post_l,
@@ -1108,7 +1108,7 @@ fn apply_route_fader<const METER: bool>(
     state: &mut bus::BusState,
     route: &mut BusMixRoute,
     any_solo: bool,
-    at: &RunAt<'_>,
+    time: &bus::BusAt<'_>,
     pre_l: &[f32],
     pre_r: &[f32],
     post_l: &mut [f32],
@@ -1118,14 +1118,14 @@ fn apply_route_fader<const METER: bool>(
         if METER {
             safe_state.peaks = [0.0; 2];
         }
-        bus::apply_fader_split::<METER>(bus, safe_state, at, post_l, post_r, pre_l, pre_r);
+        bus::apply_fader_split::<METER>(bus, safe_state, time, post_l, post_r, pre_l, pre_r);
         if METER {
             state.peaks = safe_state.peaks;
         }
         let gains = safe_state.current_gains();
         (!route.track_muted, gains)
     } else {
-        bus::apply_fader_split::<METER>(bus, state, at, post_l, post_r, pre_l, pre_r);
+        bus::apply_fader_split::<METER>(bus, state, time, post_l, post_r, pre_l, pre_r);
         let gains = state.current_gains();
         (!route.track_muted && (!any_solo || route.soloed), gains)
     }

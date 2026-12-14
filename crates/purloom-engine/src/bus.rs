@@ -176,6 +176,13 @@ fn check_clip(clip: &PlanClip, is_warped: bool) -> Result<(), PlanError> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+struct LaneLoop {
+    start: i64,
+    end: i64,
+    first_wrap: i64,
+}
+
 /// Multipliers of one bus; a fade is the linear ramp of `purloom_dsp::Ramp` run on both sides at once.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BusState {
@@ -185,6 +192,7 @@ pub(crate) struct BusState {
     remaining: u32,
     lane_ramp: bool,
     lane_restart: Option<i64>,
+    lane_loop: Option<LaneLoop>,
     pub(crate) peaks: [f32; 2],
 }
 
@@ -197,6 +205,7 @@ impl BusState {
             remaining: 0,
             lane_ramp: false,
             lane_restart: None,
+            lane_loop: None,
             peaks: [0.0; 2],
         }
     }
@@ -224,6 +233,7 @@ impl BusState {
                 remaining: 0,
                 lane_ramp: false,
                 lane_restart: None,
+                lane_loop: self.lane_loop,
                 peaks: self.peaks,
             };
             return;
@@ -242,7 +252,8 @@ impl BusState {
 
     // Inserts precede the fader. Ramp boundaries and the first sample after a seek
     // must follow the delayed audio, not the input currently entering the insert.
-    fn fader_time<'a>(&mut self, bus: &PlanBus, at: &RunAt<'a>) -> RunAt<'a> {
+    fn fader_time<'a>(&mut self, bus: &PlanBus, time: &BusAt<'a>) -> RunAt<'a> {
+        let at = &time.run;
         let delay = if at.playing {
             bus.plugin_slots
                 .iter()
@@ -254,14 +265,41 @@ impl BusState {
         };
         if delay == 0 {
             self.lane_restart = None;
+            self.lane_loop = None;
             return *at;
         }
-        if at.restart {
+        if time.restart == RestartKind::Seek {
             self.lane_restart = Some(at.frame);
+            self.lane_loop = None;
         }
+        if self
+            .lane_loop
+            .is_some_and(|cycle| cycle.end != at.anchor_end)
+        {
+            self.lane_loop = None;
+        }
+        if time.restart == RestartKind::LoopWrap
+            && at.anchor_end > at.frame
+            && self.lane_loop.is_none_or(|cycle| cycle.start != at.frame)
+        {
+            self.lane_loop = Some(LaneLoop {
+                start: at.frame,
+                end: at.anchor_end,
+                first_wrap: time.rendered,
+            });
+        }
+        let source = self
+            .lane_loop
+            .map_or(at.frame, |cycle| {
+                cycle
+                    .end
+                    .saturating_add(time.rendered.saturating_sub(cycle.first_wrap))
+            })
+            .saturating_sub(delay);
         RunAt {
-            frame: at.frame.saturating_sub(delay),
-            timeline: at.timeline.saturating_sub(delay),
+            frame: source,
+            timeline: at.timeline.saturating_add(source.saturating_sub(at.frame)),
+            restart: time.restart == RestartKind::Seek,
             ..*at
         }
     }
@@ -280,11 +318,19 @@ impl BusState {
                 return frames.min(done.saturating_add(priming));
             }
         }
-        let restart = self.lane_restart.take().is_some() || (at.restart && done == 0);
+        let (frame, wrapped) = match self.lane_loop {
+            Some(cycle) if frame >= cycle.end => {
+                let phase = (frame - cycle.end).rem_euclid(cycle.end - cycle.start);
+                (cycle.start + phase, phase == 0)
+            }
+            _ => (frame, false),
+        };
+        let restart = self.lane_restart.take().is_some() || wrapped || (at.restart && done == 0);
         let length = control_period_frames(frame, at.anchor_end);
         let timeline = if at.playing {
             at.timeline
-                .saturating_add((done as i64).saturating_add(length))
+                .saturating_add(frame.saturating_sub(at.frame))
+                .saturating_add(length)
         } else {
             at.timeline
         };
@@ -550,20 +596,20 @@ pub(crate) fn render<const METER: bool>(
         flush(left);
         flush(right);
     }
-    accumulate_bus::<METER>(bus, state, &time.run, out, left, right);
+    accumulate_bus::<METER>(bus, state, &time, out, left, right);
 }
 
 pub(crate) fn accumulate_bus<const METER: bool>(
     bus: &PlanBus,
     state: &mut BusState,
-    at: &RunAt<'_>,
+    time: &BusAt<'_>,
     out: &mut [f32],
     left: &[f32],
     right: &[f32],
 ) {
     match &bus.lanes {
         Some(lanes) => {
-            let at = state.fader_time(bus, at);
+            let at = state.fader_time(bus, time);
             accumulate_lanes::<METER>(state, lanes, &at, out, left, right)
         }
         None => state.accumulate::<METER>(out, left, right),
@@ -677,7 +723,7 @@ pub(crate) fn render_pre_fader_with_sidechain(
 pub(crate) fn apply_fader_split<const METER: bool>(
     bus: &PlanBus,
     state: &mut BusState,
-    at: &RunAt<'_>,
+    time: &BusAt<'_>,
     post_left: &mut [f32],
     post_right: &mut [f32],
     left: &[f32],
@@ -685,7 +731,7 @@ pub(crate) fn apply_fader_split<const METER: bool>(
 ) {
     match &bus.lanes {
         Some(lanes) => {
-            let at = state.fader_time(bus, at);
+            let at = state.fader_time(bus, time);
             let frames = left
                 .len()
                 .min(right.len())
