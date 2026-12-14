@@ -18,6 +18,14 @@ pub use project::{
 pub(crate) use test_fixture::test_fixture_vm;
 pub use types::*;
 
+/// Browser entries that have a self-contained sound source for cue playback.
+pub fn browser_preset_has_preview(key: &str) -> bool {
+    matches!(
+        key.strip_prefix("preset:purloom.basic-synth:"),
+        Some("Init" | "Warm Pad" | "Pluck Lead" | "Sub Bass")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
