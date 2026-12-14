@@ -60,6 +60,26 @@ pub struct EncodedPass {
 }
 
 impl EncodedPass {
+    pub(super) fn can_cache_tide_foreground(&self, width: u32, height: u32) -> bool {
+        if !self.has_backdrop || self.blur_count != 0 || self.ops.len() < 4 {
+            return false;
+        }
+        let Some(GpuOp::SdfQuads { range, scissor }) = self.ops.first() else {
+            return false;
+        };
+        let Some((first, rest)) = self.sdf_quads.split_first() else {
+            return false;
+        };
+        range.start == 0
+            && *scissor == [0, 0, width, height]
+            && first.params[3] == SDF_KIND_BACKDROP
+            && first.aux[1] == 3.0
+            && first.shape_rect == [0.0, 0.0, width as f32, height as f32]
+            && first.radii == [0.0; 4]
+            && first.clip_rect == [0.0; 4]
+            && !rest.iter().any(|quad| quad.params[3] == SDF_KIND_BACKDROP)
+    }
+
     pub fn clear(&mut self) {
         self.sdf_quads.clear();
         self.atlas_quads.clear();

@@ -51,6 +51,12 @@ fn frame_static_signature(frame: &FrameScene, theme_epoch: u64) -> u64 {
         mix(&mut h, u64::from(layer.bounds.width.to_bits()));
         mix(&mut h, u64::from(layer.bounds.height.to_bits()));
     }
+    mix(&mut h, frame.overlay_occluders.len() as u64);
+    for rect in &frame.overlay_occluders {
+        for coord in [rect.x, rect.y, rect.width, rect.height] {
+            mix(&mut h, u64::from(coord.to_bits()));
+        }
+    }
     h
 }
 
@@ -450,6 +456,10 @@ impl V2App {
                     res
                 };
                 match render_result {
+                    Ok(_) if surface.needs_redraw() => {
+                        window.request_redraw();
+                        return;
+                    }
                     Ok(timings) => {
                         log_v2_gpu_csv(
                             self.drawn,
@@ -915,4 +925,26 @@ fn pick_open_file_dialog(title: &str, filter: &str) -> Option<PathBuf> {
         let _ = (title, filter);
         None
     }
+}
+
+#[test]
+fn overlay_occluders_refresh_the_presenter_but_live_readings_do_not() {
+    use purloom_gfx::{Color, Command, Rect, Scene};
+
+    let mut frame = FrameScene::new(Scene::with_scale(180, 120, 1.0, Color::rgb(1, 2, 3)));
+    let badge = Rect::new(128.0, 90.0, 40.0, 18.0);
+    let initial = frame_static_signature(&frame, 0);
+    frame.overlay.telemetry.push(Command::Rect {
+        rect: badge,
+        radius: 1.0,
+        color: Color::rgb(220, 10, 10),
+    });
+    assert_eq!(frame_static_signature(&frame, 0), initial);
+    frame.overlay_occluders.push(badge);
+    let covered = frame_static_signature(&frame, 0);
+    assert_ne!(covered, initial);
+    frame.overlay_occluders[0].x -= 52.0;
+    assert_ne!(frame_static_signature(&frame, 0), covered);
+    frame.overlay_occluders.clear();
+    assert_eq!(frame_static_signature(&frame, 0), initial);
 }

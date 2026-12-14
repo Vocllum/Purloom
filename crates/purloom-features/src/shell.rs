@@ -1927,13 +1927,14 @@ impl V2Workbench {
             if toast_rect.is_some_and(|r| foot_l.hint_rect.contains(r.center())) {
                 foot_l.hint_rect = Rect::ZERO;
             }
-            footer::paint_footer(
+            footer::paint_footer_layers(
                 &mut ctx,
                 regions.footer,
                 &foot_l,
                 &self.vm,
                 &self.workspace,
                 &self.input,
+                Some(&mut overlay.telemetry),
             );
             paint_splitters(
                 &regions,

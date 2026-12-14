@@ -2942,3 +2942,112 @@ fn command_bar_captures_input_arriving_with_the_open_shortcut() {
     assert_eq!(wb.vm.view_mode, before);
     assert_eq!(wb.vm.assistant_prompt, "调");
 }
+
+#[test]
+fn tide_footer_cpu_changes_visible_glyphs_without_invalidating_the_idle_arranger() {
+    use purloom_gfx::{rasterize, Command};
+    use purloom_ui_core::TextAlign;
+
+    for (width, height) in [(1440, 900), (960, 600), (800, 600), (640, 480)] {
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+        wb.workspace.reduced_motion = true;
+        wb.set_theme(ThemeId::Tide);
+        wb.workspace.ambient_mode = AmbientMode::Static;
+        let _ = wb.frame(width, height, 1.0, 1.0 / 60.0, &[]);
+        let win = Rect::new(0.0, 0.0, width as f32, height as f32);
+        let regions = super::compute_shell_regions_for_vm(win, &wb.workspace, &wb.vm);
+        let layout = footer::layout_footer(regions.footer, false);
+        let compact = layout.cpu_badge.is_empty();
+        let badge = if compact {
+            layout.rate_badge
+        } else {
+            layout.cpu_badge
+        };
+        let pal = wb.workspace.active_palette();
+        let [mut low, mut high] = [19.0, 88.0].map(|pct| {
+            wb.vm.cpu_pct = pct;
+            wb.vm.audio_summary.cpu_pct = pct;
+            wb.frame(width, height, 1.0, 1.0 / 60.0, &[])
+        });
+        assert_eq!(
+            hash_scene(&low.frame.base),
+            hash_scene(&high.frame.base),
+            "CPU changed static scene at {width}px"
+        );
+        let masks = |commands: &[Command]| {
+            commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    Command::Mask { mask, color, .. }
+                        if color.a > 0.0 && badge.contains(cmd.bounds(1.0)?.center()) =>
+                    {
+                        Some(mask.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let [quiet, busy] = [(&mut low, "19%", pal.run), (&mut high, "88%", pal.record)].map(|(out, label, color)| {
+            let commands = out.frame.overlay.to_commands(out.playhead_color);
+            let mut expected = Vec::new();
+            wb.text.draw_label(label, &type_scale::MONO_10_5, badge, TextAlign::Start, pal.sub, &mut expected);
+            let expected = masks(&expected);
+            assert_eq!(expected.len(), 3);
+            assert!(masks(&commands).starts_with(&expected), "{width}px missing {label}");
+            if !compact {
+                assert!(commands.iter().any(|c| matches!(c, Command::Circle { center, color: c, .. } if badge.contains(*center) && *c == color)), "{width}px status color at {label}");
+            }
+            let image = rasterize(&out.frame.flatten(out.playhead_color)).unwrap();
+            out.frame.overlay_occluders.push(badge.inflate(1.0));
+            (image, hash_scene(&out.frame.flatten(out.playhead_color)))
+        });
+        let left = badge.x as u32 + if compact { 22 } else { 13 };
+        assert!(
+            (badge.y as u32..badge.bottom() as u32)
+                .any(|y| (left..badge.right() as u32)
+                    .any(|x| quiet.0.pixel(x, y) != busy.0.pixel(x, y))),
+            "{width}px visible digits must change"
+        );
+        assert_eq!(quiet.1, busy.1, "{width}px CPU painted over an occluder");
+    }
+}
+
+#[test]
+fn tide_footer_cpu_meter_keeps_its_tracks_static_and_shows_clipping_only_in_the_overlay() {
+    use purloom_gfx::Command;
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    wb.workspace.reduced_motion = true;
+    wb.set_theme(ThemeId::Tide);
+    wb.workspace.ambient_mode = AmbientMode::Static;
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    let win = Rect::new(0.0, 0.0, 1440.0, 900.0);
+    let regions = super::compute_shell_regions_for_vm(win, &wb.workspace, &wb.vm);
+    let meter = footer::layout_footer(regions.footer, false).master_meter;
+    assert!(!meter.is_empty());
+    wb.vm.master_peak_hold_l = 0.0;
+    wb.vm.master_peak_hold_r = 0.0;
+    wb.vm.master_clip_l = false;
+    wb.vm.master_clip_r = false;
+    let quiet = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    wb.vm.master_peak_hold_l = 1.0;
+    wb.vm.master_clip_l = true;
+    let clipped = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    assert_eq!(
+        hash_scene(&quiet.frame.base),
+        hash_scene(&clipped.frame.base)
+    );
+    let hot = wb.workspace.active_palette().record;
+    let red = |c: &Command| matches!(c, Command::Rect { rect, color, .. } if *color == hot && meter.contains(rect.center()));
+    assert!(!quiet
+        .frame
+        .overlay
+        .to_commands(quiet.playhead_color)
+        .iter()
+        .any(red));
+    let cmds = clipped.frame.overlay.to_commands(clipped.playhead_color);
+    assert_eq!(cmds.iter().filter(|c| red(c)).count(), 2);
+    assert_eq!(
+        quiet.frame.overlay.drag_ghosts,
+        clipped.frame.overlay.drag_ghosts
+    );
+}

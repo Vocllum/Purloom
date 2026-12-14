@@ -819,3 +819,9 @@ fn fs_present(in: FullscreenOut) -> @location(0) vec4<f32> {
     }
     return texel;
 }
+
+@fragment
+fn fs_tide_present(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let texel = textureLoad(t_src, vec2<i32>(in.clip_pos.xy), 0);
+    return vec4<f32>(max(texel.rgb - vec3<f32>(1.0 - texel.a), vec3<f32>(0.0)), texel.a);
+}

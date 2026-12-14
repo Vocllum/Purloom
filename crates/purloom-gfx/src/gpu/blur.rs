@@ -335,6 +335,7 @@ impl BlurPipelines {
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
         target_format: wgpu::TextureFormat,
+        over_tide: bool,
     ) -> wgpu::RenderPipeline {
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("purloom_present_pl"),
@@ -352,11 +353,15 @@ impl BlurPipelines {
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
-                entry_point: Some("fs_present"),
+                entry_point: Some(if over_tide {
+                    "fs_tide_present"
+                } else {
+                    "fs_present"
+                }),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
-                    blend: None,
+                    blend: over_tide.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),

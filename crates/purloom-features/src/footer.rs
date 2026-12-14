@@ -1324,6 +1324,7 @@ fn paint_engine_badges(
     layout: &FooterLayout,
     vm: &StudioViewModel,
     input: &InputState,
+    telemetry: Option<&mut Vec<Command>>,
 ) {
     let pal = ctx.palette;
     let status = extract_engine_status(vm);
@@ -1368,7 +1369,8 @@ fn paint_engine_badges(
         } else {
             pal.muted
         };
-        ctx.cmds.push(Command::Circle {
+        let live = telemetry.unwrap_or(&mut *ctx.cmds);
+        live.push(Command::Circle {
             center: Point::new(layout.cpu_badge.x + 8.0, layout.cpu_badge.center().y),
             radius: 2.5,
             color: cpu_color,
@@ -1385,7 +1387,7 @@ fn paint_engine_badges(
             ),
             TextAlign::End,
             if eng_hovered { pal.ink } else { pal.sub },
-            ctx.cmds,
+            live,
         );
 
         // 2. Total PDC latency (ms / smp)
@@ -1475,12 +1477,17 @@ fn paint_engine_badges(
             eng_r,
             TextAlign::End,
             if eng_hovered { pal.ink } else { pal.muted },
-            ctx.cmds,
+            telemetry.unwrap_or(&mut *ctx.cmds),
         );
     }
 }
 
-fn paint_master_meter(ctx: &mut PaintCtx<'_>, rect: Rect, vm: &StudioViewModel) {
+fn paint_master_meter(
+    ctx: &mut PaintCtx<'_>,
+    rect: Rect,
+    vm: &StudioViewModel,
+    mut telemetry: Option<&mut Vec<Command>>,
+) {
     if rect.is_empty() {
         return;
     }
@@ -1498,8 +1505,9 @@ fn paint_master_meter(ctx: &mut PaintCtx<'_>, rect: Rect, vm: &StudioViewModel) 
             color: pal.line,
         });
         let width = track.width * peak.clamp(0.0, 1.0);
+        let live = telemetry.as_deref_mut().unwrap_or(&mut *ctx.cmds);
         if width >= 0.5 {
-            ctx.cmds.push(Command::Rect {
+            live.push(Command::Rect {
                 rect: Rect::new(track.x, y, width, track.height),
                 radius: 1.0,
                 color: if clipped {
@@ -1511,7 +1519,7 @@ fn paint_master_meter(ctx: &mut PaintCtx<'_>, rect: Rect, vm: &StudioViewModel) 
                 },
             });
         }
-        ctx.cmds.push(Command::Rect {
+        live.push(Command::Rect {
             rect: Rect::new(rect.right() - 3.0, y, 3.0, track.height),
             radius: 0.75,
             color: if clipped {
@@ -1530,6 +1538,18 @@ pub fn paint_footer(
     vm: &StudioViewModel,
     ws: &Workspace,
     input: &InputState,
+) {
+    paint_footer_layers(ctx, rect, layout, vm, ws, input, None);
+}
+
+pub(crate) fn paint_footer_layers(
+    ctx: &mut PaintCtx<'_>,
+    rect: Rect,
+    layout: &FooterLayout,
+    vm: &StudioViewModel,
+    ws: &Workspace,
+    input: &InputState,
+    mut telemetry: Option<&mut Vec<Command>>,
 ) {
     let pal = ctx.palette;
     ctx.cmds.push(Command::Rect {
@@ -1631,8 +1651,8 @@ pub fn paint_footer(
     paint_hint_bar(ctx, layout.hint_rect, &segs);
 
     // Right: real-time Audio Engine status badges (CPU %, PDC ms/smp, SampleRate / Buffer)
-    paint_engine_badges(ctx, rect, layout, vm, input);
-    paint_master_meter(ctx, layout.master_meter, vm);
+    paint_master_meter(ctx, layout.master_meter, vm, telemetry.as_deref_mut());
+    paint_engine_badges(ctx, rect, layout, vm, input, telemetry);
 }
 
 #[cfg(test)]

@@ -160,7 +160,11 @@ impl GpuContext {
         };
         surface.configure(&self.device, &config);
 
-        Ok(GpuSurface { surface, config })
+        Ok(GpuSurface {
+            surface,
+            config,
+            needs_redraw: false,
+        })
     }
 }
 
@@ -168,9 +172,36 @@ impl GpuContext {
 pub struct GpuSurface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    needs_redraw: bool,
 }
 
 impl GpuSurface {
+    pub fn needs_redraw(&self) -> bool {
+        self.needs_redraw
+    }
+
+    fn next_texture(
+        &mut self,
+        ctx: &GpuContext,
+    ) -> Result<Option<wgpu::SurfaceTexture>, RasterError> {
+        self.needs_redraw = false;
+        let result = match self.surface.get_current_texture() {
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.reconfigure(ctx);
+                self.surface.get_current_texture()
+            }
+            other => other,
+        };
+        match result {
+            Ok(output) => Ok(Some(output)),
+            Err(wgpu::SurfaceError::Timeout) => {
+                self.needs_redraw = true;
+                Ok(None)
+            }
+            Err(error) => Err(RasterError::Backend(format!("wgpu surface error: {error}"))),
+        }
+    }
+
     pub fn format(&self) -> wgpu::TextureFormat {
         self.config.format
     }
@@ -203,6 +234,7 @@ struct OverlayTargetPipelines {
 struct PresentPipelines {
     format: wgpu::TextureFormat,
     present: wgpu::RenderPipeline,
+    over_backdrop: Option<wgpu::RenderPipeline>,
     overlay: Option<OverlayTargetPipelines>,
 }
 
@@ -232,6 +264,8 @@ pub struct GpuRenderer {
     overlay_atlas_buf: Option<(wgpu::Buffer, usize)>,
     overlay_path_buf: Option<(wgpu::Buffer, usize)>,
     static_pass: EncodedPass,
+    cached_foreground_only: bool,
+    static_upload_pending: bool,
     overlay_pass: EncodedPass,
     last_overlay_occluders: Vec<Rect>,
     last_static_sig: Option<u64>,
@@ -377,6 +411,8 @@ impl GpuRenderer {
             overlay_atlas_buf: None,
             overlay_path_buf: None,
             static_pass: EncodedPass::default(),
+            cached_foreground_only: false,
+            static_upload_pending: false,
             overlay_pass: EncodedPass::default(),
             last_overlay_occluders: Vec::new(),
             last_static_sig: None,
@@ -434,9 +470,9 @@ impl GpuRenderer {
             .is_none_or(|p| p.format != format);
         if needs {
             let device = self.ctx.device();
-            let present = self
-                .blur_pipelines
-                .create_present_pipeline(device, &self.shader, format);
+            let present =
+                self.blur_pipelines
+                    .create_present_pipeline(device, &self.shader, format, false);
             let overlay = if !format.is_srgb() && format != wgpu::TextureFormat::Rgba8Unorm {
                 let (sdf, atlas, path) = create_draw_pipelines(
                     device,
@@ -452,6 +488,7 @@ impl GpuRenderer {
             self.present_pipeline = Some(PresentPipelines {
                 format,
                 present,
+                over_backdrop: None,
                 overlay,
             });
         }
@@ -481,21 +518,8 @@ impl GpuRenderer {
         let encode_us = t0.elapsed().as_micros() as u64;
 
         let t_sub = Instant::now();
-        let output = match surface.surface.get_current_texture() {
-            Ok(tex) => tex,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                surface.reconfigure(&self.ctx);
-                surface
-                    .surface
-                    .get_current_texture()
-                    .map_err(|e| RasterError::Backend(format!("wgpu surface retry failed: {e}")))?
-            }
-            Err(wgpu::SurfaceError::Timeout) => {
-                return Ok(self.last_timings);
-            }
-            Err(e) => {
-                return Err(RasterError::Backend(format!("wgpu surface error: {e}")));
-            }
+        let Some(output) = surface.next_texture(&self.ctx)? else {
+            return Ok(self.last_timings);
         };
         let swap_view = output
             .texture
@@ -592,29 +616,20 @@ impl GpuRenderer {
         let backdrop_dirty =
             self.static_pass.has_backdrop && backdrop_bits != self.last_backdrop_time_bits;
         self.last_backdrop_time = backdrop_time;
-        self.last_backdrop_time_bits = backdrop_bits;
         let encode_us = t0.elapsed().as_micros() as u64;
 
         let t_sub = Instant::now();
-        let output = match surface.surface.get_current_texture() {
-            Ok(tex) => tex,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                surface.reconfigure(&self.ctx);
-                surface
-                    .surface
-                    .get_current_texture()
-                    .map_err(|e| RasterError::Backend(format!("wgpu surface retry failed: {e}")))?
-            }
-            Err(wgpu::SurfaceError::Timeout) => return Ok(self.last_timings),
-            Err(e) => return Err(RasterError::Backend(format!("wgpu surface error: {e}"))),
+        let Some(output) = surface.next_texture(&self.ctx)? else {
+            return Ok(self.last_timings);
         };
         let swap_view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let bg = self.last_bg.unwrap_or(Color::rgb(0, 0, 0));
+        let static_hit = !self.static_upload_pending;
         let (draw_calls, executed_blurs) = self.submit_gpu_work(
             bg,
-            true,
+            static_hit,
             backdrop_dirty,
             backdrop_time,
             Some(&swap_view),
@@ -633,7 +648,7 @@ impl GpuRenderer {
             path_vertices: self.overlay_pass.path_verts.len() as u32,
             blur_passes: executed_blurs,
             atlas_uploads: self.atlas.uploads_this_frame(),
-            static_cache_hit: true,
+            static_cache_hit: static_hit,
         };
         self.last_timings = timings;
         Ok(timings)
@@ -698,16 +713,16 @@ impl GpuRenderer {
         let backdrop_dirty =
             self.static_pass.has_backdrop && backdrop_bits != self.last_backdrop_time_bits;
         self.last_backdrop_time = backdrop_time;
-        self.last_backdrop_time_bits = backdrop_bits;
         let encode_us = t0.elapsed().as_micros() as u64;
 
         let t_sub = Instant::now();
         let readback_tex = self.create_headless_readback_texture(width, height, format);
         let out_view = readback_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let bg = self.last_bg.unwrap_or(Color::rgb(0, 0, 0));
+        let static_hit = !self.static_upload_pending;
         let (draw_calls, executed_blurs) = self.submit_gpu_work(
             bg,
-            true,
+            static_hit,
             backdrop_dirty,
             backdrop_time,
             Some(&out_view),
@@ -726,7 +741,7 @@ impl GpuRenderer {
             path_vertices: self.overlay_pass.path_verts.len() as u32,
             blur_passes: executed_blurs,
             atlas_uploads: self.atlas.uploads_this_frame(),
-            static_cache_hit: true,
+            static_cache_hit: static_hit,
         };
         self.last_timings = timings;
         Ok((image, timings))
@@ -974,7 +989,8 @@ impl GpuRenderer {
             self.backdrop_blur_enabled,
         );
 
-        let static_hit = self.last_static_sig == Some(sig)
+        let static_hit = !self.static_upload_pending
+            && self.last_static_sig == Some(sig)
             && self.last_viewport == (width, height)
             && self.last_scale_bits == scale_bits
             && self.last_bg == Some(bg);
@@ -1002,12 +1018,12 @@ impl GpuRenderer {
                 enc.encode_static(&frame.base, &frame.layers);
             }
             self.last_static_sig = Some(sig);
+            self.static_upload_pending = true;
             self.last_viewport = (width, height);
             self.last_scale_bits = scale_bits;
             self.last_bg = Some(bg);
         }
         self.last_backdrop_time = backdrop_time;
-        self.last_backdrop_time_bits = backdrop_bits;
         self.last_overlay_occluders.clear();
         self.last_overlay_occluders.extend(
             frame
@@ -1117,15 +1133,49 @@ impl GpuRenderer {
         let mut blur_passes = 0u32;
         let mut blur_slot_cursor = 0u32;
 
-        // 1. Render static scene into `scene_tex` ONLY when static scene changed or backdrop time ticked.
+        let desk = wgpu::Color {
+            r: f64::from(bg.r * bg.a),
+            g: f64::from(bg.g * bg.a),
+            b: f64::from(bg.b * bg.a),
+            a: f64::from(bg.a),
+        };
+        let foreground_only = static_hit
+            && present_target.is_some()
+            && !srgb_present
+            && backdrop_time.is_some()
+            && self.present_pipeline.as_ref().is_some_and(|p| {
+                matches!(
+                    p.format,
+                    wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+                )
+            })
+            && (self.cached_foreground_only
+                || (backdrop_dirty && self.static_pass.can_cache_tide_foreground(width, height)));
+        if foreground_only {
+            let pp = self
+                .present_pipeline
+                .as_mut()
+                .expect("present format checked");
+            pp.over_backdrop.get_or_insert_with(|| {
+                self.blur_pipelines
+                    .create_present_pipeline(device, &self.shader, pp.format, true)
+            });
+        }
+        let redraw_scene = !static_hit
+            || self.cached_foreground_only != foreground_only
+            || (backdrop_dirty && !foreground_only);
+        self.cached_foreground_only = foreground_only;
+
         {
             let targets = self.targets.as_ref().expect("targets checked");
-            if !static_hit || backdrop_dirty {
-                let clear = wgpu::Color {
-                    r: f64::from(bg.r * bg.a),
-                    g: f64::from(bg.g * bg.a),
-                    b: f64::from(bg.b * bg.a),
-                    a: f64::from(bg.a),
+            if redraw_scene {
+                let clear = if foreground_only {
+                    wgpu::Color {
+                        a: 0.0,
+                        ..wgpu::Color::WHITE
+                    }
+                } else {
+                    desk
                 };
                 let ops = &self.static_pass.ops;
                 let mut idx = 0usize;
@@ -1161,11 +1211,18 @@ impl GpuRenderer {
                                         rpass.set_scissor_rect(
                                             scissor[0], scissor[1], scissor[2], scissor[3],
                                         );
-                                        rpass.set_pipeline(&self.sdf_pipeline);
-                                        rpass.set_bind_group(0, &self.viewport_bg, &[]);
-                                        rpass.set_vertex_buffer(0, buf.slice(..));
-                                        rpass.draw(0..6, range.clone());
-                                        draw_calls += 1;
+                                        let start = if foreground_only && idx == 0 {
+                                            1
+                                        } else {
+                                            range.start
+                                        };
+                                        if start < range.end {
+                                            rpass.set_pipeline(&self.sdf_pipeline);
+                                            rpass.set_bind_group(0, &self.viewport_bg, &[]);
+                                            rpass.set_vertex_buffer(0, buf.slice(..));
+                                            rpass.draw(0..6, start..range.end);
+                                            draw_calls += 1;
+                                        }
                                     }
                                     idx += 1;
                                 }
@@ -1269,7 +1326,11 @@ impl GpuRenderer {
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                load: wgpu::LoadOp::Clear(if foreground_only {
+                                    desk
+                                } else {
+                                    wgpu::Color::TRANSPARENT
+                                }),
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
@@ -1277,22 +1338,31 @@ impl GpuRenderer {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    rpass.set_pipeline(&pp.present);
+                    let (sdf_pipe, atlas_pipe, path_pipe) = if let Some(ov_pipes) = &pp.overlay {
+                        (&ov_pipes.sdf, &ov_pipes.atlas, &ov_pipes.path)
+                    } else {
+                        (
+                            &self.sdf_pipeline,
+                            &self.atlas_pipeline,
+                            &self.path_pipeline,
+                        )
+                    };
+                    if foreground_only {
+                        let (buf, _) = self.sdf_buf.as_ref().expect("validated Tide batch");
+                        rpass.set_pipeline(sdf_pipe);
+                        rpass.set_bind_group(0, &self.viewport_bg, &[]);
+                        rpass.set_vertex_buffer(0, buf.slice(..));
+                        rpass.draw(0..6, 0..1);
+                        draw_calls += 1;
+                        rpass.set_pipeline(pp.over_backdrop.as_ref().expect("foreground pipeline"));
+                    } else {
+                        rpass.set_pipeline(&pp.present);
+                    }
                     rpass.set_bind_group(0, &targets.present_scene_bg, &[0]);
                     rpass.draw(0..3, 0..1);
                     draw_calls += 1;
 
                     if !self.overlay_pass.ops.is_empty() {
-                        let (sdf_pipe, atlas_pipe, path_pipe) = if let Some(ov_pipes) = &pp.overlay
-                        {
-                            (&ov_pipes.sdf, &ov_pipes.atlas, &ov_pipes.path)
-                        } else {
-                            (
-                                &self.sdf_pipeline,
-                                &self.atlas_pipeline,
-                                &self.path_pipeline,
-                            )
-                        };
                         draw_calls += self.emit_overlay_ops_with_pipelines(
                             &mut rpass, sdf_pipe, atlas_pipe, path_pipe,
                         );
@@ -1388,6 +1458,8 @@ impl GpuRenderer {
         }
 
         queue.submit(Some(encoder.finish()));
+        self.static_upload_pending = false;
+        self.last_backdrop_time_bits = backdrop_time.map(canonical_f32_bits);
         (draw_calls, blur_passes)
     }
 
@@ -1601,6 +1673,68 @@ mod tests {
             .or_else(|_| GpuContext::new(WgpuPowerPreference::LowPower))
             .ok()
             .map(Arc::new)
+    }
+
+    #[test]
+    fn skipped_surface_frame_does_not_leave_tide_with_unsubmitted_vertices() {
+        let Some(ctx) = try_context() else {
+            eprintln!("skipping gpu timeout test: no wgpu adapter available");
+            return;
+        };
+        let mut renderer = GpuRenderer::new(ctx);
+        let ink = Color::rgb(221, 72, 13);
+        let mut base = Scene::with_scale(128, 80, 1.0, Color::rgb(22, 47, 65));
+        base.push(Command::BackdropShader {
+            rect: Rect::new(0.0, 0.0, 128.0, 80.0),
+            radius: 0.0,
+            variant: 3,
+            time_sec: 0.0,
+            primary: Color::rgb(100, 204, 236),
+            secondary: Color::rgb(10, 25, 60),
+        });
+        for x in [4.0, 32.0, 60.0, 88.0] {
+            let rect = Rect::new(x, 5.0, 18.0, 10.0);
+            base.push(Command::PushClip(rect));
+            base.push(Command::Rect {
+                rect,
+                radius: 0.0,
+                color: ink,
+            });
+            base.push(Command::PopClip);
+        }
+        let mut frame = FrameScene::new(base);
+        frame.backdrop_time_sec = Some(1.0);
+        renderer.ensure_targets(128, 80);
+        renderer.ensure_present_pipeline(wgpu::TextureFormat::Rgba8Unorm);
+        let (hit, _, _) = renderer.prepare_frame_passes(&frame, 1, ink);
+        assert!(!hit);
+        let (image, timing) = renderer
+            .render_overlay_and_backdrop_headless(&OverlayScene::new(), 1.0, Some(2.0))
+            .unwrap();
+        assert!(!timing.static_cache_hit);
+        assert_eq!(image.pixel(10, 10), Some([221, 72, 13, 255]));
+        frame.backdrop_time_sec = Some(3.0);
+        let (hit, dirty, _) = renderer.prepare_frame_passes(&frame, 1, ink);
+        assert!(hit && dirty);
+        let (later, timing) = renderer
+            .render_overlay_and_backdrop_headless(&OverlayScene::new(), 1.0, Some(3.0))
+            .unwrap();
+        assert!(timing.static_cache_hit);
+        assert!(!later.pixels_equal(&image));
+        assert_eq!(later.pixel(10, 10), image.pixel(10, 10));
+        let mut changed = frame.clone();
+        changed.base.push(Command::Rect {
+            rect: Rect::new(4.0, 5.0, 18.0, 10.0),
+            radius: 0.0,
+            color: Color::rgb(24, 233, 150),
+        });
+        let (hit, _, _) = renderer.prepare_frame_passes(&changed, 2, ink);
+        assert!(!hit);
+        let (fresh, timing) = renderer
+            .render_overlay_and_backdrop_headless(&OverlayScene::new(), 1.0, Some(4.0))
+            .unwrap();
+        assert!(!timing.static_cache_hit);
+        assert_eq!(fresh.pixel(10, 10), Some([24, 233, 150, 255]));
     }
 
     #[test]

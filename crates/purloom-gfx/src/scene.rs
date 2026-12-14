@@ -875,6 +875,8 @@ impl RetainedLayer {
 pub struct HighFreqOverlay {
     pub playheads: Vec<Rect>,
     pub meter_bars: Vec<(Rect, Color)>,
+    /// Live readouts are refreshed independently of drag previews retained across input dispatch.
+    pub telemetry: Vec<Command>,
     pub drag_ghosts: Vec<Command>,
 }
 
@@ -887,12 +889,16 @@ impl HighFreqOverlay {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.playheads.is_empty() && self.meter_bars.is_empty() && self.drag_ghosts.is_empty()
+        self.playheads.is_empty()
+            && self.meter_bars.is_empty()
+            && self.telemetry.is_empty()
+            && self.drag_ghosts.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.playheads.clear();
         self.meter_bars.clear();
+        self.telemetry.clear();
         self.drag_ghosts.clear();
     }
 
@@ -948,7 +954,10 @@ impl HighFreqOverlay {
 
     pub fn to_commands(&self, playhead_color: Color) -> Vec<Command> {
         let mut out = Vec::with_capacity(
-            self.playheads.len() + self.meter_bars.len() + self.drag_ghosts.len(),
+            self.playheads.len()
+                + self.meter_bars.len()
+                + self.telemetry.len()
+                + self.drag_ghosts.len(),
         );
         for &rect in &self.playheads {
             out.push(Command::Rect {
@@ -964,6 +973,7 @@ impl HighFreqOverlay {
                 color,
             });
         }
+        out.extend(self.telemetry.iter().cloned());
         out.extend(self.drag_ghosts.iter().cloned());
         out
     }
@@ -1008,11 +1018,14 @@ impl HighFreqOverlay {
                 }
             }
         }
+        let mut telemetry = Vec::with_capacity(self.telemetry.len());
+        append_occluded_commands(&self.telemetry, occluders, scale, &mut telemetry);
         let mut drag_ghosts = Vec::with_capacity(self.drag_ghosts.len());
         append_occluded_commands(&self.drag_ghosts, occluders, scale, &mut drag_ghosts);
         Self {
             playheads,
             meter_bars,
+            telemetry,
             drag_ghosts,
         }
     }
@@ -1047,7 +1060,12 @@ impl OverlayScene {
                 .map(|rect| (rect, playhead_color))
                 .collect(),
             meter_bars: overlay.meter_bars.clone(),
-            commands: overlay.drag_ghosts.clone(),
+            commands: overlay
+                .telemetry
+                .iter()
+                .chain(&overlay.drag_ghosts)
+                .cloned()
+                .collect(),
         }
     }
 

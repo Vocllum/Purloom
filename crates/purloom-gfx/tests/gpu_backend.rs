@@ -2010,3 +2010,234 @@ fn tide_clip_sand_header_and_seaglass_body_render_on_gpu_and_cpu() {
         "cpu seaglass should lean aqua: {body_cpu:?}"
     );
 }
+
+mod tide_foreground {
+    use super::{
+        try_context, Arc, Backdrop, Color, Command, FrameScene, GpuRenderer, OverlayScene, Rect,
+        Scene,
+    };
+    use purloom_gfx::Image;
+    use wgpu::TextureFormat::{Bgra8Unorm, Rgba8Unorm};
+
+    #[derive(Clone, Copy, Debug)]
+    enum SceneKind {
+        First,
+        Underpainted,
+        Blurred,
+    }
+
+    fn scene(kind: SceneKind, time_sec: f32) -> FrameScene {
+        let full = Rect::new(0.0, 0.0, 240.0, 160.0);
+        let mut scene = Scene::with_scale(240, 160, 1.0, Color::rgb(25, 42, 61));
+        if matches!(kind, SceneKind::Underpainted) {
+            scene.push(Command::Rect {
+                rect: full,
+                radius: 0.0,
+                color: Color::rgb(180, 35, 21),
+            });
+        }
+        scene.push(Command::BackdropShader {
+            rect: full,
+            radius: 0.0,
+            variant: 3,
+            time_sec,
+            primary: Color::rgb(214, 231, 235),
+            secondary: Color::rgb(225, 236, 236),
+        });
+        scene.push(Command::Rect {
+            rect: Rect::new(8.0, 8.0, 28.0, 16.0),
+            radius: 2.0,
+            color: Color::rgb(180, 36, 24),
+        });
+        if matches!(kind, SceneKind::Blurred) {
+            scene.push(Command::PushLayer {
+                bounds: Rect::new(8.0, 32.0, 168.0, 120.0),
+                opacity: 1.0,
+                backdrop: Some(Backdrop::Blur { radius: 10.0 }),
+            });
+        }
+        for i in 0..96 {
+            let x = 8.0 + (i % 12) as f32 * 14.0;
+            let y = 33.0 + (i / 12) as f32 * 15.0;
+            scene.push(Command::PushClip(Rect::new(x, y, 12.0, 13.0)));
+            scene.push(Command::Rect {
+                rect: Rect::new(x - 2.0, y, 15.0, 10.0),
+                radius: 0.0,
+                color: Color::rgba(30, 69, 96, 170),
+            });
+            scene.push(Command::Rect {
+                rect: Rect::new(x + 4.0, y + 4.0, 11.0, 11.0),
+                radius: 0.0,
+                color: Color::rgba(225, 125, 45, 102),
+            });
+            scene.push(Command::PopClip);
+        }
+        if matches!(kind, SceneKind::Blurred) {
+            scene.push(Command::PopLayer);
+        }
+        FrameScene::new(scene)
+    }
+
+    fn check_pixels(actual: &Image, reference: &Image) {
+        assert_eq!(
+            (actual.width(), actual.height()),
+            (reference.width(), reference.height())
+        );
+        let error = actual
+            .as_raw_premul()
+            .iter()
+            .zip(reference.as_raw_premul())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(
+            error <= 2,
+            "Tide differs from the cold draw by {error} levels"
+        );
+        assert_eq!(actual.pixel(16, 16), Some([180, 36, 24, 255]));
+    }
+
+    #[test]
+    fn hot_tide_composes_only_the_animated_base_under_static_ink() {
+        let Some(ctx) = try_context() else {
+            eprintln!("skipping Tide GPU test: no wgpu adapter available");
+            return;
+        };
+        let mut gpu = GpuRenderer::new(Arc::clone(&ctx));
+        let ink = Color::rgb(249, 156, 16);
+        let cursor = Rect::new(214.0, 0.0, 2.0, 160.0);
+        for fmt in [Rgba8Unorm, Bgra8Unorm] {
+            if fmt == Bgra8Unorm && !ctx.supports_render_target_readback(fmt) {
+                continue;
+            }
+            let mut a = scene(SceneKind::First, 4.5);
+            a.overlay.push_playhead(cursor);
+            let (full3, cold3) = gpu.render_headless_with_format(&a, 1, ink, fmt).unwrap();
+            let (full4, cold4) = gpu
+                .render_headless_with_format(&scene(SceneKind::First, 8.25), 2, ink, fmt)
+                .unwrap();
+            assert!(!cold3.static_cache_hit && !cold4.static_cache_hit);
+            assert!(cold3.draw_calls >= 96 && cold4.draw_calls >= 96);
+            let mut frame = scene(SceneKind::First, 0.0);
+            frame.backdrop_time_sec = Some(0.5);
+            let (_, first) = gpu
+                .render_headless_with_format(&frame, 3, ink, fmt)
+                .unwrap();
+            assert!(!first.static_cache_hit);
+            let empty = OverlayScene::new();
+            gpu.render_overlay_and_backdrop_headless_with_format(&empty, 1.0, Some(2.0), fmt)
+                .unwrap();
+            frame.backdrop_time_sec = Some(4.5);
+            frame.overlay.push_playhead(cursor);
+            let (third, hot3) = gpu
+                .render_headless_with_format(&frame, 3, ink, fmt)
+                .unwrap();
+            let (fourth, hot4) = gpu
+                .render_overlay_and_backdrop_headless_with_format(&empty, 1.0, Some(8.25), fmt)
+                .unwrap();
+            check_pixels(&third, &full3);
+            check_pixels(&fourth, &full4);
+            let mut changes = 0;
+            for y in 8..152 {
+                for x in 180..208 {
+                    if third.pixel(x, y) != fourth.pixel(x, y) {
+                        changes += 1;
+                    }
+                }
+            }
+            assert!(
+                changes > 200,
+                "Tide stopped moving: {changes} changed pixels"
+            );
+            for hot in [hot3, hot4] {
+                assert!(hot.static_cache_hit && hot.blur_passes == 0 && hot.atlas_uploads == 0);
+                assert!(
+                    (1..=4).contains(&hot.draw_calls),
+                    "{fmt:?}: {} draws replayed the foreground",
+                    hot.draw_calls
+                );
+            }
+            let (held, timing) = gpu
+                .render_overlay_and_backdrop_headless_with_format(&empty, 1.0, Some(8.25), fmt)
+                .unwrap();
+            assert!(held.pixels_equal(&fourth));
+            assert!((1..=2).contains(&timing.draw_calls));
+        }
+    }
+
+    #[test]
+    fn tide_cache_restores_an_opaque_scene_across_target_changes() {
+        let Some(ctx) = try_context() else {
+            eprintln!("skipping Tide GPU test: no wgpu adapter available");
+            return;
+        };
+        let mut gpu = GpuRenderer::new(Arc::clone(&ctx));
+        let mut frame = scene(SceneKind::First, 0.0);
+        let ink = Color::rgb(1, 2, 3);
+        let empty = OverlayScene::new();
+        frame.backdrop_time_sec = Some(1.0);
+        gpu.render_headless(&frame, 2, ink).unwrap();
+        frame.backdrop_time_sec = Some(2.0);
+        gpu.render_headless(&frame, 2, ink).unwrap();
+        let (split, warm) = gpu.render_headless(&frame, 2, ink).unwrap();
+        assert!(warm.static_cache_hit && warm.draw_calls == 2);
+        let full = gpu.render_headless_no_readback(&frame, 2, ink).unwrap();
+        assert!(full.static_cache_hit && full.draw_calls >= 96);
+        let (plain, held) = gpu.render_headless(&frame, 2, ink).unwrap();
+        assert!(held.static_cache_hit && held.draw_calls == 1);
+        check_pixels(&split, &plain);
+        let srgb = wgpu::TextureFormat::Rgba8UnormSrgb;
+        if ctx.supports_render_target_readback(srgb) {
+            let (resumed, _) = gpu
+                .render_overlay_and_backdrop_headless(&empty, 1.0, Some(3.0))
+                .unwrap();
+            let (linear, switched) = gpu
+                .render_overlay_and_backdrop_headless_with_format(&empty, 1.0, Some(3.0), srgb)
+                .unwrap();
+            assert!(switched.static_cache_hit && switched.draw_calls >= 96);
+            check_pixels(&linear, &resumed);
+            let (back, restored) = gpu
+                .render_overlay_and_backdrop_headless(&empty, 1.0, Some(3.0))
+                .unwrap();
+            assert_eq!(restored.draw_calls, 1);
+            check_pixels(&back, &resumed);
+        }
+    }
+
+    #[test]
+    fn fixed_time_is_one_draw_and_ineligible_scenes_stay_ordered() {
+        let Some(ctx) = try_context() else {
+            eprintln!("skipping Tide GPU test: no wgpu adapter available");
+            return;
+        };
+        let mut gpu = GpuRenderer::new(ctx);
+        let ink = Color::rgb(249, 156, 16);
+        let empty = OverlayScene::new();
+        let mut fixed = scene(SceneKind::First, 0.0);
+        fixed.backdrop_time_sec = Some(0.0);
+        let (cold, _) = gpu.render_headless(&fixed, 1, ink).unwrap();
+        let (still, timing) = gpu
+            .render_overlay_and_backdrop_headless(&empty, 1.0, Some(0.0))
+            .unwrap();
+        assert!(still.pixels_equal(&cold) && timing.static_cache_hit);
+        assert_eq!(timing.draw_calls, 1);
+
+        for kind in [SceneKind::Underpainted, SceneKind::Blurred] {
+            let (reference, _) = gpu.render_headless(&scene(kind, 8.25), 2, ink).unwrap();
+            let mut frame = scene(kind, 0.0);
+            frame.backdrop_time_sec = Some(0.5);
+            gpu.render_headless(&frame, 3, ink).unwrap();
+            gpu.render_overlay_and_backdrop_headless(&empty, 1.0, Some(4.5))
+                .unwrap();
+            let (actual, timing) = gpu
+                .render_overlay_and_backdrop_headless(&empty, 1.0, Some(8.25))
+                .unwrap();
+            check_pixels(&actual, &reference);
+            assert!(
+                timing.static_cache_hit && timing.draw_calls >= 96,
+                "{kind:?}: {timing:?}"
+            );
+            assert_eq!(timing.blur_passes > 0, matches!(kind, SceneKind::Blurred));
+        }
+    }
+}

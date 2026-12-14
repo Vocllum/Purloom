@@ -684,3 +684,34 @@ fn wgpu_backend_scaffold_reports_unattached_honestly_and_supports_software_stagi
     let expected = rasterize(&frame.flatten(HighFreqOverlay::DEFAULT_PLAYHEAD_COLOR)).unwrap();
     assert!(staged.staged_image().unwrap().pixels_equal(&expected));
 }
+
+#[test]
+fn overlay_readouts_do_not_count_as_drags_and_share_the_same_occlusion_path() {
+    let rect = Rect::new(50.0, 30.0, 20.0, 10.0);
+    let readout = Command::Rect {
+        rect,
+        radius: 0.0,
+        color: METER_LOW,
+    };
+    let preview = Command::Rect {
+        rect,
+        radius: 0.0,
+        color: ACCENT,
+    };
+    let mut live = HighFreqOverlay::new();
+    live.telemetry.push(readout.clone());
+    assert!(!live.is_empty());
+    assert!(live.drag_ghosts.is_empty());
+    assert!(!live.to_overlay_scene(PLAYHEAD).is_empty());
+    live.push_ghost(preview.clone());
+    let ordered = vec![readout, preview];
+    assert_eq!(live.to_commands(PLAYHEAD), ordered);
+    let overlays = live.to_overlay_scene(PLAYHEAD);
+    assert_eq!(overlays.commands, ordered);
+    let cover = [rect.inflate(2.0)];
+    assert!(live.occluded(&cover, 1.0).is_empty());
+    assert!(overlays.occluded(&cover, 1.0).is_empty());
+    live.clear();
+    assert!(live.is_empty());
+    assert!(live.telemetry.is_empty());
+}

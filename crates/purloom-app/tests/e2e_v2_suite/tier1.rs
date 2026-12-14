@@ -433,6 +433,47 @@ fn t1_f03_tide_steady_state_preserves_static_cache() {
         t1.static_cache_hit,
         "Tide animated backdrop must NOT invalidate static_pass"
     );
+
+    let mut song = f1.frame.frame;
+    let ink = f1.frame.playhead_color;
+    let overlay = song.overlay.to_overlay_scene(ink);
+    song.backdrop_time_sec = Some(8.25);
+    gpu.invalidate();
+    let (full, cold) = gpu
+        .render_headless(&song, f1.frame.theme_epoch, ink)
+        .unwrap();
+    assert!(!cold.static_cache_hit && cold.blur_passes == 0);
+    gpu.render_overlay_and_backdrop_headless(&overlay, song.scale(), Some(4.5))
+        .unwrap();
+    let (composed, hot) = gpu
+        .render_overlay_and_backdrop_headless(&overlay, song.scale(), Some(8.25))
+        .unwrap();
+    let mut peak = 0;
+    let mut beyond_one_level = 0;
+    assert_eq!(full.as_raw_premul().len(), composed.as_raw_premul().len());
+    for (index, (x, y)) in full
+        .as_raw_premul()
+        .iter()
+        .zip(composed.as_raw_premul())
+        .enumerate()
+    {
+        let error = x.abs_diff(*y);
+        if index % 4 == 3 {
+            assert_eq!(error, 0, "Tide alpha changed at pixel {}", index / 4);
+        }
+        peak = peak.max(error);
+        beyond_one_level += usize::from(error > 1);
+    }
+    assert!(beyond_one_level * 100 < full.as_raw_premul().len() / 4 * 3);
+    eprintln!(
+        "Tide song: {} -> {} draws; {} RGB channels > 1 level, max delta {}",
+        cold.draw_calls, hot.draw_calls, beyond_one_level, peak
+    );
+    assert!(hot.static_cache_hit && hot.draw_calls <= 4 && hot.atlas_uploads == 0);
+    assert!(
+        peak <= 3,
+        "foreground compositing changed the song by {peak} color levels"
+    );
 }
 
 #[test]
