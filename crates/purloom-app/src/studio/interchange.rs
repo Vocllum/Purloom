@@ -2446,6 +2446,32 @@ pub fn export_project_ump(
     midi2: bool,
 ) -> Result<LossReport, InterchangeStudioError> {
     prepare_interchange_output(path)?;
+    let (bytes, report) = project_ump_bytes(project, midi2)?;
+    publish_interchange_output(path, &bytes)?;
+    Ok(report)
+}
+
+/// Publishes a packet file only if the selected UMP encoder actually emitted data.
+pub fn export_nonempty_project_ump(
+    project: &Project,
+    path: &Path,
+    midi2: bool,
+) -> Result<LossReport, InterchangeStudioError> {
+    let (bytes, report) = project_ump_bytes(project, midi2)?;
+    if bytes.is_empty() {
+        return Err(InterchangeStudioError::Mapping(
+            "no MIDI events to export; refusing to write an empty UMP stream".to_owned(),
+        ));
+    }
+    prepare_interchange_output(path)?;
+    publish_interchange_output(path, &bytes)?;
+    Ok(report)
+}
+
+fn project_ump_bytes(
+    project: &Project,
+    midi2: bool,
+) -> Result<(Vec<u8>, LossReport), InterchangeStudioError> {
     let (ir, mut report) = project_to_interchange(project, None, NoteTimingMode::SongAbsolute);
     let (events, ump_report) = if midi2 {
         export_ump_midi2(&ir)?
@@ -2453,16 +2479,33 @@ pub fn export_project_ump(
         export_ump_midi1(&ir)?
     };
     report.merge(ump_report);
-    let bytes = encode_ump_events_bytes(&events);
-    publish_interchange_output(path, &bytes)?;
-    Ok(report)
+    Ok((encode_ump_events_bytes(&events), report))
 }
 
 pub fn import_project_ump(path: &Path) -> Result<(Project, LossReport), InterchangeStudioError> {
+    read_ump_project(path, false)
+}
+
+/// Rejects a zero-byte stream, not control-only packets.
+pub fn import_nonempty_project_ump(
+    path: &Path,
+) -> Result<(Project, LossReport), InterchangeStudioError> {
+    read_ump_project(path, true)
+}
+
+fn read_ump_project(
+    path: &Path,
+    require_packets: bool,
+) -> Result<(Project, LossReport), InterchangeStudioError> {
     let bytes = fs::read(path).map_err(|source| InterchangeStudioError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    if require_packets && bytes.is_empty() {
+        return Err(InterchangeStudioError::Mapping(
+            "cannot import an empty UMP stream".to_owned(),
+        ));
+    }
     let (ir, mut report) = import_ump_bytes(&bytes)?;
     let (project, map_report) = interchange_to_project(&ir)?;
     report.merge(map_report);

@@ -702,3 +702,170 @@ fn the_binary_reports_usage_and_failures_with_the_documented_exit_codes() {
     assert!(usage.contains("export <project> <out.wav>"), "{usage}");
     assert!(usage.contains("demo <output-dir>"), "{usage}");
 }
+
+fn folder_scene() -> (Scene, PathBuf) {
+    let (scene, file) = simple("现场 01");
+    let project = scene.path("project.purloom");
+    fs::rename(file, &project).unwrap();
+    (scene, project)
+}
+
+#[test]
+fn project_folder_inspect_compiles_the_song_but_respects_an_explicit_file() {
+    let (scene, _) = folder_scene();
+    let empty = scene.path("another.purloom");
+    Project::new().save_atomic(&empty).unwrap();
+    let inspect = |path: &Path| {
+        let out = Process::new(env!("CARGO_BIN_EXE_purloom"))
+            .args(["inspect", text(path), "--json", "--compile"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(inspect(&empty)["counts"]["audio_clips"], 0);
+    let report = inspect(&scene.dir);
+    assert_eq!(report["assets"][0]["status"], "ok");
+    assert_eq!(report["compile"]["audible_errors"], 0);
+    assert_eq!(report["compile"]["content_end"], 2_400);
+}
+
+fn export_folder(json: bool) {
+    let (scene, project) = folder_scene();
+    let media = scene.path(&scene.project.assets().values().next().unwrap().rel_path);
+    let output = scene.path("混音 01.wav");
+    let run = |target: &Path, code: i32| {
+        let out = Process::new(env!("CARGO_BIN_EXE_purloom"))
+            .args(["export", text(&scene.dir), text(target)])
+            .args(json.then_some("--json"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        if json {
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["exit_code"], code);
+            if code == 0 {
+                assert_eq!(report["summary"]["frames"], 2_400);
+            } else {
+                assert_eq!(report["kind"], "usage");
+            }
+        }
+    };
+    let originals = [project, media].map(|p| (fs::read(&p).unwrap(), p));
+    let expected = scene.library_bytes(ExportSettings::default());
+    run(&output, 0);
+    assert!(fs::read(output).unwrap() == expected);
+    for (_, path) in &originals {
+        run(path, 2);
+    }
+    for (bytes, path) in originals {
+        assert!(fs::read(path).unwrap() == bytes);
+    }
+}
+
+#[test]
+fn project_folder_wav_export_protects_the_song_and_its_media() {
+    export_folder(false);
+}
+
+#[test]
+fn project_folder_json_wav_export_protects_the_song_and_its_media() {
+    export_folder(true);
+}
+
+fn protect_offline_asset(json: bool, link: Option<&str>) {
+    let mut scene = Scene::new("offline-output");
+    let (good, good_rel) = scene.wav("good.wav", 1, 2_400, 2, 48_000);
+    let (gone, gone_rel) = scene.wav("gone.wav", 2, 2_400, 2, 48_000);
+    let (a, b) = (scene.track(), scene.track());
+    scene.clip(a, good, 0, 2_400);
+    scene.clip(b, gone, 0, 2_400);
+    let project = scene.path("project.purloom");
+    scene.project.save_atomic(&project).unwrap();
+    let originals = [project, scene.path(&good_rel)].map(|p| (fs::read(&p).unwrap(), p));
+    let asset = scene.path(&gone_rel);
+    fs::remove_file(&asset).unwrap();
+    #[cfg(unix)]
+    if let Some(target) = link {
+        std::os::unix::fs::symlink(target, &asset).unwrap();
+    }
+
+    let run = |output: &Path, allow: bool| {
+        Process::new(env!("CARGO_BIN_EXE_purloom"))
+            .current_dir(&scene.dir)
+            .arg("export")
+            .arg(&scene.dir)
+            .arg(output)
+            .args(json.then_some("--json"))
+            .args(allow.then_some("--allow-unavailable"))
+            .output()
+            .unwrap()
+    };
+    let refuse = |output: &Path, allow: bool| {
+        let out = run(output, allow);
+        if let Some(target) = link {
+            assert_eq!(
+                fs::read_link(&asset).ok().as_deref(),
+                Some(Path::new(target)),
+                "replaced offline link via {output:?}: {out:?}"
+            );
+        } else {
+            assert!(
+                matches!(fs::symlink_metadata(&asset), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                "wrote into missing asset via {output:?}: {out:?}"
+            );
+        }
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("choose another output"),
+            "{out:?}"
+        );
+        if json {
+            let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(body["status"], "error");
+            assert_eq!(body["kind"], "usage");
+            assert_eq!(body["exit_code"], 2);
+        }
+    };
+
+    let leaf = asset.file_name().unwrap();
+    let relative = Path::new(&gone_rel).parent().unwrap();
+    refuse(&asset, false);
+    refuse(&relative.join(".").join(leaf), true);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(relative, scene.path("alias")).unwrap();
+        refuse(&Path::new("alias").join(leaf), true);
+    }
+    let different = scene.path("mixes");
+    fs::create_dir(&different).unwrap();
+    let allowed = run(&different.join(leaf), true);
+    assert!(allowed.status.success(), "{allowed:?}");
+    let bytes = fs::read(different.join(leaf)).unwrap();
+    assert_eq!(WavReader::new(&bytes[..]).unwrap().spec().frames, 2_400);
+    for (original, path) in originals {
+        assert!(fs::read(path).unwrap() == original);
+    }
+}
+
+#[test]
+fn project_folder_protects_offline_missing_asset() {
+    protect_offline_asset(false, None);
+}
+
+#[test]
+fn project_folder_protects_offline_missing_asset_json() {
+    protect_offline_asset(true, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn project_folder_protects_offline_dangling_asset_link() {
+    protect_offline_asset(false, Some("../external/take.wav"));
+}
+
+#[cfg(unix)]
+#[test]
+fn project_folder_protects_offline_dangling_asset_link_json() {
+    protect_offline_asset(true, Some("../external/take.wav"));
+}

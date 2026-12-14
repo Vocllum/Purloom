@@ -1257,6 +1257,46 @@ mod exchange_cli_guard {
         assert_eq!(keys, [40, 64, 67]);
     }
 
+    #[test]
+    fn empty_ump_audio_song_has_a_valid_smf_but_no_packet_file() {
+        let song = crate::export_job_common::three_rates("no-midi", 10);
+        let src = song.path("song.purloom");
+        let mid = song.path("tempo.mid");
+        assert_eq!(export(&src, &mid, "mid")["status"], "ok");
+        let (opened, _) = Studio::import_smf(&mid, &SmfImportOptions::default()).unwrap();
+        assert!(opened.note_clips().is_empty());
+        let packet = song.path("audio.ump");
+        let report = export(&src, &packet, "ump");
+        assert_refused(&report);
+        assert!(!packet.exists());
+    }
+
+    #[test]
+    fn empty_ump_note_clip_is_not_a_midi1_packet() {
+        use super::{Command, Project, Tick, PPQ};
+        let dir = TempDir::new("empty-note-clip");
+        let mut song = Project::new();
+        let track = song.add_track("Blank").unwrap();
+        song.apply(Command::AddNoteClip {
+            track,
+            start: Tick::ZERO,
+            length: Tick(PPQ),
+        })
+        .unwrap();
+        save_atomic(&song, &dir.0.join("project.purloom")).unwrap();
+        let output = dir.0.join("blank.ump");
+        let result = ProcessCommand::new(env!("CARGO_BIN_EXE_purloom"))
+            .arg("export-midi")
+            .arg(&dir.0)
+            .arg(&output)
+            .args(["--format", "ump1"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(!result.stderr.is_empty());
+        assert!(!output.exists());
+    }
+
     fn protect_project(extension: &str) {
         let (_dir, src, original) = session();
         let report = export(&src, &src, extension);
@@ -1408,6 +1448,29 @@ mod import_preservation {
                 "{json}"
             );
         }
+    }
+
+    #[test]
+    fn empty_ump_import_does_not_create_a_project() {
+        let dir = TempDir::new("empty-ump");
+        let source = dir.0.join("blank.ump");
+        let folder = dir.0.join("imported");
+        fs::write(&source, b"").unwrap();
+        Input::Ump.run(&source, &folder, false);
+        assert!(!folder.exists());
+        assert_eq!(fs::metadata(source).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn empty_ump_guard_accepts_a_controller_packet_without_notes() {
+        let dir = TempDir::new("controller-ump");
+        let source = dir.0.join("wheel.ump");
+        let target = dir.0.join("wheel.purloom");
+        fs::write(&source, 0x20b0_0140u32.to_be_bytes()).unwrap();
+        Input::Ump.run(&source, &target, true);
+        let song = open_project(&target).unwrap().project;
+        assert_eq!(song.tracks().len(), 1);
+        assert!(song.note_clips().is_empty());
     }
 
     fn preserves_project(input: Input, directory: bool) {

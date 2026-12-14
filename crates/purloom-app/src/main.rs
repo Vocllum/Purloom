@@ -5,12 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use purloom_app::lifecycle::{project_file, project_folder};
+use purloom_app::lifecycle::{project_file, project_folder, resolve_input_project_file};
 use purloom_app::studio::interchange::import_project_dawproject_in_folder;
 use purloom_app::studio::{
-    export_project_dawproject, export_project_smf, export_project_ump, import_project_smf,
-    import_project_ump, loss_report_to_json, missing_plugin_placeholder_records,
-    project_summary_counts,
+    export_project_dawproject, export_project_smf, import_project_smf, interchange,
+    loss_report_to_json, missing_plugin_placeholder_records, project_summary_counts,
 };
 use purloom_app::{
     devices_command, enumerate_output_devices, export_command, parse_export_args, play_command,
@@ -259,7 +258,7 @@ fn export_cli_command(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn 
         return export_command(args, stdout, stderr);
     }
 
-    let parsed = match parse_export_args(&filtered) {
+    let mut parsed = match parse_export_args(&filtered) {
         Ok(parsed) => parsed,
         Err(message) => {
             let _ = writeln!(stderr, "{message}\n{USAGE}");
@@ -267,6 +266,7 @@ fn export_cli_command(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn 
         }
     };
 
+    parsed.project = resolve_input_project_file(&parsed.project);
     let opened = match open_project(&parsed.project) {
         Ok(opened) => opened,
         Err(error) => {
@@ -395,7 +395,8 @@ fn inspect_cli_command(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn
         }
     };
 
-    let project_path = Path::new(&parsed.project);
+    let project_file = resolve_input_project_file(Path::new(&parsed.project));
+    let project_path = project_file.as_path();
     let opened = match open_project(project_path) {
         Ok(opened) => opened,
         Err(error) => {
@@ -672,14 +673,6 @@ fn write_json_line(out: &mut dyn Write, value: &Value) -> u8 {
         .and_then(|()| out.write_all(b"\n"))
         .and_then(|()| out.flush());
     u8::from(written.is_err())
-}
-
-fn resolve_input_project_file(path: &Path) -> PathBuf {
-    if path.is_dir() {
-        project_file(path)
-    } else {
-        path.to_path_buf()
-    }
 }
 
 fn resolve_output_project_file(path: &Path) -> PathBuf {
@@ -1078,11 +1071,11 @@ fn export_midi_cli_command(args: &[String], stdout: &mut dyn Write, stderr: &mut
         ),
         MidiExportFormat::UmpMidi1 => (
             "ump1".to_owned(),
-            export_project_ump(&opened.project, output_path, false),
+            interchange::export_nonempty_project_ump(&opened.project, output_path, false),
         ),
         MidiExportFormat::UmpMidi2 => (
             "ump2".to_owned(),
-            export_project_ump(&opened.project, output_path, true),
+            interchange::export_nonempty_project_ump(&opened.project, output_path, true),
         ),
     };
 
@@ -1218,7 +1211,7 @@ fn import_midi_cli_command(args: &[String], stdout: &mut dyn Write, stderr: &mut
             "smf",
             import_project_smf(input_path, &SmfImportOptions::default()),
         ),
-        MidiImportFormat::Ump => ("ump", import_project_ump(input_path)),
+        MidiImportFormat::Ump => ("ump", interchange::import_nonempty_project_ump(input_path)),
     };
 
     let (project, report) = match res {

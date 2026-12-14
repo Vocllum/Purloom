@@ -16,7 +16,7 @@ use crate::audio::{
     SessionStatus,
 };
 use crate::export::describe;
-use crate::lifecycle::project_folder;
+use crate::lifecycle::{project_folder, resolve_input_project_file};
 use crate::midi_inputs::MidiBackend;
 
 pub const PLAY_USAGE: &str = "usage: purloom play <project> [--device ID] [--mute] [--seconds N]";
@@ -315,19 +315,20 @@ pub fn play_project(
     err: &mut dyn Write,
     pause: &mut dyn FnMut(),
 ) -> u8 {
-    let opened = match open_project(&args.project) {
+    let project_file = resolve_input_project_file(&args.project);
+    let opened = match open_project(&project_file) {
         Ok(opened) => opened,
         Err(error) => {
             let _ = writeln!(
                 err,
                 "play failed: cannot open {}: {error}",
-                args.project.display()
+                project_file.display()
             );
             return 1;
         }
     };
     let project = opened.project;
-    let media_root = project_folder(&args.project).to_path_buf();
+    let media_root = project_folder(&project_file).to_path_buf();
     let tempo = project.tempo_map().clone();
     let extent: Arc<Mutex<Option<Extent>>> = Arc::default();
     let compile = play_compile(

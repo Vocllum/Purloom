@@ -238,3 +238,19 @@ fn the_chosen_device_reaches_the_backend() {
     assert_eq!(played.sim.probes()[0].1, device);
     assert_eq!(played.sim.opens()[0].1, device);
 }
+
+#[test]
+fn project_folder_plays_the_same_samples_as_its_explicit_file() {
+    let mut scene = Scene::new("现场 01");
+    let (asset, _) = scene.wav(9_600, 48_000);
+    scene.clip(asset, 9_600);
+    let file = scene.dir.join("project.purloom");
+    scene.project.save_atomic(&file).unwrap();
+    let direct = play(&file, DeviceSelector::Default, false, None);
+    assert_eq!(direct.code, 0, "{}", direct.err);
+    assert!(loud(&direct.rendered));
+    let folder = play(&scene.dir, DeviceSelector::Default, false, None);
+    assert_eq!(folder.code, 0, "{}", folder.err);
+    assert!(folder.rendered == direct.rendered);
+    assert_eq!(folder.sim.live_streams(), 0);
+}

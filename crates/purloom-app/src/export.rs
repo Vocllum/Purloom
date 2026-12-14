@@ -14,7 +14,7 @@ use purloom_engine::{
     SupervisorConfig, WorkerPluginSpec, EXPORT_RATES, MAX_DAG_WORKERS, MAX_PDC_FRAMES,
 };
 
-use crate::lifecycle::project_folder;
+use crate::lifecycle::{project_folder, resolve_input_project_file};
 
 pub const EXPORT_USAGE: &str = "usage: purloom export <project> <out.wav> [--rate N] [--format 16|24|f32] [--dither none|tpdf] [--budget BYTES] [--allow-unavailable]";
 pub(crate) const REWRITTEN_WAV_EXISTS: &str =
@@ -189,18 +189,19 @@ fn export_to_file(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<bool, Failure> {
-    let opened = open_project(&args.project).map_err(|error| {
-        Failure::Run(format!("cannot open {}: {error}", args.project.display()))
+    let project_file = resolve_input_project_file(&args.project);
+    let opened = open_project(&project_file).map_err(|error| {
+        Failure::Run(format!("cannot open {}: {error}", project_file.display()))
     })?;
     let project = opened.project;
-    let pending = begin(&args.output, &args.project, &project)?;
+    let pending = begin(&args.output, &project_file, &project)?;
     let settings = settings_for(
         args.rate,
         args.format,
         args.dither,
         ExportRange::Arrangement,
     );
-    let media_root = project_folder(&args.project);
+    let media_root = project_folder(&project_file);
     let pace = Pace {
         gauge: &Gauge::default(),
         wake: &|| {},
@@ -491,9 +492,25 @@ fn render_into<W: Write>(
 }
 
 fn refuse_to_replace(output: &Path, project_file: &Path, project: &Project) -> Result<(), Failure> {
-    let same = |other: &Path| match (fs::canonicalize(output), fs::canonicalize(other)) {
-        (Ok(output), Ok(other)) => output == other,
-        _ => false,
+    let destination = fs::canonicalize(output).ok();
+    let parent = fs::canonicalize(project_folder(output)).ok();
+    let same = |other: &Path| {
+        if output == other {
+            return true;
+        }
+        if destination
+            .as_ref()
+            .is_some_and(|path| fs::canonicalize(other).is_ok_and(|resolved| resolved == *path))
+        {
+            return true;
+        }
+        let (Some(name), Some(leaf), Some(parent)) =
+            (output.file_name(), other.file_name(), parent.as_ref())
+        else {
+            return false;
+        };
+        let same_name = name == leaf || (cfg!(windows) && name.eq_ignore_ascii_case(leaf));
+        same_name && fs::canonicalize(project_folder(other)).is_ok_and(|path| path == *parent)
     };
     if same(project_file) {
         return Err(Failure::Usage(format!(

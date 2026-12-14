@@ -12,8 +12,8 @@ pub use dialogs::{FileDialogs, NativeV2Dialogs, QueuedV2Dialogs, ScriptedDialogs
 pub use guard::{Choice, Guard, Intent, Step};
 pub(crate) use paths::validate_project_destination;
 pub use paths::{
-    create_project, fresh_project, open_folder, project_file, project_folder, LifecycleError,
-    MEDIA_DIR, NEW_PROJECT_EDGE_FADES, PROJECT_FILE,
+    create_project, fresh_project, open_folder, project_file, project_folder,
+    resolve_input_project_file, LifecycleError, MEDIA_DIR, NEW_PROJECT_EDGE_FADES, PROJECT_FILE,
 };
 pub use texts::{
     asset_notice_text, import_error_text, not_a_file_text, open_error_text, save_error_text,

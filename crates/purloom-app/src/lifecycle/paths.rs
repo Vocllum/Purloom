@@ -92,6 +92,14 @@ pub fn project_file(folder: &Path) -> PathBuf {
     folder.join(PROJECT_FILE)
 }
 
+pub fn resolve_input_project_file(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        project_file(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub fn project_folder(file: &Path) -> &Path {
     file.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
