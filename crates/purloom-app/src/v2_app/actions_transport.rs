@@ -15,6 +15,20 @@ use super::{default_view_ctx, ActiveGesture, V2Controller};
 
 impl V2Controller {
     pub(super) fn apply_transport_action(&mut self, action: &V2Action) {
+        if matches!(
+            action,
+            V2Action::ToggleLoop | V2Action::LoopSelectedRange { .. }
+        ) {
+            if let Some(reason) = self.studio.recording_blocks_loop_change() {
+                self.workbench.vm.loop_enabled = self.studio.editor().loop_enabled();
+                if let Some(range) = self.studio.project().loop_range() {
+                    self.workbench.vm.loop_start_tick = range.start.0 as f64;
+                    self.workbench.vm.loop_end_tick = range.end.0 as f64;
+                }
+                self.record_notice(reason);
+                return;
+            }
+        }
         match action {
             // B. Transport & Global Timing (13 variants)
             V2Action::TogglePlay => {
@@ -188,8 +202,13 @@ impl V2Controller {
                     ArrangementAction::SetPlayStart { tick: t },
                     default_view_ctx(),
                 );
-                if applied.message.is_none() && self.studio.is_open() {
-                    self.workbench.vm.playhead_tick = self.studio.editor().play_start().0 as f64;
+                if self.studio.is_open() {
+                    let tick = if applied.message.is_none() {
+                        self.studio.editor().play_start()
+                    } else {
+                        self.studio.playhead_tick()
+                    };
+                    self.workbench.vm.playhead_tick = tick.0 as f64;
                 }
                 self.record_applied_message(applied.message);
             }
@@ -203,6 +222,19 @@ impl V2Controller {
                     let cmd = CoreCommand::SetTempoMap {
                         tempo_map: TempoMap::constant(tempo),
                     };
+                    if let Some(message) = self.studio.recording_blocks_command(&cmd) {
+                        if self.active_gesture == Some(ActiveGesture::Bpm) {
+                            self.finish_active_gesture();
+                        }
+                        self.workbench.vm.bpm =
+                            self.studio.project().tempo_map().tempo_at(Tick(0)).bpm();
+                        if !matches!(phase, purloom_features::ControlPhase::Update)
+                            || self.last_error() != Some(message)
+                        {
+                            self.record_error(message);
+                        }
+                        return;
+                    }
                     self.commit_grouped_gesture(ActiveGesture::Bpm, *phase, cmd);
                 }
             }

@@ -412,6 +412,15 @@ impl Studio {
         ctx: ViewContext,
         notes: Option<&mut BTreeSet<ClipId>>,
     ) -> Applied {
+        if matches!(action, ArrangementAction::Loop { .. }) && self.editor.loop_enabled() {
+            if let Some(reason) = self.recording_blocks_loop_change() {
+                return Applied::failed(&reason);
+            }
+        }
+        if matches!(action, ArrangementAction::SetPlayStart { .. }) && self.recording_blocks_seek()
+        {
+            return Applied::failed(&"请等录音结束后再移动播放头。");
+        }
         let applied = self.edit(|editor, project, history| match notes {
             Some(notes) => editor.apply_with_note_clips(project, history, action, ctx, notes),
             None => editor.apply(project, history, action, ctx),
@@ -442,6 +451,9 @@ impl Studio {
         ctx: ViewContext,
         notes: Option<&mut BTreeSet<ClipId>>,
     ) -> Applied {
+        if let Some(reason) = self.recording_blocks_action(action) {
+            return Applied::failed(&reason);
+        }
         if let Some(volume) = action.preview_volume() {
             self.adjust_preview_volume(volume);
             return Applied::default();
@@ -467,6 +479,9 @@ impl Studio {
     }
 
     pub fn commit(&mut self, command: Command) -> Applied {
+        if let Some(message) = self.recording_blocks_command(&command) {
+            return Applied::failed(&message);
+        }
         self.edit(|editor, project, history| editor.commit(project, history, command))
     }
 
@@ -566,14 +581,20 @@ impl Studio {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.is_open() && self.history.undo_len() > 0
+        self.is_open() && self.recording_history_blocked().is_none() && self.history.undo_len() > 0
     }
 
     pub fn can_redo(&self) -> bool {
-        self.is_open() && self.history.redo_len() > 0
+        self.is_open() && self.recording_history_blocked().is_none() && self.history.redo_len() > 0
     }
 
     pub fn remove_tracks(&mut self, tracks: &[TrackId]) -> Applied {
+        if let Some(reason) = tracks
+            .iter()
+            .find_map(|&track| self.recording_blocks_removal(track))
+        {
+            return Applied::failed(&reason);
+        }
         self.edit(|editor, project, history| editor.remove_tracks(project, history, tracks))
     }
 
@@ -582,15 +603,21 @@ impl Studio {
     }
 
     pub fn undo(&mut self) -> Applied {
-        let applied = self.edit(Editor::undo);
-        if applied.changed {
-            self.reconcile_presets_for_history_change(&applied);
-        }
-        applied
+        self.step_history(Editor::undo)
     }
 
     pub fn redo(&mut self) -> Applied {
-        let applied = self.edit(Editor::redo);
+        self.step_history(Editor::redo)
+    }
+
+    fn step_history(
+        &mut self,
+        step: fn(&mut Editor, &mut Project, &mut History) -> Applied,
+    ) -> Applied {
+        if let Some(reason) = self.recording_history_blocked() {
+            return Applied::failed(&reason);
+        }
+        let applied = self.edit(step);
         if applied.changed {
             self.reconcile_presets_for_history_change(&applied);
         }

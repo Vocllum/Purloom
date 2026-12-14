@@ -973,6 +973,10 @@ impl V2Controller {
             }
         }
         if matches!(action, V2Action::Undo | V2Action::Redo) {
+            if let Some(reason) = self.studio.recording_history_blocked() {
+                self.record_notice(reason);
+                return;
+            }
             self.finish_active_gesture();
             let redo = matches!(action, V2Action::Redo);
             let losses = self.studio.history_insert_losses(redo);

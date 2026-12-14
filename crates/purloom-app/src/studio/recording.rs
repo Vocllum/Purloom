@@ -373,6 +373,43 @@ impl Studio {
         self.recorder.take.as_ref().map(|take| take.status)
     }
 
+    pub(crate) fn recording_blocks_removal(&self, track: TrackId) -> Option<&'static str> {
+        self.recording_status()
+            .filter(|take| take.track == track)
+            .map(|_| "请等录音保存后再删除这条轨道。")
+    }
+
+    pub(crate) fn recording_blocks_loop_change(&self) -> Option<&'static str> {
+        let take = self.recorder.take.as_ref()?;
+        (take.loop_capture.is_none()
+            && matches!(&take.job, Job::Capture(active) if active.stop_at.is_none()))
+        .then_some("请先结束录音，再设置循环。")
+    }
+
+    pub(super) fn recording_blocks_seek(&self) -> bool {
+        self.play_requested()
+            && self
+                .recorder
+                .take
+                .as_ref()
+                .is_some_and(|take| matches!(&take.job, Job::Capture(_)))
+    }
+
+    pub(crate) fn recording_blocks_command(&self, command: &Command) -> Option<&'static str> {
+        self.recording_status()?;
+        match command {
+            Command::SetTempoMap { .. } => Some("请等录音写入轨道后，再调整速度（BPM）。"),
+            Command::RemoveTrack { id } => self.recording_blocks_removal(*id),
+            Command::SetLoopRange(Some(_)) if self.editor.loop_enabled() => {
+                self.recording_blocks_loop_change()
+            }
+            Command::Batch(commands) => commands
+                .iter()
+                .find_map(|cmd| self.recording_blocks_command(cmd)),
+            _ => None,
+        }
+    }
+
     pub fn recording_activity(&self) -> RecordingActivity {
         match self.recording_status() {
             Some(status) => RecordingActivity::Active(status),

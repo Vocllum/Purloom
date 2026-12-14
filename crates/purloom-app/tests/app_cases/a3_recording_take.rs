@@ -1837,3 +1837,6 @@ mod take_import_scope {
         assert!(!app.workbench().active_toast().unwrap().is_error);
     }
 }
+
+#[path = "a3_recording_guard.rs"]
+mod recording_guard;

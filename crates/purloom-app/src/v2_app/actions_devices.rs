@@ -35,7 +35,9 @@ impl V2Controller {
 
     pub(super) fn insert_on_deletion_target(&self) -> Option<(TrackId, u64)> {
         let target = self.deletion_target()?;
-        if self.studio.project().track(target)?.kind == TrackKind::Master {
+        if self.studio.recording_blocks_removal(target).is_some()
+            || self.studio.project().track(target)?.kind == TrackKind::Master
+        {
             return None;
         }
         self.studio
@@ -99,6 +101,10 @@ impl V2Controller {
                 };
                 if track.kind == TrackKind::Master {
                     self.record_error("Master track cannot be deleted");
+                    return;
+                }
+                if let Some(reason) = self.studio.recording_blocks_removal(tid) {
+                    self.record_notice(reason);
                     return;
                 }
                 if self.auto_record.has_pending_target(|target| match target {
