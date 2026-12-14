@@ -3,9 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use purloom_audio_io::atomic_write_bytes;
-use purloom_core::{
-    AssetStatus, Command as CoreCommand, DeviceId, EdgeFadeMode, EdgeFades, TrackId,
-};
+use purloom_core::{AssetStatus, Command as CoreCommand, EdgeFadeMode, EdgeFades, TrackId};
 use purloom_engine::{PluginDescriptor, PluginStatus, WorkerFence};
 use purloom_features::{
     ClapPluginEntryVm, ClapPluginStatusVm, SettingsDialogVm, ShortcutEntryVm, V2Action,
@@ -210,6 +208,9 @@ pub struct HostedClapSlotReport {
     pub track_id: TrackId,
     pub plugin_name: String,
     pub stable_id: String,
+    pub vendor: String,
+    pub version: String,
+    pub path: PathBuf,
     pub status: PluginStatus,
     pub generation: u64,
     pub auto_bypassed: bool,
@@ -379,37 +380,61 @@ impl V2SettingsRuntime {
                 conflict: r.conflict,
             })
             .collect();
-        let mut clap_plugins = Vec::new();
-        for desc in self.scan_cache.verified_descriptors() {
-            let slot = hosted_reports
+        // A descriptor identifies a plugin, not an instance. A healthy copy on another
+        // track must not hide the failed instance or capture its reload action.
+        let mut clap_plugins = Vec::with_capacity(hosted_reports.len());
+        for slot in hosted_reports {
+            let status = match slot.status {
+                PluginStatus::Crashed => ClapPluginStatusVm::Crashed {
+                    slot_id: slot.slot_id,
+                    generation: slot.generation,
+                    detail: format!("故障次数：{}", slot.fault_count),
+                },
+                PluginStatus::Ready if !slot.auto_bypassed => ClapPluginStatusVm::Ready {
+                    slot_id: slot.slot_id,
+                    generation: slot.generation,
+                },
+                _ => ClapPluginStatusVm::Bypassed {
+                    slot_id: slot.slot_id,
+                    generation: slot.generation,
+                },
+            };
+            let track = vm
+                .tracks
                 .iter()
-                .find(|s| s.stable_id == desc.stable_id);
-            let status = match slot {
-                Some(s) if s.status == PluginStatus::Crashed => ClapPluginStatusVm::Crashed {
-                    slot_id: s.slot_id,
-                    generation: s.generation,
-                    detail: format!("faults: {}", s.fault_count),
-                },
-                Some(s) if s.auto_bypassed || s.status == PluginStatus::Bypassed => {
-                    ClapPluginStatusVm::Bypassed {
-                        slot_id: s.slot_id,
-                        generation: s.generation,
-                    }
-                }
-                Some(s) => ClapPluginStatusVm::Ready {
-                    slot_id: s.slot_id,
-                    generation: s.generation,
-                },
-                None => ClapPluginStatusVm::Verified,
+                .enumerate()
+                .find(|(_, t)| t.id == slot.track_id.0);
+            let name = match track {
+                Some((idx, t)) => format!("{}. {} · {}", idx + 1, t.name, slot.plugin_name),
+                None => format!("轨道 {} · {}", slot.track_id.0, slot.plugin_name),
             };
             clap_plugins.push(ClapPluginEntryVm {
-                stable_id: desc.stable_id.clone(),
-                name: desc.name.clone(),
-                vendor: desc.vendor.clone(),
-                version: desc.version.clone(),
-                path: desc.path.display().to_string(),
-                slot_id: slot.map(|s| s.slot_id),
+                stable_id: slot.stable_id.clone(),
+                name,
+                vendor: slot.vendor.clone(),
+                version: slot.version.clone(),
+                path: slot.path.display().to_string(),
+                slot_id: Some(slot.slot_id),
                 status,
+            });
+        }
+        // The compact settings panel can only display the first few cards.
+        clap_plugins.sort_by_key(|row| matches!(row.status, ClapPluginStatusVm::Ready { .. }));
+        for desc in self.scan_cache.verified_descriptors() {
+            if hosted_reports
+                .iter()
+                .any(|slot| slot.stable_id == desc.stable_id)
+            {
+                continue;
+            }
+            clap_plugins.push(ClapPluginEntryVm {
+                stable_id: desc.stable_id,
+                name: desc.name,
+                vendor: desc.vendor,
+                version: desc.version,
+                path: desc.path.display().to_string(),
+                slot_id: None,
+                status: ClapPluginStatusVm::Verified,
             });
         }
         for q in self.scan_cache.quarantined_plugins() {
@@ -1883,70 +1908,77 @@ impl V2Controller {
     }
 
     pub fn poll_hosted_clap_slots(&self, runtime: &V2SettingsRuntime) -> Vec<HostedClapSlotReport> {
-        runtime
-            .hosted_slots
-            .values()
-            .filter_map(|meta| {
-                let monitor = self.studio.external_plugin_monitor(meta.slot_id)?;
-                Some(HostedClapSlotReport {
-                    slot_id: meta.slot_id,
-                    device_id: meta.device_id,
-                    track_id: meta.track_id,
-                    plugin_name: meta.plugin_name.clone(),
-                    stable_id: meta.stable_id.clone(),
+        self.studio
+            .hosted_clap_slots()
+            .map(|(slot_id, track_id, desc, monitor)| {
+                // Optional legacy project links can outlive a removed or reused slot.
+                let device_id = runtime
+                    .hosted_slots
+                    .get(&slot_id)
+                    .filter(|meta| meta.track_id == track_id && meta.stable_id == desc.stable_id)
+                    .and_then(|meta| meta.device_id);
+                HostedClapSlotReport {
+                    slot_id,
+                    device_id,
+                    track_id,
+                    plugin_name: desc.name.clone(),
+                    stable_id: desc.stable_id.clone(),
+                    vendor: desc.vendor.clone(),
+                    version: desc.version.clone(),
+                    path: desc.path.clone(),
                     status: monitor.status(),
                     generation: monitor.generation().0,
                     auto_bypassed: monitor.is_auto_bypassed(),
                     fault_count: monitor.fault_count(),
-                })
+                }
             })
             .collect()
     }
 
     pub fn reload_clap_plugin_worker(
         &mut self,
-        runtime: &V2SettingsRuntime,
+        _runtime: &V2SettingsRuntime,
         slot_id: u64,
     ) -> Result<WorkerFence, String> {
+        let name = self
+            .studio
+            .hosted_clap_slots()
+            .find(|(id, ..)| *id == slot_id)
+            .map(|(_, _, desc, _)| desc.name.clone());
+        let Some(name) = name else {
+            let msg = format!("找不到 CLAP 插件槽 {slot_id}，未重新加载。");
+            self.record_error(&msg);
+            return Err(msg);
+        };
         self.finish_active_gesture();
-        let name = runtime
-            .hosted_slots
-            .get(&slot_id)
-            .map_or("CLAP plugin", |m| m.plugin_name.as_str())
-            .to_owned();
         match self.studio.recover_external_plugin(slot_id) {
             Ok((fence, _outcomes)) => {
                 self.record_notice(format!(
-                    "Reloaded '{name}' worker (generation {})",
+                    "已重新加载「{name}」（第 {} 代）",
                     fence.worker_generation.0
                 ));
                 Ok(fence)
             }
             Err(err) => {
                 let msg = err.to_string();
-                self.record_error(format!("Failed to reload '{name}': {msg}"));
+                self.record_error(format!("重新加载「{name}」失败：{msg}"));
                 Err(msg)
             }
         }
     }
 
-    pub fn bypass_clap_plugin_slot(&mut self, runtime: &V2SettingsRuntime, slot_id: u64) -> bool {
-        self.finish_active_gesture();
-        let Some(meta) = runtime.hosted_slots.get(&slot_id) else {
-            return false;
-        };
-        if let Some(did) = meta.device_id {
-            if self.studio.project().device(DeviceId(did)).is_some() {
-                let applied = self.studio.commit(CoreCommand::SetDeviceEnabled {
-                    id: DeviceId(did),
-                    enabled: false,
-                });
-                self.record_applied_message(applied.message);
-                if applied.changed {
-                    self.record_notice(format!("Bypassed '{}'", meta.plugin_name));
-                    return true;
-                }
-            }
+    pub fn bypass_clap_plugin_slot(&mut self, _runtime: &V2SettingsRuntime, slot_id: u64) -> bool {
+        // A project device is not the hosted processor. Toggling it would change a
+        // different signal path while both playback and export kept the plugin active.
+        let bypassed = self
+            .studio
+            .hosted_clap_slots()
+            .find(|(id, ..)| *id == slot_id)
+            .map(|(_, _, _, monitor)| monitor.is_auto_bypassed());
+        match bypassed {
+            None => self.record_error(format!("找不到 CLAP 插件槽 {slot_id}。")),
+            Some(true) => self.record_notice("该插件已自动旁通。可在扩展设置中重新加载。"),
+            Some(false) => self.record_error("暂不支持手动旁通外部 CLAP 插件，信号路径未更改。"),
         }
         false
     }
@@ -2246,6 +2278,135 @@ mod tests {
         assert!(!runtime
             .registry
             .has_explicit_override(&ActionId::builtin("play_stop")));
+    }
+
+    #[test]
+    fn clap_hosted_direct_insert_and_fault_on_another_track_reload_only_that_instance() {
+        use purloom_engine::{
+            make_mock_descriptor, HostedPluginSlot, MockPluginBackend, PluginFault,
+        };
+
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let ctrl = app.controller_mut();
+        ctrl.settings_runtime = V2SettingsRuntime::in_memory();
+        let tracks: Vec<_> = ctrl
+            .studio()
+            .project()
+            .tracks()
+            .iter()
+            .filter(|t| t.kind == purloom_core::TrackKind::AudioOrInstrument)
+            .take(2)
+            .map(|t| t.id)
+            .collect();
+        let desc = make_mock_descriptor(1, "test.clap.same", PluginFormat::Clap, 0);
+        ctrl.studio_mut()
+            .set_plugin_worker_spec(&desc.stable_id, WorkerPluginSpec::Gain(1.0));
+        // Browser insertion skips the settings scan and its optional project-device link.
+        let good = ctrl
+            .insert_clap_plugin(desc.clone(), Some(tracks[0].0))
+            .unwrap();
+        let bad = good + 1;
+        let mut backend = MockPluginBackend::new();
+        backend.register_plugin(desc.clone(), 1.0);
+        let mut slot =
+            HostedPluginSlot::instantiate(bad, tracks[1].0, 1, &mut backend, desc, 48_000, 64)
+                .unwrap();
+        slot.inject_fault(PluginFault::Crashed);
+        slot.process_stereo(&mut [0.25; 64], &mut [0.5; 64]);
+        assert!(slot.is_auto_bypassed());
+        ctrl.studio_mut()
+            .attach_external_plugin_slot(tracks[1], slot)
+            .unwrap();
+        ctrl.poll_and_sync(0.1);
+        let rows = &ctrl.vm().settings.clap_plugins;
+        assert_eq!(
+            rows.len(),
+            2,
+            "both instances must be visible without a cache"
+        );
+        assert_ne!(rows[0].name, rows[1].name, "distinguish the two tracks");
+        assert!(matches!(rows[0].status,
+            ClapPluginStatusVm::Crashed { slot_id, generation: 1, .. } if slot_id == bad
+        ));
+        assert!(matches!(rows[1].status,
+            ClapPluginStatusVm::Ready { slot_id, generation: 1 } if slot_id == good
+        ));
+        let reload = rows[0].slot_id.unwrap();
+        ctrl.dispatch_actions(&[V2Action::ReloadClapWorker(reload)]);
+        ctrl.poll_and_sync(0.2);
+        let rows = &ctrl.vm().settings.clap_plugins;
+        for (id, expected) in [(good, 1), (bad, 2)] {
+            assert_eq!(
+                ctrl.studio().external_plugin_generation(id).unwrap().0,
+                expected
+            );
+            assert!(rows.iter().any(|r| r.status
+                == ClapPluginStatusVm::Ready {
+                    slot_id: id,
+                    generation: expected
+                }));
+        }
+        assert!(ctrl.studio_mut().remove_external_plugin(bad));
+        ctrl.poll_and_sync(0.3);
+        assert_eq!(ctrl.vm().settings.clap_plugins.len(), 1);
+        assert_eq!(ctrl.vm().settings.clap_plugins[0].slot_id, Some(good));
+    }
+
+    #[test]
+    fn clap_hosted_bypass_must_not_disable_an_unrelated_project_device() {
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let ctrl = app.controller_mut();
+        let device = ctrl
+            .studio()
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|t| &t.devices)
+            .find(|d| d.enabled)
+            .unwrap()
+            .id;
+        let desc = purloom_engine::make_mock_descriptor(1, "test.clap.live", PluginFormat::Clap, 0);
+        ctrl.studio_mut()
+            .set_plugin_worker_spec(&desc.stable_id, WorkerPluginSpec::Gain(2.0));
+        let mut runtime = V2SettingsRuntime::in_memory();
+        let track = TrackId(ctrl.vm().selected_track_id);
+        ctrl.insert_clap_plugin_slot(&mut runtime, 101, track, desc, Some(device.0))
+            .unwrap();
+        ctrl.settings_runtime = runtime;
+        let rev = ctrl.studio().revision();
+        ctrl.dispatch_actions(&[V2Action::BypassClapSlot(101)]);
+        assert!(ctrl.studio().project().device(device).unwrap().enabled);
+        assert_eq!(ctrl.studio().revision(), rev);
+        assert_eq!(
+            ctrl.studio().external_plugin_status(101),
+            Some(PluginStatus::Ready)
+        );
+        assert!(ctrl.last_error().is_some_and(|e| e.contains("旁通")));
+    }
+
+    #[test]
+    fn clap_hosted_stale_actions_do_not_reload_a_reused_vst3_slot() {
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let ctrl = app.controller_mut();
+        let track = TrackId(ctrl.vm().selected_track_id);
+        let desc = purloom_engine::make_mock_descriptor(1, "test.fx", PluginFormat::Clap, 0);
+        ctrl.studio_mut()
+            .set_plugin_worker_spec(&desc.stable_id, WorkerPluginSpec::Gain(1.0));
+        let mut runtime = V2SettingsRuntime::in_memory();
+        ctrl.insert_clap_plugin_slot(&mut runtime, 101, track, desc, None)
+            .unwrap();
+        ctrl.settings_runtime = runtime;
+        assert!(ctrl.studio_mut().remove_external_plugin(101));
+        let replacement = purloom_engine::make_mock_descriptor(2, "test.fx", PluginFormat::Vst3, 0);
+        ctrl.studio_mut()
+            .insert_external_plugin(101, track, replacement)
+            .unwrap();
+        ctrl.dispatch_actions(&[V2Action::ReloadClapWorker(101)]);
+        assert_eq!(ctrl.studio().external_plugin_generation(101).unwrap().0, 1);
+        assert!(ctrl
+            .poll_hosted_clap_slots(&ctrl.settings_runtime)
+            .is_empty());
+        assert!(ctrl.last_error().is_some());
     }
 
     #[test]
