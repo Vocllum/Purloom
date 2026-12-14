@@ -567,7 +567,7 @@ impl Studio {
         }
     }
 
-    fn pull(&mut self) {
+    pub(super) fn pull(&mut self) {
         self.audio.pulled = true;
         let before_midi = self.midi_routing();
         let Some(port) = self.audio.port.as_mut() else {
@@ -626,6 +626,41 @@ impl Studio {
         self.audio.play_requested
     }
 
+    pub(super) fn count_in_ready(&self) -> bool {
+        self.click_mix.gain.is_finite()
+            && self.click_mix.gain > 0.0
+            && !self.audio.play_requested
+            && self
+                .audio
+                .port
+                .as_ref()
+                .is_some_and(|port| port.can_count_in())
+    }
+
+    pub(super) fn start_count_in_transport(
+        &mut self,
+        marker: Tick,
+        spec: purloom_engine::CountInSpec,
+    ) -> Result<(), super::RecordingError> {
+        let port = self
+            .audio
+            .port
+            .as_mut()
+            .ok_or(super::RecordingError::TransportUnavailable)?;
+        port.play_after_count_in(marker, spec)
+            .map_err(|_| super::RecordingError::TransportUnavailable)?;
+        self.audio.play_requested = true;
+        self.audio.restart_polls = RESTART_POLLS;
+        Ok(())
+    }
+
+    pub(super) fn stop_count_in_transport(&mut self) {
+        self.audio.play_requested = false;
+        if let Some(port) = self.audio.port.as_mut() {
+            port.stop();
+        }
+    }
+
     pub(super) fn start_recording_transport(&mut self, marker: Tick) {
         if let Some(port) = self.audio.port.as_mut() {
             port.play_from(marker);
@@ -658,6 +693,9 @@ impl Studio {
         self.pull();
         if self.audio.play_requested && self.recording_status().is_some() {
             let _ = self.stop_recording();
+            if !self.audio.play_requested {
+                return Applied::default();
+            }
         }
         let (Some(port), Some(status)) = (self.audio.port.as_mut(), self.audio.status.as_ref())
         else {

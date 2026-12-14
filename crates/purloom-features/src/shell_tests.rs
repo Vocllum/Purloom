@@ -147,6 +147,38 @@ fn renders_all_four_figma_showcase_modes_without_panic() {
 }
 
 #[test]
+fn count_in_shift_record_is_explicit_and_gives_way_to_stop() {
+    for (bars, shift, recording, action) in [
+        (2, true, false, V2Action::TriggerCountInRecord { bars: 2 }),
+        (8, true, false, V2Action::TriggerCountInRecord { bars: 8 }),
+        (0, true, false, V2Action::ToggleRecord),
+        (2, false, false, V2Action::ToggleRecord),
+        (2, true, true, V2Action::ToggleRecord),
+    ] {
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+        wb.vm.settings.count_in_bars = bars;
+        wb.vm.recording = recording;
+        wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+        let pos = wb
+            .hits
+            .get(topbar::ID_RECORD)
+            .expect("record hit")
+            .rect
+            .center();
+        let mut events = click_at(pos);
+        if let InputEvent::PointerDown { mods, .. } = &mut events[0] {
+            mods.shift = shift;
+        }
+        let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &events);
+        assert_eq!(
+            out.actions,
+            [action],
+            "bars={bars} shift={shift} active={recording}"
+        );
+    }
+}
+
+#[test]
 fn space_toggles_play_and_escape_dismisses_peek() {
     let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     wb.open_context_peek();

@@ -4,6 +4,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use crate::count_in::Handoff;
 use crate::cue::{ClickRoute, CueBus, CueShared, MonitorBuffers};
 use crate::midi::{take_events, MidiConsumers, MidiIntake, Window};
 use crate::panic_hook;
@@ -263,8 +264,10 @@ impl Pump {
         }
         let started = self.clock.now_ns();
         self.collect_midi(started, frames);
-        let result = self.guarded(out);
-        let ended = self.clock.now_ns();
+        let dac_ns = started.saturating_add(delay_ns);
+        let mut handoff_ns = None;
+        let result = self.guarded(out, dac_ns, &mut handoff_ns);
+        let ended = handoff_ns.unwrap_or_else(|| self.clock.now_ns());
         let rendered = match result {
             Ok(block) => block,
             Err(cause) => {
@@ -272,7 +275,7 @@ impl Pump {
                 None
             }
         };
-        let end_ns = started.saturating_add(delay_ns).saturating_add(
+        let end_ns = dac_ns.saturating_add(
             (frames as u64).saturating_mul(1_000_000_000) / u64::from(self.sample_rate),
         );
         self.publish(started, ended, end_ns, frames as u64, rendered);
@@ -293,7 +296,12 @@ impl Pump {
         }
     }
 
-    fn guarded<T: DeviceSample>(&mut self, out: &mut [T]) -> Result<Option<Rendered>, FaultCause> {
+    fn guarded<T: DeviceSample>(
+        &mut self,
+        out: &mut [T],
+        dac_ns: u64,
+        handoff_ns: &mut Option<u64>,
+    ) -> Result<Option<Rendered>, FaultCause> {
         if self.faulted {
             out.fill(T::SILENCE);
             return Ok(None);
@@ -305,7 +313,36 @@ impl Pump {
         let slot = self.telemetry.panic_slot();
         match catch_unwind(AssertUnwindSafe(|| {
             let _scope = panic_hook::enter(slot);
-            self.process_all(out)
+            let mut rendered = self.process_all(out);
+            if let Some(count) = &mut self.declick.count_in {
+                *handoff_ns = Some(self.clock.now_ns());
+                let mix = self.cue_bus.click_mix();
+                let cue = self.cue_bus.current_mix(self.processor.cue_plan());
+                if self.telemetry.is_muted() || !crate::count_in::audible(mix, cue, self.channels) {
+                    self.telemetry.cancel_count_in(count.id());
+                }
+                match count.publish(
+                    &self.telemetry.count_in,
+                    dac_ns,
+                    (out.len() / self.channels) as u64,
+                ) {
+                    Handoff::Pending => {
+                        rendered.position = count.marker;
+                        rendered.playing = false;
+                    }
+                    Handoff::Complete => self.declick.count_in = None,
+                    Handoff::Cancelled => {
+                        out.fill(T::SILENCE);
+                        self.declick.abort_count_in(&mut self.processor);
+                        rendered = Rendered {
+                            exit: Exit::default(),
+                            position: self.processor.position(),
+                            playing: false,
+                        };
+                    }
+                }
+            }
+            rendered
         })) {
             Ok(rendered) => Ok(Some(rendered)),
             Err(payload) => {
@@ -329,10 +366,30 @@ impl Pump {
 
     fn process_all<T: DeviceSample>(&mut self, out: &mut [T]) -> Rendered {
         self.declick.drain(&mut self.processor, &self.telemetry);
+        if self
+            .declick
+            .count_in
+            .as_ref()
+            .is_some_and(|c| self.telemetry.count_in.cancelled(c.id()))
+        {
+            self.declick.abort_count_in(&mut self.processor);
+        }
         self.processor.apply_commands();
         let mix = self.cue_bus.click_mix();
-        let click = (self.cue_bus.metronome_enabled() && mix.gain > 0.0).then_some(mix.route);
-        self.processor.set_metronome(click.is_some(), mix.gain);
+        let regular = self.cue_bus.metronome_enabled() && mix.gain > 0.0;
+        if let Some(count) = self.declick.count_in.as_mut() {
+            let cue = self.cue_bus.current_mix(self.processor.cue_plan());
+            if self.telemetry.is_muted()
+                || self.telemetry.count_in.cancelled(count.id())
+                || !crate::count_in::audible(mix, cue, self.channels)
+                || !count.prepare(self.processor.monitor_latency_frames(), mix.gain)
+            {
+                self.telemetry.cancel_count_in(count.id());
+                self.declick.abort_count_in(&mut self.processor);
+            }
+        }
+        let click = (regular || self.declick.count_in.is_some()).then_some(mix.route);
+        self.processor.set_metronome(regular, mix.gain);
         self.processor.clear_bus_peaks();
         if let Some(preview) = self.preview.as_mut() {
             preview.begin();
@@ -362,7 +419,7 @@ impl Pump {
     fn render_direct(&mut self, out: &mut [f32], click: Option<ClickRoute>) -> Exit {
         let (body, tail) = out.split_at_mut(out.len() / 2 * 2);
         tail.fill(0.0);
-        let has_cued = self.processor.needs_cue_render();
+        let has_cued = self.declick.count_in.is_some() || self.processor.needs_cue_render();
         if has_cued {
             let frames = body.len() / 2;
             let mut exit = Exit::default();
@@ -435,7 +492,7 @@ impl Pump {
         let frames = out.len() / channels;
         let (body, tail) = out.split_at_mut(frames * channels);
         tail.fill(T::SILENCE);
-        let has_cued = self.processor.needs_cue_render();
+        let has_cued = self.declick.count_in.is_some() || self.processor.needs_cue_render();
         let mut exit = Exit::default();
         let mut done = 0;
         let mut taken = 0;

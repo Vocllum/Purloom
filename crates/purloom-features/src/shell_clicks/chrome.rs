@@ -57,8 +57,14 @@ impl V2Workbench {
             self.vm.recording = false;
             actions.push(V2Action::Stop);
         } else if id == topbar::ID_RECORD {
+            let bars = self.vm.settings.count_in_bars;
+            let count_in = !self.vm.recording && self.input.mods.shift && bars > 0;
             self.vm.recording = !self.vm.recording;
-            actions.push(V2Action::ToggleRecord);
+            if count_in {
+                actions.push(V2Action::TriggerCountInRecord { bars });
+            } else {
+                actions.push(V2Action::ToggleRecord);
+            }
         } else if id == topbar::ID_LOOP {
             self.vm.loop_enabled = !self.vm.loop_enabled;
             actions.push(V2Action::ToggleLoop);

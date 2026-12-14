@@ -99,6 +99,18 @@ pub struct PlaybackClock {
 
 pub trait PlaybackPort {
     fn play_from(&mut self, tick: Tick);
+
+    /// A one-shot count-in is never replayed after losing the audio device.
+    fn can_count_in(&self) -> bool {
+        false
+    }
+    fn play_after_count_in(
+        &mut self,
+        _marker: Tick,
+        _spec: purloom_engine::CountInSpec,
+    ) -> Result<(), String> {
+        Err("count-in is not available on this playback port".to_owned())
+    }
     /// Returns the playhead tick at the request.
     fn stop(&mut self) -> Tick;
     fn seek(&mut self, tick: Tick);

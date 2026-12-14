@@ -2,11 +2,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::bus_peaks::BusPeakReader;
-use crate::cue::{ClickMix, CueMix, CueShared};
+use crate::cue::{ClickMix, CueBus, CueMix, CuePlan, CueShared};
 use crate::dsp_probe::DspProbeConsumer;
 use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::preview::{preview_channel, PreviewError, PreviewPhase, PreviewSender, PreviewStream};
 use crate::transport::{transport_queue, Transport, TransportSender, TRANSPORT_QUEUE_CAPACITY};
+use crate::{count_in, CountInSpec};
 use crate::{
     BusMix, Clock, Engine, EngineConfig, EngineError, EventTable, HostError, HostState, LaneSlot,
     LaneTable, MidiPorts, PlanBus, Pump, PumpConfig, RenderPlan, Telemetry,
@@ -32,6 +33,9 @@ pub struct HostControl {
     cue_shared: Arc<CueShared>,
     sent: u64,
     last_seek: u64,
+    last_count_in: u64,
+    channels: usize,
+    cue_defaults: Option<CuePlan>,
 }
 
 impl HostControl {
@@ -94,6 +98,45 @@ impl HostControl {
         self.telemetry.take_cue_peaks()
     }
 
+    /// Check the current route and transport before opening a recording input.
+    pub fn can_count_in(&self) -> bool {
+        self.telemetry.state() == HostState::Running
+            && !self.telemetry.count_in.invalidated()
+            && !self.telemetry.is_playing()
+            && !self.telemetry.is_muted()
+            && !self.seek_unapplied()
+            && self.sent == self.telemetry.transport_requests()
+            && (self.last_count_in == 0
+                || self
+                    .telemetry
+                    .count_in_progress(self.last_count_in)
+                    .is_some_and(|p| p.cancelled || p.start.is_some()))
+            && count_in::audible(
+                CueBus::new(Arc::clone(&self.cue_shared)).click_mix(),
+                self.cue_shared.resolve(self.cue_defaults.as_ref()),
+                self.channels,
+            )
+    }
+
+    /// Enqueue the entry marker and its count-in as one nonblocking transport request.
+    pub fn play_after_count_in(
+        &mut self,
+        frame: i64,
+        spec: CountInSpec,
+    ) -> Result<(), EngineError> {
+        if !self.can_count_in()
+            || spec.id() <= self.last_count_in
+            || self.telemetry.count_in.cancelled(spec.id())
+        {
+            return Err(EngineError::CountInUnavailable);
+        }
+        self.transport.count_in(frame, spec)?;
+        self.sent += 1;
+        self.last_seek = self.sent;
+        self.last_count_in = spec.id();
+        Ok(())
+    }
+
     pub fn play(&mut self) -> Result<(), EngineError> {
         self.send(Transport::Play)
     }
@@ -115,6 +158,7 @@ impl HostControl {
 
     fn send(&mut self, request: Transport) -> Result<(), EngineError> {
         self.transport.send(request)?;
+        self.telemetry.cancel_count_in(self.last_count_in);
         self.sent += 1;
         Ok(())
     }
@@ -128,11 +172,14 @@ impl HostControl {
         action: LauncherAction,
         timing: LaunchTiming,
     ) -> Result<(), EngineError> {
-        self.engine.launcher(action, timing)
+        self.engine.launcher(action, timing)?;
+        self.telemetry.cancel_count_in(self.last_count_in);
+        Ok(())
     }
 
     pub fn launch_from(&mut self, frame: i64, action: LauncherAction) -> Result<(), EngineError> {
         self.transport.launch_from(frame, action)?;
+        self.telemetry.cancel_count_in(self.last_count_in);
         self.sent += 1;
         self.last_seek = self.sent;
         Ok(())
@@ -148,7 +195,9 @@ impl HostControl {
             .peaks
             .as_ref()
             .map(|writer| writer.reader());
+        let defaults = cue_defaults(&plan);
         self.engine.swap_plan(plan)?;
+        self.cue_defaults = defaults;
         self.bus_peaks = bus_peaks;
         Ok(())
     }
@@ -250,6 +299,15 @@ impl HostControl {
     }
 }
 
+fn cue_defaults(plan: &RenderPlan) -> Option<CuePlan> {
+    plan.cue_plan.as_ref().map(|cue| CuePlan {
+        gain: cue.gain,
+        mute: cue.mute,
+        output_pair: cue.output_pair,
+        ..CuePlan::default()
+    })
+}
+
 struct Parts {
     control: HostControl,
     pump: Pump,
@@ -266,6 +324,7 @@ fn assemble(
         .peaks
         .as_ref()
         .map(|writer| writer.reader());
+    let cue_defaults = cue_defaults(&plan);
     let (handle, mut processor) = Engine::new(engine, plan).map_err(HostError::Engine)?;
     let dsp_probe = Some(processor.attach_dsp_probe_ring(crate::DEFAULT_DSP_PROBE_CAPACITY));
     let (sender, receiver) = transport_queue(TRANSPORT_QUEUE_CAPACITY);
@@ -286,6 +345,9 @@ fn assemble(
         cue_shared,
         sent: 0,
         last_seek: 0,
+        last_count_in: 0,
+        channels: usize::from(pump_config.channels),
+        cue_defaults,
     };
     Ok(Parts { control, pump })
 }

@@ -7,7 +7,7 @@ use purloom_audio_io::{ImportedWav, PreparedRecording};
 use purloom_core::{
     AssetId, ChangeSet, ClipId, Command, LoopRange, TempoMap, Tick, TrackId, MAX_TIME,
 };
-use purloom_engine::OutputAnchor;
+use purloom_engine::{CountInSpec, OutputAnchor};
 
 use super::{NoticeKind, Studio, StudioEvent};
 use crate::audio::{
@@ -203,6 +203,7 @@ struct Active {
     stop_at: Option<u64>,
     start_anchor: Option<OutputAnchor>,
     last_anchor: Option<OutputAnchor>,
+    count_in_heartbeat_ns: u64,
 }
 
 impl Recorder {
@@ -282,12 +283,33 @@ impl Studio {
         self.start_recording_with_loop_mode(generation, track, route, self.take_lane_loop_recording)
     }
 
+    pub fn start_count_in_recording(
+        &mut self,
+        generation: Generation,
+        track: TrackId,
+        route: InputRoute,
+        bars: u8,
+    ) -> Result<(), RecordingError> {
+        self.start_audio_take(generation, track, route, false, Some(bars))
+    }
+
     pub(crate) fn start_recording_with_loop_mode(
         &mut self,
         generation: Generation,
         track: TrackId,
         route: InputRoute,
         allow_loop_takes: bool,
+    ) -> Result<(), RecordingError> {
+        self.start_audio_take(generation, track, route, allow_loop_takes, None)
+    }
+
+    fn start_audio_take(
+        &mut self,
+        generation: Generation,
+        track: TrackId,
+        route: InputRoute,
+        allow_loop_takes: bool,
+        count_in_bars: Option<u8>,
     ) -> Result<(), RecordingError> {
         self.recorder.reap_cancelled();
         if self.recording_activity() != RecordingActivity::Idle
@@ -306,6 +328,10 @@ impl Studio {
         let loop_range = self.recording_loop();
         if loop_range.is_some() && (!allow_loop_takes || self.play_requested()) {
             return Err(RecordingError::LoopEnabled);
+        }
+        if count_in_bars.is_some() && !self.play_requested() {
+            // An idle UI may not have reclaimed the last accepted output graph yet.
+            self.pull();
         }
         let folder = self
             .folder
@@ -326,6 +352,39 @@ impl Studio {
             Some(loop_range.map_or_else(|| self.editor.play_start(), |range| range.start))
         };
         let output = self.recording_telemetry();
+        let count_in = if let Some(bars) = count_in_bars {
+            let tick = marker.ok_or(RecordingError::TransportUnavailable)?;
+            if !self.count_in_ready()
+                || output.as_ref().is_none_or(|out| {
+                    out.is_muted() || out.is_playing() || out.recording_cutoff_ns().is_some()
+                })
+            {
+                return Err(RecordingError::TransportUnavailable);
+            }
+            if self
+                .project
+                .track(track)
+                .is_none_or(|t| t.kind != purloom_core::TrackKind::AudioOrInstrument)
+            {
+                return Err(RecordingError::TargetChanged);
+            }
+            let map = self.project.tempo_map();
+            let meter = self.project.meter_map().meter_at(tick);
+            let spec = CountInSpec::new(
+                bars,
+                map.tempo_at(tick).milli_bpm(),
+                meter.numerator(),
+                meter.denominator(),
+            )
+            .ok_or(RecordingError::TransportUnavailable)?;
+            let frame = map
+                .at_rate(clock.sample_rate)
+                .map_err(|_| RecordingError::TransportUnavailable)?
+                .frame_at(tick);
+            Some((spec, frame))
+        } else {
+            None
+        };
         let backend = self.recorder.backend()?;
         let capture = Capture::open(
             backend.as_mut(),
@@ -333,8 +392,19 @@ impl Studio {
             folder,
             clock.sample_rate,
             output,
+            count_in.map(|(spec, frame)| (spec.id(), frame)),
             Arc::clone(&self.exec.wake),
         )?;
+        if let Some((spec, _)) = count_in {
+            capture.check()?;
+            let tick = marker.ok_or(RecordingError::TransportUnavailable)?;
+            if let Err(error) = self.start_count_in_transport(tick, spec) {
+                if let Some(gate) = capture.count_in() {
+                    gate.output.cancel_count_in(gate.id);
+                }
+                return Err(error);
+            }
+        }
         let status = RecordingStatus {
             phase: RecordingPhase::Starting,
             generation,
@@ -351,6 +421,7 @@ impl Studio {
             stop_at: None,
             start_anchor: None,
             last_anchor: None,
+            count_in_heartbeat_ns: clock.now_ns,
         }));
         self.recorder.take = Some(Take {
             status,
@@ -362,7 +433,7 @@ impl Studio {
             salvaged_on_fault: false,
             job,
         });
-        if let Some(marker) = marker {
+        if let Some(marker) = marker.filter(|_| count_in.is_none()) {
             self.start_recording_transport(marker);
         }
         (self.exec.wake)();
@@ -399,6 +470,9 @@ impl Studio {
         self.recording_status()?;
         match command {
             Command::SetTempoMap { .. } => Some("请等录音写入轨道后，再调整速度（BPM）。"),
+            Command::SetMeterMap { .. } if self.recorder.take.as_ref().is_some_and(|take| {
+                take.status.start.is_none() && matches!(&take.job, Job::Capture(active) if active.capture.count_in().is_some())
+            }) => Some("请先结束预备拍，再调整拍号。"),
             Command::RemoveTrack { id } => self.recording_blocks_removal(*id),
             Command::SetLoopRange(Some(_)) if self.editor.loop_enabled() => {
                 self.recording_blocks_loop_change()
@@ -428,10 +502,7 @@ impl Studio {
                 .ok_or(RecordingError::NoRecording)?;
             match &take.job {
                 Job::Capture(active) => match clock {
-                    Some(c) => {
-                        c.rebuilds != active.clock.rebuilds
-                            || c.sample_rate != active.clock.sample_rate
-                    }
+                    Some(c) => !self.same_recording_output(active, c),
                     None => true,
                 },
                 _ => return Ok(()),
@@ -455,6 +526,10 @@ impl Studio {
             return Ok(());
         };
         if active.stop_at.is_none() {
+            if clock.is_some_and(|clock| active.count_in_pending(clock.now_ns).unwrap_or(true)) {
+                self.end_recording(RecordingError::Cancelled);
+                return Ok(());
+            }
             let result = (|| -> Result<(), RecordingError> {
                 let clock = clock.ok_or(RecordingError::TransportChanged)?;
                 active.check_clock(clock)?;
@@ -486,11 +561,29 @@ impl Studio {
         let Some(take) = self.recorder.take.take() else {
             return false;
         };
-        if let Job::Finalize(job) = take.job {
-            self.recorder.discarding = Some(job.thread);
+        match take.job {
+            Job::Capture(active) => self.abort_count_in(&active),
+            Job::Finalize(job) => self.recorder.discarding = Some(job.thread),
+            Job::Ready(_) => {}
         }
         self.recording_event(take.status, Err(error));
         true
+    }
+
+    fn abort_count_in(&mut self, active: &Active) {
+        if let Some(gate) = active.capture.count_in() {
+            gate.output.cancel_count_in(gate.id);
+            self.stop_count_in_transport();
+        }
+    }
+
+    fn same_recording_output(&self, active: &Active, clock: PlaybackClock) -> bool {
+        clock.rebuilds == active.clock.rebuilds
+            && clock.sample_rate == active.clock.sample_rate
+            && active.capture.count_in().is_none_or(|gate| {
+                self.recording_telemetry()
+                    .is_some_and(|out| Arc::ptr_eq(&out, &gate.output))
+            })
     }
 
     pub(super) fn check_recording_target(&mut self) {
@@ -529,10 +622,12 @@ impl Studio {
                     &take.tempo,
                     take.loop_capture.as_mut(),
                 )
+                .inspect_err(|_| self.abort_count_in(&active))
                 .and_then(|step| match step {
                     CaptureStep::Continue => Ok(Job::Capture(active)),
                     CaptureStep::Finish | CaptureStep::SalvageOnFault => {
                         if matches!(step, CaptureStep::SalvageOnFault) {
+                            self.abort_count_in(&active);
                             take.salvaged_on_fault = true;
                         }
                         take.status.frames = active.capture.frames();
@@ -588,16 +683,15 @@ impl Studio {
         loop_capture: Option<&mut LoopCapture>,
     ) -> Result<CaptureStep, RecordingError> {
         let clock = match self.recording_clock() {
-            Some(clock)
-                if clock.rebuilds == active.clock.rebuilds
-                    && clock.sample_rate == active.clock.sample_rate =>
-            {
-                clock
-            }
+            Some(clock) if self.same_recording_output(active, clock) => clock,
             _ => {
                 active.capture.close_input()?;
                 let mut original = active.clock;
-                if let Some((first, last)) = active.capture.interrupted_anchors() {
+                if let Some(gate) = active.capture.count_in() {
+                    if status.start.is_none() && active.stop_at.is_none() {
+                        original.now_ns = active.capture.interrupted_count_in_end(gate)?;
+                    }
+                } else if let Some((first, last)) = active.capture.interrupted_anchors() {
                     original.start_anchor = Some(first);
                     original.anchor = Some(last);
                 }
@@ -790,6 +884,25 @@ impl Studio {
 }
 
 impl Active {
+    fn count_in_pending(&mut self, now_ns: u64) -> Result<bool, RecordingError> {
+        let Some(gate) = self.capture.count_in() else {
+            return Ok(false);
+        };
+        if self.start_anchor.is_none() {
+            let Some(progress) = gate.output.count_in_progress(gate.id) else {
+                return Ok(true);
+            };
+            if progress.cancelled {
+                return Err(RecordingError::TransportChanged);
+            }
+            self.count_in_heartbeat_ns = self.count_in_heartbeat_ns.max(progress.heartbeat_ns);
+            self.start_anchor = progress.start;
+        }
+        Ok(self
+            .start_anchor
+            .is_none_or(|start| gate.pending(start, now_ns)))
+    }
+
     fn check_clock(&self, clock: PlaybackClock) -> Result<(), RecordingError> {
         if (clock.sample_rate, clock.rebuilds, clock.xruns)
             != (
@@ -812,7 +925,8 @@ impl Active {
         }
         let output_ns = self
             .last_anchor
-            .map_or(self.clock.now_ns, |anchor| anchor.time_ns);
+            .map_or(self.clock.now_ns, |anchor| anchor.time_ns)
+            .max(self.count_in_heartbeat_ns);
         if self.stop_at.is_none() && clock.now_ns.saturating_sub(output_ns) >= TIMEOUT_NS {
             return Err(RecordingError::TransportChanged);
         }
@@ -827,6 +941,12 @@ impl Active {
         loop_capture: Option<&mut LoopCapture>,
     ) -> Result<(), RecordingError> {
         if self.stop_at.is_none() {
+            if self.count_in_pending(clock.now_ns)? {
+                if self.start_anchor.is_some() {
+                    self.last_anchor = clock.anchor.or(self.last_anchor).or(self.start_anchor);
+                }
+                return Ok(());
+            }
             self.last_anchor = clock.anchor.or(self.last_anchor);
             if self.marker.is_some() {
                 self.start_anchor = self.start_anchor.or(clock.start_anchor);
@@ -847,19 +967,18 @@ impl Active {
         let rate = i128::from(clock.sample_rate);
         // DSP: keep fractional nanoseconds until converting once to native input frames.
         let origin = i128::from(anchor.time_ns);
-        let first = i128::from(first);
         let native_rate = i128::from(self.capture.rate);
         let earliest = if let Some(tick) = self.marker {
-            let distance = i128::from(anchor.frame) - i128::from(map.frame_at(tick));
-            (origin - first) * rate - distance * NANOS_PER_SECOND
+            Capture::marker_distance(anchor, first, map.frame_at(tick), clock.sample_rate)
         } else {
-            let punch = (i128::from(self.clock.now_ns) - first) * rate;
-            let zero = (origin - first) * rate - i128::from(anchor.frame) * NANOS_PER_SECOND;
+            let punch = (i128::from(self.clock.now_ns) - i128::from(first)) * rate;
+            let zero = Capture::marker_distance(anchor, first, 0, clock.sample_rate);
             punch.max(zero)
         };
+        self.skip = Capture::native_skip(earliest, clock.sample_rate, self.capture.rate)?;
+        let trim = i128::from(self.skip);
+        let first = i128::from(first);
         let unit = NANOS_PER_SECOND * rate;
-        let trim = (earliest.max(0) * native_rate + unit - 1) / unit;
-        self.skip = u64::try_from(trim).map_err(|_| RecordingError::TransportChanged)?;
         if let Some(capture) = loop_capture {
             let native_map = tempo
                 .at_rate(self.capture.rate)

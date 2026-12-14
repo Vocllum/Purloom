@@ -39,7 +39,7 @@ const V2_SETTINGS_FILENAME: &str = "v2-settings.json";
 const CLAP_CACHE_FILENAME: &str = "clap-scan-cache.bin";
 const MAX_SETTINGS_FILE_BYTES: u64 = 128 * 1024;
 const AUTOSAVE_INTERVALS_SECS: &[u32] = &[30, 60, 120, 300];
-const COUNT_IN_OPTIONS: &[u8] = &[0, 1, 2, 4];
+const COUNT_IN_OPTIONS: &[u8] = &[0, 1, 2, 4, 8];
 const METRONOME_ROUTINGS: &[&str] = &["Master", "Cue Bus", "Master + Cue"];
 
 /// Persistent v2 preferences profile (synchronized with `preferences.json` and `v2-settings.json`).
@@ -925,7 +925,9 @@ impl V2Controller {
             V2Action::CycleCountInBars => {
                 let mut rt =
                     std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
-                let _ = self.cycle_count_in_bars(&mut rt);
+                if let Err(error) = self.cycle_count_in_bars(&mut rt) {
+                    self.record_error(error);
+                }
                 self.settings_runtime = rt;
             }
             V2Action::CycleDagWorkers => {
@@ -1660,8 +1662,12 @@ impl V2Controller {
             .position(|&v| v == cur)
             .map_or(0, |i| (i + 1) % COUNT_IN_OPTIONS.len());
         let next = COUNT_IN_OPTIONS[idx];
+        if let Some(path) = runtime.v2_settings_path.as_deref() {
+            let mut updated = runtime.profile.clone();
+            updated.count_in_bars = next;
+            updated.save_to_path(path)?;
+        }
         runtime.profile.count_in_bars = next;
-        runtime.persist_profile()?;
         Ok(next)
     }
 
@@ -2083,6 +2089,50 @@ mod tests {
                 default_latency_frames: 0,
             }]))
         }
+    }
+
+    #[test]
+    fn count_in_cycles_through_eight_bars_without_touching_unrelated_preferences() {
+        use purloom_features::V2Action;
+        let dir = TempSettingsDir::new("count-in");
+        let studio = Studio::from_project(
+            Project::new(),
+            BTreeMap::new(),
+            dir.0.clone(),
+            Services::headless(),
+        );
+        let mut ctrl = V2Controller::new(
+            studio,
+            None,
+            true,
+            Box::new(crate::lifecycle::QueuedV2Dialogs::default()),
+        );
+        let runtime = V2SettingsRuntime::in_directory(&dir.0);
+        let prefs = runtime.prefs_path.clone().unwrap();
+        ctrl.set_settings_runtime(runtime);
+        let before = fs::read(&prefs).ok();
+        for (i, bars) in [2, 4, 8, 0, 1].into_iter().enumerate() {
+            ctrl.dispatch_actions(&[V2Action::CycleCountInBars]);
+            ctrl.poll_and_sync(0.01 * (i + 1) as f64);
+            assert_eq!(ctrl.vm().settings.count_in_bars, bars);
+            assert_eq!(
+                V2SettingsRuntime::in_directory(&dir.0)
+                    .profile
+                    .count_in_bars,
+                bars
+            );
+            assert_eq!(fs::read(&prefs).ok(), before);
+        }
+        let mut blocked = V2SettingsRuntime::in_directory(&dir.0);
+        let parent = dir.0.join("regular-file");
+        fs::write(&parent, b"keep").unwrap();
+        blocked.v2_settings_path = Some(parent.join("v2-settings.json"));
+        ctrl.set_settings_runtime(blocked);
+        ctrl.dispatch_actions(&[V2Action::CycleCountInBars]);
+        ctrl.poll_and_sync(0.06);
+        assert!(ctrl.last_error().is_some());
+        assert_eq!(ctrl.vm().settings.count_in_bars, 1);
+        assert_eq!(fs::read(parent).unwrap(), b"keep");
     }
 
     #[test]

@@ -49,6 +49,7 @@ impl EngineConfig {
 pub enum EngineError {
     Config,
     QueueFull,
+    CountInUnavailable,
     PlanBacklog,
     PlanRate,
     Seek,
@@ -65,6 +66,7 @@ impl fmt::Display for EngineError {
                 "sample rate must be 8000 to 384000 Hz, voices and queue sizes must be positive, scratch frames 1 to 65536, live gain finite and not negative, live pan between -1 and 1"
             }
             Self::QueueFull => "the audio thread has not drained earlier commands",
+            Self::CountInUnavailable => "count-in needs a fresh request, a stopped transport and an audible monitor output",
             Self::PlanBacklog => "too many replaced plans, buses or tables are waiting to be collected",
             Self::PlanRate => "the plan was compiled for another sample rate than the engine's",
             Self::Seek => "the playhead must stay between frame 0 and 2^40",

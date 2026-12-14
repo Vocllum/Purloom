@@ -483,6 +483,40 @@ impl PlaybackPort for LivePlayback {
         self.flush();
     }
 
+    fn can_count_in(&self) -> bool {
+        !self.edit_pending
+            && !self.restart_wanted
+            && self.state == PlaybackState::Running
+            && self.launch_requests.is_empty()
+            && self.wanted.looping.is_none()
+            && self.wanted.next(&self.time).is_none()
+            && self.time.rate().is_some()
+            && self.session.as_ref().is_some_and(Session::can_count_in)
+    }
+
+    fn play_after_count_in(
+        &mut self,
+        marker: Tick,
+        spec: purloom_engine::CountInSpec,
+    ) -> Result<(), String> {
+        self.refresh();
+        if !self.can_count_in() {
+            return Err("count-in requires an idle, audible output".to_owned());
+        }
+        let frame = self
+            .time
+            .frame_at(marker)
+            .filter(|frame| (0..=MAX_PLAN_FRAMES).contains(frame))
+            .ok_or_else(|| "count-in marker is outside the playback range".to_owned())?;
+        self.session
+            .as_mut()
+            .ok_or_else(|| NO_OUTPUT.to_owned())?
+            .play_after_count_in(frame, spec)
+            .map_err(|error| error.to_string())?;
+        self.position = marker;
+        Ok(())
+    }
+
     fn stop(&mut self) -> Tick {
         self.refresh();
         let at = self.position;

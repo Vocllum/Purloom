@@ -1675,3 +1675,134 @@ fn apply_transport_rewinds_the_notes_on_a_seek_and_releases_the_voices_on_a_stop
         (1, 0)
     );
 }
+
+#[test]
+fn count_in_driver_invalidation_cannot_be_overtaken_by_the_last_old_callback() {
+    // A full bar at 120 bpm in 1/4; one unobserved callback can cross the entry.
+    let n = RATE as usize / 2;
+    for event in [DriverEvent::LOST, DriverEvent::REBUILD] {
+        for (elapsed, poll_before_tail) in [(n - 1, false), (0, true), (n - 1, true)] {
+            let mut rig = Rig::new(RATE, plan_of(RATE, &steady_dc(RATE)));
+            let spec = purloom_engine::CountInSpec::new(1, 120_000, 1, 4).unwrap();
+            rig.control.play_after_count_in(100, spec).unwrap();
+            rig.render(elapsed, 257);
+            rig.telemetry.report(event);
+            // The control thread may take the bits before the old stream has actually closed.
+            if poll_before_tail {
+                assert_eq!(rig.control.poll().events, event);
+            }
+            let tail = rig.render(n + 64 - elapsed, 257);
+            let p = rig.telemetry.count_in_progress(spec.id()).unwrap();
+            assert!(
+                p.cancelled && p.start.is_none(),
+                "event {event}, prefix {elapsed}, polled {poll_before_tail}: {p:?}"
+            );
+            assert!(tail.iter().all(|&v| v == 0.0));
+            assert!(!rig.telemetry.is_playing());
+            assert_eq!(rig.telemetry.recording_anchors(), None);
+            assert_eq!(
+                rig.control.poll().events,
+                if poll_before_tail { 0 } else { event }
+            );
+        }
+    }
+}
+
+#[test]
+fn count_in_driver_invalidation_rejects_new_attempts_but_keeps_a_committed_anchor() {
+    let spec = || purloom_engine::CountInSpec::new(1, 120_000, 1, 4).unwrap();
+    for event in [DriverEvent::LOST, DriverEvent::REBUILD] {
+        let mut invalid = Rig::new(RATE, RenderPlan::empty());
+        assert!(invalid.control.can_count_in());
+        invalid.telemetry.report(event);
+        assert!(!invalid.control.can_count_in());
+        assert_eq!(
+            invalid.control.play_after_count_in(0, spec()),
+            Err(EngineError::CountInUnavailable)
+        );
+        assert_eq!(invalid.control.poll().events, event);
+
+        let mut running = Rig::new(RATE, RenderPlan::empty());
+        let active = spec();
+        running.control.play_after_count_in(0, active).unwrap();
+        running.render(RATE as usize / 2 + 64, 257);
+        let started = running.telemetry.count_in_progress(active.id()).unwrap();
+        assert!(started.start.is_some() && !started.cancelled);
+        running.telemetry.report(event);
+        assert_eq!(
+            running.telemetry.count_in_progress(active.id()),
+            Some(started)
+        );
+    }
+}
+
+#[test]
+fn count_in_driver_invalidation_between_render_and_publish_cannot_reanimate_a_cancelled_gate() {
+    use std::sync::OnceLock;
+
+    // The driver can invalidate a stream, or Studio cancel, while Pump is finishing a callback.
+    // Deliver that event from the callback end timestamp, after the first song sample was
+    // rendered but before count-in publication. No scheduling lottery or real device involved.
+    struct AtHandoff {
+        telemetry: OnceLock<Arc<Telemetry>>,
+        reads: AtomicUsize,
+        id: u64,
+        event: Option<u32>,
+    }
+
+    impl purloom_engine::Clock for AtHandoff {
+        fn now_ns(&self) -> u64 {
+            let read = self.reads.fetch_add(1, Ordering::SeqCst);
+            if read == 3 {
+                let out = self.telemetry.get().unwrap();
+                if let Some(event) = self.event {
+                    out.report(event);
+                } else {
+                    out.cancel_count_in(self.id);
+                }
+            }
+            if read < 2 {
+                1_000_000
+            } else {
+                501_000_000
+            }
+        }
+    }
+
+    for event in [None, Some(DriverEvent::REBUILD), Some(DriverEvent::LOST)] {
+        let spec = purloom_engine::CountInSpec::new(1, 120_000, 1, 4).unwrap();
+        let clock = Arc::new(AtHandoff {
+            telemetry: OnceLock::new(),
+            reads: AtomicUsize::new(0),
+            id: spec.id(),
+            event,
+        });
+        let (mut control, mut pump) = host_pair(
+            common::config(),
+            stereo_config(),
+            plan_of(RATE, &steady_dc(RATE)),
+            clock.clone(),
+        )
+        .unwrap();
+        let out = control.telemetry();
+        clock.telemetry.set(out.clone()).unwrap();
+        control.play_after_count_in(0, spec).unwrap();
+        pump.render(&mut vec![0.0_f32; RATE as usize]);
+        let before = out.count_in_progress(spec.id()).unwrap();
+        assert!(before.start.is_none() && !before.cancelled);
+        let mut tail = [0.0_f32; 128];
+        pump.render(&mut tail);
+        assert_eq!(clock.reads.load(Ordering::SeqCst), 4);
+        let after = out.count_in_progress(spec.id()).unwrap();
+        assert!(
+            after.cancelled && after.start.is_none(),
+            "event {event:?}: {after:?}"
+        );
+        assert!(tail.iter().all(|&sample| sample == 0.0));
+        assert!(!out.is_playing());
+        assert_eq!(out.recording_anchors(), None);
+        if event.is_none() {
+            assert!(control.can_count_in());
+        }
+    }
+}

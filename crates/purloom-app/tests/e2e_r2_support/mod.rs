@@ -283,6 +283,11 @@ impl SimOut {
         out
     }
 
+    pub fn emit(&self, event: purloom_app::BackendEvent) {
+        let sink = lock(&self.state).sink.clone().expect("an open output");
+        sink(event);
+    }
+
     pub fn telemetry(&self) -> Arc<Telemetry> {
         lock(&self.state)
             .telemetries
@@ -341,6 +346,7 @@ impl Backend for SimOutBackend {
 pub struct SimPlaybackPort {
     pub live: Rc<RefCell<LivePlayback>>,
     pub click_mix: Rc<Cell<ClickMix>>,
+    pub allow_count_in: Rc<Cell<bool>>,
     pub out: SimOut,
     pub clock: Arc<ManualClock>,
 }
@@ -361,6 +367,7 @@ impl SimPlaybackPort {
             let handle = SimPlaybackPort {
                 live,
                 click_mix: Rc::new(Cell::new(ClickMix::default())),
+                allow_count_in: Rc::new(Cell::new(false)),
                 out,
                 clock,
             };
@@ -388,6 +395,28 @@ impl SimPlaybackPort {
 struct PortAdapter(SimPlaybackPort);
 
 impl PlaybackPort for PortAdapter {
+    fn can_count_in(&self) -> bool {
+        self.0.allow_count_in.get() && self.0.live.borrow().can_count_in()
+    }
+
+    fn play_after_count_in(
+        &mut self,
+        marker: Tick,
+        spec: purloom_engine::CountInSpec,
+    ) -> Result<(), String> {
+        if !self.0.allow_count_in.get() {
+            return Err("count-in is unavailable on this test port".to_owned());
+        }
+        self.0.live.borrow_mut().play_after_count_in(marker, spec)
+    }
+
+    fn recording_telemetry(&self) -> Option<Arc<Telemetry>> {
+        if self.0.allow_count_in.get() {
+            return self.0.live.borrow().recording_telemetry();
+        }
+        None
+    }
+
     fn play_from(&mut self, tick: Tick) {
         self.0.live.borrow_mut().play_from(tick);
     }

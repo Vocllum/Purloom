@@ -348,7 +348,16 @@ pub(crate) fn resolve_context_hint(
                 } else {
                     "未录音"
                 })
-                .modifiers("单击开始或停止录音"),
+                .modifiers(if vm.recording {
+                    "单击停止，预备拍期间单击取消".to_owned()
+                } else if vm.settings.count_in_bars == 0 {
+                    "单击录音 · 音频设置中可开启预备拍".to_owned()
+                } else {
+                    format!(
+                        "单击录音 · Shift+单击预备 {} 小节",
+                        vm.settings.count_in_bars
+                    )
+                }),
         );
     }
     if id == topbar::ID_LOOP {

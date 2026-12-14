@@ -1802,3 +1802,178 @@ fn six_passes_of_delayed_cue_and_click_at_a_128_frame_device_period() {
 
 #[path = "pdc_routing/mixed_sources.rs"]
 mod mixed_sources;
+
+mod count_in_pdc {
+    use super::{
+        compile_common::Studio, BTreeMap, Command, EngineConfig, ModuleRegistry,
+        DEFAULT_BUDGET_BYTES, RATE,
+    };
+    use purloom_core::EdgeFades;
+    use purloom_engine::{
+        compile_live_with_plugin_latencies, host_pair, ClickMix, Clock, CountInSpec, CueMix,
+        DeviceFormat, DriverEvent, HostControl, ManualClock, OutputAnchor, Pump, PumpConfig,
+        RenderPlan,
+    };
+    use std::sync::Arc;
+
+    const N: usize = 3_000; // A bar of 1/32 at 120 bpm.
+    const Q: usize = 4_096;
+    const MARKER: usize = 1_440;
+    const DAC: u64 = 3_500_000;
+    const HIT: f32 = 0.375;
+
+    fn plan(q: usize) -> RenderPlan {
+        let mut s = Studio::new();
+        s.run(Command::SetEdgeFades(EdgeFades {
+            length_us: 0,
+            ..EdgeFades::LEGACY
+        }));
+        let dry = s.track();
+        let slow = s.track();
+        let mut pulse = vec![0.0; 2 * (MARKER + Q)];
+        pulse[2 * MARKER..2 * MARKER + 2].fill(HIT);
+        let asset = s.float("entry.wav", &pulse, 2, RATE);
+        s.clip(dry, asset, 0, 0, (MARKER + Q) as i64);
+        let plan = compile_live_with_plugin_latencies(
+            &s.project,
+            &mut s.store(DEFAULT_BUDGET_BYTES),
+            &ModuleRegistry::builtin(),
+            RATE,
+            &BTreeMap::from([(slow.0, q as u32)]),
+        )
+        .unwrap()
+        .plan;
+        assert_eq!(plan.delay_plan().total_latency_frames as usize, q);
+        plan
+    }
+
+    struct Rig {
+        host: HostControl,
+        pump: Pump,
+        clock: Arc<ManualClock>,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let clock = Arc::new(ManualClock::new(1_000_000));
+            let config = PumpConfig {
+                stage_frames: 113,
+                ..PumpConfig::new(DeviceFormat::F32, 4)
+            };
+            let (host, pump) =
+                host_pair(EngineConfig::new(RATE), config, plan(Q), clock.clone()).unwrap();
+            host.set_cue_mix(CueMix {
+                output_pair: Some(1),
+                ..CueMix::default()
+            });
+            Self { host, pump, clock }
+        }
+
+        fn start(&mut self) -> u64 {
+            let spec = CountInSpec::new(1, 120_000, 1, 32).unwrap();
+            self.host.play_after_count_in(MARKER as i64, spec).unwrap();
+            spec.id()
+        }
+
+        fn render(&mut self, frames: usize) -> Vec<f32> {
+            let mut out = vec![f32::NAN; 4 * frames];
+            self.pump.render_with_output_delay(&mut out, DAC);
+            self.clock
+                .advance(frames as u64 * 1_000_000_000 / u64::from(RATE));
+            assert!(self.host.telemetry().fault_cause().is_none());
+            out
+        }
+
+        fn verify_entry(&mut self, q: usize) {
+            let id = self.start();
+            let origin = self.clock.now_ns();
+            let lead = self.render(N + q);
+            assert!(lead.chunks_exact(4).all(|f| f[..2] == [0.0; 2]));
+            assert!(lead[..4 * q].iter().all(|&x| x == 0.0));
+            assert!(lead[4 * q + 2].abs() > 1e-6);
+            let p = self.host.telemetry().count_in_progress(id).unwrap();
+            assert!(
+                p.start.is_none() && !p.cancelled,
+                "no audible music yet: {p:?}"
+            );
+            assert_eq!(
+                p.heartbeat_ns,
+                origin + DAC + (N + q) as u64 * 1_000_000_000 / u64::from(RATE)
+            );
+
+            let after = self.render(64);
+            assert_eq!(after[..4], [HIT, HIT, 0.0, 0.0]);
+            assert!(after[4..].iter().all(|&x| x == 0.0));
+            let p = self.host.telemetry().count_in_progress(id).unwrap();
+            assert_eq!(
+                p.start,
+                Some(OutputAnchor {
+                    frame: MARKER as i64 - q as i64,
+                    time_ns: origin + DAC + 62_500_000,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn first_audible_sample_commits_the_original_not_the_delayed_anchor() {
+        Rig::new().verify_entry(Q);
+    }
+
+    #[test]
+    fn no_pending_hit_survives_a_change_in_the_inaudible_window() {
+        #[derive(Clone, Copy, Debug)]
+        enum Change {
+            ClickMute,
+            Stop,
+            Cancel,
+            Latency,
+            Lost,
+        }
+        for change in [
+            Change::ClickMute,
+            Change::Stop,
+            Change::Cancel,
+            Change::Latency,
+            Change::Lost,
+        ] {
+            for elapsed in [N + 200, N + Q - 1] {
+                let mut rig = Rig::new();
+                let id = rig.start();
+                let lead = rig.render(elapsed);
+                assert!(lead.chunks_exact(4).all(|f| f[..2] == [0.0; 2]));
+                let output = rig.host.telemetry();
+                match change {
+                    Change::ClickMute => rig.host.set_click_mix(ClickMix {
+                        gain: 0.0,
+                        ..ClickMix::default()
+                    }),
+                    Change::Stop => rig.host.stop().unwrap(),
+                    Change::Cancel => output.cancel_count_in(id),
+                    Change::Latency => rig.host.swap_plan(plan(512)).unwrap(),
+                    Change::Lost => output.report(DriverEvent::LOST),
+                }
+                let tail = rig.render(Q + 128);
+                let p = output.count_in_progress(id).unwrap();
+                assert!(
+                    p.cancelled && p.start.is_none(),
+                    "{change:?} at {elapsed}: {p:?}"
+                );
+                assert!(!output.is_playing());
+                assert!(
+                    tail.iter().all(|&x| x == 0.0),
+                    "cold entry leaked: {change:?} at {elapsed}"
+                );
+                rig.host.poll();
+                if !matches!(change, Change::Lost) {
+                    rig.host.set_click_mix(ClickMix::default());
+                    rig.verify_entry(if matches!(change, Change::Latency) {
+                        512
+                    } else {
+                        Q
+                    });
+                }
+            }
+        }
+    }
+}

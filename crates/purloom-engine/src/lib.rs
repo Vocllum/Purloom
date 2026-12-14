@@ -2,6 +2,7 @@ mod arm;
 mod bus;
 mod bus_peaks;
 mod compile;
+mod count_in;
 mod cue;
 mod engine;
 mod export;
@@ -45,6 +46,7 @@ pub use compile::{
     plan_upgrade_report, plan_upgrade_to, plan_upgrade_with, template_def, Dropped, Planned,
     UpgradeError,
 };
+pub use count_in::{CountInProgress, CountInSpec};
 pub use cue::{ClickMix, ClickRoute, CueMix};
 pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};
 pub use export::{

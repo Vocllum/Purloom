@@ -96,6 +96,16 @@ fn frames_before(first_ns: u64, stop_ns: u64, rate: u32) -> u128 {
     (u128::from(stop_ns.saturating_sub(first_ns)) * u128::from(rate)).div_ceil(1_000_000_000)
 }
 
+impl Telemetry {
+    /// First known loss of the recording clock, including a driver replacement without a panic.
+    pub fn recording_cutoff_ns(&self) -> Option<u64> {
+        self.fault_time_ns()
+            .into_iter()
+            .chain(self.output_lost_at_ns())
+            .min()
+    }
+}
+
 impl CaptureInput {
     pub fn stop_on_output_fault(&mut self, output: Arc<Telemetry>) {
         self.output = Some(output);
@@ -121,7 +131,7 @@ impl CaptureInput {
         if let Some(fault) = self
             .output
             .as_ref()
-            .and_then(|output| output.fault_time_ns())
+            .and_then(|output| output.recording_cutoff_ns())
         {
             stop = stop.min(fault);
         }
@@ -159,6 +169,16 @@ impl CaptureInput {
 }
 
 impl CaptureStatus {
+    /// Frames already accepted past the earlier of Stop and an output interruption, after input closes.
+    pub fn tail_frames_past_stop(&self, output_cutoff_ns: Option<u64>) -> u64 {
+        let requested = self.status.stop_ns.load(Ordering::Acquire);
+        let cutoff = requested.min(output_cutoff_ns.unwrap_or(u64::MAX));
+        if cutoff == u64::MAX {
+            return 0;
+        }
+        self.tail_frames_after(cutoff)
+    }
+
     /// Number of frames past the cutoff in the last accepted block, read after the stream closes.
     pub fn tail_frames_after(&self, stop_ns: u64) -> u64 {
         let before = frames_before(self.last_sample_block_ns(), stop_ns, self.rate);

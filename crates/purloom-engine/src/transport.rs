@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::count_in::{CountIn, CountInSpec};
 use crate::cue::MonitorBuffers;
 use crate::launcher::LauncherAction;
 use crate::live::LiveEvent;
@@ -43,13 +44,18 @@ impl Request {
     }
 }
 
+enum Queued {
+    Ordinary(Request),
+    CountIn { frame: i64, spec: CountInSpec },
+}
+
 pub struct TransportSender {
-    queue: Producer<Request>,
+    queue: Producer<Queued>,
 }
 
 /// Audio-thread end of the transport queue; attach it with `Pump::with_transport`.
 pub struct TransportReceiver {
-    queue: Consumer<Request>,
+    queue: Consumer<Queued>,
 }
 
 /// A queue holding `capacity` requests (at least one).
@@ -75,13 +81,24 @@ impl TransportSender {
         self.push(Request::StartLauncher { frame, action })
     }
 
+    pub(crate) fn count_in(&mut self, frame: i64, spec: CountInSpec) -> Result<(), EngineError> {
+        if !(0..=MAX_PLAN_FRAMES).contains(&frame) {
+            return Err(EngineError::Seek);
+        }
+        self.queue
+            .push(Queued::CountIn { frame, spec })
+            .map_err(|_| EngineError::QueueFull)
+    }
+
     fn push(&mut self, request: Request) -> Result<(), EngineError> {
         if let Some(frame) = request.seek_frame() {
             if !(0..=MAX_PLAN_FRAMES).contains(&frame) {
                 return Err(EngineError::Seek);
             }
         }
-        self.queue.push(request).map_err(|_| EngineError::QueueFull)
+        self.queue
+            .push(Queued::Ordinary(request))
+            .map_err(|_| EngineError::QueueFull)
     }
 }
 
@@ -152,6 +169,8 @@ pub(crate) struct Declick {
     level: u32,
     phase: Phase,
     pending: Pending,
+    rate: u32,
+    pub(crate) count_in: Option<CountIn>,
 }
 
 impl Declick {
@@ -164,11 +183,22 @@ impl Declick {
             level: ramp,
             phase: Phase::Steady,
             pending: Pending::default(),
+            rate: sample_rate,
+            count_in: None,
         }
     }
 
     pub(crate) fn attach(&mut self, queue: TransportReceiver) {
         self.queue = Some(queue);
+    }
+
+    pub(crate) fn abort_count_in(&mut self, processor: &mut Processor) {
+        if let Some(count) = self.count_in.take().filter(|c| c.started) {
+            processor.apply_transport(Transport::Stop);
+            processor.apply_transport(Transport::Seek(count.marker));
+            self.phase = Phase::Steady;
+            self.level = self.ramp;
+        }
     }
 
     pub(crate) fn seek_pending(&self) -> bool {
@@ -178,18 +208,46 @@ impl Declick {
     // Real-time: audio thread. Pops at most MAX_TRANSPORT_PER_CALLBACK requests; no allocation or locks.
     pub(crate) fn drain(&mut self, processor: &mut Processor, telemetry: &Telemetry) {
         let enabled = self.enabled;
-        let Some(queue) = self.queue.as_mut() else {
-            return;
-        };
         let mut batch = Pending::default();
         let mut taken = 0_u64;
         let mut merged = 0_u64;
         let mut seeks = false;
         while taken < MAX_TRANSPORT_PER_CALLBACK as u64 {
+            let Some(queue) = self.queue.as_mut() else {
+                return;
+            };
             let Ok(request) = queue.queue.pop() else {
                 break;
             };
             taken += 1;
+            if let Some(active) = &self.count_in {
+                telemetry.cancel_count_in(active.id());
+                // Discard inaudible PDC history before applying the user's replacement command.
+                self.abort_count_in(processor);
+            }
+            let request = match request {
+                Queued::Ordinary(request) => request,
+                Queued::CountIn { frame, spec } => {
+                    seeks = true;
+                    telemetry.count_in.begin(spec.id());
+                    if taken != 1
+                        || processor.is_playing()
+                        || self.phase == Phase::Down
+                        || telemetry.count_in.cancelled(spec.id())
+                    {
+                        telemetry.cancel_count_in(spec.id());
+                    } else {
+                        processor.apply_transport(Transport::Seek(frame));
+                        self.count_in = Some(CountIn::new(
+                            spec,
+                            frame,
+                            self.rate,
+                            processor.monitor_latency_frames(),
+                        ));
+                    }
+                    continue;
+                }
+            };
             seeks |= request.seek_frame().is_some();
             if enabled {
                 merged += u64::from(batch.push(request));
@@ -272,6 +330,23 @@ impl Declick {
         let frames = block.len() / 2;
         let mut done = 0;
         let mut taken = 0;
+        if let Some(count) = self.count_in.as_mut().filter(|c| !c.started) {
+            let prefix = count.prefix(frames);
+            if prefix != 0 {
+                let cue = monitors.as_mut().map(|m| m.slice(0..prefix));
+                let batch = take_events(events, &mut taken, 0, prefix);
+                processor.render_with_cue::<true>(&mut block[..prefix * 2], cue, batch);
+                done = prefix;
+            }
+            if done < frames && !telemetry.count_in.cancelled(count.id()) {
+                processor.apply_transport(Transport::Play);
+                count.started = true;
+                if self.enabled {
+                    self.level = 0;
+                    self.phase = Phase::Up;
+                }
+            }
+        }
         while done < frames {
             match self.phase {
                 Phase::Steady => {
@@ -282,7 +357,7 @@ impl Declick {
                         cue_piece,
                         rest,
                     );
-                    return;
+                    break;
                 }
                 Phase::Down => {
                     let span = (frames - done).min(self.level as usize);
@@ -315,6 +390,9 @@ impl Declick {
                     }
                 }
             }
+        }
+        if let (Some(count), Some(monitor)) = (&mut self.count_in, monitors) {
+            count.mix(monitor.click);
         }
     }
 

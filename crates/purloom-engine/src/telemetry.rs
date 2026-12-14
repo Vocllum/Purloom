@@ -98,6 +98,7 @@ impl OutputClock {
 #[derive(Debug, Default)]
 pub struct Telemetry {
     pub(crate) output_clock: OutputClock,
+    pub(crate) count_in: crate::count_in::CountInClock,
     pub(crate) position: AtomicI64,
     pub(crate) playing: AtomicBool,
     pub(crate) callbacks: AtomicU64,
@@ -120,6 +121,7 @@ pub struct Telemetry {
     pub(crate) muted: AtomicBool,
     pub(crate) seek_pending: AtomicBool,
     pub(crate) events: AtomicU32,
+    lost_ns_plus_one: AtomicU64,
     pub(crate) transport_requests: AtomicU64,
     pub(crate) transport_merged: AtomicU64,
     pub(crate) transport_executed: AtomicU64,
@@ -140,6 +142,17 @@ impl Telemetry {
 
     pub fn is_playing(&self) -> bool {
         self.playing.load(Ordering::Relaxed) && !self.faulted.load(Ordering::Acquire)
+    }
+
+    /// Cancel a pending recording count-in even when the transport queue is full.
+    /// A completed start remains latched; stopping actual playback is a transport operation.
+    pub fn cancel_count_in(&self, id: u64) {
+        self.count_in.cancel(id);
+    }
+
+    /// Progress of this attempt only, once the output has accepted the request.
+    pub fn count_in_progress(&self, id: u64) -> Option<crate::CountInProgress> {
+        self.count_in.read(id, self.state() == HostState::Faulted)
     }
 
     pub fn output_anchor(&self) -> Option<OutputAnchor> {
@@ -319,7 +332,30 @@ impl DriverEvent {
 impl Telemetry {
     /// Merges `event` bits into the pending driver events; any thread may call it at any time.
     pub fn report(&self, event: u32) {
-        self.events.fetch_or(event, Ordering::Relaxed);
+        if event & (DriverEvent::LOST | DriverEvent::REBUILD) != 0 {
+            // A poll can take the event before the old stream has actually stopped.
+            self.count_in.invalidate();
+        }
+        self.events.fetch_or(event, Ordering::Release);
+    }
+
+    /// Report from a driver sharing the output clock domain. Preserve the first known cutoff.
+    pub fn report_at(&self, event: u32, now_ns: u64) {
+        if event & (DriverEvent::LOST | DriverEvent::REBUILD) != 0 {
+            self.count_in.invalidate();
+            let _ = self.lost_ns_plus_one.compare_exchange(
+                0,
+                now_ns.saturating_add(1),
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+        self.events.fetch_or(event, Ordering::Release);
+    }
+
+    /// Clock instant at which this output was lost or invalidated, if timestamped by the driver.
+    pub fn output_lost_at_ns(&self) -> Option<u64> {
+        self.lost_ns_plus_one.load(Ordering::Acquire).checked_sub(1)
     }
 
     pub(crate) fn set_muted(&self, muted: bool) {
@@ -327,7 +363,7 @@ impl Telemetry {
     }
 
     pub(crate) fn take_events(&self) -> u32 {
-        self.events.swap(0, Ordering::Relaxed)
+        self.events.swap(0, Ordering::Acquire)
     }
 
     /// True until the callback publishes the result of a seek it has taken.

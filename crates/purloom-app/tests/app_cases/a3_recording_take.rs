@@ -131,11 +131,18 @@ struct Rig {
 
 impl Rig {
     fn open(tag: &str, rate: u32) -> Self {
+        Self::open_at_rates(tag, rate, rate)
+    }
+
+    fn open_at_rates(tag: &str, rate: u32, playback_rate: u32) -> Self {
         let temp = TempDir::new(tag);
         let playback = Rc::new(RefCell::new(None));
         let input = RampRig::new(rate);
         let mut services = Services::headless();
-        services.playback = Some(SimPlaybackPort::factory(rate, Rc::clone(&playback)));
+        services.playback = Some(SimPlaybackPort::factory(
+            playback_rate,
+            Rc::clone(&playback),
+        ));
         services.input = Some(input.factory());
         let mut rig = Self {
             studio: Studio::empty(services),
@@ -308,6 +315,55 @@ fn max_abs_diff_from_ramp(samples: &[f32], first_index: u64) -> f32 {
             (frame[0] - want[0]).abs().max((frame[1] - want[1]).abs())
         })
         .fold(0.0, f32::max)
+}
+
+#[test]
+fn count_in_output_loss_before_the_first_ui_poll_keeps_the_downbeat_block() {
+    use purloom_app::BackendEvent;
+
+    for (event, lead) in [(BackendEvent::Lost, 0_u64), (BackendEvent::Rebuild, 48)] {
+        let mut rig = Rig::open("count-in-salvage", 48_000);
+        let marker = Tick(3_840);
+        rig.studio.set_play_start(marker.0 as f64);
+        let port = rig.port();
+        port.allow_count_in.set(true);
+        let generation = rig.studio.generation();
+        let route = InputRoute {
+            device_id: INPUT_ID.to_owned(),
+            channels: InputChannels::Stereo([0, 1]),
+        };
+        rig.studio
+            .start_count_in_recording(generation, rig.track, route, 1)
+            .unwrap();
+        let block = rig.block_frames();
+        let n = 200 * block;
+        for i in 0..200 {
+            port.render(block as usize);
+            let frames = if i == 199 { block - lead } else { block };
+            rig.input.deliver(port.clock.now_ns(), i * block, frames);
+            port.advance(BLOCK_NS);
+        }
+        port.render(block as usize);
+        assert!(port.out.telemetry().is_playing());
+        rig.input.deliver(
+            port.clock.now_ns() - lead * 1_000_000_000 / 48_000,
+            n - lead,
+            block,
+        );
+        port.advance(BLOCK_NS);
+        port.out.emit(event);
+        rig.until("first counted block salvaged", |s| {
+            s.recording_activity() == RecordingActivity::Idle
+        });
+        let take = rig
+            .finished()
+            .expect("the input contains real post-count PCM");
+        assert!(take.salvaged_on_fault);
+        assert_eq!((take.start, take.frames), (marker, block - lead));
+        let pcm = rig.recorded_samples(&take);
+        assert_eq!(pcm.len(), take.frames as usize * 2);
+        assert_eq!(max_abs_diff_from_ramp(&pcm, n), 0.0);
+    }
 }
 
 fn stalled_ui_keeps_the_take(tag: &str, rate: u32, stalled_seconds: u64) {
@@ -1889,3 +1945,83 @@ mod take_import_scope {
 
 #[path = "a3_recording_guard.rs"]
 mod recording_guard;
+
+#[test]
+fn count_in_workbench_shift_record_starts_once_and_regular_record_cancels_the_armed_take() {
+    use purloom_app::{lifecycle::NativeV2Dialogs, V2Controller};
+    use purloom_features::V2Action;
+    let rig = Rig::open("count-in-wb-enable", 48_000);
+    let port = rig.port();
+    port.allow_count_in.set(true);
+    let mut app = V2Controller::new(rig.studio, None, true, Box::new(NativeV2Dialogs));
+    app.dispatch_actions(&[V2Action::SelectTrack(rig.track.0)]);
+    let before = app.studio().project().snapshot();
+    let revision = app.studio().revision();
+    app.dispatch_actions(&[V2Action::TriggerCountInRecord { bars: 2 }]);
+    assert_eq!(
+        app.studio().recording_status().map(|r| r.track),
+        Some(rig.track),
+        "{:?}",
+        app.last_error()
+    );
+    assert!(locked(&rig.input.capture).is_some());
+    let mut heard = Vec::new();
+    for i in 0..201 {
+        let block = port.render(480);
+        if block.iter().any(|v| v.abs() > 0.01) && i % 50 == 0 {
+            heard.push(i);
+        }
+        rig.input.deliver(port.clock.now_ns(), i * 480, 480);
+        port.advance(BLOCK_NS);
+        if i % 10 == 0 {
+            app.poll_and_sync(i as f64 * 0.01);
+        }
+    }
+    assert_eq!(heard, [0, 50, 100, 150, 200]);
+    assert!(!port.out.telemetry().is_playing());
+    assert!(app.vm().recording);
+    let _ = app.take_notices();
+    app.dispatch_actions(&[V2Action::ToggleRecord]);
+    app.poll_and_sync(2.01);
+    assert_eq!(app.last_error(), None);
+    assert_eq!(
+        app.take_notices()
+            .iter()
+            .filter(|s| s.contains("已取消录音"))
+            .count(),
+        1
+    );
+    port.render(480);
+    assert_eq!(app.studio().recording_activity(), RecordingActivity::Idle);
+    assert!(!port.out.telemetry().is_playing());
+    assert_eq!(app.studio().project(), &before);
+    assert_eq!(app.studio().revision(), revision);
+}
+
+#[test]
+fn count_in_workbench_rejects_muted_click_before_opening_a_device() {
+    use purloom_app::{lifecycle::NativeV2Dialogs, V2Controller};
+    use purloom_features::V2Action;
+    let rig = Rig::open("count-in-wb-muted", 48_000);
+    let port = rig.port();
+    port.allow_count_in.set(true);
+    let mut app = V2Controller::new(rig.studio, None, true, Box::new(NativeV2Dialogs));
+    app.dispatch_actions(&[
+        V2Action::SelectTrack(rig.track.0),
+        V2Action::ToggleMetronomeMute,
+        V2Action::TriggerCountInRecord { bars: 1 },
+    ]);
+    assert!(app
+        .last_error()
+        .is_some_and(|e| e.contains("预备拍") && e.contains("不可用")));
+    assert!(locked(&rig.input.capture).is_none());
+    assert_eq!(app.studio().recording_activity(), RecordingActivity::Idle);
+    assert!(port.render(480).iter().all(|v| *v == 0.0));
+    app.dispatch_actions(&[
+        V2Action::ToggleMetronomeMute,
+        V2Action::TriggerCountInRecord { bars: 1 },
+    ]);
+    assert!(app.studio().recording_status().is_some());
+    assert!(app.studio_mut().cancel_recording());
+    assert!(port.render(480).iter().all(|v| *v == 0.0));
+}

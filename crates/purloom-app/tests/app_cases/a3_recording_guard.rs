@@ -783,7 +783,11 @@ mod recording_pdc {
     const BLOCK: usize = 480;
 
     fn song(q: u32, marker: Tick) -> Rig {
-        let mut rig = Rig::open("a3-monitor-record", RATE);
+        song_with_input_rate(q, marker, RATE)
+    }
+
+    fn song_with_input_rate(q: u32, marker: Tick, input_rate: u32) -> Rig {
+        let mut rig = Rig::open_at_rates("a3-monitor-record", input_rate, RATE);
         rig.studio.commit(Command::SetEdgeFades(EdgeFades {
             length_us: 0,
             mode: EdgeFadeMode::OnDemand,
@@ -845,6 +849,259 @@ mod recording_pdc {
         );
         rig.studio.set_play_start(marker.0 as f64);
         rig
+    }
+
+    fn ready_counter(rig: &mut Rig) -> SimPlaybackPort {
+        use purloom_app::PlaybackPort;
+        let port = rig.port();
+        port.allow_count_in.set(true);
+        // Compilation can finish before the output has consumed both queued graphs.
+        for _ in 0..6 {
+            if port.live.borrow().can_count_in() {
+                return port;
+            }
+            port.advance(BLOCK_NS);
+            port.render(BLOCK);
+            rig.poll();
+        }
+        assert!(port.live.borrow().can_count_in(), "output still settling");
+        port
+    }
+
+    #[test]
+    fn counted_mixed_rate_take_survives_replay_and_wav_delivery_without_click_or_drift() {
+        use crate::{export_job_common, studio_e2e_support::gestures::ctx};
+        use purloom_core::{AssetStatus, Meter, MeterMap, Tempo, TempoMap, TrackMix};
+        use purloom_engine::{ExportRange, ExportRate};
+
+        // One mic at 44.1 kHz and 48 kHz monitors. At the marker, 4/4 @ 120
+        // becomes 7/8 @ 123. The one-bar count is neither a whole block nor
+        // an integer number of input samples. N+Q ends exactly at a callback cut.
+        const INPUT: usize = 44_100;
+        const MIC_BLOCK: usize = 441;
+        const Q: usize = 4096;
+        const ENTRY: usize = 7 * 60 * 48_000 / (123 * 2) + Q;
+        const BLOCKS: usize = 1350;
+        const SPACING: usize = 11;
+        let marker = Tick(3_840);
+        let mut rig = song_with_input_rate(Q as u32, marker, INPUT as u32);
+        let guide = rig.studio.project().clips().values().next().unwrap().track;
+        let tempo_map = TempoMap::new(
+            Tempo::from_bpm(120).unwrap(),
+            &[(marker, Tempo::from_bpm(123).unwrap())],
+        )
+        .unwrap();
+        let meter_map = MeterMap::new(&[
+            (Tick(0), Meter::COMMON),
+            (marker, Meter::new(7, 8).unwrap()),
+        ])
+        .unwrap();
+        assert!(
+            rig.studio
+                .commit(Command::SetTempoMap { tempo_map })
+                .changed
+        );
+        assert!(
+            rig.studio
+                .commit(Command::SetMeterMap { meter_map })
+                .changed
+        );
+        assert!(rig.studio.set_metronome_enabled(true).changed);
+        rig.settle_audio();
+        assert_eq!(
+            rig.studio
+                .graph_compile_summary()
+                .unwrap()
+                .total_pdc_latency_frames,
+            Q as u32
+        );
+        let port = ready_counter(&mut rig);
+        let generation = rig.studio.generation();
+        rig.studio
+            .start_count_in_recording(
+                generation,
+                rig.track,
+                InputRoute {
+                    device_id: INPUT_ID.to_owned(),
+                    channels: InputChannels::Stereo([0, 1]),
+                },
+                1,
+            )
+            .unwrap();
+
+        let native = |frame: usize| (frame * MIC_BLOCK).div_ceil(BLOCK);
+        let first = native(ENTRY);
+        let last = BLOCKS * MIC_BLOCK + 89; // 2 ms into the final callback: ceil(88.2).
+        let mut mic = vec![0.0_f32; 2 * (BLOCKS + 1) * MIC_BLOCK];
+        mic[..first * 2].fill(0.125);
+        mic[last * 2 - 1] = 0.25;
+        mic[last * 2..].fill(-0.125);
+        let mut heard = None;
+        let mut counts: Vec<usize> = Vec::new();
+        assert_eq!(ENTRY % BLOCK, 127);
+        for i in 0..BLOCKS {
+            let t = port.clock.now_ns();
+            let split = if i % 2 == 0 || i == ENTRY / BLOCK {
+                127
+            } else {
+                293
+            };
+            let mut monitor = port.render(split);
+            port.advance(split as u64 * 1_000_000_000 / u64::from(RATE));
+            monitor.extend(port.render(BLOCK - split));
+            port.clock.set(t + BLOCK_NS);
+            for (j, frame) in monitor.chunks_exact(2).enumerate() {
+                let at = i * BLOCK + j;
+                if at < ENTRY
+                    && frame[0].abs() > 1e-5
+                    && counts.last().is_none_or(|&prev| at - prev > 2048)
+                {
+                    counts.push(at);
+                }
+                if frame[0] > 0.25 {
+                    // A transducer responds to the actual monitored guide. A second, opposite
+                    // polarity pulse comes from the other channel eleven native seconds later.
+                    assert!(heard.replace(at).is_none());
+                    let hit = native(at);
+                    mic[2 * hit] = 0.625;
+                    mic[2 * (hit + SPACING * INPUT) + 1] = -0.5;
+                }
+            }
+            let split = if i % 2 == 0 { 173 } else { 257 };
+            {
+                let mut guard = locked(&rig.input.capture);
+                let input = guard.as_mut().unwrap();
+                let block = &mic[2 * i * MIC_BLOCK..2 * (i + 1) * MIC_BLOCK];
+                input.push(t, &block[..2 * split], |x| x);
+                input.push(
+                    t + split as u64 * 1_000_000_000 / INPUT as u64,
+                    &block[2 * split..],
+                    |x| x,
+                );
+            }
+            if i % 13 == 0 {
+                rig.poll();
+            }
+            thread::sleep(BLOCK_PACE);
+        }
+        assert_eq!(
+            counts,
+            (0..7)
+                .map(|b| Q + b * 60 * 48_000 / (123 * 2))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(heard, Some(ENTRY + PULSE));
+        let tail = port.clock.now_ns();
+        port.advance(2 * MS);
+        rig.studio.stop_recording().unwrap();
+        locked(&rig.input.capture).as_mut().unwrap().push(
+            tail,
+            &mic[2 * BLOCKS * MIC_BLOCK..],
+            |x| x,
+        );
+        rig.until("mixed-rate take committed", |s| {
+            s.recording_activity() == RecordingActivity::Idle
+        });
+        let take = rig.finished().unwrap();
+        assert_eq!((take.start, take.frames), (marker, (last - first) as u64));
+        assert!(!take.salvaged_on_fault);
+        let raw = rig.recorded_samples(&take);
+        assert!(
+            raw == mic[2 * first..2 * last],
+            "wrong 44.1 kHz preroll trim, mic channel or stop tail"
+        );
+
+        // Remove the temporary latency probe; mute the guide so it cannot mask a lost take.
+        rig.studio.perform(AppAction::PlayStop, ctx());
+        port.render(1024);
+        assert!(rig.studio.remove_external_plugin(98));
+        assert!(
+            rig.studio
+                .commit(Command::SetTrackMix {
+                    id: guide,
+                    mix: TrackMix {
+                        mute: true,
+                        ..TrackMix::default()
+                    }
+                })
+                .changed
+        );
+        rig.studio.request(Request::Save);
+        rig.until("save two-channel take", |s| !s.jobs().saving);
+        assert!(!rig.studio.is_dirty());
+        drop(port);
+        let mut services = Services::headless();
+        services.playback = Some(SimPlaybackPort::factory(RATE, Rc::clone(&rig.playback)));
+        rig.studio = Studio::open_folder(&rig.temp.join("song"), services).unwrap();
+        rig.settle_audio();
+        assert_eq!(
+            rig.studio.statuses().get(&take.asset),
+            Some(&AssetStatus::Ok)
+        );
+        assert!(rig.studio.metronome_enabled());
+        let clip = &rig.studio.project().clips()[&take.clip];
+        assert_eq!(
+            (clip.start, clip.source_offset, clip.source_frames),
+            (marker, 0, take.frames as i64)
+        );
+        let frames = 23 * 60 * RATE as usize / 123;
+        rig.studio.set_play_start(marker.0 as f64);
+        rig.studio.perform(AppAction::PlayStop, ctx());
+        let replay = rig.port();
+        let mut live = Vec::with_capacity(frames * 2);
+        for offset in (0..frames).step_by(BLOCK) {
+            live.extend(replay.render(BLOCK.min(frames - offset)));
+            replay.advance(BLOCK_NS);
+        }
+        assert!(
+            live[..256].iter().any(|x| x.abs() > 0.005),
+            "monitor click missing"
+        );
+        rig.studio.perform(AppAction::PlayStop, ctx());
+        replay.render(1024);
+
+        let dest = rig.temp.join("delivery.wav");
+        let mut request = export_job_common::request(dest.clone());
+        request.rate = ExportRate::Hz(RATE);
+        request.format = OutputFormat::Float32;
+        request.range = ExportRange::Ticks(marker..Tick(marker.0 + 23 * 960));
+        let job = rig.studio.start_export(request);
+        assert!(job.message.is_none(), "{job:?}");
+        rig.until("deliver counted take", |s| s.jobs().export.is_none());
+        let events = rig.studio.take_events();
+        assert!(events.iter().any(|e|matches!(e,StudioEvent::ExportFinished(r) if r.frames==frames as u64 && r.rate==RATE && r.audible_errors==0)),"{events:?}");
+        let (spec, mix) = read_wav_f32(&dest);
+        assert_eq!(
+            (spec.channels, spec.sample_rate, spec.frames),
+            (2, RATE, frames as u64)
+        );
+        assert!(
+            mix[..256].iter().all(|x| x.abs() < 1e-5),
+            "click leaked into delivery"
+        );
+        assert!(
+            mix[2 * RATE as usize..2 * 10 * RATE as usize]
+                .iter()
+                .all(|x| x.abs() < 1e-6),
+            "monitor click or stale audio in the silent middle"
+        );
+        let peaks = |pcm: &[f32]| {
+            let [a, b] = [0_usize, 1].map(|ch| {
+                pcm.chunks_exact(2)
+                    .enumerate()
+                    .max_by(|(_, x), (_, y)| x[ch].abs().total_cmp(&y[ch].abs()))
+                    .unwrap()
+                    .0
+            });
+            assert!(pcm[2 * a] > 0.3 && pcm[2 * b + 1] < -0.2);
+            assert!(
+                a.abs_diff(PULSE) <= 1,
+                "guide at {PULSE}, recorded peak at {a}"
+            );
+            assert_eq!(b, a + SPACING * RATE as usize);
+            (a, b)
+        };
+        assert_eq!(peaks(&live), peaks(&mix));
     }
 
     fn take(q: u32, looping: bool) {
@@ -1043,5 +1300,264 @@ mod recording_pdc {
     fn punch_after_monitor_warmup_keeps_the_full_performance() {
         punch(Tick(0), 4096, 4596);
         punch(Tick(0), 0, 600);
+    }
+
+    mod count_in {
+        use super::*;
+        use purloom_app::{lifecycle::project_file, BackendEvent, REOPEN_INTERVAL_NS};
+        use purloom_core::{open_project, AssetStatus, Tempo, TempoMap};
+
+        fn start(rig: &mut Rig, bars: u8) -> SimPlaybackPort {
+            let port = ready_counter(rig);
+            let generation = rig.studio.generation();
+            let route = InputRoute {
+                device_id: INPUT_ID.to_owned(),
+                channels: InputChannels::Stereo([0, 1]),
+            };
+            rig.studio
+                .start_count_in_recording(generation, rig.track, route, bars)
+                .unwrap();
+            port
+        }
+
+        #[test]
+        fn count_in_preflight_reaps_only_output_accepted_graphs_after_idle() {
+            use purloom_app::PlaybackPort;
+            let mut rig = song(0, Tick(3_840));
+            let port = ready_counter(&mut rig);
+            let tempo_map = TempoMap::constant(Tempo::from_bpm(133).unwrap());
+            assert!(
+                rig.studio
+                    .commit(Command::SetTempoMap { tempo_map })
+                    .changed
+            );
+            port.advance(60 * MS);
+            rig.until("queued new tempo", |s| {
+                s.audio().is_some_and(|a| !a.compiling)
+            });
+            let route = || InputRoute {
+                device_id: INPUT_ID.to_owned(),
+                channels: InputChannels::Stereo([0, 1]),
+            };
+            let generation = rig.studio.generation();
+            assert_eq!(
+                rig.studio
+                    .start_count_in_recording(generation, rig.track, route(), 1),
+                Err(RecordingError::TransportUnavailable)
+            );
+            for _ in 0..3 {
+                port.advance(BLOCK_NS);
+                port.render(BLOCK);
+            }
+            // The UI has not polled since the swap reached the output.
+            assert!(!port.live.borrow().can_count_in());
+            rig.studio
+                .start_count_in_recording(generation, rig.track, route(), 1)
+                .unwrap();
+            assert!(rig.studio.cancel_recording());
+            rig.until("count-in cancelled", |s| {
+                s.recording_activity() == RecordingActivity::Idle
+            });
+            assert_eq!(rig.finished(), Err(RecordingError::Cancelled));
+        }
+
+        #[test]
+        fn eight_bars_without_ui_polls_keep_the_exact_audible_take() {
+            let marker = Tick(3_840);
+            let q = 256;
+            let mut rig = song(q, marker);
+            let tempo_map = TempoMap::constant(Tempo::from_bpm(137).unwrap());
+            assert!(
+                rig.studio
+                    .commit(Command::SetTempoMap { tempo_map })
+                    .changed
+            );
+            rig.settle_audio();
+            let before = rig.studio.project().snapshot();
+            let history = rig.studio.history().undo_len();
+            assert!(!rig.studio.metronome_enabled());
+            let port = start(&mut rig, 8);
+
+            // Input opens one whole block before the first output callback.
+            rig.input.deliver(port.clock.now_ns(), 0, BLOCK as u64);
+            port.advance(BLOCK_NS);
+            let count = 32 * 60 * RATE as usize / 137;
+            let audible = count + q as usize;
+            assert_eq!(audible % BLOCK, BLOCK - 4);
+            let blocks = audible / BLOCK + 8;
+            let mut monitor = Vec::with_capacity(blocks * BLOCK);
+            for i in 0..blocks {
+                let pcm = port.render(BLOCK);
+                monitor.extend(pcm.chunks_exact(2).map(|x| x[0]));
+                rig.input
+                    .deliver(port.clock.now_ns(), ((i + 1) * BLOCK) as u64, BLOCK as u64);
+                port.advance(BLOCK_NS);
+                // Pace only the simulated device; no Studio polls, including at the punch.
+                thread::sleep(BLOCK_PACE);
+            }
+            assert_eq!(rig.studio.project(), &before);
+            for beat in 0..32 {
+                let at = q as usize + beat * 60 * RATE as usize / 137;
+                assert!(monitor[at - 64..at].iter().all(|&x| x == 0.0));
+                assert!(
+                    monitor[at..at + 64].iter().any(|x| x.abs() > 0.001),
+                    "no count on beat {beat}"
+                );
+            }
+            // The guide pulse is the only project sound. The temporary click must be gone.
+            let peaks: Vec<_> = monitor[count..]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, sample)| (sample.abs() > 0.001).then_some(count + i))
+                .collect();
+            assert_eq!(peaks, [audible + PULSE]);
+
+            let tail_start = port.clock.now_ns();
+            let tail = (blocks + 1) * BLOCK;
+            port.advance(2 * MS);
+            rig.studio.stop_recording().unwrap();
+            rig.input.deliver(tail_start, tail as u64, BLOCK as u64);
+            rig.until("counted take finalized", |s| {
+                s.recording_activity() == RecordingActivity::Idle
+            });
+            let take = rig.finished().unwrap();
+            let first = BLOCK + audible;
+            assert_eq!(take.frames, (tail + 96 - first) as u64);
+            assert_eq!(take.start, marker);
+            assert!(!take.salvaged_on_fault);
+            assert!(!rig.studio.metronome_enabled());
+            assert_eq!(rig.studio.history().undo_len(), history + 1);
+            rig.studio.request(Request::Save);
+            rig.until("counted take saved", |s| !s.jobs().saving);
+            let folder = rig.temp.join("song");
+            let reopened = open_project(&project_file(&folder)).unwrap();
+            assert_eq!(reopened.asset_statuses[&take.asset], AssetStatus::Ok);
+            let project = reopened.project;
+            assert!(!project.studio_flags().metronome_enabled);
+            let clip = &project.clips()[&take.clip];
+            assert_eq!(
+                (
+                    clip.track,
+                    clip.asset,
+                    clip.start,
+                    clip.source_offset,
+                    clip.source_frames
+                ),
+                (rig.track, take.asset, marker, 0, take.frames as i64)
+            );
+            let (spec, samples) =
+                read_wav_f32(&folder.join(&project.assets()[&take.asset].rel_path));
+            assert_eq!((spec.channels, spec.sample_rate), (2, RATE));
+            assert_eq!(samples.len(), take.frames as usize * 2);
+            assert_eq!(max_abs_diff_from_ramp(&samples, first as u64), 0.0);
+        }
+
+        #[test]
+        fn cancel_or_stop_just_before_the_downbeat_never_publishes_a_take() {
+            for cancel in [true, false] {
+                let mut rig = song(0, Tick(3_840));
+                let files = rig.files();
+                let before = rig.studio.project().snapshot();
+                let history = rig.studio.history().undo_len();
+                let port = start(&mut rig, 1);
+                // 120 bpm, 4/4. The last callback ends exactly one sample before beat one.
+                for i in 0..200 {
+                    let frames = if i == 199 { BLOCK - 1 } else { BLOCK };
+                    port.render(frames);
+                    rig.input
+                        .deliver(port.clock.now_ns(), (i * BLOCK) as u64, frames as u64);
+                    port.advance(frames as u64 * 1_000_000_000 / u64::from(RATE));
+                    if i % 10 == 0 {
+                        rig.poll();
+                        let status = rig.studio.recording_status().unwrap();
+                        assert_eq!(status.phase, purloom_app::studio::RecordingPhase::Starting);
+                        assert_eq!((status.start, status.frames), (None, 0));
+                    }
+                }
+                if cancel {
+                    assert!(rig.studio.cancel_recording());
+                } else {
+                    rig.studio.stop_recording().unwrap();
+                    rig.input.deliver(port.clock.now_ns(), 95_999, BLOCK as u64);
+                }
+                rig.until("count-in cancelled", |s| {
+                    s.recording_activity() == RecordingActivity::Idle
+                });
+                assert_eq!(rig.finished(), Err(RecordingError::Cancelled));
+                assert_eq!(rig.studio.project(), &before);
+                assert_eq!(rig.studio.history().undo_len(), history);
+                assert_eq!(rig.files(), files);
+                port.render(BLOCK);
+                assert!(!port.out.telemetry().is_playing());
+                assert!(port.render(BLOCK * 4).iter().all(|&x| x == 0.0));
+            }
+        }
+
+        #[test]
+        fn transport_keys_cancel_without_restarting_or_homing_the_marker() {
+            use crate::studio_e2e_support::gestures::ctx;
+            for action in [AppAction::PlayStop, AppAction::StopOrHome] {
+                for elapsed in [0, 8] {
+                    let marker = Tick(3_840);
+                    let mut rig = song(0, marker);
+                    let before = rig.studio.project().snapshot();
+                    let files = rig.files();
+                    let port = start(&mut rig, 1);
+                    rig.deliver_blocks(elapsed);
+                    rig.studio.perform(action, ctx());
+                    assert_eq!(rig.studio.recording_activity(), RecordingActivity::Idle);
+                    assert_eq!(rig.finished(), Err(RecordingError::Cancelled));
+                    assert_eq!(rig.studio.editor().play_start(), marker);
+                    for _ in 0..204 {
+                        assert!(port.render(BLOCK).iter().all(|&x| x == 0.0));
+                        assert!(!port.out.telemetry().is_playing());
+                        port.advance(BLOCK_NS);
+                    }
+                    rig.poll();
+                    assert_eq!(rig.studio.editor().play_start(), marker);
+                    assert_eq!(rig.studio.project(), &before);
+                    assert_eq!(rig.files(), files);
+                    // A stale play intent would turn this fresh Play into a Stop.
+                    rig.studio.perform(AppAction::PlayStop, ctx());
+                    let resumed = port.render(BLOCK * 4);
+                    assert!(port.out.telemetry().is_playing());
+                    assert!(resumed[PULSE * 2].abs() > 0.1);
+                }
+            }
+        }
+
+        #[test]
+        fn replacing_the_output_during_count_in_does_not_resume_or_salvage_it() {
+            for event in [BackendEvent::Lost, BackendEvent::Rebuild] {
+                let mut rig = song(0, Tick(3_840));
+                assert!(rig.studio.set_metronome_enabled(true).changed);
+                rig.settle_audio();
+                let before = rig.studio.project().snapshot();
+                let files = rig.files();
+                let port = start(&mut rig, 1);
+                let old = port.out.telemetry();
+                rig.deliver_blocks(4);
+                port.out.emit(event);
+                rig.poll();
+                port.advance(REOPEN_INTERVAL_NS);
+                rig.until("replacement output opened", |s| {
+                    s.audio().is_some_and(|a| a.state == PlaybackState::Running)
+                        && !Arc::ptr_eq(&old, &port.out.telemetry())
+                        && s.recording_activity() == RecordingActivity::Idle
+                });
+                assert_eq!(rig.finished(), Err(RecordingError::TransportChanged));
+                for block in 0..204 {
+                    assert!(port.render(BLOCK).iter().all(|&x| x == 0.0));
+                    assert!(!port.out.telemetry().is_playing());
+                    port.advance(BLOCK_NS);
+                    if block % 10 == 0 {
+                        rig.poll();
+                    }
+                }
+                assert!(rig.studio.metronome_enabled());
+                assert_eq!(rig.studio.project(), &before);
+                assert_eq!(rig.files(), files);
+            }
+        }
     }
 }

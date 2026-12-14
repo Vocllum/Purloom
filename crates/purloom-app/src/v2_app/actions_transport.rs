@@ -13,6 +13,32 @@ use crate::AppAction;
 
 use super::{default_view_ctx, ActiveGesture, V2Controller};
 
+fn default_recording_route(choices: RecordingInputChoices) -> Result<InputRoute, String> {
+    let devices = match choices {
+        RecordingInputChoices::Devices(devices) => devices,
+        RecordingInputChoices::NotBuilt => {
+            return Err("audio input is not available in this audio mode".to_owned());
+        }
+        RecordingInputChoices::Unavailable(reason) => {
+            return Err(format!("audio input unavailable: {reason}"));
+        }
+    };
+    let dev = devices
+        .iter()
+        .find(|d| d.is_default && d.channels.is_ok())
+        .or_else(|| devices.iter().find(|d| d.channels.is_ok()))
+        .ok_or_else(|| "no audio input channels available".to_owned())?;
+    let channels = if dev.channels.as_ref().is_ok_and(|n| *n >= 2) {
+        InputChannels::Stereo([0, 1])
+    } else {
+        InputChannels::Mono(0)
+    };
+    Ok(InputRoute {
+        device_id: dev.id.clone(),
+        channels,
+    })
+}
+
 impl V2Controller {
     pub(super) fn apply_transport_action(&mut self, action: &V2Action) {
         if matches!(
@@ -83,65 +109,7 @@ impl V2Controller {
                     RecordingActivity::Discarding => {
                         self.record_notice("The discarded take is still being removed.");
                     }
-                    RecordingActivity::Idle => {
-                        let target_track = TrackId(self.workbench.vm.selected_track_id);
-                        let valid_track = self
-                            .studio
-                            .project()
-                            .track(target_track)
-                            .filter(|t| t.kind == TrackKind::AudioOrInstrument)
-                            .map(|t| t.id);
-                        let Some(track) = valid_track else {
-                            self.record_error("请先选中要录音的音频或乐器轨。");
-                            return;
-                        };
-                        if self.studio.play_requested()
-                            && self.studio.editor().loop_enabled()
-                            && self.studio.project().loop_range().is_some()
-                        {
-                            self.record_error("请先停止播放，再按录音从循环起点开始。");
-                            return;
-                        }
-                        match self.studio.recording_input_choices() {
-                            RecordingInputChoices::Devices(devices) => {
-                                let chosen = devices
-                                    .iter()
-                                    .find(|d| d.is_default && d.channels.is_ok())
-                                    .or_else(|| devices.iter().find(|d| d.channels.is_ok()));
-                                if let Some(dev) = chosen {
-                                    let ch_count = *dev.channels.as_ref().unwrap_or(&2);
-                                    let channels = if ch_count >= 2 {
-                                        InputChannels::Stereo([0, 1])
-                                    } else {
-                                        InputChannels::Mono(0)
-                                    };
-                                    let route = InputRoute {
-                                        device_id: dev.id.clone(),
-                                        channels,
-                                    };
-                                    let gen = self.studio.generation();
-                                    if let Err(err) = self
-                                        .studio
-                                        .start_recording_with_loop_mode(gen, track, route, true)
-                                    {
-                                        self.record_error(format!(
-                                            "Recording did not start: {err}"
-                                        ));
-                                    }
-                                } else {
-                                    self.record_error("no audio input channels available");
-                                }
-                            }
-                            RecordingInputChoices::NotBuilt => {
-                                self.record_error(
-                                    "audio input is not available in this audio mode",
-                                );
-                            }
-                            RecordingInputChoices::Unavailable(reason) => {
-                                self.record_error(format!("audio input unavailable: {reason}"));
-                            }
-                        }
-                    }
+                    RecordingActivity::Idle => self.start_audio_recording(0),
                 }
             }
             V2Action::ToggleLoop => {
@@ -666,19 +634,62 @@ impl V2Controller {
         self.record_applied_message(applied.message);
     }
 
-    #[allow(dead_code)]
     pub(super) fn trigger_count_in_record(&mut self, bars: u8) {
         if !self.studio.is_open() {
             self.record_error("no project is open");
             return;
         }
-        if bars > 0 {
-            self.record_error("预备拍录音暂不可用。");
-            return;
-        }
         if self.studio.recording_activity() == RecordingActivity::Idle {
             self.finish_active_gesture();
-            self.apply_transport_action(&V2Action::ToggleRecord);
+            self.start_audio_recording(bars);
+        }
+    }
+
+    fn start_audio_recording(&mut self, bars: u8) {
+        use crate::studio::RecordingError;
+        let track = TrackId(self.workbench.vm.selected_track_id);
+        if self
+            .studio
+            .project()
+            .track(track)
+            .is_none_or(|t| t.kind != TrackKind::AudioOrInstrument)
+        {
+            self.record_error("请先选中要录音的音频或乐器轨。");
+            return;
+        }
+        if self.studio.play_requested()
+            && self.studio.editor().loop_enabled()
+            && self.studio.project().loop_range().is_some()
+        {
+            self.record_error("请先停止播放，再按录音从循环起点开始。");
+            return;
+        }
+        let route = match default_recording_route(self.studio.recording_input_choices()) {
+            Ok(route) => route,
+            Err(message) => {
+                self.record_error(message);
+                return;
+            }
+        };
+        let generation = self.studio.generation();
+        let result = if bars == 0 {
+            self.studio
+                .start_recording_with_loop_mode(generation, track, route, true)
+        } else {
+            self.studio
+                .start_count_in_recording(generation, track, route, bars)
+        };
+        match result {
+            Ok(()) => {}
+            Err(RecordingError::TransportUnavailable) if bars != 0 => {
+                self.record_error(
+                    "预备拍录音暂不可用。请先停止播放，确认节拍器未静音、输出已连接。",
+                );
+            }
+            Err(RecordingError::LoopEnabled) if bars != 0 => {
+                self.record_error("请先关闭循环，再使用预备拍录音。");
+            }
+            Err(err) => self.record_error(format!("Recording did not start: {err}")),
         }
     }
 

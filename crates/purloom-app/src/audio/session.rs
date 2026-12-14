@@ -385,6 +385,38 @@ impl Session {
         Ok(())
     }
 
+    pub(crate) fn can_count_in(&self) -> bool {
+        !self.intent.playing
+            && self.intent.looping.is_none()
+            && !self.intent.muted
+            && !self.launcher_pending()
+            && self.version == self.plan_version
+            && !self.tables.busy()
+            && self.host.as_ref().is_some_and(|host| {
+                host.control.plans_in_flight() == 0
+                    && host.telemetry.fault_time_ns().is_none()
+                    && !host.telemetry.is_playing()
+                    && host.control.can_count_in()
+            })
+    }
+
+    pub(crate) fn play_after_count_in(
+        &mut self,
+        frame: i64,
+        spec: purloom_engine::CountInSpec,
+    ) -> Result<(), EngineError> {
+        if !self.can_count_in() {
+            return Err(EngineError::CountInUnavailable);
+        }
+        self.host
+            .as_mut()
+            .ok_or(EngineError::CountInUnavailable)?
+            .control
+            .play_after_count_in(frame, spec)?;
+        self.intent.position = frame;
+        Ok(())
+    }
+
     pub fn stop(&mut self) -> Result<(), EngineError> {
         if let Some(host) = self.host.as_mut() {
             host.control.stop()?;
@@ -623,7 +655,7 @@ impl Session {
 
     pub(crate) fn recording_clock(&self) -> Option<crate::playback::PlaybackClock> {
         let host = self.host.as_ref().filter(|host| {
-            self.state() == SessionState::Running && host.telemetry.fault_time_ns().is_none()
+            self.state() == SessionState::Running && host.telemetry.recording_cutoff_ns().is_none()
         })?;
         let anchors = host
             .telemetry
@@ -967,9 +999,10 @@ impl Session {
         let cb_tel = Arc::clone(&self.callback_telemetry);
         let cb_clock = Arc::clone(&self.clock);
         let sink: EventSink = Arc::new(move |event| {
-            cb_tel.record_backend_event(event, cb_clock.now_ns());
+            let at_ns = cb_clock.now_ns();
+            cb_tel.record_backend_event(event, at_ns);
             match driver_bits(event) {
-                Some(bits) => reported.report(bits),
+                Some(bits) => reported.report_at(bits, at_ns),
                 None => denied.store(true, Ordering::Relaxed),
             }
         });

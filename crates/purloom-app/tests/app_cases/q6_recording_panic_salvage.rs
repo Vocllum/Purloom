@@ -577,6 +577,52 @@ fn q6_delayed_poll_excludes_input_after_the_fault() {
 }
 
 #[test]
+fn recording_only_stop_keeps_the_same_native_prefix_before_or_after_the_input_callback() {
+    for already_written in [false, true] {
+        let mut rig = SalvageRig::open_at_rates("q6-stop-clock", 48_000, 44_100, 0);
+        let history = rig.studio.history().undo_len();
+        rig.begin_take();
+        rig.deliver_blocks(2);
+        rig.align();
+        let port = rig.port();
+        let stamp = port.clock.now_ns();
+        let first = rig.next_frame;
+        if already_written {
+            rig.input.deliver(stamp, first, 441);
+            rig.until("full period written before Stop", |s| {
+                s.recording_status()
+                    .is_some_and(|t| t.frames == first + 441)
+            });
+        }
+        port.advance(BLOCK_NS / 2);
+        rig.studio.stop_recording().unwrap();
+        if !already_written {
+            rig.input.deliver(stamp, first, 441);
+        }
+        port.advance(BLOCK_NS / 2);
+        port.render(480);
+        rig.input.deliver(stamp + BLOCK_NS, first + 441, 441);
+        rig.until("ordinary recording stopped", |s| {
+            s.recording_activity() == RecordingActivity::Idle
+        });
+        let results = rig.finished_results();
+        assert_eq!(results.len(), 1);
+        let take = results[0].as_ref().unwrap();
+        assert_eq!(
+            take.frames,
+            first + 221,
+            "already written: {already_written}"
+        );
+        assert!(!take.salvaged_on_fault);
+        let pcm = rig.recorded_samples(take);
+        assert_eq!(pcm.len() as u64, 2 * take.frames);
+        assert_eq!(max_abs_diff_from_ramp(&pcm, 0), 0.0);
+        assert!(port.sim.telemetry().is_playing());
+        assert_eq!(rig.studio.history().undo_len(), history + 1);
+    }
+}
+
+#[test]
 fn q6_fault_trims_a_straddling_block_already_written_to_disk() {
     let mut rig = SalvageRig::open("q6-straddling", 48_000, 1);
     rig.begin_take();
@@ -951,6 +997,35 @@ mod q6_driver_recovery {
         rig.assert_salvaged_prefix(rig.next_frame);
         assert_eq!(rig.finished_results()[0].as_ref().unwrap().start, Tick(0));
         assert!(old.fault_time_ns().is_none());
+    }
+
+    #[test]
+    fn late_native_input_never_extends_a_take_past_driver_loss() {
+        for (event, arrived) in [(BackendEvent::Lost, true), (BackendEvent::Rebuild, false)] {
+            let mut rig = SalvageRig::open_at_rates("q6-output-cutoff", 48_000, 44_100, 0);
+            rig.begin_take();
+            rig.deliver_blocks(3);
+            rig.align();
+            let port = rig.port();
+            let stamp = port.clock.now_ns();
+            let total = rig.next_frame + 441;
+            if arrived {
+                rig.input.deliver(stamp, rig.next_frame, 441);
+                rig.until("straddling block written before output loss", |s| {
+                    s.recording_status().is_some_and(|t| t.frames == total)
+                });
+            }
+            port.advance(BLOCK_NS / 2);
+            port.sim.emit(event);
+            if !arrived {
+                rig.input.deliver(stamp, rig.next_frame, 441);
+            }
+            for i in 0..5 {
+                rig.input
+                    .deliver(stamp + (i + 1) * BLOCK_NS, total + i * 441, 441);
+            }
+            rig.assert_salvaged_prefix(rig.next_frame + 221);
+        }
     }
 
     #[test]

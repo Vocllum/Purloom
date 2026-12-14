@@ -645,9 +645,15 @@ impl V2Controller {
                     self.record_notice("Export cancelled");
                 }
                 StudioEvent::RecordingFinished {
+                    result: Err(crate::studio::RecordingError::Cancelled),
+                    ..
+                } => {
+                    self.record_notice("已取消录音。");
+                }
+                StudioEvent::RecordingFinished {
                     result: Err(err), ..
                 } => {
-                    self.record_error(format!("Recording error: {err:?}"));
+                    self.record_error(format!("Recording error: {err}"));
                 }
                 StudioEvent::RecordingFinished {
                     result: Ok(clip), ..

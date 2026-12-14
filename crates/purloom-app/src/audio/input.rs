@@ -47,8 +47,59 @@ const IDLE: Duration = Duration::from_millis(5);
 
 pub(crate) type Finished = Result<PreparedRecording, RecordingError>;
 
+pub(crate) struct CountInGate {
+    pub(crate) output: Arc<Telemetry>,
+    pub(crate) id: u64,
+    marker_frame: i64,
+    output_rate: u32,
+    input_rate: u32,
+}
+
+impl CountInGate {
+    pub(crate) fn pending(&self, start: OutputAnchor, now_ns: u64) -> bool {
+        Capture::marker_distance(start, now_ns, self.marker_frame, self.output_rate) >= 0
+    }
+
+    fn advance(
+        &self,
+        reader: &mut CaptureReader,
+        discarded: &mut u64,
+    ) -> Result<Option<u64>, RecordingError> {
+        let Some(progress) = self.output.count_in_progress(self.id) else {
+            return Ok(None);
+        };
+        if progress.cancelled {
+            return Err(RecordingError::TransportChanged);
+        }
+        let Some(first) = reader.first_sample_ns() else {
+            return Ok(None);
+        };
+        if let Some(start) = progress.start {
+            let distance =
+                Capture::marker_distance(start, first, self.marker_frame, self.output_rate);
+            return Capture::native_skip(distance, self.output_rate, self.input_rate).map(Some);
+        }
+        // DSP: discard only confirmed pre-roll; retain one second against input / DAC clock jitter.
+        let before = u128::from(progress.heartbeat_ns.saturating_sub(first))
+            * u128::from(self.input_rate)
+            / 1_000_000_000;
+        let safe = before.saturating_sub(u128::from(self.input_rate));
+        let count = safe
+            .saturating_sub(u128::from(*discarded))
+            .min(reader.available() as u128) as usize;
+        for _ in 0..count {
+            if reader.pop().is_none() {
+                return Err(RecordingError::TransportChanged);
+            }
+        }
+        *discarded += count as u64;
+        Ok(None)
+    }
+}
+
 struct Shared {
     output: Option<Arc<Telemetry>>,
+    count_in: Option<CountInGate>,
     skip: AtomicU64,
     armed: AtomicBool,
     finishing: AtomicBool,
@@ -76,9 +127,20 @@ impl Capture {
         folder: &Path,
         preferred_rate: u32,
         output: Option<Arc<Telemetry>>,
+        count_in: Option<(u64, i64)>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, RecordingError> {
         let (choice, spec) = input_choice(backend, route, preferred_rate)?;
+        let count_in = match count_in {
+            Some((id, marker_frame)) => Some(CountInGate {
+                output: output.clone().ok_or(RecordingError::TransportUnavailable)?,
+                id,
+                marker_frame,
+                output_rate: preferred_rate,
+                input_rate: choice.rate,
+            }),
+            None => None,
+        };
         let writer = RecordingWav::create(folder, choice.rate, spec.channels())
             .map_err(RecordingError::media)?;
         let capacity = choice.rate as usize * QUEUE_SECONDS;
@@ -89,6 +151,7 @@ impl Capture {
         let status = reader.status();
         let shared = Arc::new(Shared {
             output,
+            count_in,
             skip: AtomicU64::new(0),
             armed: AtomicBool::new(false),
             finishing: AtomicBool::new(false),
@@ -131,6 +194,30 @@ impl Capture {
         Ok(capture)
     }
 
+    pub(crate) fn count_in(&self) -> Option<&CountInGate> {
+        self.shared.count_in.as_ref()
+    }
+
+    pub(crate) fn marker_distance(
+        anchor: OutputAnchor,
+        input_ns: u64,
+        marker_frame: i64,
+        rate: u32,
+    ) -> i128 {
+        (i128::from(anchor.time_ns) - i128::from(input_ns)) * i128::from(rate)
+            + (i128::from(marker_frame) - i128::from(anchor.frame)) * 1_000_000_000
+    }
+
+    pub(crate) fn native_skip(
+        distance: i128,
+        rate: u32,
+        native_rate: u32,
+    ) -> Result<u64, RecordingError> {
+        let unit = 1_000_000_000 * u128::from(rate);
+        let trim = (distance.max(0) as u128 * u128::from(native_rate)).div_ceil(unit);
+        u64::try_from(trim).map_err(|_| RecordingError::TransportChanged)
+    }
+
     pub(crate) fn frames(&self) -> u64 {
         self.shared.written.load(Ordering::Acquire)
     }
@@ -148,6 +235,25 @@ impl Capture {
 
     pub(crate) fn first_sample_ns(&self) -> Option<u64> {
         self.status.first_sample_ns()
+    }
+
+    pub(crate) fn interrupted_count_in_end(
+        &self,
+        gate: &CountInGate,
+    ) -> Result<u64, RecordingError> {
+        let (_, last) = self
+            .interrupted_anchors()
+            .filter(|(_, last)| last.frame > gate.marker_frame)
+            .ok_or(RecordingError::TransportChanged)?;
+        let end = gate
+            .output
+            .recording_cutoff_ns()
+            .map_or(last.time_ns, |cutoff| cutoff.min(last.time_ns));
+        // The input driver timestamps the first sample, not the end of the accepted block.
+        let at = self.last_block_ns();
+        let frames = self.status.tail_frames_after(at);
+        let span = u128::from(frames) * 1_000_000_000 / u128::from(self.rate);
+        Ok(end.min(at.saturating_add(span as u64)))
     }
 
     pub(crate) fn last_block_ns(&self) -> u64 {
@@ -259,11 +365,11 @@ fn drain(
     let Some(result) = drain_into(shared, &mut reader, &mut writer, channels) else {
         return;
     };
-    let tail = shared
+    let cutoff = shared
         .output
         .as_ref()
-        .and_then(|output| output.fault_time_ns())
-        .map_or(0, |fault| reader.status().tail_frames_after(fault));
+        .and_then(|output| output.recording_cutoff_ns());
+    let tail = reader.status().tail_frames_past_stop(cutoff);
     let frames = writer.frames().saturating_sub(tail);
     // The session can become idle as soon as it receives an error. Consume
     // the writer first so its staged file is gone even when draining failed.
@@ -288,13 +394,29 @@ fn drain_into(
 ) -> Option<Result<(), RecordingError>> {
     let mut samples = Vec::with_capacity(WRITE_FRAMES * channels);
     let mut skip = None;
+    let mut discarded = 0;
     loop {
         if shared.aborted.load(Ordering::Acquire) {
             return None;
         }
         let finishing = shared.finishing.load(Ordering::Acquire);
-        if skip.is_none() && shared.armed.load(Ordering::Acquire) {
-            skip = Some(shared.skip.load(Ordering::Acquire));
+        if skip.is_none() {
+            let absolute = if shared.armed.load(Ordering::Acquire) {
+                Some(shared.skip.load(Ordering::Acquire))
+            } else if let Some(gate) = &shared.count_in {
+                match gate.advance(reader, &mut discarded) {
+                    Ok(prefix) => prefix,
+                    Err(error) => return Some(Err(error)),
+                }
+            } else {
+                None
+            };
+            if let Some(prefix) = absolute {
+                let Some(remaining) = prefix.checked_sub(discarded) else {
+                    return Some(Err(RecordingError::TransportChanged));
+                };
+                skip = Some(remaining);
+            }
         }
         let Some(skip) = skip.as_mut() else {
             if finishing {
@@ -457,6 +579,7 @@ mod tests {
             input.push(0, samples, |s| s);
             let shared = Shared {
                 output: None,
+                count_in: None,
                 skip: AtomicU64::new(1),
                 armed: AtomicBool::new(true),
                 finishing: AtomicBool::new(true),

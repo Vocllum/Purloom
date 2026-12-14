@@ -383,3 +383,78 @@ fn peaks_come_from_the_stream_and_are_taken_once() {
     );
     assert_eq!(pb.live.take_peaks(), [0.0; 2]);
 }
+
+#[test]
+fn count_in_needs_the_current_graph_and_a_fresh_transport_and_never_resumes_after_restart() {
+    use purloom_engine::CountInSpec;
+    let spec = || CountInSpec::new(1, 120_000, 4, 4).unwrap();
+    let (mut scene, mut pb) = started("count-in-live-gates");
+    pb.render(512);
+    pb.live.poll();
+    assert!(pb.live.can_count_in());
+    pb.live.set_loop(Some(range(0, 960)));
+    assert!(!pb.live.can_count_in());
+    assert!(pb.live.play_after_count_in(Tick(480), spec()).is_err());
+    pb.live.set_loop(None);
+    pb.render(512);
+    pb.live.poll();
+    assert!(pb.live.can_count_in());
+    pb.live.seek(Tick(480));
+    assert!(!pb.live.can_count_in());
+    pb.render(512);
+    pb.live.poll();
+    assert!(pb.live.can_count_in());
+    scene.run(Command::SetTempoMap {
+        tempo_map: TempoMap::constant(Tempo::from_bpm(90).unwrap()),
+    });
+    pb.commit(&scene.project);
+    assert!(!pb.live.can_count_in());
+    pb.settle();
+    assert!(pb.live.can_count_in());
+    let first = CountInSpec::new(1, 90_000, 4, 4).unwrap();
+    pb.live.play_after_count_in(Tick(480), first).unwrap();
+    assert!(!pb.live.can_count_in());
+    assert!(pb.live.play_after_count_in(Tick(480), spec()).is_err());
+    assert!(pb.render(256).iter().any(|v| v.abs() > 0.01));
+    assert_eq!(pb.frames(), 16_000);
+    assert!(!pb.status().playing);
+    pb.advance(SECOND);
+    pb.live.restart();
+    pb.advance(SECOND);
+    pb.running();
+    pb.render(130_000);
+    assert!(!pb.status().playing);
+    assert_eq!(pb.frames(), 16_000);
+    pb.live.poll();
+    assert!(pb.live.can_count_in());
+    pb.live.play_from(Tick(480));
+    pb.render(64);
+    assert!(pb.status().playing);
+}
+
+#[test]
+fn count_in_refuses_the_previous_graph_if_the_latest_compile_failed() {
+    use purloom_engine::CountInSpec;
+    let mut scene = Scene::new("count-in-old-graph");
+    scene.audible("lead", 48_000);
+    let (mut pb, faults) = SimPlayback::with_faults(48_000, &scene, &[]);
+    pb.running();
+    pb.render(512);
+    pb.live.poll();
+    assert!(pb.live.can_count_in());
+    playback_sim::fail_next(&faults, "not the current song");
+    scene.run(Command::SetTempoMap {
+        tempo_map: TempoMap::constant(Tempo::from_bpm(90).unwrap()),
+    });
+    pb.commit(&scene.project);
+    pb.settle();
+    assert!(!pb.live.can_count_in());
+    let spec = CountInSpec::new(1, 90_000, 4, 4).unwrap();
+    assert!(pb.live.play_after_count_in(Tick(480), spec).is_err());
+    assert!(playback_sim::silent(&pb.render(130_000)));
+    assert!(!pb.status().playing);
+    assert!(pb.sim.telemetry().count_in_progress(spec.id()).is_none());
+    pb.commit(&scene.project);
+    pb.settle();
+    assert!(pb.live.can_count_in());
+}
