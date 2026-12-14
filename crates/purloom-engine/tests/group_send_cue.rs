@@ -434,3 +434,90 @@ fn clip_pool_dedup_container_seam_and_take_lane_gating() {
         "expected take_b (0.50) + non-take (0.1) = 0.60 at frame 1800, got {second_half}"
     );
 }
+
+#[test]
+fn live_click_follows_the_cue_track_set_across_plan_swaps() {
+    use purloom_core::EdgeFades;
+    use purloom_engine::{compile_live, MetronomeSynth};
+
+    let mut studio = Studio::new();
+    studio.run(Command::SetEdgeFades(EdgeFades {
+        length_us: 0,
+        ..EdgeFades::LEGACY
+    }));
+    let master = add_track_kind(&mut studio, "Master", TrackKind::Master, None);
+    let main = studio.track();
+    let cue = studio.track();
+    for (track, name, level) in [(main, "main.wav", 0.2), (cue, "cue.wav", 0.6)] {
+        let asset = studio.float(name, &constant_stereo_samples(2_400, level), 2, RATE);
+        add_audio_clip(&mut studio, track, asset, 0, 2_400);
+    }
+    studio.mix(cue, 1.0, 0.0, true, false);
+    let mut store = studio.store(BUDGET);
+    let registry = ModuleRegistry::builtin();
+    let mut plan = |send: bool| {
+        studio.run(Command::SetCueRouting {
+            cue: CueRouting {
+                output_bus: Some(master),
+                gain: 0.5,
+                cued_tracks: send.then_some(cue).into_iter().collect(),
+                ..CueRouting::default()
+            },
+        });
+        compile_live(&studio.project, &mut store, &registry, RATE)
+            .unwrap()
+            .plan
+    };
+    let config = PumpConfig {
+        stage_frames: 73,
+        declick: false,
+        ..PumpConfig::new(DeviceFormat::F32, 4)
+    };
+    let (mut control, mut pump) = host_pair(
+        EngineConfig::new(RATE),
+        config,
+        plan(true),
+        Arc::new(ManualClock::new(0)),
+    )
+    .unwrap();
+    let mut synth = MetronomeSynth::new(RATE);
+    synth.set_enabled(true);
+    synth.set_gain(0.2);
+    control.set_metronome_enabled(true);
+    control.play().unwrap();
+
+    let mut position = 0;
+    for (send, frames) in [(true, 337), (false, 461), (true, 1_231)] {
+        if position != 0 {
+            control.swap_plan(plan(send)).unwrap();
+        }
+        let mut pcm = vec![f32::NAN; frames * 4];
+        pump.render(&mut pcm);
+        assert!(!control.poll().faulted);
+        let telemetry = control.telemetry();
+        let mut tone = vec![0.0; frames];
+        synth.render_clicks(&mut tone, &mut vec![0.0; frames], true);
+        assert!(tone.iter().any(|sample| sample.abs() > 0.001));
+        let mut peak = 0.0_f32;
+        for (offset, (pair, click)) in pcm.chunks_exact(4).zip(tone).enumerate() {
+            let monitor = (click + if send { 0.6 } else { 0.0 }) * 0.5;
+            peak = peak.max(monitor.abs());
+            for (sample, expected) in pair.iter().zip([0.2, 0.2, monitor, monitor]) {
+                assert!(
+                    (sample - expected).abs() < 1e-6,
+                    "frame {}, send {send}: {pair:?}, expected 0.2 and {monitor}",
+                    position + offset
+                );
+            }
+        }
+        position += frames;
+        assert_eq!(telemetry.position(), position as i64);
+        assert_eq!(telemetry.clipped(), 0);
+        for sample in telemetry.take_peaks() {
+            assert!((sample - 0.2).abs() < 1e-6);
+        }
+        for sample in control.cue_peaks() {
+            assert!((sample - peak).abs() < 1e-6);
+        }
+    }
+}
