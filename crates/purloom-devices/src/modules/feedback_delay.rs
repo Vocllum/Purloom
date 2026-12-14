@@ -18,6 +18,7 @@ const GAIN: Range = Range::new(-1.0, 1.0, 1.0);
 const DRY_WET: Range = Range::new(0.0, 1.0, 1.0);
 
 const DEFAULT_RING_CAP: usize = 65_536;
+const TAP_FADE_SECONDS: f64 = 0.005;
 const SUBNORMAL_FLOOR: f32 = 1e-30;
 
 const INPUT: usize = 0;
@@ -33,7 +34,7 @@ pub(super) fn def() -> Option<ModuleDef> {
         audio_port("out", "Output", Out)?,
     ];
     let params = vec![
-        MODE.definition("mode", "Mode", Unit::Unitless, Curve::Stepped { levels: 2 }),
+        MODE.structural_definition("mode", "Mode", Unit::Unitless, Curve::Stepped { levels: 2 }),
         DELAY.definition("delay", "Delay", Unit::Seconds, Curve::Linear),
         GAIN.definition("gain", "Gain", Unit::Ratio, Curve::Linear),
         DRY_WET.definition("dry_wet", "Dry/Wet", Unit::Ratio, Curve::Linear),
@@ -64,6 +65,8 @@ fn build(build: &Build<'_>) -> Box<dyn ModuleRuntime> {
         mode_val,
         delay_sec,
         delay_frames,
+        fade_frames: (rate * TAP_FADE_SECONDS).round() as u32,
+        taps: None,
         write_pos: 0,
         mask,
         buffer: vec![0.0; cap].into_boxed_slice(),
@@ -76,9 +79,17 @@ pub struct FeedbackDelay {
     mode_val: f32,
     delay_sec: f32,
     delay_frames: usize,
+    fade_frames: u32,
+    taps: Option<ReadHeads>,
     write_pos: usize,
     mask: usize,
     buffer: Box<[f32]>,
+}
+
+struct ReadHeads {
+    from: usize,
+    to: usize,
+    elapsed: u32,
 }
 
 fn clean(value: f32) -> f32 {
@@ -89,14 +100,17 @@ fn clean(value: f32) -> f32 {
     }
 }
 
-fn compute_delay_frames(rate: f64, max_delay: usize, mode_val: f32, delay_sec: f32) -> usize {
-    let min_cut = if MODE.clamp(mode_val).round() as u8 == 0 {
+fn min_cut(mode_val: f32) -> usize {
+    if MODE.clamp(mode_val) < 0.5 {
         1
     } else {
         CONTROL_FRAMES as usize
-    };
+    }
+}
+
+fn compute_delay_frames(rate: f64, max_delay: usize, mode_val: f32, delay_sec: f32) -> usize {
     let extra = (f64::from(DELAY.clamp(delay_sec)) * rate).round() as usize;
-    extra.clamp(min_cut, max_delay)
+    extra.clamp(min_cut(mode_val), max_delay)
 }
 
 impl ModuleRuntime for FeedbackDelay {
@@ -112,6 +126,22 @@ impl ModuleRuntime for FeedbackDelay {
                 self.delay_frames = compute_delay_frames(self.rate, self.mask, mode_val, delay_sec);
             }
         }
+        if io.frames() == 0 {
+            return;
+        }
+        let taps = self.taps.get_or_insert(ReadHeads {
+            from: self.delay_frames,
+            to: self.delay_frames,
+            elapsed: 0,
+        });
+        // The cycle cut must hold even when adopting a shorter sample-mode tap.
+        let minimum = min_cut(self.mode_val);
+        taps.from = taps.from.max(minimum);
+        taps.to = taps.to.max(minimum);
+        if taps.elapsed == 0 || taps.from == taps.to {
+            taps.to = self.delay_frames;
+            taps.elapsed = 0;
+        }
         let input = io.audio_in(INPUT, 0);
         let gain_slope = io.param(GAIN_PARAM);
         let dry_wet_slope = io.param(DRY_WET_PARAM);
@@ -119,8 +149,24 @@ impl ModuleRuntime for FeedbackDelay {
         let mask = self.mask;
         for i in 0..io.frames() {
             let x = clean(input.get(i).copied().unwrap_or(0.0));
-            let read_pos = (self.write_pos + len - self.delay_frames) & mask;
-            let delayed = clean(self.buffer[read_pos]);
+            let read = |offset: usize| self.buffer[(self.write_pos + len - offset) & mask];
+            let mut delayed = read(taps.from);
+            if taps.from != taps.to {
+                // Crossfade two stationary taps, coalescing edits until the current
+                // fade finishes. Complementary weights never boost a feedback path.
+                let other = read(taps.to);
+                taps.elapsed += 1;
+                if taps.elapsed == self.fade_frames {
+                    taps.from = taps.to;
+                    taps.to = self.delay_frames;
+                    taps.elapsed = 0;
+                    delayed = other;
+                } else {
+                    let t = f64::from(taps.elapsed) / f64::from(self.fade_frames);
+                    let mix = t * t * (3.0 - 2.0 * t);
+                    delayed = (f64::from(delayed) * (1.0 - mix) + f64::from(other) * mix) as f32;
+                }
+            }
             let gain = GAIN.clamp(io.ramp(gain_slope, i));
             let wet = DRY_WET.clamp(io.ramp(dry_wet_slope, i));
             let out = clean(x * (1.0 - wet) + delayed * gain * wet);
@@ -133,12 +179,15 @@ impl ModuleRuntime for FeedbackDelay {
     }
 
     fn reset(&mut self) {
+        self.taps = None;
         self.buffer.fill(0.0);
         self.write_pos = 0;
     }
 
     fn tail_frames(&self) -> u64 {
-        self.delay_frames as u64
+        self.taps.as_ref().map_or(self.delay_frames, |taps| {
+            self.delay_frames.max(taps.from).max(taps.to)
+        }) as u64
     }
 
     fn adopt(&mut self, previous: &mut dyn ModuleRuntime) -> bool {
@@ -151,6 +200,7 @@ impl ModuleRuntime for FeedbackDelay {
             return false;
         }
         std::mem::swap(&mut self.buffer, &mut previous.buffer);
+        self.taps = previous.taps.take();
         self.write_pos = previous.write_pos;
         previous.write_pos = 0;
         true

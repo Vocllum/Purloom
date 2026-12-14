@@ -80,6 +80,22 @@ impl Range {
         )
     }
 
+    pub(crate) fn structural_definition(
+        self,
+        id: &str,
+        name: &str,
+        unit: Unit,
+        curve: Curve,
+    ) -> Result<ParameterDefinition, ParameterError> {
+        ParameterDefinition::new(
+            ParameterId::new(id)?,
+            name,
+            unit,
+            ParameterSpec::new(self.min, self.max, self.default, curve, false)?,
+        )
+        .map(ParameterDefinition::rebuilds)
+    }
+
     pub(crate) fn pick(self, values: &[f32], index: usize) -> f32 {
         match values.get(index) {
             Some(value) if value.is_finite() => value.clamp(self.min, self.max),

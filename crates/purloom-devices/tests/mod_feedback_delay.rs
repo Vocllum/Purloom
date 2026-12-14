@@ -179,3 +179,119 @@ fn adopt_rejects_mismatched_sample_rates_even_with_equal_buffer_capacity() {
         "adopt must accept matching sample rates and capacities"
     );
 }
+
+fn seconds(frames: usize) -> f32 {
+    frames as f32 / 48_000.0
+}
+
+#[test]
+fn delay_edits_do_not_click_or_starve_when_retargeted() {
+    const EDIT: usize = 1024;
+    const N: usize = 3072;
+    let fd = def("purloom.feedback_delay");
+    let signal: Vec<_> = (0..N)
+        .map(|i| 0.75 * (std::f32::consts::TAU * (i % 256) as f32 / 256.0).cos())
+        .collect();
+    let mut time = vec![seconds(256); EDIT / 32];
+    time.extend([seconds(384); 16]);
+    time.extend([64, 448, 288, 640, 320, 96, 704, 544].map(seconds));
+    let render = |seed, swap| {
+        let mut rig = Rig::new(&fd.description, 48_000).cuts(seed);
+        rig.set_param(1, &time);
+        rig.feed_audio(0, 0, &signal);
+        let mut rt = rig.build(fd.build);
+        let split = EDIT + 91;
+        rig.run(rt.as_mut(), split);
+        if swap {
+            let mut next = build(&fd, 48_000, &[1.0, seconds(384), 1.0, 1.0]);
+            assert_eq!(common::heap_events(|| assert!(next.adopt(rt.as_mut()))), 0);
+            rt = next;
+        }
+        rig.run(rt.as_mut(), N - split);
+        assert_eq!(rt.tail_frames(), 544);
+        rig.audio_out(1, 0).to_vec()
+    };
+    let out = render(11, false);
+    // The two read positions differ by half a cycle. A hard cut jumps by
+    // 1.5 at the edit; the unprocessed tone moves by <0.019 per sample.
+    for (i, pair) in out[EDIT - 1..].windows(2).enumerate() {
+        assert!(
+            pair[1].abs() <= 0.750001 && (pair[1] - pair[0]).abs() < 0.035,
+            "discontinuity at {}: {pair:?}",
+            EDIT + i
+        );
+    }
+    assert_eq!(&out[256..EDIT], &signal[..EDIT - 256]);
+    assert_eq!(&out[1408..1536], &signal[1408 - 384..1536 - 384]);
+    assert_eq!(&out[2560..], &signal[2560 - 544..N - 544]);
+    let swapped = render(42, true);
+    assert_eq!(
+        out.iter()
+            .zip(&swapped)
+            .position(|(a, b)| a.to_bits() != b.to_bits()),
+        None,
+        "moving the live ring changed the waveform"
+    );
+}
+
+#[test]
+fn delay_edits_adoption_preserves_the_fade_and_the_replacement_target() {
+    let fd = def("purloom.feedback_delay");
+    let mut rig = Rig::new(&fd.description, 48_000);
+    let mut time = vec![seconds(256); 32];
+    time.push(seconds(384));
+    rig.set_param(1, &time);
+    rig.feed_audio(0, 0, &[0.75; 768]);
+    let mut old = rig.build(fd.build);
+    rig.run(old.as_mut(), 1088);
+    let previous = rig.audio_out(1, 0)[1087];
+    // At frame 1024 the 256-frame tap has fallen silent, the 384 tap still
+    // reads 0.75, and the new plan asks for a 64-frame tap.
+    let mut new = build(&fd, 48_000, &[1.0, seconds(64), 1.0, 1.0]);
+    assert!(new.adopt(old.as_mut()));
+    let mut frame = Frame {
+        tick: None,
+        ..period(1088)
+    };
+    let slopes = [1.0, seconds(64), 1.0, 1.0].map(flat);
+    let first = call(new.as_mut(), frame, &[silent(), silent()], &slopes).audio[1][0];
+    assert!(
+        previous > 0.01 && (first - previous).abs() < 0.01,
+        "swap: {previous} -> {first}"
+    );
+    assert!(new.tail_frames() >= 384);
+    assert_eq!(common::heap_events(|| new.reset()), 0);
+    assert_eq!(new.tail_frames(), 64);
+    let mut hit = [0.0; 32];
+    hit[0] = 0.625;
+    for i in 0..3 {
+        let src = if i == 0 {
+            PortIn {
+                audio: [&hit, &[]],
+                ..silent()
+            }
+        } else {
+            silent()
+        };
+        let out = call(new.as_mut(), frame, &[src, silent()], &slopes);
+        let want = if i == 2 { hit } else { [0.0; 32] };
+        assert_eq!(out.audio[1], want);
+        frame.grid += 32;
+    }
+}
+
+#[test]
+fn delay_edits_block_mode_retires_both_short_taps_immediately() {
+    let fd = def("purloom.feedback_delay");
+    let mut rig = Rig::new(&fd.description, 48_000).cuts(79);
+    rig.set_param(0, &[0.0, 0.0, 1.0]);
+    rig.set_param(1, &[0.0, seconds(16), 0.0]);
+    let mut signal = [0.0; 128];
+    signal[62] = 0.5;
+    signal[63] = -0.25;
+    rig.feed_audio(0, 0, &signal);
+    let mut rt = rig.build(fd.build);
+    rig.run(rt.as_mut(), 128);
+    assert_eq!(&rig.audio_out(1, 0)[64..], &signal[32..96]);
+    assert_eq!(rt.tail_frames(), u64::from(CONTROL_FRAMES));
+}

@@ -662,3 +662,72 @@ fn pending_live_drags_survive_recompiles_and_faulted_drags_fallback_to_snapshot(
     pb.running();
     assert_matches_expected(&mut pb, &updated);
 }
+
+#[test]
+fn feedback_delay_mode_recompiles_while_delay_and_gain_stay_live() {
+    let mut scene = playback_sim::Scene::new("route-feedback-cut");
+    let (track, _) = scene.audible("tone", RATE);
+    let device = DeviceId(scene.project.next_id());
+    scene.run(Command::AddDevice {
+        track,
+        position: 0,
+        kind: purloom_core::ModuleKind::new("purloom.feedback_delay").unwrap(),
+        module_version: 1,
+        enabled: true,
+        params: [
+            (key("mode"), 0.0),
+            (key("delay"), 0.0),
+            (key("gain"), 1.0),
+            (key("dry_wet"), 1.0),
+        ]
+        .into(),
+    });
+    let mut rig = Rig::ready(
+        Rig::from(Fixture {
+            scene,
+            track,
+            device,
+        }),
+        false,
+    );
+    let change = |name: &str, value| Command::SetDeviceParam {
+        id: device,
+        key: key(name),
+        value,
+    };
+    rig.play();
+    rig.render(2_048);
+    let previous = rig.model();
+    let initial = rig.stats();
+    let published = rig.pb.live.publish_count();
+
+    rig.edit(change("delay", 4.0 / f64::from(RATE)));
+    rig.edit(change("gain", 0.75));
+    rig.render(4_096);
+    assert_eq!(counts(rig.stats()), (0, 2, 0, 0));
+    assert_eq!(rig.stats().counters.swaps, initial.counters.swaps);
+    assert_eq!(rig.pb.live.publish_count(), published);
+    rig.equals(&rig.model(), 2_048 + SETTLED);
+    rig.differs(&previous, 2_048 + SETTLED);
+
+    for mode in [1.0, 0.0] {
+        let previous = rig.model();
+        let before = rig.stats();
+        let published = rig.pb.live.publish_count();
+        let at = rig.frame();
+        rig.pb.advance(60 * MS);
+        rig.edit(change("mode", mode));
+        rig.settle();
+        let after = rig.stats();
+        assert_eq!(
+            after.bank_writes, before.bank_writes,
+            "mode {mode} wrote a live slot"
+        );
+        assert_eq!(after.requests, before.requests + 1);
+        assert_eq!(after.counters.swaps, before.counters.swaps + 1);
+        assert_eq!(rig.pb.live.publish_count(), published + 1);
+        rig.render(4_096);
+        rig.equals(&rig.model(), at + SETTLED);
+        rig.differs(&previous, at + SETTLED);
+    }
+}

@@ -377,3 +377,72 @@ fn audio_rate_fm_on_osc_pitch_modulates_within_first_period() {
         "expected per-sample FM modulation within first 32 frames, max diff = {diff}"
     );
 }
+
+#[test]
+fn the_feedback_cut_cannot_switch_under_a_running_graph() {
+    use purloom_engine::FlatKey;
+    let reg = ModuleRegistry::builtin();
+    for (mode, expected_echo) in [(1.0, 64), (0.0, 2)] {
+        let math = with(
+            with(node(1, "purloom.audio-math"), "op", 0.0),
+            "scale",
+            0.5 + 1.0 / 32.0,
+        );
+        let mut delay = with(node(2, "purloom.feedback_delay"), "mode", mode);
+        delay = with(delay, "delay", 0.0);
+        delay = with(delay, "gain", 0.75);
+        let mut graph = flat(
+            vec![math, delay],
+            vec![
+                wire(1, (ROOT, ROOT_AUDIO_IN), (Some(1), "a"), 1.0),
+                wire(2, (Some(1), "out"), (Some(2), "in"), 1.0),
+                wire(3, (Some(2), "out"), (Some(1), "b"), 1.0),
+                wire(4, (Some(1), "out"), (ROOT, ROOT_AUDIO_OUT), 1.0),
+            ],
+        );
+        graph.aliases.push((
+            FlatKey {
+                node: 42,
+                key: "cut".into(),
+            },
+            FlatKey {
+                node: 2,
+                key: "mode".into(),
+            },
+        ));
+        let built = GraphPlan::build(&graph, &reg, RATE);
+        assert!(built.diagnostics.is_empty(), "{:?}", built.diagnostics);
+        let map = &built.live.map;
+        if let Some(slot) = map.slot(2, "mode") {
+            built.live.bank.set(slot, 1.0 - mode as f32);
+        }
+        let impulse = 1_024;
+        let mut input = vec![[0.0; 2]; impulse + 130];
+        input[impulse] = [1.0; 2];
+        let out = Host::new(built.plan, RATE).render(&input, &[], &[1024, 65, 65]);
+        let first = out[impulse + 1..]
+            .iter()
+            .position(|frame| frame[0].abs() > 0.001)
+            .map(|i| i + 1);
+        assert_eq!(
+            first,
+            Some(expected_echo),
+            "mode {mode} changed without recompilation"
+        );
+        assert!((out[impulse + expected_echo][0] - 0.5).abs() < 1e-5);
+        assert!(map.slot(2, "mode").is_none() && map.slot(42, "cut").is_none());
+        assert!(map.slot(2, "delay").is_some() && map.slot(2, "gain").is_some());
+    }
+}
+
+#[test]
+fn the_feedback_cut_is_structural_but_the_delay_still_accepts_modulation() {
+    let registry = ModuleRegistry::builtin();
+    let module = registry.module("purloom.feedback_delay", 1).unwrap();
+    let params = &module.description.params;
+    let cut = params.get("mode").unwrap();
+    let time = params.get("delay").unwrap();
+    assert!(!cut.spec().is_modulatable());
+    assert!(!cut.is_live());
+    assert!(time.spec().is_modulatable() && time.is_live());
+}
