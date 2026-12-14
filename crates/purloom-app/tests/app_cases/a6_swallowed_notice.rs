@@ -14,18 +14,21 @@ fn notices_about_swallowed(rig: &Rig) -> Vec<String> {
         .collect()
 }
 
-/// Renders callbacks until the slot of the pump has counted a panic (the audio thread takes a job of the wave
-/// only some of the time, so a handful of callbacks may pass), then lets the session look.
+/// Only a panic on the callback thread reaches the pump's slot. A DAG worker
+/// can take both jobs, so require a new observation at each manual-clock instant.
 fn until_a_panic_is_counted(rig: &mut Rig) {
+    let telemetry = rig.sim.telemetry();
+    let before = telemetry.panic_count();
+    // Even three full batches fit the 96,000-frame fixture (3 × 200 × 128).
     for _ in 0..200 {
-        rig.sim.render(480);
-        if rig.sim.telemetry().panic_count() > 0 {
+        rig.sim.render(128);
+        if telemetry.panic_count() > before {
             break;
         }
     }
     assert!(
-        rig.sim.telemetry().panic_count() > 0,
-        "no panic was counted"
+        telemetry.panic_count() > before,
+        "no new callback panic was counted after {before}"
     );
     rig.session.tick();
 }
@@ -59,10 +62,7 @@ fn a_node_panic_that_the_scheduler_caught_raises_one_notice_per_place_and_ten_se
     );
 
     rig.advance(5 * SECOND);
-    for _ in 0..20 {
-        rig.sim.render(480);
-    }
-    rig.session.tick();
+    until_a_panic_is_counted(&mut rig);
     assert_eq!(
         notices_about_swallowed(&rig).len(),
         1,
@@ -70,10 +70,7 @@ fn a_node_panic_that_the_scheduler_caught_raises_one_notice_per_place_and_ten_se
     );
 
     rig.advance(5 * SECOND);
-    for _ in 0..20 {
-        rig.sim.render(480);
-    }
-    rig.session.tick();
+    until_a_panic_is_counted(&mut rig);
     assert_eq!(
         notices_about_swallowed(&rig).len(),
         2,
