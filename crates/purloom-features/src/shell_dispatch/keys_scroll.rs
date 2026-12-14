@@ -146,6 +146,28 @@ impl V2Workbench {
             }
         }
 
+        if key == Key::Delete && focus.and_then(device_dock::dock_tab).is_some() {
+            return;
+        }
+        if focus == Some(device_dock::ID_RACK_POSITION)
+            && matches!(key, Key::Left | Key::Right | Key::Enter | Key::Delete)
+        {
+            if mods != Modifiers::default()
+                || self.hits.get(device_dock::ID_RACK_POSITION).is_none()
+            {
+                return;
+            }
+            let id = match key {
+                Key::Left => device_dock::ID_RACK_PREV,
+                Key::Right => device_dock::ID_RACK_NEXT,
+                Key::Enter => device_dock::ID_RACK_POSITION,
+                _ => return,
+            };
+            if let Some(did) = device_dock::rack_target(&self.vm, id) {
+                self.show_inspected_device(did, actions);
+            }
+            return;
+        }
         if matches!(key, Key::Enter | Key::Delete) {
             if let Some(device) = self
                 .vm
@@ -576,6 +598,24 @@ impl V2Workbench {
 #[cfg(test)]
 mod track_focus_tests {
     use super::*;
+
+    #[test]
+    fn changing_focus_in_the_dock_must_not_delete_the_arrangement() {
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+        assert_ne!(wb.vm.selected_clip_id, 0);
+        for id in [
+            device_dock::ID_TAB_DEVICES,
+            device_dock::ID_TAB_CLIP,
+            device_dock::ID_TAB_MIXER,
+        ] {
+            let mut actions = Vec::new();
+            wb.handle_key_event(Some(id), Key::Delete, Modifiers::default(), &mut actions);
+            assert!(
+                actions.is_empty(),
+                "the clip is unrelated to the device navigator: {actions:?}"
+            );
+        }
+    }
 
     #[test]
     fn header_focus_requires_activation_before_a_keyboard_delete() {

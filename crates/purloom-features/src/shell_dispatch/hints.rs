@@ -576,9 +576,18 @@ pub(crate) fn resolve_context_hint(
             "单击 打开 Actions 菜单，用图钉选择快捷栏上显示的操作",
         ));
     }
+    if id == device_dock::ID_DOCK_ADD_PARALLEL_LANE {
+        let draft = device_dock::ParallelDraft::for_chain(vm);
+        let target = vm
+            .selected_device()
+            .or_else(|| vm.devices.last())
+            .map_or("设备链", |d| d.name.as_str());
+        return Some(ContextHint::new(target, "并行层").modifiers(draft.hint()));
+    }
     if id == device_dock::ID_DOCK_LANES_TOGGLE {
         return Some(
-            ContextHint::new("设备栏", "展开并行").modifiers("单击 展开或收起设备栏的第二条通路"),
+            ContextHint::new("设备栏", "展开并行")
+                .modifiers("单击 展开或收起设备栏的第二条通路，不改变音频路由"),
         );
     }
     for dev in &vm.devices {
@@ -829,17 +838,34 @@ pub(crate) fn resolve_context_hint(
 
     // --- Device Dock, Device Cards, Knobs, EQ, Modulator Strips & Clip Dock ---
     if id == device_dock::ID_TAB_DEVICES {
-        return Some(ContextHint::new("Bottom Dock", "设备机架视图").modifiers("Click Switch"));
+        return Some(ContextHint::new("设备栏", "设备机架").modifiers("单击或回车切换"));
     }
     if id == device_dock::ID_TAB_CLIP {
-        return Some(ContextHint::new("Bottom Dock", "片段属性编辑器").modifiers("Click Switch"));
+        return Some(ContextHint::new("设备栏", "片段属性编辑器").modifiers("单击或回车切换"));
     }
     if id == device_dock::ID_TAB_MIXER {
-        return Some(ContextHint::new("Bottom Dock", "嵌入式混音台").modifiers("Click Switch"));
+        return Some(ContextHint::new("设备栏", "混音台").modifiers("单击或回车切换"));
+    }
+    if matches!(
+        id,
+        device_dock::ID_RACK_PREV | device_dock::ID_RACK_NEXT | device_dock::ID_RACK_POSITION
+    ) {
+        let did = device_dock::rack_target(vm, id)?;
+        let dev = vm.devices.iter().find(|d| d.id == did)?;
+        let label = match id {
+            device_dock::ID_RACK_PREV => "上一台设备",
+            device_dock::ID_RACK_NEXT => "下一台设备",
+            _ => "定位到设备",
+        };
+        return Some(
+            ContextHint::new("设备链", label)
+                .value(dev.name.clone())
+                .modifiers("单击定位 · ← → 切换设备"),
+        );
     }
     if id == device_dock::ID_DOCK_SCROLLBAR {
         return Some(
-            ContextHint::new("Bottom Dock", "设备栏")
+            ContextHint::new("设备栏", "设备链")
                 .value(format!("{} 个设备", vm.devices.len()))
                 .modifiers("滚轮、触控板左右滑或拖动滚动条查看其余"),
         );
@@ -921,6 +947,13 @@ pub(crate) fn resolve_context_hint(
 
     let sel_tr_name = vm.selected_track().map_or("Track", |t| t.name.as_str());
     for dev in &vm.devices {
+        if id == device_dock::ID_RACK_JUMP_BASE.child(dev.id) {
+            return Some(
+                ContextHint::new("设备链", dev.name.clone())
+                    .value(if dev.enabled { "启用" } else { "旁通" })
+                    .modifiers("点击定位 · ← → 切换设备"),
+            );
+        }
         if id == device_dock::ID_DEV_CARD_BASE.child(dev.id)
             || id == inspector::ID_DEVICE_ROW_BASE.child(dev.id)
         {
@@ -929,23 +962,23 @@ pub(crate) fn resolve_context_hint(
                     .value(format!(
                         "{} · {}",
                         dev.preset,
-                        if dev.enabled { "Active" } else { "Bypassed" }
+                        if dev.enabled { "启用" } else { "旁通" }
                     ))
-                    .modifiers("Click Select · Shift+Click Peek · RClick Menu"),
+                    .modifiers("点击选中 · Shift+单击查看详情 · 右键菜单"),
             );
         }
         if id == device_dock::ID_DEV_PRESET_BASE.child(dev.id) {
             return Some(
-                ContextHint::new(format!("{sel_tr_name} / {}", dev.name), "预设 (Preset)")
+                ContextHint::new(format!("{sel_tr_name} / {}", dev.name), "预设")
                     .value(dev.preset.clone())
-                    .modifiers("Click Preset Menu"),
+                    .modifiers("单击选择预设"),
             );
         }
         if id == device_dock::ID_DEV_BYPASS_BASE.child(dev.id) {
             return Some(
                 ContextHint::new(format!("{sel_tr_name} / {}", dev.name), "设备旁通")
                     .value(if dev.enabled { "启用" } else { "已旁通" })
-                    .modifiers("Click Toggle Bypass"),
+                    .modifiers("单击切换旁通"),
             );
         }
         if id == device_dock::ID_DEV_ALL_PARAMS_BASE.child(dev.id) {
@@ -956,7 +989,7 @@ pub(crate) fn resolve_context_hint(
                     } else {
                         "精选面板"
                     })
-                    .modifiers("Click Toggle All Params"),
+                    .modifiers("单击切换参数视图"),
             );
         }
         if id == device_dock::ID_DEV_WRAP_CONTAINER_BASE.child(dev.id) {
@@ -967,12 +1000,9 @@ pub(crate) fn resolve_context_hint(
         }
         if id == device_dock::ID_DEV_GRAPH_TOGGLE_BASE.child(dev.id) {
             return Some(
-                ContextHint::new(
-                    format!("{sel_tr_name} / {}", dev.name),
-                    "模块连线图 (D04/D17)",
-                )
-                .value("Surface ↔ Module Graph")
-                .modifiers("Click Open Modular Graph"),
+                ContextHint::new(format!("{sel_tr_name} / {}", dev.name), "模块连线图")
+                    .value("查看内部走线")
+                    .modifiers("单击打开模块图"),
             );
         }
         if id == device_dock::ID_EQ_CURVE_BASE.child(dev.id)

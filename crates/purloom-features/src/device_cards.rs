@@ -1210,17 +1210,14 @@ pub(crate) fn split_pdc_subtitle(subtitle: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn pdc_badge_candidates(pdc_tag: Option<&str>) -> (bool, String, String) {
-    let Some(raw) = pdc_tag else {
-        return (false, "0.0 ms".to_owned(), "0 smp".to_owned());
-    };
+fn pdc_badge_candidates(raw: &str) -> (String, String) {
     let trimmed = raw.strip_prefix("PDC ").unwrap_or(raw).trim();
     if let Some(paren_idx) = trimmed.find(" (") {
         let smp_part = trimmed[..paren_idx].trim();
         let ms_part = trimmed[paren_idx + 2..].trim_end_matches(')').trim();
-        return (true, format!("{smp_part} · {ms_part}"), ms_part.to_owned());
+        return (format!("{smp_part} · {ms_part}"), ms_part.to_owned());
     }
-    (true, trimmed.to_owned(), trimmed.to_owned())
+    (trimmed.to_owned(), trimmed.to_owned())
 }
 
 pub(crate) fn parallel_echo_subtext(dev: &DeviceVm) -> String {
@@ -1599,12 +1596,22 @@ pub(crate) fn paint_device_card_with_overlay(
         });
     }
 
-    // Header: bypass dot + device title + optional PDC badge + preset dropdown (strictly non-overlapping)
-    ctx.cmds.push(Command::Circle {
-        center: card.bypass_dot.center(),
-        radius: 3.2,
-        color: if dev.enabled { pal.run } else { pal.muted },
-    });
+    let power = WidgetState::from_input(super::ID_DEV_BYPASS_BASE.child(dev.id), input);
+    let power_color = if dev.enabled { pal.run } else { pal.muted };
+    if dev.enabled || power.hovered {
+        ctx.cmds.push(Command::Rect {
+            rect: card.bypass_dot.inflate(1.0),
+            radius: 4.0,
+            color: power_color.with_alpha(if power.pressed {
+                0.32
+            } else if power.hovered {
+                0.22
+            } else {
+                0.13
+            }),
+        });
+    }
+    purloom_widgets::draw_icon(Icon::Power, card.bypass_dot, power_color, ctx.cmds);
     let (clean_subtitle, pdc_tag) = split_pdc_subtitle(&dev.subtitle);
     let title_x = card.bypass_dot.right() + 4.0;
     let right_bound = card_header_right_bound(card);
@@ -1615,11 +1622,11 @@ pub(crate) fn paint_device_card_with_overlay(
     };
 
     let mut title_limit_x = header_right;
-    if r.width >= 150.0 {
+    if let Some(tag) = pdc_tag.filter(|_| r.width >= 150.0) {
         let name_w = ctx.text.measure(&dev.name, &type_scale::LABEL_12).0.ceil();
         let avail_badge = header_right - (title_x + name_w + 6.0);
         if avail_badge >= 28.0 {
-            let (has_pdc, full_b, short_b) = pdc_badge_candidates(pdc_tag);
+            let (full_b, short_b) = pdc_badge_candidates(tag);
             let mut chosen_badge: Option<(String, TypeStyle, f32)> = None;
             for cand in [full_b, short_b] {
                 let st = fit_text_style(ctx.text, &cand, avail_badge - 8.0, &PDC_BADGE_STYLES);
@@ -1638,18 +1645,14 @@ pub(crate) fn paint_device_card_with_overlay(
                     radii: [radius::CHIP; 4],
                     fill: pal.sheet_2,
                     border_width: 0.75,
-                    border_color: if has_pdc {
-                        pal.playhead.with_alpha(0.55)
-                    } else {
-                        pal.line.with_alpha(0.55)
-                    },
+                    border_color: pal.playhead.with_alpha(0.55),
                 });
                 ctx.text.draw_label(
                     &badge_txt,
                     &badge_st,
                     br,
                     TextAlign::Center,
-                    if has_pdc { pal.playhead } else { pal.muted },
+                    pal.playhead,
                     ctx.cmds,
                 );
                 title_limit_x = (bx - 4.0).max(title_x);
@@ -1664,26 +1667,37 @@ pub(crate) fn paint_device_card_with_overlay(
             &type_scale::LABEL_12,
             Rect::new(title_x, r.y + 5.0, title_w, 22.0),
             TextAlign::Start,
-            pal.ink,
+            if dev.enabled { pal.ink } else { pal.muted },
             ctx.cmds,
         );
     }
     if card.preset_rect.width > 0.0 {
         let preset_id = ID_DEV_PRESET_BASE.child(dev.id);
         let preset_hovered = input.hovered() == Some(preset_id);
-        let preset_txt = if card.preset_rect.width < 25.0 {
-            "⌄".to_owned()
-        } else {
-            format!("{} ⌄", dev.preset)
-        };
-        ctx.text.draw_label(
-            &preset_txt,
-            &type_scale::SMALL_10_5,
-            card.preset_rect,
-            TextAlign::End,
-            if preset_hovered { pal.ink } else { pal.muted },
-            ctx.cmds,
+        let color = if preset_hovered { pal.ink } else { pal.sub };
+        let icon_r = Rect::new(
+            card.preset_rect.right() - 14.0,
+            card.preset_rect.center().y - 7.0,
+            14.0,
+            14.0,
         );
+        purloom_widgets::draw_icon(Icon::Collapse, icon_r, color, ctx.cmds);
+        if card.preset_rect.width >= 34.0 {
+            let label_r = Rect::new(
+                card.preset_rect.x,
+                card.preset_rect.y,
+                card.preset_rect.width - 16.0,
+                card.preset_rect.height,
+            );
+            ctx.text.draw_label(
+                &dev.preset,
+                &type_scale::SMALL_10_5,
+                label_r,
+                TextAlign::End,
+                color,
+                ctx.cmds,
+            );
+        }
     }
 
     let disp_r = eq_display_rect(r, &dev.kind).unwrap_or_else(|| {

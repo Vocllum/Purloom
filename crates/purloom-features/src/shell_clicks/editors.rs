@@ -286,28 +286,10 @@ impl V2Workbench {
         } else if id == device_dock::ID_DOCK_LANES_TOGGLE {
             self.workspace.update(WorkspaceMsg::ToggleBottomLanesExpand);
         } else if id == device_dock::ID_DOCK_ADD_PARALLEL_LANE {
-            let tid = self.vm.selected_track_id;
-            if let Some(cont_dev) = self.vm.devices.iter().find(|d| d.container.is_some()) {
-                // D42: append an empty pass-through parallel layer at unity gain.
-                actions.push(V2Action::AddContainerParallelLayer {
-                    owner_id: cont_dev.id,
-                    module_kind: String::new(),
-                });
-            } else if let Some(target_dev) = self
-                .vm
-                .selected_device()
-                .or_else(|| self.vm.devices.last())
-                .map(|d| d.id)
+            if let Some(action) =
+                device_dock::ParallelDraft::for_chain(&self.vm).action(self.vm.selected_track_id)
             {
-                actions.push(V2Action::WrapDeviceInContainer {
-                    track_id: tid,
-                    device_id: target_dev,
-                });
-            } else if tid != 0 {
-                actions.push(V2Action::AddDevice {
-                    track_id: tid,
-                    kind: "purloom.fx-layer".to_owned(),
-                });
+                actions.push(action);
             }
         } else if id == device_dock::ID_MIX_TOGGLE_IO {
             self.vm.mixer_show_io = !self.vm.mixer_show_io;
@@ -436,6 +418,14 @@ impl V2Workbench {
         dock_l: &Option<DockLayout>,
         actions: &mut Vec<V2Action>,
     ) {
+        if self.hits.get(device_dock::ID_RACK_POSITION).is_some() {
+            if let Some(did) = device_dock::rack_target(&self.vm, id) {
+                self.show_inspected_device(did, actions);
+                self.input
+                    .set_focus(Some(device_dock::ID_RACK_POSITION), &mut Vec::new());
+                return;
+            }
+        }
         if click_count < 2 && !self.input.mods.shift {
             if let Some(device) = self
                 .vm
