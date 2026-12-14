@@ -149,7 +149,8 @@ fn arranger_snap_ticks(vm: &StudioViewModel) -> f64 {
     }
 }
 
-pub(crate) fn paint_rows_and_clips(
+pub(super) fn paint_rows_and_clips(
+    guides: &[super::time::BarGuide],
     ctx: &mut PaintCtx<'_>,
     layout: &ArrangerLayout,
     vm: &StudioViewModel,
@@ -159,27 +160,7 @@ pub(crate) fn paint_rows_and_clips(
     let pal = ctx.palette;
     ctx.cmds.push(Command::PushClip(layout.body_rect));
 
-    let bar = vm.bar_ticks();
-    let start_bar = (layout.viewport.origin_tick / bar).floor() as i32;
-    for b in start_bar..(start_bar + vm.visible_bars as i32 + 2) {
-        let bx = layout.viewport.tick_to_x(f64::from(b) * bar);
-        if bx < layout.timeline_rect.x || bx > layout.timeline_rect.right() {
-            continue;
-        }
-        let grid_col = if dark_scenic_timeline {
-            Color::rgb(0xCC, 0xF2, 0xF7).with_alpha(if b % 4 == 0 { 0.22 } else { 0.09 })
-        } else if b % 4 == 0 {
-            pal.line
-        } else {
-            pal.line.with_alpha(0.45)
-        };
-        ctx.cmds.push(Command::Line {
-            from: Point::new(bx, layout.timeline_rect.y),
-            to: Point::new(bx, layout.timeline_rect.bottom()),
-            width: 1.0,
-            color: grid_col,
-        });
-    }
+    super::time::paint_grid(ctx, layout.timeline_rect, guides, dark_scenic_timeline);
 
     let body_vp = layout.body_rect;
     for row in &layout.rows {
@@ -1104,11 +1085,8 @@ pub(crate) fn paint_master_and_minimap(
         .max(f64::from(vm.visible_bars.max(8)) * bar)
         .max(vm.loop_end_tick)
         .max(bar);
-    let total_bars = (total_ticks / bar).ceil().max(1.0) as u32;
-    let total_secs = (total_ticks / PPQ) * (60.0 / vm.bpm.max(20.0));
-    let mins = (total_secs / 60.0).floor() as u32;
-    let rem_secs = total_secs - f64::from(mins) * 60.0;
-    let mm_summary = format!("{total_bars} 小节 · {mins:02}:{rem_secs:06.3}");
+    let total_bars = vm.measure_at((total_ticks.ceil() - 1.0).max(0.0)).index + 1;
+    let mm_summary = format!("{total_bars} 小节 · {}", vm.timecode_at(total_ticks));
     ctx.text.draw_label(
         &mm_summary,
         &type_scale::MONO_10_5,
@@ -1374,7 +1352,14 @@ mod tests {
         let mut te = TextEngine::bundled_only();
         let mut cmds = Vec::new();
         let mut ctx = PaintCtx::with_palette(theme, &pal, &craft, &mut te, &mut cmds);
-        paint_rows_and_clips(&mut ctx, &layout, &vm, &input, false);
+        paint_rows_and_clips(
+            &crate::arranger::time::metric_guides(&vm, layout.viewport),
+            &mut ctx,
+            &layout,
+            &vm,
+            &input,
+            false,
+        );
         assert!(!cmds.is_empty());
     }
 }

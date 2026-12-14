@@ -967,6 +967,7 @@ pub struct StudioViewModel {
     pub follow_playhead: bool,
     pub groove_pct: u32,
     pub bpm: f64,
+    pub timeline: super::TimelineMap,
     pub meter_num: u8,
     pub meter_den: u8,
     pub key_signature: String,

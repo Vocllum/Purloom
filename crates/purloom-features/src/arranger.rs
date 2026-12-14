@@ -4,6 +4,8 @@
 mod chrome;
 #[path = "arranger_lanes.rs"]
 mod lanes;
+#[path = "arranger_time.rs"]
+mod time;
 
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
@@ -635,8 +637,9 @@ pub fn paint_arranger(
     }
 
     chrome::paint_toolbar(ctx, layout, vm, input);
-    chrome::paint_ruler_and_sections(ctx, rect, layout, vm, input);
-    lanes::paint_rows_and_clips(ctx, layout, vm, input, dark_scenic);
+    let guides = time::metric_guides(vm, layout.viewport);
+    chrome::paint_ruler_and_sections(&guides, ctx, rect, layout, vm, input);
+    lanes::paint_rows_and_clips(&guides, ctx, layout, vm, input, dark_scenic);
     lanes::paint_master_and_minimap(ctx, layout, vm);
 
     let px = layout.viewport.tick_to_x(vm.playhead_tick);
@@ -744,7 +747,14 @@ mod tests {
         let input = InputState::new();
         let mut cmds = Vec::new();
         let mut ctx = PaintCtx::new(ThemeId::Day, &craft, &mut te, &mut cmds);
-        chrome::paint_ruler_and_sections(&mut ctx, arr_r, &layout, &vm, &input);
+        chrome::paint_ruler_and_sections(
+            &time::metric_guides(&vm, layout.viewport),
+            &mut ctx,
+            arr_r,
+            &layout,
+            &vm,
+            &input,
+        );
 
         let playhead_col = ThemeId::Day.palette().playhead;
         let pill_rect = cmds
@@ -768,5 +778,90 @@ mod tests {
             !pill_rect.intersects(bar_one_lbl),
             "playhead pill {pill_rect:?} collides with bar 1 label {bar_one_lbl:?}"
         );
+    }
+
+    fn timeline_lines(vm: &StudioViewModel, width: f32) -> (ArrangerLayout, Vec<f32>) {
+        let layout = layout_arranger(Rect::new(32.0, 16.0, width + TRACK_HEADER_W, 420.0), vm);
+        let mut text = TextEngine::bundled_only();
+        let craft = ThemeCraft::for_theme(ThemeId::Day);
+        let mut cmds = Vec::new();
+        let mut ctx = PaintCtx::new(ThemeId::Day, &craft, &mut text, &mut cmds);
+        lanes::paint_rows_and_clips(
+            &time::metric_guides(vm, layout.viewport),
+            &mut ctx,
+            &layout,
+            vm,
+            &InputState::new(),
+            false,
+        );
+        let tl = layout.timeline_rect;
+        let lines = cmds
+            .iter()
+            .filter_map(|c| match c {
+                Command::Line { from, to, .. }
+                    if from.x == to.x && from.y == tl.y && to.y == tl.bottom() =>
+                {
+                    Some(from.x)
+                }
+                _ => None,
+            })
+            .collect();
+        (layout, lines)
+    }
+
+    #[test]
+    fn musical_grid_resolves_the_chosen_division_and_stays_legible_when_zoomed_out() {
+        let mut vm = StudioViewModel::default();
+        vm.visible_bars = 8;
+        vm.grid_label = "1/4".to_owned();
+        let (layout, quarters) = timeline_lines(&vm, 1024.0);
+        let start = layout.timeline_rect.x;
+        assert!(quarters.iter().any(|x| (*x - start - 32.0).abs() < 0.55));
+        assert!(!quarters.iter().any(|x| (*x - start - 16.0).abs() < 0.55));
+        vm.grid_label = "1/8".to_owned();
+        let (_, eighths) = timeline_lines(&vm, 1024.0);
+        assert!(eighths.iter().any(|x| (*x - start - 16.0).abs() < 0.55));
+        vm.grid_label = "1 小节".to_owned();
+        let (_, bars) = timeline_lines(&vm, 1024.0);
+        assert!(bars.len() <= 9 && bars.len() >= 8);
+        vm.grid_label = "1/32".to_owned();
+        vm.visible_bars = 48;
+        let (_, mut compressed) = timeline_lines(&vm, 240.0);
+        compressed.sort_by(f32::total_cmp);
+        assert!(compressed.len() <= 49);
+        assert!(compressed.windows(2).all(|w| w[1] - w[0] >= 4.99));
+    }
+
+    #[test]
+    fn musical_grid_changes_meter_and_beat_at_the_same_tick_as_the_counter() {
+        use purloom_core::{Command, History, Meter, MeterMap, Project, Tick};
+        let meter_map = MeterMap::new(&[
+            (Tick::ZERO, Meter::new(3, 4).unwrap()),
+            (Tick(5760), Meter::new(6, 8).unwrap()),
+            (Tick(8640), Meter::new(5, 4).unwrap()),
+        ])
+        .unwrap();
+        let mut project = Project::new();
+        History::new()
+            .do_(&mut project, Command::SetMeterMap { meter_map })
+            .unwrap();
+        let mut vm = StudioViewModel::from_project(&project, None);
+        vm.playhead_tick = 8160.0;
+        assert_eq!(vm.format_playhead_bar_beat(), "3.6.1");
+        vm.playhead_tick = 13440.0;
+        assert_eq!(vm.format_playhead_bar_beat(), "5.1.1");
+        vm.grid_label = "1 小节".to_owned();
+        vm.visible_bars = 8;
+        vm.arranger_origin_tick = 4800.0;
+        let (layout, lines) = timeline_lines(&vm, 1024.0);
+        for tick in [5760.0, 8640.0, 13440.0, 18240.0] {
+            let target = layout.viewport.tick_to_x(tick);
+            assert!(
+                lines.iter().any(|x| (*x - target).abs() < 0.55),
+                "{tick}: {lines:?}"
+            );
+        }
+        let stale = layout.viewport.tick_to_x(11520.0);
+        assert!(lines.iter().all(|x| (*x - stale).abs() > 0.55));
     }
 }

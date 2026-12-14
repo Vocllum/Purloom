@@ -1,0 +1,158 @@
+use std::sync::Arc;
+
+use purloom_core::{Meter, Project, RateMap, Tick};
+use purloom_ui_core::PPQ;
+
+use super::StudioViewModel;
+
+#[derive(Clone, Debug, Default)]
+pub struct TimelineMap {
+    clock: Option<Arc<RateMap>>,
+    signatures: Option<Arc<[Signature]>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Signature {
+    tick: f64,
+    first: u64,
+    meter: Meter,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Measure {
+    pub index: u64,
+    pub start: f64,
+    pub end: f64,
+    pub beat: f64,
+}
+
+impl Measure {
+    pub fn position(self, tick: f64) -> (u64, u32, u32) {
+        let beats = (tick - self.start).max(0.0) / self.beat;
+        (
+            self.index + 1,
+            beats.floor() as u32 + 1,
+            (beats.fract() * 4.0) as u32 + 1,
+        )
+    }
+}
+
+impl TimelineMap {
+    pub(super) fn from_project(project: &Project) -> Self {
+        let clock = if project.tempo_map().changes().nth(1).is_some() {
+            project.tempo_map().at_rate(1000).ok().map(Arc::new)
+        } else {
+            None
+        };
+        let entries = project.meter_map().entries();
+        let signatures = (entries.len() > 1).then(|| {
+            let mut first = 0;
+            let mut segments = Vec::with_capacity(entries.len());
+            for (i, &(tick, meter)) in entries.iter().enumerate() {
+                segments.push(Signature {
+                    tick: tick.0 as f64,
+                    first,
+                    meter,
+                });
+                if let Some(&(next, _)) = entries.get(i + 1) {
+                    let length = (next.0 - tick.0) as u64;
+                    first += length.div_ceil(meter.bar().0 as u64);
+                }
+            }
+            Arc::from(segments)
+        });
+        Self { clock, signatures }
+    }
+}
+
+impl StudioViewModel {
+    pub(crate) fn measure_at(&self, tick: f64) -> Measure {
+        let tick = tick.max(0.0);
+        let (origin, first, beat, bar, until) = match self.timeline.signatures.as_deref() {
+            Some(parts) => {
+                let next = parts.partition_point(|p| p.tick <= tick);
+                let segment = parts[next.saturating_sub(1)];
+                (
+                    segment.tick,
+                    segment.first,
+                    segment.meter.beat().0 as f64,
+                    segment.meter.bar().0 as f64,
+                    parts.get(next).map_or(f64::INFINITY, |s| s.tick),
+                )
+            }
+            None => (0.0, 0, self.beat_ticks(), self.bar_ticks(), f64::INFINITY),
+        };
+        let offset = ((tick - origin) / bar).floor();
+        let start = origin + offset * bar;
+        Measure {
+            index: first.saturating_add(offset as u64),
+            start,
+            end: (start + bar).min(until),
+            beat,
+        }
+    }
+
+    pub(crate) fn elapsed_ms(&self, tick: f64) -> u64 {
+        let tick = tick.max(0.0);
+        self.timeline.clock.as_ref().map_or_else(
+            || (tick / PPQ * 60_000.0 / self.bpm.max(1.0)).floor() as u64,
+            |clock| clock.frame_at(Tick(tick as i64)).max(0) as u64,
+        )
+    }
+
+    pub(crate) fn timecode_at(&self, tick: f64) -> String {
+        let ms = self.elapsed_ms(tick);
+        format!("{:02}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purloom_core::{Command, History, MeterMap, Tempo, TempoMap};
+
+    #[test]
+    fn clock_follows_the_project_tempo_map_independently_of_the_meter() {
+        let mut project = Project::new();
+        let mut history = History::new();
+        let tempo_map = TempoMap::new(
+            Tempo::from_bpm(100).unwrap(),
+            &[
+                (Tick(15_360), Tempo::from_bpm(120).unwrap()),
+                (Tick(30_720), Tempo::from_bpm(60).unwrap()),
+            ],
+        )
+        .unwrap();
+        history
+            .do_(&mut project, Command::SetTempoMap { tempo_map })
+            .unwrap();
+        let meter_map = MeterMap::constant(Meter::new(6, 8).unwrap());
+        history
+            .do_(&mut project, Command::SetMeterMap { meter_map })
+            .unwrap();
+        let vm = StudioViewModel::from_project(&project, None);
+        assert_eq!(vm.timecode_at(-1.0), "00:00.000");
+        assert_eq!(vm.timecode_at(15_360.0), "00:09.600");
+        assert_eq!(vm.timecode_at(30_720.0), "00:17.600");
+        assert_eq!(vm.timecode_at(31_200.0), "00:18.100");
+        assert_eq!(vm.timecode_at(71_424.0), "01:00.000");
+    }
+
+    #[test]
+    fn truncated_measure_counts_once_and_the_new_downbeat_starts_at_the_change() {
+        let mut project = Project::new();
+        let meter_map = MeterMap::new(&[
+            (Tick::ZERO, Meter::COMMON),
+            (Tick(4_320), Meter::new(7, 8).unwrap()),
+        ])
+        .unwrap();
+        History::new()
+            .do_(&mut project, Command::SetMeterMap { meter_map })
+            .unwrap();
+        let vm = StudioViewModel::from_project(&project, None);
+        assert_eq!(vm.measure_at(4_319.0).end, 4_320.0);
+        assert_eq!(vm.measure_at(4_320.0).position(4_320.0), (3, 1, 1));
+        assert_eq!(vm.measure_at(7_679.0).position(7_679.0), (3, 7, 4));
+        assert_eq!(vm.measure_at(7_680.0).position(7_680.0), (4, 1, 1));
+    }
+}

@@ -41,6 +41,7 @@ impl StudioViewModel {
             follow_playhead: false,
             groove_pct: 0,
             bpm: 120.0,
+            timeline: Default::default(),
             meter_num: 4,
             meter_den: 4,
             key_signature: String::new(),
@@ -181,6 +182,7 @@ impl StudioViewModel {
     pub fn from_project(project: &Project, title: Option<&str>) -> Self {
         let mut vm = Self::empty(title);
         vm.bpm = project.tempo_map().tempo_at(Tick(0)).bpm();
+        vm.timeline = super::TimelineMap::from_project(project);
         let meter = project.meter_map().meter_at(Tick(0));
         vm.meter_num = meter.numerator();
         vm.meter_den = meter.denominator();
@@ -575,12 +577,9 @@ impl StudioViewModel {
     }
 
     pub fn format_playhead_bar_beat(&self) -> String {
-        let beats = (self.playhead_tick / self.beat_ticks()).max(0.0);
-        let meter = f64::from(self.meter_num.max(1));
-        let bar = (beats / meter).floor() as u32 + 1;
-        let rem_beats = beats % meter;
-        let beat = rem_beats.floor() as u32 + 1;
-        let sub = ((rem_beats.fract() * 4.0).floor() as u32) + 1;
+        let (bar, beat, sub) = self
+            .measure_at(self.playhead_tick)
+            .position(self.playhead_tick);
         format!("{bar}.{beat}.{sub}")
     }
 }
