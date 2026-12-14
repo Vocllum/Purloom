@@ -41,12 +41,6 @@ pub(crate) fn solve_mixer_pdc(
 
     let mut intrinsic = vec![0u32; n];
     for i in 0..n {
-        let graph_lat = buses[i].graph.as_deref().map_or(0, |g| g.latency_samples());
-        let chain_lat: u32 = buses[i]
-            .chain
-            .iter()
-            .map(|e| e.latency_samples())
-            .fold(0u32, u32::saturating_add);
         let bypassed_chain_lat = if policy == BypassPolicy::LatencyPreservingBypass {
             bypass_latencies
                 .get(i)
@@ -55,8 +49,8 @@ pub(crate) fn solve_mixer_pdc(
             0
         };
         let plugin_lat = plugin_latencies.get(&buses[i].id).copied().unwrap_or(0);
-        intrinsic[i] = graph_lat
-            .max(chain_lat)
+        intrinsic[i] = buses[i]
+            .native_insert_latency_frames
             .saturating_add(bypassed_chain_lat)
             .saturating_add(plugin_lat);
     }
@@ -162,6 +156,13 @@ pub(crate) fn solve_mixer_pdc(
 
     let solved = solve_dag_pdc(n, &intrinsic, &edges, &bus_active_source);
 
+    let input_delay = |i: usize| {
+        solved
+            .total_latency
+            .saturating_sub(solved.downstream[i])
+            .saturating_sub(solved.root_align[i])
+    };
+
     let mut pdc_bytes = 0u64;
     let mut budget_exceeded = solved.exceeded;
     let mut root_delays = vec![0u32; n];
@@ -173,9 +174,14 @@ pub(crate) fn solve_mixer_pdc(
             continue;
         }
         let align = solved.root_align[i];
-        root_delays[i] = 0;
-
         if let Some(e_idx) = main_edge_idx[i] {
+            // DSP: a local clip on a receiving bus must meet already delayed incoming audio.
+            // A source-only bus spends its alignment on outgoing edges, not at this input.
+            if !buses[i].clips.is_empty() || buses[i].launcher.has_audio() {
+                let local = input_delay(i);
+                root_delays[i] = local;
+                pdc_bytes = pdc_bytes.saturating_add(PdcDelay::estimate_bytes(local));
+            }
             let d = solved.edge_delays[e_idx].saturating_add(align);
             edge_delays[i] = d;
             pdc_bytes = pdc_bytes.saturating_add(PdcDelay::estimate_bytes(d));
@@ -214,14 +220,10 @@ pub(crate) fn solve_mixer_pdc(
     } else {
         solved.total_latency
     };
-    // Compensated inputs reach a receiving bus at Q minus its remaining path.
-    // Root tracks get their alignment on outgoing edges, after their own fader.
-    if total_latency > 0 && plugin_latencies.values().any(|&delay| delay > 0) {
-        for edge in &edges {
-            let to = edge.to;
-            if to < n && solved.active[edge.from] && solved.active[to] {
-                buses[to].upstream_latency_frames =
-                    total_latency.saturating_sub(solved.downstream[to]);
+    if total_latency > 0 {
+        for (i, bus) in buses.iter_mut().enumerate() {
+            if solved.active[i] {
+                bus.upstream_latency_frames = input_delay(i);
             }
         }
     }
@@ -308,10 +310,12 @@ pub(crate) fn solve_mixer_pdc(
                 if !solved.active[i] {
                     return 0;
                 }
-                solved.downstream[i]
-                    .saturating_sub(intrinsic[i])
-                    .saturating_add(solved.root_align[i])
-                    .saturating_sub(root_delays[i])
+                let downstream = solved.downstream[i].saturating_sub(intrinsic[i]);
+                if main_edge_idx[i].is_some() {
+                    downstream.saturating_add(solved.root_align[i])
+                } else {
+                    downstream
+                }
             })
             .collect()
     };

@@ -255,11 +255,11 @@ impl BusState {
     fn fader_time<'a>(&mut self, bus: &PlanBus, time: &BusAt<'a>) -> RunAt<'a> {
         let at = &time.run;
         let delay = if at.playing {
-            bus.plugin_slots
-                .iter()
-                .fold(i64::from(bus.upstream_latency_frames), |sum, slot| {
-                    sum.saturating_add(i64::from(slot.latency_samples()))
-                })
+            let input = i64::from(bus.upstream_latency_frames)
+                + i64::from(bus.native_insert_latency_frames);
+            bus.plugin_slots.iter().fold(input, |sum, slot| {
+                sum.saturating_add(i64::from(slot.latency_samples()))
+            })
         } else {
             0
         };

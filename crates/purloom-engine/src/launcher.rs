@@ -917,6 +917,12 @@ impl Launcher {
             .map(|offset| rendered.saturating_add(offset))
     }
 
+    pub(crate) fn has_audio(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| matches!(slot.content, Content::Audio(_)))
+    }
+
     pub(crate) fn current(&self) -> Option<&CompiledSlot> {
         self.active.and_then(|index| self.slots.get(index))
     }

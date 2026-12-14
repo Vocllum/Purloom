@@ -1799,3 +1799,6 @@ fn six_passes_of_delayed_cue_and_click_at_a_128_frame_device_period() {
         times[BLOCKS/2], times[BLOCKS*95/100], times[BLOCKS*99/100], times[BLOCKS-1]);
     assert!(total < deadline * BLOCKS as u32);
 }
+
+#[path = "pdc_routing/mixed_sources.rs"]
+mod mixed_sources;

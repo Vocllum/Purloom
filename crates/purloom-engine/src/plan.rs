@@ -165,6 +165,7 @@ pub struct PlanBus {
     pub(crate) warp_scratch_r: Box<[f32]>,
     pub(crate) plugin_slots: Vec<HostedPluginSlot>,
     pub(crate) upstream_latency_frames: u32,
+    pub(crate) native_insert_latency_frames: u32,
     pub(crate) compressor_device_idx: Option<u16>,
     pub(crate) last_gr_db: Option<f32>,
 }
@@ -204,6 +205,10 @@ mod bus_alloc {
                 (warps.into_boxed_slice(), map, scratch_l, scratch_r)
             }
         };
+        let native_insert_latency_frames = chain
+            .iter()
+            .map(|effect| effect.latency_samples())
+            .fold(0u32, u32::saturating_add);
         Ok(PlanBus {
             id,
             clips,
@@ -223,6 +228,7 @@ mod bus_alloc {
             warp_scratch_r,
             plugin_slots: Vec::new(),
             upstream_latency_frames: 0,
+            native_insert_latency_frames,
             compressor_device_idx: None,
             last_gr_db: None,
         })
@@ -255,6 +261,7 @@ impl PlanBus {
     }
 
     pub fn with_graph(mut self, graph: Box<GraphPlan>, live: LiveHandle) -> Self {
+        self.native_insert_latency_frames = graph.latency_samples();
         self.graph = Some(graph);
         self.live = Some(live);
         self.feed = Vec::with_capacity(EVENT_CAP_GLOBAL);
