@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use purloom_core::{Meter, Project, RateMap, Tick};
+use purloom_core::{Meter, Project, RateMap};
 use purloom_ui_core::PPQ;
 
 use super::StudioViewModel;
@@ -41,7 +41,11 @@ impl Measure {
 impl TimelineMap {
     pub(super) fn from_project(project: &Project) -> Self {
         let clock = if project.tempo_map().changes().nth(1).is_some() {
-            project.tempo_map().at_rate(1000).ok().map(Arc::new)
+            project
+                .tempo_map()
+                .at_rate(project.preferred_sample_rate())
+                .ok()
+                .map(Arc::new)
         } else {
             None
         };
@@ -103,11 +107,18 @@ impl StudioViewModel {
         }
     }
 
+    pub(crate) fn tempo_clock(&self) -> Option<&RateMap> {
+        self.timeline.clock.as_deref()
+    }
+
     pub(crate) fn elapsed_ms(&self, tick: f64) -> u64 {
         let tick = tick.max(0.0);
         self.timeline.clock.as_ref().map_or_else(
             || (tick / PPQ * 60_000.0 / self.bpm.max(1.0)).floor() as u64,
-            |clock| clock.frame_at(Tick(tick as i64)).max(0) as u64,
+            |clock| {
+                ((clock.frame_at_wide(tick as i64).max(0) * 1000 / i128::from(clock.rate()))
+                    .min(i128::from(u64::MAX))) as u64
+            },
         )
     }
 
@@ -144,7 +155,7 @@ fn timecode(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use purloom_core::{Command, History, MeterMap, Tempo, TempoMap};
+    use purloom_core::{Command, History, MeterMap, Tempo, TempoMap, Tick};
 
     #[test]
     fn clock_follows_the_project_tempo_map_independently_of_the_meter() {

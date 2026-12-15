@@ -481,3 +481,192 @@ fn range_and_slice_tools_never_advertise_an_edge_trim() {
         assert_eq!(cursor, CursorIcon::Crosshair);
     }
 }
+
+fn loop_brace(app: &mut SilentE2eApp, id: ClipId) -> (Point, Point) {
+    app.set_viewport(1920, 1080, 1.);
+    app.tick();
+    let r = app.require_hit(arranger::ID_CLIP_BASE.child(id.0));
+    assert!(r.width > 32., "{r:?}");
+    let p = Point::new(r.center().x, r.y + 2.);
+    (p, Point::new(p.x + r.width * 0.25, p.y))
+}
+
+#[test]
+fn a_short_arranger_loop_drags_from_its_actual_length_and_renders_at_the_preview_period() {
+    let dir = TempDir::new("arrangement_loop");
+    let (mut app, id) = tone_editor(&dir, 443.);
+    let mut mix = app.studio().clip_mix_props(id);
+    mix.loop_enabled = true;
+    mix.loop_length_ticks = Some(Tick(120));
+    assert!(app.studio_mut().set_clip_mix_props(id, Some(mix)).changed);
+    let before = app.studio().history().undo_len();
+    let (p, q) = loop_brace(&mut app, id);
+    app.drag_hold_from_to(
+        p,
+        q,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    app.tick();
+    let hint = app
+        .workbench()
+        .workspace
+        .hover_hint
+        .as_deref()
+        .unwrap_or_default();
+    assert!(hint.contains("216 tk"), "{hint:?}");
+    assert_eq!(app.studio().clip_mix_props(id), mix);
+    app.pointer_up(q);
+    app.tick();
+    let next = app.studio().clip_mix_props(id);
+    assert!(next.loop_enabled);
+    assert_eq!(next.loop_length_ticks, Some(Tick(216)));
+    assert_eq!(app.studio().history().undo_len(), before + 1);
+    let pcm = render(&app);
+    let period = 5400 * 2;
+    let block = &pcm[period..2 * period];
+    assert!(block.iter().any(|s| s.abs() > 0.04));
+    assert!(block
+        .iter()
+        .zip(&pcm[2 * period..3 * period])
+        .all(|(a, b)| (a - b).abs() < 1e-6));
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().clip_mix_props(id), mix);
+    app.dispatch(&[V2Action::Redo]);
+    assert_eq!(app.studio().clip_mix_props(id), next);
+}
+
+#[test]
+fn outward_motion_at_full_length_cannot_explicitly_pin_an_automatic_loop() {
+    let dir = TempDir::new("arrangement_loop_limit");
+    let (mut app, id) = tone_editor(&dir, 443.);
+    let mut mix = app.studio().clip_mix_props(id);
+    mix.loop_enabled = true;
+    mix.loop_length_ticks = None;
+    assert!(app.studio_mut().set_clip_mix_props(id, Some(mix)).changed);
+    let before = app.studio().edits();
+    let (p, q) = loop_brace(&mut app, id);
+    app.drag_from_to(p, q, Modifiers::default());
+    app.tick();
+    assert_eq!(app.studio().clip_mix_props(id), mix);
+    assert_eq!(app.studio().edits(), before);
+}
+
+#[test]
+fn escaping_a_loop_on_the_timeline_preserves_automatic_follow_and_the_redo_stack() {
+    let dir = TempDir::new("arrangement_loop_escape");
+    let (mut app, id) = tone_editor(&dir, 443.);
+    let initial = app.studio().clip_mix_props(id);
+    let mut mix = initial;
+    mix.gain_db = -4.;
+    assert!(app.studio_mut().set_clip_mix_props(id, Some(mix)).changed);
+    app.dispatch(&[V2Action::Undo]);
+    let before = app.studio().edits();
+    let (p, q) = loop_brace(&mut app, id);
+    let q = Point::new(p.x - (q.x - p.x), p.y);
+    app.drag_hold_from_to(p, q, Modifiers::default());
+    app.tick();
+    app.press_key(Key::Escape, Modifiers::default());
+    app.pointer_up(q);
+    app.tick();
+    assert_eq!(app.studio().clip_mix_props(id), initial);
+    assert_eq!(app.studio().edits(), before);
+    app.dispatch(&[V2Action::Redo]);
+    assert_eq!(app.studio().clip_mix_props(id), mix);
+}
+
+#[test]
+fn midi_header_and_corners_move_notes_instead_of_editing_inaudible_audio_properties() {
+    use purloom_features::ClipKindVm;
+    use purloom_ui_core::CursorIcon;
+    let mut app = SilentE2eApp::new();
+    app.set_viewport(1920, 1080, 1.);
+    let original = app
+        .vm()
+        .clips
+        .iter()
+        .find(|c| c.kind == ClipKindVm::Midi)
+        .unwrap()
+        .clone();
+    let id = ClipId(original.id);
+    app.dispatch(&[
+        V2Action::SelectTrack(original.track_id),
+        V2Action::SelectClip(id.0),
+    ]);
+    {
+        let vm = &mut app.workbench_mut().vm;
+        vm.visible_bars = 4;
+        vm.arranger_origin_tick = original.start_tick;
+        vm.follow_playhead = false;
+    }
+    app.tick();
+    let r = app.require_hit(arranger::ID_CLIP_BASE.child(id.0));
+    assert!(r.width > 42., "{r:?}");
+    let initial = app.studio().clip_mix_props(id);
+    for p in [
+        Point::new(r.center().x, r.y + 2.),
+        Point::new(r.x + 10., r.y + 18.),
+        Point::new(r.right() - 10., r.y + 18.),
+    ] {
+        let hover = app.hover_point(p);
+        let hint = app
+            .workbench()
+            .workspace
+            .hover_hint
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            hint.contains("MIDI") && !hint.contains("淡入") && !hint.contains("循环"),
+            "{p:?} {hint:?}"
+        );
+        assert_eq!(hover.frame.cursor, CursorIcon::Grab);
+    }
+    let p = Point::new(r.center().x, r.y + 2.);
+    app.drag_from_to(p, Point::new(p.x + 42., p.y), Modifiers::default());
+    app.tick();
+    let now = app.vm().clips.iter().find(|c| c.id == id.0).unwrap();
+    assert!(now.start_tick > original.start_tick);
+    assert_eq!(app.studio().clip_mix_props(id), initial);
+}
+
+#[test]
+fn loop_uses_a_fixed_frame_period_across_tempo_changes_after_release() {
+    use purloom_core::{Command, Tempo, TempoMap};
+    let dir = TempDir::new("loop_tempo");
+    let (mut app, id) = tone_editor(&dir, 443.);
+    let tempo_map = TempoMap::new(
+        Tempo::from_bpm(120).unwrap(),
+        &[(Tick(960), Tempo::from_bpm(60).unwrap())],
+    )
+    .unwrap();
+    assert!(
+        app.studio_mut()
+            .commit(Command::SetTempoMap { tempo_map })
+            .changed
+    );
+    app.tick();
+    app.workbench_mut().vm.visible_bars = 4;
+    let (p, q) = loop_brace(&mut app, id);
+    let q = Point::new(p.x - (q.x - p.x) * 2.4, p.y);
+    let before = app.studio().history().undo_len();
+    app.drag_from_to(p, q, Modifiers::default());
+    app.tick();
+    let mix = app.studio().clip_mix_props(id);
+    assert!(mix.loop_enabled);
+    assert_eq!(mix.loop_length_ticks, Some(Tick(960)));
+    assert_eq!(app.studio().history().undo_len(), before + 1);
+    let pcm = render(&app);
+    let period = 24_000 * 2;
+    for k in 1..=3 {
+        let block = &pcm[k * period + 512..(k + 1) * period - 512];
+        assert!(block.iter().any(|s| s.abs() > 0.04));
+        assert!(block
+            .iter()
+            .zip(&pcm[512..period - 512])
+            .all(|(a, b)| (a - b).abs() < 1e-6));
+    }
+    app.dispatch(&[V2Action::Undo]);
+    assert!(!app.studio().clip_mix_props(id).loop_enabled);
+}

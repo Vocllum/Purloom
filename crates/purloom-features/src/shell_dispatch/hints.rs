@@ -96,6 +96,7 @@ fn detect_hover_clip_zone(clip: &ClipVm, cr: Rect, pos: Option<Point>) -> SmartC
         180.0 / (PPQ * 4.0)
     };
     arranger::hit_smart_clip_zone(
+        clip.kind,
         cr,
         pos,
         (clip.fade_in_ticks * ppt) as f32,
@@ -144,11 +145,11 @@ fn clip_hint(vm: &StudioViewModel, clip: &ClipVm, zone: SmartClipZone) -> Contex
             .modifiers("Drag Fade Curve · Shift Fine · Esc Cancel"),
         SmartClipZone::LoopBrace => ContextHint::new(path, "循环标尺 (Loop Brace)")
             .value(format!(
-                "{:.2} 小节 ({})",
-                clip.loop_bars,
+                "长 {} · {}",
+                clip.loop_label(vm, clip.loop_ticks()),
                 if clip.loop_enabled { "开" } else { "关" }
             ))
-            .modifiers("Drag Loop Length · Shift Fine · Esc Cancel"),
+            .modifiers("拖动调整并开启循环 · Shift 精调 · Esc 取消"),
         SmartClipZone::TimeSelect => ContextHint::new(path, "片段时间选区 (Time Select)")
             .value(format!("{start_bar:.2}–{end_bar:.2} 小节"))
             .modifiers("Drag Select Loop · Upper Half Move · DblClick Edit"),
@@ -159,7 +160,7 @@ fn clip_hint(vm: &StudioViewModel, clip: &ClipVm, zone: SmartClipZone) -> Contex
             };
             ContextHint::new(tr_name, clip.title.clone())
                         .value(format!("{kind} · {start_bar:.2} 小节 ({len_bars:.2} 小节)"))
-                        .modifiers("Drag Move · Alt+Drag Dup · Edge Trim · Corner Fade · Shift+Click Peek · DblClick Edit")
+                        .modifiers(if clip.kind == ClipKindVm::Midi {"拖动移动 · Alt 拖动复制 · 边缘裁剪 · 双击编辑音符"} else {"Drag Move · Alt+Drag Dup · Edge Trim · Corner Fade · Shift+Click Peek · DblClick Edit"})
         }
     }
 }

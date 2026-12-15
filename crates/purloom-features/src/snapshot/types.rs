@@ -1714,6 +1714,7 @@ pub enum V2Action {
     SetClipLoopLength {
         clip_id: u64,
         length_ticks: Option<i64>,
+        activate: bool,
     },
     SetClipWarpMode {
         clip_id: u64,

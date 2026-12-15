@@ -437,16 +437,18 @@ pub fn draw_clip_in_title_slot(
     }
 
     // 5. Fade-in / fade-out envelopes & interactive corner handles
-    draw_fades(
-        rect,
-        header_rect.bottom(),
-        spec.fade_in_px,
-        spec.fade_out_px,
-        spec.selected || spec.hovered,
-        spec.color,
-        pal.raised,
-        ctx.cmds,
-    );
+    if matches!(spec.content, ClipContent::AudioWaveform(_)) {
+        draw_fades(
+            rect,
+            header_rect.bottom(),
+            spec.fade_in_px,
+            spec.fade_out_px,
+            spec.selected || spec.hovered,
+            spec.color,
+            pal.raised,
+            ctx.cmds,
+        );
+    }
 
     ctx.cmds.push(Command::PopClip);
 

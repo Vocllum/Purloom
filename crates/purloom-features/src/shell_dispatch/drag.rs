@@ -6,7 +6,7 @@ use purloom_widgets::{fader_norm_to_db, knob_drag_delta, scrub_delta};
 
 use crate::arranger::{hit_smart_clip_zone, ArrangerLayout, ClipDragPreview, SmartClipZone};
 use crate::comping::{self, CompLayout};
-use crate::device_dock::DockLayout;
+use crate::device_dock::{DockLayout, LengthDraft};
 use crate::piano_roll::{self, PianoRollLayout};
 use crate::shell::clicks::upsert_auto_point;
 use crate::shell::{V2Workbench, ANIM_ARR_OVERSCROLL};
@@ -28,8 +28,7 @@ pub(crate) struct ClipDragSession {
     orig_length_ticks: f64,
     orig_fade_in_ticks: f64,
     orig_fade_out_ticks: f64,
-    orig_loop_enabled: bool,
-    orig_loop_bars: f32,
+    loop_draft: Option<LengthDraft>,
     orig_loop_start_tick: f64,
     orig_loop_end_tick: f64,
     orig_vm_loop_enabled: bool,
@@ -46,6 +45,10 @@ impl ClipDragSession {
     pub(super) fn preview(&self, vm: &StudioViewModel, current: f64) -> Option<ClipDragPreview> {
         let clip = vm.clips.iter().find(|clip| clip.id == self.clip_id)?;
         let trim = self.audio_edge.map(|e| e.tick());
+        let loop_ticks = self
+            .loop_draft
+            .filter(|d| d.current(clip))
+            .map(|d| d.preview);
         let guides = match self.zone {
             SmartClipZone::Move if !self.is_slice => {
                 [Some(current), Some(current + self.orig_length_ticks)]
@@ -55,6 +58,9 @@ impl ClipDragSession {
                 Some(trim.unwrap_or(clip.start_tick + clip.length_ticks)),
                 None,
             ],
+            SmartClipZone::LoopBrace => {
+                [loop_ticks.map(|ticks| clip.start_tick + ticks as f64), None]
+            }
             _ => [None, None],
         };
         Some(ClipDragPreview {
@@ -62,6 +68,7 @@ impl ClipDragSession {
             zone: self.zone,
             guides,
             slice: self.is_slice.then_some(self.cur_slice_tick),
+            loop_ticks,
         })
     }
 }
@@ -112,9 +119,6 @@ fn init_clip_drag_session(
     let orig_len = clip_opt.map_or(vm.bar_ticks(), |c| c.length_ticks);
     let orig_fi = clip_opt.map_or(0.0, |c| c.fade_in_ticks);
     let orig_fo = clip_opt.map_or(0.0, |c| c.fade_out_ticks);
-    let orig_loop_en = clip_opt.is_some_and(|c| c.loop_enabled);
-    let orig_loop_bars = clip_opt.map_or(4.0, |c| c.loop_bars);
-
     let ppt = px_per_tick.unwrap_or_else(|| {
         if orig_len > 1.0 && clip_rect.width > 6.0 {
             f64::from(clip_rect.width) / orig_len
@@ -127,8 +131,8 @@ fn init_clip_drag_session(
     let is_slice = vm.edit_tool == EditTool::Slice;
     let zone = if is_slice || duplicate {
         SmartClipZone::Move
-    } else if let Some(pos) = press_pos {
-        hit_smart_clip_zone(clip_rect, pos, fi_px, fo_px)
+    } else if let (Some(pos), Some(clip)) = (press_pos, clip_opt) {
+        hit_smart_clip_zone(clip.kind, clip_rect, pos, fi_px, fo_px)
     } else {
         SmartClipZone::Move
     };
@@ -140,11 +144,13 @@ fn init_clip_drag_session(
             start_tick
         }
     });
-    let bar = vm.bar_ticks().max(1.0);
+    let loop_draft = clip_opt
+        .filter(|_| zone == SmartClipZone::LoopBrace)
+        .map(|c| LengthDraft::new(c, vm));
     let raw_tick = match zone {
         SmartClipZone::TrimLeft => start_tick,
         SmartClipZone::TrimRight => start_tick + orig_len,
-        SmartClipZone::LoopBrace => f64::from(orig_loop_bars.max(0.25)) * bar,
+        SmartClipZone::LoopBrace => loop_draft.map_or(orig_len, |d| d.preview as f64),
         SmartClipZone::TimeSelect => press_tick,
         SmartClipZone::Move | SmartClipZone::FadeIn | SmartClipZone::FadeOut => {
             if is_slice {
@@ -173,8 +179,7 @@ fn init_clip_drag_session(
         orig_length_ticks: orig_len,
         orig_fade_in_ticks: orig_fi,
         orig_fade_out_ticks: orig_fo,
-        orig_loop_enabled: orig_loop_en,
-        orig_loop_bars,
+        loop_draft,
         orig_loop_start_tick: vm.loop_start_tick,
         orig_loop_end_tick: vm.loop_end_tick,
         orig_vm_loop_enabled: vm.loop_enabled,
@@ -231,17 +236,6 @@ fn emit_clip_zone_action(
             transpose: None,
             phase,
         }),
-        SmartClipZone::LoopBrace => actions.push(V2Action::SetClipProperties {
-            clip_id,
-            start_tick: None,
-            length_ticks: None,
-            source_offset_ticks: None,
-            loop_enabled: Some(c.loop_enabled),
-            loop_bars: Some(c.loop_bars),
-            gain_db: None,
-            transpose: None,
-            phase,
-        }),
         SmartClipZone::FadeIn | SmartClipZone::FadeOut => {
             actions.push(V2Action::SetCompClipFades {
                 clip_id,
@@ -251,7 +245,7 @@ fn emit_clip_zone_action(
                 phase,
             });
         }
-        SmartClipZone::TimeSelect => {}
+        SmartClipZone::TimeSelect | SmartClipZone::LoopBrace => {}
     }
 }
 
@@ -910,7 +904,12 @@ impl V2Workbench {
                     clip_id, duplicate, ..
                 } = &drag
                 {
-                    if s.is_slice || *duplicate || s.group_move || s.audio_edge.is_some() {
+                    if s.is_slice
+                        || *duplicate
+                        || s.group_move
+                        || s.audio_edge.is_some()
+                        || s.loop_draft.is_some()
+                    {
                         return;
                     }
                     if s.zone == SmartClipZone::TimeSelect {
@@ -925,8 +924,6 @@ impl V2Workbench {
                         c.length_ticks = s.orig_length_ticks;
                         c.fade_in_ticks = s.orig_fade_in_ticks;
                         c.fade_out_ticks = s.orig_fade_out_ticks;
-                        c.loop_enabled = s.orig_loop_enabled;
-                        c.loop_bars = s.orig_loop_bars;
                     }
                     emit_clip_zone_action(
                         &self.vm,
@@ -1012,6 +1009,10 @@ impl V2Workbench {
                     } else if let Some(edge) = s.audio_edge {
                         if let Some(action) = edge.action(&self.vm) {
                             actions.push(action);
+                        }
+                    } else if let Some(draft) = s.loop_draft {
+                        if let Some(clip) = self.vm.clips.iter().find(|clip| clip.id == clip_id) {
+                            draft.commit(clip, true, actions);
                         }
                     } else if s.zone == SmartClipZone::TimeSelect {
                         if s.cur_sel_hi > s.cur_sel_lo + 1.0 {
@@ -1497,32 +1498,25 @@ impl V2Workbench {
                                 );
                             }
                             SmartClipZone::LoopBrace => {
-                                let min_loop = PPQ * 0.25;
-                                session.raw_tick = (session.raw_tick + dt_ticks).max(min_loop);
-                                let loop_ticks = if self.vm.arr_snap_enabled && !fine {
-                                    let grid = snap_ticks_from_label(&self.vm.snap_label, &self.vm);
-                                    al.viewport
-                                        .snap_tick(session.raw_tick, grid, None)
-                                        .max(grid.max(min_loop))
-                                } else {
-                                    session.raw_tick
-                                };
-                                let new_loop_bars = (loop_ticks / bar_ticks) as f32;
-                                if let Some(c) = self.vm.clips.iter_mut().find(|c| c.id == clip_id)
-                                {
-                                    c.loop_enabled = true;
-                                    c.loop_bars = new_loop_bars;
+                                session.raw_tick += dt_ticks;
+                                let grid = (self.vm.arr_snap_enabled && !fine)
+                                    .then(|| snap_ticks_from_label(&self.vm.snap_label, &self.vm));
+                                if let (Some(draft), Some(clip)) = (
+                                    &mut session.loop_draft,
+                                    self.vm.clips.iter().find(|c| c.id == clip_id),
+                                ) {
+                                    if draft.current(clip) {
+                                        draft.drag_to(session.raw_tick, grid);
+                                        self.workspace.hover_hint = Some(format!(
+                                            "片段 › 循环长度  {} · {} · Shift 精调 · Esc 取消",
+                                            clip.loop_label(&self.vm, draft.preview),
+                                            self.vm.timecode_between(
+                                                clip.start_tick,
+                                                clip.start_tick + draft.preview as f64
+                                            )
+                                        ));
+                                    }
                                 }
-                                self.workspace.hover_hint = Some(format!(
-                                    "循环长度  {new_loop_bars:.2} 小节 · Shift 精调 / Esc 取消"
-                                ));
-                                emit_clip_zone_action(
-                                    &self.vm,
-                                    clip_id,
-                                    SmartClipZone::LoopBrace,
-                                    ControlPhase::Update,
-                                    actions,
-                                );
                             }
                             SmartClipZone::TimeSelect => {
                                 let (c_start, c_end) = self
@@ -2441,9 +2435,8 @@ mod tests {
             } if *clip_id == cid
         )));
 
-        // 3. Upper loop-brace drag adjusts loop_bars.
+        wb.vm.clips[0].loop_length_ticks = Some(15360);
         let loop_pt = Point::new(cr2.center().x, cr2.y + 2.5);
-        let orig_loop_bars = wb.vm.clips[0].loop_bars;
         let out_loop = wb.frame(
             1440,
             900,
@@ -2455,17 +2448,14 @@ mod tests {
                 Modifiers::default(),
             ),
         );
-        assert!(wb.vm.clips[0].loop_bars > orig_loop_bars);
-        assert!(out_loop.actions.iter().any(|a| matches!(
-            a,
-            V2Action::SetClipProperties {
-                clip_id,
-                loop_enabled: Some(true),
-                loop_bars: Some(_),
-                phase: ControlPhase::End,
-                ..
-            } if *clip_id == cid
-        )));
+        assert_eq!(wb.vm.clips[0].loop_length_ticks, Some(15360));
+        assert_eq!(out_loop.actions.iter().filter(|a| matches!(a,
+            V2Action::SetClipLoopLength{clip_id,length_ticks:Some(t),activate:true} if *clip_id==cid && *t > 15360 && *t <= orig_len as i64
+        )).count(),1);
+        assert!(!out_loop
+            .actions
+            .iter()
+            .any(|a| matches!(a, V2Action::SetClipProperties { .. })));
 
         // 4. Bottom-half TimeSelect updates loop range without moving clip.
         let start_before_sel = wb.vm.clips[0].start_tick;

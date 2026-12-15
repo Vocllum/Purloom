@@ -570,6 +570,7 @@ fn one_subdivision_repeats_in_rendered_audio_and_undo_restores_the_original_pcm(
     app.dispatch(&[V2Action::SetClipLoopLength {
         clip_id: id.0,
         length_ticks: Some(480),
+        activate: false,
     }]);
     let longer = render(&app);
     assert!(diff(&longer) > 0.05);
