@@ -1089,9 +1089,9 @@ impl V2Workbench {
         let top_pin_cnt = topbar::topbar_pinned_actions(&self.workspace).len();
         let mut top_l = topbar::layout_topbar_with_pins(regions.topbar, top_pin_cnt);
         let mut foot_l = footer::layout_footer(regions.footer, self.vm.view_mode == ViewMode::Comp);
-        let mut insp_l = regions
-            .left
-            .map(|r| inspector::layout_inspector_for(r, &self.vm, &self.workspace));
+        let mut insp_l = regions.left.map(|r| {
+            inspector::layout_inspector_selection(r, &self.vm, &self.workspace, self.arranger_range)
+        });
         let mut side_l = regions
             .right
             .map(|r| sidebar::layout_sidebar_with_scroll(r, &self.vm, &mut self.project_scroll));
@@ -1599,9 +1599,14 @@ impl V2Workbench {
             let top_pin_cnt = topbar::topbar_pinned_actions(&self.workspace).len();
             top_l = topbar::layout_topbar_with_pins(regions.topbar, top_pin_cnt);
             foot_l = footer::layout_footer(regions.footer, self.vm.view_mode == ViewMode::Comp);
-            insp_l = regions
-                .left
-                .map(|r| inspector::layout_inspector_for(r, &self.vm, &self.workspace));
+            insp_l = regions.left.map(|r| {
+                inspector::layout_inspector_selection(
+                    r,
+                    &self.vm,
+                    &self.workspace,
+                    self.arranger_range,
+                )
+            });
             side_l = regions.right.map(|r| {
                 sidebar::layout_sidebar_with_scroll(r, &self.vm, &mut self.project_scroll)
             });
@@ -1846,33 +1851,21 @@ impl V2Workbench {
                         edit.paint(&mut ctx, rect);
                     }
                 }
-                if let Some((_tid, t0, t1)) = self
-                    .arranger_range
-                    .filter(|(_, a, b)| (*b - *a).abs() > 1.0)
+                if let Some(range_r) =
+                    arranger::time::SelectedTime::in_arrangement(&self.vm, self.arranger_range)
+                        .and_then(|span| span.highlight(l))
                 {
-                    let x0 = l
-                        .viewport
-                        .tick_to_x(t0.min(t1))
-                        .clamp(l.timeline_rect.x, l.timeline_rect.right());
-                    let x1 = l
-                        .viewport
-                        .tick_to_x(t0.max(t1))
-                        .clamp(l.timeline_rect.x, l.timeline_rect.right());
-                    if x1 > x0 + 1.0 {
-                        let range_r =
-                            Rect::new(x0, l.timeline_rect.y, x1 - x0, l.timeline_rect.height);
-                        ctx.cmds.push(Command::Rect {
-                            rect: range_r,
-                            radius: 0.0,
-                            color: effective_pal.select.with_alpha(0.16),
-                        });
-                        ctx.cmds.push(Command::Outline {
-                            rect: range_r,
-                            radius: 0.0,
-                            width: 1.0,
-                            color: effective_pal.select.with_alpha(0.65),
-                        });
-                    }
+                    ctx.cmds.push(Command::Rect {
+                        rect: range_r,
+                        radius: 0.0,
+                        color: effective_pal.select.with_alpha(0.16),
+                    });
+                    ctx.cmds.push(Command::Outline {
+                        rect: range_r,
+                        radius: 0.0,
+                        width: 1.0,
+                        color: effective_pal.select.with_alpha(0.88),
+                    });
                 }
             } else if let Some(l) = &pr_l {
                 piano_roll::paint_piano_roll_with_overlay(
@@ -2280,18 +2273,8 @@ impl V2Workbench {
 
     /// None means no time selection; Some([]) is a real interval with no clips to edit.
     pub fn arranger_range_clip_ids(&self) -> Option<Vec<u64>> {
-        let (track, a, b) = self.arranger_range?;
-        if self.vm.view_mode != ViewMode::Arrange || (a - b).abs() <= 1.0 {
-            return None;
-        }
-        Some(
-            self.vm
-                .clips
-                .iter()
-                .filter(|c| c.overlaps(track, a, b))
-                .map(|c| c.id)
-                .collect(),
-        )
+        let span = arranger::time::SelectedTime::in_arrangement(&self.vm, self.arranger_range)?;
+        Some(span.clips(&self.vm).map(|c| c.id).collect())
     }
 
     pub fn open_selection_bar_more(&mut self) {

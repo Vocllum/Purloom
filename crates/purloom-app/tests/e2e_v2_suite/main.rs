@@ -20,4 +20,5 @@ mod tier1;
 mod tier2;
 mod tier3;
 mod tier4;
+mod time_selection;
 mod wp1d_responsive_and_containers;
