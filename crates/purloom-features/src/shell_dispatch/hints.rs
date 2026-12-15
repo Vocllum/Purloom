@@ -20,7 +20,7 @@ use crate::shell::{
     ID_TOAST_DISMISS,
 };
 use crate::sidebar;
-use crate::snapshot::{ClipKindVm, ClipVm, EditTool, ExprLaneKind, StudioViewModel, TrackKindVm};
+use crate::snapshot::{ClipKindVm, ClipVm, EditTool, StudioViewModel, TrackKindVm};
 use crate::topbar;
 
 /// Structured contextual hint metadata rendered in `footer.rs`.
@@ -110,18 +110,6 @@ fn format_pan_label(pan: f32) -> String {
         format!("L{:.0}", pan.abs() * 50.0)
     } else {
         format!("R{:.0}", pan * 50.0)
-    }
-}
-
-fn format_note_expr_value(lane: ExprLaneKind, note: &crate::snapshot::MidiNoteVm) -> String {
-    match lane {
-        ExprLaneKind::Velocity => note.velocity.to_string(),
-        ExprLaneKind::Chance => format!("{:.0}%", note.chance * 100.0),
-        ExprLaneKind::Gain => format!("{:+.1} dB", note.gain_db),
-        ExprLaneKind::Pan => format_pan_label(note.pan),
-        ExprLaneKind::Timbre => format!("{:.0}%", note.timbre * 100.0),
-        ExprLaneKind::Pressure => format!("{:.0}%", note.pressure * 100.0),
-        ExprLaneKind::Pitch => format!("{:+.1} st", note.pitch_bend_cents / 100.0),
     }
 }
 
@@ -1291,7 +1279,7 @@ pub(crate) fn resolve_context_hint(
         let pitch_name =
             || piano_roll::pitch_label(note.pitch).unwrap_or_else(|| format!("#{}", note.pitch));
         if id == piano_roll::ID_PR_NOTE_BASE.child(note.id) {
-            let expr_val = format_note_expr_value(vm.expr_lane, note);
+            let expr_val = piano_roll::note_expr_reading(vm.expr_lane, note);
             let modifiers = if vm.edit_tool == EditTool::Slice {
                 "单击擦除音符"
             } else {
@@ -1306,7 +1294,10 @@ pub(crate) fn resolve_context_hint(
         if id == piano_roll::ID_PR_EXPR_STEM_BASE.child(note.id) {
             return Some(
                 ContextHint::new(pitch_name(), lane)
-                    .value(format_note_expr_value(vm.expr_lane, note))
+                    .value(note.mpe_curve.first().map_or_else(
+                        || piano_roll::note_expr_reading(vm.expr_lane, note),
+                        |&(_, norm)| piano_roll::breakpoint_reading(vm.expr_lane, norm),
+                    ))
                     .modifiers("拖拽调整数值 · Esc 取消"),
             );
         }
@@ -1317,7 +1308,7 @@ pub(crate) fn resolve_context_hint(
             {
                 return Some(
                     ContextHint::new(pitch_name(), format!("{lane} · 控制点 {}", pt_idx + 1))
-                        .value(format!("{:.0}%", val * 100.0))
+                        .value(piano_roll::breakpoint_reading(vm.expr_lane, val))
                         .modifiers("拖拽编辑控制点 · Esc 取消"),
                 );
             }

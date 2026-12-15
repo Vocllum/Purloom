@@ -12,8 +12,7 @@ use crate::piano_roll::{self, PianoRollLayout};
 use crate::shell::dispatch::format_param_readout;
 use crate::shell::{ActivePopover, V2Workbench};
 use crate::snapshot::{
-    ClipKindVm, CompToolMode, CompZoomTab, ControlPhase, DeviceKindVm, EditTool, ExprLaneKind,
-    V2Action, ViewMode,
+    ClipKindVm, CompToolMode, CompZoomTab, ControlPhase, DeviceKindVm, EditTool, V2Action, ViewMode,
 };
 
 use super::{cycle_str, SNAP_DIVISIONS};
@@ -55,20 +54,14 @@ impl V2Workbench {
             self.vm.pr_follow = self.vm.follow_playhead;
             return true;
         }
-        for (idx, kind) in [
-            ExprLaneKind::Velocity,
-            ExprLaneKind::Chance,
-            ExprLaneKind::Gain,
-            ExprLaneKind::Pan,
-            ExprLaneKind::Timbre,
-            ExprLaneKind::Pressure,
-            ExprLaneKind::Pitch,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (idx, kind) in piano_roll::EXPR_LANES.iter().copied().enumerate() {
             if id == piano_roll::ID_PR_EXPR_BASE.child(idx as u64) {
-                self.vm.expr_lane = kind;
+                if self.vm.expr_lane != kind {
+                    self.vm.expr_lane = kind;
+                    for note in &mut self.vm.midi_notes {
+                        note.project_curve(kind);
+                    }
+                }
                 return true;
             }
         }

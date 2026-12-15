@@ -8,7 +8,7 @@ use purloom_widgets::MiniMidiNote;
 use super::project::{
     format_key_signature, format_track_input_label, format_track_output_label, gain_to_db,
     project_clip_warps, project_comp_takes_for_track, project_device_graphs_for_track,
-    project_devices_for_track, project_launcher_panel, project_notes_for_clip,
+    project_devices_for_track, project_launcher_panel, project_notes_for_lane,
     project_sends_for_track, short_kind_name,
 };
 use super::types::{
@@ -163,7 +163,7 @@ impl StudioViewModel {
         if self.view_mode == ViewMode::Comp {
             self.select_comp_clip();
         }
-        self.midi_notes = project_notes_for_clip(project, self.selected_clip_id);
+        self.midi_notes = project_notes_for_lane(project, self.selected_clip_id, self.expr_lane);
         self.selected_track_ids
             .retain(|id| self.tracks.iter().any(|t| t.id == *id));
         if self.selected_track_ids.is_empty() && self.selected_track_id != 0 {

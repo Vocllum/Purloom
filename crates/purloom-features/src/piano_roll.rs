@@ -6,8 +6,7 @@ mod lanes;
 use std::sync::Arc;
 
 use purloom_gfx::{
-    Color, Command, HighFreqOverlay, LineCapStyle, LineJoinStyle, PathData, Point, Rect,
-    StrokeStyle,
+    Color, Command, HighFreqOverlay, LineCapStyle, LineJoinStyle, Point, Rect, StrokeStyle,
 };
 use purloom_ui_core::{
     radius, type_scale, CanvasViewport, CursorIcon, Elevation, HitRegion, HitStack, InputState,
@@ -19,7 +18,9 @@ use purloom_widgets::{
     WidgetState,
 };
 
-pub(crate) use lanes::{auto_point_at, lane_label};
+pub(crate) use lanes::{
+    auto_point_at, breakpoint_reading, expression_drag_fraction, lane_label, note_expr_reading,
+};
 pub use lanes::{
     expr_lane_is_bipolar, expr_norm_to_value, expr_norm_to_y, expr_note_norm, expr_point_child_id,
     expr_y_to_norm, EXPR_GAIN_MAX_DB, EXPR_LANES, EXPR_PITCH_MAX_CENTS,
@@ -1759,25 +1760,9 @@ fn paint_notes(
         if let Some((cx0, cx1, cy_top, cy_bot, _split_band)) = curve_region {
             let cw = (cx1 - cx0).max(2.0);
             let ch = (cy_bot - cy_top).max(2.0);
-            let mut stroke_p = PathData::new();
-            let mut fill_p = PathData::new();
-            let mut last_x = cx0;
-            for (i, &(tn, off)) in note.mpe_curve.iter().enumerate() {
-                let px = cx0 + tn.clamp(0.0, 1.0) * cw;
-                let py = cy_bot - off.clamp(0.0, 1.0) * ch;
-                let pt = Point::new(px, py);
-                last_x = px;
-                if i == 0 {
-                    stroke_p.move_to(pt);
-                    fill_p.move_to(Point::new(px, cy_bot));
-                    fill_p.line_to(pt);
-                } else {
-                    stroke_p.line_to(pt);
-                    fill_p.line_to(pt);
-                }
-            }
-            fill_p.line_to(Point::new(last_x, cy_bot));
-            fill_p.close();
+            let (fill_p, stroke_p) = lanes::curve_paths(note, vm.expr_lane, cy_bot, |tn, off| {
+                Point::new(cx0 + tn.clamp(0., 1.) * cw, cy_bot - off.clamp(0., 1.) * ch)
+            });
             let curve_col = pal.select.mix(pal.on_primary, 0.35).with_alpha(0.95);
             ctx.cmds.push(Command::PushRoundedClip {
                 rect: nr,

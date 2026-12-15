@@ -721,7 +721,8 @@ impl V2Controller {
                 }
                 let mut expr = self.studio.note_expression(existing.id);
                 let note_len = existing.length.0.max(1);
-                let vm_curve = (self.workbench.vm.expr_lane == *lane)
+                let vm_curve = (self.workbench.vm.expr_lane == *lane
+                    && self.workbench.vm.selected_clip_id == *clip_id)
                     .then(|| {
                         self.workbench
                             .vm
@@ -745,28 +746,39 @@ impl V2Controller {
                     ExprLaneKind::Timbre => {
                         let v = value.clamp(0.0, 1.0);
                         expr.timbre = v;
-                        expr.timbre_envelope =
-                            build_mpe_envelope(vm_curve.as_deref(), note_len, v, |norm| {
-                                norm.clamp(0.0, 1.0)
-                            });
+                        expr.timbre_envelope = build_mpe_envelope(
+                            vm_curve.as_deref(),
+                            note_len,
+                            &expr.timbre_envelope,
+                            v,
+                            |norm| norm.clamp(0.0, 1.0),
+                        );
                     }
                     ExprLaneKind::Pressure => {
                         let v = value.clamp(0.0, 1.0);
                         expr.pressure = v;
-                        expr.pressure_envelope =
-                            build_mpe_envelope(vm_curve.as_deref(), note_len, v, |norm| {
-                                norm.clamp(0.0, 1.0)
-                            });
+                        expr.pressure_envelope = build_mpe_envelope(
+                            vm_curve.as_deref(),
+                            note_len,
+                            &expr.pressure_envelope,
+                            v,
+                            |norm| norm.clamp(0.0, 1.0),
+                        );
                     }
                     ExprLaneKind::Pitch => {
                         let v = value.clamp(NOTE_PITCH_BEND_MIN_CENTS, NOTE_PITCH_BEND_MAX_CENTS);
                         expr.pitch_bend_cents = v;
-                        expr.pitch_envelope =
-                            build_mpe_envelope(vm_curve.as_deref(), note_len, v, |norm| {
+                        expr.pitch_envelope = build_mpe_envelope(
+                            vm_curve.as_deref(),
+                            note_len,
+                            &expr.pitch_envelope,
+                            v,
+                            |norm| {
                                 ((norm.clamp(0.0, 1.0) * 2.0 - 1.0)
                                     * purloom_features::piano_roll::EXPR_PITCH_MAX_CENTS)
                                     .clamp(NOTE_PITCH_BEND_MIN_CENTS, NOTE_PITCH_BEND_MAX_CENTS)
-                            });
+                            },
+                        );
                     }
                 }
                 let sanitized = expr.sanitized();
@@ -2354,6 +2366,7 @@ fn snap_label_to_ticks(label: &str, bar_ticks: i64) -> i64 {
 fn build_mpe_envelope(
     vm_curve: Option<&[(f32, f32)]>,
     note_len: i64,
+    previous: &[ExprBreakpoint],
     fallback_val: f32,
     map_norm: impl Fn(f32) -> f32,
 ) -> Vec<ExprBreakpoint> {
@@ -2365,7 +2378,16 @@ fn build_mpe_envelope(
                 .map(|&(t, v)| {
                     let offset =
                         ((t.clamp(0.0, 1.0) * note_len as f32).round() as i64).clamp(0, note_len);
-                    ExprBreakpoint::new(Tick(offset), map_norm(v))
+                    let mut point = ExprBreakpoint::new(Tick(offset), map_norm(v));
+                    if let Ok(i) = previous.binary_search_by_key(&offset, |bp| bp.offset_ticks.0) {
+                        let old = &previous[i];
+                        point.curve = old.curve;
+                        if (point.value - old.value).abs() <= f32::EPSILON * old.value.abs().max(1.)
+                        {
+                            point.value = old.value;
+                        }
+                    }
+                    point
                 })
                 .collect();
             pts.sort_by_key(|bp| bp.offset_ticks.0);
