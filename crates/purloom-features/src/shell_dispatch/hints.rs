@@ -1728,11 +1728,12 @@ impl V2Workbench {
         {
             return None;
         }
-        let &(cid, cr) = layout
+        let (slot, &(cid, cr)) = layout
             .clip_rects
             .iter()
-            .find(|(cid, _)| id == arranger::ID_CLIP_BASE.child(*cid))?;
-        let clip = self.vm.clips.iter().find(|clip| clip.id == cid)?;
+            .enumerate()
+            .find(|(_, (cid, _))| id == arranger::ID_CLIP_BASE.child(*cid))?;
+        let clip = layout.matching_clip(&self.vm, slot, cid)?;
         let zone = detect_hover_clip_zone(clip, cr, Some(pos));
         if !self.drag_active {
             self.clip_hover = Some((id, zone, self.vm.edit_tool));

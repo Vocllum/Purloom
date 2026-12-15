@@ -7,8 +7,8 @@ use purloom_gfx::{
 };
 use purloom_ui_core::{radius, type_scale, CursorIcon, Elevation, InputState, TextAlign, PPQ};
 use purloom_widgets::{
-    clip_header_height, db_to_fader_norm, draw_clip_in_view, draw_icon, draw_well_crafted,
-    ClipContent, ClipSpec, Icon, PaintCtx, WidgetState,
+    clip::draw_clip_in_title_slot, clip_header_height, db_to_fader_norm, draw_icon,
+    draw_well_crafted, ClipContent, ClipSpec, Icon, PaintCtx, WidgetState,
 };
 
 use crate::arranger::{
@@ -553,7 +553,10 @@ pub(super) fn paint_rows_and_clips(
     let snap_grid = arranger_snap_ticks(vm);
     let tl_vp = layout.timeline_rect;
     let clip_selection = vm.clip_selection();
-    for &(clip_id, cr) in &layout.clip_rects {
+    let labels = super::titles::label_runs(&layout.clip_rects, tl_vp);
+    let muted: std::collections::BTreeSet<_> =
+        vm.tracks.iter().filter(|t| t.mute).map(|t| t.id).collect();
+    for (slot, &(clip_id, cr)) in layout.clip_rects.iter().enumerate() {
         if cr.bottom() <= tl_vp.y
             || cr.y >= tl_vp.bottom()
             || cr.right() <= tl_vp.x
@@ -561,7 +564,7 @@ pub(super) fn paint_rows_and_clips(
         {
             continue;
         }
-        if let Some(clip) = vm.clips.iter().find(|c| c.id == clip_id) {
+        if let Some(clip) = layout.matching_clip(vm, slot, clip_id) {
             let content = match clip.kind {
                 ClipKindVm::Audio => ClipContent::AudioWaveform(&clip.peaks),
                 ClipKindVm::Midi => ClipContent::MidiNotes(&clip.mini_notes),
@@ -575,19 +578,14 @@ pub(super) fn paint_rows_and_clips(
             };
             let mut spec = ClipSpec::new(title_str, clip_col, content);
             spec.selected = clip_selection.contains(&clip.id);
-            spec.muted = clip.muted
-                || vm
-                    .tracks
-                    .iter()
-                    .find(|t| t.id == clip.track_id)
-                    .is_some_and(|t| t.mute);
+            spec.muted = clip.muted || muted.contains(&clip.track_id);
             let wid = ID_CLIP_BASE.child(clip.id);
             spec.hovered = input.hovered() == Some(wid);
             spec.fade_in_px = (clip.fade_in_ticks * px_per_tick) as f32;
             spec.fade_out_px = (clip.fade_out_ticks * px_per_tick) as f32;
             let loop_divs = clip_loop_dividers_x(clip, bar_ticks, px_per_tick);
             spec.loop_dividers_x = &loop_divs;
-            draw_clip_in_view(ctx, cr, tl_vp, clip_surface, &spec);
+            draw_clip_in_title_slot(ctx, cr, tl_vp, labels[slot], clip_surface, &spec);
 
             if clip.loop_enabled && cr.width > 20.0 {
                 ctx.cmds.push(Command::Rect {
@@ -1202,6 +1200,86 @@ mod tests {
     use super::*;
     use crate::arranger::{layout_arranger, register_arranger_hits};
     use purloom_ui_core::{HitStack, InputEvent, PointerButton, TextEngine, ThemeCraft, ThemeId};
+
+    #[test]
+    fn overlapping_regions_leave_names_only_where_they_are_legible() {
+        let mut vm = crate::snapshot::test_fixture_vm();
+        vm.visible_bars = 4;
+        vm.arranger_origin_tick = 0.;
+        vm.follow_playhead = false;
+        vm.playhead_tick = 0.;
+        let template = vm.clips[0].clone();
+        vm.clips = (0..10)
+            .map(|i| ClipVm {
+                id: 1000 + i,
+                title: format!("Lead {i:02}"),
+                start_tick: i as f64 * 240.,
+                length_ticks: 1920.,
+                ..template.clone()
+            })
+            .collect();
+        for (theme, width, origin) in [
+            (ThemeId::Day, 960., 0.),
+            (ThemeId::Night, 1280., 480.),
+            (ThemeId::Tide, 1920., 960.),
+        ] {
+            vm.arranger_origin_tick = origin;
+            let layout = layout_arranger(Rect::new(0., 0., width, 650.), &vm);
+            let (_, last) = *layout.clip_rects.last().unwrap();
+            let craft = ThemeCraft::for_theme(theme);
+            let mut te = TextEngine::bundled_only();
+            let mut cmds = vec![];
+            let mut ctx = PaintCtx::new(theme, &craft, &mut te, &mut cmds);
+            paint_rows_and_clips(
+                &crate::arranger::time::metric_guides(&vm, layout.viewport),
+                &mut ctx,
+                &layout,
+                &vm,
+                &InputState::new(),
+                false,
+            );
+            let xs = cmds
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    Command::Mask { x, y, .. }
+                        if (*x as f32) >= layout.timeline_rect.x
+                            && (*y as f32) >= last.y
+                            && (*y as f32) < last.y + 17. =>
+                    {
+                        Some(*x as f32)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(xs.len() >= 4, "{theme:?} {last:?} {xs:?}");
+            assert!(
+                xs.iter().all(|&x| x >= last.x && x <= last.right()),
+                "{theme:?}: {xs:?}; only {last:?} can hold a name"
+            );
+            let mut hits = HitStack::new();
+            register_arranger_hits(&layout, &mut hits);
+            assert_eq!(
+                hits.hit(last.center(), purloom_ui_core::Sense::CLICK)
+                    .unwrap()
+                    .id,
+                ID_CLIP_BASE.child(1009)
+            );
+            let first = layout
+                .clip_rects
+                .iter()
+                .find(|(_, r)| r.x >= layout.timeline_rect.x)
+                .unwrap();
+            assert_eq!(
+                hits.hit(
+                    Point::new(first.1.x + 2., first.1.center().y),
+                    purloom_ui_core::Sense::CLICK
+                )
+                .unwrap()
+                .id,
+                ID_CLIP_BASE.child(first.0)
+            );
+        }
+    }
 
     #[test]
     fn clip_ink_follows_active_selection_not_the_last_multiselect() {
