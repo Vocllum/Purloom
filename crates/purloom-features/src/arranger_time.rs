@@ -4,6 +4,66 @@ use purloom_widgets::PaintCtx;
 
 use crate::snapshot::StudioViewModel;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SelectedTime {
+    pub track: u64,
+    pub start: f64,
+    pub end: f64,
+}
+
+impl SelectedTime {
+    pub fn in_arrangement(vm: &StudioViewModel, range: Option<(u64, f64, f64)>) -> Option<Self> {
+        let (track, a, b) = range?;
+        if vm.view_mode != crate::ViewMode::Arrange
+            || !a.is_finite()
+            || !b.is_finite()
+            || (a - b).abs() <= 1.
+        {
+            return None;
+        }
+        Some(Self {
+            track,
+            start: a.min(b),
+            end: a.max(b),
+        })
+    }
+
+    pub fn clips(self, vm: &StudioViewModel) -> impl Iterator<Item = &crate::snapshot::ClipVm> {
+        vm.clips
+            .iter()
+            .filter(move |clip| clip.overlaps(self.track, self.start, self.end))
+    }
+
+    pub fn highlight(self, layout: &super::ArrangerLayout) -> Option<Rect> {
+        let lane = layout
+            .rows
+            .iter()
+            .find(|row| !row.is_auto_lane && row.track_id == self.track)?
+            .lane
+            .intersect(layout.timeline_rect);
+        if lane.is_empty() {
+            return None;
+        }
+        let x = layout
+            .viewport
+            .tick_to_x(self.start)
+            .clamp(lane.x, lane.right());
+        let end = layout
+            .viewport
+            .tick_to_x(self.end)
+            .clamp(lane.x, lane.right());
+        (end > x).then(|| {
+            Rect::new(
+                x.min(lane.right() - 1.),
+                lane.y,
+                (end - x).max(1.),
+                lane.height,
+            )
+            .intersect(lane)
+        })
+    }
+}
+
 const MIN_MARK_PITCH: f32 = 6.0;
 const MIN_MEASURE_PITCH: f32 = 4.0;
 

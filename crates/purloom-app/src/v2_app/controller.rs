@@ -1163,6 +1163,8 @@ impl V2Controller {
             | V2Action::BounceTrackInPlace { .. }
             | V2Action::ApplyGroove(_)
             | V2Action::DetectClipChords(_)
+            | V2Action::SetClipFinePitch { .. }
+            | V2Action::SetClipLoopLength { .. }
             | V2Action::SetClipWarpMode { .. }
             | V2Action::SetClipWarpRatio { .. }
             | V2Action::UpsertWarpMarker { .. }

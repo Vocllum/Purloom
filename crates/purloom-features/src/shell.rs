@@ -29,9 +29,7 @@ use purloom_widgets::{
 
 use crate::arranger;
 use crate::comping;
-use crate::device_dock::{
-    self, ClipDockState, DockLayout, ModulatorDockState, ModulatorSlotKind, CLIP_WARP_MODES,
-};
+use crate::device_dock::{self, ClipDockState, DockLayout, ModulatorDockState, ModulatorSlotKind};
 use crate::footer::{self, FooterLayout, FOOTER_H};
 use crate::inspector::{self, InspectorHits};
 use crate::peek::{self, PeekLayout};
@@ -160,22 +158,6 @@ pub struct LauncherSlotLayout {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub(crate) enum DockInteractiveDrag {
-    ClipStretchRatio {
-        clip_id: u64,
-        start_ratio: f32,
-    },
-    ClipFinePitch {
-        clip_id: u64,
-        start_cents: i32,
-    },
-    ClipLoopStart {
-        clip_id: u64,
-        start_bars: f32,
-    },
-    ClipLoopLen {
-        clip_id: u64,
-        start_bars: f32,
-    },
     ClipPreviewPlayhead {
         start_tick: f64,
     },
@@ -1127,15 +1109,17 @@ impl V2Workbench {
         let top_pin_cnt = topbar::topbar_pinned_actions(&self.workspace).len();
         let mut top_l = topbar::layout_topbar_with_pins(regions.topbar, top_pin_cnt);
         let mut foot_l = footer::layout_footer(regions.footer, self.vm.view_mode == ViewMode::Comp);
-        let mut insp_l = regions
-            .left
-            .map(|r| inspector::layout_inspector_for(r, &self.vm, &self.workspace));
+        let mut insp_l = regions.left.map(|r| {
+            inspector::layout_inspector_selection(r, &self.vm, &self.workspace, self.arranger_range)
+        });
         let mut side_l = regions
             .right
             .map(|r| sidebar::layout_sidebar_with_scroll(r, &self.vm, &mut self.project_scroll));
         let mut dock_l = regions.bottom.map(|r| {
             device_dock::layout_dock_with_state(r, &self.vm, &self.workspace, &self.mod_dock)
         });
+        self.clip_dock
+            .reconcile_scrub(&self.vm, dock_l.as_ref(), &self.input);
         if let Some(dock) = &dock_l {
             self.follow_dock_selection(dock);
         }
@@ -1701,9 +1685,14 @@ impl V2Workbench {
             let top_pin_cnt = topbar::topbar_pinned_actions(&self.workspace).len();
             top_l = topbar::layout_topbar_with_pins(regions.topbar, top_pin_cnt);
             foot_l = footer::layout_footer(regions.footer, self.vm.view_mode == ViewMode::Comp);
-            insp_l = regions
-                .left
-                .map(|r| inspector::layout_inspector_for(r, &self.vm, &self.workspace));
+            insp_l = regions.left.map(|r| {
+                inspector::layout_inspector_selection(
+                    r,
+                    &self.vm,
+                    &self.workspace,
+                    self.arranger_range,
+                )
+            });
             side_l = regions.right.map(|r| {
                 sidebar::layout_sidebar_with_scroll(r, &self.vm, &mut self.project_scroll)
             });
@@ -1948,33 +1937,21 @@ impl V2Workbench {
                         edit.paint(&mut ctx, rect);
                     }
                 }
-                if let Some((_tid, t0, t1)) = self
-                    .arranger_range
-                    .filter(|(_, a, b)| (*b - *a).abs() > 1.0)
+                if let Some(range_r) =
+                    arranger::time::SelectedTime::in_arrangement(&self.vm, self.arranger_range)
+                        .and_then(|span| span.highlight(l))
                 {
-                    let x0 = l
-                        .viewport
-                        .tick_to_x(t0.min(t1))
-                        .clamp(l.timeline_rect.x, l.timeline_rect.right());
-                    let x1 = l
-                        .viewport
-                        .tick_to_x(t0.max(t1))
-                        .clamp(l.timeline_rect.x, l.timeline_rect.right());
-                    if x1 > x0 + 1.0 {
-                        let range_r =
-                            Rect::new(x0, l.timeline_rect.y, x1 - x0, l.timeline_rect.height);
-                        ctx.cmds.push(Command::Rect {
-                            rect: range_r,
-                            radius: 0.0,
-                            color: effective_pal.select.with_alpha(0.16),
-                        });
-                        ctx.cmds.push(Command::Outline {
-                            rect: range_r,
-                            radius: 0.0,
-                            width: 1.0,
-                            color: effective_pal.select.with_alpha(0.65),
-                        });
-                    }
+                    ctx.cmds.push(Command::Rect {
+                        rect: range_r,
+                        radius: 0.0,
+                        color: effective_pal.select.with_alpha(0.16),
+                    });
+                    ctx.cmds.push(Command::Outline {
+                        rect: range_r,
+                        radius: 0.0,
+                        width: 1.0,
+                        color: effective_pal.select.with_alpha(0.88),
+                    });
                 }
             } else if let Some(l) = &pr_l {
                 piano_roll::paint_piano_roll_with_overlay(
@@ -2382,18 +2359,8 @@ impl V2Workbench {
 
     /// None means no time selection; Some([]) is a real interval with no clips to edit.
     pub fn arranger_range_clip_ids(&self) -> Option<Vec<u64>> {
-        let (track, a, b) = self.arranger_range?;
-        if self.vm.view_mode != ViewMode::Arrange || (a - b).abs() <= 1.0 {
-            return None;
-        }
-        Some(
-            self.vm
-                .clips
-                .iter()
-                .filter(|c| c.overlaps(track, a, b))
-                .map(|c| c.id)
-                .collect(),
-        )
+        let span = arranger::time::SelectedTime::in_arrangement(&self.vm, self.arranger_range)?;
+        Some(span.clips(&self.vm).map(|c| c.id).collect())
     }
 
     pub fn open_selection_bar_more(&mut self) {
@@ -4370,6 +4337,15 @@ impl V2Workbench {
         dock: &DockLayout,
         actions: &mut Vec<V2Action>,
     ) -> bool {
+        if self
+            .clip_dock
+            .handle_scrub(ev, &self.vm, dock, &self.input, actions)
+            || self
+                .clip_dock
+                .handle_warp_click(ev, &self.vm, dock, actions)
+        {
+            return true;
+        }
         match ev {
             UiEvent::Key {
                 focus: Some(id),
@@ -4709,34 +4685,6 @@ impl V2Workbench {
                     return false;
                 };
                 let cid = clip_ed.clip_id;
-                if id == device_dock::ID_CLIP_DOCK_WARP_MODE {
-                    let cur = self.clip_dock.extras(cid).warp_mode;
-                    let idx = CLIP_WARP_MODES
-                        .iter()
-                        .position(|&m| m == cur)
-                        .map_or(0, |i| (i + 1) % CLIP_WARP_MODES.len());
-                    let next = CLIP_WARP_MODES[idx].to_owned();
-                    self.clip_dock.extras_mut(cid).warp_mode = next.clone();
-                    if let Some(clip) = self.vm.clips.iter_mut().find(|c| c.id == cid) {
-                        clip.stretch_mode = next.clone();
-                    }
-                    actions.push(V2Action::SetClipWarpMode {
-                        clip_id: cid,
-                        mode: next,
-                    });
-                    return true;
-                }
-                for (idx, &(ratio, _)) in clip_ed.warp_ratio_chips.iter().enumerate() {
-                    if id == device_dock::ID_CLIP_DOCK_WARP_RATIO_CHIP_BASE.child(idx as u64) {
-                        self.clip_dock.extras_mut(cid).stretch_ratio = ratio;
-                        actions.push(V2Action::SetClipWarpRatio {
-                            clip_id: cid,
-                            ratio,
-                            phase: ControlPhase::End,
-                        });
-                        return true;
-                    }
-                }
                 for (idx, &(take_id, _)) in clip_ed.comp_lane_chips.iter().enumerate() {
                     if id == device_dock::ID_CLIP_DOCK_COMP_LANE_BASE.child(take_id) {
                         actions.push(V2Action::AuditionTakeLane {
@@ -4769,50 +4717,12 @@ impl V2Workbench {
                     }
                     return true;
                 }
-                if id == device_dock::ID_CLIP_DOCK_PITCH_FINE && click_count >= 2 {
-                    self.clip_dock.extras_mut(cid).fine_pitch_cents = 0;
-                    return true;
-                }
-                if id == device_dock::ID_CLIP_DOCK_STRETCH_RATIO && click_count >= 2 {
-                    self.clip_dock.extras_mut(cid).stretch_ratio = 1.0;
-                    actions.push(V2Action::SetClipWarpRatio {
-                        clip_id: cid,
-                        ratio: 1.0,
-                        phase: ControlPhase::End,
-                    });
-                    return true;
-                }
-                if id == device_dock::ID_CLIP_DOCK_LOOP_START {
-                    if click_count >= 2 {
-                        self.clip_dock.extras_mut(cid).loop_start_bars = 0.0;
-                    } else {
-                        let ex = self.clip_dock.extras_mut(cid);
-                        ex.loop_start_bars = (ex.loop_start_bars + 0.5) % 4.0;
-                    }
-                    return true;
-                }
-                if id == device_dock::ID_CLIP_DOCK_LOOP_LEN {
-                    if let Some(clip) = self.vm.clips.iter_mut().find(|c| c.id == cid) {
-                        clip.loop_bars = if click_count >= 2 {
-                            4.0
-                        } else if clip.loop_bars >= 8.0 {
-                            1.0
-                        } else {
-                            clip.loop_bars + 1.0
-                        };
-                    }
-                    return true;
-                }
                 if id == device_dock::ID_CLIP_DOCK_PREVIEW_STRIP {
                     if let (Some(clip), Some(pos)) = (
                         self.vm.clips.iter().find(|c| c.id == cid),
                         self.last_press_pos,
                     ) {
-                        let pr = clip_ed.preview_rect;
-                        let frac = ((pos.x - pr.x) / pr.width.max(1.0)).clamp(0.0, 1.0) as f64;
-                        let tick = (clip.start_tick + frac * clip.length_ticks.max(1.0))
-                            .round()
-                            .max(0.0);
+                        let tick = clip_ed.tick_at(clip, pos.x);
                         self.vm.playhead_tick = tick;
                         actions.push(V2Action::SetPlayheadTick(tick));
                     }
@@ -4863,11 +4773,7 @@ impl V2Workbench {
                     if id == device_dock::ID_CLIP_DOCK_PREVIEW_STRIP {
                         let cid = clip_ed.clip_id;
                         if let Some(clip) = self.vm.clips.iter().find(|c| c.id == cid) {
-                            let pr = clip_ed.preview_rect;
-                            let frac = ((pos.x - pr.x) / pr.width.max(1.0)).clamp(0.0, 1.0) as f64;
-                            let tick = (clip.start_tick + frac * clip.length_ticks.max(1.0))
-                                .round()
-                                .max(0.0);
+                            let tick = clip_ed.tick_at(clip, pos.x);
                             self.vm.playhead_tick = tick;
                             actions.push(V2Action::SetPlayheadTick(tick));
                             self.dock_drag =
@@ -4925,44 +4831,6 @@ impl V2Workbench {
                         }
                     }
                 }
-                let Some(clip_ed) = &dock.clip_editor else {
-                    return false;
-                };
-                let cid = clip_ed.clip_id;
-                if id == device_dock::ID_CLIP_DOCK_STRETCH_RATIO {
-                    self.dock_drag = Some(DockInteractiveDrag::ClipStretchRatio {
-                        clip_id: cid,
-                        start_ratio: self.clip_dock.extras(cid).stretch_ratio,
-                    });
-                    return true;
-                }
-                if id == device_dock::ID_CLIP_DOCK_PITCH_FINE {
-                    self.dock_drag = Some(DockInteractiveDrag::ClipFinePitch {
-                        clip_id: cid,
-                        start_cents: self.clip_dock.extras(cid).fine_pitch_cents,
-                    });
-                    return true;
-                }
-                if id == device_dock::ID_CLIP_DOCK_LOOP_START {
-                    self.dock_drag = Some(DockInteractiveDrag::ClipLoopStart {
-                        clip_id: cid,
-                        start_bars: self.clip_dock.extras(cid).loop_start_bars,
-                    });
-                    return true;
-                }
-                if id == device_dock::ID_CLIP_DOCK_LOOP_LEN {
-                    let start_bars = self
-                        .vm
-                        .clips
-                        .iter()
-                        .find(|c| c.id == cid)
-                        .map_or(4.0, |c| c.loop_bars);
-                    self.dock_drag = Some(DockInteractiveDrag::ClipLoopLen {
-                        clip_id: cid,
-                        start_bars,
-                    });
-                    return true;
-                }
                 false
             }
             UiEvent::DragMove { pos, total, .. } => {
@@ -4991,53 +4859,12 @@ impl V2Workbench {
                     return false;
                 };
                 match drag {
-                    DockInteractiveDrag::ClipStretchRatio {
-                        clip_id,
-                        start_ratio,
-                    } => {
-                        let next_ratio = (start_ratio + (-total.y * 0.005)).clamp(0.25, 4.0);
-                        self.clip_dock.extras_mut(clip_id).stretch_ratio = next_ratio;
-                        actions.push(V2Action::SetClipWarpRatio {
-                            clip_id,
-                            ratio: next_ratio,
-                            phase: ControlPhase::Update,
-                        });
-                    }
-                    DockInteractiveDrag::ClipFinePitch {
-                        clip_id,
-                        start_cents,
-                    } => {
-                        self.clip_dock.extras_mut(clip_id).fine_pitch_cents =
-                            (start_cents as f32 - total.y * 0.6)
-                                .round()
-                                .clamp(-50.0, 50.0) as i32;
-                    }
-                    DockInteractiveDrag::ClipLoopStart {
-                        clip_id,
-                        start_bars,
-                    } => {
-                        self.clip_dock.extras_mut(clip_id).loop_start_bars =
-                            (start_bars + total.x * 0.015).clamp(0.0, 16.0);
-                    }
-                    DockInteractiveDrag::ClipLoopLen {
-                        clip_id,
-                        start_bars,
-                    } => {
-                        if let Some(clip) = self.vm.clips.iter_mut().find(|c| c.id == clip_id) {
-                            clip.loop_bars = (start_bars + total.x * 0.02).clamp(0.25, 64.0);
-                        }
-                    }
                     DockInteractiveDrag::ClipPreviewPlayhead { .. } => {
                         if let Some(clip_ed) = &dock.clip_editor {
                             if let Some(clip) =
                                 self.vm.clips.iter().find(|c| c.id == clip_ed.clip_id)
                             {
-                                let pr = clip_ed.preview_rect;
-                                let frac =
-                                    ((pos.x - pr.x) / pr.width.max(1.0)).clamp(0.0, 1.0) as f64;
-                                let tick = (clip.start_tick + frac * clip.length_ticks.max(1.0))
-                                    .round()
-                                    .max(0.0);
+                                let tick = clip_ed.tick_at(clip, pos.x);
                                 self.vm.playhead_tick = tick;
                                 actions.push(V2Action::SetPlayheadTick(tick));
                             }
@@ -5125,18 +4952,7 @@ impl V2Workbench {
                     });
                     return true;
                 }
-                if let Some(drag) = self.dock_drag.take() {
-                    if let DockInteractiveDrag::ClipStretchRatio { clip_id, .. } = drag {
-                        let ratio = self.clip_dock.extras(clip_id).stretch_ratio;
-                        actions.push(V2Action::SetClipWarpRatio {
-                            clip_id,
-                            ratio,
-                            phase: ControlPhase::End,
-                        });
-                    }
-                    return true;
-                }
-                false
+                self.dock_drag.take().is_some()
             }
             UiEvent::Cancel(_) => {
                 if self.cancel_graph_interaction(actions) {

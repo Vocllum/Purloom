@@ -6,6 +6,9 @@
 mod notes;
 pub(crate) use notes::{inspector_expression, inspector_pitch};
 pub use notes::{ID_INSP_NOTE_BASE, ID_INSP_PITCH_BASE};
+#[path = "inspector_range.rs"]
+mod range;
+use crate::arranger::time::SelectedTime;
 #[path = "inspector_panels.rs"]
 mod panels;
 #[path = "inspector_sections.rs"]
@@ -38,6 +41,7 @@ pub const ID_ADD_DEVICE: WidgetId = WidgetId::named("inspector.add_device");
 pub const ID_ADD_SEND: WidgetId = WidgetId::named("inspector.add_send");
 pub const ID_DEVICE_ROW_BASE: WidgetId = WidgetId::named("inspector.device");
 pub const ID_SEND_KNOB_BASE: WidgetId = WidgetId::named("inspector.send");
+pub const ID_INSP_CLIP_OFFSET: WidgetId = WidgetId::named("inspector.clip.source_offset");
 pub const ID_INSP_CLIP_LOOP: WidgetId = WidgetId::named("inspector.clip.loop");
 pub const ID_INSP_CLIP_GAIN: WidgetId = WidgetId::named("inspector.clip.gain");
 pub const ID_INSP_CLIP_TRANSPOSE: WidgetId = WidgetId::named("inspector.clip.transpose");
@@ -109,7 +113,11 @@ fn active_hist_context(
     vm: &StudioViewModel,
     ws: &Workspace,
     summary: &MultiSelectSummaryVm,
+    interval: Option<SelectedTime>,
 ) -> HistContext {
+    if interval.is_some() {
+        return HistContext::None;
+    }
     if ws.left_tab == LeftTab::Track {
         if summary.tracks.count > 1 {
             HistContext::Tracks
@@ -172,6 +180,7 @@ fn select_histogram(
 pub struct InspectorHits {
     panels: panels::Panels,
     notes: notes::Notes,
+    interval: Option<SelectedTime>,
     pub rect: Rect,
     pub tab_rects: [Rect; 2],
     pub swatch_rect: Rect,
@@ -179,6 +188,7 @@ pub struct InspectorHits {
     pub send_knobs: Vec<(u64, Rect)>,
     pub add_device: Rect,
     pub add_send: Rect,
+    pub clip_offset: Rect,
     pub clip_loop: Rect,
     pub clip_gain: Rect,
     pub clip_transpose: Rect,
@@ -206,8 +216,19 @@ pub(crate) fn layout_inspector_for(
     vm: &StudioViewModel,
     ws: &Workspace,
 ) -> InspectorHits {
+    layout_inspector_selection(rect, vm, ws, None)
+}
+
+pub(crate) fn layout_inspector_selection(
+    rect: Rect,
+    vm: &StudioViewModel,
+    ws: &Workspace,
+    selected_time: Option<(u64, f64, f64)>,
+) -> InspectorHits {
+    let interval = SelectedTime::in_arrangement(vm, selected_time)
+        .filter(|_| ws.left_tab == LeftTab::Inspector);
     let summary = resolve_summary(vm);
-    let hist_ctx = active_hist_context(vm, ws, &summary);
+    let hist_ctx = active_hist_context(vm, ws, &summary, interval);
 
     let pad = 10.0;
     let inner_w = (rect.width - pad * 2.0).max(0.0);
@@ -231,7 +252,9 @@ pub(crate) fn layout_inspector_for(
     let clip_rows = if midi { 1. } else { 2. };
     let clip_height = 18. + 36. * clip_rows + if show_quantize { 46. } else { 10. };
     let upper_content =
-        64.0 + if ws.left_tab == LeftTab::Track {
+        64.0 + if interval.is_some() {
+            range::HEIGHT
+        } else if ws.left_tab == LeftTab::Track {
             66.0
         } else {
             clip_height + if show_notes { notes::HEIGHT } else { 0. }
@@ -243,9 +266,14 @@ pub(crate) fn layout_inspector_for(
     let panels = panels::Panels::new(rect, vm, ws, is_hybrid, upper_content);
     let card_y = tab_bar.bottom() + 10.0 - panels.offset[0];
     let card_r = Rect::new(rect.x + pad, card_y, inner_w, 50.0);
-    let swatch_rect = Rect::new(card_r.right() - 32.0, card_r.center().y - 11.0, 22.0, 22.0);
+    let swatch_rect = if interval.is_some() {
+        Rect::ZERO
+    } else {
+        Rect::new(card_r.right() - 32.0, card_r.center().y - 11.0, 22.0, 22.0)
+    };
 
     let mut y = card_r.bottom() + 10.0;
+    let mut clip_offset = Rect::ZERO;
     let mut clip_loop = Rect::ZERO;
     let mut clip_gain = Rect::ZERO;
     let mut clip_transpose = Rect::ZERO;
@@ -259,7 +287,9 @@ pub(crate) fn layout_inspector_for(
     let mut hist_humanize = Rect::ZERO;
 
     let mut notes = notes::Notes::default();
-    if ws.left_tab == LeftTab::Inspector {
+    if interval.is_some() {
+        y += range::HEIGHT;
+    } else if ws.left_tab == LeftTab::Inspector {
         if show_notes {
             notes = notes::Notes::new(
                 Rect::new(rect.x + pad, y, inner_w, notes::HEIGHT),
@@ -282,6 +312,8 @@ pub(crate) fn layout_inspector_for(
         if let Some(clip) = inspector_clip(vm) {
             let property_y = y + 18. + (clip_rows - 1.) * 36. + 14.;
             if clip.kind == ClipKindVm::Audio {
+                clip_offset =
+                    Rect::new(rect.x + pad + (cw3 + gap3) * 2., property_y - 36., cw3, 20.);
                 clip_loop = Rect::new(rect.x + pad, property_y, cw3, 20.0);
                 clip_gain = Rect::new(rect.x + pad + (cw3 + gap3), property_y, cw3, 20.0);
             }
@@ -357,12 +389,14 @@ pub(crate) fn layout_inspector_for(
         rect,
         panels,
         notes,
+        interval,
         tab_rects,
         swatch_rect,
         device_rows,
         send_knobs,
         add_device,
         add_send,
+        clip_offset,
         clip_loop,
         clip_gain,
         clip_transpose,
@@ -405,15 +439,17 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
     );
     hits.push_clip(layout.panels.upper);
     layout.notes.register(hits);
-    hits.add(
-        HitRegion::new(
-            ID_CLIP_SWATCH,
-            layout.swatch_rect,
-            Sense::CLICK | Sense::FOCUS,
-        )
-        .layer(ZLayer::Base)
-        .cursor(CursorIcon::Pointer),
-    );
+    if !layout.swatch_rect.is_empty() {
+        hits.add(
+            HitRegion::new(
+                ID_CLIP_SWATCH,
+                layout.swatch_rect,
+                Sense::CLICK | Sense::FOCUS,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::Pointer),
+        );
+    }
     for (idx, &(_, r)) in layout.hist_targets.iter().enumerate() {
         if r.width > 1.0 && r.height > 1.0 {
             hits.add(
@@ -425,6 +461,12 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
         }
     }
     for (id, r, sense, cur) in [
+        (
+            ID_INSP_CLIP_OFFSET,
+            layout.clip_offset,
+            Sense::HOVER,
+            CursorIcon::Default,
+        ),
         (
             ID_INSP_CLIP_LOOP,
             layout.clip_loop,
@@ -634,7 +676,7 @@ pub fn paint_inspector(
 ) {
     let pal = ctx.palette;
     let summary = resolve_summary(vm);
-    let hist_ctx = active_hist_context(vm, ws, &summary);
+    let hist_ctx = active_hist_context(vm, ws, &summary, layout.interval);
     let hist_targets = targets_for_context(hist_ctx);
     let active_hist_target = resolve_hist_target(summary.active_histogram, hist_targets);
     let active_hist = select_histogram(&summary, active_hist_target);
@@ -680,10 +722,13 @@ pub fn paint_inspector(
         50.0,
     );
     let track_color = vm.track_color(vm.selected_track_id, ctx.theme);
-    let identity = crate::track_identity::TrackIdentity::find(vm, vm.selected_track_id);
-    let left = if let Some(mark) =
-        identity.filter(|_| summary.tracks.count <= 1 && summary.clips.count <= 1)
-    {
+    let target = layout
+        .interval
+        .map_or(vm.selected_track_id, |span| span.track);
+    let identity = crate::track_identity::TrackIdentity::find(vm, target);
+    let left = if let Some(mark) = identity.filter(|_| {
+        layout.interval.is_some() || (summary.tracks.count <= 1 && summary.clips.count <= 1)
+    }) {
         let rect = Rect::new(
             card_r.x + 1.0,
             card_r.y + 4.0,
@@ -705,7 +750,9 @@ pub fn paint_inspector(
     let tr = vm.selected_track();
     let is_hybrid =
         summary.tracks.count <= 1 && tr.is_some_and(|t| t.kind == TrackKindVm::AudioOrInstrument);
-    let multi_badge = if summary.tracks.count > 1 {
+    let multi_badge = if layout.interval.is_some() {
+        Some("时间选区".to_owned())
+    } else if summary.tracks.count > 1 {
         Some(format!("{} 条轨道", summary.tracks.count))
     } else if summary.clips.count > 1 {
         Some(format!("{} 个片段", summary.clips.count))
@@ -713,7 +760,9 @@ pub fn paint_inspector(
         None
     };
 
-    let (clip_title, clip_sub) = if ws.left_tab == LeftTab::Track && summary.tracks.count <= 1 {
+    let (clip_title, clip_sub) = if let Some(span) = layout.interval {
+        range::header(vm, span)
+    } else if ws.left_tab == LeftTab::Track && summary.tracks.count <= 1 {
         tr.map_or_else(
             || ("未选择轨道".to_owned(), String::new()),
             |t| (t.name.clone(), format!("输出 · {}", t.routing_label)),
@@ -722,7 +771,12 @@ pub fn paint_inspector(
         inspector_header_texts(vm)
     };
 
-    let right = layout.swatch_rect.x
+    let edge = if layout.interval.is_some() {
+        card_r.right()
+    } else {
+        layout.swatch_rect.x
+    };
+    let right = edge
         - if is_hybrid || multi_badge.is_some() {
             60.0
         } else {
@@ -740,35 +794,43 @@ pub fn paint_inspector(
     ctx.text.draw_label(
         &clip_sub,
         &type_scale::CAPTION_10,
-        Rect::new(
-            left,
-            card_r.y + 26.0,
-            (layout.swatch_rect.x - 6.0 - left).max(0.0),
-            15.0,
-        ),
+        Rect::new(left, card_r.y + 26.0, (edge - 6.0 - left).max(0.0), 15.0),
         TextAlign::Start,
         pal.muted,
         ctx.cmds,
     );
     if let Some(badge) = multi_badge.as_deref() {
-        let br = Rect::new(layout.swatch_rect.x - 54.0, card_r.y + 8.0, 48.0, 16.0);
-        draw_badge_pill(ctx, br, badge, pal.sub);
+        let br = Rect::new(edge - 54.0, card_r.y + 8.0, 48.0, 16.0);
+        let tint = if layout.interval.is_some() {
+            pal.select
+        } else {
+            pal.sub
+        };
+        draw_badge_pill(ctx, br, badge, tint);
     } else if is_hybrid {
         let br = Rect::new(layout.swatch_rect.x - 52.0, card_r.y + 8.0, 46.0, 16.0);
         draw_badge_pill(ctx, br, "混合轨", pal.sub);
     }
-    draw_color_swatch(
-        layout.swatch_rect,
-        track_color,
-        vm.color_picker_open,
-        input.hovered() == Some(ID_CLIP_SWATCH),
-        pal,
-        ctx.cmds,
-    );
-
+    if !layout.swatch_rect.is_empty() {
+        draw_color_swatch(
+            layout.swatch_rect,
+            track_color,
+            vm.color_picker_open,
+            input.hovered() == Some(ID_CLIP_SWATCH),
+            pal,
+            ctx.cmds,
+        );
+    }
     let mut y = card_r.bottom() + 10.0;
 
-    if ws.left_tab == LeftTab::Inspector {
+    if let Some(span) = layout.interval {
+        range::paint(
+            ctx,
+            vm,
+            span,
+            Rect::new(card_r.x, y, inner_w, range::HEIGHT),
+        );
+    } else if ws.left_tab == LeftTab::Inspector {
         let inspected_clip = inspector_clip(vm);
         let midi = inspected_clip.is_some_and(|clip| clip.kind == ClipKindVm::Midi);
         if vm.view_mode == ViewMode::Edit && midi {
@@ -817,8 +879,6 @@ pub fn paint_inspector(
         );
         y += 18.0;
 
-        let meter = vm.meter_num.max(1);
-        let beat_ticks = vm.beat_ticks();
         let multi_clip = clip_count > 1;
         let (
             start_str,
@@ -834,9 +894,6 @@ pub fn paint_inspector(
             trans_str,
             trans_mix,
         ) = if let Some(c) = inspected_clip {
-            let loop_whole = c.loop_bars.floor() as u32;
-            let loop_beats =
-                ((c.loop_bars.fract() * f32::from(meter)).round() as u32) % u32::from(meter);
             let loop_dot = if c.loop_enabled { "•" } else { "○" };
             let s_mix = multi_clip && summary.clips.start_mixed;
             let l_mix = multi_clip && summary.clips.length_mixed;
@@ -846,17 +903,21 @@ pub fn paint_inspector(
             let g_mix = multi_clip && summary.clips.gain_db.is_mixed;
             let t_mix = multi_clip && summary.clips.transpose.is_mixed;
             (
-                clip_position(vm, c.start_tick),
+                vm.musical_position(c.start_tick),
                 s_mix,
-                clip_duration(vm, c.start_tick, c.length_ticks),
+                vm.musical_duration(c.start_tick, c.length_ticks),
                 l_mix,
-                format_ticks_dur(c.source_offset_ticks.max(0) as f64, meter, beat_ticks),
+                c.source_offset_label(),
                 o_mix,
-                format!("{loop_dot} {loop_whole}.{loop_beats}.0"),
+                format!("{loop_dot} {}", c.loop_label(vm, c.loop_ticks())),
                 lp_mix,
-                format!("{:.1} dB", c.gain_db),
+                format!("{:.1}", c.gain_db),
                 g_mix,
-                format!("{} 半音", c.transpose),
+                if c.fine_pitch_cents == 0 {
+                    format!("{:+}", c.transpose)
+                } else {
+                    format!("{:+.2}", c.pitch())
+                },
                 t_mix,
             )
         } else {
@@ -886,22 +947,23 @@ pub fn paint_inspector(
                 [
                     ("起点", &start_str, None, start_mix),
                     ("长度", &len_str, None, len_mix),
-                    ("移调", &trans_str, transpose_id, trans_mix),
+                    ("移调 · 半音", &trans_str, transpose_id, trans_mix),
                 ],
                 input,
             );
             y += 36.;
         } else {
-            draw_3col_mixed_fields(
+            draw_3col_fields_with_ids(
                 ctx,
                 rect.x + pad,
                 y,
                 inner_w,
                 [
-                    ("起点", &start_str, start_mix),
-                    ("长度", &len_str, len_mix),
-                    ("偏移", &off_str, off_mix),
+                    ("起点", &start_str, None, start_mix),
+                    ("长度", &len_str, None, len_mix),
+                    ("源偏移", &off_str, None, off_mix),
                 ],
+                input,
             );
             y += 36.;
             draw_3col_fields_with_ids(
@@ -917,12 +979,12 @@ pub fn paint_inspector(
                         loop_mix,
                     ),
                     (
-                        "增益",
+                        "增益 · dB",
                         &gain_str,
                         (!layout.clip_gain.is_empty()).then_some(ID_INSP_CLIP_GAIN),
                         gain_mix,
                     ),
-                    ("移调", &trans_str, transpose_id, trans_mix),
+                    ("移调 · 半音", &trans_str, transpose_id, trans_mix),
                 ],
                 input,
             );
@@ -1301,33 +1363,6 @@ fn draw_3col_mixed_fields(
     }
 }
 
-fn clip_position(vm: &StudioViewModel, tick: f64) -> String {
-    let (bar, beat, sub) = vm.measure_at(tick).position(tick);
-    format!("{bar}.{beat}.{sub}")
-}
-
-fn clip_duration(vm: &StudioViewModel, start: f64, duration: f64) -> String {
-    let origin = vm.measure_at(start);
-    let elapsed = origin.start + duration.max(0.0);
-    let (bar, beat, sub) = vm.measure_at(elapsed).position(elapsed);
-    format!(
-        "{}.{}.{}",
-        bar.saturating_sub(origin.index + 1),
-        beat - 1,
-        sub - 1
-    )
-}
-
-fn format_ticks_dur(ticks: f64, meter_num: u8, beat_ticks: f64) -> String {
-    let beats = (ticks / beat_ticks.max(1.0)).max(0.0);
-    let m = f64::from(meter_num.max(1));
-    let bars = (beats / m).floor() as u32;
-    let rem = beats % m;
-    let beat = rem.floor() as u32;
-    let sub = (rem.fract() * 4.0).floor() as u32;
-    format!("{bars}.{beat}.{sub}")
-}
-
 #[cfg(test)]
 mod tests {
     use purloom_ui_core::{TextEngine, ThemeCraft, ThemeId};
@@ -1337,6 +1372,39 @@ mod tests {
         format_hybrid_input_label, histogram_apply_humanize, histogram_apply_offset,
         histogram_apply_spread, ClipVm, MidiNoteVm, TrackVm, HISTOGRAM_BINS,
     };
+
+    #[test]
+    fn audio_offsets_compare_time_not_raw_sample_counts() {
+        let mut vm = crate::snapshot::test_fixture_vm();
+        let mut a = ClipVm {
+            id: 1,
+            kind: ClipKindVm::Audio,
+            source_offset_ticks: 12000,
+            source_rate_hz: 48000,
+            ..Default::default()
+        };
+        let mut b = ClipVm {
+            id: 2,
+            kind: ClipKindVm::Audio,
+            source_offset_ticks: 11025,
+            source_rate_hz: 44100,
+            ..Default::default()
+        };
+        assert_eq!(a.source_offset_label(), "250 ms");
+        assert_eq!(b.source_offset_label(), a.source_offset_label());
+        vm.clips = vec![a.clone(), b.clone()];
+        vm.selected_clip_id = 1;
+        vm.selected_clip_ids = vec![1, 2];
+        assert!(!vm.compute_multi_select_summary().clips.offset_mixed);
+        vm.clips[1].source_offset_ticks = 12000;
+        assert!(vm.compute_multi_select_summary().clips.offset_mixed);
+        b.source_offset_ticks = 1;
+        assert_eq!(b.source_offset_label(), "1 fr");
+        a.source_offset_ticks = 48000 * 65;
+        assert_eq!(a.source_offset_label(), "01:05.0");
+        a.source_rate_hz = 0;
+        assert_eq!(a.source_offset_label(), "3120000 fr");
+    }
 
     #[test]
     fn inspector_times_follow_the_midi_editors_project_measures() {
@@ -1353,12 +1421,12 @@ mod tests {
             .do_(&mut project, Edit::SetMeterMap { meter_map })
             .unwrap();
         let vm = StudioViewModel::from_project(&project, None);
-        assert_eq!(clip_duration(&vm, 0., 20. * PPQ), "6.0.0");
-        assert_eq!(clip_position(&vm, 14. * PPQ), "5.1.1");
-        assert_eq!(clip_position(&vm, 16.5 * PPQ), "5.6.1");
-        assert_eq!(clip_duration(&vm, 14. * PPQ, 2.75 * PPQ), "0.5.2");
-        assert_eq!(clip_duration(&vm, 11. * PPQ, 3.75 * PPQ), "1.1.2");
-        assert_eq!(clip_duration(&vm, 1.5 * PPQ, 2.5 * PPQ), "0.2.2");
+        assert_eq!(vm.musical_duration(0., 20. * PPQ), "6.0.0");
+        assert_eq!(vm.musical_position(14. * PPQ), "5.1.1");
+        assert_eq!(vm.musical_position(16.5 * PPQ), "5.6.1");
+        assert_eq!(vm.musical_duration(14. * PPQ, 2.75 * PPQ), "0.5.2");
+        assert_eq!(vm.musical_duration(11. * PPQ, 3.75 * PPQ), "1.1.2");
+        assert_eq!(vm.musical_duration(1.5 * PPQ, 2.5 * PPQ), "0.2.2");
     }
 
     #[test]

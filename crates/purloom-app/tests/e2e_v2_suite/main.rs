@@ -10,6 +10,7 @@
 //! and clean up temporary directories on drop.
 
 mod audio_clip_mute;
+mod clip_dock;
 mod dock_scroll;
 mod harness;
 mod mpe_render;
@@ -23,4 +24,5 @@ mod tier1;
 mod tier2;
 mod tier3;
 mod tier4;
+mod time_selection;
 mod wp1d_responsive_and_containers;

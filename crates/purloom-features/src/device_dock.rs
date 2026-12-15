@@ -1,5 +1,15 @@
 //! Bottom Dock (`设备 | 片段 | 混音台` tabs): Horizontal Device Chain cards or Night Mixer.
 
+#[path = "clip_dock_loop.rs"]
+mod clip_loop;
+#[path = "clip_dock_scrub.rs"]
+mod clip_scrub;
+#[path = "clip_dock_timing.rs"]
+mod clip_timing;
+#[path = "clip_dock_warp.rs"]
+mod clip_warp;
+pub use clip_warp::CLIP_WARP_MODES;
+
 #[path = "device_cards.rs"]
 mod cards;
 
@@ -21,11 +31,7 @@ pub use cards::{
     EQ_FREQ_MIN_HZ, EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EQ_Q_MAX, EQ_Q_MIN,
 };
 
-use std::sync::Arc;
-
-use purloom_gfx::{
-    Color, Command, HighFreqOverlay, LineCapStyle, PathData, Point, Rect, StrokeStyle,
-};
+use purloom_gfx::{Color, Command, HighFreqOverlay, Point, Rect};
 use purloom_ui_core::{
     radius, type_scale, BottomTab, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign,
     WidgetId, Workspace, ZLayer, PPQ, SMALL_TARGET_SLOP,
@@ -427,8 +433,6 @@ impl ClipFollowAction {
     }
 }
 
-pub const CLIP_WARP_MODES: &[&str] = &["关闭", "Repitch", "Stretch", "Beats", "Tones", "Texture"];
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipEditorExtras {
     pub fine_pitch_cents: i32,
@@ -444,7 +448,7 @@ impl Default for ClipEditorExtras {
     fn default() -> Self {
         Self {
             fine_pitch_cents: 0,
-            warp_mode: "Stretch".to_owned(),
+            warp_mode: "关闭".to_owned(),
             stretch_ratio: 1.0,
             loop_start_bars: 0.0,
             follow_action: ClipFollowAction::None,
@@ -456,25 +460,11 @@ impl Default for ClipEditorExtras {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClipDockState {
+    scrub: Option<clip_scrub::Draft>,
     pub per_clip: Vec<(u64, ClipEditorExtras)>,
 }
 
 impl ClipDockState {
-    pub fn sync_from_vm(&mut self, vm: &StudioViewModel) {
-        for c in &vm.clips {
-            if !self.per_clip.iter().any(|(id, _)| *id == c.id) {
-                let mut ex = ClipEditorExtras::default();
-                if !c.stretch_mode.trim().is_empty() {
-                    ex.warp_mode = c.stretch_mode.clone();
-                } else if c.kind == ClipKindVm::Midi {
-                    ex.warp_mode = "关闭".to_owned();
-                }
-                ex.follow_bars = c.loop_bars.max(1.0);
-                self.per_clip.push((c.id, ex));
-            }
-        }
-    }
-
     pub fn extras(&self, clip_id: u64) -> ClipEditorExtras {
         self.per_clip
             .iter()
@@ -946,9 +936,11 @@ fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> 
         (body.bottom() - header_rect.bottom() - 8.0).max(0.0),
     );
     if clip.kind == ClipKindVm::Midi {
-        let summary_w = (content.width * 0.36)
-            .clamp(240.0, 360.0)
-            .min((content.width - 270.0).max(76.0));
+        let summary_w = if content.width >= 520. {
+            190.
+        } else {
+            content.width.min(80.)
+        };
         let transpose_knob = Rect::new(
             content.x,
             content.y,
@@ -962,7 +954,7 @@ fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> 
             content.height,
         );
         let docked_piano_roll = (preview_rect.width >= 260.0 && preview_rect.height >= 84.0)
-            .then(|| crate::piano_roll::layout_piano_roll(preview_rect, vm));
+            .then(|| crate::piano_roll::layout_docked_piano_roll(preview_rect, vm));
         return Some(ClipDockLayout {
             clip_id: clip.id,
             header_rect,
@@ -991,8 +983,8 @@ fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> 
         Rect::ZERO
     };
 
-    let (left_w, preview_rect) = if content.width >= 440.0 {
-        let lw = (content.width * 0.48).clamp(260.0, 440.0);
+    let (left_w, preview_rect) = if content.width >= 414.0 {
+        let lw = (content.width * 0.48).clamp(284.0, 440.0);
         let gap = 10.0;
         let pr = Rect::new(
             content.x + lw + gap,
@@ -2025,7 +2017,6 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
             (ID_CLIP_DOCK_FADE_IN, clip.fade_in_knob),
             (ID_CLIP_DOCK_FADE_OUT, clip.fade_out_knob),
             (ID_CLIP_DOCK_STRETCH_RATIO, clip.stretch_ratio_field),
-            (ID_CLIP_DOCK_LOOP_START, clip.loop_start_field),
             (ID_CLIP_DOCK_LOOP_LEN, clip.loop_len_field),
         ] {
             if !r.is_empty() {
@@ -2040,6 +2031,13 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                     .auto_slop(),
                 );
             }
+        }
+        if !clip.loop_start_field.is_empty() {
+            hits.add(
+                HitRegion::new(ID_CLIP_DOCK_LOOP_START, clip.loop_start_field, Sense::HOVER)
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::NotAllowed),
+            );
         }
         for (id, r) in [
             (ID_CLIP_DOCK_MUTE, clip.mute_btn),
@@ -2642,23 +2640,32 @@ pub fn paint_dock_full(
             );
         }
     } else if ws.bottom_tab == BottomTab::Clip {
-        let dot_x = layout.tab_bar.right() + 14.0;
-        ctx.cmds.push(Command::Circle {
-            center: Point::new(dot_x, layout.header.center().y),
-            radius: 3.0,
-            color: track_color,
-        });
-        let clip_name = vm
-            .clip_edit_target()
-            .map_or("未选择片段", |c| c.title.as_str());
-        ctx.text.draw_label(
-            clip_name,
-            &type_scale::LABEL_12,
-            Rect::new(dot_x + 8.0, layout.header.y, 180.0, layout.header.height),
-            TextAlign::Start,
-            pal.ink,
-            ctx.cmds,
-        );
+        use crate::track_identity::{TrackIdentity, GAP, WIDTH};
+        let mut x = layout.tab_bar.right() + 10.;
+        let clip = vm.clip_edit_target();
+        let title = if let Some(mark) = clip.and_then(|c| TrackIdentity::find(vm, c.track_id)) {
+            mark.paint(
+                ctx,
+                Rect::new(x, layout.header.center().y - 10., WIDTH, 20.),
+                true,
+                false,
+            );
+            x += WIDTH + GAP;
+            mark.track.name.as_str()
+        } else {
+            clip.map_or("未选择片段", |c| c.title.as_str())
+        };
+        let w = (layout.header.right() - x - 10.).max(0.);
+        if w >= 24. {
+            ctx.text.draw_label(
+                title,
+                &type_scale::LABEL_12,
+                Rect::new(x, layout.header.y, w, layout.header.height),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+        }
     } else {
         if layout.modular_graph.is_none() {
             layout.rack_header.paint(ctx, vm, input);
@@ -2766,6 +2773,16 @@ pub fn paint_dock_full(
             track_color,
             input,
             overlay.as_deref_mut(),
+        );
+    } else if ws.bottom_tab == BottomTab::Clip {
+        draw_well(layout.body, radius::CARD, Some(pal.canvas), pal, ctx.cmds);
+        ctx.text.draw_label(
+            "在编排中选择要编辑的片段",
+            &type_scale::BODY_12,
+            layout.body,
+            TextAlign::Center,
+            pal.sub,
+            ctx.cmds,
         );
     } else {
         ctx.cmds.push(Command::PushClip(layout.body));
@@ -3337,12 +3354,9 @@ fn paint_clip_dock_editor(
 
     let extras = clip_state.extras(clip.id);
     let is_midi = clip.kind == ClipKindVm::Midi;
-    let bar_ticks = vm.bar_ticks().max(1.0);
-    let start_bar = (clip.start_tick / bar_ticks) + 1.0;
-    let length_bars = clip.length_ticks / bar_ticks;
+    let loop_ticks = clip_state.loop_preview(clip);
     let fade_in_beats = (clip.fade_in_ticks / PPQ) as f32;
     let fade_out_beats = (clip.fade_out_ticks / PPQ) as f32;
-    let ph_rel_beats = ((vm.playhead_tick - clip.start_tick) / PPQ).max(0.0);
 
     // 1. Overview Header Bar
     let hdr = clip_ed.header_rect;
@@ -3358,28 +3372,13 @@ fn paint_clip_dock_editor(
         .fold(hdr.right(), f32::min);
     let title_w = (hdr_right_lim - (hdr.x + 12.0) - 6.0).max(0.0);
     if title_w >= 24.0 {
-        let title = format!(
-            "{} · {}  起 {:.1} 小节  长 {:.1} 小节  播放头 +{:.1} 拍",
-            clip.title,
-            if is_midi {
-                "MIDI 片段"
-            } else {
-                "音频片段"
-            },
-            start_bar,
-            length_bars,
-            ph_rel_beats
-        );
-        ctx.text.draw_label(
-            &title,
-            &type_scale::LABEL_12,
-            Rect::new(hdr.x + 12.0, hdr.y, title_w, hdr.height),
-            TextAlign::Start,
-            pal.ink,
-            ctx.cmds,
+        clip_timing::paint_title(
+            ctx,
+            vm,
+            clip,
+            Rect::new(hdr.x + 12., hdr.y, title_w, hdr.height),
         );
     }
-
     if !clip_ed.mute_btn.is_empty() {
         draw_pill_button(
             ctx,
@@ -3432,10 +3431,11 @@ fn paint_clip_dock_editor(
     // 2. Knobs: Gain / Transpose / Fine Pitch / Fade In / Fade Out
     let gain_n = ((clip.gain_db + 24.0) / 36.0).clamp(0.0, 1.0);
     let gain_txt = format!("{:+.1} dB", clip.gain_db);
-    let trans_n = ((clip.transpose as f32 + 24.0) / 48.0).clamp(0.0, 1.0);
+    let trans_n = clip.transpose_norm();
     let trans_txt = format!("{:+} st", clip.transpose);
-    let fine_n = ((extras.fine_pitch_cents as f32 + 50.0) / 100.0).clamp(0.0, 1.0);
-    let fine_txt = format!("{:+} ct", extras.fine_pitch_cents);
+    let cents = clip_state.fine_preview(clip);
+    let fine_n = ((cents as f32 + 50.0) / 100.0).clamp(0.0, 1.0);
+    let fine_txt = format!("{cents:+} ct");
     let fi_n = (fade_in_beats / 4.0).clamp(0.0, 1.0);
     let fi_txt = format!("{:.2} b", fade_in_beats);
     let fo_n = (fade_out_beats / 4.0).clamp(0.0, 1.0);
@@ -3510,15 +3510,25 @@ fn paint_clip_dock_editor(
     }
 
     if is_midi && clip.id == vm.selected_clip_id {
-        let x = clip_ed.transpose_knob.right() + 10.0;
-        let width = clip_ed.preview_rect.x - x - 8.0;
-        let y = clip_ed.transpose_knob.y;
-        if width >= 90.0 && clip_ed.transpose_knob.height >= 54.0 {
+        let knob = clip_ed.transpose_knob;
+        let stacked = clip_ed.preview_rect.x - knob.right() < 100.;
+        let (x, y, w, align) = if stacked {
+            (knob.x, knob.bottom() + 8., knob.width, TextAlign::Center)
+        } else {
+            let x = knob.right() + 10.;
+            (
+                x,
+                knob.y + 8.,
+                clip_ed.preview_rect.x - x - 8.,
+                TextAlign::Start,
+            )
+        };
+        if w >= 72. && y + 16. <= clip_ed.preview_rect.bottom() {
             ctx.text.draw_label(
                 &format!("{} 个音符", vm.midi_notes.len()),
                 &type_scale::LABEL_12,
-                Rect::new(x, y + 2.0, width, 16.0),
-                TextAlign::Start,
+                Rect::new(x, y, w, 16.),
+                align,
                 pal.ink,
                 ctx.cmds,
             );
@@ -3532,39 +3542,53 @@ fn paint_clip_dock_editor(
                     loud = loud.max(note.velocity);
                 }
                 let name = |p| crate::piano_roll::pitch_label(p).unwrap_or_default();
-                for (i, text) in [
-                    format!("音域  {} – {}", name(lo), name(hi)),
-                    format!("力度  {soft} – {loud}"),
-                ]
-                .iter()
-                .enumerate()
-                {
-                    ctx.text.draw_label(
-                        text,
-                        &type_scale::CAPTION_10,
-                        Rect::new(x, y + 20.0 + i as f32 * 16.0, width, 15.0),
-                        TextAlign::Start,
-                        pal.sub,
-                        ctx.cmds,
-                    );
+                let range = if lo == hi {
+                    name(lo)
+                } else {
+                    format!("{}–{}", name(lo), name(hi))
+                };
+                let pitch = if stacked {
+                    range
+                } else {
+                    format!("音域  {range}")
+                };
+                let velocity = if soft == loud {
+                    format!("力度 {soft}")
+                } else {
+                    format!("力度 {soft}–{loud}")
+                };
+                for (i, text) in [pitch, velocity].iter().enumerate() {
+                    let row_y = y + 20. + 16. * i as f32;
+                    if row_y + 15. <= clip_ed.preview_rect.bottom() {
+                        ctx.text.draw_label(
+                            text,
+                            &type_scale::CAPTION_10,
+                            Rect::new(x, row_y, w, 15.),
+                            align,
+                            pal.sub,
+                            ctx.cmds,
+                        );
+                    }
                 }
             }
         }
     }
-
     // 3. Secondary Clip Controls: Warp Mode / Stretch Ratio / Linked Envelope / Loop Start-Len / Follow Action
     if !clip_ed.warp_mode_btn.is_empty() {
-        let warp_lbl = format!("Warp: {}", extras.warp_mode);
+        let mode = vm
+            .clip_warp(clip.id)
+            .map_or(extras.warp_mode.as_str(), |w| w.mode.as_str());
+        let warp_lbl = format!("变速 {mode}");
         draw_select_chip(
             ctx,
             clip_ed.warp_mode_btn,
             &warp_lbl,
-            WidgetState::from_input(ID_CLIP_DOCK_WARP_MODE, input)
-                .active(extras.warp_mode != "关闭"),
+            WidgetState::from_input(ID_CLIP_DOCK_WARP_MODE, input).active(mode != "关闭"),
         );
     }
+    let active_ratio = clip_state.ratio(vm, clip.id);
     if !clip_ed.stretch_ratio_field.is_empty() {
-        let stretch_lbl = format!("比例 {:.2}×", extras.stretch_ratio);
+        let stretch_lbl = format!("比例 {active_ratio:.2}×");
         draw_scrub_field(
             ctx,
             clip_ed.stretch_ratio_field,
@@ -3579,28 +3603,27 @@ fn paint_clip_dock_editor(
             ctx,
             clip_ed.env_link_btn,
             Some(if extras.envelope_linked {
-                "包络 关联"
+                "关联草稿"
             } else {
-                "包络 独立"
+                "独立草稿"
             }),
             Some(Icon::Link),
-            PillVariant::Neutral,
+            PillVariant::Ghost,
             WidgetState::from_input(ID_CLIP_DOCK_ENV_LINK, input).active(extras.envelope_linked),
         );
     }
     if !clip_ed.loop_start_field.is_empty() {
-        let ls_lbl = format!("起 {:.2} 小节", extras.loop_start_bars + 1.0);
-        draw_scrub_field(
+        draw_pill_button(
             ctx,
             clip_ed.loop_start_field,
-            &ls_lbl,
+            Some("从片头循环"),
             None,
-            TextAlign::Center,
-            WidgetState::from_input(ID_CLIP_DOCK_LOOP_START, input),
+            PillVariant::Ghost,
+            WidgetState::NORMAL.disabled(true),
         );
     }
     if !clip_ed.loop_len_field.is_empty() {
-        let ll_lbl = format!("长 {:.2} 小节", clip.loop_bars.max(0.25));
+        let ll_lbl = format!("长 {}", clip.loop_label(vm, loop_ticks));
         draw_scrub_field(
             ctx,
             clip_ed.loop_len_field,
@@ -3611,21 +3634,22 @@ fn paint_clip_dock_editor(
         );
     }
     if !clip_ed.follow_action_btn.is_empty() {
+        let draft = match extras.follow_action {
+            ClipFollowAction::None => "后续草稿".to_owned(),
+            action => action.label().replace("后续: ", "草稿 · "),
+        };
         draw_select_chip(
             ctx,
             clip_ed.follow_action_btn,
-            extras.follow_action.label(),
+            &draft,
             WidgetState::from_input(ID_CLIP_DOCK_FOLLOW_ACTION, input)
                 .active(extras.follow_action != ClipFollowAction::None),
         );
     }
-    let active_ratio = vm
-        .clip_warp(clip.id)
-        .map_or(extras.stretch_ratio, |w| w.ratio);
     for (idx, &(ratio, r)) in clip_ed.warp_ratio_chips.iter().enumerate() {
         if !r.is_empty() {
             let lbl = format!("{ratio:.1}x");
-            let active = (active_ratio - ratio).abs() < 0.04;
+            let active = (active_ratio - ratio).abs() <= 0.001;
             draw_pill_button(
                 ctx,
                 r,
@@ -3680,6 +3704,7 @@ fn paint_clip_dock_editor(
             radius: radius::CONTROL,
         });
 
+        let pr = clip_ed.preview_time_bounds(clip.kind);
         let ruler_h = 18.0;
         let ruler_r = Rect::new(pr.x, pr.y, pr.width, ruler_h);
         ctx.cmds.push(Command::Rect {
@@ -3687,69 +3712,43 @@ fn paint_clip_dock_editor(
             radius: 0.0,
             color: pal.sheet_2.with_alpha(0.65),
         });
-        let total_bars = length_bars.ceil().max(1.0) as u32;
-        let bar_w = pr.width / length_bars.max(0.25) as f32;
-        for b in 0..=total_bars {
-            let bx = pr.x + b as f32 * bar_w;
-            if bx > pr.right() {
-                break;
-            }
-            ctx.cmds.push(Command::Line {
-                from: Point::new(bx, pr.y),
-                to: Point::new(bx, pr.bottom()),
-                width: 0.75,
-                color: pal.line.with_alpha(0.5),
-            });
-            if b < total_bars && bar_w >= 18.0 {
-                let lbl = format!("{}", (start_bar.floor() as u32) + b);
-                ctx.text.draw_label(
-                    &lbl,
-                    &type_scale::CAPTION_10,
-                    Rect::new(bx + 3.0, ruler_r.y, 24.0, ruler_h),
-                    TextAlign::Start,
-                    pal.muted,
-                    ctx.cmds,
-                );
-            }
-        }
+        clip_timing::paint_ruler(ctx, vm, clip, pr, ruler_r);
 
-        if !is_midi && clip.loop_enabled && length_bars > 0.0 {
-            let ls_frac = (extras.loop_start_bars / length_bars as f32).clamp(0.0, 0.95);
-            let ll_frac =
-                (clip.loop_bars.max(0.25) / length_bars as f32).clamp(0.05, 1.0 - ls_frac);
-            let lx = pr.x + ls_frac * pr.width;
-            let lw = (ll_frac * pr.width).max(6.0);
-            ctx.cmds.push(Command::Rect {
-                rect: Rect::new(lx, ruler_r.y + 2.0, lw, 4.0),
-                radius: 2.0,
-                color: pal.playhead,
-            });
-        }
-
-        if !is_midi {
-            let env_tag = if extras.envelope_linked {
-                "关联包络"
+        if !is_midi
+            && (clip.loop_enabled || clip_state.loop_preview_active(clip))
+            && clip.length_ticks > 0.0
+        {
+            let width =
+                (pr.width * (loop_ticks as f64 / clip.length_ticks) as f32).clamp(1., pr.width);
+            let y = ruler_r.bottom() - 2.;
+            let accent = if clip.loop_enabled {
+                pal.playhead
             } else {
-                "独立包络"
+                pal.muted
             };
-            ctx.text.draw_label(
-                env_tag,
-                &type_scale::CAPTION_10,
-                Rect::new(pr.x + 6.0, ruler_r.y, (pr.width - 12.0).max(0.0), ruler_h),
-                TextAlign::End,
-                if extras.envelope_linked {
-                    pal.select
-                } else {
-                    pal.playhead
-                },
-                ctx.cmds,
-            );
+            ctx.cmds.push(Command::Rect {
+                rect: Rect::new(pr.x, y, width, 2.),
+                radius: 0.,
+                color: accent,
+            });
+            if width < pr.width - 1. {
+                ctx.cmds.push(Command::Rect {
+                    rect: Rect::new(pr.x + width, y, 1., pr.bottom() - y),
+                    radius: 0.,
+                    color: accent.with_alpha(0.7),
+                });
+                ctx.cmds.push(Command::Rect {
+                    rect: Rect::new(pr.x, y + 2., width, pr.bottom() - y - 2.),
+                    radius: 0.,
+                    color: accent.with_alpha(0.07),
+                });
+            }
         }
 
         let wave_r = Rect::new(
-            pr.x + 4.0,
+            pr.x,
             ruler_r.bottom() + 4.0,
-            (pr.width - 8.0).max(4.0),
+            pr.width,
             (pr.bottom() - ruler_r.bottom() - 8.0).max(8.0),
         );
         if is_midi {
@@ -3770,7 +3769,7 @@ fn paint_clip_dock_editor(
                     .max()
                     .unwrap_or(72)
                     .max(p_lo + 1);
-                let span_b = (clip.length_ticks / PPQ).max(1.0) as f32;
+                let span_b = (clip.length_ticks.max(1.0) / PPQ) as f32;
                 let span_p = (p_hi - p_lo + 1).max(1) as f32;
                 let note_h = (wave_r.height / span_p).clamp(2.5, 6.0);
                 for n in &vm.midi_notes {
@@ -3842,38 +3841,6 @@ fn paint_clip_dock_editor(
                 pal.muted,
                 ctx.cmds,
             );
-        }
-
-        if !is_midi {
-            // Linked vs Unlinked Clip Envelope preview curve
-            let mut env_path = PathData::new();
-            let env_pts: &[(f32, f32)] = if extras.envelope_linked {
-                &[(0.0, 0.38), (0.25, 0.25), (0.65, 0.30), (1.0, 0.22)]
-            } else {
-                &[(0.0, 0.60), (0.35, 0.20), (0.70, 0.55), (1.0, 0.32)]
-            };
-            for (i, &(tx, ty)) in env_pts.iter().enumerate() {
-                let pt = Point::new(wave_r.x + tx * wave_r.width, wave_r.y + ty * wave_r.height);
-                if i == 0 {
-                    env_path.move_to(pt);
-                } else {
-                    env_path.line_to(pt);
-                }
-            }
-            let mut env_st = StrokeStyle::new(
-                1.25,
-                if extras.envelope_linked {
-                    pal.select.with_alpha(0.75)
-                } else {
-                    pal.playhead.with_alpha(0.85)
-                },
-            );
-            env_st.cap = LineCapStyle::Round;
-            ctx.cmds.push(Command::Path {
-                path: Arc::new(env_path),
-                fill: None,
-                stroke: Some(env_st),
-            });
         }
 
         // Live Playhead vertical marker inside preview strip

@@ -875,24 +875,51 @@ pub(crate) fn resolve_context_hint(
                 .modifiers("Click Toggle"),
         );
     }
+    if id == inspector::ID_INSP_CLIP_OFFSET {
+        let clip = vm
+            .clip_edit_target()
+            .filter(|clip| clip.kind == ClipKindVm::Audio)?;
+        let hint = ContextHint::new("片段", "源偏移");
+        if vm.multi_select.clips.count > 1 && vm.multi_select.clips.offset_mixed {
+            return Some(hint.value("多种偏移"));
+        }
+        let value = if clip.source_rate_hz > 0 {
+            format!(
+                "{} · {} 帧 · {} Hz",
+                clip.source_offset_label(),
+                clip.source_offset_ticks,
+                clip.source_rate_hz
+            )
+        } else {
+            format!("{} 帧", clip.source_offset_ticks)
+        };
+        return Some(hint.value(value));
+    }
     if id == device_dock::ID_CLIP_DOCK_GAIN || id == inspector::ID_INSP_CLIP_GAIN {
         let val = vm
-            .selected_clip()
+            .clip_edit_target()
             .map_or_else(|| "—".to_owned(), |c| format!("{:+.1} dB", c.gain_db));
         return Some(
-            ContextHint::new("Clip", "片段增益")
+            ContextHint::new("片段", "片段增益")
                 .value(val)
                 .modifiers("Drag Adjust · Shift Fine · DblClick Type/Reset"),
         );
     }
     if id == device_dock::ID_CLIP_DOCK_TRANSPOSE || id == inspector::ID_INSP_CLIP_TRANSPOSE {
-        let val = vm
-            .selected_clip()
-            .map_or_else(|| "—".to_owned(), |c| format!("{:+} st", c.transpose));
+        let val = vm.clip_edit_target().map_or_else(
+            || "—".to_owned(),
+            |c| {
+                if c.fine_pitch_cents == 0 || id == device_dock::ID_CLIP_DOCK_TRANSPOSE {
+                    format!("{:+} 半音", c.transpose)
+                } else {
+                    format!("{:+.2} 半音", c.pitch())
+                }
+            },
+        );
         return Some(
-            ContextHint::new("Clip", "片段移调")
+            ContextHint::new("片段", "片段移调")
                 .value(val)
-                .modifiers("Drag Adjust · Scroll Step · DblClick Type/Reset"),
+                .modifiers("拖动调整 · 滚轮步进 · 双击输入"),
         );
     }
     if id == device_dock::ID_CLIP_DOCK_FADE_IN || id == comping::ID_COMP_SCRUB_FADE_IN {
@@ -907,12 +934,44 @@ pub(crate) fn resolve_context_hint(
                 .modifiers("Drag Adjust · Shift Fine · DblClick Type"),
         );
     }
+    if id == device_dock::ID_CLIP_DOCK_PITCH_FINE {
+        let clip = vm.clip_edit_target()?;
+        return Some(
+            ContextHint::new("片段", "音高微调")
+                .value(format!("{:+} 音分", clip.fine_pitch_cents))
+                .modifiers("上下拖动 · Shift 精调 · 双击归零 · Esc 取消"),
+        );
+    }
+    if id == device_dock::ID_CLIP_DOCK_WARP_MODE {
+        return Some(ContextHint::new("片段", "变速模式").modifiers("点击切换处理方式"));
+    }
+    if id == device_dock::ID_CLIP_DOCK_STRETCH_RATIO {
+        return Some(
+            ContextHint::new("片段", "拉伸比例")
+                .modifiers("上下拖动 · Shift 精调 · 双击还原 · Esc 取消"),
+        );
+    }
+    if id == device_dock::ID_CLIP_DOCK_LOOP_START {
+        return Some(
+            ContextHint::new("片段", "循环起点")
+                .value("固定在片头")
+                .modifiers("不改变源文件偏移"),
+        );
+    }
+    if id == device_dock::ID_CLIP_DOCK_LOOP_LEN {
+        let clip = vm.clip_edit_target()?;
+        return Some(
+            ContextHint::new("片段", "循环长度")
+                .value(format!("{} tick", clip.loop_ticks()))
+                .modifiers("上下拖动 · Shift 微调 · 双击跟随片段 · Esc 取消"),
+        );
+    }
     if id == device_dock::ID_CLIP_DOCK_MUTE {
         let clip = vm
             .selected_clip()
             .filter(|clip| clip.kind == ClipKindVm::Audio)?;
         return Some(
-            ContextHint::new("Clip", "片段静音")
+            ContextHint::new("片段", "片段静音")
                 .value(if clip.muted { "开启" } else { "关闭" })
                 .modifiers(if clip.muted {
                     "单击 恢复当前片段"
@@ -921,14 +980,24 @@ pub(crate) fn resolve_context_hint(
                 }),
         );
     }
+    if id == device_dock::ID_CLIP_DOCK_ENV_LINK || id == device_dock::ID_CLIP_DOCK_FOLLOW_ACTION {
+        let name = if id == device_dock::ID_CLIP_DOCK_ENV_LINK {
+            "包络关联草稿"
+        } else {
+            "后续动作草稿"
+        };
+        return Some(
+            ContextHint::new("片段", name).modifiers("仅保留在当前界面，不影响回放或导出"),
+        );
+    }
     if id == device_dock::ID_CLIP_DOCK_LOOP || id == inspector::ID_INSP_CLIP_LOOP {
         let val =
             vm.selected_clip()
                 .map_or("—", |c| if c.loop_enabled { "开启" } else { "关闭" });
         return Some(
-            ContextHint::new("Clip", "片段循环")
+            ContextHint::new("片段", "片段循环")
                 .value(val)
-                .modifiers("Click Toggle"),
+                .modifiers("点击切换"),
         );
     }
     if id == device_dock::ID_CLIP_DOCK_OPEN_EDIT {

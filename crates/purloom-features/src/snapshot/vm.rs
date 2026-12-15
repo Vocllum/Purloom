@@ -415,6 +415,8 @@ impl StudioViewModel {
                 .clip_color(clip.id)
                 .map(|[r, g, b, a]| Color::rgba(r, g, b, a))
                 .or_else(|| tr_vm.and_then(|t| t.custom_color));
+            let (transpose, fine_pitch_cents) =
+                ClipVm::pitch_parts(mix.map_or(0., |m| m.pitch_semitones));
             let stretch_mode = project
                 .clip_warp_spec(clip.id)
                 .map_or_else(|| "Elastic · Mono".to_owned(), |w| format!("{:?}", w.mode));
@@ -430,14 +432,20 @@ impl StudioViewModel {
                 muted: mix.is_some_and(|m| m.muted),
                 fade_in_ticks: mix.map_or(0.0, |m| m.fade_in_ticks.0 as f64),
                 fade_out_ticks: mix.map_or(0.0, |m| m.fade_out_ticks.0 as f64),
+                loop_length_ticks: mix.and_then(|m| m.loop_length_ticks).map(|t| t.0),
                 loop_bars: mix
                     .and_then(|m| m.loop_length_ticks)
                     .map_or((len / vm.bar_ticks()) as f32, |lt| {
                         (lt.0 as f64 / vm.bar_ticks()) as f32
                     }),
                 gain_db: mix.map_or(0.0, |m| m.gain_db),
-                transpose: mix.map_or(0, |m| m.pitch_semitones.round() as i32),
+                transpose,
+                fine_pitch_cents,
                 source_offset_ticks: clip.source_offset,
+                source_rate_hz: project
+                    .assets()
+                    .get(&clip.asset)
+                    .map_or(0, |asset| asset.sample_rate),
                 loop_enabled: mix.is_some_and(|m| m.loop_enabled),
                 stretch_mode,
                 peaks: Vec::new(),
@@ -477,6 +485,7 @@ impl StudioViewModel {
                 muted: false,
                 fade_in_ticks: mix.map_or(0.0, |m| m.fade_in_ticks.0 as f64),
                 fade_out_ticks: mix.map_or(0.0, |m| m.fade_out_ticks.0 as f64),
+                loop_length_ticks: mix.and_then(|m| m.loop_length_ticks).map(|t| t.0),
                 loop_bars: mix
                     .and_then(|m| m.loop_length_ticks)
                     .map_or((len / vm.bar_ticks()) as f32, |lt| {
@@ -484,7 +493,9 @@ impl StudioViewModel {
                     }),
                 gain_db: mix.map_or(0.0, |m| m.gain_db),
                 transpose: mix.map_or(0, |m| m.pitch_semitones.round() as i32),
+                fine_pitch_cents: 0,
                 source_offset_ticks: 0,
+                source_rate_hz: 0,
                 loop_enabled: mix.is_some_and(|m| m.loop_enabled),
                 stretch_mode: String::new(),
                 peaks: Vec::new(),
@@ -568,7 +579,7 @@ impl StudioViewModel {
         if self.view_mode == ViewMode::Comp {
             self.comp_reference_clip()
         } else {
-            self.selected_clip().or_else(|| self.clips.first())
+            self.selected_clip()
         }
     }
 

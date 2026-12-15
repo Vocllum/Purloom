@@ -85,7 +85,7 @@ fn pump_ctrl_until(
     false
 }
 
-fn render_project_offline(ctrl: &V2Controller, frames: u64) -> Vec<f32> {
+pub(super) fn render_project_offline(ctrl: &V2Controller, frames: u64) -> Vec<f32> {
     let project = ctrl.studio().project();
     let folder = ctrl
         .studio()

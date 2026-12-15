@@ -183,8 +183,8 @@ impl Notes {
                     let start = vm.selected_clip().map_or(0., |c| c.start_tick)
                         + (f64::from(n.start_beat) * PPQ).round();
                     let end = start + (f64::from(n.len_beats) * PPQ).round();
-                    let first = super::clip_position(vm, start);
-                    let last = super::clip_position(vm, end);
+                    let first = vm.musical_position(start);
+                    let last = vm.musical_position(end);
                     if first == last {
                         format!("{first} · {:.0} tick", end - start)
                     } else {

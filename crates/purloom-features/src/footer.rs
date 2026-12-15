@@ -994,6 +994,49 @@ pub fn parse_hint_line(raw: &str) -> HintSegments {
     }
 }
 
+fn workspace_hint(vm: &StudioViewModel, ws: &Workspace) -> HintSegments {
+    match ws.hover_hint.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => parse_hint_line(raw),
+        _ if ws.bottom_open
+            && ws.bottom_tab == purloom_ui_core::BottomTab::Clip
+            && matches!(
+                vm.view_mode,
+                ViewMode::Arrange | ViewMode::Mix | ViewMode::Comp
+            ) =>
+        {
+            let Some(clip) = vm.clip_edit_target() else {
+                return HintSegments {
+                    target_path: "片段".into(),
+                    control_name: "请在编排区选择一个片段".into(),
+                    ..Default::default()
+                };
+            };
+            let path = vm
+                .tracks
+                .iter()
+                .find(|t| t.id == clip.track_id)
+                .map_or("片段", |t| t.name.as_str());
+            HintSegments {
+                target_path: path.into(),
+                control_name: clip.title.clone(),
+                value_mod: format!(
+                    "{} · {}",
+                    vm.musical_position(clip.start_tick),
+                    vm.timecode_between(clip.start_tick, clip.start_tick + clip.length_ticks)
+                ),
+                is_modulated: false,
+                modifiers: if clip.kind == crate::ClipKindVm::Audio {
+                    "单击波形定位 · Space 播放"
+                } else {
+                    "钢琴卷帘 · Space 播放"
+                }
+                .into(),
+            }
+        }
+        _ => default_hint_for_vm(vm),
+    }
+}
+
 /// Builds a fallback contextual hint from the current `StudioViewModel` selection/view state.
 pub fn default_hint_for_vm(vm: &StudioViewModel) -> HintSegments {
     match vm.view_mode {
@@ -1699,10 +1742,7 @@ pub(crate) fn paint_footer_layers(
     );
 
     // Center segmented contextual hint
-    let segs = match ws.hover_hint.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => parse_hint_line(raw),
-        _ => default_hint_for_vm(vm),
-    };
+    let segs = workspace_hint(vm, ws);
     paint_hint_bar(ctx, layout.hint_rect, &segs);
 
     // Right: real-time Audio Engine status badges (CPU %, PDC ms/smp, SampleRate / Buffer)
@@ -1714,6 +1754,39 @@ pub(crate) fn paint_footer_layers(
 mod tests {
     use super::*;
     use purloom_ui_core::{ThemeCraft, ThemeId};
+
+    #[test]
+    fn clip_dock_status_describes_the_selected_clip_and_leaves_device_hints_on_the_device_tab() {
+        let mut vm = crate::snapshot::test_fixture_vm();
+        vm.view_mode = ViewMode::Arrange;
+        vm.selected_clip_id = vm.clips[0].id;
+        vm.selected_clip_ids = vec![vm.selected_clip_id];
+        vm.selected_track_id = vm.clips[0].track_id;
+        vm.clips[0].title = "Drum take A".into();
+        vm.clips[0].start_tick = 3840.;
+        vm.clips[0].length_ticks = 960.;
+        vm.bpm = 120.;
+        let mut ws = Workspace {
+            bottom_open: true,
+            bottom_tab: purloom_ui_core::BottomTab::Clip,
+            ..Default::default()
+        };
+        let fallback = default_hint_for_vm(&vm);
+        let active = workspace_hint(&vm, &ws);
+        assert_eq!(active.control_name, "Drum take A");
+        assert!(
+            active.value_mod.contains("2.1.1") && active.value_mod.contains("00:00.500"),
+            "{active:?}"
+        );
+        ws.hover_hint = Some("片段 › 增益 · +4 dB".into());
+        assert_eq!(workspace_hint(&vm, &ws).control_name, "增益");
+        ws.hover_hint = None;
+        ws.bottom_open = false;
+        assert_eq!(workspace_hint(&vm, &ws), fallback);
+        ws.bottom_open = true;
+        ws.bottom_tab = purloom_ui_core::BottomTab::Devices;
+        assert_eq!(workspace_hint(&vm, &ws), fallback);
+    }
 
     #[test]
     fn hint_parser_separates_target_control_value_mod_and_modifiers() {

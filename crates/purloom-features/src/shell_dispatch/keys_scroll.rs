@@ -554,7 +554,8 @@ impl V2Workbench {
             let cid = self.vm.clip_edit_target().map_or(0, |c| c.id);
             if let Some(c) = self.vm.clips.iter_mut().find(|c| c.id == cid) {
                 let delta_st = if wheel_y > 0.0 { 1 } else { -1 };
-                c.transpose = (c.transpose + delta_st).clamp(-24, 24);
+                let limit = c.transpose_limit() as i32;
+                c.transpose = (c.transpose + delta_st).clamp(-limit, limit);
                 actions.push(V2Action::SetClipProperties {
                     clip_id: cid,
                     start_tick: None,

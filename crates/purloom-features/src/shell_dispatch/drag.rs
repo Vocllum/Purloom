@@ -950,8 +950,11 @@ impl V2Workbench {
             return;
         }
         match drag {
-            ActiveDrag::RangeSelect { .. } => {
+            ActiveDrag::RangeSelect { track_id, .. } => {
                 if let Some(ids) = self.arranger_range_clip_ids() {
+                    self.vm.selected_track_id = track_id;
+                    self.vm.selected_track_ids.clear();
+                    self.vm.selected_note_ids.clear();
                     self.vm.selected_clip_id = ids.first().copied().unwrap_or(0);
                     actions.push(V2Action::SetClipSelection(ids.clone()));
                     self.vm.selected_clip_ids = ids;
@@ -1579,11 +1582,11 @@ impl V2Workbench {
                     let hi = anchor_tick.max(cur_tick);
                     if (hi - lo) > 1.0 {
                         self.arranger_range = Some((track_id, lo, hi));
-                        let bar_ticks = self.vm.bar_ticks().max(1.0);
                         self.workspace.hover_hint = Some(format!(
-                            "区间选择 › 小节 {:.2} – {:.2}",
-                            lo / bar_ticks + 1.0,
-                            hi / bar_ticks + 1.0
+                            "时间选区 › {} – {} · {}",
+                            self.vm.musical_position(lo),
+                            self.vm.musical_position(hi),
+                            self.vm.timecode_between(lo, hi),
                         ));
                     } else {
                         self.arranger_range = None;
@@ -1951,7 +1954,13 @@ impl V2Workbench {
             Some(ActiveDrag::ClipTranspose {
                 clip_id, cur_st_f, ..
             }) => {
-                let next_f = (cur_st_f + scrub_delta(delta.y, 0.5, fine)).clamp(-24.0, 24.0);
+                let limit = self
+                    .vm
+                    .clips
+                    .iter()
+                    .find(|c| c.id == clip_id)
+                    .map_or(24., |clip| clip.transpose_limit());
+                let next_f = (cur_st_f + scrub_delta(delta.y, 0.5, fine)).clamp(-limit, limit);
                 let next = next_f.round() as i32;
                 if let Some(c) = self.vm.clips.iter_mut().find(|c| c.id == clip_id) {
                     c.transpose = next;

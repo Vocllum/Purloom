@@ -112,9 +112,33 @@ impl StudioViewModel {
     }
 
     pub(crate) fn timecode_at(&self, tick: f64) -> String {
-        let ms = self.elapsed_ms(tick);
-        format!("{:02}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
+        timecode(self.elapsed_ms(tick))
     }
+
+    pub(crate) fn timecode_between(&self, start: f64, end: f64) -> String {
+        timecode(self.elapsed_ms(start).abs_diff(self.elapsed_ms(end)))
+    }
+
+    pub(crate) fn musical_position(&self, tick: f64) -> String {
+        let (bar, beat, sub) = self.measure_at(tick).position(tick);
+        format!("{bar}.{beat}.{sub}")
+    }
+
+    pub(crate) fn musical_duration(&self, start: f64, duration: f64) -> String {
+        let origin = self.measure_at(start);
+        let elapsed = origin.start + duration.max(0.);
+        let (bar, beat, sub) = self.measure_at(elapsed).position(elapsed);
+        format!(
+            "{}.{}.{}",
+            bar.saturating_sub(origin.index + 1),
+            beat - 1,
+            sub - 1
+        )
+    }
+}
+
+fn timecode(ms: u64) -> String {
+    format!("{:02}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
 }
 
 #[cfg(test)]
@@ -147,6 +171,8 @@ mod tests {
         assert_eq!(vm.timecode_at(30_720.0), "00:17.600");
         assert_eq!(vm.timecode_at(31_200.0), "00:18.100");
         assert_eq!(vm.timecode_at(71_424.0), "01:00.000");
+        assert_eq!(vm.timecode_between(15_360., 31_200.), "00:08.500");
+        assert_eq!(vm.timecode_between(31_200., 15_360.), "00:08.500");
     }
 
     #[test]
