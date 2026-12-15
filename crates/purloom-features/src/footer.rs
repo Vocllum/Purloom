@@ -4,6 +4,7 @@
 //! - Right: Unified borderless `I1Well` Audio Engine telemetry strip (DSP CPU %, PDC, SampleRate/Buffer)
 //! - Overlay helper: `ToastQueue` + `layout_toast_stack` / `register_toast_stack_hits` / `paint_toast_stack` (`ZLayer::Toast`)
 
+use crate::dialogs_settings::OutputStateVm;
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::sty::StyleExt;
 use purloom_ui_core::{
@@ -64,14 +65,69 @@ pub struct HintSegments {
 /// Real-time audio engine status readout extracted from `StudioViewModel` for footer badges.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EngineStatusReadout {
-    pub cpu_pct: f32,
-    pub total_latency_ms: f32,
+    pub cpu_pct: Option<f32>,
+    pub total_latency_ms: Option<f32>,
     pub pdc_ms: f32,
     pub pdc_samples: u32,
-    pub sample_rate: u32,
-    pub buffer_size: u32,
+    pub sample_rate: Option<u32>,
+    pub buffer_size: Option<u32>,
     pub active: bool,
     pub driver: String,
+    state: OutputStateVm,
+}
+
+impl EngineStatusReadout {
+    fn status_label(&self) -> &'static str {
+        match self.state {
+            OutputStateVm::Offline => "无输出",
+            OutputStateVm::Starting => "启动中",
+            OutputStateVm::Rebuilding => "重连中",
+            OutputStateVm::Failed => "输出出错",
+            OutputStateVm::Muted => "静音",
+            OutputStateVm::Running => "等待参数",
+        }
+    }
+
+    fn rate_text(&self, compact: bool) -> String {
+        let hz = self
+            .sample_rate
+            .map_or_else(|| "—".to_owned(), format_sample_rate_khz);
+        let frames = self
+            .buffer_size
+            .map_or_else(|| "—".to_owned(), |frames| frames.to_string());
+        if self.sample_rate.is_none() && self.buffer_size.is_none() {
+            self.status_label().to_owned()
+        } else if compact {
+            format!("{hz}/{frames}")
+        } else {
+            format!("{hz} / {frames}")
+        }
+    }
+
+    fn cpu_text(&self) -> String {
+        self.cpu_pct
+            .map_or_else(|| "—".to_owned(), |pct| format!("{pct:.0}%"))
+    }
+
+    fn latency_text(&self) -> String {
+        self.total_latency_ms
+            .map_or_else(|| "—".to_owned(), |ms| format!("{ms:.1} ms"))
+    }
+
+    pub fn hint_value(&self) -> String {
+        if self.active {
+            format!(
+                "CPU {} · {} · {}",
+                self.cpu_text(),
+                self.rate_text(false),
+                self.latency_text()
+            )
+        } else if self.sample_rate.is_some() || self.buffer_size.is_some() {
+            format!("{} · {}", self.status_label(), self.rate_text(false))
+        } else {
+            self.status_label().to_owned()
+        }
+    }
 }
 
 /// Severity level for `ZLayer::Toast` notices (`B11`).
@@ -1072,38 +1128,34 @@ fn parse_pdc_samples_from_subtitle(sub: &str) -> Option<u32> {
 
 /// Extracts real-time DSP CPU %, total PDC latency (`ms`/`smp`), and sample rate / buffer size.
 pub fn extract_engine_status(vm: &StudioViewModel) -> EngineStatusReadout {
-    let sample_rate = vm.audio_summary.sample_rate.max(1);
-    let buffer_size = vm
+    let output = vm.settings.output;
+    let reportable = output.state == OutputStateVm::Running
+        || (output.state == OutputStateVm::Muted && vm.audio_summary.active);
+    let sample_rate = output.sample_rate.filter(|&rate| reportable && rate > 0);
+    let buffer_size = output
         .buffer_frames
-        .unwrap_or(vm.audio_summary.buffer_size)
-        .max(1);
-    let cpu_pct = if vm.cpu_pct.is_finite() {
-        vm.cpu_pct.clamp(0.0, 999.0)
-    } else {
-        0.0
-    };
-    let total_latency_ms = if vm.latency_ms.is_finite() {
-        vm.latency_ms.max(0.0)
-    } else {
-        0.0
-    };
+        .filter(|&frames| reportable && frames > 0);
+    let live = sample_rate.zip(buffer_size);
+    let active = live.is_some();
+    let cpu_pct = (active && vm.cpu_pct.is_finite()).then(|| vm.cpu_pct.clamp(0.0, 999.0));
+    let total_latency_ms =
+        (active && vm.latency_ms.is_finite() && vm.latency_ms > 0.0).then_some(vm.latency_ms);
 
-    let device_pdc_sum: u32 = vm
-        .devices
-        .iter()
-        .filter_map(|d| parse_pdc_samples_from_subtitle(&d.subtitle))
-        .sum();
-    let pdc_ms_from_name = parse_pdc_from_device_name(&vm.audio_summary.device_name);
-
-    let (pdc_ms, pdc_samples) = if let Some(ms) = pdc_ms_from_name {
-        let smp = ((ms * sample_rate as f32) / 1000.0).round().max(0.0) as u32;
-        (ms.max(0.0), smp.max(device_pdc_sum))
-    } else if device_pdc_sum > 0 {
-        let ms = (device_pdc_sum as f32 * 1000.0) / sample_rate as f32;
-        (ms, device_pdc_sum)
-    } else {
-        (0.0, 0)
-    };
+    let (pdc_ms, pdc_samples) = live.map_or((0.0, 0), |(rate, _)| {
+        let device_pdc_sum = vm
+            .devices
+            .iter()
+            .filter_map(|d| parse_pdc_samples_from_subtitle(&d.subtitle))
+            .fold(0u32, u32::saturating_add);
+        if let Some(ms) = parse_pdc_from_device_name(&vm.audio_summary.device_name)
+            .filter(|ms| ms.is_finite() && *ms > 0.0)
+        {
+            let smp = ((ms * rate as f32) / 1000.0).round() as u32;
+            (ms, smp.max(device_pdc_sum))
+        } else {
+            (device_pdc_sum as f32 * 1000.0 / rate as f32, device_pdc_sum)
+        }
+    });
 
     EngineStatusReadout {
         cpu_pct,
@@ -1112,17 +1164,14 @@ pub fn extract_engine_status(vm: &StudioViewModel) -> EngineStatusReadout {
         pdc_samples,
         sample_rate,
         buffer_size,
-        active: vm.audio_summary.active,
+        active,
         driver: vm.audio_summary.driver.clone(),
+        state: output.state,
     }
 }
 
 fn format_sample_rate_khz(sr: u32) -> String {
-    if sr % 1000 == 0 {
-        format!("{}k", sr / 1000)
-    } else {
-        format!("{:.1}k", sr as f32 / 1000.0)
-    }
+    format!("{}k", f64::from(sr) / 1000.0)
 }
 
 fn paint_hint_bar(ctx: &mut PaintCtx<'_>, hint_rect: Rect, segs: &HintSegments) {
@@ -1367,14 +1416,11 @@ fn paint_engine_badges(
         }
 
         // 1. DSP CPU %
-        let cpu_color = if status.cpu_pct >= 85.0 {
-            pal.record
-        } else if status.cpu_pct >= 60.0 {
-            pal.playhead
-        } else if status.active || status.cpu_pct > 0.5 {
-            pal.run
-        } else {
-            pal.muted
+        let cpu_color = match status.cpu_pct {
+            Some(pct) if pct >= 85.0 => pal.record,
+            Some(pct) if pct >= 60.0 => pal.playhead,
+            Some(_) if status.state == OutputStateVm::Running => pal.run,
+            _ => pal.muted,
         };
         let live = telemetry.unwrap_or(&mut *ctx.cmds);
         live.push(Command::Circle {
@@ -1382,7 +1428,7 @@ fn paint_engine_badges(
             radius: 2.5,
             color: cpu_color,
         });
-        let cpu_txt = format!("{:.0}%", status.cpu_pct);
+        let cpu_txt = status.cpu_text();
         ctx.text.draw_label(
             &cpu_txt,
             &type_scale::MONO_10_5,
@@ -1404,10 +1450,10 @@ fn paint_engine_badges(
             } else {
                 format!("PDC {:.1}ms", status.pdc_ms)
             }
-        } else if status.total_latency_ms > 0.05 {
-            format!("LAT {:.1}ms", status.total_latency_ms)
+        } else if let Some(ms) = status.total_latency_ms {
+            format!("LAT {ms:.1}ms")
         } else {
-            "PDC 0ms".to_owned()
+            "延迟 —".to_owned()
         };
         let pdc_color = if status.pdc_samples > 0 {
             pal.playhead
@@ -1438,11 +1484,7 @@ fn paint_engine_badges(
             if eng_hovered { pal.ink } else { pal.muted },
             ctx.cmds,
         );
-        let rate_txt = format!(
-            "{} / {}",
-            format_sample_rate_khz(status.sample_rate),
-            status.buffer_size
-        );
+        let rate_txt = status.rate_text(layout.rate_badge.width < 88.0);
         ctx.text.draw_label(
             &rate_txt,
             &type_scale::MONO_10_5,
@@ -1471,7 +1513,13 @@ fn paint_engine_badges(
             if eng_hovered { pal.ink } else { pal.muted },
             ctx.cmds,
         );
-        let eng_text = format!("{:.0}%  {:.1} ms", status.cpu_pct, status.total_latency_ms);
+        let eng_text = if status.active {
+            format!("{}  {}", status.cpu_text(), status.latency_text())
+        } else if status.sample_rate.is_some() || status.buffer_size.is_some() {
+            status.rate_text(true)
+        } else {
+            status.status_label().to_owned()
+        };
         let eng_r = Rect::new(
             gear.right() + 5.0,
             rect.y,
@@ -1695,6 +1743,11 @@ mod tests {
         vm.audio_summary.buffer_size = 256;
         vm.audio_summary.device_name = "Default Output · PDC 2.7 ms".to_owned();
         vm.audio_summary.active = true;
+        vm.settings.output = crate::dialogs_settings::CurrentOutputVm {
+            state: OutputStateVm::Running,
+            sample_rate: Some(48_000),
+            buffer_frames: Some(256),
+        };
 
         let ws = Workspace {
             hover_hint: Some(
@@ -1738,6 +1791,70 @@ mod tests {
     }
 
     #[test]
+    fn n3y_footer_ignores_offline_stale_engine_numbers_in_both_layouts() {
+        use crate::dialogs_settings::{CurrentOutputVm, OutputStateVm};
+
+        let frame = |vm: &StudioViewModel, width| {
+            let rect = Rect::new(0., 0., width, FOOTER_H);
+            let layout = layout_footer(rect, false);
+            let theme = ThemeId::Day;
+            let craft = ThemeCraft::for_theme(theme);
+            let mut text = TextEngine::bundled_only();
+            let mut commands = Vec::new();
+            let mut telemetry = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut commands);
+            paint_engine_badges(
+                &mut ctx,
+                rect,
+                &layout,
+                vm,
+                &InputState::new(),
+                Some(&mut telemetry),
+            );
+            (
+                purloom_gfx::hash_commands(&commands),
+                purloom_gfx::hash_commands(&telemetry),
+            )
+        };
+        for width in [620., 960., 1440.] {
+            let mut vm = StudioViewModel::empty(None);
+            for state in [
+                OutputStateVm::Offline,
+                OutputStateVm::Starting,
+                OutputStateVm::Rebuilding,
+                OutputStateVm::Failed,
+                OutputStateVm::Running,
+            ] {
+                vm.settings.output = CurrentOutputVm {
+                    state,
+                    sample_rate: None,
+                    buffer_frames: None,
+                };
+                let mut stale = vm.clone();
+                stale.audio_summary.sample_rate = 192_000;
+                stale.audio_summary.buffer_size = 384;
+                stale.audio_summary.device_name = "Native output · PDC 9.5 ms".into();
+                stale.audio_summary.active = true;
+                stale.buffer_frames = Some(384);
+                stale.latency_ms = 11.5;
+                stale.cpu_pct = 83.;
+                assert_eq!(
+                    frame(&vm, width),
+                    frame(&stale, width),
+                    "{state:?} at {width}"
+                );
+            }
+            let missing = frame(&vm, width);
+            vm.settings.output.sample_rate = Some(44_100);
+            vm.settings.output.buffer_frames = Some(192);
+            vm.audio_summary.active = true;
+            vm.latency_ms = 7.25;
+            vm.cpu_pct = 21.;
+            assert_ne!(frame(&vm, width), missing, "live parameters at {width}");
+        }
+    }
+
+    #[test]
     fn engine_status_extracts_pdc_samples_and_ms() {
         let mut vm = StudioViewModel::empty(Some("Engine Test"));
         vm.audio_summary.sample_rate = 48_000;
@@ -1746,9 +1863,14 @@ mod tests {
         vm.cpu_pct = 24.5;
         vm.latency_ms = 6.7;
 
+        vm.settings.output = crate::dialogs_settings::CurrentOutputVm {
+            state: OutputStateVm::Running,
+            sample_rate: Some(48_000),
+            buffer_frames: Some(128),
+        };
         let st = extract_engine_status(&vm);
-        assert_eq!(st.sample_rate, 48_000);
-        assert_eq!(st.buffer_size, 128);
+        assert_eq!(st.sample_rate, Some(48_000));
+        assert_eq!(st.buffer_size, Some(128));
         assert!((st.pdc_ms - 4.0).abs() < 0.01);
         assert_eq!(st.pdc_samples, 192);
     }

@@ -302,8 +302,34 @@ fn t1_f02_mask_scene_emission_non_empty() {
 }
 
 #[test]
-fn t1_f02_live_cpu_changes_reuse_cold_atlas_even_after_dpi_change() {
+fn t1_f02_offline_footer_does_not_reveal_stale_cpu_overlay_digits() {
     let mut app = SilentE2eApp::new_without_playback();
+    assert!(!app.vm().audio_summary.active);
+    let wb = app.workbench_mut();
+    wb.set_theme(ThemeId::Tide);
+    for scale in [1.0, 1.5] {
+        let [low, high] = [1., 901.].map(|pct| {
+            wb.vm.cpu_pct = pct;
+            wb.frame(1024, 640, scale, 0.0, &[])
+                .frame
+                .overlay
+                .telemetry
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    GfxCommand::Mask { mask, .. } => Some(mask.id()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(low.len(), 1);
+        assert_eq!(low, high);
+    }
+}
+
+#[test]
+fn t1_f02_live_cpu_changes_reuse_cold_atlas_even_after_dpi_change() {
+    let mut app = SilentE2eApp::new();
+    assert!(app.pump_until(Duration::from_secs(3), |a| a.vm().audio_summary.active));
     let wb = app.workbench_mut();
     wb.set_theme(ThemeId::Tide);
     let ctx = Arc::new(GpuContext::new(WgpuPowerPreference::HighPerformance).expect("gpu ctx"));

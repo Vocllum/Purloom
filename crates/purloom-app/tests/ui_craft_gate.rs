@@ -1143,7 +1143,7 @@ fn verify_zero_missing_glyphs_for_vm(
     for sec in &vm.sections {
         labels.push(("section.name", &sec.name, type_scale::CAPTION_10));
     }
-    for sc in &vm.settings.shortcuts {
+    for sc in vm.settings.shortcuts.iter() {
         labels.push(("shortcut.label", &sc.label, type_scale::BODY_12));
         labels.push(("shortcut.binding", &sc.binding, type_scale::MONO_10_5));
     }

@@ -303,7 +303,7 @@ impl V2Controller {
                 self.settings_runtime.profile.theme = *theme;
                 self.settings_runtime.profile.custom_theme_id = None;
                 self.settings_runtime.profile.custom_theme_path = None;
-                let _ = self.settings_runtime.persist_profile();
+                self.save_changed_preferences(|p, local| p.copy_theme_from(local));
             }
             V2Action::SetViewMode(mode) => {
                 self.workbench.set_view_mode(*mode);

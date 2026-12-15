@@ -108,6 +108,14 @@ impl V2Workbench {
                 }
             }
         }
+        if button != PointerButton::Primary
+            && matches!(
+                self.popover,
+                crate::shell::ActivePopover::ExportMenu | crate::shell::ActivePopover::WavRateMenu
+            )
+        {
+            return;
+        }
         if self.handle_popover_click(id, arr_l, actions) {
             return;
         }

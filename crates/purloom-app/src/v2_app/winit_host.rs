@@ -156,8 +156,18 @@ impl V2App {
         args: &WindowArgs,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let controller =
-            V2Controller::new(studio, owned_starter_dir, false, Box::new(NativeV2Dialogs));
+        Self::with_controller(
+            V2Controller::new(studio, owned_starter_dir, false, Box::new(NativeV2Dialogs)),
+            args,
+            wake,
+        )
+    }
+
+    fn with_controller(
+        controller: V2Controller,
+        args: &WindowArgs,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         let (dialog_tx, dialog_rx) = mpsc::channel();
         let now = Instant::now();
         Self {
@@ -204,6 +214,14 @@ impl V2App {
     }
 
     fn spawn_dialog_for_action(&mut self, action: &V2Action) -> bool {
+        self.spawn_dialog(action, NativeV2Dialogs::export_wav_path)
+    }
+
+    fn spawn_dialog(
+        &mut self,
+        action: &V2Action,
+        pick_wav: impl FnOnce() -> Result<Option<PathBuf>, String> + Send + 'static,
+    ) -> bool {
         enum DialogKind {
             NewProject,
             OpenProject,
@@ -211,7 +229,7 @@ impl V2App {
             ImportAudio,
             ImportMidi,
             ImportDawproject,
-            ExportWav,
+            ExportWav(Option<u32>),
             ExportMidi,
             ExportDawproject,
             ImportTheme,
@@ -226,7 +244,13 @@ impl V2App {
             V2Action::ImportAudio { files } if files.is_empty() => DialogKind::ImportAudio,
             V2Action::ImportMidi { path: None } => DialogKind::ImportMidi,
             V2Action::ImportDawproject { path: None } => DialogKind::ImportDawproject,
-            V2Action::Export | V2Action::ExportWav { path: None } => DialogKind::ExportWav,
+            V2Action::Export | V2Action::ExportWav { path: None } => DialogKind::ExportWav(None),
+            V2Action::ExportWavAtRate {
+                path: None,
+                sample_rate,
+            } if purloom_engine::EXPORT_RATES.contains(sample_rate) => {
+                DialogKind::ExportWav(Some(*sample_rate))
+            }
             V2Action::ExportMidi { path: None } => DialogKind::ExportMidi,
             V2Action::ExportDawproject { path: None } => DialogKind::ExportDawproject,
             V2Action::AddPluginSearchPath => {
@@ -245,7 +269,7 @@ impl V2App {
         if self.dialog_in_flight.is_some() {
             return true;
         }
-        if matches!(kind, DialogKind::ExportWav)
+        if matches!(kind, DialogKind::ExportWav(_))
             && self.controller.first_disconnected_insert().is_some()
         {
             return false;
@@ -304,9 +328,13 @@ impl V2App {
                         NativeV2Dialogs::import_dawproject_file(),
                         |p| V2Action::ImportDawproject { path: Some(p) },
                     ),
-                    DialogKind::ExportWav => {
-                        DialogResponse::picked_path(NativeV2Dialogs::export_wav_path(), |p| {
-                            V2Action::ExportWav { path: Some(p) }
+                    DialogKind::ExportWav(rate) => {
+                        DialogResponse::picked_path(pick_wav(), |path| match rate {
+                            Some(sample_rate) => V2Action::ExportWavAtRate {
+                                path: Some(path),
+                                sample_rate,
+                            },
+                            None => V2Action::ExportWav { path: Some(path) },
                         })
                     }
                     DialogKind::ExportMidi => {
@@ -370,10 +398,9 @@ impl V2App {
         }
         let events = std::mem::take(&mut self.events);
         let compose_start = Instant::now();
-        let mut out =
-            self.controller
-                .workbench_mut()
-                .frame_physical(pw.get(), ph.get(), scale, dt, &events);
+        let mut out = self
+            .controller
+            .compose_frame(pw.get(), ph.get(), scale, dt, &events);
 
         let mut immediate_dispatched = false;
         if std::mem::take(&mut self.close_after_frame)
@@ -1013,4 +1040,352 @@ fn plugin_folder_responses_obey_current_settings_and_do_not_start_a_scan() {
     assert!(ctrl.plugin_scan.is_none());
     assert!(ctrl.settings_runtime.last_scan_report.is_none());
     assert_eq!(ctrl.studio().revision(), revision);
+}
+
+#[cfg(test)]
+mod wav_export_tests {
+    use super::*;
+    use crate::playback::{PlaybackPort, PlaybackState, PlaybackStatus};
+    use purloom_core::{ChangeSet, LoopRange, Project, Tick};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct MockOutput {
+        output: Rc<Cell<(PlaybackState, Option<u32>)>>,
+        restarts: Rc<Cell<usize>>,
+    }
+
+    impl PlaybackPort for MockOutput {
+        fn play_from(&mut self, _: Tick) {}
+        fn stop(&mut self) -> Tick {
+            Tick::ZERO
+        }
+        fn seek(&mut self, _: Tick) {}
+        fn set_loop(&mut self, _: Option<LoopRange>) {}
+        fn project_changed(&mut self, _: &Project, _: &ChangeSet) {}
+        fn poll(&mut self) {}
+        fn status(&mut self) -> PlaybackStatus {
+            let (state, rate) = self.output.get();
+            PlaybackStatus {
+                state,
+                rate,
+                buffer_frames: rate.map(|_| 128),
+                muted: true,
+                cpu_pct: 0.0,
+                latency_ms: 0.0,
+                playing: false,
+                position: Tick::ZERO,
+                compiling: false,
+                deadline_misses: 0,
+                late_callbacks: 0,
+                max_callback_ns: 0,
+                notices: Vec::new(),
+                banner: None,
+            }
+        }
+        fn take_peaks(&mut self) -> [f32; 2] {
+            [0.; 2]
+        }
+        fn restart(&mut self) {
+            self.restarts.set(self.restarts.get() + 1);
+        }
+    }
+
+    fn wait_for_wav(controller: &mut V2Controller, output: &Path) -> Vec<u8> {
+        assert!(
+            controller.studio().export_progress().is_some(),
+            "{:?}",
+            controller.last_error()
+        );
+        let started = Instant::now();
+        while controller.studio().export_progress().is_some() {
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(12),
+                "{:?}",
+                controller.last_error()
+            );
+            controller.poll_and_sync(elapsed.as_secs_f64());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let bytes = std::fs::read(output)
+            .unwrap_or_else(|e| panic!("{output:?}: {e}; {:?}", controller.last_error()));
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        bytes
+    }
+
+    fn wav_rate(bytes: &[u8]) -> u32 {
+        u32::from_le_bytes(bytes[24..28].try_into().unwrap())
+    }
+
+    #[test]
+    fn n3y_default_wav_follows_real_engine_instead_of_project_hint() {
+        let root = Scratch(create_session_dir("wav-engine-rate").unwrap());
+        let mut fixture =
+            super::super::V2HeadlessApp::new_starter_in(root.0.join("song"), Services::headless())
+                .unwrap();
+        let output_status = Rc::new(Cell::new((PlaybackState::Running, Some(44_100))));
+        let restarts = Rc::new(Cell::new(0));
+        let c = fixture.controller_mut();
+        c.studio_mut().attach_playback(Box::new(MockOutput {
+            output: output_status.clone(),
+            restarts: restarts.clone(),
+        }));
+        c.poll_and_sync(0.);
+        c.dispatch_actions(&[V2Action::LoopSelectedRange {
+            start_tick: 0.,
+            end_tick: 960.,
+        }]);
+        let before = c.studio().revision();
+        assert_eq!(c.studio().project().preferred_sample_rate(), 48_000);
+        assert_eq!(c.studio().audio().unwrap().rate, Some(44_100));
+        let output = root.0.join("current.wav");
+        DialogResponse::picked_path(Ok(Some(output.clone())), |path| V2Action::ExportWav {
+            path: Some(path),
+        })
+        .dispatch(c);
+        assert_eq!(wav_rate(&wait_for_wav(c, &output)), 44_100);
+        assert_eq!(c.studio().revision(), before);
+        assert_eq!(restarts.get(), 0);
+        output_status.set((PlaybackState::Unavailable, None));
+        c.poll_and_sync(1.);
+        let output = root.0.join("offline.wav");
+        c.dispatch_actions(&[V2Action::ExportWav {
+            path: Some(output.clone()),
+        }]);
+        assert_eq!(wav_rate(&wait_for_wav(c, &output)), 48_000);
+        assert_eq!(c.studio().revision(), before);
+    }
+
+    #[test]
+    fn n3y_default_wav_ignores_stale_rate_retained_by_a_faulted_host() {
+        let root = Scratch(create_session_dir("wav-faulted-device").unwrap());
+        let mut fixture =
+            super::super::V2HeadlessApp::new_starter_in(root.0.join("song"), Services::headless())
+                .unwrap();
+        let c = fixture.controller_mut();
+        c.studio_mut().attach_playback(Box::new(MockOutput {
+            output: Rc::new(Cell::new((PlaybackState::Faulted, Some(44_100)))),
+            restarts: Rc::new(Cell::new(0)),
+        }));
+        c.poll_and_sync(0.);
+        assert_eq!(c.studio().audio().unwrap().rate, Some(44_100));
+        assert_eq!(c.vm().settings.output.sample_rate, None);
+        let path = root.0.join("after-device-fault.wav");
+        c.dispatch_actions(&[V2Action::ExportWav {
+            path: Some(path.clone()),
+        }]);
+        assert_eq!(wav_rate(&wait_for_wav(c, &path)), 48_000);
+    }
+
+    fn click_export_menu(
+        wb: &mut purloom_features::V2Workbench,
+        id: purloom_ui_core::WidgetId,
+    ) -> Vec<V2Action> {
+        let _ = wb.frame(960, 600, 1.5, 0.016, &[]);
+        let pos = wb.hit_stack().get(id).unwrap().rect.center();
+        wb.frame(
+            960,
+            600,
+            1.5,
+            0.016,
+            &[
+                InputEvent::PointerDown {
+                    pos,
+                    button: PointerButton::Primary,
+                    mods: Modifiers::default(),
+                    time: 1.,
+                },
+                InputEvent::PointerUp {
+                    pos,
+                    button: PointerButton::Primary,
+                    time: 1.01,
+                },
+            ],
+        )
+        .actions
+    }
+
+    fn await_dialog(host: &mut V2App) {
+        let begin = Instant::now();
+        while host.dialog_in_flight.is_some() {
+            assert!(begin.elapsed() < Duration::from_secs(6));
+            host.drain_dialog_responses();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn n3y_rate_menu_carries_exact_one_shot_override_through_async_wav_picker() {
+        use purloom_ui_core::WidgetId;
+        let root = Scratch(create_session_dir("wav-one-shot-rate").unwrap());
+        let mut fixture =
+            super::super::V2HeadlessApp::new_starter_in(root.0.join("song"), Services::headless())
+                .unwrap();
+        let output_status = Rc::new(Cell::new((PlaybackState::Running, Some(44_100))));
+        let restarts = Rc::new(Cell::new(0));
+        fixture.studio_mut().attach_playback(Box::new(MockOutput {
+            output: output_status.clone(),
+            restarts: restarts.clone(),
+        }));
+        let mut app = V2App::with_controller(
+            fixture.controller,
+            &WindowArgs {
+                folder: None,
+                frames: None,
+                exit: false,
+            },
+            Arc::new(|| {}),
+        );
+        app.controller.poll_and_sync(0.);
+        app.controller
+            .dispatch_actions(&[V2Action::LoopSelectedRange {
+                start_tick: 0.,
+                end_tick: 960.,
+            }]);
+        let before = app.controller.studio().revision();
+        let original_engine = app.controller.studio().audio().unwrap().rate;
+        let loop_range = app.controller.studio().project().loop_range().unwrap();
+        let map = app
+            .controller
+            .studio()
+            .project()
+            .tempo_map()
+            .at_rate(96_000)
+            .unwrap();
+        let expected = (map.frame_at(loop_range.end) - map.frame_at(loop_range.start)) as u32;
+        let wb = app.controller.workbench_mut();
+        assert!(click_export_menu(wb, purloom_features::topbar::ID_EXPORT).is_empty());
+        assert!(click_export_menu(wb, WidgetId::named("shell.popover.item").child(3)).is_empty());
+        let chosen = click_export_menu(wb, WidgetId::named("shell.export.wav.rate").child(3));
+        assert_eq!(
+            chosen,
+            [V2Action::ExportWavAtRate {
+                path: None,
+                sample_rate: 96_000
+            }]
+        );
+        let output = root.0.join("explicit.wav");
+        let requested = output.clone();
+        let ui = std::thread::current().id();
+        assert!(app.spawn_dialog(&chosen[0], move || {
+            assert_ne!(std::thread::current().id(), ui);
+            Ok(Some(requested))
+        }));
+        await_dialog(&mut app);
+        let wav = wait_for_wav(&mut app.controller, &output);
+        assert_eq!(wav_rate(&wav), 96_000);
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(
+            u32::from_le_bytes(wav[40..44].try_into().unwrap()) / 6,
+            expected
+        );
+        let output_default = root.0.join("after.wav");
+        let next = output_default.clone();
+        assert!(app.spawn_dialog(&V2Action::Export, move || Ok(Some(next))));
+        await_dialog(&mut app);
+        assert_eq!(
+            wav_rate(&wait_for_wav(&mut app.controller, &output_default)),
+            44_100
+        );
+        assert_eq!(
+            app.controller.studio().audio().unwrap().rate,
+            original_engine
+        );
+        assert_eq!(
+            app.controller.studio().project().preferred_sample_rate(),
+            48_000
+        );
+        assert_eq!(app.controller.studio().revision(), before);
+        assert_eq!(restarts.get(), 0);
+    }
+
+    #[test]
+    fn n3y_invalid_rate_stale_picker_and_existing_file_never_publish_wav() {
+        let root = Scratch(create_session_dir("wav-rate-guards").unwrap());
+        let fixture =
+            super::super::V2HeadlessApp::new_starter_in(root.0.join("song"), Services::headless())
+                .unwrap();
+        let mut app = V2App::with_controller(
+            fixture.controller,
+            &WindowArgs {
+                folder: None,
+                frames: None,
+                exit: false,
+            },
+            Arc::new(|| {}),
+        );
+        let bad = V2Action::ExportWavAtRate {
+            path: None,
+            sample_rate: 72_000,
+        };
+        assert!(!app.spawn_dialog(&bad, || panic!("invalid rate must not open a picker")));
+        app.controller.dispatch_actions(&[bad]);
+        assert!(app.controller.last_error().unwrap().contains("72000"));
+        assert!(app.controller.studio().export_progress().is_none());
+        let orig = root.0.join("original.wav");
+        std::fs::write(&orig, b"original").unwrap();
+        let rate = 96_000;
+        let choose = V2Action::ExportWavAtRate {
+            path: None,
+            sample_rate: rate,
+        };
+        for (how, picked) in [
+            ("exists", Some(orig.clone())),
+            ("cancel", None),
+            ("project", Some(root.0.join("old-project.wav"))),
+            ("prompt", Some(root.0.join("old-prompt.wav"))),
+        ] {
+            let (release, wait) = mpsc::channel();
+            assert!(app.spawn_dialog(&choose, move || {
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(picked)
+            }));
+            if how == "project" {
+                let (generation, _) = app.dialog_in_flight.as_mut().unwrap();
+                *generation = generation.next();
+            }
+            if how == "prompt" {
+                app.controller.pending_project = Some(super::super::PendingProject::Unsaved(
+                    crate::studio::Request::Close,
+                ));
+            }
+            release.send(()).unwrap();
+            await_dialog(&mut app);
+            app.controller.pending_project = None;
+            assert!(app.controller.studio().export_progress().is_none(), "{how}");
+        }
+        assert_eq!(std::fs::read(orig).unwrap(), b"original");
+        assert!(!root.0.join("old-project.wav").exists());
+        assert!(!root.0.join("old-prompt.wav").exists());
+    }
+
+    #[test]
+    fn n3y_known_but_unsupported_engine_rate_does_not_silently_use_project_rate() {
+        let root = Scratch(create_session_dir("wav-unsupported-engine").unwrap());
+        let mut fixture =
+            super::super::V2HeadlessApp::new_starter_in(root.0.join("song"), Services::headless())
+                .unwrap();
+        let c = fixture.controller_mut();
+        c.studio_mut().attach_playback(Box::new(MockOutput {
+            output: Rc::new(Cell::new((PlaybackState::Running, Some(384_000)))),
+            restarts: Rc::new(Cell::new(0)),
+        }));
+        c.poll_and_sync(0.);
+        let output = root.0.join("not-allowed.wav");
+        c.dispatch_actions(&[V2Action::ExportWav {
+            path: Some(output.clone()),
+        }]);
+        assert!(c.studio().export_progress().is_none());
+        assert!(!output.exists());
+        assert!(c.last_error().unwrap().contains("384000"));
+    }
 }

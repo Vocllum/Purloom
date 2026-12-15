@@ -27,7 +27,7 @@ use crate::shell::{
     V2Workbench, ADD_DEVICE_MENU_ITEMS, AUTO_MODE_OPTIONS, ENGINE_BUFFER_SIZES,
     ENGINE_SAMPLE_RATES, HYBRID_AUDIO_OPTIONS, HYBRID_MIDI_OPTIONS, ID_COLOR_APPLY_TRACK,
     ID_COLOR_DEFAULT, ID_COLOR_SWATCH_BASE, ID_MENU_ITEM_BASE, ID_PEEK_XFADE_LEN, ID_POPOVER_BG,
-    INPUT_OPTIONS, THEME_MENU_ITEMS,
+    ID_WAV_RATE_ITEM_BASE, INPUT_OPTIONS, THEME_MENU_ITEMS, WAV_MENU_RATES,
 };
 use crate::snapshot::{
     format_hybrid_input_label, split_hybrid_input_labels, ControlPhase, CrossfadeCurve,
@@ -1364,6 +1364,12 @@ impl V2Workbench {
         dock_l: &Option<DockLayout>,
         actions: &mut Vec<V2Action>,
     ) -> Option<ContextMenuState> {
+        if matches!(
+            self.popover,
+            ActivePopover::ExportMenu | ActivePopover::WavRateMenu
+        ) {
+            return None;
+        }
         self.popover = ActivePopover::None;
         self.vm.color_picker_open = false;
 
@@ -2838,6 +2844,10 @@ impl V2Workbench {
                 }
             }
             ActivePopover::ExportMenu => {
+                if id == ID_MENU_ITEM_BASE.child(3) {
+                    self.popover = ActivePopover::WavRateMenu;
+                    return true;
+                }
                 for idx in 0..3_u64 {
                     if id == ID_MENU_ITEM_BASE.child(idx) {
                         self.popover = ActivePopover::None;
@@ -2847,6 +2857,22 @@ impl V2Workbench {
                             _ => V2Action::ExportDawproject { path: None },
                         };
                         actions.push(act);
+                        return true;
+                    }
+                }
+            }
+            ActivePopover::WavRateMenu => {
+                if id == ID_WAV_RATE_ITEM_BASE.child(WAV_MENU_RATES.len() as u64) {
+                    self.popover = ActivePopover::ExportMenu;
+                    return true;
+                }
+                for (idx, &sample_rate) in WAV_MENU_RATES.iter().enumerate() {
+                    if id == ID_WAV_RATE_ITEM_BASE.child(idx as u64) {
+                        self.popover = ActivePopover::None;
+                        actions.push(V2Action::ExportWavAtRate {
+                            path: None,
+                            sample_rate,
+                        });
                         return true;
                     }
                 }
@@ -2907,7 +2933,6 @@ impl V2Workbench {
                 for (idx, &sr) in ENGINE_SAMPLE_RATES.iter().enumerate() {
                     if id == ID_MENU_ITEM_BASE.child(idx as u64) {
                         self.popover = ActivePopover::None;
-                        self.vm.audio_summary.sample_rate = sr;
                         actions.push(V2Action::SetAudioSampleRate(sr));
                         return true;
                     }
@@ -2916,8 +2941,6 @@ impl V2Workbench {
                 for (i, &buf) in ENGINE_BUFFER_SIZES.iter().enumerate() {
                     if id == ID_MENU_ITEM_BASE.child((buf_base + i) as u64) {
                         self.popover = ActivePopover::None;
-                        self.vm.audio_summary.buffer_size = buf;
-                        self.vm.buffer_frames = Some(buf);
                         actions.push(V2Action::SetAudioBufferSize(buf));
                         return true;
                     }

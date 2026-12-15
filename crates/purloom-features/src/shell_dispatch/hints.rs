@@ -379,19 +379,10 @@ pub(crate) fn resolve_context_hint(
 
     // --- Footer & Splitters ---
     if id == footer::ID_ENGINE_GEAR {
-        let sr_k = if vm.audio_summary.sample_rate % 1000 == 0 {
-            format!("{}k", vm.audio_summary.sample_rate / 1000)
-        } else {
-            format!("{:.1}k", vm.audio_summary.sample_rate as f32 / 1000.0)
-        };
-        let buf = vm.buffer_frames.unwrap_or(vm.audio_summary.buffer_size);
         return Some(
-            ContextHint::new("Audio Engine", "音频引擎与 PDC 状态")
-                .value(format!(
-                    "CPU {:.0}% · {sr_k} / {buf} · {:.1} ms",
-                    vm.cpu_pct, vm.latency_ms
-                ))
-                .modifiers("Click Settings Popover"),
+            ContextHint::new("音频", "音频引擎与 PDC 状态")
+                .value(footer::extract_engine_status(vm).hint_value())
+                .modifiers("单击打开音频菜单"),
         );
     }
     if id == footer::ID_VIEW_ARRANGE {
@@ -1719,6 +1710,36 @@ pub(crate) fn format_toast_banner_text(entry: &ToastNoticeEntry) -> String {
 mod tests {
     use super::*;
     use crate::footer::parse_hint_line;
+
+    #[test]
+    fn n3y_footer_hover_uses_only_current_output_measurements() {
+        use crate::dialogs_settings::{CurrentOutputVm, OutputStateVm};
+
+        let mut vm = crate::snapshot::test_fixture_vm();
+        vm.audio_summary.sample_rate = 192_000;
+        vm.audio_summary.buffer_size = 1024;
+        vm.buffer_frames = Some(1024);
+        vm.latency_ms = 15.;
+        vm.cpu_pct = 80.;
+        let value = |vm: &StudioViewModel| {
+            resolve_context_hint(vm, footer::ID_ENGINE_GEAR, None, None)
+                .unwrap()
+                .formatted_value
+        };
+        assert_eq!(value(&vm), "无输出");
+        vm.settings.output = CurrentOutputVm {
+            state: OutputStateVm::Running,
+            sample_rate: Some(44_100),
+            buffer_frames: None,
+        };
+        assert_eq!(value(&vm), "等待参数 · 44.1k / —");
+        vm.settings.output.buffer_frames = Some(192);
+        vm.latency_ms = 7.25;
+        vm.cpu_pct = 32.;
+        assert!(value(&vm).contains("CPU 32% · 44.1k / 192 · 7."));
+        vm.settings.output.state = OutputStateVm::Rebuilding;
+        assert_eq!(value(&vm), "重连中");
+    }
 
     #[test]
     fn resolves_rich_hints_across_all_daw_surfaces() {

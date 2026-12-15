@@ -144,10 +144,31 @@ impl Studio {
     }
 
     pub fn set_dag_workers(&mut self, workers: usize) -> usize {
+        self.try_set_dag_workers(workers)
+            .unwrap_or(self.dag_workers)
+    }
+
+    pub(crate) fn try_set_dag_workers(&mut self, workers: usize) -> Result<usize, &'static str> {
         let clamped = workers.clamp(1, MAX_DAG_WORKERS);
+        if clamped == self.dag_workers {
+            return Ok(clamped);
+        }
+        if let Some(reason) = self.dag_worker_change_block() {
+            return Err(reason);
+        }
+        // A host rebuild destroys live insert instances. Even a saved recipe
+        // cannot guarantee recovery of edits made since the last snapshot.
+        if self.audio.attached()
+            && self
+                .plugin_records
+                .values()
+                .any(|record| record.offline_slot.is_none())
+        {
+            return Err("外部插件仍在使用。为保留当前状态，请在载入插件前更改并行渲染线程数。");
+        }
         self.dag_workers = clamped;
         self.audio.set_dag_workers(clamped);
-        clamped
+        Ok(clamped)
     }
 
     pub fn configure_plugin_worker(&mut self, config: SupervisorConfig) {

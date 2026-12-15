@@ -15,6 +15,181 @@ mod recording_history {
         V2Controller::new(studio, None, true, Box::new(NativeV2Dialogs))
     }
 
+    fn dag_controller(rig: &mut Rig) -> (V2Controller, std::path::PathBuf) {
+        let config = rig.temp.join("settings");
+        std::fs::create_dir(&config).unwrap();
+        let runtime = purloom_app::v2_app::V2SettingsRuntime::in_directory(&config);
+        runtime.persist_profile().unwrap();
+        let mut app = controller(rig);
+        app.set_settings_runtime(runtime);
+        (app, config)
+    }
+
+    fn dag_preference_bytes(config: &std::path::Path) -> [Vec<u8>; 2] {
+        ["preferences.json", "v2-settings.json"]
+            .map(|name| std::fs::read(config.join(name)).unwrap())
+    }
+
+    fn refuse_dag_change(app: &mut V2Controller, config: &std::path::Path) {
+        let old = dag_preference_bytes(config);
+        let count = app.studio().dag_workers();
+        let _ = app.take_notices();
+        app.dispatch_actions(&[V2Action::CycleDagWorkers]);
+        assert_eq!(app.studio().dag_workers(), count, "{:?}", app.notices());
+        assert_eq!(dag_preference_bytes(config), old);
+        assert!(
+            app.notices().iter().any(|s| s.contains("并行")),
+            "{:?}",
+            app.notices()
+        );
+    }
+
+    #[test]
+    fn n3y_dag_cycle_keeps_the_entire_recording_and_changes_only_when_idle() {
+        let mut rig = Rig::open("dag-recording", 48_000);
+        let (mut app, config) = dag_controller(&mut rig);
+        let port = rig.port();
+        let original = port.out.telemetry();
+        let rebuilds = port.live.borrow().stats().counters.rebuilds;
+
+        app.dispatch_actions(&[V2Action::SelectTrack(rig.track.0), V2Action::ToggleRecord]);
+        assert_eq!(
+            app.studio().recording_status().unwrap().phase,
+            RecordingPhase::Starting
+        );
+        refuse_dag_change(&mut app, &config);
+        port.advance(BLOCK_NS);
+        port.render(rig.block_frames() as usize);
+        rig.deliver_seconds(1);
+        app.poll_and_sync(rig.now + 0.125);
+        assert_eq!(
+            app.studio().recording_status().unwrap().phase,
+            RecordingPhase::Recording
+        );
+        refuse_dag_change(&mut app, &config);
+
+        app.dispatch_actions(&[V2Action::Stop]);
+        assert_eq!(
+            app.studio().recording_status().unwrap().phase,
+            RecordingPhase::Stopping
+        );
+        refuse_dag_change(&mut app, &config);
+        rig.input
+            .deliver(port.clock.now_ns(), rig.next_frame, rig.block_frames());
+        std::mem::swap(app.studio_mut(), &mut rig.studio);
+        rig.until("DAG refusal preserves the full take", |s| {
+            s.recording_activity() == RecordingActivity::Idle
+        });
+        let take = rig.finished().unwrap();
+        assert_eq!(take.frames, 48_000);
+        assert!(!take.salvaged_on_fault);
+        assert_eq!(max_abs_diff_from_ramp(&rig.recorded_samples(&take), 0), 0.0);
+        assert_eq!(port.live.borrow().stats().counters.rebuilds, rebuilds);
+        assert!(Arc::ptr_eq(&port.out.telemetry(), &original));
+
+        rig.settle_audio();
+        std::mem::swap(app.studio_mut(), &mut rig.studio);
+        app.dispatch_actions(&[V2Action::CycleDagWorkers]);
+        assert_eq!(app.studio().dag_workers(), 2, "{:?}", app.notices());
+        let reloaded = purloom_app::v2_app::V2SettingsRuntime::in_directory(&config);
+        assert_eq!(reloaded.profile.dag_workers, 2);
+        std::mem::swap(app.studio_mut(), &mut rig.studio);
+        rig.settle_audio();
+        assert_eq!(port.live.borrow().stats().counters.rebuilds, rebuilds + 1);
+        assert!(!Arc::ptr_eq(&port.out.telemetry(), &original));
+        assert_eq!(max_abs_diff_from_ramp(&rig.recorded_samples(&take), 0), 0.0);
+    }
+
+    #[test]
+    fn n3y_dag_cycle_does_not_restart_an_armed_count_in() {
+        let mut rig = Rig::open("dag-count-in", 48_000);
+        rig.studio.request(Request::Save);
+        rig.until("save the initial recording track", |s| !s.jobs().saving);
+        assert!(!rig.studio.is_dirty());
+        let (mut app, config) = dag_controller(&mut rig);
+        let port = rig.port();
+        port.allow_count_in.set(true);
+        let original = port.out.telemetry();
+        let before = app.studio().project().snapshot();
+        let files = rig.files();
+        app.dispatch_actions(&[
+            V2Action::SelectTrack(rig.track.0),
+            V2Action::TriggerCountInRecord { bars: 1 },
+        ]);
+        assert_eq!(
+            app.studio().recording_status().unwrap().phase,
+            RecordingPhase::Starting
+        );
+        assert!(!original.is_playing());
+        refuse_dag_change(&mut app, &config);
+        let pcm = port.render(rig.block_frames() as usize);
+        assert!(pcm.iter().any(|v| v.abs() > 0.01));
+        rig.input
+            .deliver(port.clock.now_ns(), 0, rig.block_frames());
+        port.advance(BLOCK_NS);
+        app.poll_and_sync(rig.now + 0.125);
+        assert!(Arc::ptr_eq(&port.out.telemetry(), &original));
+        assert_eq!(
+            app.studio().recording_status().unwrap().phase,
+            RecordingPhase::Starting
+        );
+        assert!(!original.is_playing());
+        app.dispatch_actions(&[V2Action::Stop]);
+        assert_eq!(app.studio().recording_activity(), RecordingActivity::Idle);
+        assert_eq!(app.studio().project(), &before);
+        assert!(!app.studio().is_dirty());
+        assert_eq!(rig.files(), files);
+    }
+
+    #[test]
+    fn n3y_dag_cycle_does_not_rebuild_an_output_already_waiting_to_restart() {
+        use purloom_app::PlaybackPort;
+        let mut rig = Rig::open("dag-output-restart", 48_000);
+        let (mut app, config) = dag_controller(&mut rig);
+        let port = rig.port();
+        let original = port.out.telemetry();
+        assert!(app.studio_mut().restart_audio().message.is_none());
+        assert!(port.live.borrow().restart_pending());
+        refuse_dag_change(&mut app, &config);
+        assert!(Arc::ptr_eq(&port.out.telemetry(), &original));
+        assert!(port.live.borrow().restart_pending());
+    }
+
+    #[test]
+    fn n3y_rebuild_cannot_cycle_dag_twice_before_the_new_output_opens() {
+        use purloom_app::PlaybackPort;
+
+        let mut rig = Rig::open("dag-reentry", 48_000);
+        let (mut app, config) = dag_controller(&mut rig);
+        let port = rig.port();
+        let old = port.out.telemetry();
+        let rebuilds = port.live.borrow().stats().counters.rebuilds;
+        app.dispatch_actions(&[V2Action::CycleDagWorkers]);
+        assert_eq!(app.studio().dag_workers(), 2);
+
+        let pending = port.live.borrow().restart_pending();
+        let status = port.live.borrow_mut().status();
+        assert_eq!(status.rate, None);
+        refuse_dag_change(&mut app, &config);
+        assert!(pending);
+        assert_eq!(status.state, PlaybackState::Rebuilding);
+        assert!(Arc::ptr_eq(&port.out.telemetry(), &old));
+
+        std::mem::swap(app.studio_mut(), &mut rig.studio);
+        rig.settle_audio();
+        assert_eq!(port.live.borrow().stats().counters.rebuilds, rebuilds + 1);
+        assert!(!port.live.borrow().restart_pending());
+        std::mem::swap(app.studio_mut(), &mut rig.studio);
+        app.dispatch_actions(&[V2Action::CycleDagWorkers]);
+        assert_eq!(app.studio().dag_workers(), 4);
+        assert_eq!(
+            purloom_app::v2_app::V2SettingsRuntime::in_directory(&config)
+                .profile
+                .dag_workers,
+            4
+        );
+    }
+
     fn stop_then_step(mut rig: Rig, step: V2Action) {
         let mut app = controller(&mut rig);
         let before = app.studio().history().undo_len();

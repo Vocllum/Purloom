@@ -238,6 +238,31 @@ fn delivery_parallel_progress_is_cancellable_before_replacing_the_previous_maste
     assert!(rig.stray().is_empty());
 }
 
+#[test]
+fn n3y_dag_cycle_keeps_the_pending_export_and_current_preferences() {
+    use purloom_app::studio::{Services, Studio};
+    use purloom_app::{QueuedV2Dialogs, V2Controller};
+    use purloom_features::V2Action;
+
+    let mut rig = Rig::new("dag-settings-export", None);
+    let output = rig.out.join("master.wav");
+    let expected = rig.library(&rig.request("master.wav")).0;
+    rig.start("master.wav");
+    let studio = std::mem::replace(&mut rig.studio, Studio::empty(Services::headless()));
+    let mut app = V2Controller::new(studio, None, true, Box::<QueuedV2Dialogs>::default());
+    assert!(app.studio().export_progress().is_some());
+    let workers = app.studio().dag_workers();
+    app.dispatch_actions(&[V2Action::CycleDagWorkers]);
+    assert_eq!(app.studio().dag_workers(), workers, "{:?}", app.notices());
+    assert!(app.studio().export_progress().is_some());
+    std::mem::swap(app.studio_mut(), &mut rig.studio);
+    assert!(matches!(
+        rig.settle().as_slice(),
+        [StudioEvent::ExportFinished(_)]
+    ));
+    assert_eq!(fs::read(output).unwrap(), expected);
+}
+
 fn process_worker(rig: &mut Rig, index: usize, spec: purloom_engine::WorkerPluginSpec) {
     use purloom_engine::{make_mock_descriptor, PluginFormat};
     let id = (index as u64) + 1;

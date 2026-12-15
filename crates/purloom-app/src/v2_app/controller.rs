@@ -92,8 +92,6 @@ impl V2Controller {
             verified_scan_generation: 0,
             browser_preview_request: None,
             last_controller_gen: Some(initial_gen),
-            preferred_sample_rate: None,
-            preferred_buffer_size: None,
             param_mod_overrides: BTreeMap::new(),
             custom_backdrop_source_path: None,
             minimized: false,
@@ -479,18 +477,6 @@ impl V2Controller {
             }
         }
 
-        // Apply user-selected audio engine sample rate / buffer size overrides consistently.
-        if let Some(sr) = self.preferred_sample_rate {
-            vm.audio_summary.sample_rate = sr;
-        }
-        if let Some(buf) = self.preferred_buffer_size {
-            vm.audio_summary.buffer_size = buf;
-            vm.buffer_frames = Some(buf);
-            let sr = vm.audio_summary.sample_rate.max(1) as f32;
-            let lat = (buf as f32 / sr) * 1000.0;
-            vm.audio_summary.latency_ms = lat;
-            vm.latency_ms = lat;
-        }
         let hosted_reports = self.poll_hosted_insert_slots(&self.settings_runtime);
         let insertion = super::actions_settings::InsertDestination::resolve(
             &self.studio,
@@ -506,8 +492,33 @@ impl V2Controller {
                 && self.workbench.settings_state.tab
                     == purloom_features::dialogs_settings::SettingsTab::Extensions,
         );
+        self.workbench.vm.settings.dag_workers = self.studio.dag_workers();
         self.workbench.vm.settings.selected_insert = self.selected_insert_vm();
         self.sync_plugin_scan_status();
+    }
+
+    pub(super) fn compose_frame(
+        &mut self,
+        phys_width: u32,
+        phys_height: u32,
+        scale: f32,
+        dt: f32,
+        events: &[InputEvent],
+    ) -> purloom_features::V2FrameOutput {
+        let entry = |key, mods| {
+            if self.should_close || self.pending_project.is_some() {
+                return None;
+            }
+            self.settings_runtime.entry_shortcut(key, mods)
+        };
+        self.workbench.frame_physical_with_shortcuts(
+            phys_width,
+            phys_height,
+            scale,
+            dt,
+            events,
+            Some(&entry),
+        )
     }
 
     pub fn step(
@@ -520,9 +531,7 @@ impl V2Controller {
         now_s: f64,
     ) -> V2FrameStep {
         let mut polled = self.poll_and_sync(now_s);
-        let mut out = self
-            .workbench
-            .frame_physical(phys_w, phys_h, scale, dt, events);
+        let mut out = self.compose_frame(phys_w, phys_h, scale, dt, events);
         if !out.actions.is_empty() {
             let emitted_actions = out.actions.clone();
             let prev_ghosts = out.frame.overlay.drag_ghosts.clone();
@@ -1088,6 +1097,7 @@ impl V2Controller {
             | V2Action::ImportDawproject { .. }
             | V2Action::Export
             | V2Action::ExportWav { .. }
+            | V2Action::ExportWavAtRate { .. }
             | V2Action::ExportMidi { .. }
             | V2Action::ExportDawproject { .. }
             | V2Action::Undo
@@ -1506,6 +1516,44 @@ mod tests {
             .attach_playback(Box::new(LaggingPort(reported.clone())));
         app.poll_and_sync(0.1);
         (app, reported)
+    }
+
+    #[test]
+    fn n3y_output_preferences_never_mask_measured_rate_buffer_or_latency() {
+        use crate::playback::PlaybackState;
+        let (mut app, reported) = app_with_lagging_playback();
+        {
+            let mut output = reported.borrow_mut();
+            output.rate = Some(44_100);
+            output.buffer_frames = Some(128);
+            output.latency_ms = 11.25;
+            output.muted = true;
+            output.state = PlaybackState::Running;
+        }
+        app.poll_and_sync(0.2);
+        app.dispatch_actions(&[
+            V2Action::SetAudioSampleRate(96_000),
+            V2Action::SetAudioBufferSize(512),
+        ]);
+        app.poll_and_sync(0.3);
+        let vm = app.vm();
+        assert_eq!(vm.audio_summary.sample_rate, 44_100);
+        assert_eq!(vm.audio_summary.buffer_size, 128);
+        assert_eq!(vm.buffer_frames, Some(128));
+        assert_eq!(vm.audio_summary.latency_ms, 11.25);
+        assert_eq!(vm.latency_ms, 11.25);
+        assert_eq!(vm.settings.sample_rate, 96_000);
+        assert_eq!(vm.settings.buffer_size, 512);
+        use purloom_features::dialogs_settings::OutputStateVm;
+        assert_eq!(vm.settings.output.state, OutputStateVm::Muted);
+        assert_eq!(vm.settings.output.sample_rate, Some(44_100));
+        assert_eq!(vm.settings.output.buffer_frames, Some(128));
+        reported.borrow_mut().muted = false;
+        app.poll_and_sync(0.4);
+        assert_eq!(app.vm().settings.output.state, OutputStateVm::Running);
+        reported.borrow_mut().state = PlaybackState::Rebuilding;
+        app.poll_and_sync(0.5);
+        assert_eq!(app.vm().settings.output.state, OutputStateVm::Rebuilding);
     }
 
     #[test]

@@ -115,6 +115,15 @@ impl RecoveryMachine {
         self.retry_at.is_some_and(|at| now_ns >= at)
     }
 
+    pub(crate) fn on_configuration_rebuild(&mut self) {
+        self.state = SessionState::Rebuilding;
+        self.recovering = false;
+        self.attempts = 0;
+        self.spacing_ns = 0;
+        self.retry_at = None;
+        self.assert_invariants();
+    }
+
     pub(crate) fn begin_attempt(&mut self) -> bool {
         self.retry_at = None;
         self.assert_invariants();

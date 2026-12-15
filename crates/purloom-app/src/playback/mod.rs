@@ -74,6 +74,14 @@ pub struct PlaybackStatus {
     pub banner: Option<String>,
 }
 
+impl PlaybackStatus {
+    /// Failed or rebuilding hosts can still expose their previous configuration.
+    pub(crate) fn current_sample_rate(&self) -> Option<u32> {
+        self.rate
+            .filter(|&rate| self.state == PlaybackState::Running && rate > 0)
+    }
+}
+
 /// The newest notice, or a fixed text per state; none while audio runs.
 pub fn banner(state: PlaybackState, newest_notice: Option<&str>) -> Option<String> {
     let fixed = match state {
@@ -141,7 +149,7 @@ pub trait PlaybackPort {
         LauncherState::default()
     }
     fn restart(&mut self) {}
-    /// True from a `restart` that waits for its limit until the new session is started.
+    /// An explicitly requested restart is queued, or the output session is rebuilding.
     fn restart_pending(&self) -> bool {
         false
     }

@@ -970,7 +970,7 @@ fn assert_closed_loop_recovery(fault: &str, expected: purloom_plugin_host::Plugi
     assert!(app.studio().saved_insert_connected(track));
 
     let trace = plugins.join("gain.c.trace");
-    let crash = plugins.join(&format!("gain.c.{fault}"));
+    let crash = plugins.join(format!("gain.c.{fault}"));
     fs::write(&crash, "force processing fault").unwrap();
     app.studio_mut().set_play_start(120.0);
     app.dispatch_actions(&[V2Action::TogglePlay]);
@@ -1331,6 +1331,56 @@ fn n3u_real_cli_rejects_a_native_snapshot_even_when_missing_media_is_allowed() {
     );
     assert!(!output.exists());
     assert_eq!(fs::read_to_string(&trace).unwrap(), "");
+}
+
+#[test]
+fn n3y_switching_parallelism_cannot_drop_a_live_unrecoverable_plugin() {
+    use purloom_app::{QueuedV2Dialogs, V2Controller};
+    use purloom_features::V2Action;
+    use std::sync::Arc;
+
+    for revoked in [true, false] {
+        let (mut song, plugins, track, desc) = delivery_session("parallelism");
+        song.studio
+            .insert_external_plugin(SLOT, track, desc.clone())
+            .unwrap();
+        song.settle_audio();
+        if revoked {
+            assert!(song.studio.scan_external_plugins(&[]).is_empty());
+        } else {
+            song.studio.request_insert_snapshot(SLOT).unwrap();
+            song.until("save before change", |s| !s.insert_job_pending());
+            assert!(song.studio.saved_insert_connected(track));
+            let original = plugins.join("original.bin");
+            fs::rename(&desc.path, &original).unwrap();
+            let mut bytes = fs::read(&original).unwrap();
+            bytes.extend_from_slice(b"replacement after scan");
+            fs::write(&desc.path, bytes).unwrap();
+        }
+        let live = Arc::clone(song.studio.external_plugin_monitor(SLOT).unwrap());
+        let workers = song.studio.dag_workers();
+        let studio = std::mem::replace(&mut song.studio, Studio::empty(Services::headless()));
+        let mut app = V2Controller::new(studio, None, true, Box::<QueuedV2Dialogs>::default());
+        let trace = plugins.join("gain.c.trace");
+        fs::write(&trace, "").unwrap();
+        app.dispatch_actions(&[V2Action::CycleDagWorkers]);
+        assert_eq!(app.studio().dag_workers(), workers);
+        assert!(
+            app.notices()
+                .iter()
+                .any(|n| n.contains("插件") && n.contains("并行")),
+            "{:?}",
+            app.notices()
+        );
+        std::mem::swap(&mut song.studio, app.studio_mut());
+        song.settle_audio();
+        assert_eq!(fs::read_to_string(&trace).unwrap(), "");
+        assert!(Arc::ptr_eq(
+            &live,
+            song.studio.external_plugin_monitor(SLOT).unwrap()
+        ));
+        assert_eq!(song.studio.saved_insert_connected(track), !revoked);
+    }
 }
 
 fn check_output_rebuild(fault: bool) {

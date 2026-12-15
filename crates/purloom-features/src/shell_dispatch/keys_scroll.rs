@@ -52,15 +52,13 @@ impl V2Workbench {
         &mut self,
         key: Key,
         mods: Modifiers,
+        shortcut: bool,
         actions: &mut Vec<V2Action>,
     ) -> bool {
         if self.inline_edit.is_some() {
             return false;
         }
-        if ((key == Key::F1 && !mods.ctrl && !mods.alt && !mods.meta)
-            || ((mods.ctrl || mods.meta) && matches!(key, Key::Char('k' | 'K' | '\u{0b}'))))
-            && self.active_dialog.is_none()
-        {
+        if shortcut && self.active_dialog.is_none() {
             if self.command_bar_open {
                 self.close_command_bar();
             } else {

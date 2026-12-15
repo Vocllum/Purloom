@@ -193,6 +193,9 @@ impl Audio {
     pub(super) fn set_dag_workers(&mut self, workers: usize) {
         if let Some(port) = self.port.as_mut() {
             port.set_dag_workers(workers);
+            if port.restart_pending() {
+                self.last_poll = None;
+            }
         }
     }
 
@@ -461,6 +464,36 @@ impl Studio {
 
     pub fn can_restart_audio(&self) -> bool {
         self.restart_block().is_none()
+    }
+
+    pub(super) fn dag_worker_change_block(&self) -> Option<&'static str> {
+        if self.recording_activity() != RecordingActivity::Idle {
+            return Some("录音或预备拍尚未结束，暂不能更改并行渲染线程数。");
+        }
+        if self.play_requested()
+            || self.audio().is_some_and(|status| status.playing)
+            || self.previewing()
+        {
+            return Some("请先停止播放和试听，再更改并行渲染线程数。");
+        }
+        if self
+            .audio
+            .port
+            .as_ref()
+            .is_some_and(|port| port.restart_pending())
+            || self
+                .audio()
+                .is_some_and(|status| status.state == PlaybackState::Rebuilding)
+        {
+            return Some("音频输出正在重建，请稍后再更改并行渲染线程数。");
+        }
+        if self.lifecycle.replacing_or_closing()
+            || self.insert_job_pending()
+            || self.export.is_some()
+        {
+            return Some("请等当前工程、插件或导出任务结束，再更改并行渲染线程数。");
+        }
+        None
     }
 
     pub fn restart_audio(&mut self) -> Applied {

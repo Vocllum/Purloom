@@ -6,6 +6,10 @@
 //! All cards render opaque/crisp with subtle `E4Float` drop shadows and zero `Backdrop::Blur`
 //! over readable body text.
 
+use std::sync::Arc;
+
+mod shortcut_labels;
+
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
     radius, type_scale, AmbientMode, BackdropShaderKind, BackdropSpec, ClipHue, ControlCraft,
@@ -133,10 +137,10 @@ impl BackdropPresetKind {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Auto",
-            Self::TideOcean => "Ocean",
-            Self::GradientWave => "Wave",
-            Self::Solid => "Solid",
+            Self::Auto => "自动",
+            Self::TideOcean => "海面",
+            Self::GradientWave => "波纹",
+            Self::Solid => "纯色",
         }
     }
 }
@@ -169,10 +173,10 @@ impl SettingsTab {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::General => "General",
-            Self::Audio => "Audio",
-            Self::Shortcuts => "Shortcuts",
-            Self::Theme => "Theme Center",
+            Self::General => "常规",
+            Self::Audio => "音频",
+            Self::Shortcuts => "快捷键",
+            Self::Theme => "主题与外观",
             Self::Extensions => "扩展与插件",
         }
     }
@@ -445,6 +449,65 @@ impl SelectedInsertVm {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputStateVm {
+    #[default]
+    Offline,
+    Starting,
+    Running,
+    Muted,
+    Rebuilding,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CurrentOutputVm {
+    pub state: OutputStateVm,
+    pub sample_rate: Option<u32>,
+    pub buffer_frames: Option<u32>,
+}
+
+impl CurrentOutputVm {
+    fn has_device(self) -> bool {
+        self.state == OutputStateVm::Running
+            && self.sample_rate.is_some_and(|rate| rate != 0)
+            && self.buffer_frames.is_some_and(|frames| frames != 0)
+    }
+
+    fn label(self) -> &'static str {
+        match self.state {
+            OutputStateVm::Offline => "未连接",
+            OutputStateVm::Starting => "正在启动",
+            OutputStateVm::Running if self.has_device() => "已连接",
+            OutputStateVm::Running => "等待参数",
+            OutputStateVm::Muted => "静音运行",
+            OutputStateVm::Rebuilding => "重新连接中",
+            OutputStateVm::Failed => "输出出错",
+        }
+    }
+
+    fn rate_label(self) -> String {
+        match self.sample_rate {
+            Some(rate) if rate > 0 && rate % 1_000 == 0 => format!("{} kHz", rate / 1_000),
+            Some(rate) if rate > 0 && rate % 100 == 0 => {
+                format!("{:.1} kHz", rate as f32 / 1000.0)
+            }
+            Some(rate) if rate > 0 => format!("{rate} Hz"),
+            _ => "—".into(),
+        }
+    }
+
+    fn buffer_label(self, latency_ms: f32) -> String {
+        match self.buffer_frames {
+            Some(frames) if frames > 0 && latency_ms.is_finite() && latency_ms > 0. => {
+                format!("{frames} · {latency_ms:.2} ms")
+            }
+            Some(frames) if frames > 0 => format!("{frames} 帧"),
+            _ => "—".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsDialogVm {
     // General
@@ -455,6 +518,7 @@ pub struct SettingsDialogVm {
     pub default_clip_fades: bool,
     pub default_fade_ms: f32,
     // Audio
+    pub output: CurrentOutputVm,
     pub driver_name: String,
     pub available_drivers: Vec<String>,
     pub output_device: String,
@@ -468,7 +532,7 @@ pub struct SettingsDialogVm {
     pub count_in_bars: u8,
     pub dag_workers: usize,
     // Shortcuts
-    pub shortcuts: Vec<ShortcutEntryVm>,
+    pub shortcuts: Arc<[ShortcutEntryVm]>,
     // Theme
     pub active_theme: ThemeId,
     pub control_craft: Option<ControlCraft>,
@@ -489,6 +553,15 @@ pub struct SettingsDialogVm {
 }
 
 impl SettingsDialogVm {
+    pub fn set_output_preferences(&mut self, driver: &str, device: &str, rate: u32, frames: u32) {
+        self.driver_name.clear();
+        self.driver_name.push_str(driver);
+        self.output_device.clear();
+        self.output_device.push_str(device);
+        self.sample_rate = rate;
+        self.buffer_size = frames;
+    }
+
     pub(super) fn plugin_controls_busy(&self) -> bool {
         self.scan_pending || self.plugin_job_pending
     }
@@ -503,6 +576,7 @@ impl Default for SettingsDialogVm {
             welcome_on_startup: true,
             default_clip_fades: true,
             default_fade_ms: 2.0,
+            output: CurrentOutputVm::default(),
             driver_name: "WASAPI".to_owned(),
             available_drivers: vec!["WASAPI".to_owned(), "ASIO".to_owned(), "Null".to_owned()],
             output_device: "System Default Output".to_owned(),
@@ -515,7 +589,7 @@ impl Default for SettingsDialogVm {
             metronome_routing: "Master".to_owned(),
             count_in_bars: 1,
             dag_workers: 4,
-            shortcuts: Vec::new(),
+            shortcuts: Arc::default(),
             active_theme: ThemeId::Day,
             control_craft: None,
             custom_theme_id: None,
@@ -868,7 +942,14 @@ pub fn filtered_shortcuts<'a>(
             if query.is_empty() {
                 return true;
             }
-            row.label.to_ascii_lowercase().contains(&query)
+            shortcut_labels::action(&row.action_id, &row.label)
+                .to_ascii_lowercase()
+                .contains(&query)
+                || shortcut_labels::scope(&row.scope)
+                    .to_ascii_lowercase()
+                    .contains(&query)
+                || row.scope.to_ascii_lowercase().contains(&query)
+                || row.label.to_ascii_lowercase().contains(&query)
                 || row.group.to_ascii_lowercase().contains(&query)
                 || row.action_id.to_ascii_lowercase().contains(&query)
                 || row.binding.to_ascii_lowercase().contains(&query)
@@ -877,11 +958,11 @@ pub fn filtered_shortcuts<'a>(
 }
 
 pub const CRAFT_OPTIONS: [(Option<ControlCraft>, &str); 5] = [
-    (None, "Auto"),
-    (Some(ControlCraft::Glaze), "Glaze"),
-    (Some(ControlCraft::Letterpress), "Letterpress"),
-    (Some(ControlCraft::Frost), "Frost"),
-    (Some(ControlCraft::Anodized), "Anodized"),
+    (None, "自动"),
+    (Some(ControlCraft::Glaze), "釉面"),
+    (Some(ControlCraft::Letterpress), "压印"),
+    (Some(ControlCraft::Frost), "磨砂"),
+    (Some(ControlCraft::Anodized), "阳极氧化"),
 ];
 
 /// Computes non-overlapping, clamped layout for the Settings modal on `ZLayer::Modal`.
@@ -921,15 +1002,15 @@ pub fn layout_settings_modal(
 
     let group_specs: [(&str, &[(usize, SettingsTab)]); 3] = [
         (
-            "WORKSPACE",
+            "工作区",
             &[
                 (0, SettingsTab::General),
                 (1, SettingsTab::Audio),
                 (2, SettingsTab::Shortcuts),
             ],
         ),
-        ("APPEARANCE", &[(3, SettingsTab::Theme)]),
-        ("PLUGINS", &[(4, SettingsTab::Extensions)]),
+        ("外观", &[(3, SettingsTab::Theme)]),
+        ("插件", &[(4, SettingsTab::Extensions)]),
     ];
 
     for (g_idx, (heading, tabs)) in group_specs.iter().enumerate() {
@@ -2142,12 +2223,12 @@ pub fn paint_settings_modal(
     let gear_r = Rect::new(layout.header.x, layout.header.center().y - 7.0, 14.0, 14.0);
     draw_icon(Icon::Gear, gear_r, pal.sub, ctx.cmds);
     ctx.text.draw_label(
-        "Preferences & Settings",
+        "偏好设置",
         &type_scale::LABEL_13.with_weight(600),
         Rect::new(
             gear_r.right() + 8.0,
             layout.header.y,
-            200.0,
+            72.0,
             layout.header.height,
         ),
         TextAlign::Start,
@@ -2158,9 +2239,9 @@ pub fn paint_settings_modal(
         state.tab.label(),
         &type_scale::SMALL_10_5,
         Rect::new(
-            gear_r.right() + 186.0,
+            gear_r.right() + 82.0,
             layout.header.y,
-            (layout.close_btn.x - gear_r.right() - 196.0).max(0.0),
+            (layout.close_btn.x - gear_r.right() - 92.0).max(0.0),
             layout.header.height,
         ),
         TextAlign::Start,
@@ -2290,15 +2371,10 @@ pub fn paint_settings_modal(
             42.0,
         );
         draw_well(info_r, radius::CONTROL, Some(pal.sheet), pal, ctx.cmds);
-        let craft_lbl = match ws
-            .craft_override
-            .unwrap_or_else(|| ws.active_craft().control_craft)
-        {
-            ControlCraft::Glaze => "Glaze",
-            ControlCraft::Letterpress => "Letterpress",
-            ControlCraft::Frost => "Frost",
-            ControlCraft::Anodized => "Anodized",
-        };
+        let craft_lbl = craft_display_label(
+            ws.craft_override
+                .unwrap_or_else(|| ws.active_craft().control_craft),
+        );
         ctx.text.draw_label(
             ws.active_theme_name(),
             &type_scale::LABEL_12,
@@ -2312,7 +2388,7 @@ pub fn paint_settings_modal(
             pal.ink,
             ctx.cmds,
         );
-        let sub_lbl = format!("Craft: {craft_lbl}");
+        let sub_lbl = format!("材质：{craft_lbl}");
         ctx.text.draw_label(
             &sub_lbl,
             &type_scale::CAPTION_10,
@@ -2386,10 +2462,12 @@ pub fn paint_settings_modal(
         } else {
             "仅对信任的插件解除隔离，然后点「重新扫描」。"
         }
+    } else if state.tab == SettingsTab::Audio {
+        "驱动、设备、采样率与缓冲只保存为偏好，不切换当前输出。导出采样率可在「导出」菜单单独选择。"
     } else if state.capturing_action_id.is_some() {
-        "Press any key combination to rebind, or Esc to cancel capture"
+        "按下新的组合键，按 Esc 取消"
     } else {
-        "Changes apply immediately · Esc to close"
+        "设置即时生效 · 按 Esc 关闭"
     };
     ctx.text.draw_label(
         hint_text,
@@ -2411,14 +2489,10 @@ pub fn paint_settings_modal(
     draw_pill_button(
         ctx,
         layout.done_btn,
-        Some(if state.tab == SettingsTab::Extensions {
-            if vm.scan_pending {
-                "取消并关闭"
-            } else {
-                "完成"
-            }
+        Some(if state.tab == SettingsTab::Extensions && vm.scan_pending {
+            "取消并关闭"
         } else {
-            "Done"
+            "完成"
         }),
         None,
         PillVariant::Primary,
@@ -2728,18 +2802,33 @@ fn paint_audio_tab(
     ctx.cmds.push(Command::Circle {
         center: Point::new(hero.x + 18.0, hero.center().y),
         radius: 4.0,
-        color: pal.run,
+        color: if vm.output.has_device() {
+            pal.run
+        } else if vm.output.state == OutputStateVm::Failed {
+            pal.record
+        } else {
+            oled_sub
+        },
     });
-    let sr_str = match vm.sample_rate {
-        44_100 => "44.1 kHz".to_owned(),
-        48_000 => "48.0 kHz".to_owned(),
-        96_000 => "96.0 kHz".to_owned(),
-        other => format!("{:.1} kHz", other as f32 / 1000.0),
+    let sr_str = vm.output.rate_label();
+    let lat_str = vm.output.buffer_label(vm.latency_ms);
+    let workers_str = format!("{} 线程", vm.dag_workers);
+    let device = match vm.output_device.as_str() {
+        "System Default Output" => "系统默认输出",
+        other => other,
     };
-    let lat_str = format!("{} smp · {:.2} ms", vm.buffer_size, vm.latency_ms);
-    let workers_str = format!("{} 核 DAG", vm.dag_workers);
+    let driver = match vm.driver_name.as_str() {
+        "Null" => "静音",
+        other => other,
+    };
+    let route = match vm.metronome_routing.as_str() {
+        "Master" => "主输出",
+        "Cue Bus" => "耳机监听",
+        "Master + Cue" => "主输出和监听",
+        other => other,
+    };
     let metrics = [
-        ("驱动", vm.driver_name.as_str()),
+        ("当前输出", vm.output.label()),
         ("采样率", sr_str.as_str()),
         ("缓冲 / 延迟", lat_str.as_str()),
         ("并行渲染", workers_str.as_str()),
@@ -2786,7 +2875,7 @@ fn paint_audio_tab(
             let card = Rect::new(body.x, y, col_w, row1_h);
             draw_settings_card(ctx, card, false);
             ctx.text.draw_label(
-                "音频驱动后端",
+                "首选驱动",
                 &type_scale::LABEL_12.with_weight(600),
                 Rect::new(card.x + 12.0, card.y + 10.0, card.width - 24.0, 16.0),
                 TextAlign::Start,
@@ -2796,7 +2885,7 @@ fn paint_audio_tab(
             draw_select_chip(
                 ctx,
                 dr,
-                &vm.driver_name,
+                driver,
                 WidgetState::from_input(ID_SETTINGS_AUDIO_DRIVER, input),
             );
         }
@@ -2804,7 +2893,7 @@ fn paint_audio_tab(
             let card = Rect::new(r_col_x, y, r_col_w, row1_h);
             draw_settings_card(ctx, card, false);
             ctx.text.draw_label(
-                "硬件输出设备",
+                "首选输出设备",
                 &type_scale::LABEL_12.with_weight(600),
                 Rect::new(card.x + 12.0, card.y + 10.0, card.width - 24.0, 16.0),
                 TextAlign::Start,
@@ -2814,7 +2903,7 @@ fn paint_audio_tab(
             draw_select_chip(
                 ctx,
                 dev_r,
-                &vm.output_device,
+                device,
                 WidgetState::from_input(ID_SETTINGS_AUDIO_DEVICE, input),
             );
         }
@@ -2825,7 +2914,7 @@ fn paint_audio_tab(
             let card = Rect::new(body.x, y, col_w, row2_h);
             draw_settings_card(ctx, card, false);
             ctx.text.draw_label(
-                "引擎采样率",
+                "首选采样率",
                 &type_scale::LABEL_12.with_weight(600),
                 Rect::new(card.x + 12.0, card.y + 10.0, card.width - 24.0, 16.0),
                 TextAlign::Start,
@@ -2853,9 +2942,8 @@ fn paint_audio_tab(
         if !layout.buf_buttons.is_empty() {
             let card = Rect::new(r_col_x, y, r_col_w, row2_h);
             draw_settings_card(ctx, card, false);
-            let title = format!("缓冲区大小 · {:.2} ms", vm.latency_ms);
             ctx.text.draw_label(
-                &title,
+                "首选缓冲大小 · 帧",
                 &type_scale::LABEL_12.with_weight(600),
                 Rect::new(card.x + 12.0, card.y + 10.0, card.width - 24.0, 16.0),
                 TextAlign::Start,
@@ -2907,7 +2995,7 @@ fn paint_audio_tab(
             );
             draw_well(readout_r, radius::CONTROL, Some(pal.well), pal, ctx.cmds);
             let vol_lbl = if vm.metronome_muted {
-                "Muted".to_owned()
+                "已静音".to_owned()
             } else {
                 format!("{:+.0} dB", vm.metronome_volume_db)
             };
@@ -2959,7 +3047,7 @@ fn paint_audio_tab(
             draw_select_chip(
                 ctx,
                 routing,
-                &vm.metronome_routing,
+                route,
                 WidgetState::from_input(ID_SETTINGS_METRONOME_ROUTING, input),
             );
             let count_lbl = match vm.count_in_bars {
@@ -2979,14 +3067,8 @@ fn paint_audio_tab(
         if let Some(dag_r) = layout.dag_workers {
             let card = Rect::new(body.x, y, body.width, row4_h);
             draw_settings_card(ctx, card, false);
-            paint_row_labels(
-                ctx,
-                card,
-                "多核 DAG 并行渲染池",
-                "确定性音轨与设备并行工作线程数",
-                dag_r.x,
-            );
-            let lbl = format!("{} workers", vm.dag_workers);
+            paint_row_labels(ctx, card, "并行处理线程", "停止播放和录音后可调整", dag_r.x);
+            let lbl = format!("{} 个线程", vm.dag_workers);
             draw_select_chip(
                 ctx,
                 dag_r,
@@ -2999,11 +3081,11 @@ fn paint_audio_tab(
         if let Some(dr) = layout.driver_chip {
             let row = Rect::new(body.x, y, body.width, row_h);
             paint_setting_row_frame(ctx, row);
-            paint_row_labels(ctx, row, "Audio Driver", "Active host API", dr.x);
+            paint_row_labels(ctx, row, "首选驱动", "仅保存偏好", dr.x);
             draw_select_chip(
                 ctx,
                 dr,
-                &vm.driver_name,
+                driver,
                 WidgetState::from_input(ID_SETTINGS_AUDIO_DRIVER, input),
             );
             y += row_h + 6.0;
@@ -3011,11 +3093,11 @@ fn paint_audio_tab(
         if let Some(dev_r) = layout.device_chip {
             let row = Rect::new(body.x, y, body.width, row_h);
             paint_setting_row_frame(ctx, row);
-            paint_row_labels(ctx, row, "Output Device", "Hardware endpoint", dev_r.x);
+            paint_row_labels(ctx, row, "首选输出设备", "仅保存偏好", dev_r.x);
             draw_select_chip(
                 ctx,
                 dev_r,
-                &vm.output_device,
+                device,
                 WidgetState::from_input(ID_SETTINGS_AUDIO_DEVICE, input),
             );
             y += row_h + 6.0;
@@ -3023,7 +3105,7 @@ fn paint_audio_tab(
         if let Some((_, first_sr)) = layout.sr_buttons.first() {
             let row = Rect::new(body.x, y, body.width, row_h);
             paint_setting_row_frame(ctx, row);
-            paint_row_labels(ctx, row, "Sample Rate", "DSP clock", first_sr.x);
+            paint_row_labels(ctx, row, "首选采样率", "不影响导出", first_sr.x);
             for (idx, &(sr, br)) in layout.sr_buttons.iter().enumerate() {
                 let lbl = format!("{:.1}k", sr as f32 / 1000.0);
                 draw_pill_button(
@@ -3041,7 +3123,7 @@ fn paint_audio_tab(
         if let Some((_, first_buf)) = layout.buf_buttons.first() {
             let row = Rect::new(body.x, y, body.width, row_h);
             paint_setting_row_frame(ctx, row);
-            paint_row_labels(ctx, row, "Buffer Size", &lat_str, first_buf.x);
+            paint_row_labels(ctx, row, "首选缓冲大小", "单位：帧", first_buf.x);
             for (idx, &(buf, br)) in layout.buf_buttons.iter().enumerate() {
                 let lbl = buf.to_string();
                 draw_pill_button(
@@ -3061,7 +3143,7 @@ fn paint_audio_tab(
         {
             let row = Rect::new(body.x, y, body.width, row_h);
             paint_setting_row_frame(ctx, row);
-            paint_row_labels(ctx, row, "Metronome", "Click level", down.x);
+            paint_row_labels(ctx, row, "节拍器", "节拍音量", down.x);
             draw_pill_button(
                 ctx,
                 down,
@@ -3078,7 +3160,7 @@ fn paint_audio_tab(
             );
             draw_well(readout_r, radius::CONTROL, None, pal, ctx.cmds);
             let vol_lbl = if vm.metronome_muted {
-                "Muted".to_owned()
+                "已静音".to_owned()
             } else {
                 format!("{:+.0} dB", vm.metronome_volume_db)
             };
@@ -3105,7 +3187,11 @@ fn paint_audio_tab(
             draw_pill_button(
                 ctx,
                 mute,
-                Some(if vm.metronome_muted { "Muted" } else { "Mute" }),
+                Some(if vm.metronome_muted {
+                    "已静音"
+                } else {
+                    "静音"
+                }),
                 None,
                 PillVariant::Tinted(pal.record),
                 WidgetState::from_input(ID_SETTINGS_METRONOME_MUTE, input)
@@ -3116,17 +3202,16 @@ fn paint_audio_tab(
         if let (Some(routing), Some(count_in)) = (layout.met_routing, layout.count_in) {
             let row = Rect::new(body.x, y, body.width, row_h);
             paint_setting_row_frame(ctx, row);
-            paint_row_labels(ctx, row, "Routing & Count-In", "Shift + Record", routing.x);
+            paint_row_labels(ctx, row, "输出与预备拍", "Shift + 录音", routing.x);
             draw_select_chip(
                 ctx,
                 routing,
-                &vm.metronome_routing,
+                route,
                 WidgetState::from_input(ID_SETTINGS_METRONOME_ROUTING, input),
             );
             let count_lbl = match vm.count_in_bars {
-                0 => "Off".to_owned(),
-                1 => "1 bar".to_owned(),
-                n => format!("{n} bars"),
+                0 => "关闭".to_owned(),
+                n => format!("{n} 小节"),
             };
             draw_select_chip(
                 ctx,
@@ -3139,8 +3224,8 @@ fn paint_audio_tab(
         if let Some(dag_r) = layout.dag_workers {
             let row = Rect::new(body.x, y, body.width, row_h);
             paint_setting_row_frame(ctx, row);
-            paint_row_labels(ctx, row, "DAG Workers", "Parallel DSP", dag_r.x);
-            let lbl = format!("{} workers", vm.dag_workers);
+            paint_row_labels(ctx, row, "并行处理线程", "音频并行处理", dag_r.x);
+            let lbl = format!("{} 个线程", vm.dag_workers);
             draw_select_chip(
                 ctx,
                 dag_r,
@@ -3165,7 +3250,7 @@ fn paint_shortcuts_tab(
             ctx,
             sr,
             &state.shortcut_query,
-            "Search commands or keys (e.g. Play, Ctrl+S)...",
+            "搜索命令或快捷键，如「播放」或 Ctrl+S",
             WidgetState::from_input(ID_SETTINGS_SHORTCUT_SEARCH, input).focused(focused),
         );
     }
@@ -3173,14 +3258,14 @@ fn paint_shortcuts_tab(
         draw_pill_button(
             ctx,
             rr,
-            Some("Reset All"),
+            Some("全部重置"),
             None,
             PillVariant::Neutral,
             WidgetState::from_input(ID_SETTINGS_SHORTCUT_RESET_ALL, input),
         );
     }
     for &(scope_idx, sr) in &layout.shortcut_scopes {
-        let lbl = SHORTCUT_SCOPES.get(scope_idx).copied().unwrap_or("All");
+        let lbl = shortcut_labels::scope(SHORTCUT_SCOPES.get(scope_idx).copied().unwrap_or("All"));
         draw_pill_button(
             ctx,
             sr,
@@ -3199,7 +3284,7 @@ fn paint_shortcuts_tab(
     if layout.shortcut_rows.is_empty() {
         let empty_r = Rect::new(layout.body.x, layout.body.y + 80.0, layout.body.width, 40.0);
         ctx.text.draw_label(
-            "No shortcuts match the current filter.",
+            "没有匹配的命令或快捷键。",
             &type_scale::BODY_12,
             empty_r,
             TextAlign::Center,
@@ -3214,11 +3299,22 @@ fn paint_shortcuts_tab(
             continue;
         };
         let capturing = state.capturing_action_id.as_deref() == Some(entry.action_id.as_str());
+        let label = shortcut_labels::action(&entry.action_id, &entry.label);
+        let scope = shortcut_labels::scope(&entry.scope);
+        let conflict = entry
+            .conflict
+            .as_deref()
+            .and_then(|message| message.strip_prefix("Conflict: "))
+            .map(|id| format!("与「{}」冲突", shortcut_labels::action(id, id)));
+        let detail = conflict
+            .as_deref()
+            .or(entry.conflict.as_deref())
+            .unwrap_or(scope);
         draw_settings_card(ctx, r_lay.row_rect, capturing);
         let text_w = (r_lay.rebind_rect.x - r_lay.row_rect.x - 18.0).max(40.0);
         if r_lay.row_rect.height >= 40.0 {
             ctx.text.draw_label(
-                &entry.label,
+                label,
                 &type_scale::LABEL_12,
                 Rect::new(
                     r_lay.row_rect.x + 12.0,
@@ -3234,9 +3330,8 @@ fn paint_shortcuts_tab(
                 },
                 ctx.cmds,
             );
-            let sub = entry.conflict.as_deref().unwrap_or(entry.scope.as_str());
             ctx.text.draw_label(
-                sub,
+                detail,
                 &type_scale::CAPTION_10,
                 Rect::new(
                     r_lay.row_rect.x + 12.0,
@@ -3253,11 +3348,7 @@ fn paint_shortcuts_tab(
                 ctx.cmds,
             );
         } else {
-            let title = if let Some(conflict) = &entry.conflict {
-                format!("{}  [{}]", entry.label, conflict)
-            } else {
-                format!("{}  ·  {}", entry.label, entry.scope)
-            };
+            let title = format!("{label}  ·  {detail}");
             ctx.text.draw_label(
                 &title,
                 &type_scale::BODY_12,
@@ -3278,9 +3369,9 @@ fn paint_shortcuts_tab(
         }
 
         let bind_label = if capturing {
-            "Press key..."
+            "请按键…"
         } else if entry.binding.is_empty() {
-            "Unbound"
+            "未绑定"
         } else {
             entry.binding.as_str()
         };
@@ -3304,7 +3395,7 @@ fn paint_shortcuts_tab(
             draw_pill_button(
                 ctx,
                 reset_r,
-                Some("Reset"),
+                Some("重置"),
                 None,
                 PillVariant::Ghost,
                 WidgetState::from_input(
@@ -3318,19 +3409,19 @@ fn paint_shortcuts_tab(
 
 fn craft_display_label(craft: ControlCraft) -> &'static str {
     match craft {
-        ControlCraft::Glaze => "Glaze",
-        ControlCraft::Letterpress => "Letterpress",
-        ControlCraft::Frost => "Frost",
-        ControlCraft::Anodized => "Anodized",
+        ControlCraft::Glaze => "釉面",
+        ControlCraft::Letterpress => "压印",
+        ControlCraft::Frost => "磨砂",
+        ControlCraft::Anodized => "阳极氧化",
     }
 }
 
 fn theme_builtin_subtitle(tid: ThemeId) -> &'static str {
     match tid {
-        ThemeId::Day => "Glaze · Cotton Paper",
-        ThemeId::Night => "Glaze · Moonlit Glass",
-        ThemeId::Meadow => "Glaze · Botanical Linen",
-        ThemeId::Tide => "Glaze · Sand & Sea Glass",
+        ThemeId::Day => "釉面 · 棉纸",
+        ThemeId::Night => "釉面 · 月光玻璃",
+        ThemeId::Meadow => "釉面 · 草木亚麻",
+        ThemeId::Tide => "釉面 · 海沙玻璃",
     }
 }
 
@@ -3758,7 +3849,7 @@ fn paint_theme_preview_card(ctx: &mut PaintCtx<'_>, cr: Rect, spec: &ThemePrevie
                 Color::rgb(0xFB, 0xFA, 0xF7)
             };
         ctx.text.draw_label(
-            "Active",
+            "使用中",
             &type_scale::CAPTION_10.with_weight(600),
             badge_r,
             TextAlign::Center,
@@ -3794,12 +3885,12 @@ fn paint_theme_tab(
         .craft_override
         .unwrap_or_else(|| ws.active_craft().control_craft);
     let active_header_badge = format!(
-        "Active: {} · {}",
+        "当前：{} · {}",
         ws.active_theme_name(),
         craft_display_label(active_craft_resolved)
     );
     ctx.text.draw_label(
-        "Theme Presets & Craft Packs",
+        "主题与材质",
         &type_scale::LABEL_13.with_weight(600),
         Rect::new(
             layout.body.x,
@@ -3879,7 +3970,7 @@ fn paint_theme_tab(
                 let theme_pal = ws.active_palette();
                 let theme_craft = ws.active_craft();
                 let sub = format!(
-                    "Custom · {}",
+                    "自定义 · {}",
                     craft_display_label(theme_craft.control_craft)
                 );
                 paint_theme_preview_card(
@@ -3931,8 +4022,8 @@ fn paint_theme_tab(
         paint_row_labels(
             ctx,
             row1,
-            "Control Craft",
-            "Tactile finish for knobs & faders",
+            "控件材质",
+            "旋钮与推子的表面质感",
             first_craft_r.x,
         );
         for (idx, &(craft_opt, br)) in layout.craft_buttons.iter().enumerate() {
@@ -3999,20 +4090,20 @@ fn paint_theme_tab(
     }
 
     let ambient_lbl = match vm.ambient_mode {
-        AmbientMode::Off => "Off",
-        AmbientMode::Static => "Static",
-        AmbientMode::Calm => "Calm",
+        AmbientMode::Off => "关闭",
+        AmbientMode::Static => "静止",
+        AmbientMode::Calm => "轻动",
     };
     let active_bp = active_backdrop_preset(ws);
     let bp_sub = if ws.custom_backdrop_image.is_some() {
-        "Custom image active"
+        "已使用自定义图片"
     } else {
-        "Shader or custom image"
+        "程序生成或自定义图片"
     };
     let custom_sub = if let Some(custom_name) = ws.custom_theme_name.as_deref() {
-        format!("Active: {custom_name}")
+        format!("当前：{custom_name}")
     } else {
-        "Save current recipe or import JSON".to_owned()
+        "保存当前配置或导入 JSON".to_owned()
     };
 
     if compact_w {
@@ -4022,7 +4113,7 @@ fn paint_theme_tab(
             let row2_y = first_bp.y - btn_y_off;
             let row2 = Rect::new(layout.body.x, row2_y, layout.body.width, row_h);
             paint_setting_row_frame(ctx, row2);
-            paint_row_labels(ctx, row2, "Backdrop", bp_sub, first_bp.x);
+            paint_row_labels(ctx, row2, "背景", bp_sub, first_bp.x);
             for (idx, &(kind, br)) in layout.backdrop_presets.iter().enumerate() {
                 draw_pill_button(
                     ctx,
@@ -4040,7 +4131,7 @@ fn paint_theme_tab(
             draw_pill_button(
                 ctx,
                 img_r,
-                Some("Image..."),
+                Some("选择图片…"),
                 None,
                 PillVariant::Neutral,
                 WidgetState::from_input(ID_SETTINGS_THEME_BACKDROP_IMAGE, input)
@@ -4052,11 +4143,11 @@ fn paint_theme_tab(
             let row3_y = ir.y - btn_y_off;
             let row3 = Rect::new(layout.body.x, row3_y, layout.body.width, row_h);
             paint_setting_row_frame(ctx, row3);
-            paint_row_labels(ctx, row3, "Custom Theme Pack", &custom_sub, ir.x);
+            paint_row_labels(ctx, row3, "自定义主题", &custom_sub, ir.x);
             draw_pill_button(
                 ctx,
                 ir,
-                Some("Import JSON"),
+                Some("导入 JSON"),
                 None,
                 PillVariant::Neutral,
                 WidgetState::from_input(ID_SETTINGS_THEME_IMPORT_JSON, input),
@@ -4064,7 +4155,7 @@ fn paint_theme_tab(
             draw_pill_button(
                 ctx,
                 cr,
-                Some("Create from Current"),
+                Some("从当前主题创建"),
                 None,
                 PillVariant::Primary,
                 WidgetState::from_input(ID_SETTINGS_THEME_CREATE_FROM_CURRENT, input),
@@ -4084,7 +4175,7 @@ fn paint_theme_tab(
             let amb_box = Rect::new(layout.body.x, row4_y, third_w, row_h);
             paint_setting_row_frame(ctx, amb_box);
             ctx.text.draw_label(
-                "Ambient",
+                "背景动态",
                 &type_scale::LABEL_12,
                 Rect::new(
                     amb_box.x + 10.0,
@@ -4106,7 +4197,7 @@ fn paint_theme_tab(
             let rm_box = Rect::new(layout.body.x + third_w + third_gap, row4_y, third_w, row_h);
             paint_setting_row_frame(ctx, rm_box);
             ctx.text.draw_label(
-                "Reduce Motion",
+                "减少动态效果",
                 &type_scale::LABEL_12,
                 Rect::new(
                     rm_box.x + 10.0,
@@ -4129,7 +4220,7 @@ fn paint_theme_tab(
             let rt_box = Rect::new(rm_box.right() + third_gap, row4_y, last_w, row_h);
             paint_setting_row_frame(ctx, rt_box);
             ctx.text.draw_label(
-                "Opaque Floats",
+                "浮窗不透明",
                 &type_scale::LABEL_12,
                 Rect::new(
                     rt_box.x + 10.0,
@@ -4163,7 +4254,7 @@ fn paint_theme_tab(
             let row2_y = first_bp.y - btn_y_off;
             let row2_left = Rect::new(layout.body.x, row2_y, left_w, row_h);
             paint_setting_row_frame(ctx, row2_left);
-            paint_row_labels(ctx, row2_left, "Backdrop", bp_sub, first_bp.x);
+            paint_row_labels(ctx, row2_left, "背景", bp_sub, first_bp.x);
             for (idx, &(kind, br)) in layout.backdrop_presets.iter().enumerate() {
                 draw_pill_button(
                     ctx,
@@ -4181,7 +4272,7 @@ fn paint_theme_tab(
             draw_pill_button(
                 ctx,
                 img_r,
-                Some("Image..."),
+                Some("选择图片…"),
                 None,
                 PillVariant::Neutral,
                 WidgetState::from_input(ID_SETTINGS_THEME_BACKDROP_IMAGE, input)
@@ -4190,13 +4281,7 @@ fn paint_theme_tab(
 
             let row2_right = Rect::new(right_x, row2_y, right_w, row_h);
             paint_setting_row_frame(ctx, row2_right);
-            paint_row_labels(
-                ctx,
-                row2_right,
-                "Ambient Backdrop",
-                "Calm ocean motion / static",
-                ar.x,
-            );
+            paint_row_labels(ctx, row2_right, "动态背景", "轻柔波动或静止", ar.x);
             draw_select_chip(
                 ctx,
                 ar,
@@ -4210,11 +4295,11 @@ fn paint_theme_tab(
             let row3_y = ir.y - btn_y_off;
             let row3_left = Rect::new(layout.body.x, row3_y, left_w, row_h);
             paint_setting_row_frame(ctx, row3_left);
-            paint_row_labels(ctx, row3_left, "Custom Theme Pack", &custom_sub, ir.x);
+            paint_row_labels(ctx, row3_left, "自定义主题", &custom_sub, ir.x);
             draw_pill_button(
                 ctx,
                 ir,
-                Some("Import JSON"),
+                Some("导入 JSON"),
                 None,
                 PillVariant::Neutral,
                 WidgetState::from_input(ID_SETTINGS_THEME_IMPORT_JSON, input),
@@ -4222,7 +4307,7 @@ fn paint_theme_tab(
             draw_pill_button(
                 ctx,
                 cr,
-                Some("Create from Current"),
+                Some("从当前主题创建"),
                 None,
                 PillVariant::Primary,
                 WidgetState::from_input(ID_SETTINGS_THEME_CREATE_FROM_CURRENT, input),
@@ -4234,7 +4319,7 @@ fn paint_theme_tab(
                 let rm_box = Rect::new(right_x, row3_y, mini_w, row_h);
                 paint_setting_row_frame(ctx, rm_box);
                 ctx.text.draw_label(
-                    "Reduce Motion",
+                    "减少动态效果",
                     &type_scale::LABEL_12,
                     Rect::new(
                         rm_box.x + 10.0,
@@ -4263,7 +4348,7 @@ fn paint_theme_tab(
                 );
                 paint_setting_row_frame(ctx, rt_box);
                 ctx.text.draw_label(
-                    "Opaque Floats",
+                    "浮窗不透明",
                     &type_scale::LABEL_12,
                     Rect::new(
                         rt_box.x + 10.0,
@@ -5098,7 +5183,8 @@ mod tests {
                     customized: true,
                     conflict: None,
                 },
-            ],
+            ]
+            .into(),
             clap_search_paths: vec![r"C:\Program Files\Common Files\CLAP".to_owned()],
             clap_plugins: vec![
                 ClapPluginEntryVm {
@@ -6203,6 +6289,93 @@ mod tests {
                 r"C:\CLAP\FaultyVerb.clap".to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn output_requires_a_running_device_and_measurements_before_showing_connected() {
+        let mut idle = CurrentOutputVm::default();
+        assert!(!idle.has_device());
+        assert_eq!(idle.rate_label(), "—");
+        assert_eq!(idle.buffer_label(12.), "—");
+        idle.state = OutputStateVm::Running;
+        assert!(!idle.has_device());
+        idle.sample_rate = Some(44_100);
+        idle.buffer_frames = Some(128);
+        assert!(idle.has_device());
+        assert_eq!(idle.rate_label(), "44.1 kHz");
+        assert_eq!(idle.buffer_label(11.25), "128 · 11.25 ms");
+        for state in [
+            OutputStateVm::Muted,
+            OutputStateVm::Starting,
+            OutputStateVm::Rebuilding,
+            OutputStateVm::Failed,
+            OutputStateVm::Offline,
+        ] {
+            idle.state = state;
+            assert!(!idle.has_device());
+            assert_ne!(idle.label(), "已连接");
+        }
+    }
+
+    #[test]
+    fn settings_navigation_and_shortcut_search_share_chinese_names_without_losing_ids() {
+        assert_eq!(
+            SettingsTab::ALL.map(SettingsTab::label),
+            ["常规", "音频", "快捷键", "主题与外观", "扩展与插件"]
+        );
+        let mut state = SettingsModalState::default();
+        state.open_tab(SettingsTab::Shortcuts);
+        let vm = SettingsDialogVm {
+            shortcuts: vec![
+                ShortcutEntryVm {
+                    action_id: "open_plugin_preferences".into(),
+                    label: "Plugin Preferences…".into(),
+                    scope: "Global".into(),
+                    binding: "Ctrl+,".into(),
+                    ..Default::default()
+                },
+                ShortcutEntryVm {
+                    action_id: "extension.custom".into(),
+                    label: "花间".into(),
+                    scope: "Piano Roll".into(),
+                    ..Default::default()
+                },
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let layout = layout_settings_modal(Rect::new(0.0, 0.0, 960.0, 600.0), &state, &vm);
+        assert_eq!(
+            layout
+                .nav_groups
+                .iter()
+                .map(|group| group.heading)
+                .collect::<Vec<_>>(),
+            ["工作区", "外观", "插件"]
+        );
+        for query in [
+            "插件设置",
+            "全局",
+            "Plugin Preferences",
+            "open_plugin_preferences",
+            "ctrl+,",
+        ] {
+            state.shortcut_query = query.into();
+            let matches = filtered_shortcuts(&vm, &state);
+            assert_eq!(matches.len(), 1, "{query}");
+            assert_eq!(matches[0].action_id, "open_plugin_preferences");
+        }
+        state.shortcut_scope = SHORTCUT_SCOPES
+            .iter()
+            .position(|key| *key == "Piano Roll")
+            .unwrap();
+        state.shortcut_query = "花间".into();
+        assert_eq!(
+            filtered_shortcuts(&vm, &state)[0].action_id,
+            "extension.custom"
+        );
+        state.shortcut_query = "钢琴卷帘".into();
+        assert_eq!(filtered_shortcuts(&vm, &state)[0].label, "花间");
     }
 
     #[test]

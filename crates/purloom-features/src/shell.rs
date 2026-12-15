@@ -17,9 +17,9 @@ use purloom_ui_core::layout::sty::{self, StyleExt};
 use purloom_ui_core::{
     paper_grain_mask, place_popover, radius, space, springs, type_scale, AmbientClock, AmbientMode,
     AnimKey, ClayBudget, ClipHue, CursorIcon, Dismiss, HitRegion, HitStack, InputEvent, InputState,
-    Key, LayoutTree, OverlayEntry, OverlayId, OverlayStack, Palette, PeekState, PeekTarget, Sense,
-    Side, SpringClock, TextAlign, TextEngine, ThemeId, TransportMood, UiEvent, WidgetId, Workspace,
-    WorkspaceMsg, ZLayer,
+    Key, LayoutTree, Modifiers, OverlayEntry, OverlayId, OverlayStack, Palette, PeekState,
+    PeekTarget, Sense, Side, SpringClock, TextAlign, TextEngine, ThemeId, TransportMood, UiEvent,
+    WidgetId, Workspace, WorkspaceMsg, ZLayer,
 };
 use purloom_widgets::{
     clip_picker_palette, draw_color_picker_popover, draw_float_glass, draw_icon, draw_pill_button,
@@ -47,6 +47,7 @@ pub(crate) const ID_SPLIT_RIGHT: WidgetId = WidgetId::named("shell.split.right")
 pub(crate) const ID_SPLIT_BOTTOM: WidgetId = WidgetId::named("shell.split.bottom");
 pub(crate) const ID_POPOVER_BG: WidgetId = WidgetId::named("shell.popover.bg");
 pub(crate) const ID_MENU_ITEM_BASE: WidgetId = WidgetId::named("shell.popover.item");
+pub(crate) const ID_WAV_RATE_ITEM_BASE: WidgetId = WidgetId::named("shell.export.wav.rate");
 pub(crate) const ID_COLOR_SWATCH_BASE: WidgetId = WidgetId::named("shell.color.swatch");
 pub(crate) const ID_COLOR_APPLY_TRACK: WidgetId = WidgetId::named("shell.color.apply_track");
 pub(crate) const ID_COLOR_DEFAULT: WidgetId = WidgetId::named("shell.color.default");
@@ -77,6 +78,7 @@ pub(crate) const ANIM_PEEK_BASE: u64 = 0x5045_454B_0000_0000;
 
 const OVL_FILE_MENU: OverlayId = OverlayId(1_000_001);
 const OVL_EXPORT_MENU: OverlayId = OverlayId(1_000_002);
+const OVL_WAV_RATE_MENU: OverlayId = OverlayId(1_000_026);
 const OVL_ADD_TRACK_MENU: OverlayId = OverlayId(1_000_003);
 const OVL_ADD_DEVICE_MENU: OverlayId = OverlayId(1_000_004);
 const OVL_COLOR_PICKER: OverlayId = OverlayId(1_000_005);
@@ -130,6 +132,12 @@ pub enum ShellDialogSlot {
     DisconnectedInsert { target: String },
     LeaveWithDisconnectedInserts,
     PluginScan { status: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryShortcut {
+    Preferences,
+    CommandBar,
 }
 
 /// One track row inside the Docked Clip Launcher column, locked 1:1 to `ArrangerRowLayout`.
@@ -191,6 +199,7 @@ pub(crate) enum ActivePopover {
     None,
     FileMenu,
     ExportMenu,
+    WavRateMenu,
     AddTrackMenu,
     AddDeviceMenu,
     AddDeviceAtSlot(usize),
@@ -283,7 +292,10 @@ pub(crate) const EXPORT_MENU_ITEMS: &[(&str, &str)] = &[
     ("导出 WAV 音频...", ""),
     ("导出 MIDI (.mid)...", ""),
     ("导出 DAWproject...", ""),
+    ("按采样率导出 WAV…", "›"),
 ];
+
+pub(crate) const WAV_MENU_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
 
 pub(crate) const ADD_TRACK_MENU_ITEMS: &[(&str, &str)] = &[
     ("MIDI / 乐器轨", ""),
@@ -1058,6 +1070,18 @@ impl V2Workbench {
         dt: f32,
         events: &[InputEvent],
     ) -> V2FrameOutput {
+        self.frame_physical_with_shortcuts(phys_width, phys_height, scale, dt, events, None)
+    }
+
+    pub fn frame_physical_with_shortcuts(
+        &mut self,
+        phys_width: u32,
+        phys_height: u32,
+        scale: f32,
+        dt: f32,
+        events: &[InputEvent],
+        entry_shortcut: Option<&dyn Fn(Key, Modifiers) -> Option<EntryShortcut>>,
+    ) -> V2FrameOutput {
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
         } else {
@@ -1278,10 +1302,13 @@ impl V2Workbench {
         let mut ui_events = Vec::new();
         let mut pending_file_menu = false;
         let mut command_bar_dismissed = false;
+        let mut open_preferences = false;
+        let mut post_shortcut_mods = None;
         if dialog_l.is_some() || self.vm.view_mode != ViewMode::Arrange {
             self.track_rename = None;
         }
-        for &ev in events {
+        let mut inputs = events.iter().copied();
+        while let Some(ev) = inputs.next() {
             if self.handle_track_rename(ev, arr_l.as_ref(), &mut actions) {
                 continue;
             }
@@ -1404,6 +1431,35 @@ impl V2Workbench {
                 if command_bar_dismissed {
                     continue;
                 }
+                let entry = match entry_shortcut {
+                    Some(resolve) => resolve(key, mods),
+                    None => ((mods.ctrl || mods.meta)
+                        && matches!(key, Key::Char('k' | 'K' | '\u{0b}')))
+                    .then_some(EntryShortcut::CommandBar),
+                };
+                if entry == Some(EntryShortcut::Preferences)
+                    && !self.command_bar_open
+                    && self.inline_edit.is_none()
+                    && !self.text_input_active()
+                    && self.input.captured().is_none()
+                {
+                    open_preferences = true;
+                    post_shortcut_mods = Some(mods);
+                    for event in inputs {
+                        match event {
+                            InputEvent::ModifiersChanged(mods) => post_shortcut_mods = Some(mods),
+                            InputEvent::Key {
+                                key: Key::Escape,
+                                mods,
+                            } => {
+                                post_shortcut_mods = Some(mods);
+                                open_preferences = false;
+                            }
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
                 if key == Key::Tab {
                     if let Some(edit) = self.inline_edit.take() {
                         self.restore_layer_focus(&edit);
@@ -1412,7 +1468,11 @@ impl V2Workbench {
                 if self.handle_layer_effect_key(key, mods, &mut actions) {
                     continue;
                 }
-                if self.handle_command_bar_key(key, mods, &mut actions) {
+                let command_bar_hotkey = match entry {
+                    Some(entry) => entry == EntryShortcut::CommandBar,
+                    None => key == Key::F1 && !mods.ctrl && !mods.alt && !mods.meta,
+                };
+                if self.handle_command_bar_key(key, mods, command_bar_hotkey, &mut actions) {
                     command_bar_dismissed = !self.command_bar_open;
                     continue;
                 }
@@ -1477,6 +1537,7 @@ impl V2Workbench {
                         closed,
                         OVL_FILE_MENU
                             | OVL_EXPORT_MENU
+                            | OVL_WAV_RATE_MENU
                             | OVL_ADD_TRACK_MENU
                             | OVL_ADD_DEVICE_MENU
                             | OVL_THEME_MENU
@@ -1555,6 +1616,19 @@ impl V2Workbench {
             &peek_ls,
             &mut actions,
         );
+        if let Some(mods) = post_shortcut_mods {
+            self.input.set_modifiers(mods);
+        }
+        if open_preferences
+            && self.active_dialog.is_none()
+            && !self.command_bar_open
+            && self.inline_edit.is_none()
+            && !self.text_input_active()
+        {
+            actions.push(V2Action::OpenSettings(
+                crate::dialogs_settings::SettingsTab::General,
+            ));
+        }
 
         // Tick springs & accessibility motion policy
         self.springs.policy = if self.workspace.reduced_motion {
@@ -2497,6 +2571,27 @@ fn layout_active_popover(
             196.0_f32,
             Side::Below,
         ),
+        ActivePopover::WavRateMenu => (
+            OVL_WAV_RATE_MENU,
+            top_l.export,
+            WAV_MENU_RATES
+                .iter()
+                .map(|&rate| {
+                    (
+                        format!("{} kHz", f64::from(rate) / 1000.0),
+                        "仅本次 WAV".to_owned(),
+                        false,
+                    )
+                })
+                .chain(std::iter::once((
+                    "返回导出菜单".to_owned(),
+                    String::new(),
+                    false,
+                )))
+                .collect(),
+            196.0_f32,
+            Side::Below,
+        ),
         ActivePopover::AddTrackMenu => {
             let anchor = arr_l.as_ref().map(|a| a.add_track)?;
             (
@@ -2591,16 +2686,16 @@ fn layout_active_popover(
             Side::Below,
         ),
         ActivePopover::EngineMenu => {
-            let cur_sr = vm.audio_summary.sample_rate;
-            let cur_buf = vm.buffer_frames.unwrap_or(vm.audio_summary.buffer_size);
+            let cur_sr = vm.settings.sample_rate;
+            let cur_buf = vm.settings.buffer_size;
             let mut items = Vec::with_capacity(12);
             for sr in ENGINE_SAMPLE_RATES {
-                let lbl = format!("采样率 {:.1} kHz", sr as f32 / 1000.0);
+                let lbl = format!("首选采样率 {:.1} kHz", sr as f32 / 1000.0);
                 let active = cur_sr == sr;
                 items.push((
                     lbl,
                     if active {
-                        "当前".to_owned()
+                        "偏好".to_owned()
                     } else {
                         String::new()
                     },
@@ -2608,12 +2703,12 @@ fn layout_active_popover(
                 ));
             }
             for buf in ENGINE_BUFFER_SIZES {
-                let lbl = format!("缓冲区 {buf} smp");
+                let lbl = format!("首选缓冲 {buf} 帧");
                 let active = cur_buf == buf;
                 items.push((
                     lbl,
                     if active {
-                        "当前".to_owned()
+                        "偏好".to_owned()
                     } else {
                         String::new()
                     },
@@ -2896,17 +2991,24 @@ fn layout_color_picker(anchor: Rect, win: Rect) -> ColorPickerLayout {
     }
 }
 
+impl PopoverLayout {
+    fn item_id(&self, index: usize) -> WidgetId {
+        let base = if self.overlay_id == OVL_WAV_RATE_MENU {
+            ID_WAV_RATE_ITEM_BASE
+        } else {
+            ID_MENU_ITEM_BASE
+        };
+        base.child(index as u64)
+    }
+}
+
 fn register_popover_hits(layout: &PopoverLayout, hits: &mut HitStack) {
     hits.add(HitRegion::new(ID_POPOVER_BG, layout.rect, Sense::CLICK).layer(ZLayer::Popover));
     for (idx, (ir, _, _, _)) in layout.items.iter().enumerate() {
         hits.add(
-            HitRegion::new(
-                ID_MENU_ITEM_BASE.child(idx as u64),
-                *ir,
-                Sense::CLICK | Sense::FOCUS,
-            )
-            .layer(ZLayer::Popover)
-            .cursor(CursorIcon::Pointer),
+            HitRegion::new(layout.item_id(idx), *ir, Sense::CLICK | Sense::FOCUS)
+                .layer(ZLayer::Popover)
+                .cursor(CursorIcon::Pointer),
         );
     }
 }
@@ -2963,7 +3065,7 @@ fn paint_popover_menu(
     };
     draw_float_glass(layout.rect, opts, pal, ctx.craft, ctx.cmds);
     for (idx, (ir, lbl, sub, active)) in layout.items.iter().enumerate() {
-        let wid = ID_MENU_ITEM_BASE.child(idx as u64);
+        let wid = layout.item_id(idx);
         let hovered = input.hovered() == Some(wid);
         let pressed = input.is_pressed(wid);
         let focused = input.focus() == Some(wid);
@@ -3924,13 +4026,9 @@ impl V2Workbench {
             SA::CycleAudioDriver => actions.push(V2Action::CycleAudioDriver),
             SA::CycleOutputDevice => actions.push(V2Action::CycleOutputDevice),
             SA::SetSampleRate(sr) => {
-                self.vm.settings.sample_rate = sr;
-                self.vm.audio_summary.sample_rate = sr;
                 actions.push(V2Action::SetAudioSampleRate(sr));
             }
             SA::SetBufferSize(buf) => {
-                self.vm.settings.buffer_size = buf;
-                self.vm.audio_summary.buffer_size = buf;
                 actions.push(V2Action::SetAudioBufferSize(buf));
             }
             SA::AdjustMetronomeVolumeDb(db) => {

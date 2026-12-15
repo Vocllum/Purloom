@@ -117,6 +117,12 @@ impl Default for V2SettingsProfile {
 }
 
 impl V2SettingsProfile {
+    pub(super) fn copy_theme_from(&mut self, other: &Self) {
+        self.theme = other.theme;
+        self.custom_theme_id.clone_from(&other.custom_theme_id);
+        self.custom_theme_path.clone_from(&other.custom_theme_path);
+    }
+
     fn click_db(&self) -> f32 {
         if self.metronome_volume_db.is_finite() {
             self.metronome_volume_db.clamp(-48.0, 0.0)
@@ -434,6 +440,64 @@ impl V2SettingsRuntime {
             .or_else(|| preferences_path().and_then(|p| p.parent().map(|d| d.join("themes"))))
     }
 
+    fn settings_lease(
+        path: Option<&Path>,
+    ) -> Result<Option<crate::lifecycle::recovery::SettingsLease>, String> {
+        path.map(|target| {
+            let dir = target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            crate::lifecycle::recovery::acquire_settings_lease(dir)
+        })
+        .transpose()
+    }
+
+    // Keep live state independent of unrelated changes in other windows.
+    fn latest_profile(&self) -> Result<V2SettingsProfile, String> {
+        if let Some(path) = self.v2_settings_path.as_deref() {
+            match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return V2SettingsProfile::load_from_path(path),
+            }
+        }
+        Ok(self.profile.clone())
+    }
+
+    fn edit_local_profile(
+        &self,
+        change: impl FnOnce(&mut V2SettingsProfile),
+    ) -> Result<V2SettingsProfile, String> {
+        let _lease = Self::settings_lease(self.v2_settings_path.as_deref())?;
+        let mut next = self.latest_profile()?;
+        change(&mut next);
+        if let Some(path) = &self.v2_settings_path {
+            next.save_to_path(path)?;
+        }
+        Ok(next)
+    }
+
+    fn update_shortcuts(
+        &mut self,
+        change: impl FnOnce(&mut ActionRegistry) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let path = self.shortcuts_path.as_deref();
+        let _lease = Self::settings_lease(path)?;
+        let mut next = self.registry.clone();
+        if let Some(path) = path {
+            if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
+                return Err("快捷键配置不是普通文件。".into());
+            }
+            next.load_shortcuts_into(path).map_err(|e| e.to_string())?;
+        }
+        change(&mut next)?;
+        if let Some(path) = path {
+            next.save_shortcuts(path).map_err(|e| e.to_string())?;
+        }
+        self.registry = next;
+        Ok(())
+    }
+
     fn plugin_write_base(&self) -> Result<(Option<Preferences>, V2SettingsProfile), String> {
         if let Some(target) = self.prefs_path.as_deref() {
             let (prefs, notices) = Preferences::load(target);
@@ -462,6 +526,11 @@ impl V2SettingsRuntime {
         paths: Vec<PathBuf>,
         defaults: bool,
     ) -> Result<PluginRootsWrite, String> {
+        let _lease = Self::settings_lease(
+            self.prefs_path
+                .as_deref()
+                .or(self.v2_settings_path.as_deref()),
+        )?;
         let (prefs, mut current) = self.plugin_write_base()?;
         let outcome = if current.clap_search_paths != self.profile.clap_search_paths
             || current.include_default_clap_paths != self.profile.include_default_clap_paths
@@ -490,9 +559,65 @@ impl V2SettingsRuntime {
         Ok(outcome)
     }
 
+    fn save_output_preferences(
+        &mut self,
+        driver: Option<String>,
+        output_device: Option<String>,
+        sample_rate: Option<u32>,
+        buffer_size: Option<u32>,
+    ) -> Result<(), String> {
+        let next = self.edit_local_profile(|next| {
+            if let Some(driver) = driver.filter(|s| !s.trim().is_empty()) {
+                next.audio_driver = driver.trim().to_owned();
+            }
+            if let Some(device) = output_device.filter(|s| !s.trim().is_empty()) {
+                next.output_device = device.trim().to_owned();
+            }
+            if let Some(rate) = sample_rate {
+                next.sample_rate = rate.clamp(22_050, 384_000);
+            }
+            if let Some(frames) = buffer_size {
+                next.buffer_size = frames.clamp(32, 4_096);
+            }
+        })?;
+        self.profile.audio_driver = next.audio_driver;
+        self.profile.output_device = next.output_device;
+        self.profile.sample_rate = next.sample_rate;
+        self.profile.buffer_size = next.buffer_size;
+        Ok(())
+    }
+
     pub fn persist_profile(&self) -> Result<(), String> {
+        self.persist_fields(|disk, local| {
+            let original = std::mem::replace(disk, local.clone());
+            // Output preferences and view-local fields have dedicated writers.
+            disk.audio_driver = original.audio_driver;
+            disk.output_device = original.output_device;
+            disk.sample_rate = original.sample_rate;
+            disk.buffer_size = original.buffer_size;
+            disk.count_in_bars = original.count_in_bars;
+            disk.inspector_sections = original.inspector_sections;
+            disk.inspector_collapsed = original.inspector_collapsed;
+        })
+    }
+
+    fn persist_fields(
+        &self,
+        edit: impl FnOnce(&mut V2SettingsProfile, &V2SettingsProfile),
+    ) -> Result<(), String> {
+        let _lease = Self::settings_lease(
+            self.prefs_path
+                .as_deref()
+                .or(self.v2_settings_path.as_deref()),
+        )?;
         let (prefs, current) = self.plugin_write_base()?;
-        let mut next = self.profile.clone();
+        let mut next = self.latest_profile()?;
+        if let Some(prefs) = &prefs {
+            if self.prefs_path.as_deref().is_some_and(Path::is_file) {
+                sync_profile_from_preferences(&mut next, prefs);
+            }
+        }
+        edit(&mut next, &self.profile);
         next.clap_search_paths = current.clap_search_paths;
         next.include_default_clap_paths = current.include_default_clap_paths;
         if let Some(path) = self.v2_settings_path.as_deref() {
@@ -503,6 +628,33 @@ impl V2SettingsRuntime {
             prefs.save(target)?;
         }
         Ok(())
+    }
+
+    pub(super) fn entry_shortcut(
+        &self,
+        key: UiKey,
+        mods: Modifiers,
+    ) -> Option<purloom_features::shell::EntryShortcut> {
+        use purloom_features::shell::EntryShortcut;
+        let key = action_key_from_v2_key(key)?;
+        let modifiers = crate::legacy_domain::Modifiers {
+            shift: mods.shift,
+            control: mods.ctrl,
+            alt: mods.alt,
+            meta: mods.meta,
+        };
+        [
+            ("open_preferences", EntryShortcut::Preferences),
+            ("open_command_bar", EntryShortcut::CommandBar),
+        ]
+        .into_iter()
+        .find_map(|(id, entry)| {
+            self.registry
+                .effective_triggers(&ActionId::builtin(id))
+                .iter()
+                .any(|trigger| trigger.matches_key(key, cfg!(target_os = "macos"), modifiers))
+                .then_some(entry)
+        })
     }
 
     fn is_verified_for_insert(&self) -> bool {
@@ -523,18 +675,20 @@ impl V2SettingsRuntime {
         scan: Option<InsertDestination<'_>>,
         show_listing: bool,
     ) {
-        let shortcuts = collect_shortcut_rows(&self.registry, cfg!(target_os = "macos"))
-            .into_iter()
-            .map(|r| ShortcutEntryVm {
-                action_id: r.action_id,
-                label: r.label,
-                group: r.group,
-                scope: r.scope.to_owned(),
-                binding: r.binding,
-                customized: r.customized,
-                conflict: r.conflict,
-            })
-            .collect();
+        let shortcuts = self.registry.settings_shortcut_rows(|registry| {
+            collect_shortcut_rows(registry, cfg!(target_os = "macos"))
+                .into_iter()
+                .map(|r| ShortcutEntryVm {
+                    action_id: r.action_id,
+                    label: r.label,
+                    group: r.group,
+                    scope: r.scope.to_owned(),
+                    binding: r.binding,
+                    customized: r.customized,
+                    conflict: r.conflict,
+                })
+                .collect()
+        });
         // A descriptor identifies a plugin, not an instance. A healthy copy on another
         // track must not hide the failed instance or capture its reload action.
         let mut clap_plugins = Vec::with_capacity(hosted_reports.len());
@@ -651,8 +805,9 @@ impl V2SettingsRuntime {
             } else {
                 vm.settings.available_output_devices.clone()
             },
-            sample_rate: vm.audio_summary.sample_rate,
-            buffer_size: vm.audio_summary.buffer_size,
+            output: vm.settings.output,
+            sample_rate: self.profile.sample_rate,
+            buffer_size: self.profile.buffer_size,
             latency_ms: vm.latency_ms,
             metronome_volume_db: self.profile.metronome_volume_db,
             metronome_muted: self.profile.metronome_muted,
@@ -795,16 +950,13 @@ pub fn action_key_from_v2_key(key: UiKey) -> Option<ActionKey> {
         UiKey::Delete => Some(ActionKey::Delete),
         UiKey::F1 => Some(ActionKey::F1),
         UiKey::Char(ch) => match ch {
-            'a'..='z' => {
-                let idx = usize::from(ch as u8 - b'a');
-                ActionKey::parse_token(&((b'A' + idx as u8) as char).to_string())
+            'a'..='z' | 'A'..='Z' | '0'..='9' => {
+                ActionKey::parse_token(ch.to_ascii_uppercase().encode_utf8(&mut [0; 4]))
             }
-            'A'..='Z' => ActionKey::parse_token(&ch.to_string()),
-            '0'..='9' => ActionKey::parse_token(&ch.to_string()),
             // Ctrl+A..Ctrl+Z may arrive as ASCII 0x01..=0x1A from platform key events
             '\u{01}'..='\u{1a}' => {
                 let letter = (b'A' + (ch as u8 - 1)) as char;
-                ActionKey::parse_token(&letter.to_string())
+                ActionKey::parse_token(letter.encode_utf8(&mut [0; 4]))
             }
             ',' => Some(ActionKey::Comma),
             '.' => Some(ActionKey::Period),
@@ -1136,6 +1288,39 @@ impl V2Controller {
         }
     }
 
+    fn change_output_preferences(
+        &mut self,
+        driver: Option<String>,
+        device: Option<String>,
+        rate: Option<u32>,
+        frames: Option<u32>,
+    ) {
+        match self
+            .settings_runtime
+            .save_output_preferences(driver, device, rate, frames)
+        {
+            Ok(()) => {
+                self.workbench.vm.settings.set_output_preferences(
+                    &self.settings_runtime.profile.audio_driver,
+                    &self.settings_runtime.profile.output_device,
+                    self.settings_runtime.profile.sample_rate,
+                    self.settings_runtime.profile.buffer_size,
+                );
+                self.record_notice("仅更新了音频偏好，未切换输出设备或更改导出采样率。");
+            }
+            Err(error) => self.record_error(format!("未能保存音频偏好：{error}")),
+        }
+    }
+
+    pub(super) fn save_changed_preferences(
+        &mut self,
+        edit: impl FnOnce(&mut V2SettingsProfile, &V2SettingsProfile),
+    ) {
+        if let Err(error) = self.settings_runtime.persist_fields(edit) {
+            self.record_error(format!("设置仅在当前窗口生效，未能保存：{error}"));
+        }
+    }
+
     pub(super) fn apply_settings_action(&mut self, action: &V2Action) {
         match action {
             V2Action::InsertScannedPlugin(request) => {
@@ -1145,26 +1330,10 @@ impl V2Controller {
             }
             // I. Audio Settings & Window Controls (5 variants)
             V2Action::SetAudioSampleRate(sr) => {
-                let clamped = (*sr).clamp(22_050, 384_000);
-                self.preferred_sample_rate = Some(clamped);
-                self.workbench.vm.audio_summary.sample_rate = clamped;
-                if let Some(buf) = self.workbench.vm.buffer_frames {
-                    let lat = (buf as f32 / clamped as f32) * 1000.0;
-                    self.workbench.vm.latency_ms = lat;
-                    self.workbench.vm.audio_summary.latency_ms = lat;
-                }
+                self.change_output_preferences(None, None, Some(*sr), None)
             }
             V2Action::SetAudioBufferSize(buf) => {
-                let clamped = (*buf).clamp(32, 4_096);
-                self.preferred_buffer_size = Some(clamped);
-                self.workbench.vm.buffer_frames = Some(clamped);
-                self.workbench.vm.audio_summary.buffer_size = clamped;
-                let sr = self
-                    .preferred_sample_rate
-                    .unwrap_or(self.workbench.vm.audio_summary.sample_rate.max(44_100));
-                let lat = (clamped as f32 / sr as f32) * 1000.0;
-                self.workbench.vm.latency_ms = lat;
-                self.workbench.vm.audio_summary.latency_ms = lat;
+                self.change_output_preferences(None, None, None, Some(*buf))
             }
             V2Action::MinimizeWindow => {
                 self.minimized = true;
@@ -1190,7 +1359,9 @@ impl V2Controller {
             }
             V2Action::ToggleAutosave(enabled) => {
                 self.settings_runtime.profile.autosave_enabled = *enabled;
-                let _ = self.settings_runtime.persist_profile();
+                self.save_changed_preferences(|p, local| {
+                    p.autosave_enabled = local.autosave_enabled
+                });
             }
             V2Action::CycleAutosaveInterval => {
                 let mut rt =
@@ -1200,11 +1371,15 @@ impl V2Controller {
             }
             V2Action::ToggleAutoRecovery(enabled) => {
                 self.settings_runtime.profile.auto_recovery_enabled = *enabled;
-                let _ = self.settings_runtime.persist_profile();
+                self.save_changed_preferences(|p, local| {
+                    p.auto_recovery_enabled = local.auto_recovery_enabled
+                });
             }
             V2Action::ToggleWelcomeOnStartup(enabled) => {
                 self.settings_runtime.profile.welcome_on_startup = *enabled;
-                let _ = self.settings_runtime.persist_profile();
+                self.save_changed_preferences(|p, local| {
+                    p.welcome_on_startup = local.welcome_on_startup
+                });
             }
             V2Action::ToggleDefaultClipFades(enabled) => {
                 let mut rt =
@@ -1219,13 +1394,7 @@ impl V2Controller {
                         .iter()
                         .position(|d| d == &self.settings_runtime.profile.audio_driver)
                         .map_or(0, |i| (i + 1) % drivers.len());
-                    let next = drivers[idx].clone();
-                    let mut rt = std::mem::replace(
-                        &mut self.settings_runtime,
-                        V2SettingsRuntime::in_memory(),
-                    );
-                    let _ = self.set_audio_preferences(&mut rt, Some(next), None, None, None);
-                    self.settings_runtime = rt;
+                    self.change_output_preferences(Some(drivers[idx].clone()), None, None, None);
                 }
             }
             V2Action::CycleOutputDevice => {
@@ -1235,13 +1404,7 @@ impl V2Controller {
                         .iter()
                         .position(|d| d == &self.settings_runtime.profile.output_device)
                         .map_or(0, |i| (i + 1) % devs.len());
-                    let next = devs[idx].clone();
-                    let mut rt = std::mem::replace(
-                        &mut self.settings_runtime,
-                        V2SettingsRuntime::in_memory(),
-                    );
-                    let _ = self.set_audio_preferences(&mut rt, None, Some(next), None, None);
-                    self.settings_runtime = rt;
+                    self.change_output_preferences(None, Some(devs[idx].clone()), None, None);
                 }
             }
             V2Action::AdjustMetronomeVolumeDb(db) => {
@@ -1282,11 +1445,15 @@ impl V2Controller {
                 self.settings_runtime = rt;
             }
             V2Action::CycleDagWorkers => {
-                let cur = self.settings_runtime.profile.dag_workers.max(1);
+                let cur = self.studio.dag_workers();
                 let next = if cur >= 8 { 1 } else { cur * 2 };
-                self.settings_runtime.profile.dag_workers = next;
-                let _ = self.studio.set_dag_workers(next);
-                let _ = self.settings_runtime.persist_profile();
+                match self.studio.try_set_dag_workers(next) {
+                    Ok(workers) => {
+                        self.settings_runtime.profile.dag_workers = workers;
+                        self.save_changed_preferences(|p, local| p.dag_workers = local.dag_workers);
+                    }
+                    Err(reason) => self.record_error(reason),
+                }
             }
             V2Action::CycleAmbientMode => {
                 let next = match self.workbench.workspace.ambient_mode {
@@ -1298,7 +1465,7 @@ impl V2Controller {
                 self.workbench
                     .workspace
                     .update(WorkspaceMsg::SetAmbientMode(next));
-                let _ = self.settings_runtime.persist_profile();
+                self.save_changed_preferences(|p, local| p.ambient_mode = local.ambient_mode);
             }
             V2Action::ToggleReducedMotion => {
                 let next = !self.workbench.workspace.reduced_motion;
@@ -1306,7 +1473,7 @@ impl V2Controller {
                 self.workbench
                     .workspace
                     .update(WorkspaceMsg::SetReducedMotion(next));
-                let _ = self.settings_runtime.persist_profile();
+                self.save_changed_preferences(|p, local| p.reduced_motion = local.reduced_motion);
             }
             V2Action::ToggleReduceTransparency => {
                 let next = !self.workbench.workspace.reduce_transparency;
@@ -1314,7 +1481,9 @@ impl V2Controller {
                 self.workbench
                     .workspace
                     .update(WorkspaceMsg::SetReduceTransparency(next));
-                let _ = self.settings_runtime.persist_profile();
+                self.save_changed_preferences(|p, local| {
+                    p.reduce_transparency = local.reduce_transparency
+                });
             }
             V2Action::RebindShortcut {
                 action_id,
@@ -1323,19 +1492,25 @@ impl V2Controller {
             } => {
                 let mut rt =
                     std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
-                let _ = self.rebind_shortcut_from_key(&mut rt, action_id, *key, *mods);
+                if let Err(error) = self.rebind_shortcut_from_key(&mut rt, action_id, *key, *mods) {
+                    self.record_error(format!("未更改快捷键：{error}"));
+                }
                 self.settings_runtime = rt;
             }
             V2Action::ResetShortcut(action_id) => {
                 let mut rt =
                     std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
-                let _ = self.reset_shortcut_binding(&mut rt, action_id);
+                if let Err(error) = self.reset_shortcut_binding(&mut rt, action_id) {
+                    self.record_error(format!("未更改快捷键：{error}"));
+                }
                 self.settings_runtime = rt;
             }
             V2Action::ResetAllShortcuts => {
                 let mut rt =
                     std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
-                let _ = self.reset_all_shortcut_bindings(&mut rt);
+                if let Err(error) = self.reset_all_shortcut_bindings(&mut rt) {
+                    self.record_error(format!("未更改快捷键：{error}"));
+                }
                 self.settings_runtime = rt;
             }
             V2Action::AddPluginSearchPath => {
@@ -1423,7 +1598,10 @@ impl V2Controller {
                 self.settings_runtime.profile.control_craft = None;
                 self.settings_runtime.profile.custom_theme_id = Some(kind.id().to_owned());
                 self.settings_runtime.profile.custom_theme_path = None;
-                let _ = self.settings_runtime.persist_profile();
+                self.save_changed_preferences(|p, local| {
+                    p.copy_theme_from(local);
+                    p.control_craft = local.control_craft;
+                });
                 self.record_notice(format!("Applied theme pack: {name}"));
             }
             V2Action::SetControlCraft(craft) => {
@@ -1432,7 +1610,7 @@ impl V2Controller {
                     .workspace
                     .update(WorkspaceMsg::SetControlCraft(*craft));
                 self.workbench.sync_settings_vm_from_workspace();
-                let _ = self.settings_runtime.persist_profile();
+                self.save_changed_preferences(|p, local| p.control_craft = local.control_craft);
             }
             V2Action::SetBackdropPreset(preset) => {
                 self.custom_backdrop_source_path = None;
@@ -1443,7 +1621,7 @@ impl V2Controller {
                     self.settings_runtime.profile.theme = self.workbench.workspace.theme;
                     self.settings_runtime.profile.custom_theme_id = None;
                     self.settings_runtime.profile.custom_theme_path = None;
-                    let _ = self.settings_runtime.persist_profile();
+                    self.save_changed_preferences(V2SettingsProfile::copy_theme_from);
                 }
             }
             V2Action::SetCustomBackdropImage { path } => {
@@ -1530,7 +1708,7 @@ impl V2Controller {
                         self.settings_runtime.profile.theme = self.workbench.workspace.theme;
                         self.settings_runtime.profile.custom_theme_id = Some(id);
                         self.settings_runtime.profile.custom_theme_path = Some(p.to_path_buf());
-                        let _ = self.settings_runtime.persist_profile();
+                        self.save_changed_preferences(V2SettingsProfile::copy_theme_from);
                         self.record_notice(format!("Imported custom theme: {name}"));
                     }
                     Err(err) => {
@@ -1543,17 +1721,19 @@ impl V2Controller {
             }
             V2Action::SaveInspectorLayout => {
                 let ws = &self.workbench.workspace;
-                let profile = &mut self.settings_runtime.profile;
-                if profile.inspector_sections != ws.inspector_sections
-                    || profile.inspector_collapsed != ws.inspector_collapsed
+                let rt = &mut self.settings_runtime;
+                if rt.profile.inspector_sections != ws.inspector_sections
+                    || rt.profile.inspector_collapsed != ws.inspector_collapsed
                 {
-                    profile.inspector_sections = ws.inspector_sections;
-                    profile.inspector_collapsed = ws.inspector_collapsed;
-                    if let Some(path) = self.settings_runtime.v2_settings_path.as_deref() {
-                        if let Err(err) = profile.save_to_path(path) {
-                            self.record_error(format!("无法保存检查器布局：{err}"));
-                        }
+                    if let Err(err) = rt.edit_local_profile(|p| {
+                        p.inspector_sections = ws.inspector_sections;
+                        p.inspector_collapsed = ws.inspector_collapsed;
+                    }) {
+                        self.record_error(format!("无法保存检查器布局：{err}"));
+                        return;
                     }
+                    rt.profile.inspector_sections = ws.inspector_sections;
+                    rt.profile.inspector_collapsed = ws.inspector_collapsed;
                 }
             }
             V2Action::TogglePinnedAction(action_id) => {
@@ -1584,7 +1764,9 @@ impl V2Controller {
                     .profile
                     .pinned_actions
                     .clone_from(&self.workbench.workspace.pinned_actions);
-                let _ = self.settings_runtime.persist_profile();
+                self.save_changed_preferences(|p, local| {
+                    p.pinned_actions.clone_from(&local.pinned_actions)
+                });
             }
 
             _ => {}
@@ -1733,15 +1915,12 @@ impl V2Controller {
 
     pub fn apply_settings_profile_to_runtime(&mut self, runtime: &V2SettingsRuntime) {
         let p = &runtime.profile;
-        self.preferred_sample_rate = Some(p.sample_rate);
-        self.preferred_buffer_size = Some(p.buffer_size);
-        self.workbench.vm.audio_summary.driver = p.audio_driver.clone();
-        self.workbench.vm.audio_summary.device_name = p.output_device.clone();
-        self.workbench.vm.audio_summary.sample_rate = p.sample_rate;
-        self.workbench.vm.audio_summary.buffer_size = p.buffer_size;
-        let lat = (p.buffer_size as f32 / p.sample_rate.max(1) as f32) * 1000.0;
-        self.workbench.vm.latency_ms = lat;
-        self.workbench.vm.audio_summary.latency_ms = lat;
+        self.workbench.vm.settings.set_output_preferences(
+            &p.audio_driver,
+            &p.output_device,
+            p.sample_rate,
+            p.buffer_size,
+        );
 
         self.studio.set_click_mix(p.click_mix());
         self.studio.set_dag_workers(p.dag_workers);
@@ -1941,7 +2120,7 @@ impl V2Controller {
         self.settings_runtime.profile.theme = self.workbench.workspace.theme;
         self.settings_runtime.profile.custom_theme_id = Some(pack_id);
         self.settings_runtime.profile.custom_theme_path = Some(json_path.clone());
-        let _ = self.settings_runtime.persist_profile();
+        self.save_changed_preferences(V2SettingsProfile::copy_theme_from);
         self.record_notice(format!(
             "Created & activated theme '{final_name}' at {}",
             json_path.display()
@@ -1957,33 +2136,15 @@ impl V2Controller {
         sample_rate: Option<u32>,
         buffer_size: Option<u32>,
     ) -> Result<(), String> {
-        if let Some(d) = driver {
-            if !d.trim().is_empty() {
-                runtime.profile.audio_driver = d.trim().to_owned();
-                self.workbench.vm.audio_summary.driver = runtime.profile.audio_driver.clone();
-            }
-        }
-        if let Some(dev) = output_device {
-            if !dev.trim().is_empty() {
-                runtime.profile.output_device = dev.trim().to_owned();
-                self.workbench.vm.audio_summary.device_name = runtime.profile.output_device.clone();
-            }
-        }
-        if let Some(sr) = sample_rate {
-            let clamped = sr.clamp(22_050, 384_000);
-            runtime.profile.sample_rate = clamped;
-            self.apply_settings_action(&V2Action::SetAudioSampleRate(clamped));
-        }
-        if let Some(buf) = buffer_size {
-            let clamped = buf.clamp(32, 4_096);
-            runtime.profile.buffer_size = clamped;
-            self.apply_settings_action(&V2Action::SetAudioBufferSize(clamped));
-        }
-        if self.studio.can_restart_audio() {
-            let applied = self.studio.restart_audio();
-            self.record_applied_message(applied.message);
-        }
-        runtime.persist_profile()
+        runtime.save_output_preferences(driver, output_device, sample_rate, buffer_size)?;
+        let p = &runtime.profile;
+        self.workbench.vm.settings.set_output_preferences(
+            &p.audio_driver,
+            &p.output_device,
+            p.sample_rate,
+            p.buffer_size,
+        );
+        Ok(())
     }
 
     pub fn set_metronome_preferences(
@@ -2000,7 +2161,7 @@ impl V2Controller {
         if let Some(m) = muted {
             runtime.profile.metronome_muted = m;
         }
-        if let Some(r) = routing {
+        if let Some(r) = &routing {
             if METRONOME_ROUTINGS.contains(&r.trim()) {
                 runtime.profile.metronome_routing = r.trim().to_owned();
             }
@@ -2009,7 +2170,23 @@ impl V2Controller {
             runtime.profile.count_in_bars = bars.min(8);
         }
         self.studio.set_click_mix(runtime.profile.click_mix());
-        runtime.persist_profile()
+        runtime.persist_fields(|disk, local| {
+            if volume_db.is_some_and(f32::is_finite) {
+                disk.metronome_volume_db = local.metronome_volume_db;
+            }
+            if muted.is_some() {
+                disk.metronome_muted = local.metronome_muted;
+            }
+            if routing
+                .as_deref()
+                .is_some_and(|r| METRONOME_ROUTINGS.contains(&r.trim()))
+            {
+                disk.metronome_routing.clone_from(&local.metronome_routing);
+            }
+            if count_in_bars.is_some() {
+                disk.count_in_bars = local.count_in_bars;
+            }
+        })
     }
 
     pub fn cycle_autosave_interval(
@@ -2023,8 +2200,10 @@ impl V2Controller {
             .map_or(0, |i| (i + 1) % AUTOSAVE_INTERVALS_SECS.len());
         let next = AUTOSAVE_INTERVALS_SECS[idx];
         runtime.profile.autosave_interval_secs = next;
-        runtime.persist_profile()?;
-        self.record_notice(format!("Auto-save interval set to {next} s"));
+        runtime.persist_fields(|disk, local| {
+            disk.autosave_interval_secs = local.autosave_interval_secs
+        })?;
+        self.record_notice(format!("自动保存间隔：{next} 秒"));
         Ok(next)
     }
 
@@ -2035,11 +2214,7 @@ impl V2Controller {
             .position(|&v| v == cur)
             .map_or(0, |i| (i + 1) % COUNT_IN_OPTIONS.len());
         let next = COUNT_IN_OPTIONS[idx];
-        if let Some(path) = runtime.v2_settings_path.as_deref() {
-            let mut updated = runtime.profile.clone();
-            updated.count_in_bars = next;
-            updated.save_to_path(path)?;
-        }
+        runtime.edit_local_profile(|p| p.count_in_bars = next)?;
         runtime.profile.count_in_bars = next;
         Ok(next)
     }
@@ -2067,7 +2242,7 @@ impl V2Controller {
         runtime.profile.custom_theme_path = None;
         self.custom_backdrop_source_path = None;
         self.workbench.set_theme(theme);
-        runtime.persist_profile()
+        runtime.persist_fields(V2SettingsProfile::copy_theme_from)
     }
 
     pub fn set_control_craft_preference(
@@ -2079,7 +2254,7 @@ impl V2Controller {
         self.workbench
             .workspace
             .update(WorkspaceMsg::SetControlCraft(craft));
-        runtime.persist_profile()
+        runtime.persist_fields(|p, local| p.control_craft = local.control_craft)
     }
 
     pub fn set_default_clip_fades(
@@ -2103,7 +2278,7 @@ impl V2Controller {
             let applied = self.studio.commit(CoreCommand::SetEdgeFades(fades));
             self.record_applied_message(applied.message);
         }
-        runtime.persist_profile()
+        runtime.persist_fields(|p, local| p.default_clip_fades = local.default_clip_fades)
     }
 
     // -------------------------------------------------------------------------
@@ -2118,27 +2293,21 @@ impl V2Controller {
         mods: Modifiers,
     ) -> Result<String, String> {
         let mac = cfg!(target_os = "macos");
-        let action_key = action_key_from_v2_key(key)
-            .ok_or_else(|| "unsupported key for shortcut binding".to_owned())?;
+        if (mac && mods.ctrl) || (!mac && mods.meta) {
+            return Err("当前平台不支持将这个修饰键存为快捷键。".into());
+        }
+        let action_key =
+            action_key_from_v2_key(key).ok_or_else(|| "不支持将这个按键存为快捷键。".to_owned())?;
         let primary = if mac { mods.meta } else { mods.ctrl };
         let chord = ActionChord::exact(action_key, primary, mods.shift, mods.alt);
         let id = ActionId::owned(action_id);
-        runtime
-            .registry
-            .set_user_triggers(&id, vec![ActionTrigger::Key(chord)])
-            .map_err(|e| {
-                let msg = e.to_string();
-                self.record_error(msg.clone());
-                msg
-            })?;
-        if let Some(path) = runtime.shortcuts_path.as_deref() {
-            runtime
-                .registry
-                .save_shortcuts(path)
-                .map_err(|e| e.to_string())?;
-        }
+        runtime.update_shortcuts(|registry| {
+            registry
+                .set_user_triggers(&id, vec![ActionTrigger::Key(chord)])
+                .map_err(|e| e.to_string())
+        })?;
         let label = chord.label(mac);
-        self.record_notice(format!("Shortcut '{action_id}' updated to {label}"));
+        self.record_notice(format!("快捷键已更新：{label}"));
         Ok(label)
     }
 
@@ -2148,18 +2317,12 @@ impl V2Controller {
         action_id: &str,
     ) -> Result<(), String> {
         let id = ActionId::owned(action_id);
-        runtime.registry.try_reset_user_triggers(&id).map_err(|e| {
-            let msg = e.to_string();
-            self.record_error(msg.clone());
-            msg
+        runtime.update_shortcuts(|registry| {
+            registry
+                .try_reset_user_triggers(&id)
+                .map_err(|e| e.to_string())
         })?;
-        if let Some(path) = runtime.shortcuts_path.as_deref() {
-            runtime
-                .registry
-                .save_shortcuts(path)
-                .map_err(|e| e.to_string())?;
-        }
-        self.record_notice(format!("Reset shortcut '{action_id}' to default"));
+        self.record_notice("已恢复默认快捷键。");
         Ok(())
     }
 
@@ -2167,14 +2330,11 @@ impl V2Controller {
         &mut self,
         runtime: &mut V2SettingsRuntime,
     ) -> Result<(), String> {
-        runtime.registry.reset_all_user_triggers();
-        if let Some(path) = runtime.shortcuts_path.as_deref() {
-            runtime
-                .registry
-                .save_shortcuts(path)
-                .map_err(|e| e.to_string())?;
-        }
-        self.record_notice("Reset all shortcuts to defaults");
+        runtime.update_shortcuts(|registry| {
+            registry.reset_all_user_triggers();
+            Ok(())
+        })?;
+        self.record_notice("已恢复全部默认快捷键。");
         Ok(())
     }
 
@@ -2784,9 +2944,225 @@ mod tests {
     }
 
     #[test]
+    fn n3y_audio_preferences_persist_without_fabricating_a_device_or_a_buffer() {
+        let dir = TempSettingsDir::new("offline-audio");
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        app.controller_mut()
+            .set_settings_runtime(V2SettingsRuntime::in_directory(&dir.0));
+        app.poll_and_sync(0.0);
+        app.dispatch_actions(&[
+            V2Action::SetAudioSampleRate(96_000),
+            V2Action::SetAudioBufferSize(512),
+        ]);
+        app.poll_and_sync(0.1);
+        assert_eq!(app.vm().buffer_frames, None);
+        let saved = V2SettingsRuntime::in_directory(&dir.0);
+        assert_eq!(saved.profile.sample_rate, 96_000);
+        assert_eq!(saved.profile.buffer_size, 512);
+    }
+
+    #[test]
+    fn n3y_unwritable_audio_preferences_do_not_commit_or_claim_changes() {
+        let dir = TempSettingsDir::new("blocked-audio-preferences");
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let mut rt = V2SettingsRuntime::in_directory(&dir.0);
+        rt.v2_settings_path = Some(dir.0.clone());
+        let before = rt.profile.clone();
+        assert!(app
+            .controller_mut()
+            .set_audio_preferences(
+                &mut rt,
+                Some("Other".into()),
+                Some("Other DAC".into()),
+                Some(96_000),
+                Some(512)
+            )
+            .is_err());
+        assert_eq!(rt.profile, before);
+    }
+
+    #[test]
+    fn n3x_other_windows_cannot_undo_the_latest_audio_preferences_or_layout() {
+        for writer in ["theme", "count", "inspector"] {
+            let dir = TempSettingsDir::new(writer);
+            let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+            let mut a = V2SettingsRuntime::in_directory(&dir.0);
+            let mut stale = V2SettingsRuntime::in_directory(&dir.0);
+            a.save_output_preferences(
+                Some("test-host".into()),
+                Some("test-dac".into()),
+                Some(96_000),
+                Some(512),
+            )
+            .unwrap();
+            let ctrl = app.controller_mut();
+            match writer {
+                "theme" => ctrl
+                    .set_theme_preference(&mut stale, ThemeId::Tide)
+                    .unwrap(),
+                "count" => assert_eq!(ctrl.cycle_count_in_bars(&mut stale).unwrap(), 2),
+                _ => {
+                    ctrl.set_settings_runtime(stale);
+                    ctrl.workbench.workspace.inspector_collapsed = true;
+                    ctrl.dispatch_actions(&[V2Action::SaveInspectorLayout]);
+                }
+            }
+            ctrl.set_metronome_preferences(&mut a, None, Some(true), None, None)
+                .unwrap();
+            let p = V2SettingsRuntime::in_directory(&dir.0).profile;
+            assert!(p.metronome_muted);
+            assert_eq!((p.sample_rate, p.buffer_size), (96_000, 512), "{writer}");
+            assert_eq!(
+                (p.audio_driver.as_str(), p.output_device.as_str()),
+                ("test-host", "test-dac")
+            );
+            match writer {
+                "theme" => assert_eq!(p.theme, ThemeId::Tide),
+                "count" => assert_eq!(p.count_in_bars, 2),
+                _ => assert!(p.inspector_collapsed),
+            }
+        }
+    }
+
+    #[test]
+    fn n3x_stale_profile_does_not_replace_an_unreadable_file() {
+        let dir = TempSettingsDir::new("bad-v2");
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let mut rt = V2SettingsRuntime::in_directory(&dir.0);
+        let path = rt.v2_settings_path.clone().unwrap();
+        fs::write(&path, b"{broken").unwrap();
+        assert!(app.controller_mut().cycle_count_in_bars(&mut rt).is_err());
+        assert_eq!(rt.profile.count_in_bars, 1);
+        assert!(rt.persist_profile().is_err());
+        assert_eq!(fs::read(path).unwrap(), b"{broken");
+    }
+
+    fn shortcut_mods() -> Modifiers {
+        Modifiers {
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            shift: true,
+            ..Modifiers::default()
+        }
+    }
+
+    #[test]
+    fn n3x_a_competing_writer_never_changes_live_keys_or_overwrites_settings() {
+        let dir = TempSettingsDir::new("locked");
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let ctrl = app.controller_mut();
+        let mut rt = V2SettingsRuntime::in_directory(&dir.0);
+        let target = rt.v2_settings_path.clone().unwrap();
+        rt.persist_profile().unwrap();
+        let before = fs::read(&target).unwrap();
+        let lease = crate::lifecycle::recovery::acquire_settings_lease(&dir.0).unwrap();
+        let id = ActionId::builtin("open_preferences");
+        assert!(ctrl
+            .rebind_shortcut_from_key(&mut rt, id.as_str(), UiKey::Char('p'), shortcut_mods())
+            .is_err());
+        assert!(!rt.registry.has_explicit_override(&id));
+        assert!(rt
+            .save_output_preferences(None, None, Some(96_000), None)
+            .is_err());
+        assert!(ctrl.cycle_count_in_bars(&mut rt).is_err());
+        assert!(rt.persist_profile().is_err());
+        assert_eq!(fs::read(&target).unwrap(), before);
+        assert_eq!(rt.profile.sample_rate, 48_000);
+        assert_eq!(rt.profile.count_in_bars, 1);
+        drop(lease);
+        ctrl.rebind_shortcut_from_key(&mut rt, id.as_str(), UiKey::Char('p'), shortcut_mods())
+            .unwrap();
+        rt.save_output_preferences(None, None, Some(96_000), None)
+            .unwrap();
+        assert_eq!(
+            V2SettingsRuntime::in_directory(&dir.0).profile.sample_rate,
+            96_000
+        );
+    }
+
+    #[test]
+    fn n3x_two_windows_keep_each_others_shortcut_edits_and_resets() {
+        let dir = TempSettingsDir::new("two-keys");
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let mut a = V2SettingsRuntime::in_directory(&dir.0);
+        let mut b = V2SettingsRuntime::in_directory(&dir.0);
+        let ctrl = app.controller_mut();
+        let prefs = ActionId::builtin("open_preferences");
+        let bar = ActionId::builtin("open_command_bar");
+        ctrl.rebind_shortcut_from_key(&mut a, prefs.as_str(), UiKey::Char('p'), shortcut_mods())
+            .unwrap();
+        ctrl.rebind_shortcut_from_key(&mut b, bar.as_str(), UiKey::Char('j'), shortcut_mods())
+            .unwrap();
+        let latest = V2SettingsRuntime::in_directory(&dir.0);
+        for id in [&prefs, &bar] {
+            assert!(latest.registry.has_explicit_override(id));
+            assert!(b.registry.has_explicit_override(id));
+        }
+        ctrl.reset_shortcut_binding(&mut a, prefs.as_str()).unwrap();
+        let latest = V2SettingsRuntime::in_directory(&dir.0);
+        assert!(latest.registry.has_explicit_override(&bar));
+        assert!(!latest.registry.has_explicit_override(&prefs));
+    }
+
+    #[test]
+    fn n3x_failed_shortcut_save_keeps_registry_visible_and_reports_an_error() {
+        let dir = TempSettingsDir::new("blocked-keys");
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let mut rt = V2SettingsRuntime::in_directory(&dir.0);
+        let prefs = ActionId::builtin("open_preferences");
+        let path = rt.shortcuts_path.clone().unwrap();
+        let ctrl = app.controller_mut();
+        ctrl.rebind_shortcut_from_key(&mut rt, prefs.as_str(), UiKey::Char('p'), shortcut_mods())
+            .unwrap();
+        let before = rt.registry.effective_triggers(&prefs).to_vec();
+        ctrl.set_settings_runtime(rt);
+        fs::write(&path, b"{broken").unwrap();
+        for action in [
+            V2Action::ResetShortcut(prefs.as_str().to_owned()),
+            V2Action::ResetAllShortcuts,
+            V2Action::RebindShortcut {
+                action_id: prefs.as_str().to_owned(),
+                key: UiKey::Char('j'),
+                mods: shortcut_mods(),
+            },
+        ] {
+            let _ = ctrl.take_notices();
+            ctrl.dispatch_actions(&[action]);
+            assert!(
+                ctrl.notices().iter().any(|n| n.contains("快捷键")),
+                "{:?}",
+                ctrl.notices()
+            );
+            assert_eq!(
+                ctrl.settings_runtime.registry.effective_triggers(&prefs),
+                before
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"{broken");
+        }
+    }
+
+    #[test]
+    fn n3x_unrepresentable_modifier_does_not_bind_a_bare_key() {
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let mut rt = V2SettingsRuntime::in_memory();
+        let prefs = ActionId::builtin("open_preferences");
+        let mods = Modifiers {
+            ctrl: cfg!(target_os = "macos"),
+            meta: !cfg!(target_os = "macos"),
+            ..Modifiers::default()
+        };
+        assert!(app
+            .controller_mut()
+            .rebind_shortcut_from_key(&mut rt, prefs.as_str(), UiKey::Char('j'), mods)
+            .is_err());
+        assert!(!rt.registry.has_explicit_override(&prefs));
+    }
+
+    #[test]
     fn preferences_audio_theme_and_shortcut_rebind_persist() {
         let dir = TempSettingsDir::new("prefs");
         let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let before = app.vm().audio_summary.clone();
         let mut runtime = V2SettingsRuntime::in_directory(&dir.0);
 
         app.controller_mut()
@@ -2798,9 +3174,11 @@ mod tests {
                 Some(128),
             )
             .unwrap();
-        assert_eq!(app.vm().audio_summary.sample_rate, 96_000);
-        assert_eq!(app.vm().audio_summary.buffer_size, 128);
-        assert_eq!(app.vm().audio_summary.driver, "ASIO");
+        assert_eq!(app.vm().settings.sample_rate, 96_000);
+        assert_eq!(app.vm().settings.buffer_size, 128);
+        assert_eq!(app.vm().settings.driver_name, "ASIO");
+        assert_eq!(app.vm().settings.output_device, "Studio DAC");
+        assert_eq!(app.vm().audio_summary, before);
 
         app.controller_mut()
             .set_theme_preference(&mut runtime, ThemeId::Tide)
@@ -2844,10 +3222,9 @@ mod tests {
                 "play_stop",
                 UiKey::Char('k'),
                 Modifiers {
-                    ctrl: true,
-                    shift: false,
-                    alt: false,
-                    meta: false,
+                    ctrl: !cfg!(target_os = "macos"),
+                    meta: cfg!(target_os = "macos"),
+                    ..Modifiers::default()
                 },
             )
             .unwrap();

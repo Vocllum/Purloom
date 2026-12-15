@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use purloom_engine::{
     DspProbeConsumer, DspProbePacket, DEFAULT_DSP_PROBE_CAPACITY, DSP_PROBE_SPECTRUM_BANDS,
 };
+use purloom_features::dialogs_settings::{CurrentOutputVm, OutputStateVm};
 use purloom_features::{StudioViewModel, TrackKindVm};
 
 use crate::playback::PlaybackState;
@@ -430,34 +431,50 @@ fn sync_live_state_inner(
         }
         vm.playing = studio.play_requested() && (status.playing || sync.play_pending);
         vm.playhead_tick = studio.playhead_tick().0 as f64;
-        vm.buffer_frames = status.buffer_frames;
-        let buffer_ms = status
-            .buffer_frames
-            .map_or(0.0, |frames| frames_to_ms(frames, live_rate));
-        vm.latency_ms = status.latency_ms.max(buffer_ms + pdc_ms);
+        let state = match status.state {
+            PlaybackState::Unavailable => OutputStateVm::Offline,
+            PlaybackState::Starting => OutputStateVm::Starting,
+            PlaybackState::Running if !status.muted => OutputStateVm::Running,
+            PlaybackState::Running | PlaybackState::Silent => OutputStateVm::Muted,
+            PlaybackState::Rebuilding => OutputStateVm::Rebuilding,
+            PlaybackState::Faulted | PlaybackState::Failed => OutputStateVm::Failed,
+        };
+        let running = status.state == PlaybackState::Running;
+        let sample_rate = status.current_sample_rate();
+        let buffer_frames = status.buffer_frames.filter(|&frames| running && frames > 0);
+        let current = sample_rate.zip(buffer_frames);
+        vm.settings.output = CurrentOutputVm {
+            state,
+            sample_rate,
+            buffer_frames,
+        };
+        vm.buffer_frames = buffer_frames;
+        vm.latency_ms = current.map_or(0.0, |(rate, frames)| {
+            status.latency_ms.max(frames_to_ms(frames, rate) + pdc_ms)
+        });
 
         let active_audio = status.buffer_frames.is_some()
             && matches!(
                 status.state,
                 PlaybackState::Running | PlaybackState::Starting | PlaybackState::Rebuilding
             );
-        if status.max_callback_ns > 0 || status.cpu_pct > 0.0 {
+        if current.is_none() {
+            sync.smoothed_cpu_pct = 0.0;
+        } else if status.max_callback_ns > 0 || status.cpu_pct > 0.0 {
             sync.smoothed_cpu_pct = if sync.smoothed_cpu_pct <= 0.0 {
                 status.cpu_pct
             } else {
                 sync.smoothed_cpu_pct * 0.6 + status.cpu_pct * 0.4
             };
-        } else if active_audio && dt_cpu > 0.0 {
+        } else if dt_cpu > 0.0 {
             let decay = 0.85_f32.powf((dt_cpu / 0.1).clamp(0.0, 5.0));
             sync.smoothed_cpu_pct *= decay;
-        } else if !active_audio {
-            sync.smoothed_cpu_pct = 0.0;
         }
         vm.cpu_pct = sync.smoothed_cpu_pct;
 
         vm.audio_summary.driver = if status.muted {
             "Null".to_owned()
-        } else if active_audio {
+        } else if current.is_some() {
             "Native".to_owned()
         } else {
             "Offline".to_owned()
@@ -468,17 +485,18 @@ fn sync_live_state_inner(
             "Default Output".to_owned()
         };
         vm.audio_summary.sample_rate = live_rate;
-        vm.audio_summary.buffer_size = status.buffer_frames.unwrap_or(256);
+        vm.audio_summary.buffer_size = buffer_frames.unwrap_or(0);
         vm.audio_summary.latency_ms = vm.latency_ms;
         vm.audio_summary.cpu_pct = vm.cpu_pct;
-        vm.audio_summary.active = active_audio;
+        vm.audio_summary.active = current.is_some();
 
         active_audio && status.playing
     } else {
         vm.playing = false;
         vm.playhead_tick = studio.playhead_tick().0 as f64;
+        vm.settings.output = CurrentOutputVm::default();
         vm.buffer_frames = None;
-        vm.latency_ms = pdc_ms;
+        vm.latency_ms = 0.0;
         sync.smoothed_cpu_pct = 0.0;
         vm.cpu_pct = 0.0;
 
@@ -489,7 +507,8 @@ fn sync_live_state_inner(
             "Default Output".to_owned()
         };
         vm.audio_summary.sample_rate = live_rate;
-        vm.audio_summary.latency_ms = vm.latency_ms;
+        vm.audio_summary.buffer_size = 0;
+        vm.audio_summary.latency_ms = 0.0;
         vm.audio_summary.cpu_pct = 0.0;
         vm.audio_summary.active = false;
         false
@@ -635,6 +654,147 @@ fn sync_live_state_inner(
     vm.momentary_lufs = sanitize_lufs(master_snap.momentary_lufs);
     vm.short_lufs = sanitize_lufs(master_snap.short_term_lufs);
     vm.master_lufs = sanitize_lufs(master_snap.integrated_lufs);
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use crate::playback::{PlaybackPort, PlaybackStatus};
+    use crate::studio::Services;
+    use purloom_core::{ChangeSet, LoopRange, Project, Tick};
+    use purloom_features::dialogs_settings::OutputStateVm;
+    use std::cell::Cell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    type State = (PlaybackState, Option<u32>, Option<u32>);
+    struct Output(Rc<Cell<State>>);
+
+    impl PlaybackPort for Output {
+        fn play_from(&mut self, _: Tick) {}
+        fn stop(&mut self) -> Tick {
+            Tick::ZERO
+        }
+        fn seek(&mut self, _: Tick) {}
+        fn set_loop(&mut self, _: Option<LoopRange>) {}
+        fn project_changed(&mut self, _: &Project, _: &ChangeSet) {}
+        fn poll(&mut self) {}
+        fn status(&mut self) -> PlaybackStatus {
+            let (state, rate, buffer_frames) = self.0.get();
+            PlaybackStatus {
+                state,
+                rate,
+                buffer_frames,
+                muted: false,
+                cpu_pct: 31.,
+                latency_ms: 7.25,
+                playing: false,
+                position: Tick::ZERO,
+                compiling: false,
+                deadline_misses: 0,
+                late_callbacks: 0,
+                max_callback_ns: 1,
+                notices: Vec::new(),
+                banner: None,
+            }
+        }
+        fn take_peaks(&mut self) -> [f32; 2] {
+            [0.; 2]
+        }
+    }
+
+    #[test]
+    fn n3y_meter_clears_device_telemetry_on_waiting_failed_and_unloaded_output() {
+        let mut studio = Studio::from_project(
+            Project::with_preferred_sample_rate(88_200).unwrap(),
+            BTreeMap::new(),
+            PathBuf::from("unplugged-meter"),
+            Services::headless(),
+        );
+        let mut vm = StudioViewModel::empty(None);
+        let mut sync = V2SyncState::default();
+        sync_live_state(&mut studio, &mut vm, &mut sync, 0.);
+        assert_eq!(vm.settings.output.state, OutputStateVm::Offline);
+        assert_eq!(vm.audio_summary.sample_rate, 88_200);
+        assert_eq!(vm.audio_summary.buffer_size, 0);
+        let true_rate = Some(44_100);
+        let true_buf = Some(192);
+        let state = Rc::new(Cell::new((PlaybackState::Starting, true_rate, true_buf)));
+        studio.attach_playback(Box::new(Output(state.clone())));
+        for (i, (driver, rate, buf, display)) in [
+            (
+                PlaybackState::Starting,
+                true_rate,
+                true_buf,
+                OutputStateVm::Starting,
+            ),
+            (
+                PlaybackState::Running,
+                true_rate,
+                true_buf,
+                OutputStateVm::Running,
+            ),
+            (
+                PlaybackState::Rebuilding,
+                true_rate,
+                true_buf,
+                OutputStateVm::Rebuilding,
+            ),
+            (
+                PlaybackState::Failed,
+                true_rate,
+                true_buf,
+                OutputStateVm::Failed,
+            ),
+            (
+                PlaybackState::Running,
+                true_rate,
+                None,
+                OutputStateVm::Running,
+            ),
+            (
+                PlaybackState::Running,
+                true_rate,
+                true_buf,
+                OutputStateVm::Running,
+            ),
+            (
+                PlaybackState::Unavailable,
+                None,
+                None,
+                OutputStateVm::Offline,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            state.set((driver, rate, buf));
+            let at = (i + 1) as f64 * 0.5;
+            studio.poll(at);
+            sync_live_state(&mut studio, &mut vm, &mut sync, at);
+            assert_eq!(vm.settings.output.state, display);
+            let open = driver == PlaybackState::Running;
+            assert_eq!(vm.settings.output.sample_rate, rate.filter(|_| open));
+            assert_eq!(vm.settings.output.buffer_frames, buf.filter(|_| open));
+            let ready = open && rate.is_some() && buf.is_some();
+            assert_eq!(vm.audio_summary.active, ready);
+            if ready {
+                assert_eq!(vm.buffer_frames, true_buf);
+                assert_eq!(vm.audio_summary.sample_rate, 44_100);
+                assert_eq!(vm.audio_summary.buffer_size, 192);
+                assert_eq!(vm.latency_ms, 7.25);
+                assert_eq!(vm.cpu_pct, 31.);
+            } else {
+                assert_eq!(vm.buffer_frames, None);
+                assert_eq!(vm.audio_summary.buffer_size, 0);
+                assert_eq!(vm.latency_ms, 0.);
+                assert_eq!(vm.audio_summary.latency_ms, 0.);
+                assert_eq!(vm.cpu_pct, 0.);
+            }
+        }
+        assert_eq!(vm.audio_summary.sample_rate, 88_200);
+        assert_eq!(sync.pdc_sample_rate, 88_200);
+    }
 }
 
 #[cfg(test)]

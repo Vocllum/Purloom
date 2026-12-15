@@ -48,6 +48,40 @@ fn the_session_probes_negotiates_compiles_at_the_negotiated_rate_and_opens() {
 }
 
 #[test]
+fn n3y_rebuild_reports_the_actual_state_without_spending_auto_reopen_budget() {
+    let mut rig = parts(48_000, true).start(DeviceSelector::Default);
+    rig.session = rig.session.with_reopen_backoff(SECOND, SECOND, 0);
+    assert_eq!(rig.session.status().state, SessionState::Starting);
+    rig.session.set_dag_workers(2);
+    assert_eq!(rig.session.dag_workers(), 2);
+    rig.running();
+    let gate = rig.probe.gate();
+    rig.session.set_dag_workers(4);
+    rig.probe.wait_started(2);
+
+    let pending = rig.session.status();
+    assert_eq!(
+        (pending.state, pending.rate, pending.compiling),
+        (SessionState::Rebuilding, None, true)
+    );
+    assert_eq!(rig.sim.live_streams(), 0);
+    rig.session.set_dag_workers(8);
+    assert_eq!(rig.session.dag_workers(), 4);
+    gate.send(()).unwrap();
+    let running = rig.running();
+    assert_eq!(running.counters.reopen_attempts, 0);
+    assert_eq!(running.counters.rebuilds, 1);
+
+    rig.probe.fail_next("planned rebuild failed");
+    rig.session.set_dag_workers(8);
+    rig.until("planned rebuild compile fails", |s| {
+        s.state == SessionState::Failed
+    });
+    rig.session.set_dag_workers(1);
+    assert_eq!(rig.session.dag_workers(), 1);
+}
+
+#[test]
 fn no_stream_is_opened_before_the_first_plan_exists() {
     let parts = parts(48_000, true);
     let gate = parts.probe.gate();

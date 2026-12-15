@@ -304,6 +304,59 @@ impl V2Controller {
         true
     }
 
+    fn export_wav(&mut self, path: Option<&std::path::Path>, rate: ExportRate) {
+        let engine_rate = self
+            .studio
+            .audio()
+            .and_then(|status| status.current_sample_rate())
+            .unwrap_or_else(|| self.studio.project().preferred_sample_rate());
+        if rate.resolve(engine_rate).is_err() {
+            self.record_error(match rate {
+                ExportRate::Current => format!(
+                    "引擎采样率为 {engine_rate} Hz，WAV 不支持。请使用「按采样率导出 WAV」。"
+                ),
+                ExportRate::Hz(hz) => format!("WAV 不支持指定采样率 {hz} Hz，请从导出菜单选择。"),
+            });
+            return;
+        }
+        self.finish_active_gesture();
+        if let Some((track, slot)) = self.first_disconnected_insert() {
+            self.ask_about_insert(InsertDecision::UseWithout { track, slot });
+            return;
+        }
+        let resolved = path
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| self.dialogs.pick_export_wav_path());
+        let Some(path) = resolved else {
+            return;
+        };
+        let output = match self.export_destination(path, &["wav"]) {
+            Ok(path) => path,
+            Err(err) => {
+                self.record_error(err);
+                return;
+            }
+        };
+        let range = if self.studio.editor().loop_enabled() {
+            match self.studio.project().loop_range() {
+                Some(lr) if lr.end > lr.start => ExportRange::Ticks(lr.start..lr.end),
+                _ => ExportRange::Arrangement,
+            }
+        } else {
+            ExportRange::Arrangement
+        };
+        let request = ExportRequest {
+            output,
+            engine_rate,
+            rate,
+            format: OutputFormat::Pcm24,
+            dither: Some(Dither::None),
+            range,
+        };
+        let applied = self.studio.start_new_export(request);
+        self.record_applied_message(applied.message);
+    }
+
     fn export_destination(
         &self,
         mut path: std::path::PathBuf,
@@ -549,47 +602,12 @@ impl V2Controller {
                     }
                 }
             }
-            V2Action::Export => {
-                self.apply_action(&V2Action::ExportWav { path: None });
-            }
+            V2Action::Export => self.export_wav(None, ExportRate::Current),
             V2Action::ExportWav { path } => {
-                self.finish_active_gesture();
-                if let Some((track, slot)) = self.first_disconnected_insert() {
-                    self.ask_about_insert(InsertDecision::UseWithout { track, slot });
-                    return;
-                }
-                let resolved = path.clone().or_else(|| self.dialogs.pick_export_wav_path());
-                let Some(path) = resolved else {
-                    return;
-                };
-                let out_path = match self.export_destination(path, &["wav"]) {
-                    Ok(path) => path,
-                    Err(err) => {
-                        self.record_error(err);
-                        return;
-                    }
-                };
-                let range = if self.studio.editor().loop_enabled() {
-                    match self.studio.project().loop_range() {
-                        Some(lr) if lr.end > lr.start => ExportRange::Ticks(lr.start..lr.end),
-                        _ => ExportRange::Arrangement,
-                    }
-                } else {
-                    ExportRange::Arrangement
-                };
-                let engine_rate = self
-                    .preferred_sample_rate
-                    .unwrap_or_else(|| self.studio.project().preferred_sample_rate());
-                let request = ExportRequest {
-                    output: out_path,
-                    engine_rate,
-                    rate: ExportRate::Current,
-                    format: OutputFormat::Pcm24,
-                    dither: Some(Dither::None),
-                    range,
-                };
-                let applied = self.studio.start_new_export(request);
-                self.record_applied_message(applied.message);
+                self.export_wav(path.as_deref(), ExportRate::Current);
+            }
+            V2Action::ExportWavAtRate { path, sample_rate } => {
+                self.export_wav(path.as_deref(), ExportRate::Hz(*sample_rate));
             }
             V2Action::ExportMidi { path } | V2Action::ExportDawproject { path } => {
                 self.finish_active_gesture();
@@ -1407,6 +1425,22 @@ mod temporary_insert_tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(out.is_file(), "{:?}", app.notices());
+    }
+
+    #[test]
+    fn n3y_explicit_wav_rate_cannot_bypass_disconnected_insert_prompt() {
+        let (root, mut app, slot) = song(PluginFormat::Clap);
+        let track = app.studio().external_plugin_slot_latencies()[&slot].0;
+        remove_and_undo(app.studio_mut(), &[track]);
+        let path = root.0.join("incomplete.wav");
+        app.dispatch_actions(&[V2Action::ExportWavAtRate {
+            path: Some(path.clone()),
+            sample_rate: 96_000,
+        }]);
+        app.tick(960, 600, 1., 0.016, &[], 0.10);
+        assert!(app.workbench().hit_stack().get(LEAVE).is_some());
+        assert_eq!(disconnected(&app), [(track, slot)]);
+        assert!(app.studio().export_progress().is_none() && !path.exists());
     }
 
     #[test]

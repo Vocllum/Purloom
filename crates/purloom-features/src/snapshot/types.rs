@@ -1100,6 +1100,10 @@ pub enum V2Action {
     ExportWav {
         path: Option<PathBuf>,
     },
+    ExportWavAtRate {
+        path: Option<PathBuf>,
+        sample_rate: u32,
+    },
     ExportMidi {
         path: Option<PathBuf>,
     },

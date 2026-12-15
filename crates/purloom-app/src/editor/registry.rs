@@ -2,7 +2,9 @@ use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+
+use purloom_features::ShortcutEntryVm;
 
 use crate::legacy_domain::views::NotesTool;
 use crate::legacy_domain::{Event, Key, Modifiers};
@@ -1135,6 +1137,7 @@ pub struct ActionRegistry {
     displaced_defaults: Vec<DisplacedDefault>,
     deferred_ext_overrides: BTreeMap<ActionId, Vec<ActionTrigger>>,
     extension_index: BTreeMap<String, Vec<ActionId>>,
+    settings_shortcut_rows: OnceLock<Arc<[ShortcutEntryVm]>>,
 }
 
 impl Default for ActionRegistry {
@@ -1158,6 +1161,7 @@ impl ActionRegistry {
             displaced_defaults: Vec::new(),
             deferred_ext_overrides: BTreeMap::new(),
             extension_index: BTreeMap::new(),
+            settings_shortcut_rows: OnceLock::new(),
         };
         for descriptor in build_builtin_descriptors() {
             registry.insert_builtin(descriptor);
@@ -1268,6 +1272,7 @@ impl ActionRegistry {
     }
 
     pub fn reset_all_user_triggers(&mut self) {
+        self.settings_shortcut_rows.take();
         self.user_overrides.clear();
         self.explicit_overrides.clear();
         self.displaced_defaults.clear();
@@ -1413,7 +1418,15 @@ impl ActionRegistry {
         self.user_overrides = next_overrides;
         self.explicit_overrides = next_explicit;
         self.displaced_defaults = next_displaced;
+        self.settings_shortcut_rows.take();
         Ok(())
+    }
+
+    pub(crate) fn settings_shortcut_rows(
+        &self,
+        build: impl FnOnce(&Self) -> Arc<[ShortcutEntryVm]>,
+    ) -> Arc<[ShortcutEntryVm]> {
+        Arc::clone(self.settings_shortcut_rows.get_or_init(|| build(self)))
     }
 
     /// Detect any same-scope trigger collisions across all registered actions.
@@ -1532,6 +1545,7 @@ impl ActionRegistry {
             }
         }
         self.order.retain(|id| !removed.contains(id));
+        self.settings_shortcut_rows.take();
         if had_explicit {
             let overrides = self.collect_explicit_overrides_without(None);
             let _ = self.apply_shortcut_overrides(overrides);

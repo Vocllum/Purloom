@@ -216,8 +216,6 @@ pub struct V2Controller {
     pub(crate) verified_scan_generation: u64,
     pub(crate) browser_preview_request: Option<u64>,
     pub(crate) last_controller_gen: Option<u64>,
-    pub(crate) preferred_sample_rate: Option<u32>,
-    pub(crate) preferred_buffer_size: Option<u32>,
     pub(crate) param_mod_overrides: BTreeMap<(u64, String), f32>,
     pub(crate) custom_backdrop_source_path: Option<PathBuf>,
     pub(crate) minimized: bool,

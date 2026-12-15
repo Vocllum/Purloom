@@ -55,8 +55,7 @@ fn rig(channels: u16, q: usize) -> (HostControl, Pump, Arc<ManualClock>) {
         declick: false,
         ..PumpConfig::new(DeviceFormat::F32, channels)
     };
-    let (control, pump) =
-        host_pair(EngineConfig::new(RATE), config, plan, clock.clone()).unwrap();
+    let (control, pump) = host_pair(EngineConfig::new(RATE), config, plan, clock.clone()).unwrap();
     if channels == 4 {
         control.set_cue_mix(CueMix {
             output_pair: Some(1),

@@ -576,6 +576,89 @@ fn menus_and_shortcuts_emit_project_and_export_actions() {
 }
 
 #[test]
+fn n3y_export_menu_exposes_a_separate_one_shot_rate_submenu() {
+    use crate::shell::{ID_WAV_RATE_ITEM_BASE, WAV_MENU_RATES};
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    let _ = wb.frame(960, 600, 1.5, 0.016, &[]);
+    let export = wb
+        .hit_stack()
+        .get(crate::topbar::ID_EXPORT)
+        .unwrap()
+        .rect
+        .center();
+    assert!(wb
+        .frame(960, 600, 1.5, 0.016, &click_at(export))
+        .actions
+        .is_empty());
+    let rate_menu = wb
+        .hit_stack()
+        .get(ID_MENU_ITEM_BASE.child(3))
+        .expect("explicit WAV rate menu")
+        .rect
+        .center();
+    let out = wb.frame(960, 600, 1.5, 0.016, &click_at(rate_menu));
+    assert!(
+        out.actions.is_empty(),
+        "entering the submenu must not export"
+    );
+    assert_eq!(wb.popover, ActivePopover::WavRateMenu);
+    assert_eq!(WAV_MENU_RATES.len(), 6);
+    let rate = wb
+        .hit_stack()
+        .get(ID_WAV_RATE_ITEM_BASE.child(3))
+        .unwrap()
+        .rect
+        .center();
+    let back = wb
+        .hit_stack()
+        .get(ID_WAV_RATE_ITEM_BASE.child(WAV_MENU_RATES.len() as u64))
+        .unwrap()
+        .rect
+        .center();
+    let secondary = [
+        InputEvent::PointerDown {
+            pos: rate,
+            button: PointerButton::Secondary,
+            mods: Modifiers::default(),
+            time: 0.1,
+        },
+        InputEvent::PointerUp {
+            pos: rate,
+            button: PointerButton::Secondary,
+            time: 0.11,
+        },
+    ];
+    assert!(wb
+        .frame(960, 600, 1.5, 0.016, &secondary)
+        .actions
+        .is_empty());
+    assert_eq!(
+        wb.popover,
+        ActivePopover::WavRateMenu,
+        "secondary click must not dismiss menu"
+    );
+    let out = wb.frame(960, 600, 1.5, 0.016, &click_at(back));
+    assert!(
+        out.actions.is_empty(),
+        "return must not leak: {:?}",
+        out.actions
+    );
+    assert_eq!(wb.popover, ActivePopover::ExportMenu);
+    let double = [click_at(rate_menu), click_at(rate_menu)].concat();
+    assert!(wb.frame(960, 600, 1.5, 0.016, &double).actions.is_empty());
+    assert_eq!(wb.popover, ActivePopover::WavRateMenu);
+    let out = wb.frame(960, 600, 1.5, 0.016, &click_at(rate));
+    assert_eq!(
+        out.actions,
+        [V2Action::ExportWavAtRate {
+            path: None,
+            sample_rate: 96_000
+        }]
+    );
+    assert_eq!(wb.popover, ActivePopover::None);
+}
+
+#[test]
 fn track_clip_mixer_and_window_controls_emit_all_actions() {
     let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
@@ -2985,6 +3068,11 @@ fn tide_footer_cpu_changes_visible_glyphs_without_invalidating_the_idle_arranger
         wb.workspace.reduced_motion = true;
         wb.set_theme(ThemeId::Tide);
         wb.workspace.ambient_mode = AmbientMode::Static;
+        wb.vm.settings.output = crate::dialogs_settings::CurrentOutputVm {
+            state: crate::dialogs_settings::OutputStateVm::Running,
+            sample_rate: Some(48_000),
+            buffer_frames: Some(256),
+        };
         let _ = wb.frame(width, height, 1.0, 1.0 / 60.0, &[]);
         let win = Rect::new(0.0, 0.0, width as f32, height as f32);
         let regions = super::compute_shell_regions_for_vm(win, &wb.workspace, &wb.vm);

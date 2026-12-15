@@ -22,7 +22,7 @@ use super::{
 };
 use crate::audio::{
     lock, Backend, CompileFn, DeviceSelector, MidiRouting, PreviewOutput, Reported, Session,
-    SessionCounters, SessionInputs, SessionStatus, TableConfig,
+    SessionCounters, SessionInputs, SessionState, SessionStatus, TableConfig,
 };
 use crate::midi_inputs::MidiBackend;
 
@@ -774,6 +774,10 @@ impl PlaybackPort for LivePlayback {
 
     fn restart_pending(&self) -> bool {
         self.restart_wanted
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.state() == SessionState::Rebuilding)
     }
 
     fn arm_midi(&mut self, track: Option<TrackId>) {
@@ -784,6 +788,9 @@ impl PlaybackPort for LivePlayback {
     }
 
     fn set_dag_workers(&mut self, workers: usize) {
+        if self.restart_pending() {
+            return;
+        }
         let clamped = workers.clamp(1, MAX_DAG_WORKERS);
         self.dag_workers = clamped;
         if let Some(session) = self.session.as_mut() {

@@ -316,12 +316,13 @@ impl Session {
 
     pub fn set_dag_workers(&mut self, workers: usize) {
         let clamped = workers.clamp(1, MAX_DAG_WORKERS);
-        if self.dag_workers == clamped {
+        if self.dag_workers == clamped || self.state() == SessionState::Rebuilding {
             return;
         }
         self.dag_workers = clamped;
         if self.host.is_some() && self.state() != SessionState::Faulted {
             self.close_host();
+            self.recovery.on_configuration_rebuild();
             self.begin_attempt();
         }
     }
@@ -750,7 +751,7 @@ impl Session {
         self.close();
     }
 
-    fn state(&self) -> SessionState {
+    pub(crate) fn state(&self) -> SessionState {
         self.recovery.state()
     }
 

@@ -208,7 +208,48 @@ enum Marker {
 
 /// Opens `<dir>/.purloom-session.lock` and takes the lease when `create` is set.
 fn open_lock(dir: &Path, create: bool) -> Result<Marker, JournalError> {
-    let marker = dir.join(SLOT_LOCK);
+    open_named_lock(dir, create, SLOT_LOCK)
+}
+
+#[cfg(unix)]
+fn change_lease(file: &fs::File, operation: i32) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    // SAFETY: The file owns this live descriptor throughout the nonblocking flock call.
+    if unsafe { flock(file.as_raw_fd(), operation) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub(crate) struct SettingsLease {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for SettingsLease {
+    fn drop(&mut self) {
+        // Closing the parent's descriptor alone does not release flock while a
+        // concurrently spawned worker is between fork and exec.
+        const LOCK_UN: i32 = 8;
+        let _ = change_lease(&self._file, LOCK_UN);
+    }
+}
+
+/// Settings read/modify/write cycles share the existing nonblocking OS lease
+/// implementation but never compete with a document's recovery lease.
+pub(crate) fn acquire_settings_lease(dir: &Path) -> Result<SettingsLease, String> {
+    match open_named_lock(dir, true, ".purloom-settings.lock") {
+        Ok(Marker::Acquired(file)) => Ok(SettingsLease { _file: file }),
+        _ => Err("无法锁定设置目录，可能正被另一窗口写入，请稍后重试。".to_owned()),
+    }
+}
+
+fn open_named_lock(dir: &Path, create: bool, name: &str) -> Result<Marker, JournalError> {
+    let marker = dir.join(name);
     if create {
         ensure_regular_recovery_dir(dir)?;
     }
@@ -243,16 +284,10 @@ fn open_lock(dir: &Path, create: bool) -> Result<Marker, JournalError> {
     };
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
         use std::os::unix::fs::MetadataExt;
         const LOCK_EX: i32 = 2;
         const LOCK_NB: i32 = 4;
-        extern "C" {
-            fn flock(fd: i32, operation: i32) -> i32;
-        }
-        // SAFETY: The file owns this live descriptor throughout the nonblocking flock call.
-        if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
-            let error = io::Error::last_os_error();
+        if let Err(error) = change_lease(&file, LOCK_EX | LOCK_NB) {
             if !create && error.kind() == ErrorKind::WouldBlock {
                 return Ok(Marker::Held);
             }
@@ -1649,6 +1684,24 @@ pub fn remove_unsaved_recovery_slot(slot_dir: &Path) -> Result<(), JournalError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn n3x_inherited_descriptor_does_not_prolong_a_settings_write() {
+        let dir = std::env::temp_dir().join(format!("purloom-lease-{}", new_session_id()));
+        fs::create_dir(&dir).unwrap();
+        let lease = acquire_settings_lease(&dir).unwrap();
+        // A child between fork and exec shares this open file description.
+        let inherited = lease._file.try_clone().unwrap();
+        assert!(acquire_settings_lease(&dir).is_err());
+        drop(lease);
+        let next = acquire_settings_lease(&dir).unwrap();
+        drop(inherited);
+        assert!(acquire_settings_lease(&dir).is_err());
+        drop(next);
+        fs::remove_file(dir.join(".purloom-settings.lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn unsaved_recovery_root_prefers_xdg_config_then_xdg_data_then_home_on_unix() {

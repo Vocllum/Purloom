@@ -485,6 +485,10 @@ impl PlaybackPort for PortAdapter {
         self.0.live.borrow().restart_pending()
     }
 
+    fn set_dag_workers(&mut self, workers: usize) {
+        self.0.live.borrow_mut().set_dag_workers(workers);
+    }
+
     fn arm_midi(&mut self, track: Option<TrackId>) {
         self.0.live.borrow_mut().arm_midi(track);
     }
