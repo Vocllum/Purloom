@@ -236,6 +236,8 @@ pub struct HostedClapSlotReport {
     pub generation: u64,
     pub auto_bypassed: bool,
     pub fault_count: u64,
+    pub is_vst3: bool,
+    pub reconnect_from_saved: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -431,6 +433,8 @@ impl V2SettingsRuntime {
             };
             clap_plugins.push(ClapPluginEntryVm {
                 stable_id: slot.stable_id.clone(),
+                is_vst3: slot.is_vst3,
+                reconnect_from_saved: slot.reconnect_from_saved,
                 name,
                 vendor: slot.vendor.clone(),
                 version: slot.version.clone(),
@@ -439,17 +443,19 @@ impl V2SettingsRuntime {
                 status,
             });
         }
-        // The compact settings panel can only display the first few cards.
-        clap_plugins.sort_by_key(|row| matches!(row.status, ClapPluginStatusVm::Ready { .. }));
         for desc in self.scan_cache.verified_descriptors() {
-            if hosted_reports
-                .iter()
-                .any(|slot| slot.stable_id == desc.stable_id)
-            {
+            let is_vst3 = desc.format == purloom_engine::PluginFormat::Vst3;
+            if hosted_reports.iter().any(|slot| {
+                slot.stable_id == desc.stable_id
+                    && slot.is_vst3 == is_vst3
+                    && slot.path == desc.path
+            }) {
                 continue;
             }
             clap_plugins.push(ClapPluginEntryVm {
                 stable_id: desc.stable_id,
+                is_vst3,
+                reconnect_from_saved: false,
                 name: desc.name,
                 vendor: desc.vendor,
                 version: desc.version,
@@ -461,11 +467,16 @@ impl V2SettingsRuntime {
         for q in self.scan_cache.quarantined_plugins() {
             clap_plugins.push(ClapPluginEntryVm {
                 stable_id: String::new(),
+                is_vst3: q
+                    .path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("vst3")),
+                reconnect_from_saved: false,
                 name: q
                     .path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("Quarantined CLAP")
+                    .unwrap_or("已隔离的插件")
                     .to_owned(),
                 vendor: String::new(),
                 version: String::new(),
@@ -476,6 +487,12 @@ impl V2SettingsRuntime {
                 },
             });
         }
+        clap_plugins.sort_by_key(|row| match row.status {
+            ClapPluginStatusVm::Crashed { .. } | ClapPluginStatusVm::Bypassed { .. } => 0,
+            ClapPluginStatusVm::Quarantined { .. } => 1,
+            ClapPluginStatusVm::Ready { .. } => 2,
+            ClapPluginStatusVm::Verified => 3,
+        });
         let default_devs = vec!["System Default Output".to_owned()];
         vm.settings = SettingsDialogVm {
             autosave_enabled: self.profile.autosave_enabled,
@@ -517,17 +534,18 @@ impl V2SettingsRuntime {
             include_default_clap_paths: self.profile.include_default_clap_paths,
             selected_insert: None,
             clap_scan_summary: self.scan_summary(),
+            scan_pending: false,
             clap_plugins,
         };
     }
 
     pub fn scan_summary(&self) -> Option<String> {
         if let Some(err) = &self.last_scan_error {
-            return Some(format!("CLAP scan failed: {err}"));
+            return Some(format!("扫描失败，请检查目录和读取权限：{err}"));
         }
         if let Some(report) = &self.last_scan_report {
             return Some(format!(
-                "CLAP: {} verified, {} quarantined ({} cached)",
+                "已验证 {} · 已隔离 {} · 复用缓存 {}",
                 report.verified.len(),
                 report.quarantined.len(),
                 report.cache_hits_verified + report.cache_hits_quarantined
@@ -537,7 +555,7 @@ impl V2SettingsRuntime {
         let quarantined = self.scan_cache.quarantined_plugins().len();
         if verified > 0 || quarantined > 0 {
             Some(format!(
-                "CLAP: {verified} verified, {quarantined} quarantined"
+                "上次缓存：{verified} 个插件 · {quarantined} 个隔离 · 请重新扫描"
             ))
         } else {
             None
@@ -721,16 +739,16 @@ pub fn available_audio_driver_names() -> Vec<String> {
 
 pub fn format_quarantine_reason(reason: &QuarantineReason) -> String {
     match reason {
-        QuarantineReason::LoadFailed(msg) => format!("Load failed: {msg}"),
+        QuarantineReason::LoadFailed(msg) => format!("载入失败：{msg}"),
         QuarantineReason::ProbeCrashed { exit_code, detail } => match exit_code {
-            Some(code) => format!("Probe crashed (exit {code}): {detail}"),
-            None => format!("Probe crashed: {detail}"),
+            Some(code) => format!("扫描中断（退出码 {code}）：{detail}"),
+            None => format!("扫描中断：{detail}"),
         },
         QuarantineReason::ProbeTimedOut { timeout_ms } => {
-            format!("Probe timed out after {timeout_ms} ms")
+            format!("扫描超时（{timeout_ms} 毫秒）")
         }
-        QuarantineReason::InvalidProbeOutput(msg) => format!("Invalid probe output: {msg}"),
-        QuarantineReason::NoDescriptorsFound => "No CLAP descriptors found".to_owned(),
+        QuarantineReason::InvalidProbeOutput(msg) => format!("无法识别扫描结果：{msg}"),
+        QuarantineReason::NoDescriptorsFound => "未识别到插件".to_owned(),
     }
 }
 
@@ -1109,7 +1127,9 @@ impl V2Controller {
                 }
                 let mut rt =
                     std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
-                let _ = self.unquarantine_clap_plugin(&mut rt, Path::new(path));
+                if let Err(err) = self.unquarantine_clap_plugin(&mut rt, Path::new(path)) {
+                    self.record_error(format!("解除隔离失败：{err}"));
+                }
                 self.settings_runtime = rt;
             }
             V2Action::BypassClapSlot(slot_id) => {
@@ -1999,18 +2019,16 @@ impl V2Controller {
         if self.plugin_scan.is_some() {
             self.invalidate_plugin_scan();
         }
-        let removed = runtime.scan_cache.unquarantine(plugin_path);
+        let mut cache = runtime.scan_cache.clone();
+        let removed = cache.unquarantine(plugin_path);
         if removed {
             if let Some(cache_path) = runtime.scan_cache_path.as_deref() {
-                runtime
-                    .scan_cache
-                    .save_atomic(cache_path)
-                    .map_err(|e| e.to_string())?;
+                cache.save_atomic(cache_path).map_err(|e| e.to_string())?;
             }
-            self.record_notice(format!(
-                "Removed {} from CLAP quarantine",
-                plugin_path.display()
-            ));
+            runtime.scan_cache = cache;
+            runtime.last_scan_report = None;
+            runtime.last_scan_error = None;
+            self.record_notice("已解除隔离，请点「重新扫描」再次验证插件。");
         }
         Ok(removed)
     }
@@ -2049,9 +2067,27 @@ impl V2Controller {
     }
 
     pub fn poll_hosted_clap_slots(&self, runtime: &V2SettingsRuntime) -> Vec<HostedClapSlotReport> {
+        self.poll_hosted_insert_slots(runtime)
+            .into_iter()
+            .filter(|slot| !slot.is_vst3)
+            .collect()
+    }
+
+    pub(super) fn poll_hosted_insert_slots(
+        &self,
+        runtime: &V2SettingsRuntime,
+    ) -> Vec<HostedClapSlotReport> {
         self.studio
-            .hosted_clap_slots()
+            .hosted_insert_slots()
             .map(|(slot_id, track_id, desc, monitor)| {
+                let is_vst3 = desc.format == purloom_engine::PluginFormat::Vst3;
+                let status = monitor.status();
+                let auto_bypassed = monitor.is_auto_bypassed();
+                let reconnect_from_saved = is_vst3
+                    && (status != PluginStatus::Ready || auto_bypassed)
+                    && self.studio.selected_insert(track_id).is_some_and(|card| {
+                        card.saved && card.slot_id == slot_id && card.conflict.is_none()
+                    });
                 // Optional legacy project links can outlive a removed or reused slot.
                 let device_id = runtime
                     .hosted_slots
@@ -2067,9 +2103,11 @@ impl V2Controller {
                     vendor: desc.vendor.clone(),
                     version: desc.version.clone(),
                     path: desc.path.clone(),
-                    status: monitor.status(),
+                    is_vst3,
+                    reconnect_from_saved,
+                    status,
                     generation: monitor.generation().0,
-                    auto_bypassed: monitor.is_auto_bypassed(),
+                    auto_bypassed,
                     fault_count: monitor.fault_count(),
                 }
             })
@@ -2463,6 +2501,62 @@ mod tests {
         assert!(!runtime
             .registry
             .has_explicit_override(&ActionId::builtin("play_stop")));
+    }
+
+    #[test]
+    fn n3r_settings_use_both_host_formats_but_only_clap_can_reload_by_slot() {
+        use purloom_engine::{
+            make_mock_descriptor, HostedPluginSlot, MockPluginBackend, PluginFault,
+        };
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let ctrl = app.controller_mut();
+        let tracks = ctrl
+            .studio()
+            .project()
+            .tracks()
+            .iter()
+            .filter(|t| t.kind == purloom_core::TrackKind::AudioOrInstrument)
+            .map(|t| t.id)
+            .take(2)
+            .collect::<Vec<_>>();
+        for (i, format) in [PluginFormat::Vst3, PluginFormat::Clap]
+            .into_iter()
+            .enumerate()
+        {
+            let mut desc = make_mock_descriptor(1, "test.same", format, 0);
+            desc.path = PathBuf::from("fixture.plugin");
+            let mut backend = MockPluginBackend::new();
+            backend.register_plugin(desc.clone(), 1.0);
+            let mut slot = HostedPluginSlot::instantiate(
+                41 + i as u64,
+                tracks[i].0,
+                1,
+                &mut backend,
+                desc,
+                48_000,
+                64,
+            )
+            .unwrap();
+            slot.inject_fault(PluginFault::Crashed);
+            slot.process_stereo(&mut [0.25; 64], &mut [0.5; 64]);
+            ctrl.studio_mut()
+                .attach_external_plugin_slot(tracks[i], slot)
+                .unwrap();
+        }
+        ctrl.poll_and_sync(0.1);
+        let slots = ctrl.poll_hosted_clap_slots(&ctrl.settings_runtime);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].slot_id, 42);
+        let rows = &ctrl.vm().settings.clap_plugins;
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .any(|r| r.is_vst3 && r.slot_id == Some(41) && !r.reconnect_from_saved));
+        assert!(rows.iter().any(|r| !r.is_vst3 && r.slot_id == Some(42)));
+        ctrl.settings_runtime.last_scan_error = Some("EACCES".to_owned());
+        ctrl.poll_and_sync(0.2);
+        let summary = ctrl.vm().settings.clap_scan_summary.as_deref().unwrap();
+        assert!(summary.contains("扫描失败") && summary.contains("EACCES"));
     }
 
     #[test]

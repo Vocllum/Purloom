@@ -567,20 +567,24 @@ impl Studio {
     }
 
     /// Includes browser inserts and externally attached slots, independent of the scan cache.
+    pub(crate) fn hosted_insert_slots(
+        &self,
+    ) -> impl Iterator<Item = (u64, TrackId, &PluginDescriptor, &HostedPluginMonitor)> {
+        self.plugin_records.iter().map(|(&id, record)| {
+            (
+                id,
+                record.track_id,
+                &record.descriptor,
+                record.monitor.as_ref(),
+            )
+        })
+    }
+
     pub(crate) fn hosted_clap_slots(
         &self,
     ) -> impl Iterator<Item = (u64, TrackId, &PluginDescriptor, &HostedPluginMonitor)> {
-        self.plugin_records
-            .iter()
-            .filter(|(_, record)| record.descriptor.format == purloom_engine::PluginFormat::Clap)
-            .map(|(&id, record)| {
-                (
-                    id,
-                    record.track_id,
-                    &record.descriptor,
-                    record.monitor.as_ref(),
-                )
-            })
+        self.hosted_insert_slots()
+            .filter(|(_, _, desc, _)| desc.format == purloom_engine::PluginFormat::Clap)
     }
 
     pub fn external_plugin_monitor(&self, slot_id: u64) -> Option<&Arc<HostedPluginMonitor>> {

@@ -21,6 +21,7 @@ mod metering;
 pub mod midi_ops;
 mod peaks;
 mod playback;
+mod preset_preview;
 mod preview;
 pub mod production;
 mod recording;

@@ -80,6 +80,23 @@ pub struct CatalogEntry {
     pub status: Option<AssetStatus>,
 }
 
+pub(super) fn factory_preset_params(
+    device_kind: &str,
+    preset_name: &str,
+) -> Option<std::collections::BTreeMap<String, f32>> {
+    resolve_preset_params(device_kind, preset_name).or_else(|| {
+        let def = purloom_engine::factory_def(device_kind, 1)?.ok()?;
+        let found = def.suite.0.presets.iter().find(|p| p.name == preset_name)?;
+        Some(
+            found
+                .values
+                .iter()
+                .map(|(k, &v)| (k.as_str().to_owned(), v as f32))
+                .collect(),
+        )
+    })
+}
+
 fn suites() -> &'static [SuiteDef] {
     static SUITES: OnceLock<Vec<SuiteDef>> = OnceLock::new();
     SUITES.get_or_init(|| factory_definitions().filter_map(Result::ok).collect())
@@ -621,22 +638,7 @@ impl Studio {
                 device_kind,
                 preset_name,
             } => {
-                let values = resolve_preset_params(device_kind, preset_name).or_else(|| {
-                    let def = purloom_engine::factory_def(device_kind, 1)?.ok()?;
-                    let found = def
-                        .suite
-                        .0
-                        .presets
-                        .iter()
-                        .find(|p| p.name == *preset_name)?;
-                    Some(
-                        found
-                            .values
-                            .iter()
-                            .map(|(k, &v)| (k.as_str().to_owned(), v as f32))
-                            .collect(),
-                    )
-                });
+                let values = factory_preset_params(device_kind, preset_name);
                 let Some(params) = values else {
                     return Applied::failed(&format_args!(
                         "factory preset '{}' not found for '{}'",

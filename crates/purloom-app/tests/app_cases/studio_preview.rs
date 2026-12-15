@@ -2072,3 +2072,211 @@ mod ready_together {
         );
     }
 }
+
+mod browser_preset_audition {
+    use super::*;
+    use crate::e2e_r2_support::{HeadlessStudio, SimPlaybackPort, TempDir};
+    use purloom_app::{
+        lifecycle::QueuedV2Dialogs,
+        studio::{CatalogEntryId, DevicePreset},
+        V2Controller,
+    };
+    use purloom_features::{BrowserCategory, V2Action};
+
+    const SYNTH: &str = "purloom.basic-synth";
+
+    fn browser(rate: u32) -> (V2Controller, SimPlaybackPort, TempDir) {
+        let mut rig = HeadlessStudio::new("preset-audition", rate);
+        rig.studio.request(Request::New {
+            folder: rig.temp.join("song"),
+        });
+        rig.idle();
+        rig.settle_audio();
+        let user = DevicePreset::new(
+            "Warm Pad",
+            SYNTH,
+            vec![],
+            [("cutoff".to_owned(), 0.1)].into(),
+        );
+        let root = rig.temp.join("library");
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("pad.purloom-preset"),
+            serde_json::to_vec(&user).unwrap(),
+        )
+        .unwrap();
+        rig.studio.add_library_root(root);
+        let port = rig.port();
+        let mut app =
+            V2Controller::new(rig.studio, None, true, Box::new(QueuedV2Dialogs::default()));
+        app.dispatch_actions(&[V2Action::SetBrowserCategory(BrowserCategory::Presets)]);
+        app.poll_and_sync(0.0);
+        (app, port, rig.temp)
+    }
+
+    fn item(app: &V2Controller, kind: &str, name: &str) -> u64 {
+        let target = CatalogEntryId::FactoryPreset {
+            device_kind: kind.to_owned(),
+            preset_name: name.to_owned(),
+        };
+        app.vm()
+            .browser_items
+            .iter()
+            .find(|i| app.sync_state().browser_catalog_target(i.id) == Some(&target))
+            .unwrap_or_else(|| panic!("missing {target:?}"))
+            .id
+    }
+
+    fn start(app: &mut V2Controller, name: &str) -> u64 {
+        let id = item(app, SYNTH, name);
+        app.dispatch_actions(&[V2Action::StartBrowserAudition(id)]);
+        app.studio()
+            .preview_request()
+            .unwrap_or_else(|| panic!("{name} did not start: {:?}", app.notices()))
+    }
+
+    fn ready(app: &mut V2Controller, request: u64) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            app.poll_and_sync(0.1);
+            let studio = app.studio();
+            assert_eq!(
+                studio.preview_request(),
+                Some(request),
+                "{:?}",
+                app.notices()
+            );
+            assert!(studio.preview().is_none() && studio.preview_file_path().is_none());
+            if studio.preview_progress().is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "preview never reached the output"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn render(port: &SimPlaybackPort, rate: u32, frames: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(2 * frames);
+        for at in (0..frames).step_by(511) {
+            let n = (frames - at).min(511);
+            out.extend(port.render(n));
+            port.advance(n as u64 * 1_000_000_000 / u64::from(rate));
+        }
+        assert!(out.iter().all(|v| v.is_finite()));
+        out
+    }
+
+    #[test]
+    fn four_factory_rows_sound_distinct_in_cue_then_end_without_editing_the_song() {
+        let (mut app, port, _temp) = browser(RATE);
+        let before = app.studio().project().snapshot();
+        let history = |s: &Studio| {
+            (
+                s.revision(),
+                s.edits(),
+                s.is_dirty(),
+                s.history().undo_len(),
+                s.history().redo_len(),
+            )
+        };
+        let initial = history(app.studio());
+        let files = tree(app.studio().folder().unwrap());
+        let mut heard: Vec<Vec<f32>> = Vec::new();
+        for name in ["Init", "Warm Pad", "Pluck Lead", "Sub Bass"] {
+            let request = start(&mut app, name);
+            ready(&mut app, request);
+            let first = render(&port, RATE, 12_000);
+            let meters = port.out.telemetry();
+            assert_eq!(meters.take_peaks(), [0.0; 2]);
+            assert!(meters.take_cue_peaks().iter().any(|v| *v > 1e-5));
+            assert!(first.iter().any(|v| v.abs() > 1e-5), "{name} is silent");
+            assert!(
+                heard
+                    .iter()
+                    .all(|prev| prev.iter().zip(&first).any(|(a, b)| (a - b).abs() > 1e-5)),
+                "{name} repeats another sound"
+            );
+            heard.push(first);
+            assert_eq!(
+                app.studio().preview_progress(),
+                Some(PreviewProgress {
+                    played_frames: 12_000,
+                    total_frames: 96_000,
+                    sample_rate: RATE
+                })
+            );
+            render(&port, RATE, 84_000);
+            assert_eq!(
+                app.studio().preview_progress().unwrap().played_frames,
+                96_000
+            );
+            app.poll_and_sync(2.1);
+            assert_eq!(app.studio().preview_request(), None);
+            assert!(silent(&port.render(512)));
+            assert!(!app.studio().audio().unwrap().playing);
+        }
+        assert_eq!(app.studio().project(), &before);
+        assert_eq!(history(app.studio()), initial);
+        assert_eq!(tree(app.studio().folder().unwrap()), files);
+    }
+
+    #[test]
+    fn replacing_and_stopping_a_preset_cannot_resurrect_an_older_render() {
+        let rate = 44_100;
+        let (mut app, port, _temp) = browser(rate);
+        let pending = start(&mut app, "Warm Pad");
+        let current = start(&mut app, "Pluck Lead");
+        assert_ne!(pending, current);
+        ready(&mut app, current);
+        let first = render(&port, rate, 8_192);
+        assert!(first.iter().any(|v| v.abs() > 1e-5));
+        assert_eq!(
+            app.studio().preview_progress(),
+            Some(PreviewProgress {
+                played_frames: 8_192,
+                total_frames: 88_200,
+                sample_rate: rate
+            })
+        );
+        let replacement = start(&mut app, "Sub Bass");
+        assert_ne!(replacement, current);
+        ready(&mut app, replacement);
+        let switched = render(&port, rate, 8_192);
+        assert!(switched[2048..].iter().any(|v| v.abs() > 1e-5));
+        assert!(app.studio().preview_progress().unwrap().played_frames > 7_000);
+        app.dispatch_actions(&[V2Action::StopBrowserAudition]);
+        assert_eq!(app.studio().preview_request(), None);
+        assert_eq!(app.studio().preview_progress(), None);
+        assert!(silent(&port.render(2_000)[2 * RAMP..]));
+        let again = start(&mut app, "Pluck Lead");
+        ready(&mut app, again);
+        assert!(
+            first == render(&port, rate, 8_192),
+            "a cancelled preset displaced the selected sound"
+        );
+    }
+
+    #[test]
+    fn effects_and_lookalike_user_presets_do_not_claim_audition_or_start_voices() {
+        let (mut app, port, _temp) = browser(RATE);
+        let user = app.vm().browser_items.iter().find(|i| i.name=="Warm Pad" && matches!(app.sync_state().browser_catalog_target(i.id),Some(CatalogEntryId::UserPreset{device_kind,..}) if device_kind==SYNTH)).unwrap().id;
+        let fx = item(&app, "purloom.chorus", "Jet Flanger");
+        for id in [user, fx] {
+            let _ = app.take_notices();
+            app.dispatch_actions(&[V2Action::StartBrowserAudition(id)]);
+            assert_eq!(app.studio().preview_request(), None);
+            assert!(
+                app.notices().iter().any(|msg| msg.contains("不能单独试听")),
+                "{:?}",
+                app.notices()
+            );
+            assert!(silent(&port.render(512)));
+        }
+        app.dispatch_actions(&[V2Action::StartBrowserAudition(u64::MAX)]);
+        assert_eq!(app.studio().preview_request(), None);
+        assert!(!app.studio().is_dirty());
+    }
+}

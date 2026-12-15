@@ -273,6 +273,7 @@ impl V2Controller {
     }
 
     pub(super) fn sync_plugin_scan_status(&mut self) {
+        self.workbench.vm.settings.scan_pending = self.plugin_scan.is_some();
         let summary = &mut self.workbench.vm.settings.clap_scan_summary;
         if let Some(job) = &self.plugin_scan {
             *summary = Some(
@@ -368,6 +369,7 @@ mod tests {
         let ctrl = app.controller_mut();
         let first = Arc::clone(&ctrl.plugin_scan.as_ref().unwrap().source);
         let polled = ctrl.poll_and_sync(1.0);
+        assert!(ctrl.workbench.vm.settings.scan_pending);
         assert!(polled.wake_at.is_some_and(|t| t <= 1.05));
         assert!(ctrl
             .workbench
@@ -399,6 +401,7 @@ mod tests {
         ));
         resume.send(()).unwrap();
         settle(ctrl);
+        assert!(!ctrl.workbench.vm.settings.scan_pending);
         let report = ctrl.settings_runtime.last_scan_report.as_ref().unwrap();
         assert_eq!((report.verified.len(), report.quarantined.len()), (1, 1));
         assert_eq!(

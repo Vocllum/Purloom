@@ -1824,6 +1824,18 @@ impl V2Controller {
 
     /// Starts isolated Cue Bus audition for a browser clip, project asset, WAV file, or preset.
     pub(crate) fn audition_start(&mut self, item_id: u64) -> bool {
+        self.browser_preview_request = if self.start_preview_for_entry(item_id) {
+            self.studio.preview_request()
+        } else {
+            None
+        };
+        if self.browser_preview_request.is_none() {
+            self.workbench.clear_browser_audition();
+        }
+        self.browser_preview_request.is_some()
+    }
+
+    fn start_preview_for_entry(&mut self, item_id: u64) -> bool {
         if !self.studio.is_open() {
             return false;
         }
@@ -1837,7 +1849,6 @@ impl V2Controller {
                     self.record_error(msg);
                     return false;
                 }
-                self.record_notice(format!("Cue audition clip #{cid}"));
                 return true;
             }
             return false;
@@ -1851,7 +1862,6 @@ impl V2Controller {
                         self.record_error(msg);
                         return false;
                     }
-                    self.record_notice(format!("Cue audition asset #{}", aid.0));
                     return true;
                 }
                 CatalogEntryId::SampleFile(path) => {
@@ -1860,24 +1870,26 @@ impl V2Controller {
                         self.record_error(msg);
                         return false;
                     }
-                    self.record_notice(format!("Cue audition sample: {}", path.display()));
                     return true;
                 }
                 CatalogEntryId::FactoryPreset {
                     device_kind,
                     preset_name,
-                } => {
-                    self.record_notice(format!(
-                        "Cue preset audition: {device_kind} / {preset_name}"
-                    ));
-                    return true;
+                } if purloom_features::snapshot::browser_preset_has_preview(&format!(
+                    "preset:{device_kind}:{preset_name}"
+                )) =>
+                {
+                    return match self.studio.preview_synth_preset(&preset_name) {
+                        Ok(request) => self.studio.preview_request() == Some(request),
+                        Err(message) => {
+                            self.record_error(message);
+                            false
+                        }
+                    };
                 }
-                CatalogEntryId::UserPreset { path, device_kind } => {
-                    self.record_notice(format!(
-                        "Cue user preset audition: {device_kind} ({})",
-                        path.display()
-                    ));
-                    return true;
+                CatalogEntryId::FactoryPreset { .. } | CatalogEntryId::UserPreset { .. } => {
+                    self.record_notice("该预设还不能单独试听。双击可加载到轨道。");
+                    return false;
                 }
                 _ => return false,
             }
@@ -1889,7 +1901,6 @@ impl V2Controller {
                 self.record_error(msg);
                 return false;
             }
-            self.record_notice(format!("Cue audition asset #{}", aid.0));
             return true;
         }
         false
@@ -1897,6 +1908,8 @@ impl V2Controller {
 
     /// Stops any active Cue Bus sample or suggestion audition without touching main transport.
     pub(crate) fn audition_stop(&mut self) {
+        self.browser_preview_request = None;
+        self.workbench.clear_browser_audition();
         self.studio.stop_all_cue_audition();
     }
 
@@ -3810,16 +3823,26 @@ mod tests {
             let request = ctrl.studio().preview_request();
             ctrl.step(1280, 720, 1.0, 0.016, &[], time + 0.03);
             assert_eq!(ctrl.studio().preview_request(), request);
-            assert_eq!(
-                ctrl.notices()[before..]
-                    .iter()
-                    .filter(|s| s.starts_with("Cue audition asset #"))
-                    .count(),
-                1
-            );
+            assert!(request.is_some());
+            assert_eq!(ctrl.browser_preview_request, request);
+            assert!(!ctrl.notices()[before..]
+                .iter()
+                .any(|s| s.starts_with("Cue audition")));
         }
+        let prior = ctrl.studio().preview_request().unwrap();
+        ctrl.studio_mut().stop_preview();
+        ctrl.step(1280, 720, 1.0, 0.016, &[], 0.85);
         assert_eq!(
-            click(&mut ctrl, assets[1].0, 1.2),
+            click(&mut ctrl, assets[1].0, 0.92),
+            [V2Action::StartBrowserAudition(assets[1].0)],
+            "a stale stop target must not consume the first click"
+        );
+        assert!(ctrl
+            .studio()
+            .preview_request()
+            .is_some_and(|ticket| ticket != prior));
+        assert_eq!(
+            click(&mut ctrl, assets[1].0, 1.6),
             [V2Action::StopBrowserAudition]
         );
         assert!(ctrl.studio().preview().is_none());

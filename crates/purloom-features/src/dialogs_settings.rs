@@ -24,6 +24,7 @@ pub const OVL_SETTINGS_MODAL: OverlayId = OverlayId(1_000_020);
 pub const OVL_CRASH_RECOVERY_MODAL: OverlayId = OverlayId(1_000_021);
 
 pub const ID_SETTINGS_BG: WidgetId = WidgetId::named("settings.modal.bg");
+const ID_SETTINGS_PANEL: WidgetId = WidgetId::named("settings.modal.panel");
 pub const ID_SETTINGS_CLOSE: WidgetId = WidgetId::named("settings.modal.close");
 pub const ID_SETTINGS_DONE: WidgetId = WidgetId::named("settings.modal.done");
 pub const ID_SETTINGS_TAB_BASE: WidgetId = WidgetId::named("settings.tab");
@@ -84,6 +85,8 @@ pub const ID_SETTINGS_CLAP_DEFAULT_PATHS: WidgetId = WidgetId::named("settings.c
 pub const ID_SETTINGS_CLAP_REMOVE_PATH_BASE: WidgetId =
     WidgetId::named("settings.clap.remove_path");
 pub const ID_SETTINGS_CLAP_RESCAN: WidgetId = WidgetId::named("settings.clap.rescan");
+pub const ID_SETTINGS_PLUGIN_PREVIOUS: WidgetId = WidgetId::named("settings.plugin.previous");
+pub const ID_SETTINGS_PLUGIN_NEXT: WidgetId = WidgetId::named("settings.plugin.next");
 pub const ID_SETTINGS_CLAP_RELOAD_BASE: WidgetId = WidgetId::named("settings.clap.reload");
 pub const ID_SETTINGS_CLAP_UNQUARANTINE_BASE: WidgetId =
     WidgetId::named("settings.clap.unquarantine");
@@ -166,7 +169,7 @@ impl SettingsTab {
             Self::Audio => "Audio",
             Self::Shortcuts => "Shortcuts",
             Self::Theme => "Theme Center",
-            Self::Extensions => "Extensions / CLAP",
+            Self::Extensions => "扩展与插件",
         }
     }
 
@@ -190,6 +193,7 @@ pub struct SettingsModalState {
     pub capturing_action_id: Option<String>,
     pub scroll_y: f32,
     pending_release: Option<SelectedInsertVm>,
+    plugin_page: usize,
 }
 
 impl SettingsModalState {
@@ -203,6 +207,7 @@ impl SettingsModalState {
     }
 
     pub fn open_tab(&mut self, tab: SettingsTab) {
+        self.plugin_page = 0;
         self.pending_release = None;
         self.open = true;
         self.tab = tab;
@@ -258,6 +263,56 @@ pub struct ClapPluginEntryVm {
     pub path: String,
     pub slot_id: Option<u64>,
     pub status: ClapPluginStatusVm,
+    pub is_vst3: bool,
+    pub reconnect_from_saved: bool,
+}
+
+impl ClapPluginEntryVm {
+    fn action(&self) -> ClapRowAction {
+        match &self.status {
+            ClapPluginStatusVm::Crashed { slot_id, .. }
+            | ClapPluginStatusVm::Bypassed { slot_id, .. }
+                if !self.is_vst3 && self.slot_id == Some(*slot_id) =>
+            {
+                ClapRowAction::ReloadWorker(*slot_id)
+            }
+            ClapPluginStatusVm::Quarantined { .. } => {
+                ClapRowAction::Unquarantine(self.path.clone())
+            }
+            _ => ClapRowAction::None,
+        }
+    }
+
+    fn status_label(&self, pal: &Palette) -> (Color, String) {
+        let recovery = |issue: &str| {
+            if self.reconnect_from_saved {
+                format!("{issue} · 选中此轨，扫描后在上方重新连接")
+            } else {
+                format!("{issue} · 临时 VST3 无法直接重载")
+            }
+        };
+        match &self.status {
+            ClapPluginStatusVm::Verified => (pal.run, "已列入清单 · 未加载".to_owned()),
+            ClapPluginStatusVm::Ready { generation, .. } => {
+                (pal.run, format!("已加载 · 第 {generation} 代"))
+            }
+            ClapPluginStatusVm::Bypassed { .. } if self.is_vst3 => {
+                (pal.playhead, recovery("已旁通"))
+            }
+            ClapPluginStatusVm::Crashed { .. } if self.is_vst3 => {
+                (pal.record, recovery("运行异常"))
+            }
+            ClapPluginStatusVm::Bypassed { generation, .. } => {
+                (pal.playhead, format!("已旁通 · 第 {generation} 代"))
+            }
+            ClapPluginStatusVm::Crashed { detail, .. } => {
+                (pal.record, format!("运行异常 · {detail}"))
+            }
+            ClapPluginStatusVm::Quarantined { reason } => {
+                (pal.record, format!("已隔离 · {reason}"))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -383,6 +438,7 @@ pub struct SettingsDialogVm {
     pub clap_search_paths: Vec<String>,
     pub include_default_clap_paths: bool,
     pub clap_scan_summary: Option<String>,
+    pub scan_pending: bool,
     pub clap_plugins: Vec<ClapPluginEntryVm>,
     pub selected_insert: Option<SelectedInsertVm>,
 }
@@ -419,6 +475,7 @@ impl Default for SettingsDialogVm {
             clap_search_paths: Vec::new(),
             include_default_clap_paths: true,
             clap_scan_summary: None,
+            scan_pending: false,
             clap_plugins: Vec::new(),
             selected_insert: None,
         }
@@ -584,7 +641,9 @@ pub struct SettingsModalLayout {
     pub clap_default_paths_toggle: Option<Rect>,
     pub clap_remove_paths: Vec<(usize, Rect)>,
     pub clap_rescan_btn: Option<Rect>,
+    pub scan_pending: bool,
     pub clap_rows: Vec<ClapRowLayout>,
+    plugin_pages: Option<PluginPages>,
     pub selected_insert: Option<SelectedInsertLayout>,
 }
 
@@ -595,6 +654,33 @@ pub struct ShortcutRowLayout {
     pub row_rect: Rect,
     pub rebind_rect: Rect,
     pub reset_rect: Option<Rect>,
+}
+
+#[derive(Clone, Debug)]
+struct PluginPages {
+    previous: Rect,
+    next: Rect,
+    page: usize,
+    total: usize,
+}
+
+impl PluginPages {
+    fn controls(&self) -> [(WidgetId, Rect, &'static str, bool); 2] {
+        [
+            (
+                ID_SETTINGS_PLUGIN_PREVIOUS,
+                self.previous,
+                "上一页",
+                self.page > 0,
+            ),
+            (
+                ID_SETTINGS_PLUGIN_NEXT,
+                self.next,
+                "下一页",
+                self.page + 1 < self.total,
+            ),
+        ]
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -789,7 +875,9 @@ pub fn layout_settings_modal(
         clap_default_paths_toggle: None,
         clap_remove_paths: Vec::new(),
         clap_rescan_btn: None,
+        scan_pending: vm.scan_pending,
         clap_rows: Vec::new(),
+        plugin_pages: None,
         selected_insert: None,
     };
 
@@ -1301,8 +1389,8 @@ pub fn layout_settings_modal(
                 out.selected_insert = Some(row);
             }
             let hero_h = 66.0;
-            out.clap_default_paths_toggle = Some(Rect::new(body.x + 12.0, y + 36.0, 220.0, 22.0));
-            out.clap_rescan_btn = Some(Rect::new(body.right() - 166.0, y + 20.0, 154.0, 26.0));
+            out.clap_default_paths_toggle = Some(Rect::new(body.x + 12.0, y + 36.0, 136.0, 22.0));
+            out.clap_rescan_btn = Some(Rect::new(body.right() - 126.0, y + 7.0, 114.0, 26.0));
             y += hero_h + 10.0;
 
             let path_h = 26.0;
@@ -1322,23 +1410,37 @@ pub fn layout_settings_modal(
             let max_rows = ((body.bottom() - y + row_gap) / stride_y).floor().max(0.0) as usize;
             let max_items = max_rows * cols;
             let card_w = ((body.width - col_gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
-            for (idx, plugin) in vm.clap_plugins.iter().take(max_items).enumerate() {
-                let col = idx % cols;
-                let r_idx = idx / cols;
+            let total = vm.clap_plugins.len().div_ceil(max_items.max(1));
+            let page = state.plugin_page.min(total.saturating_sub(1));
+            if total > 1 && max_items > 0 {
+                let width = (done_btn.x - footer.x - 12.0).min(220.0);
+                let next = Rect::new(done_btn.x - 76.0, done_btn.y, 64.0, done_btn.height);
+                let previous = Rect::new(next.right() - width, done_btn.y, 64.0, done_btn.height);
+                out.plugin_pages = Some(PluginPages {
+                    previous,
+                    next,
+                    page,
+                    total,
+                });
+            }
+            let first = page * max_items;
+            for (idx, plugin) in vm
+                .clap_plugins
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(max_items)
+            {
+                let col = (idx - first) % cols;
+                let r_idx = (idx - first) / cols;
                 let cx = body.x + col as f32 * (card_w + col_gap);
                 let cy = y + r_idx as f32 * stride_y;
                 let row_rect = Rect::new(cx, cy, card_w, card_h);
-                let (action_kind, btn_w) = match &plugin.status {
-                    ClapPluginStatusVm::Crashed { slot_id, .. }
-                    | ClapPluginStatusVm::Bypassed { slot_id, .. } => {
-                        (ClapRowAction::ReloadWorker(*slot_id), 96.0)
-                    }
-                    ClapPluginStatusVm::Quarantined { .. } => {
-                        (ClapRowAction::Unquarantine(plugin.path.clone()), 96.0)
-                    }
-                    ClapPluginStatusVm::Verified | ClapPluginStatusVm::Ready { .. } => {
-                        (ClapRowAction::None, 0.0)
-                    }
+                let action_kind = plugin.action();
+                let btn_w = if action_kind == ClapRowAction::None {
+                    0.0
+                } else {
+                    96.0
                 };
                 let action_rect = (btn_w > 0.0).then(|| {
                     Rect::new(
@@ -1380,6 +1482,7 @@ pub fn register_settings_modal_hits(layout: &SettingsModalLayout, hits: &mut Hit
     };
 
     hits.add(HitRegion::new(ID_SETTINGS_BG, layout.win, Sense::CLICK).layer(ZLayer::Modal));
+    hits.add(HitRegion::new(ID_SETTINGS_PANEL, layout.rect, Sense::CLICK).layer(ZLayer::Modal));
     add_btn(ID_SETTINGS_CLOSE, layout.close_btn, hits);
     add_btn(ID_SETTINGS_DONE, layout.done_btn, hits);
     for (idx, &tr) in layout.tab_rects.iter().enumerate() {
@@ -1511,6 +1614,16 @@ pub fn register_settings_modal_hits(layout: &SettingsModalLayout, hits: &mut Hit
     }
     for &(idx, r) in &layout.clap_remove_paths {
         add_btn(ID_SETTINGS_CLAP_REMOVE_PATH_BASE.child(idx as u64), r, hits);
+    }
+    if let Some(pages) = &layout.plugin_pages {
+        for (id, rect, _, enabled) in pages.controls() {
+            if enabled {
+                add_btn(id, rect, hits);
+            }
+        }
+    }
+    if layout.scan_pending {
+        return;
     }
     if let Some(r) = layout.clap_rescan_btn {
         add_btn(ID_SETTINGS_CLAP_RESCAN, r, hits);
@@ -1722,10 +1835,34 @@ pub fn handle_settings_modal_click(
             return Some(SettingsUiAction::RemoveClapSearchPath(idx));
         }
     }
-    if id == ID_SETTINGS_CLAP_RESCAN {
+    if !state.open || state.tab != SettingsTab::Extensions {
+        return None;
+    }
+    if let Some(pages) = &layout.plugin_pages {
+        if id == ID_SETTINGS_PLUGIN_PREVIOUS && pages.page > 0 {
+            state.plugin_page = pages.page - 1;
+            return None;
+        }
+        if id == ID_SETTINGS_PLUGIN_NEXT && pages.page + 1 < pages.total {
+            state.plugin_page = pages.page + 1;
+            return None;
+        }
+    }
+    if vm.scan_pending || layout.scan_pending {
+        return None;
+    }
+    if id == ID_SETTINGS_CLAP_RESCAN && layout.clap_rescan_btn.is_some() {
+        state.plugin_page = 0;
         return Some(SettingsUiAction::RescanClapPlugins);
     }
     for row in &layout.clap_rows {
+        if vm
+            .clap_plugins
+            .get(row.index)
+            .is_none_or(|p| p.action() != row.action_kind)
+        {
+            continue;
+        }
         match &row.action_kind {
             ClapRowAction::ReloadWorker(slot_id)
                 if id == ID_SETTINGS_CLAP_RELOAD_BASE.child(row.index as u64) =>
@@ -2038,7 +2175,41 @@ pub fn paint_settings_modal(
         width: 1.0,
         color: pal.line,
     });
-    let hint_text = if state.capturing_action_id.is_some() {
+    let hint_limit = if let Some(pages) = &layout.plugin_pages {
+        for (id, rect, label, enabled) in pages.controls() {
+            draw_pill_button(
+                ctx,
+                rect,
+                Some(label),
+                None,
+                PillVariant::Neutral,
+                WidgetState::from_input(id, input).disabled(!enabled),
+            );
+        }
+        ctx.text.draw_label(
+            &format!("{} / {}", pages.page + 1, pages.total),
+            &type_scale::LABEL_12,
+            Rect::new(
+                pages.previous.right(),
+                layout.footer.y,
+                pages.next.x - pages.previous.right(),
+                layout.footer.height,
+            ),
+            TextAlign::Center,
+            pal.ink,
+            ctx.cmds,
+        );
+        pages.previous.x
+    } else {
+        layout.done_btn.x
+    };
+    let hint_text = if state.tab == SettingsTab::Extensions {
+        if vm.scan_pending {
+            "关闭设置可取消扫描"
+        } else {
+            "仅对信任的插件解除隔离，然后点「重新扫描」。"
+        }
+    } else if state.capturing_action_id.is_some() {
         "Press any key combination to rebind, or Esc to cancel capture"
     } else {
         "Changes apply immediately · Esc to close"
@@ -2049,7 +2220,7 @@ pub fn paint_settings_modal(
         Rect::new(
             layout.footer.x,
             layout.footer.y,
-            (layout.done_btn.x - layout.footer.x - 10.0).max(40.0),
+            (hint_limit - layout.footer.x - 10.0).max(0.0),
             layout.footer.height,
         ),
         TextAlign::Start,
@@ -2063,7 +2234,15 @@ pub fn paint_settings_modal(
     draw_pill_button(
         ctx,
         layout.done_btn,
-        Some("Done"),
+        Some(if state.tab == SettingsTab::Extensions {
+            if vm.scan_pending {
+                "取消并关闭"
+            } else {
+                "完成"
+            }
+        } else {
+            "Done"
+        }),
         None,
         PillVariant::Primary,
         WidgetState::from_input(ID_SETTINGS_DONE, input),
@@ -4049,12 +4228,12 @@ fn paint_extensions_tab(
     let summary_text = vm
         .clap_scan_summary
         .as_deref()
-        .unwrap_or("独立进程 CLAP 1.2 插件沙箱与代数隔离监控器就绪");
+        .unwrap_or("扫描后可查找工程里保存的插件");
     let right_limit = layout
         .clap_rescan_btn
         .map_or(hero_r.right() - 12.0, |r| r.x - 10.0);
     ctx.text.draw_label(
-        "CLAP 插件进程隔离沙箱",
+        "VST3 / CLAP 插件",
         &type_scale::LABEL_13.with_weight(600),
         Rect::new(
             hero_r.x + 14.0,
@@ -4066,13 +4245,16 @@ fn paint_extensions_tab(
         pal.ink,
         ctx.cmds,
     );
+    let summary_x = layout
+        .clap_default_paths_toggle
+        .map_or(hero_r.x + 12.0, |r| r.right() + 6.0);
     ctx.text.draw_label(
         summary_text,
         &type_scale::CAPTION_10,
         Rect::new(
-            hero_r.x + 244.0,
+            summary_x,
             hero_r.y + 39.0,
-            (right_limit - hero_r.x - 248.0).max(40.0),
+            (hero_r.right() - summary_x - 12.0).max(0.0),
             16.0,
         ),
         TextAlign::Start,
@@ -4087,10 +4269,14 @@ fn paint_extensions_tab(
         draw_pill_button(
             ctx,
             rescan_r,
-            Some("Rescan CLAP Plugins"),
+            Some(if vm.scan_pending {
+                "扫描中…"
+            } else {
+                "重新扫描"
+            }),
             Some(Icon::Search),
             PillVariant::Primary,
-            WidgetState::from_input(ID_SETTINGS_CLAP_RESCAN, input),
+            WidgetState::from_input(ID_SETTINGS_CLAP_RESCAN, input).disabled(vm.scan_pending),
         );
     }
     y += 76.0;
@@ -4124,9 +4310,22 @@ fn paint_extensions_tab(
     }
 
     if layout.clap_rows.is_empty() {
-        let empty_r = Rect::new(layout.body.x, y + 18.0, layout.body.width, 32.0);
+        let empty_r = Rect::new(layout.body.x, y + 12.0, layout.body.width, 32.0);
+        let label = if vm.scan_pending {
+            "扫描完成后，插件会显示在这里。"
+        } else if vm.clap_plugins.is_empty() {
+            if !vm.include_default_clap_paths && vm.clap_search_paths.is_empty() {
+                "请先勾选「包含系统默认目录」，再点「重新扫描」。"
+            } else if vm.clap_scan_summary.is_none() {
+                "点「重新扫描」查找已安装的 VST3 和 CLAP 插件。"
+            } else {
+                "未列出插件。请检查安装目录和读取权限后再试。"
+            }
+        } else {
+            "窗口过小，请放大窗口查看插件。"
+        };
         ctx.text.draw_label(
-            "尚未扫描或隔离任何 CLAP 插件，点击右上角 Rescan CLAP Plugins 开始探测。",
+            label,
             &type_scale::BODY_12,
             empty_r,
             TextAlign::Center,
@@ -4141,24 +4340,7 @@ fn paint_extensions_tab(
             continue;
         };
         draw_settings_card(ctx, r_lay.row_rect, false);
-        let (badge_col, status_txt) = match &plugin.status {
-            ClapPluginStatusVm::Verified => (pal.run, "Verified".to_owned()),
-            ClapPluginStatusVm::Ready { generation, .. } => {
-                (pal.run, format!("Worker Ready (gen {})", generation))
-            }
-            ClapPluginStatusVm::Bypassed { generation, .. } => {
-                (pal.playhead, format!("Auto-Bypassed (gen {})", generation))
-            }
-            ClapPluginStatusVm::Crashed {
-                generation, detail, ..
-            } => (
-                pal.record,
-                format!("Crashed (gen {}): {}", generation, detail),
-            ),
-            ClapPluginStatusVm::Quarantined { reason } => {
-                (pal.record, format!("Quarantined: {reason}"))
-            }
-        };
+        let (badge_col, status_txt) = plugin.status_label(pal);
         ctx.cmds.push(Command::Circle {
             center: Point::new(r_lay.row_rect.x + 14.0, r_lay.row_rect.y + 18.0),
             radius: 3.5,
@@ -4168,7 +4350,12 @@ fn paint_extensions_tab(
             .action_rect
             .map_or(r_lay.row_rect.right() - 10.0, |a| a.x - 10.0);
         let info_w = (right_edge - r_lay.row_rect.x - 28.0).max(40.0);
-        let title = format!("{} · {}", plugin.name, plugin.vendor);
+        let kind = if plugin.is_vst3 { "VST3" } else { "CLAP" };
+        let mut title = format!("{kind} · {}", plugin.name);
+        if !plugin.vendor.is_empty() {
+            title.push_str(" · ");
+            title.push_str(&plugin.vendor);
+        }
         ctx.text.draw_label(
             &title,
             &type_scale::LABEL_12.with_weight(600),
@@ -4200,24 +4387,26 @@ fn paint_extensions_tab(
                 ClapRowAction::ReloadWorker(_) => draw_pill_button(
                     ctx,
                     ar,
-                    Some("Reload"),
+                    Some("重新加载"),
                     None,
                     PillVariant::Tinted(pal.record),
                     WidgetState::from_input(
                         ID_SETTINGS_CLAP_RELOAD_BASE.child(r_lay.index as u64),
                         input,
-                    ),
+                    )
+                    .disabled(vm.scan_pending),
                 ),
                 ClapRowAction::Unquarantine(_) => draw_pill_button(
                     ctx,
                     ar,
-                    Some("Unquarantine"),
+                    Some("解除隔离"),
                     None,
                     PillVariant::Neutral,
                     WidgetState::from_input(
                         ID_SETTINGS_CLAP_UNQUARANTINE_BASE.child(r_lay.index as u64),
                         input,
-                    ),
+                    )
+                    .disabled(vm.scan_pending),
                 ),
                 ClapRowAction::None => {}
             }
@@ -4235,7 +4424,7 @@ fn pur_draw_default_paths_row(
         ctx,
         rect,
         checked,
-        Some("Include default OS CLAP paths"),
+        Some("包含系统默认目录"),
         WidgetState::from_input(ID_SETTINGS_CLAP_DEFAULT_PATHS, input),
     );
 }
@@ -4697,6 +4886,8 @@ mod tests {
             clap_plugins: vec![
                 ClapPluginEntryVm {
                     stable_id: "org.surge.synth".to_owned(),
+                    is_vst3: false,
+                    reconnect_from_saved: false,
                     name: "Surge XT".to_owned(),
                     vendor: "Surge Synth Team".to_owned(),
                     version: "1.3".to_owned(),
@@ -4710,6 +4901,8 @@ mod tests {
                 },
                 ClapPluginEntryVm {
                     stable_id: "org.bad.plugin".to_owned(),
+                    is_vst3: false,
+                    reconnect_from_saved: false,
                     name: "FaultyVerb".to_owned(),
                     vendor: "Unknown".to_owned(),
                     version: "0.9".to_owned(),
@@ -4721,6 +4914,204 @@ mod tests {
                 },
             ],
             ..SettingsDialogVm::default()
+        }
+    }
+
+    #[test]
+    fn n3s_high_dpi_plugin_pages_reach_the_last_quarantine_without_reindexing() {
+        use crate::shell::V2Workbench;
+        use crate::snapshot::{test_fixture_vm, V2Action};
+        use purloom_ui_core::{InputEvent, PointerButton};
+
+        let mut wb = V2Workbench::bundled_for_tests(test_fixture_vm());
+        let mut vm = sample_vm();
+        vm.selected_insert = Some(conflicting_insert());
+        vm.clap_search_paths.push("VST3".into());
+        let quarantined = vm.clap_plugins[1].clone();
+        vm.clap_plugins = (0..7)
+            .map(|i| ClapPluginEntryVm {
+                path: format!("fixture/plugin-{i}.vst3"),
+                is_vst3: true,
+                ..quarantined.clone()
+            })
+            .collect();
+        wb.vm.settings = vm;
+        wb.open_preferences_tab(SettingsTab::Extensions);
+        let click = |wb: &mut V2Workbench, id: WidgetId, t: f64| {
+            let pos = wb.hit_stack().get(id).unwrap().rect.center();
+            assert_eq!(wb.hit_stack().hit(pos, Sense::CLICK).unwrap().id, id);
+            let button = PointerButton::Primary;
+            wb.frame(
+                760,
+                480,
+                2.0,
+                0.016,
+                &[
+                    InputEvent::PointerDown {
+                        pos,
+                        button,
+                        mods: Modifiers::default(),
+                        time: t,
+                    },
+                    InputEvent::PointerUp {
+                        pos,
+                        button,
+                        time: t + 0.02,
+                    },
+                ],
+            )
+            .actions
+        };
+        for page in 0..7 {
+            let _ = wb.frame(760, 480, 2.0, 0.016, &[]);
+            let layout = layout_settings_modal(
+                Rect::new(0., 0., 760., 480.),
+                &wb.settings_state,
+                &wb.vm.settings,
+            );
+            let pages = layout.plugin_pages.as_ref().unwrap();
+            assert_eq!((pages.page, pages.total), (page, 7));
+            assert!(
+                pages.previous.right() < pages.next.x && pages.next.right() < layout.done_btn.x
+            );
+            assert_eq!(layout.clap_rows.len(), 1);
+            assert_eq!(layout.clap_rows[0].index, page);
+            assert!(layout.clap_rows[0].row_rect.bottom() <= layout.body.bottom());
+            assert_eq!(
+                wb.hit_stack().get(ID_SETTINGS_PLUGIN_PREVIOUS).is_some(),
+                page > 0
+            );
+            assert_eq!(
+                wb.hit_stack().get(ID_SETTINGS_PLUGIN_NEXT).is_some(),
+                page < 6
+            );
+            if page < 6 {
+                assert!(click(&mut wb, ID_SETTINGS_PLUGIN_NEXT, 1.0 + page as f64).is_empty());
+            }
+        }
+        assert_eq!(
+            click(&mut wb, ID_SETTINGS_CLAP_UNQUARANTINE_BASE.child(6), 8.0),
+            [V2Action::UnquarantineClapPlugin(
+                "fixture/plugin-6.vst3".into()
+            )]
+        );
+        assert!(click(&mut wb, ID_SETTINGS_PLUGIN_PREVIOUS, 9.0).is_empty());
+        assert_eq!(wb.settings_state.plugin_page, 5);
+        wb.vm.settings.clap_plugins.truncate(1);
+        let _ = wb.frame(760, 480, 2.0, 0.016, &[]);
+        assert!(wb.hit_stack().get(ID_SETTINGS_PLUGIN_PREVIOUS).is_none());
+        assert!(wb
+            .hit_stack()
+            .get(ID_SETTINGS_CLAP_UNQUARANTINE_BASE.child(0))
+            .is_some());
+    }
+
+    #[test]
+    fn n3r_extensions_scan_is_single_flight_in_the_narrow_window() {
+        use crate::shell::V2Workbench;
+        use crate::snapshot::{test_fixture_vm, V2Action};
+        use purloom_ui_core::{InputEvent, PointerButton};
+
+        let mut wb = V2Workbench::bundled_for_tests(test_fixture_vm());
+        wb.vm.settings = sample_vm();
+        wb.open_preferences_tab(SettingsTab::Extensions);
+        let _ = wb.frame(760, 480, 1., 0.016, &[]);
+        let layout = layout_settings_modal(
+            Rect::new(0., 0., 760., 480.),
+            &wb.settings_state,
+            &wb.vm.settings,
+        );
+        let paths = layout.clap_default_paths_toggle.unwrap();
+        let scan = layout.clap_rescan_btn.unwrap();
+        assert!(scan.intersect(paths).is_empty());
+        assert!(layout.body.right() - paths.right() > 260.0);
+        let pos = scan.center();
+        let button = PointerButton::Primary;
+        let click = |t| {
+            [
+                InputEvent::PointerDown {
+                    pos,
+                    button,
+                    mods: Modifiers::default(),
+                    time: t,
+                },
+                InputEvent::PointerUp {
+                    pos,
+                    button,
+                    time: t + 0.01,
+                },
+            ]
+        };
+        let clicks = [click(0.1), click(0.17)].concat();
+        assert_eq!(
+            wb.frame(760, 480, 1., 0.016, &clicks).actions,
+            [V2Action::RescanClapPlugins]
+        );
+        wb.vm.settings.scan_pending = true;
+        let out = wb.frame(760, 480, 1., 0.016, &click(0.7));
+        assert!(out.actions.is_empty());
+        assert!(wb.settings_state.open);
+        assert!(wb.hit_stack().get(ID_SETTINGS_PANEL).is_some());
+        for id in [
+            ID_SETTINGS_CLAP_RESCAN,
+            ID_SETTINGS_CLAP_RELOAD_BASE.child(0),
+            ID_SETTINGS_CLAP_UNQUARANTINE_BASE.child(1),
+        ] {
+            assert!(wb.hit_stack().get(id).is_none());
+            assert!(handle_settings_modal_click(
+                id,
+                &mut wb.settings_state,
+                &layout,
+                &wb.vm.settings
+            )
+            .is_none());
+        }
+        assert!(wb.hit_stack().get(ID_SETTINGS_DONE).is_some());
+        wb.vm.settings.scan_pending = false;
+        let _ = wb.frame(760, 480, 1., 0.016, &[]);
+        assert!(wb.hit_stack().get(ID_SETTINGS_CLAP_RESCAN).is_some());
+        assert!(wb
+            .hit_stack()
+            .get(ID_SETTINGS_CLAP_UNQUARANTINE_BASE.child(1))
+            .is_some());
+    }
+
+    #[test]
+    fn n3r_vst3_faults_have_guidance_not_a_clap_reload_button() {
+        let mut vm = sample_vm();
+        let mut state = SettingsModalState::default();
+        state.open_tab(SettingsTab::Extensions);
+        let win = Rect::new(0., 0., 760., 480.);
+        let clap = layout_settings_modal(win, &state, &vm);
+        let id = ID_SETTINGS_CLAP_RELOAD_BASE.child(0);
+        vm.clap_plugins[0].is_vst3 = true;
+        vm.clap_plugins[1].is_vst3 = true;
+        assert!(handle_settings_modal_click(id, &mut state, &clap, &vm).is_none());
+        let layout = layout_settings_modal(win, &state, &vm);
+        assert!(layout.clap_rows[0].action_rect.is_none());
+        assert_eq!(
+            layout.clap_rows[1].action_kind,
+            ClapRowAction::Unquarantine(vm.clap_plugins[1].path.clone())
+        );
+        let row = &mut vm.clap_plugins[0];
+        assert!(row
+            .status_label(ThemeId::Day.palette())
+            .1
+            .contains("无法直接重载"));
+        row.reconnect_from_saved = true;
+        for status in [
+            row.status.clone(),
+            ClapPluginStatusVm::Bypassed {
+                slot_id: 7,
+                generation: 2,
+            },
+        ] {
+            row.status = status;
+            assert_eq!(row.action(), ClapRowAction::None);
+            assert!(row
+                .status_label(ThemeId::Day.palette())
+                .1
+                .contains("重新连接"));
         }
     }
 
@@ -5345,7 +5736,9 @@ mod tests {
                 let regions: Vec<&HitRegion> = hits
                     .regions()
                     .iter()
-                    .filter(|r| r.id != ID_SETTINGS_BG && !r.rect.is_empty())
+                    .filter(|r| {
+                        !matches!(r.id, ID_SETTINGS_BG | ID_SETTINGS_PANEL) && !r.rect.is_empty()
+                    })
                     .collect();
                 for i in 0..regions.len() {
                     for b in &regions[(i + 1)..] {
@@ -5477,7 +5870,9 @@ mod tests {
             let regions: Vec<&HitRegion> = hits
                 .regions()
                 .iter()
-                .filter(|r| r.id != ID_SETTINGS_BG && !r.rect.is_empty())
+                .filter(|r| {
+                    !matches!(r.id, ID_SETTINGS_BG | ID_SETTINGS_PANEL) && !r.rect.is_empty()
+                })
                 .collect();
             for region in &regions {
                 assert!(

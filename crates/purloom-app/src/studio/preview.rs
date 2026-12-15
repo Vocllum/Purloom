@@ -157,6 +157,24 @@ pub type PreviewLoad = Box<dyn FnMut(&PreviewRead) -> Result<Arc<Pcm>, String> +
 #[doc(hidden)]
 pub type PreviewPoll = Arc<dyn Fn(u64) + Send + Sync>;
 
+enum ReadJob {
+    Audio(PreviewRead),
+    Preset {
+        request: u64,
+        name: String,
+        rate: u32,
+    },
+}
+
+impl ReadJob {
+    fn request(&self) -> u64 {
+        match self {
+            Self::Audio(read) => read.request,
+            Self::Preset { request, .. } => *request,
+        }
+    }
+}
+
 enum Input {
     Whole(Arc<Pcm>),
     Stream(PreviewStream),
@@ -289,6 +307,33 @@ impl DiskReader {
         }
     }
 
+    fn load_preset(
+        &self,
+        name: &str,
+        rate: u32,
+        cancelled: impl Fn() -> bool,
+        publish: impl Fn(Input) -> bool,
+    ) -> Result<(), String> {
+        if cancelled() {
+            return Ok(());
+        }
+        let needed = super::preset_preview::frame_count(rate)?.saturating_mul(8);
+        let reservation = self
+            .ledger
+            .admit(needed, self.budget, self.wait, &cancelled)
+            .map_err(|_| "试听缓冲空间不足，请稍后再试。".to_owned())?;
+        if let Some(pcm) = super::preset_preview::render(name, rate, needed, &cancelled)? {
+            if pcm.samples.len() as u64 * 4 > needed {
+                return Err("预设试听超出缓冲区。".to_owned());
+            }
+            if !cancelled() {
+                self.ledger.record(&pcm, reservation);
+                publish(Input::Whole(pcm));
+            }
+        }
+        Ok(())
+    }
+
     fn load(
         &mut self,
         read: &PreviewRead,
@@ -419,7 +464,7 @@ fn stream<C: Fn() -> bool>(
 }
 
 struct Reader {
-    jobs: Option<Sender<PreviewRead>>,
+    jobs: Option<Sender<ReadJob>>,
     done: Receiver<Done>,
     thread: Option<JoinHandle<()>>,
     wanted: Arc<AtomicU64>,
@@ -434,7 +479,7 @@ impl Reader {
         poll: Option<PreviewPoll>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
-        let (jobs, queue) = mpsc::channel::<PreviewRead>();
+        let (jobs, queue) = mpsc::channel::<ReadJob>();
         let (sender, done) = mpsc::channel::<Done>();
         let wanted = Arc::new(AtomicU64::new(0));
         let requested = Arc::clone(&wanted);
@@ -444,7 +489,7 @@ impl Reader {
             .spawn(move || {
                 let mut disk = DiskReader::new(budget, ledger);
                 for read in queue {
-                    let request = read.request;
+                    let request = read.request();
                     let cancelled = || {
                         if let Some(poll) = poll.as_ref() {
                             poll(request);
@@ -459,18 +504,21 @@ impl Reader {
                         sent
                     };
                     let ready = |input| !cancelled() && publish(Update::Ready(input));
-                    let result = catch_unwind(AssertUnwindSafe(|| match load.as_mut() {
-                        Some(load) => {
-                            ready(Input::Whole(load(&read)?));
-                            Ok(())
-                        }
-                        None => disk.load(&read, cancelled, ready),
-                    }))
-                    .unwrap_or_else(|_| {
-                        Err(format!(
+                    let result = catch_unwind(AssertUnwindSafe(||match &read {
+                        ReadJob::Audio(read)=> match load.as_mut() {
+                            Some(load) => {
+                                ready(Input::Whole(load(read)?));
+                                Ok(())
+                            }
+                            None => disk.load(read, cancelled, ready),
+                        },
+                        ReadJob::Preset{name,rate,..}=>disk.load_preset(name,*rate,cancelled,ready),
+                    })).unwrap_or_else(|_| match &read {
+                        ReadJob::Audio(read)=>Err(format!(
                             "Cannot preview {}: something went wrong while reading the audio file. Try again.",
                             asset_name(&read.asset.rel_path)
-                        ))
+                        )),
+                        ReadJob::Preset{..}=>Err("无法合成预设试听。".to_owned()),
                     });
                     if !publish(Update::Finished(result)) {
                         return;
@@ -490,8 +538,8 @@ impl Reader {
         self.wanted.store(0, Ordering::Release);
     }
 
-    fn submit(&self, read: PreviewRead) -> bool {
-        self.wanted.store(read.request, Ordering::Release);
+    fn submit(&self, read: ReadJob) -> bool {
+        self.wanted.store(read.request(), Ordering::Release);
         self.jobs
             .as_ref()
             .is_some_and(|jobs| jobs.send(read).is_ok())
@@ -520,11 +568,33 @@ struct StartNotice {
     shown_at: Option<f64>,
 }
 
+enum Source {
+    Asset(Asset),
+    File(PathBuf),
+    Preset(String),
+}
+
+impl Source {
+    fn valid(&self, project: &purloom_core::Project) -> bool {
+        match self {
+            Self::Asset(asset) => project.assets().get(&asset.id) == Some(asset),
+            Self::File(path) => path.is_file(),
+            Self::Preset(_) => true,
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Asset(asset) => asset_name(&asset.rel_path),
+            Self::File(path) => asset_name(&path.to_string_lossy()),
+            Self::Preset(name) => name.clone(),
+        }
+    }
+}
+
 struct Current {
     request: u64,
-    asset: AssetId,
-    record: Asset,
-    external_path: Option<PathBuf>,
+    source: Source,
     generation: Generation,
     output: PreviewOutput,
     phase: Phase,
@@ -541,7 +611,8 @@ pub(super) struct Preview {
     last: u64,
     current: Option<Current>,
     reading: Option<u64>,
-    queued: Option<PreviewRead>,
+    queued: Option<ReadJob>,
+    rendering_preset: bool,
     volume: PreviewVolume,
     started: Option<StartNotice>,
 }
@@ -563,6 +634,7 @@ impl Preview {
             last: 0,
             current: None,
             reading: None,
+            rendering_preset: false,
             queued: None,
             volume: PreviewVolume::default(),
             started: None,
@@ -575,7 +647,8 @@ impl Preview {
     }
 
     fn defers(&self) -> bool {
-        self.reading.is_some() && self.reader.as_ref().is_some_and(|reader| reader.custom)
+        self.reading.is_some()
+            && (self.rendering_preset || self.reader.as_ref().is_some_and(|reader| reader.custom))
     }
 
     fn abandon_reader(&mut self) {
@@ -586,7 +659,7 @@ impl Preview {
         self.reading = None;
     }
 
-    fn submit(&mut self, read: PreviewRead) -> Result<(), String> {
+    fn submit(&mut self, read: ReadJob) -> Result<(), String> {
         if self.reading.is_some() && !self.defers() {
             self.abandon_reader();
         }
@@ -601,7 +674,8 @@ impl Preview {
             .map_err(|_| READER_STOPPED.to_owned())?;
             self.reader = Some(reader);
         }
-        let request = read.request;
+        self.rendering_preset = matches!(read, ReadJob::Preset { .. });
+        let request = read.request();
         let sent = self
             .reader
             .as_ref()
@@ -702,19 +776,21 @@ impl Studio {
 
     pub fn preview(&self) -> Option<(AssetId, PreviewState)> {
         let current = self.preview.current.as_ref()?;
-        if current.external_path.is_some() {
+        let Source::Asset(asset) = &current.source else {
             return None;
-        }
+        };
         let state = match current.phase {
             Phase::Loading => PreviewState::Loading,
             Phase::Playing { .. } => PreviewState::Playing,
         };
-        Some((current.asset, state))
+        Some((asset.id, state))
     }
 
     pub fn preview_file_path(&self) -> Option<(&Path, PreviewState)> {
         let current = self.preview.current.as_ref()?;
-        let path = current.external_path.as_deref()?;
+        let Source::File(path) = &current.source else {
+            return None;
+        };
         let state = match current.phase {
             Phase::Loading => PreviewState::Loading,
             Phase::Playing { .. } => PreviewState::Playing,
@@ -801,22 +877,13 @@ impl Studio {
         self.preview.cancel_read();
         self.preview.current = Some(Current {
             request,
-            asset: AssetId(0),
-            record,
-            external_path: Some(path.to_path_buf()),
+            source: Source::File(path.to_path_buf()),
             generation: self.lifecycle.generation(),
             output,
             phase: Phase::Loading,
             loading_notice_at,
         });
-        let started = if self.preview.defers() {
-            self.preview.queued = Some(read);
-            Ok(())
-        } else {
-            self.preview.submit(read)
-        };
-        if let Err(text) = started {
-            self.preview.current = None;
+        if let Err(text) = self.queue_preview(ReadJob::Audio(read)) {
             self.warn(text);
         }
         Applied::default()
@@ -869,25 +936,69 @@ impl Studio {
         self.preview.cancel_read();
         self.preview.current = Some(Current {
             request,
-            asset,
-            record,
-            external_path: None,
+            source: Source::Asset(record),
             generation: self.lifecycle.generation(),
             output,
             phase: Phase::Loading,
             loading_notice_at,
         });
-        let started = if self.preview.defers() {
-            self.preview.queued = Some(read);
-            Ok(())
-        } else {
-            self.preview.submit(read)
-        };
-        if let Err(text) = started {
-            self.preview.current = None;
+        if let Err(text) = self.queue_preview(ReadJob::Audio(read)) {
             self.warn(text);
         }
         Applied::default()
+    }
+
+    fn queue_preview(&mut self, job: ReadJob) -> Result<(), String> {
+        if self.preview.defers() {
+            self.preview.queued = Some(job);
+        } else if let Err(text) = self.preview.submit(job) {
+            self.preview.current = None;
+            return Err(text);
+        }
+        Ok(())
+    }
+
+    /// Starts an isolated phrase through the same cancellable, bounded Cue reader as WAVs.
+    pub(crate) fn preview_synth_preset(&mut self, name: &str) -> Result<u64, String> {
+        if !self.is_open()
+            || super::catalog::factory_preset_params("purloom.basic-synth", name).is_none()
+        {
+            return Err("找不到可试听的合成器预设。".to_owned());
+        }
+        self.enter_cue_audition_isolation();
+        self.publish_preview_gain();
+        let output = self.audio.port().ok_or(NO_AUDIO)?.preview_output()?;
+        let needed = super::preset_preview::frame_count(output.rate)?.saturating_mul(8);
+        if needed > self.preview.budget {
+            return Err("预设试听需要更多缓冲空间。".to_owned());
+        }
+        let request = self.preview.fresh();
+        self.preview.started = None;
+        if let Some(port) = self.audio.port() {
+            port.preview_stop(request);
+        }
+        self.preview.cancel_read();
+        self.preview.current = Some(Current {
+            request,
+            source: Source::Preset(name.to_owned()),
+            generation: self.lifecycle.generation(),
+            output,
+            phase: Phase::Loading,
+            loading_notice_at: Some(Instant::now() + LOADING_NOTICE_DELAY),
+        });
+        self.queue_preview(ReadJob::Preset {
+            request,
+            name: name.to_owned(),
+            rate: output.rate,
+        })?;
+        Ok(request)
+    }
+
+    pub fn preview_preset_name(&self) -> Option<&str> {
+        match &self.preview.current.as_ref()?.source {
+            Source::Preset(name) => Some(name),
+            _ => None,
+        }
     }
 
     /// Ends the preview, also while its file is still loading; the project's own playback is not touched.
@@ -913,7 +1024,7 @@ impl Studio {
                 .take_if(|at| Instant::now() >= *at)
                 .is_some()
             {
-                let name = asset_name(&current.record.rel_path);
+                let name = current.source.label();
                 self.events.push(StudioEvent::Notice {
                     kind: NoticeKind::Info,
                     text: format!("Loading \"{name}\"…"),
@@ -931,10 +1042,7 @@ impl Studio {
     fn audit_preview(&mut self) -> Option<(u64, bool)> {
         let current = self.preview.current.as_ref()?;
         let (request, output, phase) = (current.request, current.output, current.phase);
-        let still_valid = match &current.external_path {
-            Some(path) => path.is_file(),
-            None => self.project.assets().get(&current.asset) == Some(&current.record),
-        };
+        let still_valid = current.source.valid(&self.project);
         if !self.is_open() || self.lifecycle.generation() != current.generation || !still_valid {
             self.stop_preview();
             return None;
@@ -1014,11 +1122,8 @@ impl Studio {
         else {
             return;
         };
-        let (asset, output, generation) = (current.asset, current.output, current.generation);
-        let unchanged = match &current.external_path {
-            Some(path) => path.is_file(),
-            None => self.project.assets().get(&asset) == Some(&current.record),
-        };
+        let (output, generation) = (current.output, current.generation);
+        let unchanged = current.source.valid(&self.project);
         if !(self.is_open() && generation == self.lifecycle.generation() && unchanged) {
             self.stop_preview();
             return;

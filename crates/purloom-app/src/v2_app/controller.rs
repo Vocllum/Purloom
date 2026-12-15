@@ -89,6 +89,7 @@ impl V2Controller {
             history_group_open: false,
             auto_record: AutoRecordSession::new(auto_mode),
             was_playing: false,
+            browser_preview_request: None,
             last_controller_gen: Some(initial_gen),
             preferred_sample_rate: None,
             preferred_buffer_size: None,
@@ -207,6 +208,10 @@ impl V2Controller {
         let mut polled = self.studio.poll(now_s);
         let cur_gen = self.studio.generation().0;
         let same_gen = self.last_controller_gen == Some(cur_gen);
+        if !same_gen || self.browser_preview_request != self.studio.preview_request() {
+            self.browser_preview_request = None;
+            self.workbench.clear_browser_audition();
+        }
         let ui_local = same_gen.then(|| UiLocalVmSnapshot::capture(&self.workbench.vm));
         if !same_gen {
             self.last_controller_gen = Some(cur_gen);
@@ -485,7 +490,7 @@ impl V2Controller {
             vm.audio_summary.latency_ms = lat;
             vm.latency_ms = lat;
         }
-        let hosted_reports = self.poll_hosted_clap_slots(&self.settings_runtime);
+        let hosted_reports = self.poll_hosted_insert_slots(&self.settings_runtime);
         self.settings_runtime
             .sync_to_vm(&mut self.workbench.vm, &hosted_reports);
         self.workbench.vm.settings.selected_insert = self.selected_insert_vm();

@@ -493,6 +493,10 @@ impl V2Workbench {
         self.clap_crash_banner = None;
     }
 
+    pub fn clear_browser_audition(&mut self) {
+        self.auditioning_browser_key = None;
+    }
+
     /// A menu from the previous project must never edit a reused device ID.
     pub fn clear_project_transients(&mut self) {
         self.project_scroll = sidebar::ProjectScroll::default();
@@ -3276,6 +3280,7 @@ fn compute_shell_regions_for(
 
 #[derive(Clone, Debug)]
 struct ShellDialogLayout {
+    scan_pending: bool,
     rect: Rect,
     close_btn: Rect,
     primary_btn: Rect,
@@ -3529,6 +3534,7 @@ fn layout_active_dialog(
             let primary_btn = Rect::new(rect.right() - 102.0, rect.bottom() - 40.0, 86.0, 26.0);
             let secondary_btn = Rect::new(primary_btn.x - 86.0, rect.bottom() - 40.0, 78.0, 26.0);
             ActiveDialogLayout::PluginScan(ShellDialogLayout {
+                scan_pending: vm.settings.scan_pending,
                 rect,
                 close_btn,
                 primary_btn,
@@ -3562,11 +3568,13 @@ fn register_active_dialog_hits(dl: &ActiveDialogLayout, hits: &mut HitStack) {
                     .layer(ZLayer::Modal)
                     .cursor(CursorIcon::Pointer),
             );
-            hits.add(
-                HitRegion::new(ID_DIALOG_PRIMARY, dl.primary_btn, Sense::CLICK)
-                    .layer(ZLayer::Modal)
-                    .cursor(CursorIcon::Pointer),
-            );
+            if !dl.scan_pending {
+                hits.add(
+                    HitRegion::new(ID_DIALOG_PRIMARY, dl.primary_btn, Sense::CLICK)
+                        .layer(ZLayer::Modal)
+                        .cursor(CursorIcon::Pointer),
+                );
+            }
             hits.add(
                 HitRegion::new(ID_DIALOG_SECONDARY, dl.secondary_btn, Sense::CLICK)
                     .layer(ZLayer::Modal)
@@ -3736,7 +3744,7 @@ fn paint_active_dialog(
                 ctx.cmds,
             );
             ctx.text.draw_label(
-                "CLAP 插件扫描",
+                "VST3 / CLAP 插件扫描",
                 &type_scale::TITLE_15,
                 Rect::new(
                     dl.rect.x + 16.0,
@@ -3777,7 +3785,11 @@ fn paint_active_dialog(
             draw_pill_button(
                 ctx,
                 dl.secondary_btn,
-                Some("关闭"),
+                Some(if dl.scan_pending {
+                    "取消扫描"
+                } else {
+                    "关闭"
+                }),
                 None,
                 PillVariant::Neutral,
                 WidgetState::from_input(ID_DIALOG_SECONDARY, input),
@@ -3785,10 +3797,14 @@ fn paint_active_dialog(
             draw_pill_button(
                 ctx,
                 dl.primary_btn,
-                Some("重新扫描"),
+                Some(if dl.scan_pending {
+                    "扫描中…"
+                } else {
+                    "重新扫描"
+                }),
                 None,
                 PillVariant::Primary,
-                WidgetState::from_input(ID_DIALOG_PRIMARY, input),
+                WidgetState::from_input(ID_DIALOG_PRIMARY, input).disabled(dl.scan_pending),
             );
         }
     }
@@ -3941,7 +3957,12 @@ impl V2Workbench {
             }
             SA::ToggleDefaultClapPaths => actions.push(V2Action::ToggleDefaultClapPaths),
             SA::RemoveClapSearchPath(idx) => actions.push(V2Action::RemoveClapSearchPath(idx)),
-            SA::RescanClapPlugins => actions.push(V2Action::RescanClapPlugins),
+            SA::RescanClapPlugins => {
+                if !self.vm.settings.scan_pending && !actions.contains(&V2Action::RescanClapPlugins)
+                {
+                    actions.push(V2Action::RescanClapPlugins);
+                }
+            }
             SA::SnapshotExternalInsert { track, slot_id } => {
                 actions.push(V2Action::SnapshotExternalInsert { track, slot_id })
             }
@@ -4046,13 +4067,10 @@ impl V2Workbench {
                                 return true;
                             }
                             if id == ID_DIALOG_PRIMARY {
-                                if let Some(ShellDialogSlot::PluginScan { status }) =
-                                    &mut self.active_dialog
-                                {
-                                    *status = "正在扫描 CLAP 插件目录...".to_owned();
-                                }
-                                actions.push(V2Action::RescanClapPlugins);
-                                return true;
+                                self.apply_settings_ui_action(
+                                    crate::dialogs_settings::SettingsUiAction::RescanClapPlugins,
+                                    actions,
+                                );
                             }
                             return true;
                         }
