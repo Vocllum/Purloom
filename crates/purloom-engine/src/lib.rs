@@ -21,6 +21,7 @@ mod plugin_node;
 mod processor;
 mod scheduler;
 mod voice;
+mod warp_key;
 mod warp_player;
 
 pub use arm::LIVE_NOTE_BIT;

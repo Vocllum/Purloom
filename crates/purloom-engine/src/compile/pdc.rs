@@ -177,7 +177,10 @@ pub(crate) fn solve_mixer_pdc(
         if let Some(e_idx) = main_edge_idx[i] {
             // DSP: a local clip on a receiving bus must meet already delayed incoming audio.
             // A source-only bus spends its alignment on outgoing edges, not at this input.
-            if !buses[i].clips.is_empty() || buses[i].launcher.has_audio() {
+            if !buses[i].clips.is_empty()
+                || buses[i].launcher.has_audio()
+                || buses[i].switches.has_muted()
+            {
                 let local = input_delay(i);
                 root_delays[i] = local;
                 pdc_bytes = pdc_bytes.saturating_add(PdcDelay::estimate_bytes(local));

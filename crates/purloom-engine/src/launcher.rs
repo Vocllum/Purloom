@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use purloom_core::{ClipId, LauncherSlot, Meter, MeterMap, RateMap, Tick, TrackId, PPQ};
+use purloom_dsp::Ramp;
 
 use crate::plan::{EventTable, PlanClip};
 
@@ -587,9 +588,17 @@ pub fn repeat_sub_step(
 }
 
 pub(crate) enum Content {
-    Audio(PlanClip),
+    Audio(Box<PlanClip>),
     Notes(EventTable),
     Silent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AudioOrigin {
+    pub(crate) digest: [u8; 32],
+    pub(crate) first: i64,
+    pub(crate) frames: i64,
+    pub(crate) stretch: Option<i64>,
 }
 
 pub(crate) struct CompiledSlot {
@@ -597,6 +606,8 @@ pub(crate) struct CompiledSlot {
     pub(crate) scene: u32,
     pub(crate) length: i64,
     pub(crate) content: Content,
+    pub(crate) muted: bool,
+    pub(crate) audio_origin: Option<AudioOrigin>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -639,6 +650,9 @@ pub(crate) struct Launcher {
     clock_offset: Option<i64>,
     prng: CyclePrng,
     cycle: u64,
+    clip_gain: Option<Ramp>,
+    pub(crate) outgoing: Option<Box<PlanClip>>,
+    audio_rendered: bool,
 }
 
 impl Launcher {
@@ -772,6 +786,7 @@ impl Launcher {
     }
 
     pub(crate) fn reset(&mut self, frame: i64) {
+        self.reset_audio_fade();
         self.pending = None;
         self.started = frame;
         self.follow_anchor = frame;
@@ -873,6 +888,7 @@ impl Launcher {
             self.follow_anchor = frame;
             return None;
         };
+        self.reset_audio_fade();
         self.active = self.index(next_source);
         self.source = next_source;
         self.started = frame;
@@ -887,6 +903,7 @@ impl Launcher {
         playing: bool,
     ) -> bool {
         if let Some(pending) = self.pending.filter(|pending| pending.at <= frame) {
+            self.reset_audio_fade();
             self.pending = None;
             self.active = self.index(pending.source);
             self.source = pending.source;
@@ -928,10 +945,9 @@ impl Launcher {
                 }
             }
         }
-        if let Some(clip) = self
-            .current()
-            .filter(|clip| !matches!(clip.content, Content::Silent))
-        {
+        if let Some(clip) = self.current().filter(|clip| {
+            !matches!(clip.content, Content::Silent) || self.fading_muted_audio(clip)
+        }) {
             span = span.min(clip.length - self.position(frame, clip));
         }
         span.max(1) as usize
@@ -947,9 +963,9 @@ impl Launcher {
     }
 
     pub(crate) fn has_audio(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|slot| matches!(slot.content, Content::Audio(_)))
+        self.slots.iter().any(|slot| {
+            matches!(slot.content, Content::Audio(_)) || (slot.muted && slot.audio_origin.is_some())
+        })
     }
 
     pub(crate) fn current(&self) -> Option<&CompiledSlot> {
@@ -960,7 +976,85 @@ impl Launcher {
         frame.saturating_sub(self.started).rem_euclid(clip.length)
     }
 
-    pub(crate) fn adopt(&mut self, old: &Self) {
+    fn reset_audio_fade(&mut self) {
+        self.clip_gain = None;
+        self.audio_rendered = false;
+        // RT: the processor returns completed clips to the control thread.
+    }
+
+    pub(crate) fn fading_out(&self) -> bool {
+        self.clip_gain
+            .is_some_and(|gain| gain.value() > 0.0 && gain.target() == 0.0)
+    }
+
+    fn fading_muted_audio(&self, slot: &CompiledSlot) -> bool {
+        slot.muted && self.fading_out()
+    }
+
+    pub(crate) fn audio_at(&mut self, frame: i64) -> Option<(&PlanClip, i64, Option<&mut Ramp>)> {
+        let slot = self.slots.get(self.active?)?;
+        self.audio_rendered = slot.audio_origin.is_some();
+        let clip = match &slot.content {
+            Content::Audio(clip) => clip,
+            Content::Silent if self.fading_muted_audio(slot) => self.outgoing.as_ref()?,
+            _ => return None,
+        };
+        let position = frame.saturating_sub(self.started).rem_euclid(slot.length);
+        let gain = self
+            .clip_gain
+            .as_mut()
+            .filter(|gain| gain.value() != gain.target());
+        Some((clip, position, gain))
+    }
+
+    fn adopt_audio_fade(&mut self, old: &mut Self, fade_frames: u32) {
+        self.reset_audio_fade();
+        if fade_frames == 0 || !old.audio_rendered || self.source != old.source {
+            return;
+        }
+        let (Some(next), Some(previous)) = (self.active, old.active) else {
+            return;
+        };
+        let (next, previous) = (&self.slots[next], &mut old.slots[previous]);
+        if next.audio_origin.is_none()
+            || next.audio_origin != previous.audio_origin
+            || next.length != previous.length
+        {
+            return;
+        }
+        let muted = next.muted;
+        let was_muted = previous.muted;
+        let mut gain = old
+            .clip_gain
+            .unwrap_or_else(|| Ramp::new(if was_muted { 0.0 } else { 1.0 }));
+        self.audio_rendered = true;
+        if muted {
+            if gain.value() == 0.0 || self.outgoing.is_some() {
+                return;
+            }
+            self.outgoing = if was_muted {
+                old.outgoing.take()
+            } else if let Content::Audio(_) = previous.content {
+                match std::mem::replace(&mut previous.content, Content::Silent) {
+                    Content::Audio(clip) => Some(clip),
+                    _ => unreachable!(),
+                }
+            } else {
+                None
+            };
+            if self.outgoing.is_none() {
+                return;
+            }
+        } else if !matches!(next.content, Content::Audio(_)) {
+            return;
+        }
+        if muted != was_muted {
+            gain.set_target(if muted { 0.0 } else { 1.0 }, fade_frames);
+        }
+        self.clip_gain = Some(gain);
+    }
+
+    pub(crate) fn adopt(&mut self, old: &mut Self, fade_frames: u32) {
         if self.report.is_none() {
             return;
         }
@@ -977,6 +1071,7 @@ impl Launcher {
         self.pending = old.pending.filter(|pending| {
             !matches!(pending.source, Source::Clip { .. }) || self.index(pending.source).is_some()
         });
+        self.adopt_audio_fade(old, fade_frames);
         self.publish();
     }
 
@@ -1006,6 +1101,8 @@ mod tests {
             scene,
             length,
             content: Content::Silent,
+            muted: false,
+            audio_origin: None,
         }
     }
 

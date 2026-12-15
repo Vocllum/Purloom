@@ -18,6 +18,7 @@ mod events;
 mod flatten;
 mod graph;
 mod lanes;
+mod origins;
 mod overlap;
 mod pass;
 pub(crate) mod pdc;
@@ -28,6 +29,7 @@ mod stretch;
 mod time;
 mod upgrade;
 
+use crate::bus::clip_switch::ClipOrigins;
 pub use connection::check_connection;
 pub use diagnostics::{Diagnostic, DiagnosticKind, Severity, Subject};
 pub use events::{compile_events, compile_events_within};

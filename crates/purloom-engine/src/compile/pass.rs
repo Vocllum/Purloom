@@ -19,7 +19,7 @@ use super::{
 use crate::bus::BusState;
 use crate::cue::CuePlan;
 use crate::graph::{GraphDiag, LaneTable, LiveHandle};
-use crate::launcher::{CompiledSlot, Content, LaunchGrid, Launcher};
+use crate::launcher::{AudioOrigin, CompiledSlot, Content, LaunchGrid, Launcher};
 use crate::mix::{audible, bus_target};
 use crate::pdc_delay::PdcDelay;
 use crate::plan::{
@@ -782,6 +782,7 @@ impl<'a> Pass<'a> {
         if hosted_notes {
             bus.hosted_notes = Some(crate::hosted_notes::HostedNotes::new(&events));
         }
+        bus.switches = super::origins::prepare(self.project, track.id, placed.identities);
         bus.events = events;
         if bus_lanes.iter().any(Option::is_some) {
             bus = bus.with_lanes(BusLanes {
@@ -810,8 +811,27 @@ impl<'a> Pass<'a> {
             .project
             .launcher_on_track(track)
             .map(|(slot, clip)| {
+                let muted =
+                    matches!(clip, LauncherClip::Audio(clip) if clip_muted(self.project, clip.id));
+                let audio_origin = match clip {
+                    LauncherClip::Audio(clip) => {
+                        self.project
+                            .assets()
+                            .get(&clip.asset)
+                            .map(|asset| AudioOrigin {
+                                digest: *purloom_audio_io::ContentDigest::from_bytes(
+                                    asset.content_hash.as_bytes(),
+                                )
+                                .as_bytes(),
+                                first: clip.source_offset,
+                                frames: clip.source_frames,
+                                stretch: clip.stretch_length.map(|len| len.0),
+                            })
+                    }
+                    LauncherClip::Notes(_) => None,
+                };
                 let (length, content) = match clip {
-                    LauncherClip::Audio(clip) if clip_muted(self.project, clip.id) => (
+                    LauncherClip::Audio(clip) if muted => (
                         self.sources.muted_slot_frames(&self.view, clip),
                         Content::Silent,
                     ),
@@ -821,7 +841,7 @@ impl<'a> Pass<'a> {
                             .plan_clip(&self.view, clip, diagnostics, edge_fades)
                             .map(|(plan_clip, _)| plan_clip);
                         audio.map_or((1, Content::Silent), |audio| {
-                            (audio.frames as i64, Content::Audio(audio))
+                            (audio.frames as i64, Content::Audio(Box::new(audio)))
                         })
                     }
                     LauncherClip::Notes(clip) => {
@@ -845,6 +865,8 @@ impl<'a> Pass<'a> {
                     scene: slot.scene,
                     length,
                     content,
+                    muted,
+                    audio_origin,
                 }
             })
             .collect();

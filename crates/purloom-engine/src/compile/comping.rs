@@ -7,12 +7,13 @@ use super::overlap;
 use super::seam;
 use super::sources::Sources;
 use super::time::Placement;
-use super::{ClipFades, Diagnostic, DiagnosticKind, Subject};
+use super::{ClipFades, ClipOrigins, Diagnostic, DiagnosticKind, Subject};
 use crate::plan::{BusWarpClip, PlanClip, MAX_PLAN_FRAMES};
 use crate::warp_player::{ClipWarpSource, WarpedAudioPlayer};
 
 pub(super) struct Placed {
     pub(super) clips: Vec<PlanClip>,
+    pub(super) identities: ClipOrigins,
     pub(super) warps: Vec<BusWarpClip>,
     pub(super) end: i64,
 }
@@ -29,9 +30,15 @@ struct CompSlice {
     fade_out: Option<(u32, f32)>,
 }
 
-struct PlacedCandidate {
+enum CandidateOrigin<'a> {
+    Run(&'a seam::SeamRun),
+    Take { id: ClipId, release_end: i64 },
+}
+
+struct PlacedCandidate<'a> {
     subject: Subject,
     clip: PlanClip,
+    origin: CandidateOrigin<'a>,
     warp: Option<WarpedAudioPlayer<ClipWarpSource>>,
 }
 
@@ -157,12 +164,15 @@ pub(super) fn place_track(
     let mut layers = overlap::Layers::new();
     let mut placed = Placed {
         clips: Vec::new(),
+        identities: ClipOrigins::default(),
         warps: Vec::new(),
         end: 0,
     };
 
+    let runs = seam::merged_runs(project, track.id, &take_owned_clips);
     if take_owned_clips.is_empty() {
-        for clip in &seam::merged_runs(project, track.id, &take_owned_clips) {
+        for run in runs {
+            let clip = &run.clip;
             let subject = Subject::Clip(clip.id);
             if clip.stretch_length.is_some() && !layers.has_room(view.frame_at(clip.start)) {
                 diagnostics.push(Diagnostic::new(
@@ -185,20 +195,18 @@ pub(super) fn place_track(
             }
             placed.end = placed.end.max(end);
             let clip_index = placed.clips.len() as u32;
+            run.write_origins(project, view.rate(), &audio, &mut placed.identities);
             placed.clips.push(audio);
             if let Some(player) = warp_player {
-                placed.warps.push(BusWarpClip {
-                    clip_index,
-                    player,
-                    last_timeline: None,
-                });
+                placed.warps.push(BusWarpClip::new(clip_index, player));
             }
         }
         return placed;
     }
 
-    let mut candidates: Vec<PlacedCandidate> = Vec::new();
-    for clip in &seam::merged_runs(project, track.id, &take_owned_clips) {
+    let mut candidates = Vec::new();
+    for run in &runs {
+        let clip = &run.clip;
         let subject = Subject::Clip(clip.id);
         let Some((audio, warp_player)) = sources.plan_clip(view, clip, diagnostics, edge_fades)
         else {
@@ -206,6 +214,7 @@ pub(super) fn place_track(
         };
         candidates.push(PlacedCandidate {
             subject,
+            origin: CandidateOrigin::Run(run),
             clip: audio,
             warp: warp_player,
         });
@@ -325,6 +334,10 @@ pub(super) fn place_track(
         };
         candidates.push(PlacedCandidate {
             subject: Subject::Clip(comp.clip_id),
+            origin: CandidateOrigin::Take {
+                id: comp.clip_id,
+                release_end: comp.orig_end,
+            },
             clip: comp_clip,
             warp: None,
         });
@@ -342,14 +355,257 @@ pub(super) fn place_track(
         }
         placed.end = placed.end.max(end);
         let clip_index = placed.clips.len() as u32;
+        match candidate.origin {
+            CandidateOrigin::Run(run) => run.write_origins(
+                project,
+                view.rate(),
+                &candidate.clip,
+                &mut placed.identities,
+            ),
+            CandidateOrigin::Take { id, release_end } => {
+                placed
+                    .identities
+                    .push_comp((candidate.clip.start, id.0), release_end);
+            }
+        }
         placed.clips.push(candidate.clip);
         if let Some(player) = candidate.warp {
-            placed.warps.push(BusWarpClip {
-                clip_index,
-                player,
-                last_timeline: None,
-            });
+            placed.warps.push(BusWarpClip::new(clip_index, player));
         }
     }
     placed
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use std::path::PathBuf;
+
+    use purloom_audio_io::{resampled_frames, AssetStore, Pcm};
+    use purloom_core::{
+        AssetId, ClipMixProps, ClipWarpSpec, Command, LaneId, TrackId, WarpStretchMode,
+    };
+
+    use super::*;
+
+    fn asset(
+        project: &mut Project,
+        store: &mut AssetStore,
+        serial: u64,
+        native_frames: i64,
+        resident_frames: i64,
+        native_rate: u32,
+        rate: u32,
+    ) -> AssetId {
+        let hash = format!("{serial:064x}");
+        let id = project
+            .add_asset(
+                format!("source-{serial}.wav"),
+                hash.clone(),
+                1,
+                native_rate,
+                native_frames,
+            )
+            .unwrap();
+        let frames = resampled_frames(resident_frames as u64, native_rate, rate) as usize;
+        let pcm = Pcm::new(1, vec![0.25; frames].into_boxed_slice()).unwrap();
+        store.insert_synthetic(&hash, rate, pcm);
+        id
+    }
+
+    fn place(
+        project: &Project,
+        store: &AssetStore,
+        track: TrackId,
+        rate: u32,
+    ) -> (Placed, Vec<Diagnostic>) {
+        let view = project.tempo_map().at_rate(rate).unwrap();
+        let mut diagnostics = Vec::new();
+        let placed = place_track(
+            project,
+            project.track(track).unwrap(),
+            &view,
+            &mut Sources::new(project, store, rate),
+            &mut diagnostics,
+            ClipFades::OverrideMs(0.0),
+        );
+        assert_eq!(placed.identities.len(), placed.clips.len());
+        (placed, diagnostics)
+    }
+
+    fn assert_origins(table: &ClipOrigins, expected: &[&[(i64, ClipId)]]) {
+        assert_eq!(table.len(), expected.len());
+        for (index, row) in expected.iter().enumerate() {
+            assert!(table
+                .row(index as u32)
+                .iter()
+                .copied()
+                .eq(row.iter().map(|(at, id)| (*at, id.0))));
+        }
+        assert!(table.row(expected.len() as u32).is_empty());
+        assert!(table.row(u32::MAX).is_empty());
+    }
+
+    #[test]
+    fn independent_clips_have_contiguous_single_member_rows() {
+        const COUNT: u32 = 2_048;
+        let mut project = Project::new();
+        let mut store = AssetStore::new(PathBuf::new(), 1 << 20);
+        let rate = 48_000;
+        let track = project.add_track("Audio").unwrap();
+        let sound = asset(&mut project, &mut store, 1, 100, 100, rate, rate);
+        let ids: Vec<_> = (0..COUNT)
+            .map(|i| {
+                project
+                    .add_clip(track, sound, Tick(i64::from(i) * 8), 0, 100)
+                    .unwrap()
+            })
+            .collect();
+        let (placed, diagnostics) = place(&project, &store, track, rate);
+        assert!(diagnostics.is_empty());
+        assert_eq!(placed.identities.len(), COUNT as usize);
+        let first = placed.identities.row(0).as_ptr();
+        for (index, id) in ids.into_iter().enumerate() {
+            let stored = placed.identities.row(index as u32);
+            assert_eq!(stored, &[(index as i64 * 200, id.0)]);
+            assert_eq!(stored.as_ptr(), first.wrapping_add(index));
+        }
+    }
+
+    #[test]
+    fn source_id_changes_at_the_merged_pcm_boundary_not_the_quantized_song_tick() {
+        let mut project = Project::new();
+        let mut store = AssetStore::new(PathBuf::new(), 1 << 20);
+        let rate = 44_100;
+        let track = project.add_track("Audio").unwrap();
+        let sound = asset(&mut project, &mut store, 1, 8_000, 8_000, 48_000, rate);
+        let first = project.add_clip(track, sound, Tick(0), 4_000, 50).unwrap();
+        let seam = project.clip_end(first).unwrap();
+        let second = project.add_clip(track, sound, seam, 4_050, 50).unwrap();
+        let (placed, diagnostics) = place(&project, &store, track, rate);
+        assert!(diagnostics.is_empty());
+        assert_eq!(
+            project.tempo_map().at_rate(rate).unwrap().frame_at(seam),
+            45
+        );
+        assert_eq!(placed.clips[0].frames, 92);
+        assert_eq!(placed.identities.release_end(0), i64::MAX);
+        assert_eq!(placed.identities.release_end(1), i64::MAX);
+        assert_origins(&placed.identities, &[&[(0, first), (46, second)]]);
+    }
+
+    #[test]
+    fn members_that_have_no_frame_after_resampling_do_not_own_samples() {
+        let mut project = Project::new();
+        let mut store = AssetStore::new(PathBuf::new(), 1 << 20);
+        let rate = 8_000;
+        let track = project.add_track("Audio").unwrap();
+        let sound = asset(&mut project, &mut store, 1, 96, 96, 192_000, rate);
+        let first = project.add_clip(track, sound, Tick(0), 0, 1).unwrap();
+        let center = project
+            .add_clip(track, sound, project.clip_end(first).unwrap(), 1, 48)
+            .unwrap();
+        project
+            .add_clip(track, sound, project.clip_end(center).unwrap(), 49, 1)
+            .unwrap();
+        let (placed, diagnostics) = place(&project, &store, track, rate);
+        assert!(diagnostics.is_empty());
+        assert_eq!(placed.clips[0].frames, 2);
+        assert_origins(&placed.identities, &[&[(0, center)]]);
+    }
+
+    #[test]
+    fn comp_sources_include_real_crossfade_handles_and_warp_slots_stay_aligned() {
+        let mut project = Project::new();
+        let mut store = AssetStore::new(PathBuf::new(), 1 << 20);
+        let rate = 48_000;
+        let track = project.add_track("Audio").unwrap();
+        let sound = asset(&mut project, &mut store, 1, 4_000, 4_000, rate, rate);
+        let short = asset(&mut project, &mut store, 2, 4_000, 1, rate, rate);
+        let first = project.add_clip(track, sound, Tick(0), 0, 4_000).unwrap();
+        let second = project.add_clip(track, sound, Tick(0), 0, 4_000).unwrap();
+        let bad = project.add_clip(track, short, Tick(100), 0, 100).unwrap();
+        let warped = project.add_clip(track, sound, Tick(200), 0, 4_000).unwrap();
+        project
+            .apply(Command::SetClipWarpSpec {
+                clip: warped,
+                warp: Some(ClipWarpSpec {
+                    mode: WarpStretchMode::RePitch,
+                    pins: Vec::new(),
+                }),
+            })
+            .unwrap();
+        let lane = LaneId(project.next_id());
+        project
+            .apply(Command::AddTakeLane {
+                track,
+                name: "Pick".into(),
+            })
+            .unwrap();
+        project
+            .apply(Command::SetCompRegion {
+                take_lane: lane,
+                active_ranges: vec![(Tick(0), Tick(40), first), (Tick(40), Tick(80), second)],
+            })
+            .unwrap();
+        let mut flags = project.studio_flags().clone();
+        flags.comp_settings.auto_xfade = true;
+        flags.comp_settings.crossfade_ms = 10.0;
+        project
+            .apply(Command::SetProjectStudioFlags { flags })
+            .unwrap();
+
+        let (placed, diagnostics) = place(&project, &store, track, rate);
+        assert_origins(
+            &placed.identities,
+            &[&[(0, first)], &[(760, second)], &[(5_000, warped)]],
+        );
+        assert_eq!(placed.warps.len(), 1);
+        assert_eq!(placed.warps[0].clip_index, 2);
+        assert_eq!(placed.clips[0].end(), 1_240);
+        assert_eq!(placed.identities.release_end(0), 1_000);
+        assert_eq!(placed.identities.release_end(1), 2_000);
+        assert_eq!(placed.identities.release_end(2), i64::MAX);
+        assert!(diagnostics
+            .iter()
+            .any(|diag| diag.subject == Subject::Clip(bad)));
+
+        project
+            .set_clip_mix_props(
+                second,
+                Some(ClipMixProps {
+                    muted: true,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let (placed, _) = place(&project, &store, track, rate);
+        assert_origins(&placed.identities, &[&[(0, first)], &[(5_000, warped)]]);
+        assert_eq!(placed.clips[0].end(), 1_000);
+        assert_eq!(placed.identities.release_end(0), 1_000);
+        assert_eq!(placed.identities.release_end(1), i64::MAX);
+        assert_eq!(placed.warps[0].clip_index, 1);
+    }
+
+    #[test]
+    fn overlap_rejection_never_leaves_an_identity_row() {
+        let mut project = Project::new();
+        let mut store = AssetStore::new(PathBuf::new(), 1 << 20);
+        let rate = 48_000;
+        let track = project.add_track("Audio").unwrap();
+        let sound = asset(&mut project, &mut store, 1, 1_000, 1_000, rate, rate);
+        let ids: Vec<_> = (0..=crate::MAX_OVERLAP)
+            .map(|_| project.add_clip(track, sound, Tick(0), 0, 1_000).unwrap())
+            .collect();
+        let (placed, diagnostics) = place(&project, &store, track, rate);
+        assert_eq!(placed.identities.len(), crate::MAX_OVERLAP);
+        for (index, &id) in ids[..crate::MAX_OVERLAP].iter().enumerate() {
+            assert_eq!(placed.identities.row(index as u32), &[(0, id.0)]);
+        }
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(
+            diagnostics[0].subject,
+            Subject::Clip(ids[crate::MAX_OVERLAP])
+        );
+        assert_eq!(diagnostics[0].kind, DiagnosticKind::OverlapDepthExceeded);
+    }
 }

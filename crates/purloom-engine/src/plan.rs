@@ -72,7 +72,12 @@ pub struct PlanClip {
 
 pub(crate) struct BusWarpClip {
     pub(crate) clip_index: u32,
+    pub(crate) voice: Option<Box<WarpVoice>>,
+}
+
+pub(crate) struct WarpVoice {
     pub(crate) player: WarpedAudioPlayer<ClipWarpSource>,
+    pub(crate) key: crate::warp_key::WarpKey,
     pub(crate) last_timeline: Option<i64>,
 }
 
@@ -80,7 +85,10 @@ impl fmt::Debug for BusWarpClip {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BusWarpClip")
             .field("clip_index", &self.clip_index)
-            .field("last_timeline", &self.last_timeline)
+            .field(
+                "last_timeline",
+                &self.voice.as_deref().and_then(|v| v.last_timeline),
+            )
             .finish()
     }
 }
@@ -160,6 +168,7 @@ pub struct PlanBus {
     pub(crate) feed: Vec<Event>,
     pub(crate) staged: Vec<Event>,
     pub(crate) launcher: Launcher,
+    pub(crate) switches: crate::bus::clip_switch::ClipSwitches,
     pub(crate) warps: Box<[BusWarpClip]>,
     pub(crate) warp_scratch_l: Box<[f32]>,
     pub(crate) warp_scratch_r: Box<[f32]>,
@@ -223,6 +232,7 @@ mod bus_alloc {
             feed: Vec::with_capacity(capacity),
             staged: Vec::with_capacity(capacity),
             launcher: Launcher::default(),
+            switches: Default::default(),
             warps,
             warp_scratch_l,
             warp_scratch_r,
@@ -595,7 +605,7 @@ impl RenderPlan {
         &mut self,
         previous: &mut RenderPlan,
         fade_frames: u32,
-        (position, launcher_frame): (i64, i64),
+        (position, launcher_frame, playing): (i64, i64, bool),
         steps: &mut u64,
     ) -> Carried {
         let (mut old, mut new, mut carried) = (0, 0, Carried::default());
@@ -616,6 +626,7 @@ impl RenderPlan {
                         &mut self.buses[after],
                         &mut previous.buses[before],
                         (position, launcher_frame),
+                        if playing { fade_frames } else { 0 },
                         steps,
                     );
                     carried.healed = carried.healed.saturating_add(moved.healed);
@@ -717,7 +728,7 @@ impl RenderPlan {
         &mut self,
         incoming: &mut PlanBus,
         fade_frames: u32,
-        (position, launcher_frame): (i64, i64),
+        (position, launcher_frame, playing): (i64, i64, bool),
         steps: &mut u64,
     ) -> Option<Carried> {
         let at = self.index_of(incoming.id)?;
@@ -726,6 +737,7 @@ impl RenderPlan {
             incoming,
             &mut self.buses[at],
             (position, launcher_frame),
+            if playing { fade_frames } else { 0 },
             steps,
         );
         let state = &mut self.bus_runtime.state[at];
@@ -884,9 +896,11 @@ fn adopt_bus(
     new: &mut PlanBus,
     old: &mut PlanBus,
     (position, launcher_frame): (i64, i64),
+    clip_fade_frames: u32,
     steps: &mut u64,
 ) -> Carried {
-    new.launcher.adopt(&old.launcher);
+    new.launcher.adopt(&mut old.launcher, clip_fade_frames);
+    crate::bus::clip_switch::adopt(new, old, position, clip_fade_frames);
     if new.plugin_slots.is_empty() && !old.plugin_slots.is_empty() {
         std::mem::swap(&mut new.plugin_slots, &mut old.plugin_slots);
     }

@@ -85,6 +85,7 @@ impl std::error::Error for EngineError {}
 pub struct Engine {
     commands: Producer<Command>,
     retired: Consumer<Retired>,
+    retired_audio: Consumer<crate::bus::clip_switch::RetiredAudio>,
     sample_rate: u32,
     in_flight: usize,
     max_in_flight: usize,
@@ -104,10 +105,18 @@ impl Engine {
         check_rate(&plan, config.sample_rate)?;
         let (commands, command_queue) = RingBuffer::new(config.commands);
         let (retire_queue, retired) = RingBuffer::new(config.plans_in_flight);
-        let processor = Processor::new(config, Box::new(plan), command_queue, retire_queue);
+        let (return_audio, retired_audio) = RingBuffer::new(256);
+        let processor = Processor::new(
+            config,
+            Box::new(plan),
+            command_queue,
+            retire_queue,
+            return_audio,
+        );
         let engine = Self {
             commands,
             retired,
+            retired_audio,
             sample_rate: config.sample_rate,
             in_flight: 0,
             max_in_flight: config.plans_in_flight,
@@ -224,6 +233,9 @@ impl Engine {
                 Retired::Plugins(slots) => drop(slots),
             }
             collected += 1;
+        }
+        for _ in 0..self.retired_audio.slots() {
+            let _ = self.retired_audio.pop();
         }
         self.in_flight -= collected;
         collected

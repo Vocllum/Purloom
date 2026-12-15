@@ -4,14 +4,67 @@ use purloom_core::{
     AssetId, Clip, ClipId, ClipMixProps, ContainerId, Project, TrackId, WarpStretchMode,
 };
 
+use super::time::source_slice;
+use super::{ClipOrigins, DiagnosticKind};
+use crate::plan::PlanClip;
+
+pub(super) struct SeamRun {
+    pub(super) clip: Clip,
+    following: Vec<(i64, ClipId)>,
+}
+
+impl SeamRun {
+    fn new(clip: Clip) -> Self {
+        Self {
+            clip,
+            following: Vec::new(),
+        }
+    }
+
+    pub(super) fn write_origins(
+        &self,
+        project: &Project,
+        engine_rate: u32,
+        audio: &PlanClip,
+        origins: &mut ClipOrigins,
+    ) {
+        if self.following.is_empty() {
+            origins.push((audio.start, self.clip.id.0), std::iter::empty());
+            return;
+        }
+        let native_rate = project
+            .assets()
+            .get(&self.clip.asset)
+            .map(|asset| asset.sample_rate);
+        let following = self.following.iter().map_while(|&(offset, id)| {
+            let prefix = Clip {
+                source_frames: offset - self.clip.source_offset,
+                ..self.clip
+            };
+            let frames = match source_slice(
+                &prefix,
+                engine_rate,
+                native_rate?,
+                audio.pcm.available_frames(),
+            ) {
+                Ok((_, frames)) => frames,
+                Err(DiagnosticKind::ClipTooShort) => 0,
+                Err(_) => return None,
+            };
+            (frames < audio.frames).then_some((audio.start + frames as i64, id.0))
+        });
+        origins.push((audio.start, self.clip.id.0), following);
+    }
+}
+
 type RunEnd = (Option<ContainerId>, AssetId, i64, i64, u32);
 
 pub(super) fn merged_runs(
     project: &Project,
     track: TrackId,
     suppressed: &BTreeSet<ClipId>,
-) -> Vec<Clip> {
-    let mut runs: Vec<Clip> = Vec::new();
+) -> Vec<SeamRun> {
+    let mut runs: Vec<SeamRun> = Vec::new();
     let mut waiting: BTreeMap<RunEnd, Vec<usize>> = BTreeMap::new();
     for clip in project.clips_on_track(track) {
         let mix = project
@@ -33,7 +86,7 @@ pub(super) fn merged_runs(
                 .clip_warp_spec(clip.id)
                 .is_some_and(|spec| spec.mode != WarpStretchMode::Off)
         {
-            runs.push(*clip);
+            runs.push(SeamRun::new(*clip));
             continue;
         }
         let container = project.container_of_clip(clip.id);
@@ -56,11 +109,12 @@ pub(super) fn merged_runs(
         let index = match joined {
             Some(index) => {
                 let run = &mut runs[index];
-                run.source_frames = run.source_frames.saturating_add(clip.source_frames);
+                run.following.push((clip.source_offset, clip.id));
+                run.clip.source_frames = run.clip.source_frames.saturating_add(clip.source_frames);
                 index
             }
             None => {
-                runs.push(*clip);
+                runs.push(SeamRun::new(*clip));
                 runs.len() - 1
             }
         };

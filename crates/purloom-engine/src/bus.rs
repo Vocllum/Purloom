@@ -1,10 +1,12 @@
+pub(crate) mod clip_switch;
+
 use purloom_audio_io::Pcm;
 use purloom_devices::modulator::CONTROL_FRAMES;
 use purloom_devices::{Event, EventKind};
 
 use crate::arm::{stage, LIVE_NOTE_BIT};
 use crate::graph::{RestartKind, RunAt, EVENT_CAP_GLOBAL};
-use crate::launcher::Content;
+use crate::launcher::{Content, Launcher};
 use crate::mix::bus_target;
 use crate::pdc_delay::PdcDelay;
 use crate::plan::{
@@ -529,6 +531,24 @@ fn prepare_notes(
     dropped
 }
 
+fn mix_launcher_audio(launcher: &mut Launcher, frame: i64, left: &mut [f32], right: &mut [f32]) {
+    if let Some((clip, position, gain)) = launcher.audio_at(frame) {
+        if let Some(gain) = gain {
+            clip_switch::mix_transition(
+                clip,
+                None,
+                (&mut [], &mut []),
+                position,
+                left,
+                right,
+                gain,
+            );
+        } else {
+            add_clip(clip, position, left, right);
+        }
+    }
+}
+
 /// Real-time: audio thread. Mixes one bus into `out`; no allocation, locks or Arc clones, and work is bounded by frames × (MAX_OVERLAP + MAX_PLAN_NODES + MAX_PLAN_WIRES) plus the event feed (a binary search per frame that holds table events and at most EVENT_CAP_GLOBAL events read one by one).
 pub(crate) fn render<const METER: bool>(
     bus: &mut PlanBus,
@@ -552,24 +572,12 @@ pub(crate) fn render<const METER: bool>(
             restart_kind = RestartKind::None;
         }
     }
-    let current_is_audio = !in_arranger
-        && matches!(
-            bus.launcher.current().map(|c| &c.content),
-            Some(Content::Audio(_))
-        );
     if at.playing {
         if in_arranger {
             sum_clips(bus, at.timeline, left, right, stats);
-        } else if current_is_audio {
-            if let Some(Content::Audio(clip)) = bus.launcher.current().map(|c| &c.content) {
-                add_clip(
-                    clip,
-                    bus.launcher
-                        .position(time.launcher_frame, bus.launcher.current().unwrap()),
-                    left,
-                    right,
-                );
-            }
+        } else {
+            bus.switches.reset();
+            mix_launcher_audio(&mut bus.launcher, time.launcher_frame, left, right);
         }
     }
     let dropped = prepare_notes(bus, at, time.launcher_frame, left.len(), stats);
@@ -665,24 +673,12 @@ pub(crate) fn render_pre_fader_with_sidechain(
             restart_kind = RestartKind::None;
         }
     }
-    let current_is_audio = !in_arranger
-        && matches!(
-            bus.launcher.current().map(|c| &c.content),
-            Some(Content::Audio(_))
-        );
     if at.playing {
         if in_arranger {
             sum_clips(bus, at.timeline, left, right, stats);
-        } else if current_is_audio {
-            if let Some(Content::Audio(clip)) = bus.launcher.current().map(|c| &c.content) {
-                add_clip(
-                    clip,
-                    bus.launcher
-                        .position(time.launcher_frame, bus.launcher.current().unwrap()),
-                    left,
-                    right,
-                );
-            }
+        } else {
+            bus.switches.reset();
+            mix_launcher_audio(&mut bus.launcher, time.launcher_frame, left, right);
         }
     }
     if let Some(delay) = root_delay {
@@ -1023,8 +1019,12 @@ fn flush(samples: &mut [f32]) {
 }
 
 pub(crate) fn sync_warps_play(bus: &mut PlanBus, timeline: i64) {
-    for warp in bus.warps.iter_mut() {
-        let Some(clip) = bus.clips.get(warp.clip_index as usize) else {
+    bus.switches.reset();
+    for slot in bus.warps.iter_mut() {
+        let Some(warp) = slot.voice.as_deref_mut() else {
+            continue;
+        };
+        let Some(clip) = bus.clips.get(slot.clip_index as usize) else {
             continue;
         };
         let rel = timeline
@@ -1039,15 +1039,24 @@ pub(crate) fn sync_warps_play(bus: &mut PlanBus, timeline: i64) {
 }
 
 pub(crate) fn sync_warps_stop(bus: &mut PlanBus) {
-    for warp in bus.warps.iter_mut() {
+    bus.switches.reset();
+    for warp in bus
+        .warps
+        .iter_mut()
+        .filter_map(|slot| slot.voice.as_deref_mut())
+    {
         warp.player.stop();
         warp.last_timeline = None;
     }
 }
 
 pub(crate) fn sync_warps_seek(bus: &mut PlanBus, timeline: i64) {
-    for warp in bus.warps.iter_mut() {
-        let Some(clip) = bus.clips.get(warp.clip_index as usize) else {
+    bus.switches.reset();
+    for slot in bus.warps.iter_mut() {
+        let Some(warp) = slot.voice.as_deref_mut() else {
+            continue;
+        };
+        let Some(clip) = bus.clips.get(slot.clip_index as usize) else {
             continue;
         };
         let rel = timeline
@@ -1065,7 +1074,11 @@ fn sum_clips(
     right: &mut [f32],
     stats: &mut ProcessStats,
 ) {
+    if bus.switches.discontinuous(position) {
+        bus.switches.reset();
+    }
     if bus.clips.is_empty() {
+        clip_switch::finish(bus, position, left, right);
         return;
     }
     let end = position + left.len() as i64;
@@ -1081,31 +1094,12 @@ fn sum_clips(
         stats.max_active = stats.max_active.max(active.len() as u32);
         let (from, to) = ((at - position) as usize, (until - position) as usize);
         for &index in &active_buf[..count] {
-            if let Ok(warp_idx) = bus
-                .warps
-                .binary_search_by_key(&index, |warp| warp.clip_index)
-            {
-                add_warped_clip(
-                    &bus.clips[index as usize],
-                    &mut bus.warps[warp_idx],
-                    &mut bus.warp_scratch_l,
-                    &mut bus.warp_scratch_r,
-                    at,
-                    &mut left[from..to],
-                    &mut right[from..to],
-                );
-            } else {
-                add_clip(
-                    &bus.clips[index as usize],
-                    at,
-                    &mut left[from..to],
-                    &mut right[from..to],
-                );
-            }
+            clip_switch::attack(bus, index, at, &mut left[from..to], &mut right[from..to]);
         }
         at = until;
         interval += 1;
     }
+    clip_switch::finish(bus, position, left, right);
 }
 
 fn clip_envelope_gain(clip: &PlanClip, timeline_off: u64) -> f32 {
@@ -1123,7 +1117,7 @@ fn clip_envelope_gain(clip: &PlanClip, timeline_off: u64) -> f32 {
 
 fn add_warped_clip(
     clip: &PlanClip,
-    warp: &mut BusWarpClip,
+    warp: &mut crate::plan::WarpVoice,
     scratch_l: &mut [f32],
     scratch_r: &mut [f32],
     at: i64,

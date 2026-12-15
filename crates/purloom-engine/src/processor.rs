@@ -86,6 +86,8 @@ pub struct Processor {
     plan: Box<RenderPlan>,
     commands: Consumer<Command>,
     retired: Producer<Retired>,
+    retired_audio: Producer<bus::clip_switch::RetiredAudio>,
+    audio_tails: bool,
     voices: Vec<Voice>,
     live: LiveState,
     midi_fallback: bool,
@@ -119,6 +121,7 @@ impl Processor {
         plan: Box<RenderPlan>,
         commands: Consumer<Command>,
         retired: Producer<Retired>,
+        retired_audio: Producer<bus::clip_switch::RetiredAudio>,
     ) -> Self {
         let parallel = (config.dag_workers > 1).then(|| {
             ParallelMixWorkspace::new(config.dag_workers, plan.buses.len(), config.scratch_frames)
@@ -127,6 +130,8 @@ impl Processor {
             plan,
             commands,
             retired,
+            retired_audio,
+            audio_tails: false,
             voices: (0..config.voices)
                 .map(|_| Voice::new(config.sample_rate))
                 .collect(),
@@ -436,6 +441,12 @@ impl Processor {
                         probe.push_compressor_gr(bus.id, dev_idx, gr_db, 0.0);
                     }
                 }
+            }
+        }
+        if self.audio_tails {
+            self.audio_tails = false;
+            for bus in self.plan.buses.iter_mut() {
+                self.audio_tails |= bus::clip_switch::retire_finished(bus, &mut self.retired_audio);
             }
         }
     }
@@ -842,7 +853,7 @@ impl Processor {
                 Command::Swap(mut plan) => {
                     swapped = true;
                     let steps = &mut self.stats.release_steps;
-                    let positions = (self.position, self.launcher_frame);
+                    let positions = (self.position, self.launcher_frame, self.playing);
                     let carried =
                         plan.inherit_from(&mut self.plan, self.fade_frames, positions, steps);
                     let keep_click = self.plan.monitor_click_available()
@@ -861,6 +872,7 @@ impl Processor {
                     let lost = healed(&replaced).saturating_sub(carried.healed);
                     self.count_lost(lost, carried.staged_lost);
                     self.rewind_cursors();
+                    self.audio_tails = true;
                     self.retire(Retired::Plan(replaced));
                 }
                 Command::Bus(mut bus) => {
@@ -868,7 +880,7 @@ impl Processor {
                     match self.plan.exchange_bus(
                         &mut bus,
                         self.fade_frames,
-                        (self.position, self.launcher_frame),
+                        (self.position, self.launcher_frame, self.playing),
                         steps,
                     ) {
                         Some(carried) => {
@@ -877,6 +889,7 @@ impl Processor {
                         }
                         None => self.count_stale(),
                     }
+                    self.audio_tails = true;
                     self.retire(Retired::Bus(bus));
                 }
                 Command::BusTarget { id, target } => {
