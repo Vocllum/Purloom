@@ -357,6 +357,8 @@ pub struct ClipIr {
     pub track_id: String,
     pub link_id: Option<ClipLinkId>,
     pub reference_clip_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
     pub start: Tick,
     pub length: Tick,
     pub loop_start: Option<Tick>,

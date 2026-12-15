@@ -23,8 +23,9 @@ use crate::production_dto::{
     build_production, production_dto, prune_production, ProductionMetaDto,
 };
 use crate::project_file::{
-    FADES_READER_VERSION, MIXING_HIERARCHY_READER_VERSION, NODE_POSITIONS_READER_VERSION,
-    PRODUCTION_EXTENSIONS_READER_VERSION, SHARING_CONTAINER_READER_VERSION,
+    CLIP_MUTE_READER_VERSION, FADES_READER_VERSION, MIXING_HIERARCHY_READER_VERSION,
+    NODE_POSITIONS_READER_VERSION, PRODUCTION_EXTENSIONS_READER_VERSION,
+    SHARING_CONTAINER_READER_VERSION,
 };
 use crate::suite_dto::{build_suite, check_file_limits, prune_suite, suite_dto, SuiteDto};
 use crate::suite_index::IdIndex;
@@ -423,6 +424,37 @@ pub(crate) fn prune_device(device: &mut Value) {
     }
 }
 
+pub(crate) fn check_before_pruning(source: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct RetainedClipMixKeys {
+        #[serde(rename = "clip")]
+        _clip: u64,
+        #[serde(default, rename = "muted")]
+        _muted: bool,
+    }
+
+    #[derive(Deserialize)]
+    struct RetainedProductionKeys {
+        #[serde(default, rename = "clip_mix")]
+        _clip_mix: Vec<RetainedClipMixKeys>,
+    }
+
+    #[derive(Deserialize)]
+    struct RetainedProjectKeys {
+        #[serde(default, rename = "production")]
+        _production: Option<RetainedProductionKeys>,
+        #[serde(
+            default,
+            rename = "saved_inserts",
+            deserialize_with = "crate::saved_insert_dto::deserialize"
+        )]
+        _inserts: BTreeMap<TrackId, crate::SavedInsert>,
+    }
+
+    serde_json::from_str::<RetainedProjectKeys>(source)?;
+    Ok(())
+}
+
 pub(crate) fn prune_unknown_fields(root: &mut Value) {
     let Some(root) = retain_keys(root, &ROOT_KEYS) else {
         return;
@@ -586,6 +618,11 @@ impl FileV1 {
             || self.min_reader > self.version
             || (!self.saved_inserts.is_empty()
                 && self.min_reader < crate::SAVED_INSERT_READER_VERSION)
+            || (self.min_reader < CLIP_MUTE_READER_VERSION
+                && self
+                    .production
+                    .as_ref()
+                    .is_some_and(ProductionMetaDto::has_muted_clips))
         {
             return Err(Error::InvariantViolation(InvariantViolation::MinReader));
         }
@@ -767,7 +804,7 @@ impl FileV1 {
             })
             .collect();
         let production = build_production(self.production)?;
-        if (!production.is_v10_only() || has_take_source_clip)
+        if (production.has_studio_state() || has_take_source_clip)
             && self.min_reader < crate::project_file::STUDIO_STATE_READER_VERSION
         {
             return Err(Error::InvariantViolation(InvariantViolation::MinReader));
@@ -1223,7 +1260,7 @@ mod tests {
                 "clip": 3, "fade_in_ticks": 10, "fade_out_ticks": 10,
                 "fade_in_curve": 0.0, "fade_out_curve": 0.0, "gain_db": 0.0,
                 "loop_enabled": false, "loop_length_ticks": 480, "reverse": false,
-                "pitch_semitones": 0.0
+                "pitch_semitones": 0.0, "muted": true
             }],
             "note_expressions": [{
                 "note": 6, "release_velocity": 64, "pitch_bend_cents": 0.0,

@@ -605,6 +605,43 @@ fn unavailable_assets_do_not_stop_the_export_and_are_listed_in_the_report() {
 }
 
 #[test]
+fn clip_mute_reclassifies_missing_media_per_instance_and_preserves_the_live_neighbor() {
+    let mut studio = Studio::new();
+    let good = studio.float("good.wav", &noise(2 * 1_000, 9), 2, RATE);
+    let gone = studio.float("gone.wav", &noise(2 * 1_000, 10), 2, RATE);
+    let track = studio.track();
+    studio.clip(track, good, 0, 0, 1_000);
+    let (baseline, _) = export_ok(&studio, RATE, &float_settings());
+    let lost = studio.clip(track, gone, 0, 0, 1_000);
+    fs::remove_file(studio.dir.path().join("gone.wav")).unwrap();
+    let mut stale = export_ok(&studio, RATE, &float_settings()).1.diagnostics;
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].subject, Subject::Asset(gone));
+    stale.push(Diagnostic {
+        severity: Severity::Error,
+        subject: Subject::Clip(lost),
+        kind: DiagnosticKind::ClipOutOfRange,
+    });
+    assert_eq!(audible_errors(&studio.project, &stale).len(), 2);
+    studio.run(Command::SetClipMixProps {
+        clip: lost,
+        props: Some(purloom_core::ClipMixProps {
+            muted: true,
+            ..Default::default()
+        }),
+    });
+    assert!(audible_errors(&studio.project, &stale).is_empty());
+    let (muted, report) = export_ok(&studio, RATE, &float_settings());
+    assert!(report.diagnostics.is_empty());
+    assert!(baseline == muted);
+    studio.clip(track, gone, 0, 0, 1_000);
+    let heard = audible_errors(&studio.project, &stale);
+    assert_eq!(heard, [&stale[0]]);
+    let (_, again) = export_ok(&studio, RATE, &float_settings());
+    assert_eq!(audible_errors(&studio.project, &again.diagnostics).len(), 1);
+}
+
+#[test]
 fn a_missing_asset_counts_only_when_an_audible_track_uses_it() {
     let mut studio = Studio::new();
     let good = studio.float("good.wav", &noise(2 * 1_000, 9), 2, RATE);

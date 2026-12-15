@@ -240,6 +240,25 @@ impl V2Controller {
                 };
                 self.record_applied_message(applied.message);
             }
+            V2Action::SetAudioClipMuted { clip_id, muted } => {
+                let clip = ClipId(*clip_id);
+                if !self.studio.is_open()
+                    || self.workbench.vm.selected_clip_id != *clip_id
+                    || !self.studio.project().clips().contains_key(&clip)
+                {
+                    return;
+                }
+                self.finish_active_gesture();
+                let mut mix = self.studio.clip_mix_props(clip);
+                if mix.muted == *muted {
+                    return;
+                }
+                mix.muted = *muted;
+                let applied = self
+                    .studio
+                    .set_clip_mix_props(clip, (!mix.is_default()).then_some(mix));
+                self.record_applied_message(applied.message);
+            }
             V2Action::SetClipProperties {
                 clip_id,
                 start_tick,
@@ -2699,6 +2718,147 @@ mod tests {
         assert_eq!(app.controller().auto_write_mode(), AutoWriteMode::Read);
         assert_eq!(TopBarAutoMode::from_vm(app.vm()), TopBarAutoMode::Read);
         assert!(!app.vm().automation_arm);
+    }
+
+    #[test]
+    fn audio_clip_mute_button_drives_document_undo_and_only_the_active_clip() {
+        use purloom_core::ClipMixProps;
+        use purloom_features::device_dock::ID_CLIP_DOCK_MUTE;
+        use purloom_ui_core::{InputEvent, Modifiers, PointerButton};
+
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).expect("starter");
+        let clip = *app.studio().project().clips().values().next().unwrap();
+        let neighbor = app.studio_mut().commit(CoreCommand::AddClip {
+            track: clip.track,
+            asset: clip.asset,
+            start: Tick(clip.start.0 + 20_000),
+            source_offset: clip.source_offset,
+            source_frames: clip.source_frames,
+        });
+        assert!(neighbor.changed, "{:?}", neighbor.message);
+        let neighbor = ClipId(neighbor.changes.created[0]);
+        let original_track_mix = app.studio().project().track(clip.track).unwrap().mix;
+        assert!(app
+            .studio_mut()
+            .set_clip_mix_props(clip.id, None)
+            .message
+            .is_none());
+        app.workbench_mut().workspace.reduced_motion = true;
+        app.dispatch_actions(&[V2Action::OpenClipInDock(clip.id.0)]);
+        let selection = vec![clip.id.0, neighbor.0];
+        app.workbench_mut().vm.selected_clip_ids = selection.clone();
+        app.dispatch_actions(&[V2Action::SetClipSelection(selection)]);
+        assert_eq!(app.vm().selected_clip_id, clip.id.0);
+
+        let mut now = 0.2;
+        let mut click = |app: &mut V2HeadlessApp| {
+            now += 0.5;
+            app.tick(960, 600, 1., 0.016, &[], now);
+            let pos = app
+                .workbench()
+                .hit_stack()
+                .get(ID_CLIP_DOCK_MUTE)
+                .expect("visible audio clip mute")
+                .rect
+                .center();
+            app.tick(
+                960,
+                600,
+                1.,
+                0.016,
+                &[
+                    InputEvent::PointerDown {
+                        pos,
+                        button: PointerButton::Primary,
+                        mods: Modifiers::default(),
+                        time: now + 0.01,
+                    },
+                    InputEvent::PointerUp {
+                        pos,
+                        button: PointerButton::Primary,
+                        time: now + 0.02,
+                    },
+                ],
+                now + 0.02,
+            )
+            .frame
+            .actions
+        };
+
+        let before = app.studio().history().undo_len();
+        assert!(!app.vm().selected_clip().unwrap().muted);
+        assert_eq!(
+            click(&mut app),
+            [V2Action::SetAudioClipMuted {
+                clip_id: clip.id.0,
+                muted: true
+            }]
+        );
+        assert!(app.vm().selected_clip().unwrap().muted);
+        assert!(app.studio().clip_mix_props(clip.id).muted);
+        assert!(app.studio().project().clip_mix_props(neighbor).is_none());
+        assert_eq!(app.studio().history().undo_len(), before + 1);
+        assert_eq!(
+            app.studio().project().track(clip.track).unwrap().mix,
+            original_track_mix
+        );
+
+        app.dispatch_actions(&[V2Action::Undo]);
+        assert!(!app.vm().selected_clip().unwrap().muted);
+        assert!(app.studio().project().clip_mix_props(clip.id).is_none());
+        app.dispatch_actions(&[V2Action::Redo]);
+        assert!(app.vm().selected_clip().unwrap().muted);
+        assert_eq!(click(&mut app).len(), 1);
+        assert!(!app.vm().selected_clip().unwrap().muted);
+        assert!(app.studio().project().clip_mix_props(clip.id).is_none());
+
+        let original = ClipMixProps {
+            gain_db: -6.0,
+            fade_in_ticks: Tick(100),
+            fade_out_ticks: Tick(50),
+            pitch_semitones: 2.25,
+            ..ClipMixProps::default()
+        };
+        assert!(
+            app.studio_mut()
+                .set_clip_mix_props(clip.id, Some(original))
+                .changed
+        );
+        assert_eq!(click(&mut app).len(), 1);
+        let mix = app.studio().clip_mix_props(clip.id);
+        assert_eq!(mix.gain_db, original.gain_db);
+        assert_eq!(mix.fade_in_ticks, original.fade_in_ticks);
+        assert_eq!(mix.fade_out_ticks, original.fade_out_ticks);
+        assert_eq!(mix.pitch_semitones, original.pitch_semitones);
+        assert!(app.vm().selected_clip().unwrap().muted);
+        assert_eq!(click(&mut app).len(), 1);
+        assert_eq!(
+            app.studio().project().clip_mix_props(clip.id),
+            Some(&original)
+        );
+
+        let revision = app.studio().revision();
+        let midi = *app.studio().project().note_clips().keys().next().unwrap();
+        app.dispatch_actions(&[
+            V2Action::SetAudioClipMuted {
+                clip_id: neighbor.0,
+                muted: true,
+            },
+            V2Action::SetAudioClipMuted {
+                clip_id: u64::MAX,
+                muted: true,
+            },
+            V2Action::OpenClipInDock(midi.0),
+            V2Action::SetAudioClipMuted {
+                clip_id: midi.0,
+                muted: true,
+            },
+        ]);
+        assert_eq!(app.vm().selected_clip_id, midi.0);
+        assert!(app.studio().project().clip_mix_props(neighbor).is_none());
+        assert!(!app.studio().clip_mix_props(midi).muted);
+        assert!(!app.vm().selected_clip().unwrap().muted);
+        assert_eq!(app.studio().revision(), revision);
     }
 
     #[test]

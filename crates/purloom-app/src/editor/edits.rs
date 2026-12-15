@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use purloom_core::{
-    Clip, ClipId, ClipMixProps, ClipWarpSpec, Command, History, NoteClip, Project, ShareMode, Tick,
-    TrackId, WarpPin, WarpStretchMode, MAX_TIME,
+    Clip, ClipId, ClipWarpSpec, Command, History, NoteClip, Project, ShareMode, Tick, TrackId,
+    WarpPin, WarpStretchMode, MAX_TIME,
 };
 
 use super::drag::Drag;
@@ -362,43 +362,6 @@ fn rebase_warp_spec_for_span(
     Some(spec)
 }
 
-fn split_mix_props(
-    props: ClipMixProps,
-    left_len: i64,
-    right_len: i64,
-) -> (ClipMixProps, ClipMixProps) {
-    let left_cap = left_len.max(0);
-    let right_cap = right_len.max(0);
-    let mut left = props;
-    left.fade_in_ticks = Tick(props.fade_in_ticks.0.clamp(0, left_cap));
-    left.fade_out_ticks = Tick(
-        props
-            .fade_out_ticks
-            .0
-            .saturating_sub(right_cap)
-            .clamp(0, left_cap),
-    );
-    let mut right = props;
-    right.fade_in_ticks = Tick(
-        props
-            .fade_in_ticks
-            .0
-            .saturating_sub(left_cap)
-            .clamp(0, right_cap),
-    );
-    right.fade_out_ticks = Tick(props.fade_out_ticks.0.clamp(0, right_cap));
-    (left, right)
-}
-
-#[allow(dead_code)]
-fn trim_mix_props(props: ClipMixProps, new_len: i64) -> ClipMixProps {
-    let cap = new_len.max(0);
-    let mut trimmed = props;
-    trimmed.fade_in_ticks = Tick(props.fade_in_ticks.0.clamp(0, cap));
-    trimmed.fade_out_ticks = Tick(props.fade_out_ticks.0.clamp(0, cap));
-    trimmed
-}
-
 #[allow(dead_code)]
 pub(crate) fn trim_warped_clip_commands(
     project: &Project,
@@ -481,7 +444,7 @@ pub(crate) fn trim_warped_clip_commands(
         }
     }
     if let Some(&orig_mix) = project.clip_mix_props(clip.id) {
-        let trimmed = trim_mix_props(orig_mix, new_end.0 - new_start.0);
+        let trimmed = orig_mix.with_fades_clamped_to(Tick(new_end.0 - new_start.0));
         if trimmed != orig_mix {
             commands.push(Command::SetClipMixProps {
                 clip: clip.id,
@@ -605,8 +568,12 @@ fn split_commands_with_next_id(
         }
     }
 
-    if let Some(&orig_mix) = project.clip_mix_props(clip.id) {
-        let (left_mix, right_mix) = split_mix_props(orig_mix, at.0 - clip.start.0, end.0 - at.0);
+    let split_in_core = commands
+        .iter()
+        .any(|command| matches!(command, Command::SplitStretchedClip { .. }));
+    if let Some(&orig_mix) = project.clip_mix_props(clip.id).filter(|_| !split_in_core) {
+        let (left_mix, right_mix) =
+            orig_mix.split_at_lengths(Tick(at.0 - clip.start.0), Tick(end.0 - at.0));
         if left_mix != orig_mix {
             commands.push(Command::SetClipMixProps {
                 clip: clip.id,
@@ -906,6 +873,7 @@ mod tests {
             fade_in_curve: 0.4,
             fade_out_curve: -0.25,
             gain_db: -3.5,
+            muted: true,
             loop_enabled: false,
             loop_length_ticks: None,
             reverse: true,
@@ -1000,6 +968,7 @@ mod tests {
 
         let head_mix = project.clip_mix_props(clip_id).unwrap();
         let tail_mix = project.clip_mix_props(next_id).unwrap();
+        assert!(head_mix.muted && tail_mix.muted);
         assert_eq!(head_mix.gain_db, -3.5);
         assert_eq!(head_mix.fade_in_ticks, Tick(120));
         assert_eq!(head_mix.fade_out_ticks, Tick(0));

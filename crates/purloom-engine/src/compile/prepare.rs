@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use purloom_audio_io::AssetStore;
 use purloom_core::{AssetId, Clip, Device, LauncherClip, Project};
 
+use super::sources::clip_muted;
 use super::stretch::Stretch;
 use super::{check_rate, CompileError};
 
@@ -24,6 +25,9 @@ pub(super) fn prepare(
     check_rate(rate)?;
     let mut view = None;
     let mut usable = |clip: &Clip| {
+        if clip_muted(project, clip.id) {
+            return false;
+        }
         let Some(length) = clip.stretch_length else {
             return true;
         };

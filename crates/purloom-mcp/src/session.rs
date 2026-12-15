@@ -214,7 +214,7 @@ impl Session {
         &mut self,
         expected_revision: u64,
         label: String,
-        commands: Vec<Command>,
+        mut commands: Vec<Command>,
         operation_id: Option<u64>,
     ) -> Result<Value, (Value, Error)> {
         if self.mode != Mode::P {
@@ -333,6 +333,17 @@ impl Session {
                     "expected_revision does not match the current studio revision",
                 ),
             ));
+        }
+
+        let project = self.studio.project();
+        for command in &mut commands {
+            if let Command::SetClipMixProps {
+                clip,
+                props: Some(props),
+            } = command
+            {
+                props.muted = project.clip_mix_props(*clip).is_some_and(|mix| mix.muted);
+            }
         }
 
         match self

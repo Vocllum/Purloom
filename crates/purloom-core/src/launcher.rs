@@ -1264,6 +1264,7 @@ mod tests {
             loop_length_ticks: Some(Tick(1_920)),
             reverse: true,
             pitch_semitones: 5.0,
+            muted: false,
         };
         let warp_spec = ClipWarpSpec {
             mode: WarpStretchMode::Beats,

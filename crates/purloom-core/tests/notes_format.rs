@@ -95,10 +95,11 @@ fn a_newer_file_with_extra_columns_or_keys_loads_pruned_and_a_version_one_file_r
         let strict = open_from_string(&variant(1, 1, edit));
         assert!(matches!(strict, Err(Error::InvalidJson(_))), "{strict:?}");
     }
-    let beyond = open_from_string(&variant(13, 13, extra_columns));
+    let reader = purloom_core::CLIP_MUTE_READER_VERSION + 1;
+    let beyond = open_from_string(&variant(reader, reader, extra_columns));
     assert!(matches!(
         beyond,
-        Err(Error::UnsupportedVersion { version: 13 })
+        Err(Error::UnsupportedVersion { version }) if version == reader
     ));
 }
 

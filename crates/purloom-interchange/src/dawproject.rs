@@ -275,20 +275,21 @@ pub fn import_dawproject_bytes_with_resolver(
 
     let mut asset_by_path: HashMap<String, String> = HashMap::new();
     let mut assets: Vec<AssetIr> = Vec::new();
-    let mut next_asset_idx: usize = 1;
-    let mut next_clip_idx: usize = 1;
+    let mut clip_ids = ClipImportIds {
+        xml_ids: &id_table,
+        next_generated: 1,
+        audio_timeline_owner: HashMap::new(),
+    };
 
     if let Some(arr_el) = project_root.child("Arrangement") {
         parse_arrangement(
             arr_el,
             &entries,
-            &id_table,
             &track_index_by_id,
             &mut project.tracks,
             &mut asset_by_path,
             &mut assets,
-            &mut next_asset_idx,
-            &mut next_clip_idx,
+            &mut clip_ids,
             &mut report,
         )?;
     }
@@ -317,11 +318,9 @@ pub fn import_dawproject_bytes_with_resolver(
                         clip_el,
                         &resolved_trk,
                         &entries,
-                        &id_table,
                         &mut asset_by_path,
                         &mut assets,
-                        &mut next_asset_idx,
-                        &mut next_clip_idx,
+                        &mut clip_ids,
                         &mut report,
                     )?;
                     let slot_id = slot_el
@@ -339,7 +338,7 @@ pub fn import_dawproject_bytes_with_resolver(
         }
     }
 
-    resolve_clip_references(&mut project)?;
+    resolve_clip_references(&mut project, &clip_ids.audio_timeline_owner)?;
     project.assets = assets;
     Ok((project, report))
 }
@@ -808,20 +807,43 @@ fn parse_device_params(dev_el: &XmlElement) -> Vec<PluginParamBinding> {
     out
 }
 
+struct ClipImportIds<'a> {
+    xml_ids: &'a HashSet<String>,
+    next_generated: usize,
+    audio_timeline_owner: HashMap<String, String>,
+}
+
+impl ClipImportIds<'_> {
+    fn register_audio_timeline(&mut self, timeline: &XmlElement, clip_id: &str) {
+        if let Some(id) = timeline.attr("id").filter(|id| !id.is_empty()) {
+            self.audio_timeline_owner
+                .insert(id.to_owned(), clip_id.to_owned());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_arrangement(
     arr_el: &XmlElement,
     entries: &BTreeMap<String, Vec<u8>>,
-    id_table: &HashSet<String>,
     track_index_by_id: &HashMap<String, usize>,
     tracks: &mut [TrackIr],
     asset_by_path: &mut HashMap<String, String>,
     assets: &mut Vec<AssetIr>,
-    next_asset_idx: &mut usize,
-    next_clip_idx: &mut usize,
+    clip_ids: &mut ClipImportIds<'_>,
     report: &mut LossReport,
 ) -> Result<()> {
-    for lanes_el in arr_el.children_named("Lanes") {
+    let lanes = arr_el.children_named("Lanes").flat_map(|outer| {
+        let nested = outer.attr("track").is_none() && outer.child("Lanes").is_some();
+        let has_events = outer
+            .children
+            .iter()
+            .any(|child| matches!(child.name.as_str(), "Clip" | "Clips" | "Points"));
+        std::iter::once(outer)
+            .filter(move |_| !nested || has_events)
+            .chain(outer.children_named("Lanes").filter(move |_| nested))
+    });
+    for lanes_el in lanes {
         let trk_id = lanes_el.attr("track").unwrap_or_default();
         let trk_idx = match track_index_by_id.get(trk_id).copied() {
             Some(i) => i,
@@ -848,11 +870,9 @@ fn parse_arrangement(
                     clip_el,
                     &resolved_trk_id,
                     entries,
-                    id_table,
                     asset_by_path,
                     assets,
-                    next_asset_idx,
-                    next_clip_idx,
+                    clip_ids,
                     report,
                 )?;
                 tracks[trk_idx].clips.push(clip);
@@ -863,18 +883,16 @@ fn parse_arrangement(
                 clip_el,
                 &resolved_trk_id,
                 entries,
-                id_table,
                 asset_by_path,
                 assets,
-                next_asset_idx,
-                next_clip_idx,
+                clip_ids,
                 report,
             )?;
             tracks[trk_idx].clips.push(clip);
         }
 
         for pts_el in lanes_el.children_named("Points") {
-            if let Some(lane) = parse_automation_points(pts_el, id_table, report)? {
+            if let Some(lane) = parse_automation_points(pts_el, clip_ids.xml_ids, report)? {
                 tracks[trk_idx].automation_lanes.push(lane);
             }
         }
@@ -882,24 +900,21 @@ fn parse_arrangement(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn parse_clip_element(
     clip_el: &XmlElement,
     track_id: &str,
     entries: &BTreeMap<String, Vec<u8>>,
-    id_table: &HashSet<String>,
     asset_by_path: &mut HashMap<String, String>,
     assets: &mut Vec<AssetIr>,
-    next_asset_idx: &mut usize,
-    next_clip_idx: &mut usize,
+    clip_ids: &mut ClipImportIds<'_>,
     report: &mut LossReport,
 ) -> Result<ClipIr> {
     let id = match clip_el.attr("id").filter(|id| !id.is_empty()) {
         Some(id) => id.to_owned(),
         None => loop {
-            let id = format!("clip_{next_clip_idx}");
-            *next_clip_idx += 1;
-            if !id_table.contains(&id) {
+            let id = format!("clip_{}", clip_ids.next_generated);
+            clip_ids.next_generated += 1;
+            if !clip_ids.xml_ids.contains(&id) {
                 break id;
             }
         },
@@ -913,9 +928,9 @@ fn parse_clip_element(
 
     let mut warp_markers = Vec::new();
     let content = if let Some(ref_id) = &reference_clip_id {
-        if !id_table.contains(ref_id) {
+        if !clip_ids.xml_ids.contains(ref_id) {
             return Err(InterchangeError::UnresolvedIdRef(format!(
-                "Clip[{id}] references missing Clip id '{ref_id}'"
+                "Clip[{id}] references missing timeline or legacy Clip id '{ref_id}'"
             )));
         }
         ClipContent::Empty
@@ -964,7 +979,7 @@ fn parse_clip_element(
         let mut auto = Vec::new();
         if let Some(sub_lanes) = clip_el.child("Lanes") {
             for pts_el in sub_lanes.children_named("Points") {
-                if let Some(lane) = parse_automation_points(pts_el, id_table, report)? {
+                if let Some(lane) = parse_automation_points(pts_el, clip_ids.xml_ids, report)? {
                     auto.push(lane);
                 }
             }
@@ -985,19 +1000,20 @@ fn parse_clip_element(
             });
         }
         if let Some(audio_el) = warps_el.child("Audio") {
+            clip_ids.register_audio_timeline(warps_el, &id);
             ClipContent::Audio(parse_audio_element(
                 audio_el,
                 time_unit,
                 entries,
                 asset_by_path,
                 assets,
-                next_asset_idx,
                 report,
             ))
         } else {
             ClipContent::Empty
         }
     } else if let Some(audio_el) = clip_el.child("Audio") {
+        clip_ids.register_audio_timeline(audio_el, &id);
         let time_unit = parse_time_unit(audio_el.attr("timeUnit"));
         ClipContent::Audio(parse_audio_element(
             audio_el,
@@ -1005,7 +1021,6 @@ fn parse_clip_element(
             entries,
             asset_by_path,
             assets,
-            next_asset_idx,
             report,
         ))
     } else if let Some(clips_el) = clip_el.child("Clips") {
@@ -1015,11 +1030,9 @@ fn parse_clip_element(
                 c_el,
                 track_id,
                 entries,
-                id_table,
                 asset_by_path,
                 assets,
-                next_asset_idx,
-                next_clip_idx,
+                clip_ids,
                 report,
             )?);
         }
@@ -1034,6 +1047,7 @@ fn parse_clip_element(
         track_id: track_id.to_owned(),
         link_id: None,
         reference_clip_id,
+        muted: matches!(clip_el.attr("enable").map(str::trim), Some("false" | "0")),
         start,
         length,
         loop_start,
@@ -1043,7 +1057,10 @@ fn parse_clip_element(
     })
 }
 
-fn resolve_clip_references(project: &mut InterchangeProject) -> Result<()> {
+fn resolve_clip_references(
+    project: &mut InterchangeProject,
+    audio_timeline_owner: &HashMap<String, String>,
+) -> Result<()> {
     let mut pending: Vec<_> = project
         .tracks
         .iter()
@@ -1054,6 +1071,7 @@ fn resolve_clip_references(project: &mut InterchangeProject) -> Result<()> {
     let mut sources = Vec::new();
     while let Some(clip) = pending.pop() {
         if let Some(target) = &clip.reference_clip_id {
+            let target = audio_timeline_owner.get(target).unwrap_or(target);
             aliases.entry(target).or_default().push(&clip.id);
         } else {
             sources.push(clip);
@@ -1112,7 +1130,10 @@ fn resolve_clip_references(project: &mut InterchangeProject) -> Result<()> {
         }
         if let Some(&link) = links.get(&clip.id) {
             clip.link_id = Some(link);
-            if clip.reference_clip_id.is_some() {
+            if let Some(target) = &mut clip.reference_clip_id {
+                if let Some(owner) = audio_timeline_owner.get(target) {
+                    target.clone_from(owner);
+                }
                 (clip.content, clip.warp_markers) = contents[&link].clone();
             }
         }
@@ -1136,7 +1157,6 @@ fn parse_audio_element(
     entries: &BTreeMap<String, Vec<u8>>,
     asset_by_path: &mut HashMap<String, String>,
     assets: &mut Vec<AssetIr>,
-    next_asset_idx: &mut usize,
     report: &mut LossReport,
 ) -> AudioClipIr {
     let file_path = audio_el
@@ -1147,8 +1167,7 @@ fn parse_audio_element(
     let asset_id = if let Some(existing) = asset_by_path.get(&file_path) {
         existing.clone()
     } else {
-        let aid = format!("asset_{}", *next_asset_idx);
-        *next_asset_idx += 1;
+        let aid = format!("asset_{}", assets.len() + 1);
         let bytes = if let Some(b) = entries.get(&file_path) {
             b.clone()
         } else {
@@ -1615,6 +1634,13 @@ pub fn export_dawproject_bytes(project: &InterchangeProject) -> Result<(Vec<u8>,
         meta_el.children.push(child);
     }
 
+    if emitted_link_sources
+        .values()
+        .any(|(_, source)| matches!(source.content, ClipContent::Audio(_)))
+    {
+        assign_audio_timeline_idrefs(&mut root, &mut used_ids);
+    }
+
     let project_xml_str = write_xml_document(&root);
     let metadata_xml_str = write_xml_document(&meta_el);
 
@@ -1704,6 +1730,64 @@ fn ensure_unique_id(
         if used.insert(next.clone()) {
             return next;
         }
+    }
+}
+
+fn assign_audio_timeline_idrefs(root: &mut XmlElement, used_ids: &mut HashSet<String>) {
+    let mut targets = HashSet::new();
+    let mut pending = vec![&*root];
+    while let Some(element) = pending.pop() {
+        if let Some(id) = element.attr("id").filter(|id| !used_ids.contains(*id)) {
+            used_ids.insert(id.to_owned());
+        }
+        if let Some(target) = element.attr("reference").filter(|_| element.name == "Clip") {
+            targets.insert(target.to_owned());
+        }
+        pending.extend(&element.children);
+    }
+    if targets.is_empty() {
+        return;
+    }
+
+    let mut timeline_by_clip = HashMap::new();
+    let mut next = 1;
+    let mut pending = vec![&mut *root];
+    while let Some(element) = pending.pop() {
+        if let Some(id) = element
+            .attributes
+            .get("id")
+            .filter(|id| element.name == "Clip" && targets.contains(*id))
+        {
+            if let Some(timeline) = element
+                .children
+                .iter_mut()
+                .find(|child| matches!(child.name.as_str(), "Audio" | "Warps"))
+            {
+                let timeline_id = ensure_unique_id("", "timeline", used_ids, &mut next);
+                timeline
+                    .attributes
+                    .insert("id".to_owned(), timeline_id.clone());
+                timeline_by_clip.insert(id.clone(), timeline_id);
+            }
+        }
+        pending.extend(&mut element.children);
+    }
+    if timeline_by_clip.is_empty() {
+        return;
+    }
+
+    let mut pending = vec![root];
+    while let Some(element) = pending.pop() {
+        if let Some(reference) = element
+            .attributes
+            .get_mut("reference")
+            .filter(|_| element.name == "Clip")
+        {
+            if let Some(timeline_id) = timeline_by_clip.get(reference) {
+                reference.clone_from(timeline_id);
+            }
+        }
+        pending.extend(&mut element.children);
     }
 }
 
@@ -1821,6 +1905,10 @@ fn encode_clip_xml<'a>(
     let id = ensure_unique_id(&clip.id, "clip", used_ids, seq_counter);
     let mut c_el = XmlElement::new("Clip");
     c_el.attributes.insert("id".to_owned(), id.clone());
+    if clip.muted {
+        c_el.attributes
+            .insert("enable".to_owned(), "false".to_owned());
+    }
     if let Some(name) = &clip.name {
         c_el.attributes.insert("name".to_owned(), name.clone());
     }

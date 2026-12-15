@@ -27,6 +27,8 @@ use crate::editor::{Applied, RangeEdit, RangePlan};
 
 pub const FREEZE_SNAPSHOT_PANEL_NAME: &str = "purloom.track_freeze_snapshot";
 const FREEZE_SNAPSHOT_SCHEMA: u32 = 1;
+const MUTED_SNAPSHOT_PANEL: &str = "purloom.track_freeze_snapshot.v2";
+const MUTED_SNAPSHOT_SCHEMA: u32 = 2;
 const FREEZE_SNAPSHOT_SUITE_NAME: &str = "Frozen Track State";
 const MEDIA_DIR: &str = "media";
 const RENDER_BLOCK_FRAMES: usize = 4_096;
@@ -454,6 +456,8 @@ struct ClipMixPropsBlob {
     fade_in_curve: f32,
     fade_out_curve: f32,
     gain_db: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    muted: bool,
     loop_enabled: bool,
     loop_length_ticks: Option<i64>,
     reverse: bool,
@@ -597,6 +601,7 @@ fn encode_mix_props(props: ClipMixProps) -> ClipMixPropsBlob {
         fade_in_curve: props.fade_in_curve,
         fade_out_curve: props.fade_out_curve,
         gain_db: props.gain_db,
+        muted: props.muted,
         loop_enabled: props.loop_enabled,
         loop_length_ticks: props.loop_length_ticks.map(|t| t.0),
         reverse: props.reverse,
@@ -611,6 +616,7 @@ fn decode_mix_props(blob: &ClipMixPropsBlob) -> ClipMixProps {
         fade_in_curve: blob.fade_in_curve,
         fade_out_curve: blob.fade_out_curve,
         gain_db: blob.gain_db,
+        muted: blob.muted,
         loop_enabled: blob.loop_enabled,
         loop_length_ticks: blob.loop_length_ticks.map(Tick),
         reverse: blob.reverse,
@@ -771,14 +777,20 @@ fn record_to_blob(record: &FrozenTrackRecord) -> FreezeSnapshotBlob {
     }
 }
 
+fn is_snapshot_panel(panel: &Panel) -> bool {
+    matches!(
+        (panel.name.as_str(), panel.schema),
+        (FREEZE_SNAPSHOT_PANEL_NAME, FREEZE_SNAPSHOT_SCHEMA)
+            | (MUTED_SNAPSHOT_PANEL, MUTED_SNAPSHOT_SCHEMA)
+    )
+}
+
 fn is_freeze_snapshot_device(device: &Device) -> bool {
     device.kind.as_str() == SUITE_KIND
-        && device.inner.as_deref().is_some_and(|suite| {
-            suite
-                .panels
-                .iter()
-                .any(|panel| panel.name == FREEZE_SNAPSHOT_PANEL_NAME)
-        })
+        && device
+            .inner
+            .as_deref()
+            .is_some_and(|suite| suite.panels.iter().any(is_snapshot_panel))
 }
 
 fn decode_frozen_track_record(track_id: TrackId, device: &Device) -> Option<FrozenTrackRecord> {
@@ -786,10 +798,7 @@ fn decode_frozen_track_record(track_id: TrackId, device: &Device) -> Option<Froz
         return None;
     }
     let suite = device.inner.as_deref()?;
-    let panel = suite
-        .panels
-        .iter()
-        .find(|p| p.name == FREEZE_SNAPSHOT_PANEL_NAME)?;
+    let panel = suite.panels.iter().find(|p| is_snapshot_panel(p))?;
     let blob: FreezeSnapshotBlob = serde_json::from_value(panel.blob.clone()).ok()?;
     Some(FrozenTrackRecord {
         track_id,
@@ -879,6 +888,15 @@ pub(super) fn collect_frozen_tracks(project: &Project) -> BTreeMap<TrackId, Froz
 }
 
 fn build_snapshot_suite(record: &FrozenTrackRecord) -> Result<Suite, FreezeError> {
+    let (name, schema) = if record
+        .original_audio_clips
+        .iter()
+        .any(|clip| clip.mix_props.is_some_and(|props| props.muted))
+    {
+        (MUTED_SNAPSHOT_PANEL, MUTED_SNAPSHOT_SCHEMA)
+    } else {
+        (FREEZE_SNAPSHOT_PANEL_NAME, FREEZE_SNAPSHOT_SCHEMA)
+    };
     let blob = serde_json::to_value(record_to_blob(record))
         .map_err(|err| FreezeError::Edit(format!("failed to serialize freeze snapshot: {err}")))?;
     Ok(Suite {
@@ -890,8 +908,8 @@ fn build_snapshot_suite(record: &FrozenTrackRecord) -> Result<Suite, FreezeError
         exposed: Vec::new(),
         panels: vec![Panel {
             id: PanelId(1),
-            name: FREEZE_SNAPSHOT_PANEL_NAME.to_owned(),
-            schema: FREEZE_SNAPSHOT_SCHEMA,
+            name: name.to_owned(),
+            schema,
             bindings: Vec::new(),
             blob,
         }],
@@ -953,9 +971,35 @@ fn track_audible_span(project: &Project, track_id: TrackId) -> Option<(Tick, Tic
         }
     };
 
+    let muted = |id| project.clip_mix_props(id).is_some_and(|mix| mix.muted);
+    let mut take_sources = BTreeSet::new();
+    for lane in project
+        .take_lanes()
+        .values()
+        .filter(|lane| lane.track == track_id)
+    {
+        take_sources.extend(lane.source_clip);
+        for &(start, end, id) in &lane.active_ranges {
+            take_sources.insert(id);
+            if muted(id) {
+                continue;
+            }
+            if let Some(clip) = project
+                .clips()
+                .get(&id)
+                .filter(|clip| clip.track == track_id)
+            {
+                if let Some(stop) = project.clip_end(id) {
+                    bump(start.max(clip.start), end.min(stop));
+                }
+            }
+        }
+    }
     for clip in project.clips_on_track(track_id) {
-        if let Some(end) = project.clip_end(clip.id) {
-            bump(clip.start, end);
+        if !take_sources.contains(&clip.id) && !muted(clip.id) {
+            if let Some(end) = project.clip_end(clip.id) {
+                bump(clip.start, end);
+            }
         }
     }
 
@@ -1247,11 +1291,48 @@ fn replay_fx(studio: &Studio, track: &purloom_core::Track) -> Result<Vec<DeviceI
     Ok(replay)
 }
 
+fn require_muted_originals(
+    project: &Project,
+    track_id: TrackId,
+    folder: &Path,
+) -> Result<(), FreezeError> {
+    let sources: BTreeSet<_> = project
+        .clips_on_track(track_id)
+        .filter(|clip| project.clip_mix_props(clip.id).is_some_and(|mix| mix.muted))
+        .map(|clip| clip.asset)
+        .collect();
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let store = AssetStore::new(folder.to_path_buf(), DEFAULT_BUDGET_BYTES);
+    for id in sources {
+        if !project
+            .assets()
+            .get(&id)
+            .is_some_and(|asset| matches!(store.probe_asset(asset), AssetIntegrity::Ok { .. }))
+        {
+            return Err(FreezeError::Render(format!(
+                "静音素材 #{} 缺失或已更改，请先恢复原文件。",
+                id.0
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn isolate_pre_fx_audio(
     studio: &Studio,
     isolated: &mut Project,
     track_id: TrackId,
 ) -> Result<Option<TrackId>, FreezeError> {
+    require_muted_originals(
+        isolated,
+        track_id,
+        studio
+            .folder
+            .as_deref()
+            .ok_or(FreezeError::MissingProjectFolder)?,
+    )?;
     let has_notes = isolated
         .track_note_clips(track_id)
         .any(|clip| !clip.notes().is_empty());
@@ -1703,6 +1784,7 @@ impl Studio {
         let tail_ticks = Tick(end_with_tail_tick.0.saturating_sub(content_end_tick.0));
 
         let isolated = isolated_track_project(&self.project, track_id)?;
+        require_muted_originals(&isolated, track_id, &folder)?;
         let (rel_path, abs_path) = next_media_rel_path(
             &folder,
             &self.project,

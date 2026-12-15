@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use purloom_core::{AssetId, Clip, ClipId, ContainerId, Project, RateMap, Tick, Track, TrackId};
+use purloom_core::{ClipId, Project, RateMap, Tick, Track};
 
 use super::overlap;
 use super::seam;
@@ -73,51 +73,6 @@ fn clamp_slice_fades(
         }
     }
     (fade_in, fade_out)
-}
-
-fn merged_non_take_runs(
-    project: &Project,
-    track: TrackId,
-    suppressed: &BTreeSet<ClipId>,
-) -> Vec<Clip> {
-    let mut runs: Vec<Clip> = Vec::new();
-    let mut waiting: BTreeMap<(Option<ContainerId>, AssetId, i64, i64), Vec<usize>> =
-        BTreeMap::new();
-    for clip in project.clips_on_track(track) {
-        if suppressed.contains(&clip.id) {
-            continue;
-        }
-        if clip.stretch_length.is_some() {
-            runs.push(*clip);
-            continue;
-        }
-        let container = project.container_of_clip(clip.id);
-        let wanted = (container, clip.asset, clip.source_offset, clip.start.0);
-        let joined = waiting
-            .get_mut(&wanted)
-            .filter(|candidates| !candidates.is_empty())
-            .map(|candidates| candidates.remove(0));
-        let index = match joined {
-            Some(index) => {
-                let run = &mut runs[index];
-                run.source_frames = run.source_frames.saturating_add(clip.source_frames);
-                index
-            }
-            None => {
-                runs.push(*clip);
-                runs.len() - 1
-            }
-        };
-        if let Some(end) = project.clip_end(clip.id) {
-            let next = clip.source_offset.saturating_add(clip.source_frames);
-            let candidates = waiting
-                .entry((container, clip.asset, next, end.0))
-                .or_default();
-            let at = candidates.partition_point(|&other| other < index);
-            candidates.insert(at, index);
-        }
-    }
-    runs
 }
 
 fn apply_comp_seam_crossfades(slices: &mut [CompSlice], comp_xfade_frames: u64, comp_curve: f32) {
@@ -207,7 +162,7 @@ pub(super) fn place_track(
     };
 
     if take_owned_clips.is_empty() {
-        for clip in &seam::merged_runs(project, track.id) {
+        for clip in &seam::merged_runs(project, track.id, &take_owned_clips) {
             let subject = Subject::Clip(clip.id);
             if clip.stretch_length.is_some() && !layers.has_room(view.frame_at(clip.start)) {
                 diagnostics.push(Diagnostic::new(
@@ -243,7 +198,7 @@ pub(super) fn place_track(
     }
 
     let mut candidates: Vec<PlacedCandidate> = Vec::new();
-    for clip in &merged_non_take_runs(project, track.id, &take_owned_clips) {
+    for clip in &seam::merged_runs(project, track.id, &take_owned_clips) {
         let subject = Subject::Clip(clip.id);
         let Some((audio, warp_player)) = sources.plan_clip(view, clip, diagnostics, edge_fades)
         else {

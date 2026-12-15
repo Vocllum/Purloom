@@ -178,6 +178,7 @@ fn production_extensions_gate_reader_version_10_and_roundtrip_all_five_tables() 
         loop_length_ticks: Some(Tick(960)),
         reverse: true,
         pitch_semitones: 3.5,
+        muted: false,
     };
     project
         .apply(Command::SetClipMixProps {
@@ -703,6 +704,7 @@ fn mpe_expression_and_clip_mix_bounds_clamping_and_validation() {
         loop_length_ticks: Some(Tick(0)),
         reverse: false,
         pitch_semitones: -99.0,
+        muted: true,
     };
     assert!(matches!(
         raw_mix.validate(),
@@ -716,6 +718,7 @@ fn mpe_expression_and_clip_mix_bounds_clamping_and_validation() {
     assert_eq!(clean_mix.gain_db, CLIP_GAIN_MAX_DB);
     assert_eq!(clean_mix.loop_length_ticks, None);
     assert_eq!(clean_mix.pitch_semitones, -48.0);
+    assert!(clean_mix.muted);
     assert_eq!(
         ClipMixProps {
             gain_db: -200.0,

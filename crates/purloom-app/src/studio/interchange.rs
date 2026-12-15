@@ -594,9 +594,7 @@ pub fn project_to_interchange(
                 } else {
                     (None, None, 0.0, 0.0, format!("asset_{}", clip.asset.0))
                 };
-            let gain_db = project
-                .clip_mix_props(clip.id)
-                .map_or(0.0, |p| f64::from(p.gain_db));
+            let mix = project.clip_mix_props(clip.id).copied().unwrap_or_default();
             let sr = f64::from(sample_rate.unwrap_or(48_000).max(1));
             let warp_markers: Vec<WarpMarkerIr> = project
                 .clip_warp_spec(clip.id)
@@ -618,6 +616,7 @@ pub fn project_to_interchange(
                 track_id: trk_id.clone(),
                 link_id,
                 reference_clip_id: None,
+                muted: mix.muted,
                 start: IrTick(clip.start.0),
                 length,
                 loop_start: None,
@@ -628,7 +627,7 @@ pub fn project_to_interchange(
                     channels,
                     source_offset_seconds: src_off_sec,
                     duration_seconds: dur_sec,
-                    gain_db,
+                    gain_db: f64::from(mix.gain_db),
                     time_unit: TimeUnit::Seconds,
                 }),
                 warp_markers,
@@ -669,6 +668,7 @@ pub fn project_to_interchange(
                 track_id: trk_id.clone(),
                 link_id,
                 reference_clip_id: None,
+                muted: false,
                 start: clip_start,
                 length: clip_len,
                 loop_start: None,
@@ -824,6 +824,7 @@ pub fn project_to_interchange(
                     track_id: trk_id.clone(),
                     link_id,
                     reference_clip_id: None,
+                    muted: false,
                     start: IrTick::ZERO,
                     length: IrTick(nclip.length.0),
                     loop_start: None,
@@ -852,9 +853,10 @@ pub fn project_to_interchange(
                     } else {
                         (None, None, 0.0, 0.0, format!("asset_{}", aclip.asset.0))
                     };
-                let gain_db = project
+                let mix = project
                     .clip_mix_props(aclip.id)
-                    .map_or(0.0, |p| f64::from(p.gain_db));
+                    .copied()
+                    .unwrap_or_default();
                 let sr = f64::from(sample_rate.unwrap_or(48_000).max(1));
                 let warp_markers: Vec<WarpMarkerIr> = project
                     .clip_warp_spec(aclip.id)
@@ -876,6 +878,7 @@ pub fn project_to_interchange(
                     track_id: trk_id.clone(),
                     link_id,
                     reference_clip_id: None,
+                    muted: mix.muted,
                     start: IrTick::ZERO,
                     length: IrTick(
                         project
@@ -890,7 +893,7 @@ pub fn project_to_interchange(
                         channels,
                         source_offset_seconds: src_off_sec,
                         duration_seconds: dur_sec,
-                        gain_db,
+                        gain_db: f64::from(mix.gain_db),
                         time_unit: TimeUnit::Seconds,
                     }),
                     warp_markers,
@@ -1812,7 +1815,6 @@ fn interchange_to_project_inner(
                     &audio_assets,
                     &mut report,
                 )? {
-                    let temp_props = project.clip_mix_props(temp_id).copied();
                     let temp_warp = project.clip_warp_spec(temp_id).cloned();
                     match project.apply(Command::CopyToLauncher {
                         clip: temp_id,
@@ -1820,12 +1822,6 @@ fn interchange_to_project_inner(
                     }) {
                         Ok(_) => {
                             let launcher_id = project.launcher_slots()[&slot].id();
-                            if let Some(props) = temp_props {
-                                project.apply(Command::SetClipMixProps {
-                                    clip: launcher_id,
-                                    props: Some(props),
-                                })?;
-                            }
                             if let Some(warp) = temp_warp {
                                 project.apply(Command::SetClipWarpSpec {
                                     clip: launcher_id,
@@ -1887,6 +1883,15 @@ fn report_clip_common_metadata(clip: &ClipIr, report: &mut LossReport) {
         ClipContent::Notes { .. } => LossDomain::Note,
         ClipContent::Container(_) | ClipContent::Empty => LossDomain::Metadata,
     };
+    if clip.muted && !matches!(clip.content, ClipContent::Audio(_)) {
+        report.push(
+            LossSeverity::Dropped,
+            domain,
+            format!("Clip[{}].Mute", clip.id),
+            "clip mute is not supported for non-audio clips",
+            "did not apply clip mute",
+        );
+    }
     if clip.loop_start.is_some() || clip.loop_end.is_some() {
         report.push(
             LossSeverity::Degraded,
@@ -2056,11 +2061,12 @@ fn materialize_audio_clip(
                 );
                 0.0
             };
-            if gain_db != 0.0 {
+            if clip.muted || gain_db != 0.0 {
                 project.apply(Command::SetClipMixProps {
                     clip: clip_id,
                     props: Some(ClipMixProps {
                         gain_db,
+                        muted: clip.muted,
                         ..ClipMixProps::default()
                     }),
                 })?;

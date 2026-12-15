@@ -427,7 +427,7 @@ impl StudioViewModel {
                 length_ticks: len,
                 hue,
                 custom_color: clip_custom,
-                muted: false,
+                muted: mix.is_some_and(|m| m.muted),
                 fade_in_ticks: mix.map_or(0.0, |m| m.fade_in_ticks.0 as f64),
                 fade_out_ticks: mix.map_or(0.0, |m| m.fade_out_ticks.0 as f64),
                 loop_bars: mix

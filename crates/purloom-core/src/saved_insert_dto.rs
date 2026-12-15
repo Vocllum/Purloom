@@ -128,14 +128,3 @@ pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<
     }
     deserializer.deserialize_seq(Rows)
 }
-
-// The compatibility fallback builds a JSON map, which would otherwise erase duplicate keys.
-pub(crate) fn check_before_pruning(source: &str) -> crate::Result<()> {
-    #[derive(Deserialize)]
-    struct Check {
-        #[serde(default, rename = "saved_inserts", deserialize_with = "deserialize")]
-        _inserts: Inserts,
-    }
-    serde_json::from_str::<Check>(source)?;
-    Ok(())
-}

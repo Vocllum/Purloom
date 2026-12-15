@@ -74,7 +74,7 @@ pub fn eval_fade_gain(t: f32, curve: f32) -> f32 {
     t.powf(exp).clamp(0.0, 1.0)
 }
 
-/// G2: Non-destructive per-clip mix, fade, loop, reverse, and pitch properties.
+/// G2: Non-destructive per-clip mix, mute, fade, loop, reverse, and pitch properties.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClipMixProps {
     pub fade_in_ticks: Tick,
@@ -86,6 +86,7 @@ pub struct ClipMixProps {
     pub loop_length_ticks: Option<Tick>,
     pub reverse: bool,
     pub pitch_semitones: f32,
+    pub muted: bool,
 }
 
 impl Default for ClipMixProps {
@@ -100,6 +101,7 @@ impl Default for ClipMixProps {
             loop_length_ticks: None,
             reverse: false,
             pitch_semitones: 0.0,
+            muted: false,
         }
     }
 }
@@ -115,6 +117,32 @@ impl ClipMixProps {
             && self.loop_length_ticks.is_none()
             && !self.reverse
             && self.pitch_semitones == 0.0
+            && !self.muted
+    }
+
+    pub fn with_fades_clamped_to(mut self, length: Tick) -> Self {
+        let cap = length.0.max(0);
+        self.fade_in_ticks.0 = self.fade_in_ticks.0.clamp(0, cap);
+        self.fade_out_ticks.0 = self.fade_out_ticks.0.clamp(0, cap);
+        self
+    }
+
+    pub fn split_at_lengths(self, left_len: Tick, right_len: Tick) -> (Self, Self) {
+        let mut left = self.with_fades_clamped_to(left_len);
+        left.fade_out_ticks = Tick(
+            self.fade_out_ticks
+                .0
+                .saturating_sub(right_len.0.max(0))
+                .clamp(0, left_len.0.max(0)),
+        );
+        let mut right = self.with_fades_clamped_to(right_len);
+        right.fade_in_ticks = Tick(
+            self.fade_in_ticks
+                .0
+                .saturating_sub(left_len.0.max(0))
+                .clamp(0, right_len.0.max(0)),
+        );
+        (left, right)
     }
 
     pub fn sanitized(self) -> Self {
@@ -136,6 +164,7 @@ impl ClipMixProps {
                 CLIP_PITCH_MAX_SEMITONES,
                 0.0,
             ),
+            muted: self.muted,
         }
     }
 
@@ -915,10 +944,18 @@ pub struct ProductionMeta {
 
 impl ProductionMeta {
     pub fn is_v10_only(&self) -> bool {
-        self.studio_flags.is_default()
-            && self.track_ui.is_empty()
-            && self.track_io.is_empty()
-            && self.clip_colors.is_empty()
+        !self.has_studio_state() && !self.has_muted_clips()
+    }
+
+    pub(crate) fn has_studio_state(&self) -> bool {
+        !self.studio_flags.is_default()
+            || !self.track_ui.is_empty()
+            || !self.track_io.is_empty()
+            || !self.clip_colors.is_empty()
+    }
+
+    pub(crate) fn has_muted_clips(&self) -> bool {
+        self.clip_mix.values().any(|props| props.muted)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -928,7 +965,7 @@ impl ProductionMeta {
             && self.clip_warps.is_empty()
             && self.device_surfaces.is_empty()
             && self.panel_surfaces.is_empty()
-            && self.is_v10_only()
+            && !self.has_studio_state()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -999,6 +1036,7 @@ impl ProductionMeta {
 
 pub(crate) fn validate_production(project: &Project) -> Result<()> {
     project.production.validate()?;
+    project.validate_muted_clips(&project.production)?;
     for &track in project.production.track_ui.keys() {
         if project.track(track).is_none() {
             return Err(Error::MissingTrack(track));
@@ -1048,7 +1086,33 @@ impl Project {
         snapshot: ProductionMeta,
     ) -> Result<ProductionMeta> {
         snapshot.validate()?;
+        self.validate_muted_clips(&snapshot)?;
         Ok(std::mem::replace(&mut self.production, snapshot))
+    }
+
+    fn validate_muted_clips(&self, production: &ProductionMeta) -> Result<()> {
+        let mut launcher_audio = None;
+        for (&id, props) in &production.clip_mix {
+            if !props.muted || self.clips.contains_key(&id) {
+                continue;
+            }
+            if !self.launcher_ids.contains(&id.0)
+                || !launcher_audio
+                    .get_or_insert_with(|| {
+                        self.launcher_slots
+                            .values()
+                            .filter_map(|clip| match clip {
+                                LauncherClip::Audio(audio) => Some(audio.id),
+                                LauncherClip::Notes(_) => None,
+                            })
+                            .collect::<BTreeSet<_>>()
+                    })
+                    .contains(&id)
+            {
+                return Err(Error::InvariantViolation(InvariantViolation::ClipMixProps));
+            }
+        }
+        Ok(())
     }
 
     pub fn clip_mix_props(&self, clip: ClipId) -> Option<&ClipMixProps> {
@@ -1065,7 +1129,16 @@ impl Project {
                 if !self.has_any_clip(clip) {
                     return Err(Error::MissingClip(clip));
                 }
+                if props.muted && self.audio_clip(clip).is_none() {
+                    return Err(Error::InvariantViolation(InvariantViolation::ClipMixProps));
+                }
                 props.validate()?;
+                within_cap(
+                    self.production.clip_mix.len()
+                        + usize::from(!self.production.clip_mix.contains_key(&clip)),
+                    MAX_CLIPS,
+                    InvariantViolation::ClipCount,
+                )?;
                 Ok(self.production.clip_mix.insert(clip, props))
             }
             None => Ok(self.production.clip_mix.remove(&clip)),
@@ -1452,9 +1525,13 @@ impl Project {
         let mut pruned = 0_usize;
 
         let before = self.production.clip_mix.len();
-        self.production
-            .clip_mix
-            .retain(|id, _| live_any_clips.contains(id));
+        self.production.clip_mix.retain(|id, props| {
+            if props.muted {
+                live_audio_clips.contains(id)
+            } else {
+                live_any_clips.contains(id)
+            }
+        });
         pruned += before - self.production.clip_mix.len();
 
         let before = self.production.clip_warps.len();

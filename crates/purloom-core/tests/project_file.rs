@@ -237,7 +237,13 @@ fn load_rejects_wrong_format() {
 
 #[test]
 fn load_rejects_a_file_that_needs_a_newer_reader() {
-    for (version, min_reader) in [(13, 13), (14, 13), (2, 14), (u64::MAX, u64::MAX)] {
+    let beyond = purloom_core::CLIP_MUTE_READER_VERSION + 1;
+    for (version, min_reader) in [
+        (beyond, beyond),
+        (beyond + 1, beyond),
+        (2, beyond),
+        (u64::MAX, u64::MAX),
+    ] {
         let mut value = basic_json();
         value["version"] = json!(version);
         value["min_reader"] = json!(min_reader);

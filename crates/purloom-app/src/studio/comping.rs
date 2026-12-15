@@ -1031,7 +1031,10 @@ impl Studio {
             let mut has_left_seam = vec![false; n];
             let mut has_right_seam = vec![false; n];
             for i in 0..(n - 1) {
-                if planned[i].orig_end == planned[i + 1].orig_start {
+                if planned[i].orig_end == planned[i + 1].orig_start
+                    && !planned[i].mix_props.muted
+                    && !planned[i + 1].mix_props.muted
+                {
                     has_right_seam[i] = true;
                     has_left_seam[i + 1] = true;
                 }
@@ -1620,6 +1623,54 @@ mod tests {
         });
         assert!(applied.changed);
         AssetId(applied.changes.created[0])
+    }
+
+    #[test]
+    fn mute_audio_clip_cannot_let_neighbors_cross_its_boundaries_when_flattening_takes() {
+        let dir = ScratchDir::new("mute-take");
+        let (mut studio, track) = studio_with_track(&dir);
+        let asset = add_asset(&mut studio, "audio/takes.wav", 'a', BAR_FRAMES * 3);
+        let takes = studio
+            .split_recording_into_take_lanes(track, asset, Tick(0), Tick(BAR_TICKS), BAR_TICKS * 3)
+            .unwrap();
+        studio
+            .swipe_comp_range(track, 0, Tick(0), Tick(PPQ))
+            .unwrap();
+        studio
+            .swipe_comp_range(track, 1, Tick(PPQ), Tick(3 * PPQ))
+            .unwrap();
+        let silent_take = takes.passes[1].clip_id;
+        let mix = purloom_core::ClipMixProps {
+            muted: true,
+            gain_db: -5.0,
+            ..Default::default()
+        };
+        assert!(studio.set_clip_mix_props(silent_take, Some(mix)).changed);
+        let report = studio.flatten_comp_to_clips(track, 48).unwrap();
+        assert_eq!(report.clips.len(), 3);
+        for (i, flat) in report.clips.iter().enumerate() {
+            assert_eq!(
+                (flat.start, flat.end),
+                match i {
+                    0 => (Tick(0), Tick(PPQ)),
+                    1 => (Tick(PPQ), Tick(PPQ * 3)),
+                    _ => (Tick(PPQ * 3), Tick(PPQ * 4)),
+                }
+            );
+            assert_eq!(
+                (flat.fade_in_ticks, flat.fade_out_ticks),
+                (Tick(0), Tick(0))
+            );
+            assert_eq!(
+                studio.clip_mix_props(flat.clip_id),
+                if i == 1 { mix } else { Default::default() }
+            );
+        }
+        assert!(studio.undo().changed);
+        assert_eq!(studio.clip_mix_props(silent_take), mix);
+        assert!(studio.redo().changed);
+        assert_eq!(studio.clip_mix_props(report.clips[1].clip_id), mix);
+        validate_project(studio.project()).unwrap();
     }
 
     #[test]

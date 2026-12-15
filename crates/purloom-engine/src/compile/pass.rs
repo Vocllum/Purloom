@@ -12,7 +12,7 @@ use super::graph::{self, Budget};
 use super::lanes;
 use super::pdc::{self, BusCompileSummary, BypassPolicy, GraphCompileSummary};
 use super::prepare::prepare;
-use super::sources::Sources;
+use super::sources::{clip_muted, Sources};
 use super::{
     check_rate, ClipFades, CompileError, Compiled, Diagnostic, DiagnosticKind, Subject, TrackBuild,
 };
@@ -811,6 +811,10 @@ impl<'a> Pass<'a> {
             .launcher_on_track(track)
             .map(|(slot, clip)| {
                 let (length, content) = match clip {
+                    LauncherClip::Audio(clip) if clip_muted(self.project, clip.id) => (
+                        self.sources.muted_slot_frames(&self.view, clip),
+                        Content::Silent,
+                    ),
                     LauncherClip::Audio(clip) => {
                         let audio = self
                             .sources

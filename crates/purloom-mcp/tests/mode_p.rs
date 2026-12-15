@@ -254,6 +254,111 @@ fn mode_p_stages_auditions_discards_proposals_with_zero_direct_mutation_and_fenc
 }
 
 #[test]
+fn mode_p_clip_mix_proposals_preserve_existing_mute_without_accepting_a_mute_field() {
+    use purloom_audio_io::{encode_wav, Dither, OutputFormat};
+    use purloom_core::{hash_file, ClipMixProps, Tick};
+
+    let evidence = Directory::new("mode-p-clip-mute");
+    let root = evidence.path().join("song");
+    let media = root.join("media");
+    fs::create_dir_all(&media).unwrap();
+    let source = media.join("tone.wav");
+    let samples = [0.125; 4_800];
+    fs::write(
+        &source,
+        encode_wav(&samples, 1, 48_000, OutputFormat::Pcm16, Dither::None).unwrap(),
+    )
+    .unwrap();
+    let mut project = Project::new();
+    let track = project.add_track("Audio").unwrap();
+    let asset = project
+        .add_asset(
+            "media/tone.wav",
+            hash_file(&source).unwrap(),
+            1,
+            48_000,
+            4_800,
+        )
+        .unwrap();
+    let muted = project.add_clip(track, asset, Tick(0), 0, 4_800).unwrap();
+    let other = project.add_clip(track, asset, Tick(960), 0, 4_800).unwrap();
+    project
+        .set_clip_mix_props(
+            muted,
+            Some(ClipMixProps {
+                muted: true,
+                gain_db: -3.0,
+                fade_in_ticks: Tick(40),
+                loop_enabled: true,
+                loop_length_ticks: Some(Tick(96)),
+                reverse: true,
+                pitch_semitones: 4.0,
+                ..ClipMixProps::default()
+            }),
+        )
+        .unwrap();
+    let song = root.join("project.purloom");
+    save_atomic(&project, &song).unwrap();
+    let original = fs::read(&song).unwrap();
+
+    let mut client = Client::new(
+        evidence.path(),
+        evidence.path(),
+        &["--mode", "P", "--project-root", root.to_str().unwrap()],
+    );
+    client.initialize();
+    let opened = client.success("open_session", json!({}));
+    assert_eq!(opened["sample"], "project_root");
+    let baseline = client.success("inspect", json!({}));
+
+    client.failure(
+        "propose_commands",
+        json!({
+            "expected_revision": opened["revision"],
+            "label": "Unsupported mute field",
+            "commands": [{"kind": "set_clip_mix_props", "clip_id": muted.0, "muted": false}],
+        }),
+        "INVALID_ARGUMENTS",
+    );
+    let staged = client.success(
+        "propose_commands",
+        json!({
+            "expected_revision": opened["revision"],
+            "label": "Set clip gains and fade",
+            "commands": [
+                {"kind": "set_clip_mix_props", "clip_id": muted.0, "gain_db": -9.0, "fade_out_ticks": 28},
+                {"kind": "set_clip_mix_props", "clip_id": other.0, "gain_db": -6.0},
+            ],
+        }),
+    );
+    assert_eq!(staged["direct_mutation"], false);
+    assert_eq!(staged["confirmation"], "preview");
+    let inspected = client.success(
+        "inspect_proposal",
+        json!({"proposal_id": staged["proposal_id"]}),
+    );
+    let scratch: Value =
+        serde_json::from_str(inspected["scratch_project_json"].as_str().unwrap()).unwrap();
+    let mixes = scratch["production"]["clip_mix"].as_array().unwrap();
+    let find_mix = |id| mixes.iter().find(|entry| entry["clip"] == id).unwrap();
+    let preserved = find_mix(muted.0);
+    assert_eq!(preserved["muted"], true);
+    assert_eq!(preserved["gain_db"], -9.0);
+    assert_eq!(preserved["fade_out_ticks"], 28);
+    assert_eq!(preserved["fade_in_ticks"], 0);
+    assert_eq!(preserved["loop_enabled"], false);
+    assert!(preserved["loop_length_ticks"].is_null());
+    assert_eq!(preserved["reverse"], false);
+    assert_eq!(preserved["pitch_semitones"], 0.0);
+    let unmuted = find_mix(other.0);
+    assert_eq!(unmuted["gain_db"], -6.0);
+    assert!(!unmuted["muted"].as_bool().unwrap_or(false));
+    assert_eq!(client.success("inspect", json!({})), baseline);
+    assert_eq!(fs::read(&song).unwrap(), original);
+    client.finish();
+}
+
+#[test]
 fn mode_p_opens_project_root_and_mode_r_rejects_proposal_tools() {
     let evidence = Directory::new("mode-p-project-root");
     let project_dir = evidence.path().join("my-project");

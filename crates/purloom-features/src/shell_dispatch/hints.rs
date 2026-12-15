@@ -907,6 +907,20 @@ pub(crate) fn resolve_context_hint(
                 .modifiers("Drag Adjust · Shift Fine · DblClick Type"),
         );
     }
+    if id == device_dock::ID_CLIP_DOCK_MUTE {
+        let clip = vm
+            .selected_clip()
+            .filter(|clip| clip.kind == ClipKindVm::Audio)?;
+        return Some(
+            ContextHint::new("Clip", "片段静音")
+                .value(if clip.muted { "开启" } else { "关闭" })
+                .modifiers(if clip.muted {
+                    "单击 恢复当前片段"
+                } else {
+                    "单击 仅静音当前片段"
+                }),
+        );
+    }
     if id == device_dock::ID_CLIP_DOCK_LOOP || id == inspector::ID_INSP_CLIP_LOOP {
         let val =
             vm.selected_clip()
@@ -2036,6 +2050,28 @@ mod tests {
                 "单击 / Delete 键 删除全部选中的片段",
             ),
         ]
+    }
+
+    #[test]
+    fn mute_audio_clip_hint_identifies_the_primary_clip_only() {
+        let mut vm = vm_selecting(ClipKindVm::Audio, 3);
+        let id = device_dock::ID_CLIP_DOCK_MUTE;
+        for (muted, label, action) in [
+            (false, "关闭", "单击 仅静音当前片段"),
+            (true, "开启", "单击 恢复当前片段"),
+        ] {
+            vm.clips
+                .iter_mut()
+                .find(|clip| clip.id == vm.selected_clip_id)
+                .unwrap()
+                .muted = muted;
+            let values = footer_segments(&vm, id).unwrap();
+            assert_eq!(&values[1..], ["片段静音", label, action]);
+        }
+        let midi = vm_selecting(ClipKindVm::Midi, 1);
+        assert!(footer_segments(&midi, id).is_none());
+        vm.selected_clip_id = u64::MAX;
+        assert!(footer_segments(&vm, id).is_none());
     }
 
     #[test]

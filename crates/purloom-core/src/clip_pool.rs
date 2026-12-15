@@ -569,6 +569,30 @@ impl Project {
         })
     }
 
+    fn update_audio_mix_into(
+        &mut self,
+        clip: ClipId,
+        track: TrackId,
+        props: Option<crate::ClipMixProps>,
+        steps: &mut Vec<Step>,
+    ) -> Result<()> {
+        if self.clip_mix_props(clip).copied() != props {
+            steps
+                .push(self.apply_step_checked(Edit::SetClipMixProps { clip, props }, Some(track))?);
+        }
+        Ok(())
+    }
+
+    fn copy_audio_mix_into(
+        &mut self,
+        source: ClipId,
+        target: ClipId,
+        track: TrackId,
+        steps: &mut Vec<Step>,
+    ) -> Result<()> {
+        self.update_audio_mix_into(target, track, self.clip_mix_props(source).copied(), steps)
+    }
+
     pub(crate) fn apply_clear_launcher_slot_with_pool(
         &mut self,
         slot: LauncherSlot,
@@ -576,6 +600,7 @@ impl Project {
         self.run_atomic_steps(|this, steps| {
             if let Some(existing) = this.launcher_slots.get(&slot) {
                 let cid = existing.id();
+                steps.extend(this.clear_clip_production_steps(cid));
                 this.unlink_clip_into(cid, steps)?;
             }
             let inverse = this.apply_launcher_edit(slot, None)?;
@@ -620,6 +645,7 @@ impl Project {
                     _ => unreachable!(),
                 };
                 steps.push(dup_step);
+                self.copy_audio_mix_into(id, dup_id, track, steps)?;
                 steps.push(self.apply_step_checked(
                     Edit::SetClipPoolLink {
                         clip: dup_id,
@@ -842,14 +868,20 @@ impl Project {
     ) -> Result<()> {
         if let Some(existing) = self.launcher_slots.get(&slot) {
             let old_id = existing.id();
+            steps.extend(self.clear_clip_production_steps(old_id));
             self.unlink_clip_into(old_id, steps)?;
         }
         let step = self.copy_to_launcher(clip, slot)?;
-        let new_id = match &step.forward {
-            Edit::LauncherSlot { clip: Some(lc), .. } => lc.id(),
+        let (new_id, audio) = match &step.forward {
+            Edit::LauncherSlot { clip: Some(lc), .. } => {
+                (lc.id(), matches!(lc, LauncherClip::Audio(_)))
+            }
             _ => unreachable!(),
         };
         steps.push(step);
+        if audio {
+            self.copy_audio_mix_into(clip, new_id, slot.track, steps)?;
+        }
         if mode == ClipCopyMode::Link {
             let kind = match self.any_clip(clip) {
                 Some(AnyClip::Audio(..)) => ClipPoolKind::Audio,
@@ -1173,13 +1205,31 @@ impl Project {
 
             this.unlink_clip_into(id, steps)?;
             let split_steps = this.split_stretched(id, at)?;
-            let right_id = split_steps.iter().find_map(|s| match &s.forward {
-                Edit::RestoreClip { clip } => Some(clip.id),
-                _ => None,
-            });
+            let right_id = split_steps
+                .iter()
+                .find_map(|s| match &s.forward {
+                    Edit::RestoreClip { clip } => Some(clip.id),
+                    _ => None,
+                })
+                .expect("split produces right clip");
             steps.extend(split_steps);
+            if let Some(&mix) = this.clip_mix_props(id) {
+                let (left_mix, right_mix) =
+                    mix.split_at_lengths(Tick(at.0 - original.start.0), Tick(end.0 - at.0));
+                this.update_audio_mix_into(
+                    id,
+                    original.track,
+                    (!left_mix.is_default()).then_some(left_mix),
+                    steps,
+                )?;
+                this.update_audio_mix_into(
+                    right_id,
+                    original.track,
+                    (!right_mix.is_default()).then_some(right_mix),
+                    steps,
+                )?;
+            }
             if let Some(cid) = container_id {
-                let right_id = right_id.expect("split produces right clip");
                 let mut updated = this.containers[&cid].clone();
                 updated.children.push(right_id);
                 let container_step =

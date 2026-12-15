@@ -41,6 +41,10 @@ pub(crate) struct ProductionMetaDto {
 }
 
 impl ProductionMetaDto {
+    pub(crate) fn has_muted_clips(&self) -> bool {
+        self.clip_mix.iter().any(|entry| entry.muted)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.clip_mix.is_empty()
             && self.note_expressions.is_empty()
@@ -69,6 +73,8 @@ pub(crate) struct ClipMixEntryDto {
     pub(crate) loop_length_ticks: Option<i64>,
     pub(crate) reverse: bool,
     pub(crate) pitch_semitones: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) muted: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -343,7 +349,7 @@ pub(crate) const TRACK_IO_KEYS: [&str; 4] = ["track", "input", "output", "sidech
 pub(crate) const TRACK_INPUT_KEYS: [&str; 4] = ["kind", "channel", "pair", "track"];
 pub(crate) const TRACK_OUTPUT_KEYS: [&str; 3] = ["kind", "track", "pair"];
 pub(crate) const CLIP_COLOR_KEYS: [&str; 2] = ["clip", "color"];
-pub(crate) const CLIP_MIX_KEYS: [&str; 10] = [
+pub(crate) const CLIP_MIX_KEYS: [&str; 11] = [
     "clip",
     "fade_in_ticks",
     "fade_out_ticks",
@@ -354,6 +360,7 @@ pub(crate) const CLIP_MIX_KEYS: [&str; 10] = [
     "loop_length_ticks",
     "reverse",
     "pitch_semitones",
+    "muted",
 ];
 pub(crate) const EXPR_BREAKPOINT_KEYS: [&str; 3] = ["offset_ticks", "value", "curve"];
 pub(crate) const NOTE_EXPR_KEYS: [&str; 11] = [
@@ -636,6 +643,7 @@ pub(crate) fn production_dto(meta: &ProductionMeta) -> Option<ProductionMetaDto>
                 loop_length_ticks: props.loop_length_ticks.map(|tick| tick.0),
                 reverse: props.reverse,
                 pitch_semitones: props.pitch_semitones,
+                muted: props.muted,
             })
             .collect(),
         note_expressions: meta
@@ -797,6 +805,7 @@ pub(crate) fn build_production(dto: Option<ProductionMetaDto>) -> Result<Product
             loop_length_ticks: entry.loop_length_ticks.map(Tick),
             reverse: entry.reverse,
             pitch_semitones: entry.pitch_semitones,
+            muted: entry.muted,
         };
         props.validate()?;
         if clip_mix.insert(ClipId(entry.clip), props).is_some() {

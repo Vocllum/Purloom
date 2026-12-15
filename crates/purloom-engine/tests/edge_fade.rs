@@ -282,6 +282,7 @@ fn clip_mix_props_applies_gain_fade_curves_reverse_loop_and_pitch() {
             fade_in_curve: 0.75,
             fade_out_curve: -0.5,
             gain_db: -6.0206,
+            muted: false,
             loop_enabled: true,
             loop_length_ticks: Some(purloom_core::Tick(5)),
             reverse: true,

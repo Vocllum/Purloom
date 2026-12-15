@@ -435,6 +435,7 @@ fn dawproject_atomic_export_preserves_existing_target_on_failure_and_handles_war
                 track_id: "t1".to_owned(),
                 link_id: None,
                 reference_clip_id: None,
+                muted: false,
                 start: Tick(0),
                 length: Tick(960 * 4),
                 loop_start: None,
@@ -1088,4 +1089,260 @@ mod dawproject_staging {
         assert_eq!(fs::read(marker).unwrap(), b"untouched");
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
+}
+
+#[test]
+fn dawproject_clip_enable_roundtrips_per_instance_without_changing_linked_audio() {
+    let xml = br#"<Project version="1.0">
+      <Structure>
+        <Track id="t" name="Audio" contentType="audio"><Channel id="ch"><Devices>
+          <Utility id="u"><Parameters><RealParameter id="timeline_2" value="0.5"/></Parameters></Utility>
+        </Devices></Channel></Track>
+        <Track id="timeline_3" name="Unrelated notes" contentType="notes"/>
+      </Structure>
+      <Arrangement><Lanes track="t"><Clips>
+        <Clip id="source_muted" time="0" duration="1" enable="false">
+          <Audio timeUnit="seconds" duration="0.5" gain="-3.25"><File path="audio/t.wav"/></Audio>
+        </Clip>
+        <Clip id="alias_default" time="1" duration="1" reference="source_muted"/>
+        <Clip id="source_default" time="2" duration="1">
+          <Audio timeUnit="seconds" duration="0.5"><File path="audio/t.wav"/></Audio>
+        </Clip>
+        <Clip id="alias_muted" time="3" duration="1" enable="0" reference="source_default"/>
+        <Clip id="alias_enabled" time="4" duration="1" enable="true" reference="source_muted"/>
+      </Clips></Lanes>
+      <Lanes track="timeline_3"><Clips>
+        <Clip id="unrelated" time="0" duration="1"><Notes><Note id="timeline_1" key="60" time="0" duration="1"/></Notes></Clip>
+      </Clips></Lanes></Arrangement>
+      <Scenes><Scene id="timeline_4" name="Scene">
+        <ClipSlot track="t"><Clip id="launcher_muted" time="0" duration="1" enable="false" reference="source_default"/></ClipSlot>
+      </Scene></Scenes>
+    </Project>"#;
+    let archive = write_zip_entries(
+        [
+            ("project.xml", xml.as_slice()),
+            ("audio/t.wav", b"wav data"),
+        ],
+        ZipMethod::Stored,
+    )
+    .unwrap();
+    let (project, read_loss) = import_dawproject_bytes(&archive).unwrap();
+    assert!(read_loss.is_lossless(), "{read_loss:?}");
+    let src = &project.tracks[0].clips;
+    assert_eq!(src[0].content, src[1].content);
+    assert_eq!(src[0].link_id, src[1].link_id);
+    assert_eq!(src[0].link_id, src[4].link_id);
+    assert_eq!(src[2].link_id, src[3].link_id);
+    assert_eq!(src[2].link_id, project.launcher_slots[0].clip.link_id);
+    assert_eq!(project.assets.len(), 1);
+
+    let (exported, write_loss) = export_dawproject_bytes(&project).unwrap();
+    assert!(write_loss.is_lossless(), "{write_loss:?}");
+    let files = read_zip_entries(&exported, &ZipLimits::default()).unwrap();
+    let root = parse_xml(std::str::from_utf8(&files["project.xml"]).unwrap()).unwrap();
+    let clips = root
+        .child("Arrangement")
+        .unwrap()
+        .child("Lanes")
+        .unwrap()
+        .child("Clips")
+        .unwrap();
+    let by_id = |id: &str| {
+        clips
+            .children_named("Clip")
+            .find(|clip| clip.attr("id") == Some(id))
+            .unwrap()
+    };
+    assert_eq!(by_id("source_muted").attr("enable"), Some("false"));
+    assert_eq!(
+        by_id("source_muted")
+            .child("Audio")
+            .unwrap()
+            .attr("gain")
+            .unwrap()
+            .parse::<f64>()
+            .unwrap(),
+        -3.25
+    );
+    for id in ["alias_default", "alias_enabled", "source_default"] {
+        assert!(
+            !matches!(by_id(id).attr("enable"), Some("false" | "0")),
+            "{id} inherited mute"
+        );
+    }
+    let muted_timeline = by_id("source_muted")
+        .child("Audio")
+        .unwrap()
+        .attr("id")
+        .expect("shared audio must have a timeline ID");
+    let audible_timeline = by_id("source_default")
+        .child("Audio")
+        .unwrap()
+        .attr("id")
+        .expect("second pool needs its own audio timeline ID");
+    assert_ne!(muted_timeline, audible_timeline);
+    for collision in ["timeline_1", "timeline_2", "timeline_3", "timeline_4"] {
+        assert_ne!(collision, muted_timeline);
+        assert_ne!(collision, audible_timeline);
+    }
+    assert_eq!(
+        by_id("alias_default").attr("reference"),
+        Some(muted_timeline)
+    );
+    assert_eq!(
+        by_id("alias_muted").attr("reference"),
+        Some(audible_timeline)
+    );
+    assert_eq!(by_id("alias_muted").attr("enable"), Some("false"));
+    let launch = root
+        .child("Scenes")
+        .unwrap()
+        .child("Scene")
+        .unwrap()
+        .child("ClipSlot")
+        .unwrap()
+        .child("Clip")
+        .unwrap();
+    assert_eq!(launch.attr("reference"), Some(audible_timeline));
+    assert_eq!(launch.attr("enable"), Some("false"));
+    let (reopened, _) = import_dawproject_bytes(&exported).unwrap();
+    assert_eq!(reopened.tracks[1].id, "timeline_3");
+    assert_eq!(reopened.scenes[0].id, "timeline_4");
+    let ClipContent::Notes { notes, .. } = &reopened.tracks[1].clips[0].content else {
+        panic!("expected unrelated notes");
+    };
+    assert_eq!(notes[0].id, "timeline_1");
+    let DeviceIr::Builtin(utility) = &reopened.tracks[0].devices[0] else {
+        panic!("expected unrelated utility");
+    };
+    assert_eq!(utility.params[0].id, "timeline_2");
+}
+
+#[test]
+fn dawproject_audio_timeline_reference_import_keeps_instance_enable() {
+    let xml = br#"<Project version="1.0">
+      <Structure>
+        <Track id="other" name="Unrelated"/>
+        <Track id="takes" name="Takes" contentType="audio"/>
+      </Structure>
+      <Arrangement><Lanes timeUnit="beats"><Lanes track="takes"><Clips>
+        <Clip time="0" duration="1" contentTimeUnit="seconds" enable="false" reference="timeline_audio"/>
+        <Clip time="1" duration="1" contentTimeUnit="seconds">
+          <Audio id="timeline_audio" timeUnit="seconds" duration="0.5" channels="2" sampleRate="48000">
+            <File path="audio/t.wav"/>
+          </Audio>
+        </Clip>
+      </Clips></Lanes></Lanes></Arrangement>
+    </Project>"#;
+    let archive = write_zip_entries(
+        [
+            ("project.xml", xml.as_slice()),
+            ("audio/t.wav", b"source media"),
+        ],
+        ZipMethod::Stored,
+    )
+    .unwrap();
+    let (project, loss) = import_dawproject_bytes(&archive).unwrap();
+    assert!(loss.is_lossless(), "{loss:?}");
+    assert!(project.tracks[0].clips.is_empty());
+    let [alias, source] = project.tracks[1].clips.as_slice() else {
+        panic!("the standard arrangement lanes must contain its two audio instances");
+    };
+    assert!(alias.muted);
+    assert!(!source.muted);
+    assert_eq!(alias.start, Tick::ZERO);
+    assert_eq!(source.start, Tick(PPQ));
+    assert_eq!(alias.reference_clip_id.as_deref(), Some(source.id.as_str()));
+    assert_eq!(alias.link_id, source.link_id);
+    assert!(alias.link_id.is_some());
+    assert_eq!(alias.content, source.content);
+    let ClipContent::Audio(audio) = &alias.content else {
+        panic!("the linked instance must have playable audio content");
+    };
+    assert_eq!(audio.time_unit, TimeUnit::Seconds);
+    assert_eq!(audio.sample_rate, Some(48_000));
+    assert_eq!(audio.asset_id, project.assets[0].id);
+    assert_eq!(project.assets[0].bytes, b"source media");
+}
+
+#[test]
+fn dawproject_audio_warps_timeline_reference_preserves_points_and_enabled_alias() {
+    let xml = br#"<Project version="1.0">
+      <Structure><Track id="t" name="Takes" contentType="audio"/></Structure>
+      <Arrangement><Lanes track="t"><Clips>
+        <Clip id="warped_source" time="0" duration="2" enable="false">
+          <Warps id="warp_timeline" contentTimeUnit="seconds" timeUnit="beats">
+            <Audio id="raw_media" timeUnit="seconds" duration="0.5" channels="2" sampleRate="48000">
+              <File path="audio/t.wav"/>
+            </Audio>
+            <Warp time="0" contentTime="0"/>
+            <Warp time="2" contentTime="0.5"/>
+          </Warps>
+        </Clip>
+        <Clip id="enabled_alias" time="2" duration="2" enable="true" reference="warp_timeline"/>
+        <Clip id="legacy_alias" time="4" duration="2" enable="false" reference="enabled_alias"/>
+      </Clips></Lanes></Arrangement>
+    </Project>"#;
+    let archive = write_zip_entries(
+        [
+            ("project.xml", xml.as_slice()),
+            ("audio/t.wav", b"source media"),
+        ],
+        ZipMethod::Stored,
+    )
+    .unwrap();
+    let (project, loss) = import_dawproject_bytes(&archive).unwrap();
+    assert!(loss.is_lossless(), "{loss:?}");
+    let [source, enabled, legacy] = project.tracks[0].clips.as_slice() else {
+        panic!("expected one warped source and two linked instances");
+    };
+    assert!(source.muted && !enabled.muted && legacy.muted);
+    assert!(source.link_id.is_some());
+    assert_eq!(source.link_id, enabled.link_id);
+    assert_eq!(source.link_id, legacy.link_id);
+    assert_eq!(enabled.reference_clip_id.as_deref(), Some("warped_source"));
+    assert_eq!(legacy.reference_clip_id.as_deref(), Some("enabled_alias"));
+    assert_eq!(source.content, enabled.content);
+    assert_eq!(source.warp_markers, enabled.warp_markers);
+    assert_eq!(source.warp_markers, legacy.warp_markers);
+    assert_eq!(
+        enabled.warp_markers[1],
+        WarpMarkerIr {
+            beat_time: 2.0,
+            source_time: 0.5,
+            time_unit: TimeUnit::Seconds,
+        }
+    );
+
+    let (archive, loss) = export_dawproject_bytes(&project).unwrap();
+    assert!(loss.is_lossless(), "{loss:?}");
+    let files = read_zip_entries(&archive, &ZipLimits::default()).unwrap();
+    let root = parse_xml(std::str::from_utf8(&files["project.xml"]).unwrap()).unwrap();
+    let clips = root
+        .child("Arrangement")
+        .unwrap()
+        .child("Lanes")
+        .unwrap()
+        .child("Clips")
+        .unwrap();
+    let [source, enabled, legacy] = clips.children.as_slice() else {
+        panic!("expected one warped source and two exported references");
+    };
+    let warps = source.child("Warps").unwrap();
+    let target = warps.attr("id").expect("Warps must carry the IDREF target");
+    assert_ne!(Some(target), source.attr("id"));
+    assert_ne!(Some(target), warps.child("Audio").unwrap().attr("id"));
+    assert_eq!(enabled.attr("reference"), Some(target));
+    assert!(enabled.children.is_empty());
+    assert_eq!(legacy.attr("reference"), Some(target));
+    assert!(legacy.children.is_empty());
+    let (reopened, _) = import_dawproject_bytes(&archive).unwrap();
+    let [source, enabled, legacy] = reopened.tracks[0].clips.as_slice() else {
+        panic!("exported warp references must reopen as three clip instances");
+    };
+    assert!(source.muted && !enabled.muted && legacy.muted);
+    assert_eq!(source.link_id, enabled.link_id);
+    assert_eq!(source.link_id, legacy.link_id);
+    assert_eq!(source.warp_markers, enabled.warp_markers);
+    assert_eq!(source.warp_markers, legacy.warp_markers);
 }

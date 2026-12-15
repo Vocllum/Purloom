@@ -787,6 +787,7 @@ pub fn import_ump_events(events: &[UmpEvent]) -> Result<(InterchangeProject, Los
                 track_id: trk_id.clone(),
                 link_id: None,
                 reference_clip_id: None,
+                muted: false,
                 start: Tick::ZERO,
                 length: clip_len,
                 loop_start: None,

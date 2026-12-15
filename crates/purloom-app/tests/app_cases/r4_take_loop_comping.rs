@@ -489,6 +489,49 @@ fn comp_signal(studio: &Studio) -> Vec<f32> {
 }
 
 #[test]
+fn mute_audio_clip_freeze_tracks_only_audible_comp_edges_but_restores_every_pass() {
+    use purloom_app::studio::FreezeOptions;
+
+    for (index, begin, end) in [(0, 0, 3), (2, 1, 4)] {
+        let temp = TempDir::new("muted-swipes");
+        let (mut studio, track, _) = recorded_comp(&temp.0);
+        let active = studio.active_comp_segments(track);
+        let source = active
+            .iter()
+            .find(|s| s.lane_index == index)
+            .unwrap()
+            .clip_id;
+        assert!(
+            studio
+                .set_clip_mix_props(
+                    source,
+                    Some(purloom_core::ClipMixProps {
+                        muted: true,
+                        ..Default::default()
+                    })
+                )
+                .changed
+        );
+        let original = comp_signal(&studio);
+        let report = studio
+            .freeze_track(track, FreezeOptions::default().with_tail_seconds(0.0))
+            .unwrap();
+        assert_eq!(report.start_tick, Tick(PPQ * begin));
+        assert_eq!(report.content_end_tick, Tick(PPQ * end));
+        assert_eq!(report.frames, 3 * i64::from(report.sample_rate) / 2);
+        let sample = comp_signal(&studio);
+        for beat in 0..4 {
+            let at = (2 * beat + 1) * BAR_FRAMES as usize / 8;
+            assert!((sample[2 * at] - original[2 * at]).abs() < 1e-5);
+        }
+        let thaw = studio.unfreeze_track(track).unwrap();
+        assert_eq!(thaw.restored_audio_clips.len(), 3);
+        assert_eq!(studio.active_comp_segments(track).len(), 4);
+        assert!(comp_signal(&studio) == original);
+    }
+}
+
+#[test]
 fn frozen_comp_round_trip_restores_every_pass_and_swipe_with_new_clip_ids() {
     use purloom_app::studio::FreezeOptions;
 

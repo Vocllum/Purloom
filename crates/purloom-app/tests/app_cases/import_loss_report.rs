@@ -111,6 +111,7 @@ fn note_clip(id: &str, start: i64, length: i64, link: Option<u64>) -> ClipIr {
         track_id: "t1".to_owned(),
         link_id: link.map(ClipLinkId),
         reference_clip_id: None,
+        muted: false,
         start: IrTick(start),
         length: IrTick(length),
         loop_start: None,
@@ -136,6 +137,7 @@ fn audio_clip(id: &str, start: i64, link: u64) -> ClipIr {
         track_id: "t1".to_owned(),
         link_id: Some(ClipLinkId(link)),
         reference_clip_id: None,
+        muted: false,
         start: IrTick(start),
         length: IrTick(PPQ * 4),
         loop_start: None,
@@ -997,6 +999,7 @@ fn q9_report_covers_all_degraded_and_dropped_categories_with_unified_severity() 
                 track_id: "t1".to_owned(),
                 link_id: None,
                 reference_clip_id: Some("ref_x".to_owned()),
+                muted: false,
                 start: IrTick(0),
                 length: IrTick(PPQ),
                 loop_start: Some(IrTick(0)),
@@ -1017,6 +1020,7 @@ fn q9_report_covers_all_degraded_and_dropped_categories_with_unified_severity() 
                 track_id: "t1".to_owned(),
                 link_id: None,
                 reference_clip_id: None,
+                muted: false,
                 start: IrTick(0),
                 length: IrTick(PPQ * 4),
                 loop_start: None,
@@ -1141,4 +1145,162 @@ fn q9_report_covers_all_degraded_and_dropped_categories_with_unified_severity() 
     let zh = purloom_app::studio::interchange::format_loss_report_notice_zh("MIDI", &report)
         .expect("non-lossless report produces Chinese notice");
     assert!(zh.contains("已丢弃") && zh.contains("降级"), "{zh}");
+}
+
+#[test]
+fn q9_audio_clip_mute_roundtrips_through_native_arrangement_links_and_launcher_at_zero_gain() {
+    use purloom_interchange::xml::parse_xml;
+    use purloom_interchange::zip_container::{
+        read_zip_entries, write_zip_entries, ZipLimits, ZipMethod,
+    };
+
+    let dir = TempDir::new("audio-clip-enable");
+    let xml = br#"<Project version="1.0">
+      <Structure><Track id="t" name="Audio" contentType="audio"/></Structure>
+      <Arrangement><Lanes track="t"><Clips>
+        <Clip id="source" time="0" duration="1" enable="false">
+          <Audio timeUnit="seconds" duration="0.5" gain="0"><File path="audio/shared.wav"/></Audio>
+        </Clip>
+        <Clip id="arr_alias" time="1" duration="1" reference="source"/>
+      </Clips></Lanes></Arrangement>
+      <Scenes><Scene id="s" name="Scene">
+        <ClipSlot track="t"><Clip id="slot_alias" time="0" duration="1" enable="false" reference="source"/></ClipSlot>
+      </Scene></Scenes>
+    </Project>"#;
+    let wav = encode_wav(&vec![0.25; 48_000], 48_000);
+    let archive = write_zip_entries(
+        [
+            ("project.xml", xml.as_slice()),
+            ("audio/shared.wav", wav.as_slice()),
+        ],
+        ZipMethod::Stored,
+    )
+    .unwrap();
+    let (ir, parse_loss) = import_dawproject_bytes(&archive).unwrap();
+    assert!(parse_loss.is_lossless(), "{parse_loss:?}");
+    let (project, _, loss) = interchange_to_project_in_folder(&ir, &dir.0).unwrap();
+    assert!(loss.is_lossless(), "{loss:?}");
+    let root = project
+        .clips()
+        .values()
+        .find(|clip| clip.start == Tick(0))
+        .unwrap();
+    let alias = project
+        .clips()
+        .values()
+        .find(|clip| clip.start == Tick(PPQ))
+        .unwrap();
+    let slot = project.launcher_slots().values().next().unwrap().id();
+    assert_eq!(root.asset, alias.asset);
+    assert_eq!(
+        project.clip_links().get(&root.id),
+        project.clip_links().get(&alias.id)
+    );
+    assert_eq!(
+        project.clip_links().get(&root.id),
+        project.clip_links().get(&slot)
+    );
+    assert!(project.clip_links().contains_key(&root.id));
+    assert_eq!(
+        project
+            .clip_mix_props(root.id)
+            .expect("muted audio needs properties even with zero dB gain")
+            .gain_db,
+        0.0
+    );
+    assert_eq!(
+        project
+            .clip_mix_props(slot)
+            .expect("zero dB mute must reach the launcher copy")
+            .gain_db,
+        0.0
+    );
+    assert!(project
+        .clip_mix_props(alias.id)
+        .is_none_or(|p| p.gain_db == 0.0));
+
+    let (out_ir, export_loss) =
+        project_to_interchange(&project, Some(&dir.0), NoteTimingMode::ClipRelative);
+    assert!(export_loss.is_lossless(), "{export_loss:?}");
+    let (out, encode_loss) = export_dawproject_bytes(&out_ir).unwrap();
+    assert!(encode_loss.is_lossless(), "{encode_loss:?}");
+    let entries = read_zip_entries(&out, &ZipLimits::default()).unwrap();
+    let root_tag = parse_xml(std::str::from_utf8(&entries["project.xml"]).unwrap()).unwrap();
+    let arrangement = root_tag
+        .child("Arrangement")
+        .unwrap()
+        .child("Lanes")
+        .unwrap()
+        .child("Clips")
+        .unwrap();
+    let by_id = |id: ClipId| {
+        let name = format!("aclip_{}", id.0);
+        arrangement
+            .children_named("Clip")
+            .find(|clip| clip.attr("id") == Some(name.as_str()))
+            .unwrap()
+    };
+    let source = by_id(root.id);
+    assert_eq!(source.attr("enable"), Some("false"));
+    let audible = by_id(alias.id);
+    assert!(!matches!(audible.attr("enable"), Some("false" | "0")));
+    let timeline = source
+        .child("Audio")
+        .unwrap()
+        .attr("id")
+        .expect("native linked audio must have a timeline target");
+    assert_eq!(audible.attr("reference"), Some(timeline));
+    let launcher = root_tag
+        .child("Scenes")
+        .unwrap()
+        .child("Scene")
+        .unwrap()
+        .child("ClipSlot")
+        .unwrap()
+        .child("Clip")
+        .unwrap();
+    assert_eq!(launcher.attr("enable"), Some("false"));
+    assert_eq!(launcher.attr("reference"), Some(timeline));
+}
+
+#[test]
+fn q9_reports_unsupported_note_and_container_clip_mute_without_losing_the_notes() {
+    use purloom_interchange::zip_container::{write_zip_entries, ZipMethod};
+
+    let xml = br#"<Project version="1.0">
+      <Structure><Track id="t" name="Notes" contentType="notes"/></Structure>
+      <Arrangement><Lanes track="t"><Clips>
+        <Clip id="muted_notes" time="0" duration="1" enable="false">
+          <Notes><Note time="0" duration="0.5" key="60"/></Notes>
+        </Clip>
+        <Clip id="muted_container" time="1" duration="1" enable="false"><Clips>
+          <Clip id="child_notes" time="0" duration="1"><Notes><Note time="0" duration="0.5" key="64"/></Notes></Clip>
+        </Clips></Clip>
+      </Clips></Lanes></Arrangement>
+    </Project>"#;
+    let archive = write_zip_entries([("project.xml", xml.as_slice())], ZipMethod::Stored).unwrap();
+    let (ir, _) = import_dawproject_bytes(&archive).unwrap();
+    let (project, loss) = interchange_to_project(&ir).unwrap();
+    let mut keys: Vec<_> = project
+        .note_clips()
+        .values()
+        .flat_map(|clip| clip.notes().iter().map(|note| note.key))
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, [60, 64]);
+    assert!(!loss.is_lossless());
+    for (id, domain) in [
+        ("muted_notes", LossDomain::Note),
+        ("muted_container", LossDomain::Metadata),
+    ] {
+        let locator = format!("Clip[{id}].Mute");
+        assert!(
+            loss.items
+                .iter()
+                .any(|entry| entry.source_locator == locator
+                    && entry.severity == LossSeverity::Dropped
+                    && entry.domain == domain),
+            "{locator}: {loss:?}"
+        );
+    }
 }

@@ -8,7 +8,7 @@ use crate::model::within_cap;
 use crate::{tree_cost, Error, InvariantViolation, Result, MAX_ASSETS, MAX_CLIPS, MAX_TRACKS, PPQ};
 
 pub(crate) const CURRENT_VERSION: u64 = 1;
-pub(crate) const READER_VERSION: u64 = crate::SAVED_INSERT_READER_VERSION;
+pub(crate) const READER_VERSION: u64 = crate::CLIP_MUTE_READER_VERSION;
 
 const V0_SAMPLE_RATE: u32 = 48_000;
 const V0_MILLI_BPM: u32 = 120_000;

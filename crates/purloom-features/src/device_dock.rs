@@ -984,8 +984,8 @@ fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> 
     } else {
         open_edit_btn.x - 6.0
     };
-    let mute_w = 44.0_f32.min((mute_x_end - header_rect.x - 120.0).max(0.0));
-    let mute_btn = if mute_w >= 28.0 {
+    let mute_w = 60.0_f32.min((mute_x_end - header_rect.x - 120.0).max(0.0));
+    let mute_btn = if vm.selected_clip_id == clip.id && mute_w >= 28.0 {
         Rect::new(mute_x_end - mute_w, btn_y, mute_w, 22.0)
     } else {
         Rect::ZERO
@@ -3384,7 +3384,11 @@ fn paint_clip_dock_editor(
         draw_pill_button(
             ctx,
             clip_ed.mute_btn,
-            Some(if clip.muted { "已静音" } else { "静音" }),
+            Some(if clip.muted && clip_ed.mute_btn.width >= 56.0 {
+                "已静音"
+            } else {
+                "静音"
+            }),
             None,
             if clip.muted {
                 PillVariant::Tinted(pal.record)

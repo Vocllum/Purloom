@@ -859,6 +859,164 @@ fn add_print_reference(studio: &mut Studio, track: TrackId, folder: &Path) -> Cl
         .unwrap()
 }
 
+#[test]
+fn mute_audio_clip_distant_tail_does_not_lengthen_a_print_or_create_an_empty_freeze() {
+    let temp = TempDir::new("muted-tail");
+    let mut studio = Studio::from_project(
+        Project::new(),
+        BTreeMap::new(),
+        temp.0.clone(),
+        Services::headless(),
+    );
+    let track = TrackId(
+        studio
+            .commit(Command::AddTrack {
+                name: "Vocal".into(),
+            })
+            .changes
+            .created[0],
+    );
+    let first = add_print_reference(&mut studio, track, &temp.0);
+    let first_end = studio.project().clip_end(first).unwrap();
+    let asset = studio.project().clips()[&first].asset;
+    let tail = studio
+        .create_audio_clip(track, asset, Tick(PPQ * 32), 0, 4096)
+        .unwrap();
+    let mix = purloom_core::ClipMixProps {
+        muted: true,
+        ..Default::default()
+    };
+    assert!(studio.set_clip_mix_props(tail, Some(mix)).changed);
+    let report = studio
+        .freeze_track(track, FreezeOptions::default().with_tail_seconds(0.0))
+        .unwrap();
+    assert_eq!(report.start_tick, Tick::ZERO);
+    assert_eq!(report.content_end_tick, first_end);
+    assert_eq!(
+        studio
+            .frozen_track_record(track)
+            .unwrap()
+            .original_audio_clips
+            .len(),
+        2
+    );
+    studio.unfreeze_track(track).unwrap();
+    let early = studio
+        .project()
+        .clips_on_track(track)
+        .find(|clip| clip.start == Tick::ZERO)
+        .unwrap()
+        .id;
+    assert!(studio.set_clip_mix_props(early, Some(mix)).changed);
+    let before = print_media(&temp.0);
+    let project = studio.project().snapshot();
+    let empty = studio.freeze_track(track, FreezeOptions::default().with_tail_seconds(0.0));
+    assert!(matches!(empty, Err(FreezeError::EmptyTrack(id)) if id == track));
+    assert!(print_media(&temp.0) == before);
+    assert_eq!(studio.project(), &project);
+}
+
+#[test]
+fn mute_audio_clip_survives_freeze_reopen_and_thaw_without_affecting_its_neighbor() {
+    let temp = TempDir::new("mute-freeze");
+    let mut studio = Studio::from_project(
+        Project::new(),
+        BTreeMap::new(),
+        temp.0.clone(),
+        Services::headless(),
+    );
+    let track = TrackId(
+        studio
+            .commit(Command::AddTrack {
+                name: "Vocal".into(),
+            })
+            .changes
+            .created[0],
+    );
+    let first = add_print_reference(&mut studio, track, &temp.0);
+    let asset = studio.project().clips()[&first].asset;
+    let rate = studio.project().preferred_sample_rate();
+    let beat = studio
+        .project()
+        .tempo_map()
+        .at_rate(rate)
+        .unwrap()
+        .frame_at(Tick(PPQ));
+    studio
+        .create_audio_clip(track, asset, Tick(PPQ), 0, 4096)
+        .unwrap();
+    let mix = purloom_core::ClipMixProps {
+        muted: true,
+        gain_db: -4.5,
+        reverse: true,
+        ..Default::default()
+    };
+    assert!(studio.set_clip_mix_props(first, Some(mix)).changed);
+    let render =
+        |s: &Studio| render_project_span(s.project(), &temp.0, rate, 0, beat as u64 + 4096);
+    let check = |y: &[f32]| {
+        assert!(rms(&y[256..8064]) < 1e-7);
+        assert!(rms(&y[2 * beat as usize + 256..2 * beat as usize + 8064]) > 0.05);
+    };
+    let dry = render(&studio);
+    check(&dry);
+    studio
+        .freeze_track(track, FreezeOptions::default().with_tail_seconds(0.0))
+        .unwrap();
+    let record = studio.frozen_track_record(track).unwrap().clone();
+    assert_eq!(
+        record
+            .original_audio_clips
+            .iter()
+            .find(|clip| clip.original_clip_id == first)
+            .unwrap()
+            .mix_props,
+        Some(mix)
+    );
+    check(&render(&studio));
+    let file = temp.0.join("project.purloom");
+    save_atomic(studio.project(), &file).unwrap();
+    let mut restored = Studio::open_folder(&temp.0, Services::headless()).unwrap();
+    assert_eq!(restored.frozen_track_record(track), Some(&record));
+    let suite = restored
+        .project()
+        .device(record.snapshot_device_id)
+        .unwrap()
+        .inner
+        .as_deref()
+        .unwrap();
+    assert!(suite
+        .panels
+        .iter()
+        .all(|panel| panel.name != FREEZE_SNAPSHOT_PANEL_NAME));
+    restored.unfreeze_track(track).unwrap();
+    let first_copy = restored
+        .project()
+        .clips_on_track(track)
+        .find(|c| c.start == Tick(0))
+        .unwrap()
+        .id;
+    assert_eq!(restored.project().clips_on_track(track).count(), 2);
+    assert_eq!(restored.clip_mix_props(first_copy), mix);
+    assert_eq!(render(&restored), dry);
+    assert!(restored.undo().changed);
+    assert!(restored.is_track_frozen(track));
+    assert!(restored.redo().changed);
+    assert_eq!(render(&restored), dry);
+    let unmuted = purloom_core::ClipMixProps {
+        muted: false,
+        ..mix
+    };
+    assert!(
+        restored
+            .set_clip_mix_props(first_copy, Some(unmuted))
+            .changed
+    );
+    let audible = render(&restored);
+    assert!(rms(&audible[256..8064]) > 0.025);
+    assert_eq!(audible[2 * beat as usize..], dry[2 * beat as usize..]);
+}
+
 fn print_media(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let media = folder.join("media");
     if !media.exists() {
@@ -1108,7 +1266,20 @@ fn same_track_print_accepts_a_live_nested_kit_but_not_a_missing_sample() {
     assert!(print_media(&temp.0) == media);
 }
 
+enum DisconnectedInput {
+    Missing,
+    MutedMissing,
+    MutedChanged,
+}
+
 fn with_missing_wav(check: impl FnOnce(&mut Studio, TrackId, [ClipId; 2])) {
+    with_disconnected_input(DisconnectedInput::Missing, check);
+}
+
+fn with_disconnected_input(
+    source: DisconnectedInput,
+    check: impl FnOnce(&mut Studio, TrackId, [ClipId; 2]),
+) {
     use purloom_audio_io::{encode_wav, import_wav_into, Dither, OutputFormat};
 
     let temp = TempDir::new("partial-audio");
@@ -1148,11 +1319,23 @@ fn with_missing_wav(check: impl FnOnce(&mut Studio, TrackId, [ClipId; 2])) {
         .unwrap()
         .frame_at(Tick(PPQ));
     assert!(rms(&render_project_span(&project, &temp.0, rate, later, 4096)) > 0.1);
-    fs::rename(
-        temp.0.join(&project.assets()[&asset].rel_path),
-        temp.0.join("disconnected.wav"),
-    )
-    .unwrap();
+    let source_path = temp.0.join(&project.assets()[&asset].rel_path);
+    fs::rename(&source_path, temp.0.join("disconnected.wav")).unwrap();
+    if matches!(source, DisconnectedInput::MutedChanged) {
+        fs::write(
+            &source_path,
+            encode_wav(&[-0.25; 4096], 1, rate, OutputFormat::Float32, Dither::None).unwrap(),
+        )
+        .unwrap();
+    }
+    if !matches!(source, DisconnectedInput::Missing) {
+        let mix = purloom_core::ClipMixProps {
+            muted: true,
+            ..Default::default()
+        };
+        assert!(studio.set_clip_mix_props(second, Some(mix)).changed);
+    }
+    let project = studio.project().snapshot();
     assert!(rms(&render_project_span(&project, &temp.0, rate, 0, 4096)) > 0.01);
     assert!(rms(&render_project_span(&project, &temp.0, rate, later, 4096)) < 1e-7);
     let before = print_media(&temp.0);
@@ -1200,6 +1383,51 @@ fn missing_wav_blocks_partial_audio_consolidation() {
 fn missing_wav_blocks_partial_whole_track_bounce() {
     with_missing_wav(|studio, track, _| {
         let edit = studio.bounce_selection_or_track(track, &[], None);
+        assert!(
+            !edit.changed && edit.message.as_deref().is_some_and(|s| s.contains("素材")),
+            "{edit:?}"
+        );
+    });
+}
+
+#[test]
+fn mute_audio_clip_offline_original_cannot_trap_a_track_in_freeze() {
+    for loss in [
+        DisconnectedInput::MutedMissing,
+        DisconnectedInput::MutedChanged,
+    ] {
+        with_disconnected_input(loss, |studio, track, _| {
+            let result =
+                studio.freeze_track(track, FreezeOptions::default().with_tail_seconds(0.0));
+            assert!(
+                matches!(&result, Err(FreezeError::Render(msg)) if msg.contains("素材")),
+                "{result:?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn mute_audio_clip_offline_original_cannot_be_discarded_by_a_replacement() {
+    with_disconnected_input(DisconnectedInput::MutedMissing, |studio, track, _| {
+        let result = studio.bounce_range_in_place(
+            track,
+            Tick(0),
+            Tick(2 * PPQ),
+            BounceTarget::ReplaceOnTrack,
+            FreezeOptions::default().with_tail_seconds(0.0),
+        );
+        assert!(
+            matches!(&result, Err(FreezeError::Render(msg)) if msg.contains("素材")),
+            "{result:?}"
+        );
+    });
+}
+
+#[test]
+fn mute_audio_clip_changed_original_cannot_be_discarded_by_consolidation() {
+    with_disconnected_input(DisconnectedInput::MutedChanged, |studio, _, clips| {
+        let edit = studio.consolidate_clips(&clips, None);
         assert!(
             !edit.changed && edit.message.as_deref().is_some_and(|s| s.contains("素材")),
             "{edit:?}"

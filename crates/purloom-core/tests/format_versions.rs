@@ -205,7 +205,7 @@ fn min_reader_is_required_for_a_newer_file_and_may_not_be_zero() {
 
 #[test]
 fn a_file_needing_a_newer_reader_is_refused_before_its_structure_is_looked_at() {
-    let too_new = purloom_core::SAVED_INSERT_READER_VERSION + 1;
+    let too_new = purloom_core::CLIP_MUTE_READER_VERSION + 1;
     for (version, min_reader) in [
         (too_new + 1, too_new),
         (too_new, too_new),

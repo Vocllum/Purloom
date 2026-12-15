@@ -1328,6 +1328,10 @@ pub enum V2Action {
         clip_id: u64,
         custom_color: Option<[u8; 4]>,
     },
+    SetAudioClipMuted {
+        clip_id: u64,
+        muted: bool,
+    },
     SetClipProperties {
         clip_id: u64,
         start_tick: Option<f64>,

@@ -1940,7 +1940,7 @@ impl Project {
         })
     }
 
-    fn clear_clip_production_steps(&mut self, clip: ClipId) -> Vec<Step> {
+    pub(crate) fn clear_clip_production_steps(&mut self, clip: ClipId) -> Vec<Step> {
         let mut steps = Vec::new();
         let track = self.clip_track(clip);
         if let Some(old) = self.production.clip_mix.remove(&clip) {

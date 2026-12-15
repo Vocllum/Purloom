@@ -4757,8 +4757,15 @@ impl V2Workbench {
                     return true;
                 }
                 if id == device_dock::ID_CLIP_DOCK_MUTE {
-                    if let Some(clip) = self.vm.clips.iter_mut().find(|c| c.id == cid) {
-                        clip.muted = !clip.muted;
+                    if let Some(clip) = self
+                        .vm
+                        .selected_clip()
+                        .filter(|clip| clip.id == cid && clip.kind == ClipKindVm::Audio)
+                    {
+                        actions.push(V2Action::SetAudioClipMuted {
+                            clip_id: cid,
+                            muted: !clip.muted,
+                        });
                     }
                     return true;
                 }
@@ -5760,6 +5767,65 @@ mod w2_4_tests {
         let before_link = wb.clip_dock.extras(cid).envelope_linked;
         let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(link_r.center()));
         assert_eq!(wb.clip_dock.extras(cid).envelope_linked, !before_link);
+    }
+
+    #[test]
+    fn clip_dock_mute_waits_for_document_projection_and_rejects_fallback_clips() {
+        let mut vm = crate::snapshot::test_fixture_vm();
+        let index = vm
+            .clips
+            .iter()
+            .position(|clip| clip.kind == crate::snapshot::ClipKindVm::Audio)
+            .unwrap();
+        let audio = vm.clips.remove(index);
+        let cid = audio.id;
+        assert!(!audio.muted);
+        vm.selected_clip_id = cid;
+        vm.selected_clip_ids = vec![cid];
+        vm.selected_track_id = audio.track_id;
+        vm.clips.insert(0, audio);
+        let mut wb = V2Workbench::bundled_for_tests(vm);
+        wb.workspace.reduced_motion = true;
+        wb.workspace.bottom_open = true;
+        wb.workspace.bottom_tab = BottomTab::Clip;
+        wb.frame(960, 600, 1., 0.016, &[]);
+        let mute = wb.hits.get(device_dock::ID_CLIP_DOCK_MUTE).unwrap().rect;
+        assert!(mute.width >= 56.0);
+        assert_eq!(
+            wb.hits
+                .hit(mute.center(), purloom_ui_core::Sense::CLICK)
+                .unwrap()
+                .id,
+            device_dock::ID_CLIP_DOCK_MUTE
+        );
+
+        let click = wb.frame(960, 600, 1., 0.016, &click_at(mute.center()));
+        assert!(!wb.vm.selected_clip().unwrap().muted);
+        assert_eq!(
+            click.actions,
+            [V2Action::SetAudioClipMuted {
+                clip_id: cid,
+                muted: true
+            }]
+        );
+        wb.frame(960, 600, 1., 0.016, &[]);
+        assert!(!wb.vm.selected_clip().unwrap().muted);
+
+        wb.vm.selected_clip_id = u64::MAX;
+        wb.vm.selected_clip_ids.clear();
+        wb.frame(960, 600, 1., 0.016, &[]);
+        assert!(wb.hits.get(device_dock::ID_CLIP_DOCK_MUTE).is_none());
+
+        let note = wb
+            .vm
+            .clips
+            .iter()
+            .find(|clip| clip.kind == crate::snapshot::ClipKindVm::Midi)
+            .unwrap();
+        wb.vm.selected_clip_id = note.id;
+        wb.vm.selected_track_id = note.track_id;
+        wb.frame(960, 600, 1., 0.016, &[]);
+        assert!(wb.hits.get(device_dock::ID_CLIP_DOCK_MUTE).is_none());
     }
 
     #[test]
