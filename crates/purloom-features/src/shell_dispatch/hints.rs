@@ -875,24 +875,51 @@ pub(crate) fn resolve_context_hint(
                 .modifiers("Click Toggle"),
         );
     }
+    if id == inspector::ID_INSP_CLIP_OFFSET {
+        let clip = vm
+            .clip_edit_target()
+            .filter(|clip| clip.kind == ClipKindVm::Audio)?;
+        let hint = ContextHint::new("片段", "源偏移");
+        if vm.multi_select.clips.count > 1 && vm.multi_select.clips.offset_mixed {
+            return Some(hint.value("多种偏移"));
+        }
+        let value = if clip.source_rate_hz > 0 {
+            format!(
+                "{} · {} 帧 · {} Hz",
+                clip.source_offset_label(),
+                clip.source_offset_ticks,
+                clip.source_rate_hz
+            )
+        } else {
+            format!("{} 帧", clip.source_offset_ticks)
+        };
+        return Some(hint.value(value));
+    }
     if id == device_dock::ID_CLIP_DOCK_GAIN || id == inspector::ID_INSP_CLIP_GAIN {
         let val = vm
-            .selected_clip()
+            .clip_edit_target()
             .map_or_else(|| "—".to_owned(), |c| format!("{:+.1} dB", c.gain_db));
         return Some(
-            ContextHint::new("Clip", "片段增益")
+            ContextHint::new("片段", "片段增益")
                 .value(val)
                 .modifiers("Drag Adjust · Shift Fine · DblClick Type/Reset"),
         );
     }
     if id == device_dock::ID_CLIP_DOCK_TRANSPOSE || id == inspector::ID_INSP_CLIP_TRANSPOSE {
-        let val = vm
-            .selected_clip()
-            .map_or_else(|| "—".to_owned(), |c| format!("{:+} st", c.transpose));
+        let val = vm.clip_edit_target().map_or_else(
+            || "—".to_owned(),
+            |c| {
+                if c.fine_pitch_cents == 0 || id == device_dock::ID_CLIP_DOCK_TRANSPOSE {
+                    format!("{:+} 半音", c.transpose)
+                } else {
+                    format!("{:+.2} 半音", c.pitch())
+                }
+            },
+        );
         return Some(
-            ContextHint::new("Clip", "片段移调")
+            ContextHint::new("片段", "片段移调")
                 .value(val)
-                .modifiers("Drag Adjust · Scroll Step · DblClick Type/Reset"),
+                .modifiers("拖动调整 · 滚轮步进 · 双击输入"),
         );
     }
     if id == device_dock::ID_CLIP_DOCK_FADE_IN || id == comping::ID_COMP_SCRUB_FADE_IN {

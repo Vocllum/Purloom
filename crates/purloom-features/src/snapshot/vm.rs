@@ -442,6 +442,10 @@ impl StudioViewModel {
                 transpose,
                 fine_pitch_cents,
                 source_offset_ticks: clip.source_offset,
+                source_rate_hz: project
+                    .assets()
+                    .get(&clip.asset)
+                    .map_or(0, |asset| asset.sample_rate),
                 loop_enabled: mix.is_some_and(|m| m.loop_enabled),
                 stretch_mode,
                 peaks: Vec::new(),
@@ -491,6 +495,7 @@ impl StudioViewModel {
                 transpose: mix.map_or(0, |m| m.pitch_semitones.round() as i32),
                 fine_pitch_cents: 0,
                 source_offset_ticks: 0,
+                source_rate_hz: 0,
                 loop_enabled: mix.is_some_and(|m| m.loop_enabled),
                 stretch_mode: String::new(),
                 peaks: Vec::new(),

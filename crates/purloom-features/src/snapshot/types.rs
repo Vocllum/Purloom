@@ -282,6 +282,7 @@ pub struct ClipVm {
     pub transpose: i32,
     pub fine_pitch_cents: i32,
     pub source_offset_ticks: i64,
+    pub source_rate_hz: u32,
     pub loop_enabled: bool,
     pub stretch_mode: String,
     pub peaks: Vec<(f32, f32)>,
@@ -289,6 +290,50 @@ pub struct ClipVm {
 }
 
 impl ClipVm {
+    pub(crate) fn source_offset_label(&self) -> String {
+        let frames = self.source_offset_ticks.max(0);
+        if frames == 0 {
+            return "0 ms".into();
+        }
+        if self.source_rate_hz == 0 {
+            return format!("{frames} fr");
+        }
+        let seconds = frames as f64 / self.source_rate_hz as f64;
+        if seconds < 0.001 {
+            format!("{frames} fr")
+        } else if seconds < 1. {
+            format!("{:.0} ms", seconds * 1000.)
+        } else if seconds < 60. {
+            format!("{seconds:.3} s")
+        } else {
+            let tenths = (seconds * 10.).round() as u64;
+            if tenths < 36000 {
+                format!(
+                    "{:02}:{:02}.{}",
+                    tenths / 600,
+                    tenths / 10 % 60,
+                    tenths % 10
+                )
+            } else {
+                format!(
+                    "{}:{:02}:{:02}",
+                    tenths / 36000,
+                    tenths / 600 % 60,
+                    tenths / 10 % 60
+                )
+            }
+        }
+    }
+
+    fn same_offset_as(&self, other: &Self) -> bool {
+        if self.source_rate_hz == 0 || other.source_rate_hz == 0 {
+            return self.source_offset_ticks == other.source_offset_ticks
+                && (self.source_offset_ticks == 0 || self.source_rate_hz == other.source_rate_hz);
+        }
+        i128::from(self.source_offset_ticks) * i128::from(other.source_rate_hz)
+            == i128::from(other.source_offset_ticks) * i128::from(self.source_rate_hz)
+    }
+
     pub fn pitch_parts(pitch: f32) -> (i32, i32) {
         let cents = (pitch.clamp(
             purloom_core::CLIP_PITCH_MIN_SEMITONES,
@@ -1930,11 +1975,8 @@ impl StudioViewModel {
                     .iter()
                     .any(|c| (c.length_ticks - f.length_ticks).abs() > 1e-2)
             }),
-            offset_mixed: first_clip.is_some_and(|f| {
-                sel_clips
-                    .iter()
-                    .any(|c| c.source_offset_ticks != f.source_offset_ticks)
-            }),
+            offset_mixed: first_clip
+                .is_some_and(|f| sel_clips.iter().any(|c| !c.same_offset_as(f))),
             loop_enabled_mixed: first_clip
                 .is_some_and(|f| sel_clips.iter().any(|c| c.loop_enabled != f.loop_enabled)),
             loop_bars_mixed: first_clip

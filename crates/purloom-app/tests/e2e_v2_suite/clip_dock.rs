@@ -720,3 +720,40 @@ fn fine_tuning_does_not_apply_to_midi_or_reset_unrelated_properties() {
     app.dispatch(&[V2Action::Undo]);
     assert_eq!(app.studio().clip_mix_props(id), mix);
 }
+
+#[test]
+fn inspector_offset_reports_audio_frames_at_the_native_rate_not_musical_ticks() {
+    use purloom_features::ControlPhase;
+    use purloom_ui_core::WidgetId;
+    let dir = crate::harness::TempDir::new("clip_offset");
+    let (mut app, id) = tone_editor(&dir, 440.);
+    app.dispatch(&[V2Action::SetClipProperties {
+        clip_id: id.0,
+        start_tick: None,
+        length_ticks: None,
+        source_offset_ticks: Some(12000),
+        loop_enabled: None,
+        loop_bars: None,
+        gain_db: None,
+        transpose: None,
+        phase: ControlPhase::End,
+    }]);
+    let before = app.studio().edits();
+    let offset = WidgetId::named("inspector.clip.source_offset");
+    let stack = app.hit_stack();
+    let hit = stack
+        .get(offset)
+        .expect("audio offset should explain frame units");
+    assert_eq!(hit.sense, Sense::HOVER);
+    app.hover_widget(offset);
+    let hint = app.workbench().workspace.hover_hint.as_deref().unwrap();
+    assert!(
+        hint.contains("250 ms") && hint.contains("12000 帧") && hint.contains("48000 Hz"),
+        "{hint}"
+    );
+    app.click_widget(offset);
+    assert_eq!(app.studio().edits(), before);
+    assert_eq!(app.studio().project().clips()[&id].source_offset, 12000);
+    let (midi, _) = editor(ClipKindVm::Midi, 960, 600);
+    assert!(midi.hit_stack().get(offset).is_none());
+}

@@ -41,6 +41,7 @@ pub const ID_ADD_DEVICE: WidgetId = WidgetId::named("inspector.add_device");
 pub const ID_ADD_SEND: WidgetId = WidgetId::named("inspector.add_send");
 pub const ID_DEVICE_ROW_BASE: WidgetId = WidgetId::named("inspector.device");
 pub const ID_SEND_KNOB_BASE: WidgetId = WidgetId::named("inspector.send");
+pub const ID_INSP_CLIP_OFFSET: WidgetId = WidgetId::named("inspector.clip.source_offset");
 pub const ID_INSP_CLIP_LOOP: WidgetId = WidgetId::named("inspector.clip.loop");
 pub const ID_INSP_CLIP_GAIN: WidgetId = WidgetId::named("inspector.clip.gain");
 pub const ID_INSP_CLIP_TRANSPOSE: WidgetId = WidgetId::named("inspector.clip.transpose");
@@ -187,6 +188,7 @@ pub struct InspectorHits {
     pub send_knobs: Vec<(u64, Rect)>,
     pub add_device: Rect,
     pub add_send: Rect,
+    pub clip_offset: Rect,
     pub clip_loop: Rect,
     pub clip_gain: Rect,
     pub clip_transpose: Rect,
@@ -271,6 +273,7 @@ pub(crate) fn layout_inspector_selection(
     };
 
     let mut y = card_r.bottom() + 10.0;
+    let mut clip_offset = Rect::ZERO;
     let mut clip_loop = Rect::ZERO;
     let mut clip_gain = Rect::ZERO;
     let mut clip_transpose = Rect::ZERO;
@@ -309,6 +312,8 @@ pub(crate) fn layout_inspector_selection(
         if let Some(clip) = inspector_clip(vm) {
             let property_y = y + 18. + (clip_rows - 1.) * 36. + 14.;
             if clip.kind == ClipKindVm::Audio {
+                clip_offset =
+                    Rect::new(rect.x + pad + (cw3 + gap3) * 2., property_y - 36., cw3, 20.);
                 clip_loop = Rect::new(rect.x + pad, property_y, cw3, 20.0);
                 clip_gain = Rect::new(rect.x + pad + (cw3 + gap3), property_y, cw3, 20.0);
             }
@@ -391,6 +396,7 @@ pub(crate) fn layout_inspector_selection(
         send_knobs,
         add_device,
         add_send,
+        clip_offset,
         clip_loop,
         clip_gain,
         clip_transpose,
@@ -455,6 +461,12 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
         }
     }
     for (id, r, sense, cur) in [
+        (
+            ID_INSP_CLIP_OFFSET,
+            layout.clip_offset,
+            Sense::HOVER,
+            CursorIcon::Default,
+        ),
         (
             ID_INSP_CLIP_LOOP,
             layout.clip_loop,
@@ -867,8 +879,6 @@ pub fn paint_inspector(
         );
         y += 18.0;
 
-        let meter = vm.meter_num.max(1);
-        let beat_ticks = vm.beat_ticks();
         let multi_clip = clip_count > 1;
         let (
             start_str,
@@ -897,16 +907,16 @@ pub fn paint_inspector(
                 s_mix,
                 vm.musical_duration(c.start_tick, c.length_ticks),
                 l_mix,
-                format_ticks_dur(c.source_offset_ticks.max(0) as f64, meter, beat_ticks),
+                c.source_offset_label(),
                 o_mix,
                 format!("{loop_dot} {}", c.loop_label(vm, c.loop_ticks())),
                 lp_mix,
-                format!("{:.1} dB", c.gain_db),
+                format!("{:.1}", c.gain_db),
                 g_mix,
                 if c.fine_pitch_cents == 0 {
-                    format!("{} 半音", c.transpose)
+                    format!("{:+}", c.transpose)
                 } else {
-                    format!("{:+.2} st", c.pitch())
+                    format!("{:+.2}", c.pitch())
                 },
                 t_mix,
             )
@@ -937,22 +947,23 @@ pub fn paint_inspector(
                 [
                     ("起点", &start_str, None, start_mix),
                     ("长度", &len_str, None, len_mix),
-                    ("移调", &trans_str, transpose_id, trans_mix),
+                    ("移调 · 半音", &trans_str, transpose_id, trans_mix),
                 ],
                 input,
             );
             y += 36.;
         } else {
-            draw_3col_mixed_fields(
+            draw_3col_fields_with_ids(
                 ctx,
                 rect.x + pad,
                 y,
                 inner_w,
                 [
-                    ("起点", &start_str, start_mix),
-                    ("长度", &len_str, len_mix),
-                    ("偏移", &off_str, off_mix),
+                    ("起点", &start_str, None, start_mix),
+                    ("长度", &len_str, None, len_mix),
+                    ("源偏移", &off_str, None, off_mix),
                 ],
+                input,
             );
             y += 36.;
             draw_3col_fields_with_ids(
@@ -968,12 +979,12 @@ pub fn paint_inspector(
                         loop_mix,
                     ),
                     (
-                        "增益",
+                        "增益 · dB",
                         &gain_str,
                         (!layout.clip_gain.is_empty()).then_some(ID_INSP_CLIP_GAIN),
                         gain_mix,
                     ),
-                    ("移调", &trans_str, transpose_id, trans_mix),
+                    ("移调 · 半音", &trans_str, transpose_id, trans_mix),
                 ],
                 input,
             );
@@ -1352,16 +1363,6 @@ fn draw_3col_mixed_fields(
     }
 }
 
-fn format_ticks_dur(ticks: f64, meter_num: u8, beat_ticks: f64) -> String {
-    let beats = (ticks / beat_ticks.max(1.0)).max(0.0);
-    let m = f64::from(meter_num.max(1));
-    let bars = (beats / m).floor() as u32;
-    let rem = beats % m;
-    let beat = rem.floor() as u32;
-    let sub = (rem.fract() * 4.0).floor() as u32;
-    format!("{bars}.{beat}.{sub}")
-}
-
 #[cfg(test)]
 mod tests {
     use purloom_ui_core::{TextEngine, ThemeCraft, ThemeId};
@@ -1371,6 +1372,39 @@ mod tests {
         format_hybrid_input_label, histogram_apply_humanize, histogram_apply_offset,
         histogram_apply_spread, ClipVm, MidiNoteVm, TrackVm, HISTOGRAM_BINS,
     };
+
+    #[test]
+    fn audio_offsets_compare_time_not_raw_sample_counts() {
+        let mut vm = crate::snapshot::test_fixture_vm();
+        let mut a = ClipVm {
+            id: 1,
+            kind: ClipKindVm::Audio,
+            source_offset_ticks: 12000,
+            source_rate_hz: 48000,
+            ..Default::default()
+        };
+        let mut b = ClipVm {
+            id: 2,
+            kind: ClipKindVm::Audio,
+            source_offset_ticks: 11025,
+            source_rate_hz: 44100,
+            ..Default::default()
+        };
+        assert_eq!(a.source_offset_label(), "250 ms");
+        assert_eq!(b.source_offset_label(), a.source_offset_label());
+        vm.clips = vec![a.clone(), b.clone()];
+        vm.selected_clip_id = 1;
+        vm.selected_clip_ids = vec![1, 2];
+        assert!(!vm.compute_multi_select_summary().clips.offset_mixed);
+        vm.clips[1].source_offset_ticks = 12000;
+        assert!(vm.compute_multi_select_summary().clips.offset_mixed);
+        b.source_offset_ticks = 1;
+        assert_eq!(b.source_offset_label(), "1 fr");
+        a.source_offset_ticks = 48000 * 65;
+        assert_eq!(a.source_offset_label(), "01:05.0");
+        a.source_rate_hz = 0;
+        assert_eq!(a.source_offset_label(), "3120000 fr");
+    }
 
     #[test]
     fn inspector_times_follow_the_midi_editors_project_measures() {
