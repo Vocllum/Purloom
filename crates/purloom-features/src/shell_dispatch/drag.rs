@@ -6,7 +6,7 @@ use purloom_gfx::{Point, Rect, SpringSpec};
 use purloom_ui_core::{rubber_band_clamp, WorkspaceMsg, PPQ};
 use purloom_widgets::{fader_norm_to_db, knob_drag_delta, scrub_delta};
 
-use crate::arranger::ArrangerLayout;
+use crate::arranger::{hit_smart_clip_zone, ArrangerLayout, SmartClipZone};
 use crate::comping::{self, CompLayout};
 use crate::device_dock::DockLayout;
 use crate::piano_roll::{self, PianoRollLayout};
@@ -18,17 +18,6 @@ use crate::snapshot::{
 };
 
 use super::{ActiveDrag, FINE_SLIDER_MUL, MIXER_FADER_CAP_H};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SmartClipZone {
-    TrimLeft,
-    TrimRight,
-    FadeIn,
-    FadeOut,
-    LoopBrace,
-    Move,
-    TimeSelect,
-}
 
 #[derive(Clone, Copy, Debug)]
 struct ClipDragSession {
@@ -66,58 +55,6 @@ fn clip_drag_key(clip_id: u64, press_pos: Option<Point>, start_tick: f64) -> (u6
         u64::from(p.y.to_bits()),
         start_tick.to_bits(),
     )
-}
-
-fn hit_smart_clip_zone(cr: Rect, pos: Point, fade_in_px: f32, fade_out_px: f32) -> SmartClipZone {
-    let header_h = if cr.height >= 34.0 {
-        17.0
-    } else {
-        (cr.height * 0.42).clamp(11.0, 16.0)
-    };
-    let top_y = cr.y + header_h;
-    let max_fade = cr.width * 0.45;
-    let fi = fade_in_px.clamp(0.0, max_fade);
-    let fo = fade_out_px.clamp(0.0, max_fade);
-
-    let edge_w = if cr.width >= 24.0 {
-        6.0
-    } else {
-        (cr.width * 0.22).clamp(2.0, 6.0)
-    };
-    if pos.x <= cr.x + edge_w {
-        return SmartClipZone::TrimLeft;
-    }
-    if pos.x >= cr.right() - edge_w {
-        return SmartClipZone::TrimRight;
-    }
-
-    if cr.width > 28.0 {
-        let fi_c = Point::new(cr.x + fi.max(5.0), top_y + 4.0);
-        if (pos.x - fi_c.x).hypot(pos.y - fi_c.y) <= 7.0
-            || (fi < 6.0 && pos.x >= cr.x + edge_w && pos.x <= cr.x + 14.0 && pos.y <= top_y + 7.0)
-        {
-            return SmartClipZone::FadeIn;
-        }
-        let fo_c = Point::new(cr.right() - fo.max(5.0), top_y + 4.0);
-        if (pos.x - fo_c.x).hypot(pos.y - fo_c.y) <= 7.0
-            || (fo < 6.0
-                && pos.x <= cr.right() - edge_w
-                && pos.x >= cr.right() - 14.0
-                && pos.y <= top_y + 7.0)
-        {
-            return SmartClipZone::FadeOut;
-        }
-    }
-
-    if cr.width > 28.0 && cr.height >= 24.0 && pos.y <= cr.y + 5.0 {
-        return SmartClipZone::LoopBrace;
-    }
-
-    if cr.height >= 28.0 && pos.y > cr.y + cr.height * 0.56 {
-        SmartClipZone::TimeSelect
-    } else {
-        SmartClipZone::Move
-    }
 }
 
 fn snap_arranger_tick(
@@ -470,7 +407,7 @@ pub(crate) fn format_param_readout(p: &DeviceParamVm, norm: f32) -> String {
             } else {
                 fader_norm_to_db(t)
             };
-            if db <= -59.5 {
+            if !has_real_range && db <= -59.5 {
                 "-inf dB".to_owned()
             } else if p.bipolar || db > 0.05 {
                 format!("{db:+.1} dB")
@@ -2351,6 +2288,24 @@ mod tests {
     use crate::arranger;
     use crate::mixer;
     use purloom_ui_core::{InputEvent, Key, Modifiers, PointerButton};
+
+    #[test]
+    fn gain_readouts_do_not_replace_real_quiet_parameters_with_fader_silence() {
+        let mut p = crate::snapshot::test_fixture_vm()
+            .devices
+            .remove(0)
+            .params
+            .remove(0);
+        p.key = "gain_db".into();
+        p.unit = "dB".into();
+        p.min = -120.0;
+        p.max = 24.0;
+        p.bipolar = true;
+        for db in [-119.0, -90.0, -60.0, -24.0, -3.0, 3.0] {
+            p.value = (db - p.min) / (p.max - p.min);
+            assert_eq!(format_param_readout(&p, p.value), format!("{db:+.1} dB"));
+        }
+    }
 
     fn drag_seq(from: Point, to: Point, mods: Modifiers) -> [InputEvent; 4] {
         let mid = Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5);

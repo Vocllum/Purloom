@@ -80,8 +80,8 @@ enum HistContext {
 
 fn resolve_summary(vm: &StudioViewModel) -> MultiSelectSummaryVm {
     let eff_notes = vm.effective_selected_note_ids().len();
-    let eff_clips = vm.effective_selected_clip_ids().len();
-    let eff_tracks = vm.effective_selected_track_ids().len();
+    let eff_clips = vm.clip_selection().len();
+    let eff_tracks = vm.track_selection().len();
     if vm.multi_select.notes.count == eff_notes
         && vm.multi_select.clips.count == eff_clips
         && vm.multi_select.tracks.count == eff_tracks
@@ -655,7 +655,6 @@ pub fn paint_inspector(
         false,
     );
 
-    // Selected clip/track borderless header block (2.5px track-color bar + subtle bottom hairline)
     layout.panels.paint(ctx, ws, input);
     ctx.cmds.push(Command::PushClip(layout.panels.upper));
     let upper_start = ctx.cmds.len();
@@ -666,11 +665,21 @@ pub fn paint_inspector(
         50.0,
     );
     let track_color = vm.track_color(vm.selected_track_id, ctx.theme);
-    ctx.cmds.push(Command::Rect {
-        rect: Rect::new(card_r.x + 2.0, card_r.y + 6.0, 2.5, card_r.height - 14.0),
-        radius: 1.25,
-        color: track_color,
-    });
+    let identity = crate::track_identity::TrackIdentity::find(vm, vm.selected_track_id);
+    let left = if let Some(mark) =
+        identity.filter(|_| summary.tracks.count <= 1 && summary.clips.count <= 1)
+    {
+        let rect = Rect::new(
+            card_r.x + 1.0,
+            card_r.y + 4.0,
+            crate::track_identity::WIDTH,
+            card_r.height - 10.0,
+        );
+        mark.paint(ctx, rect, true, false);
+        rect.right() + crate::track_identity::GAP
+    } else {
+        card_r.x + 2.0
+    };
     ctx.cmds.push(Command::Line {
         from: purloom_gfx::Point::new(card_r.x, card_r.bottom()),
         to: purloom_gfx::Point::new(card_r.right(), card_r.bottom()),
@@ -700,21 +709,17 @@ pub fn paint_inspector(
         inspector_header_texts(vm)
     };
 
-    let right_reserve = if is_hybrid || multi_badge.is_some() {
-        100.0
-    } else {
-        50.0
-    };
+    let right = layout.swatch_rect.x
+        - if is_hybrid || multi_badge.is_some() {
+            60.0
+        } else {
+            6.0
+        };
     let title_style = type_scale::LABEL_13.with_weight(600).with_size(13.5);
     ctx.text.draw_label(
         &clip_title,
         &title_style,
-        Rect::new(
-            card_r.x + 10.0,
-            card_r.y + 5.0,
-            (card_r.width - right_reserve).max(40.0),
-            20.0,
-        ),
+        Rect::new(left, card_r.y + 5.0, (right - left).max(0.0), 20.0),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
@@ -723,9 +728,9 @@ pub fn paint_inspector(
         &clip_sub,
         &type_scale::CAPTION_10,
         Rect::new(
-            card_r.x + 10.0,
+            left,
             card_r.y + 26.0,
-            (card_r.width - 50.0).max(40.0),
+            (layout.swatch_rect.x - 6.0 - left).max(0.0),
             15.0,
         ),
         TextAlign::Start,

@@ -18,6 +18,7 @@ pub mod shell;
 pub mod sidebar;
 pub mod snapshot;
 pub mod topbar;
+mod track_identity;
 
 pub use dialogs_settings::{
     BackdropPresetKind, ClapCrashBannerVm, ClapPluginEntryVm, ClapPluginStatusVm,

@@ -124,28 +124,37 @@ pub fn draw_vertical_fader(
     let usable_h = (slot.height - cap_h).max(1.0);
     let y_for_norm = |n: f32| slot.y + cap_h * 0.5 + (1.0 - n.clamp(0.0, 1.0)) * usable_h;
 
-    // 1. Scale ticks (`+6 / 0 / -12 / -24 / -48`)
     if spec.show_ticks && body.width > tick_w + cap_w {
+        let unity = y_for_norm(db_to_fader_norm(0.0));
+        let mut last = f32::NEG_INFINITY;
         for &(db, label) in FADER_TICKS {
             let y = y_for_norm(db_to_fader_norm(db));
-            let is_unity = db.abs() < 0.01;
-            let tick_c = if is_unity { pal.sub } else { pal.line_strong };
+            let at_unity = db == 0.0;
+            let available = (y - unity).abs();
+            let major = at_unity || (available >= 12.0 && y - last >= 12.0);
+            if !major && (usable_h < 18.0 || available < 3.0) {
+                continue;
+            }
+            let mark = if at_unity { pal.sub } else { pal.line_strong };
             ctx.cmds.push(Command::Line {
-                from: Point::new(slot.x - 7.0, y),
-                to: Point::new(slot.x - 2.0, y),
-                width: if is_unity { 1.25 } else { 0.75 },
-                color: tick_c.with_alpha(tick_c.a * alpha_mul),
+                from: Point::new(slot.x - if major { 10.0 } else { 7.0 }, y),
+                to: Point::new(slot.x - 3.0, y),
+                width: if at_unity { 1.25 } else { 0.75 },
+                color: mark.with_alpha(mark.a * alpha_mul),
             });
-            let tr = Rect::new(body.x, y - 6.0, (slot.x - body.x - 9.0).max(0.0), 12.0);
-            let label_c = if is_unity { pal.sub } else { pal.muted };
-            ctx.text.draw_label(
-                label,
-                &type_scale::CAPTION_10,
-                tr,
-                TextAlign::End,
-                label_c.with_alpha(label_c.a * alpha_mul),
-                ctx.cmds,
-            );
+            if major {
+                let ink = if at_unity { pal.ink } else { pal.sub };
+                let style = type_scale::CAPTION_10.with_weight(if at_unity { 600 } else { 400 });
+                ctx.text.draw_label(
+                    label,
+                    &style,
+                    Rect::new(body.x, y - 6.0, (slot.x - body.x - 12.0).max(0.0), 12.0),
+                    TextAlign::End,
+                    ink.with_alpha(ink.a * alpha_mul),
+                    ctx.cmds,
+                );
+                last = y;
+            }
         }
     }
 

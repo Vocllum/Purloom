@@ -1829,10 +1829,13 @@ impl V2Controller {
         } else {
             None
         };
-        if self.browser_preview_request.is_none() {
+        if self.browser_preview_request.is_some() {
+            self.workbench.confirm_browser_audition(item_id);
+            true
+        } else {
             self.workbench.clear_browser_audition();
+            false
         }
-        self.browser_preview_request.is_some()
     }
 
     fn start_preview_for_entry(&mut self, item_id: u64) -> bool {

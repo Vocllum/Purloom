@@ -4,7 +4,7 @@
 use purloom_gfx::{Point, Rect};
 use purloom_ui_core::{WidgetId, PPQ};
 
-use crate::arranger;
+use crate::arranger::{self, SmartClipZone};
 use crate::comping;
 use crate::device_dock;
 use crate::footer::{
@@ -86,84 +86,21 @@ impl ContextHint {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HoverClipZone {
-    TrimLeft,
-    TrimRight,
-    FadeIn,
-    FadeOut,
-    LoopBrace,
-    Move,
-    TimeSelect,
-    Slice,
-}
-
-fn detect_hover_clip_zone(
-    vm: &StudioViewModel,
-    clip: &ClipVm,
-    cr: Rect,
-    pos: Option<Point>,
-) -> HoverClipZone {
-    if vm.edit_tool == EditTool::Slice {
-        return HoverClipZone::Slice;
-    }
-    let Some(pos) = pos else {
-        return HoverClipZone::Move;
+fn detect_hover_clip_zone(clip: &ClipVm, cr: Rect, pos: Option<Point>) -> SmartClipZone {
+    let Some(pos) = pos.filter(|_| !cr.is_empty()) else {
+        return SmartClipZone::Move;
     };
-    if cr.is_empty() {
-        return HoverClipZone::Move;
-    }
-    let header_h = if cr.height >= 34.0 {
-        17.0
-    } else {
-        (cr.height * 0.42).clamp(11.0, 16.0)
-    };
-    let top_y = cr.y + header_h;
     let ppt = if clip.length_ticks > 1.0 && cr.width > 6.0 {
         f64::from(cr.width) / clip.length_ticks
     } else {
         180.0 / (PPQ * 4.0)
     };
-    let max_fade = cr.width * 0.45;
-    let fi = ((clip.fade_in_ticks * ppt) as f32).clamp(0.0, max_fade);
-    let fo = ((clip.fade_out_ticks * ppt) as f32).clamp(0.0, max_fade);
-    let edge_w = if cr.width >= 24.0 {
-        6.0
-    } else {
-        (cr.width * 0.22).clamp(2.0, 6.0)
-    };
-
-    if pos.x <= cr.x + edge_w {
-        return HoverClipZone::TrimLeft;
-    }
-    if pos.x >= cr.right() - edge_w {
-        return HoverClipZone::TrimRight;
-    }
-    if cr.width > 28.0 {
-        let fi_c = Point::new(cr.x + fi.max(5.0), top_y + 4.0);
-        if (pos.x - fi_c.x).hypot(pos.y - fi_c.y) <= 7.0
-            || (fi < 6.0 && pos.x >= cr.x + edge_w && pos.x <= cr.x + 14.0 && pos.y <= top_y + 7.0)
-        {
-            return HoverClipZone::FadeIn;
-        }
-        let fo_c = Point::new(cr.right() - fo.max(5.0), top_y + 4.0);
-        if (pos.x - fo_c.x).hypot(pos.y - fo_c.y) <= 7.0
-            || (fo < 6.0
-                && pos.x <= cr.right() - edge_w
-                && pos.x >= cr.right() - 14.0
-                && pos.y <= top_y + 7.0)
-        {
-            return HoverClipZone::FadeOut;
-        }
-    }
-    if cr.width > 28.0 && cr.height >= 24.0 && pos.y <= cr.y + 5.0 {
-        return HoverClipZone::LoopBrace;
-    }
-    if cr.height >= 28.0 && pos.y > cr.y + cr.height * 0.56 {
-        HoverClipZone::TimeSelect
-    } else {
-        HoverClipZone::Move
-    }
+    arranger::hit_smart_clip_zone(
+        cr,
+        pos,
+        (clip.fade_in_ticks * ppt) as f32,
+        (clip.fade_out_ticks * ppt) as f32,
+    )
 }
 
 fn format_pan_label(pan: f32) -> String {
@@ -800,35 +737,39 @@ pub(crate) fn resolve_context_hint(
             let len_bars = clip.length_ticks / bar_ticks;
             let end_bar = start_bar + len_bars;
             let ms_per_tick = 60_000.0 / (vm.bpm.max(20.0) * PPQ);
-            let zone = detect_hover_clip_zone(vm, clip, clip_rect.unwrap_or(Rect::ZERO), pointer);
+            let zone = detect_hover_clip_zone(clip, clip_rect.unwrap_or(Rect::ZERO), pointer);
             let path = format!("{tr_name} / {}", clip.title);
+            if vm.edit_tool == EditTool::Slice {
+                return Some(
+                    ContextHint::new(path, "切片分割 (Slice)")
+                        .value(format!("{start_bar:.2}–{end_bar:.2} 小节"))
+                        .modifiers("Click/Drag Split · Shift Unsnapped · Esc Cancel"),
+                );
+            }
             return Some(match zone {
-                HoverClipZone::TrimLeft => ContextHint::new(path, "左边缘裁剪 (Trim Start)")
+                SmartClipZone::TrimLeft => ContextHint::new(path, "左边缘裁剪 (Trim Start)")
                     .value(format!("起点 {start_bar:.2} · 长 {len_bars:.2} 小节"))
                     .modifiers("Drag Trim · Shift Fine (No Snap) · Esc Cancel"),
-                HoverClipZone::TrimRight => ContextHint::new(path, "右边缘裁剪 (Trim End)")
+                SmartClipZone::TrimRight => ContextHint::new(path, "右边缘裁剪 (Trim End)")
                     .value(format!("长度 {len_bars:.2} 小节"))
                     .modifiers("Drag Trim · Shift Fine (No Snap) · Esc Cancel"),
-                HoverClipZone::FadeIn => ContextHint::new(path, "淡入角标 (Fade In)")
+                SmartClipZone::FadeIn => ContextHint::new(path, "淡入角标 (Fade In)")
                     .value(format!("{:.0} ms", clip.fade_in_ticks * ms_per_tick))
                     .modifiers("Drag Fade Curve · Shift Fine · Esc Cancel"),
-                HoverClipZone::FadeOut => ContextHint::new(path, "淡出角标 (Fade Out)")
+                SmartClipZone::FadeOut => ContextHint::new(path, "淡出角标 (Fade Out)")
                     .value(format!("{:.0} ms", clip.fade_out_ticks * ms_per_tick))
                     .modifiers("Drag Fade Curve · Shift Fine · Esc Cancel"),
-                HoverClipZone::LoopBrace => ContextHint::new(path, "循环标尺 (Loop Brace)")
+                SmartClipZone::LoopBrace => ContextHint::new(path, "循环标尺 (Loop Brace)")
                     .value(format!(
                         "{:.2} 小节 ({})",
                         clip.loop_bars,
                         if clip.loop_enabled { "开" } else { "关" }
                     ))
                     .modifiers("Drag Loop Length · Shift Fine · Esc Cancel"),
-                HoverClipZone::TimeSelect => ContextHint::new(path, "片段时间选区 (Time Select)")
+                SmartClipZone::TimeSelect => ContextHint::new(path, "片段时间选区 (Time Select)")
                     .value(format!("{start_bar:.2}–{end_bar:.2} 小节"))
                     .modifiers("Drag Select Loop · Upper Half Move · DblClick Edit"),
-                HoverClipZone::Slice => ContextHint::new(path, "切片分割 (Slice)")
-                    .value(format!("{start_bar:.2}–{end_bar:.2} 小节"))
-                    .modifiers("Click/Drag Split · Shift Unsnapped · Esc Cancel"),
-                HoverClipZone::Move => {
+                SmartClipZone::Move => {
                     let kind = match clip.kind {
                         ClipKindVm::Audio => "Audio",
                         ClipKindVm::Midi => "MIDI",
@@ -1566,8 +1507,8 @@ pub(crate) fn resolve_context_hint(
     // --- Sidebar (Browser / Project) & Command Bar ---
     if id == sidebar::ID_SEARCH || id == sidebar::ID_SEARCH_CLEAR {
         return Some(
-            ContextHint::new("Browser", "搜索设备、预设与采样")
-                .modifiers("Type Filter · Esc Clear"),
+            ContextHint::new("资源浏览器", "搜索设备、预设与采样")
+                .modifiers("↑↓ 选择 · 回车确认 · Esc 退出搜索"),
         );
     }
     if id == sidebar::ID_TAB_ASSISTANT {
@@ -1583,34 +1524,39 @@ pub(crate) fn resolve_context_hint(
         ));
     }
     if id == sidebar::ID_TAB_BROWSER {
-        return Some(ContextHint::new("Sidebar", "资源浏览器标签页").modifiers("Click Switch"));
+        return Some(ContextHint::new("侧栏", "资源浏览器").modifiers("单击切换"));
     }
     if id == sidebar::ID_TAB_PROJECT {
-        return Some(ContextHint::new("Sidebar", "工程概览与导出标签页").modifiers("Click Switch"));
+        return Some(ContextHint::new("侧栏", "工程概览与导出").modifiers("单击切换"));
     }
-    for idx in 0..5_u64 {
-        if id == sidebar::ID_CAT_BASE.child(idx) {
-            return Some(ContextHint::new("Browser", "分类筛选").modifiers("Click Filter"));
-        }
-    }
-    if id == sidebar::ID_SUBCAT_ALL
-        || id == sidebar::ID_SUBCAT_INSTRUMENTS
-        || id == sidebar::ID_SUBCAT_EFFECTS
-    {
-        return Some(ContextHint::new("Browser", "设备子分类").modifiers("Click Filter"));
+    if sidebar::category_for_button(id).is_some() {
+        return Some(
+            ContextHint::new("资源浏览器", "切换分类").modifiers("单击或回车确认 · ↑↓ 选择条目"),
+        );
     }
     for item in &vm.browser_items {
         if id == sidebar::ID_ITEM_BASE.child(item.id) {
             return Some(
-                ContextHint::new("Browser", item.name.clone())
+                ContextHint::new("资源浏览器", item.name.clone())
                     .value(item.subtitle.clone())
-                    .modifiers("Click Audition · DblClick/Drag Insert to Track or Dock"),
+                    .modifiers(
+                        if sidebar::is_auditionable_item(item, vm.browser_category) {
+                            "右方向键试听或停止 · 双击插入"
+                        } else if item.entry_key.starts_with("file:proj:") {
+                            "双击打开工程"
+                        } else if item.entry_key.starts_with("file:midi:") {
+                            "双击导入 MIDI"
+                        } else if item.category == crate::snapshot::BrowserCategory::Presets {
+                            "双击加载预设"
+                        } else {
+                            "双击插入当前轨 · 拖到轨道或机架"
+                        },
+                    ),
             );
         }
         if id == sidebar::ID_ITEM_AUDITION_BASE.child(item.id) {
             return Some(
-                ContextHint::new("Browser / Cue", item.name.clone())
-                    .modifiers("Click Toggle Preview Audition"),
+                ContextHint::new("独立试听", item.name.clone()).modifiers("单击试听或停止"),
             );
         }
     }

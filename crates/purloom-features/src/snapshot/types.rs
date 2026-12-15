@@ -967,6 +967,7 @@ pub struct StudioViewModel {
     pub follow_playhead: bool,
     pub groove_pct: u32,
     pub bpm: f64,
+    pub timeline: super::TimelineMap,
     pub meter_num: u8,
     pub meter_den: u8,
     pub key_signature: String,
@@ -1653,23 +1654,31 @@ impl StudioViewModel {
     /// Returns all currently selected track IDs, falling back to `selected_track_id` when
     /// `selected_track_ids` is empty.
     pub fn effective_selected_track_ids(&self) -> Vec<u64> {
+        self.track_selection().to_vec()
+    }
+
+    pub(crate) fn track_selection(&self) -> &[u64] {
         if !self.selected_track_ids.is_empty() {
-            self.selected_track_ids.clone()
+            &self.selected_track_ids
         } else if self.selected_track_id != 0 {
-            vec![self.selected_track_id]
+            std::slice::from_ref(&self.selected_track_id)
         } else {
-            Vec::new()
+            &[]
         }
     }
 
     /// Selected clip IDs; `selected_clip_ids` counts only while it holds `selected_clip_id`.
     pub fn effective_selected_clip_ids(&self) -> Vec<u64> {
+        self.clip_selection().to_vec()
+    }
+
+    pub(crate) fn clip_selection(&self) -> &[u64] {
         if self.selected_clip_id == 0 {
-            Vec::new()
+            &[]
         } else if self.selected_clip_ids.contains(&self.selected_clip_id) {
-            self.selected_clip_ids.clone()
+            &self.selected_clip_ids
         } else {
-            vec![self.selected_clip_id]
+            std::slice::from_ref(&self.selected_clip_id)
         }
     }
 
@@ -1740,7 +1749,7 @@ impl StudioViewModel {
             pitch_bend_cents: HistogramSummaryVm::from_values_auto(&note_bend),
         };
 
-        let clip_ids = self.effective_selected_clip_ids();
+        let clip_ids = self.clip_selection();
         let sel_clips: Vec<&ClipVm> = self
             .clips
             .iter()
@@ -1797,7 +1806,7 @@ impl StudioViewModel {
             fade_out_beats: HistogramSummaryVm::from_values_auto(&clip_fo),
         };
 
-        let track_ids = self.effective_selected_track_ids();
+        let track_ids = self.track_selection();
         let sel_tracks: Vec<&TrackVm> = self
             .tracks
             .iter()

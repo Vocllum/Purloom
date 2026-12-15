@@ -13,9 +13,9 @@
 "panels":[{"id":4,"name":"Gain","schema":1,"bindings":[{"control":"gain_db","exposed":"gain_db"}],"blob":{"layout":"row"}}],
 "presets":[
 {"id":5,"name":"Init","values":{"gain_db":0.8333333333333334}},
-{"id":6,"name":"Trim -6 dB","values":{"gain_db":0.75}},
-{"id":7,"name":"Boost +3 dB","values":{"gain_db":0.875}},
-{"id":8,"name":"Soft Pad -12 dB","values":{"gain_db":0.6666666666666666}}
+{"id":6,"name":"Trim -6 dB","values":{"gain_db":0.7916666666666666}},
+{"id":7,"name":"Boost +3 dB","values":{"gain_db":0.8541666666666666}},
+{"id":8,"name":"Soft Pad -12 dB","values":{"gain_db":0.75}}
 ],
 "origin":{"kind":"purloom.gain-effect","version":1}
 },

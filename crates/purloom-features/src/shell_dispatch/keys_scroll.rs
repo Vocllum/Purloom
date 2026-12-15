@@ -219,12 +219,35 @@ impl V2Workbench {
             return;
         }
 
+        let header_target = || {
+            let wid = focus?;
+            if wid == mixer::ID_MIX_STRIP_BASE.child(mixer::SYNTH_MASTER_TRACK_ID) {
+                return Some(mixer::SYNTH_MASTER_TRACK_ID);
+            }
+            self.vm
+                .tracks
+                .iter()
+                .find(|track| {
+                    wid == arranger::ID_TRACK_BASE.child(track.id)
+                        || wid == mixer::ID_MIX_STRIP_BASE.child(track.id)
+                })
+                .map(|t| t.id)
+        };
+
         match key {
             Key::Space => {
                 self.vm.playing = !self.vm.playing;
                 actions.push(V2Action::TogglePlay);
             }
             Key::Delete => {
+                let target = header_target();
+                if target.is_some_and(|id| {
+                    id != self.vm.selected_track_id
+                        || !self.vm.track_selection().contains(&id)
+                        || !focus.is_some_and(|wid| self.hits.get(wid).is_some())
+                }) {
+                    return;
+                }
                 if self.vm.view_mode == ViewMode::Edit && self.delete_selected_notes(actions) {
                     return;
                 }
@@ -235,13 +258,7 @@ impl V2Workbench {
                     actions.push(V2Action::DeleteSelectedClip);
                     return;
                 }
-                let track_focused = focus.is_some_and(|fid| {
-                    self.vm.tracks.iter().any(|t| {
-                        fid == arranger::ID_TRACK_BASE.child(t.id)
-                            || fid == mixer::ID_MIX_STRIP_BASE.child(t.id)
-                    })
-                });
-                if track_focused {
+                if target.is_some() {
                     actions.push(V2Action::DeleteSelectedTrack);
                 } else if self.vm.selected_clip_id != 0 {
                     actions.push(V2Action::DeleteSelectedClip);
@@ -250,6 +267,15 @@ impl V2Workbench {
                 }
             }
             Key::Enter => {
+                if let Some(id) = header_target() {
+                    if mods == Modifiers::default()
+                        && id != mixer::SYNTH_MASTER_TRACK_ID
+                        && focus.is_some_and(|wid| self.hits.get(wid).is_some())
+                    {
+                        self.select_header_track(id, false, actions);
+                    }
+                    return;
+                }
                 if let Some(item) = self.vm.browser_items.iter().find(|i| {
                     let id = sidebar::ID_ITEM_BASE.child(i.id);
                     focus == Some(id) && self.hits.get(id).is_some()
@@ -544,5 +570,41 @@ impl V2Workbench {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod track_focus_tests {
+    use super::*;
+
+    #[test]
+    fn header_focus_requires_activation_before_a_keyboard_delete() {
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+        let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+        let first = wb.vm.selected_track_id;
+        let next = wb
+            .vm
+            .tracks
+            .iter()
+            .find(|t| t.id != first && wb.hits.get(arranger::ID_TRACK_BASE.child(t.id)).is_some())
+            .unwrap()
+            .id;
+        let focus = Some(arranger::ID_TRACK_BASE.child(next));
+        let mut actions = Vec::new();
+        wb.handle_key_event(focus, Key::Delete, Modifiers::default(), &mut actions);
+        assert!(
+            actions.is_empty(),
+            "moved focus must not delete the last selected track: {actions:?}"
+        );
+        assert_eq!(wb.vm.selected_track_id, first);
+        wb.handle_key_event(focus, Key::Enter, Modifiers::default(), &mut actions);
+        assert!(matches!(actions.as_slice(),[V2Action::SelectTrack(id)] if *id==next));
+        assert_eq!(wb.vm.track_selection(), &[next]);
+        actions.clear();
+        wb.handle_key_event(focus, Key::Delete, Modifiers::default(), &mut actions);
+        assert!(matches!(
+            actions.as_slice(),
+            [V2Action::DeleteSelectedTrack]
+        ));
     }
 }

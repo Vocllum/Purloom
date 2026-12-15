@@ -853,10 +853,7 @@ pub fn paint_topbar_with_auto_mode(
             6.0
         };
         if layout.pos_field.width >= 96.0 && layout.lcd_well.height >= 30.0 {
-            let secs = (vm.playhead_tick / vm.beat_ticks().max(1.0)) * (60.0 / vm.bpm.max(20.0));
-            let mins = (secs / 60.0).floor() as u32;
-            let rem_s = (secs % 60.0).max(0.0);
-            let timecode = format!("{mins:02}:{rem_s:06.3}");
+            let timecode = vm.timecode_at(vm.playhead_tick);
             ctx.text.draw_label(
                 &pos_text,
                 &type_scale::LABEL_13.with_size(13.5),

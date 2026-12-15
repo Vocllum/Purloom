@@ -493,6 +493,16 @@ impl V2Workbench {
         self.clap_crash_banner = None;
     }
 
+    /// Row numbers can be reused after filtering. Keep the playing entry's stable key instead.
+    pub fn confirm_browser_audition(&mut self, item_id: u64) {
+        self.auditioning_browser_key = self
+            .vm
+            .browser_items
+            .iter()
+            .find(|item| item.id == item_id)
+            .map(|item| sidebar::cue_key(item).into_owned());
+    }
+
     pub fn clear_browser_audition(&mut self) {
         self.auditioning_browser_key = None;
     }
@@ -1931,7 +1941,15 @@ impl V2Workbench {
                     Some(&mut overlay),
                 );
             }
-            if let (Some(r), Some(l)) = (regions.right, &side_l) {
+            if let (Some(r), Some(l)) = (regions.right, &mut side_l) {
+                if let Some(key) = self.auditioning_browser_key.as_deref() {
+                    l.cue_target = self
+                        .vm
+                        .browser_items
+                        .iter()
+                        .find(|item| sidebar::cue_key(item) == key)
+                        .map(|item| item.id);
+                }
                 sidebar::paint_sidebar(&mut ctx, r, l, &self.vm, &self.workspace, &self.input);
             }
             foot_l.launcher_in_left_slot = self.launcher_in_left_slot;

@@ -23,11 +23,12 @@ use purloom_ui_core::{
 
 pub use button::{
     draw_checkbox, draw_pill_button, draw_segmented_control, draw_toggle_switch, draw_track_msr,
-    draw_transport_button, pill_ideal_width, MsrRects, MsrSlot, PillVariant, SegmentItem,
-    TrackMsrState, TransportKind,
+    draw_transport_button, layout_track_msr, pill_ideal_width, MsrRects, MsrSlot, PillVariant,
+    SegmentItem, TrackMsrState, TransportKind,
 };
 pub use clip::{
-    best_header_text_color, draw_clip, draw_waveform_columns, ClipContent, ClipSpec, MiniMidiNote,
+    best_header_text_color, clip_header_height, draw_clip, draw_clip_in_view,
+    draw_waveform_columns, ClipContent, ClipSpec, MiniMidiNote,
 };
 pub use curve::{
     draw_eq_curve, draw_osc_display, EqCurveSpec, FilterMode, OscDisplaySpec, OscWave,

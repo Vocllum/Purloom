@@ -174,7 +174,8 @@ pub(crate) fn ruler_bar_label_step(px_per_bar: f32, max_label_w: f32) -> i32 {
     step
 }
 
-pub(crate) fn paint_ruler_and_sections(
+pub(super) fn paint_ruler_and_sections(
+    guides: &[super::time::BarGuide],
     ctx: &mut PaintCtx<'_>,
     rect: Rect,
     layout: &ArrangerLayout,
@@ -231,92 +232,71 @@ pub(crate) fn paint_ruler_and_sections(
         color: pal.line,
     });
 
-    let bar = vm.bar_ticks();
-    let start_bar = (layout.viewport.origin_tick / bar).floor() as i32;
-    let end_bar = start_bar + vm.visible_bars as i32 + 2;
-    let px_per_bar = (layout.viewport.px_per_tick * bar) as f32;
-    let max_bar_num = end_bar.max(1);
-    let max_lbl = format!("{max_bar_num}");
-    let (max_label_w, _) = ctx.text.measure(&max_lbl, &type_scale::MONO_10_5);
-    let bar_step = ruler_bar_label_step(px_per_bar, max_label_w);
-
     let px = layout.viewport.tick_to_x(vm.playhead_tick);
-    let playhead_pill = (px >= r.x && px <= r.right()).then(|| {
-        let beats = (vm.playhead_tick / vm.beat_ticks()).max(0.0);
-        let meter = f64::from(vm.meter_num.max(1));
-        let p_lbl = format!(
-            "{}.{}",
-            (beats / meter).floor() as u32 + 1,
-            (beats % meter).floor() as u32 + 1
-        );
-        let (pw, _) = ctx.text.measure(&p_lbl, &type_scale::CAPTION_10);
-        let pill_w = (pw + 12.0).max(36.0).min((r.width - 4.0).max(16.0));
-        let pill_x =
-            (px - pill_w * 0.5).clamp(r.x + 2.0, (r.right() - pill_w - 2.0).max(r.x + 2.0));
-        let mut pill = Rect::new(pill_x, r.y + 23.0, pill_w, 16.0);
-        // Avoid overlapping drawn bar labels on the lower ruler row (thinned-out bars are ignored).
-        let overlaps_bar_label = (start_bar..end_bar).any(|b| {
-            if b.rem_euclid(bar_step) != 0 {
-                return false;
-            }
-            let bx = layout.viewport.tick_to_x(f64::from(b) * bar);
-            if bx < r.x - 4.0 || bx > r.right() {
-                return false;
-            }
-            let lbl = format!("{}", b + 1);
-            let (lw, _) = ctx.text.measure(&lbl, &type_scale::MONO_10_5);
-            let lbl_r = Rect::new(bx + 3.0, r.y + 21.0, lw.max(10.0) + 4.0, 18.0);
-            pill.intersects(lbl_r)
-        });
-        if overlaps_bar_label {
-            pill.y = r.y + 2.0;
-        }
-        (pill, p_lbl)
+    let playhead_pill = (px >= r.x && px <= r.right() && r.width > 26.0).then(|| {
+        let (bar, beat, _) = vm.measure_at(vm.playhead_tick).position(vm.playhead_tick);
+        let label = format!("{bar}.{beat}");
+        let (pw, _) = ctx.text.measure(&label, &type_scale::READOUT_11);
+        let width = (pw + 12.0).max(34.0).min(r.width - 4.0);
+        let x = (px - width * 0.5).clamp(r.x + 2.0, (r.right() - width - 2.0).max(r.x + 2.0));
+        (Rect::new(x, r.y + 2.0, width, 16.0), label)
     });
-
-    let serif = type_scale::DISPLAY_SERIF_13.with_size(13.0);
-    for sec in &vm.sections {
-        let raw_sx = layout.viewport.tick_to_x(sec.start_tick);
-        if raw_sx < r.x - 40.0 || raw_sx > r.right() {
-            continue;
-        }
-        let (nw, _) = ctx.text.measure(&sec.name, &serif);
-        let sec_span = 16.0 + nw + 48.0;
-        let sx = match playhead_pill.as_ref() {
-            Some((pill, _))
-                if pill.y < r.y + 20.0
-                    && raw_sx >= r.x - 8.0
-                    && raw_sx + sec_span > pill.x - 2.0
-                    && raw_sx < pill.right() + 4.0 =>
-            {
-                pill.right() + 4.0
+    let reserved = playhead_pill
+        .as_ref()
+        .map(|(pill, _)| pill.inflate_xy(4.0, 0.0));
+    let has_sections = vm.sections.iter().any(|s| {
+        layout.viewport.tick_to_x(s.end_tick) > r.x
+            && layout.viewport.tick_to_x(s.start_tick) < r.right()
+    });
+    if has_sections {
+        let mut free_left = r.x;
+        let serif = type_scale::DISPLAY_SERIF_13.with_size(13.0);
+        for sec in &vm.sections {
+            let mut left = layout.viewport.tick_to_x(sec.start_tick).max(free_left);
+            let mut right = layout.viewport.tick_to_x(sec.end_tick).min(r.right());
+            if let Some(pill) = reserved.filter(|p| p.right() > left && p.x < right) {
+                if pill.x - left >= right - pill.right() {
+                    right = pill.x;
+                } else {
+                    left = pill.right();
+                }
             }
-            _ => raw_sx,
-        };
-        if sx + 12.0 > r.right() {
-            continue;
+            if right - left < 30.0 {
+                continue;
+            }
+            let (name_w, _) = ctx.text.measure(&sec.name, &serif);
+            let (range_w, _) = ctx.text.measure(&sec.range_label, &type_scale::CAPTION_10);
+            let show_range = 22.0 + name_w + range_w <= right - left;
+            ctx.cmds.push(Command::Circle {
+                center: Point::new(left + 6.0, r.y + 10.0),
+                radius: 2.0,
+                color: pal.muted,
+            });
+            ctx.text.draw_label(
+                &sec.name,
+                &serif,
+                Rect::new(
+                    left + 12.0,
+                    r.y + 1.0,
+                    (right - left - 16.0).min(name_w + 3.0),
+                    18.0,
+                ),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+            if show_range {
+                ctx.text.draw_label(
+                    &sec.range_label,
+                    &type_scale::CAPTION_10,
+                    Rect::new(left + 17.0 + name_w, r.y + 2.0, range_w + 3.0, 16.0),
+                    TextAlign::Start,
+                    pal.muted,
+                    ctx.cmds,
+                );
+            }
+            free_left = right;
         }
-        ctx.cmds.push(Command::Circle {
-            center: Point::new(sx + 6.0, r.y + 10.0),
-            radius: 2.0,
-            color: pal.muted,
-        });
-        ctx.text.draw_label(
-            &sec.name,
-            &serif,
-            Rect::new(sx + 12.0, r.y + 1.0, nw + 8.0, 18.0),
-            TextAlign::Start,
-            pal.ink,
-            ctx.cmds,
-        );
-        ctx.text.draw_label(
-            &sec.range_label,
-            &type_scale::CAPTION_10,
-            Rect::new(sx + 16.0 + nw, r.y + 2.0, 48.0, 16.0),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
     }
 
     if vm.loop_enabled {
@@ -337,45 +317,80 @@ pub(crate) fn paint_ruler_and_sections(
         }
     }
 
-    for b in start_bar..end_bar {
-        let bx = layout.viewport.tick_to_x(f64::from(b) * bar);
-        if bx < r.x - 4.0 || bx > r.right() {
+    let last_bar = guides.last().map_or(1, |b| b.index + 1).to_string();
+    let (label_w, _) = ctx.text.measure(&last_bar, &type_scale::READOUT_11);
+    let mut number_left = r.x;
+    let mut clock_left = r.x;
+    for bar in guides {
+        for (x, beat) in bar.pulses(r) {
+            ctx.cmds.push(Command::Line {
+                from: Point::new(x, r.bottom() - if beat { 4.0 } else { 2.0 }),
+                to: Point::new(x, r.bottom()),
+                width: 1.0,
+                color: pal.line_strong.with_alpha(if beat { 0.72 } else { 0.47 }),
+            });
+        }
+        let x = bar.x;
+        if x < r.x || x >= r.right() {
             continue;
         }
-        let major = b % 4 == 0;
+        let strong = bar.strong();
         ctx.cmds.push(Command::Line {
-            from: Point::new(bx, r.bottom() - if major { 8.0 } else { 4.0 }),
-            to: Point::new(bx, r.bottom()),
+            from: Point::new(x, r.bottom() - if strong { 13.0 } else { 8.0 }),
+            to: Point::new(x, r.bottom()),
             width: 1.0,
-            color: if major { pal.line_strong } else { pal.line },
+            color: if strong { pal.muted } else { pal.line_strong },
         });
-        if b.rem_euclid(bar_step) != 0 {
-            continue;
-        }
-        let lbl = format!("{}", b + 1);
-        let lbl_x = bx + 4.0;
-        let avail_w = r.right() - lbl_x - 2.0;
-        if avail_w >= 14.0 {
+        let label_x = x + 4.0;
+        let step = ruler_bar_label_step(bar.pitch(), label_w + 6.0) as u64;
+        if bar.index % step == 0 && label_x >= number_left && label_x + label_w + 2.0 <= r.right() {
             ctx.text.draw_label(
-                &lbl,
-                &type_scale::MONO_10_5,
-                Rect::new(lbl_x, r.y + 22.0, avail_w.min(28.0), 18.0),
+                &(bar.index + 1).to_string(),
+                &type_scale::READOUT_11,
+                Rect::new(label_x, r.y + 21.0, label_w + 2.0, 17.0),
                 TextAlign::Start,
-                if major { pal.ink } else { pal.muted },
+                if strong { pal.ink } else { pal.muted },
                 ctx.cmds,
             );
+            number_left = label_x + label_w + 7.0;
+        }
+        if has_sections || label_x < clock_left {
+            continue;
+        }
+        let clock_step = (ruler_bar_label_step(bar.pitch(), 56.0) as u64).max(2);
+        if bar.index % clock_step != 0 {
+            continue;
+        }
+        let ms = vm.elapsed_ms(bar.tick);
+        let label = format!(
+            "{:02}:{:02}.{}",
+            ms / 60_000,
+            ms / 1000 % 60,
+            ms % 1000 / 100
+        );
+        let (w, _) = ctx.text.measure(&label, &type_scale::MONO_10_5);
+        let slot = Rect::new(label_x, r.y + 1.0, w + 2.0, 18.0);
+        if slot.right() <= r.right() - 2.0 && reserved.is_none_or(|pill| !pill.intersects(slot)) {
+            ctx.text.draw_label(
+                &label,
+                &type_scale::MONO_10_5,
+                slot,
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+            clock_left = slot.right() + 10.0;
         }
     }
-
-    if let Some((pill, p_lbl)) = playhead_pill {
+    if let Some((pill, label)) = playhead_pill {
         ctx.cmds.push(Command::Rect {
             rect: pill,
             radius: radius::CHIP,
             color: pal.playhead,
         });
         ctx.text.draw_label(
-            &p_lbl,
-            &type_scale::CAPTION_10,
+            &label,
+            &type_scale::READOUT_11,
             pill,
             TextAlign::Center,
             pal.on_primary,

@@ -196,26 +196,40 @@ pub struct MsrRects {
     pub arm: Rect,
 }
 
-/// Draws compact circular/squircle `[Auto] M / S / Arm` toggles matching Figma Day & Night frames.
-pub fn draw_track_msr(ctx: &mut PaintCtx<'_>, rect: Rect, state: TrackMsrState) -> MsrRects {
+pub fn layout_track_msr(rect: Rect, with_auto: bool) -> MsrRects {
     if rect.is_empty() {
         return MsrRects::default();
     }
-    let pal = ctx.palette;
-    let count = if state.auto_open.is_some() { 4 } else { 3 };
+    let count = if with_auto { 4 } else { 3 };
     let gap = 3.0;
     let size = rect
         .height
         .min((rect.width - gap * (count - 1) as f32) / count as f32)
         .max(12.0);
-    let total_w = size * count as f32 + gap * (count - 1) as f32;
-    let mut x = rect.right() - total_w;
-    let y = rect.center().y - size * 0.5;
-    let mut out = MsrRects::default();
+    let from_right = |i: f32| {
+        Rect::new(
+            rect.right() - size - (size + gap) * i,
+            rect.center().y - size * 0.5,
+            size,
+            size,
+        )
+    };
+    MsrRects {
+        arm: from_right(0.0),
+        solo: from_right(1.0),
+        mute: from_right(2.0),
+        auto: with_auto.then(|| from_right(3.0)),
+    }
+}
 
-    if let Some(open) = state.auto_open {
-        let r = Rect::new(x, y, size, size);
-        out.auto = Some(r);
+pub fn draw_track_msr(ctx: &mut PaintCtx<'_>, rect: Rect, state: TrackMsrState) -> MsrRects {
+    let out = layout_track_msr(rect, state.auto_open.is_some());
+    if rect.is_empty() {
+        return out;
+    }
+    let pal = ctx.palette;
+    let size = out.mute.width;
+    if let (Some(open), Some(r)) = (state.auto_open, out.auto) {
         let pressed = state.pressed == Some(MsrSlot::Auto);
         let dr = press_rect(r, pressed);
         let (bg, fg) = if open {
@@ -237,11 +251,8 @@ pub fn draw_track_msr(ctx: &mut PaintCtx<'_>, rect: Rect, state: TrackMsrState) 
         );
         let inset = -(size * 0.22).clamp(2.2, 3.5);
         draw_icon(Icon::Automation, dr.inflate(inset), fg, ctx.cmds);
-        x += size + gap;
     }
-
-    let mr = Rect::new(x, y, size, size);
-    out.mute = mr;
+    let mr = out.mute;
     let mute_active_bg = Color::rgb(0xD8, 0x90, 0x20);
     let mute_active_fg = Color::rgb(0x14, 0x16, 0x1A);
     draw_msr_letter(
@@ -254,10 +265,7 @@ pub fn draw_track_msr(ctx: &mut PaintCtx<'_>, rect: Rect, state: TrackMsrState) 
         state.hovered == Some(MsrSlot::Mute),
         state.pressed == Some(MsrSlot::Mute),
     );
-    x += size + gap;
-
-    let sr = Rect::new(x, y, size, size);
-    out.solo = sr;
+    let sr = out.solo;
     draw_msr_letter(
         ctx,
         sr,
@@ -268,10 +276,7 @@ pub fn draw_track_msr(ctx: &mut PaintCtx<'_>, rect: Rect, state: TrackMsrState) 
         state.hovered == Some(MsrSlot::Solo),
         state.pressed == Some(MsrSlot::Solo),
     );
-    x += size + gap;
-
-    let ar = Rect::new(x, y, size, size);
-    out.arm = ar;
+    let ar = out.arm;
     let arm_pressed = state.pressed == Some(MsrSlot::Arm);
     let arm_hovered = state.hovered == Some(MsrSlot::Arm);
     let dr = press_rect(ar, arm_pressed);
@@ -298,15 +303,31 @@ pub fn draw_track_msr(ctx: &mut PaintCtx<'_>, rect: Rect, state: TrackMsrState) 
         arm_pressed,
         (state.arm || arm_hovered) && !arm_pressed,
     );
-    ctx.cmds.push(Command::Circle {
-        center: dr.center(),
-        radius: (size * 0.21).clamp(2.3, 3.8),
-        color: if state.arm {
-            Color::rgb(0xFF, 0xFA, 0xFA)
-        } else {
-            pal.record.with_alpha(0.75)
-        },
-    });
+    let center = dr.center();
+    let radius = (size * 0.21).clamp(2.3, 3.8);
+    if state.arm {
+        ctx.cmds.push(Command::Circle {
+            center,
+            radius,
+            color: Color::rgb(0xFF, 0xFA, 0xFA),
+        });
+    } else {
+        ctx.cmds.push(Command::Outline {
+            rect: Rect::new(
+                center.x - radius,
+                center.y - radius,
+                2.0 * radius,
+                2.0 * radius,
+            ),
+            radius,
+            width: 1.25,
+            color: if arm_hovered || arm_pressed {
+                pal.record
+            } else {
+                pal.muted.mix(pal.record, 0.35)
+            },
+        });
+    }
 
     out
 }

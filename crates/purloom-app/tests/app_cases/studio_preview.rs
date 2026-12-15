@@ -2366,6 +2366,160 @@ mod browser_preset_audition {
         out
     }
 
+    fn click_speaker(app: &mut V2Controller, row: u64, time: f64) {
+        use purloom_features::sidebar::ID_ITEM_AUDITION_BASE;
+        use purloom_ui_core::{InputEvent, Modifiers, PointerButton};
+        let pos = app
+            .workbench()
+            .hit_stack()
+            .get(ID_ITEM_AUDITION_BASE.child(row))
+            .expect("speaker in the visible row")
+            .rect
+            .center();
+        let click = [
+            InputEvent::PointerDown {
+                pos,
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+                time: time - 0.02,
+            },
+            InputEvent::PointerUp {
+                pos,
+                button: PointerButton::Primary,
+                time,
+            },
+        ];
+        assert_eq!(
+            app.step(960, 600, 1.0, 0.016, &click, time).frame.actions,
+            [V2Action::StartBrowserAudition(row)]
+        );
+    }
+
+    #[test]
+    fn real_browser_clip_activation_keeps_the_speaker_bound_to_the_sounding_source() {
+        use purloom_ui_core::{InputEvent, Key, Modifiers};
+
+        let mut rig = HeadlessStudio::new("browser-source-cue", RATE);
+        rig.studio.request(Request::New {
+            folder: rig.temp.join("song"),
+        });
+        rig.idle();
+        let track = rig.commit(Command::AddTrack {
+            name: "样本".to_owned(),
+        });
+        let source = tone(&rig.temp.join("phrase.wav"), 48_000, RATE, 21);
+        rig.studio
+            .import_project_audio(rig.studio.generation(), vec![source]);
+        rig.idle();
+        let asset = *rig.studio.project().assets().keys().next().unwrap();
+        let clip = rig.studio.insert_catalog_entry(
+            &CatalogEntryId::ProjectAsset(asset),
+            TrackId(*track.changes.created.first().unwrap()),
+            Tick(0),
+        );
+        assert!(clip.changed, "{clip:?}");
+        rig.settle_audio();
+        let port = rig.port();
+        let mut app =
+            V2Controller::new(rig.studio, None, true, Box::new(QueuedV2Dialogs::default()));
+        app.dispatch_actions(&[V2Action::SetBrowserCategory(BrowserCategory::Clips)]);
+        app.poll_and_sync(0.0);
+        app.step(960, 600, 1.0, 0.016, &[], 0.01);
+        let row = app.vm().browser_items[0].id;
+        let before = app.studio().project().snapshot();
+        click_speaker(&mut app, row, 0.05);
+        let key = |key| {
+            [InputEvent::Key {
+                key,
+                mods: Modifiers::default(),
+            }]
+        };
+        assert_eq!(
+            app.step(960, 600, 1.0, 0.016, &key(Key::Right), 0.10)
+                .frame
+                .actions,
+            [V2Action::StopBrowserAudition]
+        );
+        assert_eq!(
+            app.step(960, 600, 1.0, 0.016, &key(Key::Enter), 0.15)
+                .frame
+                .actions,
+            [V2Action::TriggerBrowserItem(row)]
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.studio().preview_progress().is_none() {
+            app.poll_and_sync(0.20);
+            assert!(
+                app.studio().preview_request().is_some() && Instant::now() < deadline,
+                "{:?}",
+                app.notices()
+            );
+            thread::yield_now();
+        }
+        assert_eq!(app.studio().preview(), Some((asset, PreviewState::Playing)));
+        assert!(!silent(&render(&port, RATE, 4_000)));
+        assert_eq!(port.out.telemetry().take_peaks(), [0.0; 2]);
+        assert_eq!(
+            app.step(960, 600, 1.0, 0.016, &key(Key::Right), 0.30)
+                .frame
+                .actions,
+            [V2Action::StopBrowserAudition]
+        );
+        assert!(app.studio().preview_request().is_none());
+        assert_eq!(app.studio().project(), &before);
+    }
+
+    #[test]
+    fn real_browser_speakers_reach_the_factory_voices_and_stop_by_keyboard() {
+        use purloom_features::sidebar::{is_auditionable_item, ID_ITEM_AUDITION_BASE};
+        use purloom_ui_core::{InputEvent, Key, Modifiers};
+
+        let (mut app, port, _temp) = browser(RATE);
+        let before = app.studio().project().snapshot();
+        let mut enabled = app
+            .vm()
+            .browser_items
+            .iter()
+            .filter(|it| is_auditionable_item(it, BrowserCategory::Presets))
+            .map(|it| it.id)
+            .collect::<Vec<_>>();
+        let mut expected =
+            ["Init", "Warm Pad", "Pluck Lead", "Sub Bass"].map(|name| item(&app, SYNTH, name));
+        enabled.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(enabled, expected);
+
+        app.dispatch_actions(&[V2Action::SetBrowserQuery("Warm Pad".to_owned())]);
+        app.step(960, 600, 1.0, 0.016, &[], 0.01);
+        let factory = item(&app, SYNTH, "Warm Pad");
+        let user = app
+            .vm()
+            .browser_items
+            .iter()
+            .find(|it| it.entry_key.starts_with("preset:user:") && it.name == "Warm Pad")
+            .expect("same-named user preset is visible");
+        let hits = app.workbench().hit_stack();
+        assert!(hits.get(ID_ITEM_AUDITION_BASE.child(user.id)).is_none());
+        click_speaker(&mut app, factory, 0.05);
+        let request = app.studio().preview_request().unwrap();
+        assert_eq!(app.studio().preview_preset_name(), Some("Warm Pad"));
+        ready(&mut app, request);
+        assert!(!silent(&render(&port, RATE, 12_000)));
+        assert_eq!(port.out.telemetry().take_peaks(), [0.0; 2]);
+        let right = [InputEvent::Key {
+            key: Key::Right,
+            mods: Modifiers::default(),
+        }];
+        assert_eq!(
+            app.step(960, 600, 1.0, 0.016, &right, 0.4).frame.actions,
+            [V2Action::StopBrowserAudition]
+        );
+        assert!(app.studio().preview_request().is_none());
+        assert!(silent(&port.render(2_000)[2 * RAMP..]));
+        assert_eq!(app.studio().project(), &before);
+        assert!(!app.studio().is_dirty());
+    }
+
     #[test]
     fn four_factory_rows_sound_distinct_in_cue_then_end_without_editing_the_song() {
         let (mut app, port, _temp) = browser(RATE);

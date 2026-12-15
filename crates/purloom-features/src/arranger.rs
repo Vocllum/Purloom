@@ -4,6 +4,12 @@
 mod chrome;
 #[path = "arranger_lanes.rs"]
 mod lanes;
+#[path = "arranger_overview.rs"]
+mod overview;
+#[path = "arranger_time.rs"]
+mod time;
+
+pub(crate) use lanes::{hit_smart_clip_zone, SmartClipZone};
 
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
@@ -64,6 +70,7 @@ pub struct ArrangerRowLayout {
     pub track_id: u64,
     pub is_auto_lane: bool,
     pub header: Rect,
+    pub identity: Rect,
     pub lane: Rect,
     pub fold_btn: Option<Rect>,
     pub gain_slider: Option<Rect>,
@@ -283,25 +290,34 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
                 );
                 let rx = meter.x - 6.0;
                 let gain_pill = Rect::new(rx - 56.0, header.y + 6.0, 56.0, 18.0);
-                let s = 18.0;
-                let g = 3.0;
-                let by = header.bottom() - s - 5.0;
-                let arm = Rect::new(rx - s, by, s, s);
-                let solo = Rect::new(arm.x - g - s, by, s, s);
-                let mute = Rect::new(solo.x - g - s, by, s, s);
-                let auto = Rect::new(mute.x - g - s, by, s, s);
+                let slots = purloom_widgets::layout_track_msr(
+                    Rect::new(rx - 81.0, header.bottom() - 23.0, 81.0, 18.0),
+                    true,
+                );
                 (
                     None,
                     Some(gain_pill),
                     Some(meter),
-                    Some(auto),
-                    Some(mute),
-                    Some(solo),
-                    Some(arm),
+                    slots.auto,
+                    Some(slots.mute),
+                    Some(slots.solo),
+                    Some(slots.arm),
                 )
             };
+        let mark_x = if let Some(fold) = fold_btn {
+            fold.right() + SMALL_TARGET_SLOP
+        } else {
+            header.x + if tr.parent_group.is_some() { 14.0 } else { 6.0 }
+        };
+        let identity = Rect::new(
+            mark_x,
+            header.y + 5.0,
+            crate::track_identity::WIDTH,
+            header.height - 10.0,
+        );
         rows.push(ArrangerRowLayout {
             track_id: tr.id,
+            identity,
             is_auto_lane: false,
             header,
             lane,
@@ -318,6 +334,7 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
             rows.push(ArrangerRowLayout {
                 track_id: tr.id,
                 is_auto_lane: true,
+                identity: Rect::ZERO,
                 header: Rect::new(rect.x, y, TRACK_HEADER_W, AUTO_ROW_H),
                 lane: Rect::new(timeline_rect.x, y, timeline_rect.width, AUTO_ROW_H),
                 fold_btn: None,
@@ -415,9 +432,13 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
             .cursor(CursorIcon::Pointer),
     );
     hits.add(
-        HitRegion::new(ID_MINIMAP, layout.minimap_rect, Sense::CLICK | Sense::DRAG)
-            .layer(ZLayer::Base)
-            .cursor(CursorIcon::Pointer),
+        HitRegion::new(
+            ID_MINIMAP,
+            layout.overview_hit_area(),
+            Sense::CLICK | Sense::DRAG,
+        )
+        .layer(ZLayer::Base)
+        .cursor(CursorIcon::Pointer),
     );
 
     hits.push_clip(layout.body_rect);
@@ -520,7 +541,9 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
             (row.solo_btn, ID_SOLO_BASE),
             (row.arm_btn, ID_ARM_BASE),
         ] {
-            if let Some(r) = opt {
+            if let Some(r) =
+                opt.filter(|r| r.y >= layout.body_rect.y && r.bottom() <= layout.body_rect.bottom())
+            {
                 hits.add(
                     HitRegion::new(base.child(row.track_id), r, Sense::CLICK)
                         .layer(ZLayer::Base)
@@ -635,9 +658,11 @@ pub fn paint_arranger(
     }
 
     chrome::paint_toolbar(ctx, layout, vm, input);
-    chrome::paint_ruler_and_sections(ctx, rect, layout, vm, input);
-    lanes::paint_rows_and_clips(ctx, layout, vm, input, dark_scenic);
-    lanes::paint_master_and_minimap(ctx, layout, vm);
+    let guides = time::metric_guides(vm, layout.viewport);
+    chrome::paint_ruler_and_sections(&guides, ctx, rect, layout, vm, input);
+    lanes::paint_rows_and_clips(&guides, ctx, layout, vm, input, dark_scenic);
+    lanes::paint_master(ctx, layout, vm);
+    overview::paint(ctx, layout, vm);
 
     let px = layout.viewport.tick_to_x(vm.playhead_tick);
     let ph = (px >= layout.timeline_rect.x && px <= layout.timeline_rect.right()).then(|| {
@@ -744,7 +769,14 @@ mod tests {
         let input = InputState::new();
         let mut cmds = Vec::new();
         let mut ctx = PaintCtx::new(ThemeId::Day, &craft, &mut te, &mut cmds);
-        chrome::paint_ruler_and_sections(&mut ctx, arr_r, &layout, &vm, &input);
+        chrome::paint_ruler_and_sections(
+            &time::metric_guides(&vm, layout.viewport),
+            &mut ctx,
+            arr_r,
+            &layout,
+            &vm,
+            &input,
+        );
 
         let playhead_col = ThemeId::Day.palette().playhead;
         let pill_rect = cmds
@@ -768,5 +800,111 @@ mod tests {
             !pill_rect.intersects(bar_one_lbl),
             "playhead pill {pill_rect:?} collides with bar 1 label {bar_one_lbl:?}"
         );
+    }
+
+    fn timeline_lines(vm: &StudioViewModel, width: f32) -> (ArrangerLayout, Vec<f32>) {
+        let layout = layout_arranger(Rect::new(32.0, 16.0, width + TRACK_HEADER_W, 420.0), vm);
+        let mut text = TextEngine::bundled_only();
+        let craft = ThemeCraft::for_theme(ThemeId::Day);
+        let mut cmds = Vec::new();
+        let mut ctx = PaintCtx::new(ThemeId::Day, &craft, &mut text, &mut cmds);
+        lanes::paint_rows_and_clips(
+            &time::metric_guides(vm, layout.viewport),
+            &mut ctx,
+            &layout,
+            vm,
+            &InputState::new(),
+            false,
+        );
+        let tl = layout.timeline_rect;
+        let lines = cmds
+            .iter()
+            .filter_map(|c| match c {
+                Command::Line { from, to, .. }
+                    if from.x == to.x && from.y == tl.y && to.y == tl.bottom() =>
+                {
+                    Some(from.x)
+                }
+                _ => None,
+            })
+            .collect();
+        (layout, lines)
+    }
+
+    #[test]
+    fn musical_grid_resolves_the_chosen_division_and_stays_legible_when_zoomed_out() {
+        let mut vm = StudioViewModel::default();
+        vm.visible_bars = 8;
+        vm.grid_label = "1/4".to_owned();
+        let (layout, quarters) = timeline_lines(&vm, 1024.0);
+        let start = layout.timeline_rect.x;
+        assert!(quarters.iter().any(|x| (*x - start - 32.0).abs() < 0.55));
+        assert!(!quarters.iter().any(|x| (*x - start - 16.0).abs() < 0.55));
+        vm.grid_label = "1/8".to_owned();
+        let (_, eighths) = timeline_lines(&vm, 1024.0);
+        assert!(eighths.iter().any(|x| (*x - start - 16.0).abs() < 0.55));
+        vm.grid_label = "1 小节".to_owned();
+        let (_, bars) = timeline_lines(&vm, 1024.0);
+        assert!(bars.len() <= 9 && bars.len() >= 8);
+        vm.grid_label = "1/32".to_owned();
+        vm.visible_bars = 48;
+        let (_, mut compressed) = timeline_lines(&vm, 240.0);
+        compressed.sort_by(f32::total_cmp);
+        assert!(compressed.len() <= 49);
+        assert!(compressed.windows(2).all(|w| w[1] - w[0] >= 4.99));
+    }
+
+    #[test]
+    fn musical_grid_changes_meter_and_beat_at_the_same_tick_as_the_counter() {
+        use purloom_core::{Command, History, Meter, MeterMap, Project, Tick};
+        let meter_map = MeterMap::new(&[
+            (Tick::ZERO, Meter::new(3, 4).unwrap()),
+            (Tick(5760), Meter::new(6, 8).unwrap()),
+            (Tick(8640), Meter::new(5, 4).unwrap()),
+        ])
+        .unwrap();
+        let mut project = Project::new();
+        History::new()
+            .do_(&mut project, Command::SetMeterMap { meter_map })
+            .unwrap();
+        let mut vm = StudioViewModel::from_project(&project, None);
+        vm.playhead_tick = 8160.0;
+        assert_eq!(vm.format_playhead_bar_beat(), "3.6.1");
+        vm.playhead_tick = 13440.0;
+        assert_eq!(vm.format_playhead_bar_beat(), "5.1.1");
+        vm.grid_label = "1 小节".to_owned();
+        vm.visible_bars = 8;
+        vm.arranger_origin_tick = 4800.0;
+        let (layout, lines) = timeline_lines(&vm, 1024.0);
+        for tick in [5760.0, 8640.0, 13440.0, 18240.0] {
+            let target = layout.viewport.tick_to_x(tick);
+            assert!(
+                lines.iter().any(|x| (*x - target).abs() < 0.55),
+                "{tick}: {lines:?}"
+            );
+        }
+        let stale = layout.viewport.tick_to_x(11520.0);
+        assert!(lines.iter().all(|x| (*x - stale).abs() > 0.55));
+    }
+
+    #[test]
+    fn overview_click_region_starts_at_the_actual_map_not_the_duration() {
+        let vm = crate::snapshot::test_fixture_vm();
+        for width in [464.0, 844.0, 1280.0] {
+            let layout = layout_arranger(Rect::new(80.0, 56.0, width, 440.0), &vm);
+            let mut hits = HitStack::new();
+            register_arranger_hits(&layout, &mut hits);
+            let m = layout.minimap_rect;
+            let label = Point::new(m.x + 44.0, m.center().y);
+            assert_ne!(
+                hits.hit(label, Sense::CLICK).map(|hit| hit.id),
+                Some(ID_MINIMAP)
+            );
+            let plot = Point::new(m.x + TRACK_HEADER_W + 8.0, m.center().y);
+            assert_eq!(
+                hits.hit(plot, Sense::CLICK).map(|hit| hit.id),
+                Some(ID_MINIMAP)
+            );
+        }
     }
 }

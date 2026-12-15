@@ -2,6 +2,10 @@
 //! (track color top bar, name, routing, insert slots, FX/Room/Pan mini knobs, vertical dB fader
 //! + scale ticks + dual stereo peak meter, numeric dB + peak, M/S/Arm) + Master + Loudness LUFS.
 
+#[path = "mixer_layout.rs"]
+mod layout;
+use layout::StripMetrics;
+
 use purloom_gfx::{Color, Command, HighFreqOverlay, Point, Rect};
 use purloom_ui_core::{
     radius, type_scale, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign, WidgetId,
@@ -9,10 +13,11 @@ use purloom_ui_core::{
 };
 use purloom_widgets::{
     draw_knob, draw_track_msr, draw_vertical_fader, draw_well, FaderSpec, KnobSpec, KnobStyle,
-    MsrSlot, PaintCtx, StereoMeterSpec, TrackMsrState, WidgetState,
+    PaintCtx, StereoMeterSpec, WidgetState,
 };
 
 use crate::snapshot::{StudioViewModel, TrackKindVm, TrackVm};
+use crate::track_identity::{self, TrackIdentity};
 
 pub const ID_MIX_STRIP_BASE: WidgetId = WidgetId::named("mix.strip");
 pub const ID_MIX_FADER_BASE: WidgetId = WidgetId::named("mix.fader");
@@ -31,6 +36,7 @@ pub const ID_MIX_MASTER_METER: WidgetId = WidgetId::named("mix.master_meter");
 pub struct ChannelStripLayout {
     pub track_id: u64,
     pub rect: Rect,
+    pub header_rect: Rect,
     pub fader_rect: Rect,
     pub meter_rect: Rect,
     pub fx_rect: Option<Rect>,
@@ -54,7 +60,7 @@ pub struct MixerLayout {
     pub loudness_rect: Rect,
 }
 
-const SYNTH_MASTER_TRACK_ID: u64 = u64::MAX;
+pub(crate) const SYNTH_MASTER_TRACK_ID: u64 = u64::MAX;
 
 fn synth_master_track_vm(vm: &StudioViewModel) -> TrackVm {
     let meter_l = vm.master_peak_hold_l.clamp(0.0, 1.0);
@@ -187,10 +193,11 @@ pub fn layout_mixer(body: Rect, vm: &StudioViewModel) -> MixerLayout {
     let scroll_x = vm.mixer_scroll_x.clamp(0.0, max_scroll);
 
     let mut strips = Vec::with_capacity(scroll_count + master_count);
+    let rhythm = StripMetrics::new(vm, body.height, sw);
     let mut x = body.x - scroll_x;
     for tr in &scroll_tracks {
         let r = Rect::new(x, body.y, sw, body.height);
-        strips.push(build_strip_layout(tr, r, vm));
+        strips.push(rhythm.layout(tr, r, vm));
         x += sw + gap;
     }
 
@@ -198,13 +205,11 @@ pub fn layout_mixer(body: Rect, vm: &StudioViewModel) -> MixerLayout {
     let mut loudness_rect = Rect::ZERO;
     for tr in &master_tracks {
         let r = Rect::new(master_x, body.y, master_w, body.height);
-        let st = build_strip_layout(tr, r, vm);
+        let st = rhythm.layout(tr, r, vm);
         if loudness_rect.is_empty() {
-            // Fold Integrated LUFS, Short-Term LUFS, and True Peak directly into the upper
-            // section of the wider 132px pinned Master strip (no separate broadcast side-card).
-            let lufs_top = r.y + 40.0;
-            let lufs_h = (st.fader_rect.y - lufs_top - 4.0).clamp(58.0, 96.0);
-            loudness_rect = Rect::new(r.x + 4.0, lufs_top, (r.width - 8.0).max(60.0), lufs_h);
+            let start = st.header_rect.bottom() + f32::from(st.insert_count) * 20.0;
+            let h = (st.fader_rect.y - start - 4.0).clamp(0.0, 96.0);
+            loudness_rect = Rect::new(r.x + 4.0, start, r.width - 8.0, h);
         }
         strips.push(st);
         master_x += master_w + gap;
@@ -218,132 +223,6 @@ pub fn layout_mixer(body: Rect, vm: &StudioViewModel) -> MixerLayout {
         scrollable_count: scroll_count,
         strips_clip,
         loudness_rect,
-    }
-}
-
-fn build_strip_layout(tr: &TrackVm, r: Rect, vm: &StudioViewModel) -> ChannelStripLayout {
-    let max_inserts = if r.height < 245.0 { 1 } else { 3 };
-    let knob_y = r.y
-        + if !vm.mixer_show_inserts {
-            46.0
-        } else if max_inserts == 1 {
-            64.0
-        } else {
-            104.0
-        };
-    let two_row_knobs = vm.mixer_show_sends && r.width < 112.0 && r.height >= 260.0;
-    let knob_band_h = if two_row_knobs { 64.0 } else { 32.0 };
-    let show_sends =
-        vm.mixer_show_sends && !matches!(tr.kind, TrackKindVm::Return | TrackKindVm::Master);
-
-    let (fx_rect, room_rect, pan_rect) = if show_sends {
-        if two_row_knobs {
-            let pad = 4.0;
-            let col_gap = 2.0;
-            let kw2 = ((r.width - pad * 2.0 - col_gap) * 0.5).max(16.0);
-            (
-                Some(Rect::new(r.x + pad, knob_y, kw2, 31.0)),
-                Some(Rect::new(r.x + pad + kw2 + col_gap, knob_y, kw2, 31.0)),
-                Rect::new(
-                    r.x + pad,
-                    knob_y + 32.0,
-                    (r.width - pad * 2.0).max(20.0),
-                    31.0,
-                ),
-            )
-        } else {
-            let pad = 4.0;
-            let kw = ((r.width - pad * 2.0) / 3.0).max(15.0);
-            (
-                Some(Rect::new(r.x + pad, knob_y, kw, 32.0)),
-                Some(Rect::new(r.x + pad + kw, knob_y, kw, 32.0)),
-                Rect::new(r.x + pad + kw * 2.0, knob_y, kw, 32.0),
-            )
-        }
-    } else {
-        let pan_y = if two_row_knobs { knob_y + 16.0 } else { knob_y };
-        (
-            None,
-            None,
-            Rect::new(r.x + 6.0, pan_y, (r.width - 12.0).max(20.0), 32.0),
-        )
-    };
-
-    let fader_top = knob_y + knob_band_h + 6.0;
-    let msr_h = 20.0;
-    let msr_y = r.bottom() - msr_h - 4.0;
-    let stacked_readout = r.height >= 245.0;
-    let num_band_h = if stacked_readout { 38.0 } else { 20.0 };
-    let fader_h = (msr_y - num_band_h - fader_top).max(24.0);
-    let fader_rect = Rect::new(r.x + 2.0, fader_top, (r.width - 20.0).max(34.0), fader_h);
-    let meter_rect = Rect::new(
-        r.right() - 16.0,
-        fader_top + 4.0,
-        10.0,
-        (fader_h - 8.0).max(16.0),
-    );
-
-    let num_y = fader_rect.bottom() + 4.0;
-    let inner_w = (r.width - 12.0).max(8.0);
-    let (db_rect, pk_rect) = if stacked_readout {
-        (
-            Rect::new(r.x + 6.0, num_y, inner_w, 13.0),
-            Rect::new(r.x + 6.0, num_y + 17.0, inner_w, 13.0),
-        )
-    } else {
-        let col_gap = 4.0;
-        let col_w = ((inner_w - col_gap) * 0.5).max(4.0);
-        (
-            Rect::new(r.x + 6.0, num_y, col_w, 14.0),
-            Rect::new(r.x + 6.0 + col_w + col_gap, num_y, col_w, 14.0),
-        )
-    };
-
-    let btn_w = ((r.width - 12.0 - 10.0) / 3.0).clamp(12.0, 16.0);
-    let btn_gap = 5.0;
-    let mute_rect = Rect::new(r.x + 6.0, msr_y, btn_w, 16.0);
-    let solo_rect = Rect::new(mute_rect.right() + btn_gap, msr_y, btn_w, 16.0);
-    let arm_rect = Rect::new(solo_rect.right() + btn_gap, msr_y, btn_w, 16.0);
-
-    let mut insert_rects = [(0u64, Rect::ZERO); 3];
-    let mut insert_count = 0u8;
-    if vm.mixer_show_inserts {
-        for (idx, slot) in insert_rects
-            .iter_mut()
-            .enumerate()
-            .take(tr.inserts.len().min(max_inserts))
-        {
-            let dev_id = tr
-                .insert_states
-                .get(idx)
-                .map_or(tr.id * 100 + idx as u64 + 1, |&(did, _, _)| did);
-            let ir = Rect::new(
-                r.x + 6.0,
-                r.y + 42.0 + idx as f32 * 19.0,
-                r.width - 12.0,
-                16.0,
-            );
-            *slot = (dev_id, ir);
-            insert_count += 1;
-        }
-    }
-
-    ChannelStripLayout {
-        track_id: tr.id,
-        rect: r,
-        fader_rect,
-        meter_rect,
-        fx_rect,
-        room_rect,
-        pan_rect,
-        db_rect,
-        pk_rect,
-        stacked_readout,
-        mute_rect,
-        solo_rect,
-        arm_rect,
-        insert_rects,
-        insert_count,
     }
 }
 
@@ -369,7 +248,7 @@ pub fn register_mixer_hits(layout: &MixerLayout, hits: &mut HitStack) {
 
 fn register_strip_hits(st: &ChannelStripLayout, hits: &mut HitStack) {
     // Carve small knobs & M/S/Arm slop zones out of ID_MIX_STRIP_BASE so slop hits are never shadowed.
-    let header_strip = Rect::new(st.rect.x, st.rect.y, st.rect.width, 40.0);
+    let header_strip = st.header_rect;
     hits.add(
         HitRegion::new(
             ID_MIX_STRIP_BASE.child(st.track_id),
@@ -378,7 +257,7 @@ fn register_strip_hits(st: &ChannelStripLayout, hits: &mut HitStack) {
         )
         .layer(ZLayer::Base),
     );
-    let num_y = st.fader_rect.bottom() + 2.0;
+    let num_y = st.fader_rect.bottom() + 1.0;
     let num_h = (st.mute_rect.y - SMALL_TARGET_SLOP - num_y).max(0.0);
     if num_h > 2.0 {
         hits.add(
@@ -443,16 +322,18 @@ fn register_strip_hits(st: &ChannelStripLayout, hits: &mut HitStack) {
             .slop(SMALL_TARGET_SLOP),
         );
     }
-    hits.add(
-        HitRegion::new(
-            ID_MIX_PAN_BASE.child(st.track_id),
-            st.pan_rect,
-            Sense::CLICK | Sense::DRAG | Sense::FOCUS,
-        )
-        .layer(ZLayer::Base)
-        .cursor(CursorIcon::ResizeNs)
-        .slop(SMALL_TARGET_SLOP),
-    );
+    if !st.pan_rect.is_empty() {
+        hits.add(
+            HitRegion::new(
+                ID_MIX_PAN_BASE.child(st.track_id),
+                st.pan_rect,
+                Sense::CLICK | Sense::DRAG | Sense::FOCUS,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::ResizeNs)
+            .slop(SMALL_TARGET_SLOP),
+        );
+    }
     for (id, r) in [
         (ID_MIX_MUTE_BASE.child(st.track_id), st.mute_rect),
         (ID_MIX_SOLO_BASE.child(st.track_id), st.solo_rect),
@@ -494,7 +375,7 @@ pub(crate) fn paint_mixer_with_overlay(
         {
             continue;
         }
-        let Some(tr) = vm.tracks.iter().find(|t| t.id == st.track_id) else {
+        let Some(identity) = TrackIdentity::find(vm, st.track_id) else {
             continue;
         };
         let mut clipped_st = *st;
@@ -504,15 +385,7 @@ pub(crate) fn paint_mixer_with_overlay(
         } else {
             overlay.as_deref_mut()
         };
-        paint_channel_strip(
-            ctx,
-            &clipped_st,
-            tr,
-            vm,
-            vm.selected_track_id == tr.id,
-            input,
-            strip_ov,
-        );
+        paint_channel_strip(ctx, &clipped_st, identity, vm, input, strip_ov);
     }
     ctx.cmds.push(Command::PopClip);
 
@@ -526,20 +399,14 @@ pub(crate) fn paint_mixer_with_overlay(
         });
         let synth_master = synth_master_track_vm(vm);
         for st in &layout.strips[split..] {
-            let tr = match vm.tracks.iter().find(|t| t.id == st.track_id) {
+            let identity = match TrackIdentity::find(vm, st.track_id) {
                 Some(t) => t,
-                None if st.track_id == SYNTH_MASTER_TRACK_ID => &synth_master,
+                None if st.track_id == SYNTH_MASTER_TRACK_ID => {
+                    TrackIdentity::master(&synth_master)
+                }
                 None => continue,
             };
-            paint_channel_strip(
-                ctx,
-                st,
-                tr,
-                vm,
-                vm.selected_track_id == tr.id,
-                input,
-                overlay.as_deref_mut(),
-            );
+            paint_channel_strip(ctx, st, identity, vm, input, overlay.as_deref_mut());
         }
     }
 
@@ -569,7 +436,38 @@ pub(crate) fn paint_mixer_with_overlay(
             format!("{:.1} dBTP", vm.true_peak_db)
         };
 
-        // Row 1: Integrated LUFS
+        if lr.height < 58.0 {
+            let compact = lr.height < 34.0;
+            ctx.text.draw_label(
+                &lufs_txt,
+                &type_scale::MONO_10_5.with_weight(600),
+                Rect::new(
+                    lr.x + pad_x,
+                    lr.y + if compact { 4.0 } else { 2.0 },
+                    inner_w,
+                    14.0,
+                ),
+                TextAlign::Center,
+                pal.ink,
+                ctx.cmds,
+            );
+            if !compact {
+                ctx.text.draw_label(
+                    &tp_txt,
+                    &type_scale::MONO_10_5.with_size(10.0),
+                    Rect::new(lr.x + pad_x, lr.y + 18.0, inner_w, 14.0),
+                    TextAlign::Center,
+                    if vm.master_clip_l || vm.master_clip_r {
+                        pal.record
+                    } else {
+                        pal.sub
+                    },
+                    ctx.cmds,
+                );
+            }
+            return;
+        }
+
         ctx.text.draw_label(
             "综合",
             &type_scale::CAPTION_10,
@@ -682,14 +580,15 @@ pub(crate) fn paint_mixer_with_overlay(
 fn paint_channel_strip(
     ctx: &mut PaintCtx<'_>,
     st: &ChannelStripLayout,
-    tr: &TrackVm,
+    identity: TrackIdentity<'_>,
     vm: &StudioViewModel,
-    selected: bool,
     input: &InputState,
     overlay: Option<&mut HighFreqOverlay>,
 ) {
     let pal = ctx.palette;
     let r = st.rect;
+    let tr = identity.track;
+    let selected = vm.track_selection().contains(&tr.id);
     let tcol = tr.custom_color.unwrap_or_else(|| tr.hue.color(ctx.theme));
     ctx.cmds.push(Command::RoundedRect {
         rect: r,
@@ -699,23 +598,31 @@ fn paint_channel_strip(
         border_color: if selected { pal.select } else { pal.line },
     });
 
-    // Top 2.5px track color bar
-    ctx.cmds.push(Command::Rect {
-        rect: Rect::new(r.x + 1.0, r.y + 1.0, (r.width - 2.0).max(0.0), 2.5),
-        radius: 0.0,
-        color: tcol,
-    });
-
-    // Track name & routing
+    let wid = ID_MIX_STRIP_BASE.child(tr.id);
+    let show_route = st.header_rect.height >= 40.0;
+    let label_h = if show_route {
+        16.0
+    } else {
+        st.header_rect.height
+    };
+    let label_y = if show_route { r.y + 4.0 } else { r.y };
+    let cy = label_y + label_h * 0.5;
+    let mark = Rect::new(r.x + 5.0, cy - 8.0, track_identity::WIDTH, 16.0);
+    identity.paint(ctx, mark, selected, input.focus() == Some(wid));
+    let left = mark.right() + 5.0;
     ctx.text.draw_label(
         &tr.name,
-        &type_scale::LABEL_12,
-        Rect::new(r.x + 7.0, r.y + 7.0, r.width - 14.0, 16.0),
+        &type_scale::LABEL_12.with_weight(600),
+        Rect::new(left, label_y, r.right() - left - 5.0, label_h),
         TextAlign::Start,
-        pal.ink,
+        if input.hovered() == Some(wid) {
+            pal.select
+        } else {
+            pal.ink
+        },
         ctx.cmds,
     );
-    if vm.mixer_show_io {
+    if show_route {
         let route_txt = format!("→ {}", tr.routing_label);
         ctx.text.draw_label(
             &route_txt,
@@ -734,23 +641,18 @@ fn paint_channel_strip(
             .iter()
             .position(|d| d.id == vm.selected_device_id);
         let sel_dev_name = vm.selected_device().map(|d| d.name.as_str());
-        let max_inserts = if r.height < 245.0 { 1 } else { 3 };
-        for (idx, ins) in tr.inserts.iter().take(max_inserts).enumerate() {
-            let (dev_id, enabled) = tr
+        for (idx, &(dev_id, ir)) in st.insert_rects[..usize::from(st.insert_count)]
+            .iter()
+            .enumerate()
+        {
+            let ins = &tr.inserts[idx];
+            let enabled = tr
                 .insert_states
                 .get(idx)
-                .map_or((tr.id * 100 + idx as u64 + 1, true), |&(did, _, en)| {
-                    (did, en)
-                });
-            let ir = Rect::new(
-                r.x + 6.0,
-                r.y + 42.0 + idx as f32 * 19.0,
-                r.width - 12.0,
-                16.0,
-            );
+                .is_none_or(|(_, _, enabled)| *enabled);
             let hovered_ins = input.hovered() == Some(ID_MIX_INSERT_BASE.child(dev_id));
-            let highlight =
-                selected && (sel_dev_idx == Some(idx) || sel_dev_name == Some(ins.as_str()));
+            let highlight = vm.selected_track_id == tr.id
+                && (sel_dev_idx == Some(idx) || sel_dev_name == Some(ins.as_str()));
             if highlight || hovered_ins {
                 ctx.cmds.push(Command::RoundedRect {
                     rect: ir,
@@ -782,7 +684,7 @@ fn paint_channel_strip(
     }
 
     // Divider above FX / Room / Pan mini knobs (skipped on Master, where BS.1770 LUFS sits)
-    if tr.kind != TrackKindVm::Master {
+    if !st.pan_rect.is_empty() {
         let knob_y = st
             .fx_rect
             .map_or(st.pan_rect.y, |fr| fr.y.min(st.pan_rect.y));
@@ -944,43 +846,12 @@ fn paint_channel_strip(
         );
     }
 
-    // Bottom M / S / Arm buttons
-    let msr_r = Rect::new(
-        st.mute_rect.x,
-        st.mute_rect.y,
-        (st.arm_rect.right() - st.mute_rect.x).max(36.0),
-        16.0,
+    let state = track_identity::msr_state(
+        tr,
+        input,
+        [ID_MIX_MUTE_BASE, ID_MIX_SOLO_BASE, ID_MIX_ARM_BASE],
     );
-    let msr_hovered = if input.hovered() == Some(ID_MIX_MUTE_BASE.child(tr.id)) {
-        Some(MsrSlot::Mute)
-    } else if input.hovered() == Some(ID_MIX_SOLO_BASE.child(tr.id)) {
-        Some(MsrSlot::Solo)
-    } else if input.hovered() == Some(ID_MIX_ARM_BASE.child(tr.id)) {
-        Some(MsrSlot::Arm)
-    } else {
-        None
-    };
-    let msr_pressed = if input.is_pressed(ID_MIX_MUTE_BASE.child(tr.id)) {
-        Some(MsrSlot::Mute)
-    } else if input.is_pressed(ID_MIX_SOLO_BASE.child(tr.id)) {
-        Some(MsrSlot::Solo)
-    } else if input.is_pressed(ID_MIX_ARM_BASE.child(tr.id)) {
-        Some(MsrSlot::Arm)
-    } else {
-        None
-    };
-    let _ = draw_track_msr(
-        ctx,
-        msr_r,
-        TrackMsrState {
-            mute: tr.mute,
-            solo: tr.solo,
-            arm: tr.arm,
-            auto_open: None,
-            hovered: msr_hovered,
-            pressed: msr_pressed,
-        },
-    );
+    draw_track_msr(ctx, st.msr_bounds(), state);
 }
 
 fn emit_stereo_meter_troughs(rect: Rect, pal: &purloom_ui_core::Palette, cmds: &mut Vec<Command>) {
@@ -995,7 +866,7 @@ fn emit_stereo_meter_troughs(rect: Rect, pal: &purloom_ui_core::Palette, cmds: &
         cmds.push(Command::Rect {
             rect: bar,
             radius: 1.5,
-            color: pal.well,
+            color: pal.well.mix(pal.line_strong, 0.45),
         });
     }
 }
@@ -1061,6 +932,7 @@ fn push_meter_band(bar: Rect, from: f32, to: f32, color: Color, overlay: &mut Hi
 mod tests {
     use super::*;
     use purloom_ui_core::{TextEngine, ThemeCraft, ThemeId};
+    use purloom_widgets::TrackMsrState;
 
     #[test]
     fn master_strip_is_docked_unclipped_outside_strips_clip() {
@@ -1123,6 +995,14 @@ mod tests {
                         rr.width, shaped.text
                     );
                 }
+            }
+            if vm
+                .tracks
+                .iter()
+                .any(|t| t.id == st.track_id && t.kind == TrackKindVm::Master)
+            {
+                assert!(st.pan_rect.is_empty());
+                continue;
             }
             let pan_shaped =
                 text.shape_line("Pan", &type_scale::READOUT_11, Some(st.pan_rect.width));
@@ -1190,6 +1070,110 @@ mod tests {
                         bar_r.bottom()
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn mixer_resizing_never_clips_controls_or_places_labels_over_the_fader() {
+        let mut vm = crate::snapshot::test_fixture_vm();
+        for h in [
+            114.0, 128.0, 140.0, 153.0, 178.0, 203.0, 230.0, 244.0, 245.0, 260.0, 278.0, 318.0,
+            394.0,
+        ] {
+            for w in [392.0, 465.0, 824.0] {
+                for flags in 0..8 {
+                    vm.mixer_show_io = flags & 1 != 0;
+                    vm.mixer_show_inserts = flags & 2 != 0;
+                    vm.mixer_show_sends = flags & 4 != 0;
+                    let body = Rect::new(232.0, 360.0, w, h);
+                    let layout = layout_mixer(body, &vm);
+                    let master = &layout.strips[layout.scrollable_count];
+                    for st in &layout.strips {
+                        assert!(
+                            st.pk_rect.bottom() <= st.mute_rect.y + 0.001,
+                            "h={h} flags={flags} peak label hits mute"
+                        );
+                        assert!(
+                            st.db_rect.y >= st.fader_rect.bottom(),
+                            "h={h} flags={flags} gain label hits fader"
+                        );
+                        assert!(
+                            st.mute_rect.bottom() <= body.bottom()
+                                && st.meter_rect.bottom() <= st.db_rect.y
+                        );
+                        assert!(
+                            st.fader_rect.height >= if h >= 203.0 { 50.0 } else { 24.0 },
+                            "h={h} flags={flags} travel lost: {:?}",
+                            st.fader_rect
+                        );
+                        assert!(
+                            (st.fader_rect.y - master.fader_rect.y).abs() <= 0.1,
+                            "h={h} faders misaligned"
+                        );
+                    }
+                    assert!(
+                        layout.loudness_rect.bottom() <= master.fader_rect.y,
+                        "h={h} loudness metering covers gain"
+                    );
+                    assert!(
+                        layout.loudness_rect.x >= master.rect.x
+                            && layout.loudness_rect.right() <= master.rect.right()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixer_loudness_panel_has_no_invisible_pan_or_insert_controls() {
+        let mut vm = crate::snapshot::test_fixture_vm();
+        vm.mixer_show_inserts = true;
+        let master = vm
+            .tracks
+            .iter_mut()
+            .find(|tr| tr.kind == TrackKindVm::Master)
+            .unwrap();
+        master.inserts = vec!["Limiter".into()];
+        let layout = layout_mixer(Rect::new(232.0, 230.0, 824.0, 394.0), &vm);
+        let st = &layout.strips[layout.scrollable_count];
+        let mut hits = HitStack::new();
+        register_mixer_hits(&layout, &mut hits);
+        assert!(hits.get(ID_MIX_PAN_BASE.child(st.track_id)).is_none());
+        assert!(st.insert_rects[..usize::from(st.insert_count)]
+            .iter()
+            .all(|(_, r)| !r.intersects(layout.loudness_rect)));
+        assert_eq!(
+            hits.hit(layout.loudness_rect.center(), Sense::CLICK)
+                .map(|r| r.id),
+            Some(ID_MIX_MASTER_METER)
+        );
+    }
+
+    #[test]
+    fn mixer_mute_solo_arm_hits_match_their_painted_centres() {
+        let vm = crate::snapshot::test_fixture_vm();
+        let theme = ThemeId::Night;
+        let craft = ThemeCraft::for_theme(theme);
+        let mut text = TextEngine::bundled_only();
+        let mut cmds = Vec::new();
+        let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+        for w in [392.0, 824.0, 1304.0] {
+            let layout = layout_mixer(Rect::new(80.0, 80.0, w, 254.0), &vm);
+            for st in &layout.strips {
+                let r = st.msr_bounds();
+                let drawn = draw_track_msr(&mut ctx, r, TrackMsrState::default());
+                for (hit, paint) in [
+                    (st.mute_rect, drawn.mute),
+                    (st.solo_rect, drawn.solo),
+                    (st.arm_rect, drawn.arm),
+                ] {
+                    assert!(
+                        (hit.center().x - paint.center().x).abs() < 0.001,
+                        "hit {hit:?} paint {paint:?}"
+                    );
+                }
+                assert!((r.center().x - st.rect.center().x).abs() < 0.5);
             }
         }
     }

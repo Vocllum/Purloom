@@ -417,6 +417,7 @@ pub(crate) fn test_fixture_vm() -> StudioViewModel {
         follow_playhead: true,
         groove_pct: 54,
         bpm: 120.0,
+        timeline: Default::default(),
         meter_num: 4,
         meter_den: 4,
         key_signature: "D 小调".to_owned(),

@@ -5,7 +5,8 @@
 mod toggles;
 
 pub use toggles::{
-    draw_checkbox, draw_toggle_switch, draw_track_msr, MsrRects, MsrSlot, TrackMsrState,
+    draw_checkbox, draw_toggle_switch, draw_track_msr, layout_track_msr, MsrRects, MsrSlot,
+    TrackMsrState,
 };
 
 use purloom_gfx::{Color, Command, Rect};

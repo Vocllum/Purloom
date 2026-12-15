@@ -49,7 +49,7 @@ impl TrackRename {
             .rows
             .iter()
             .find(|row| !row.is_auto_lane && row.track_id == self.id)?;
-        let left = row.fold_btn.map_or(row.header.x + 8.0, |r| r.right() + 2.0);
+        let left = row.identity.right() + crate::track_identity::GAP - 4.0;
         let right = row
             .gain_slider
             .or(row.auto_btn)

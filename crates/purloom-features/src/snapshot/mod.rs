@@ -4,6 +4,7 @@
 mod test_fixture;
 
 mod project;
+mod timeline;
 mod types;
 mod vm;
 
@@ -16,6 +17,7 @@ pub use project::{
 };
 #[cfg(test)]
 pub(crate) use test_fixture::test_fixture_vm;
+pub use timeline::TimelineMap;
 pub use types::*;
 
 /// Browser entries that have a self-contained sound source for cue playback.
