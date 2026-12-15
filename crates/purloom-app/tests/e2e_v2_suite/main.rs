@@ -16,6 +16,7 @@ mod mpe_render;
 mod multi_clip;
 mod phase2_loops;
 mod piano_expression;
+mod production_flow;
 mod selection_bar_hints;
 mod selection_commands;
 mod tier1;

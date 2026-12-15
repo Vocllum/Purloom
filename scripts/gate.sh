@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 2
 export PURLOOM_AUDIO=null
+unset PURLOOM_AUDIO_TESTS PURLOOM_AUDIO_DEVICE PURLOOM_MIDI_TESTS RUST_TEST_NOCAPTURE
 if [ "${GATE_ALLOW_WINDOW:-0}" != 1 ]; then
   unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
 fi
@@ -21,6 +23,7 @@ usage() {
     '             2 a precondition failed' \
     '             3 the steps passed but the run does not meet the merge standard (--fast, --skip, --allow-dirty)' \
     'the gate sets PURLOOM_AUDIO=null and clears DISPLAY, WAYLAND_DISPLAY and WAYLAND_SOCKET, so no step makes sound or opens a window; GATE_ALLOW_WINDOW=1 keeps the display variables' \
+    'the test steps require named production and real-time checks, not only a successful Cargo exit'
     'gate steps use a temporary XDG_CONFIG_HOME on Linux' \
     'the test executables in the target directory are deleted after a run to save disk (a run rebuilds them anyway); GATE_KEEP_BINARIES=1 keeps them'
 }
@@ -74,7 +77,7 @@ done
 if ! command -v rustup > /dev/null && [ -x "$HOME/.cargo/bin/rustup" ]; then
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
-for tool in git flock df rustup rustc cargo; do
+for tool in git flock df rustup rustc cargo awk; do
   command -v "$tool" > /dev/null || die "$tool is not on PATH"
 done
 
@@ -187,6 +190,21 @@ record() {
   esac
 }
 
+verify_delivery() {
+  local scope log report
+  case "$1" in
+    test) scope=workspace ;;
+    test-linux-audio) scope=app ;;
+    *) return 0 ;;
+  esac
+  log="$log_dir/$1.log"
+  if ! report=$(awk -v scope="$scope" -f "$script_dir/check_delivery.awk" "$log" 2>&1); then
+    printf '%s\n' "$report" >> "$log"
+    return 1
+  fi
+  printf '%s\n' "$report" >> "$log"
+}
+
 run_step() {
   local name="$1" begin rc
   rm -f "$log_dir/$name.log"
@@ -201,6 +219,9 @@ run_step() {
   begin=$SECONDS
   (XDG_CONFIG_HOME="$config_dir" invoke_step "$name") > "$log_dir/$name.log" 2>&1 9>&-
   rc=$?
+  if [ "$rc" -eq 0 ] && ! verify_delivery "$name"; then
+    rc=1
+  fi
   if [ "$rc" -eq 0 ]; then
     record "$name" PASS $((SECONDS - begin))
   else
@@ -386,6 +407,6 @@ done
   [ "$changed" -eq 0 ] || printf 'the head, tree or working-tree state differs from the start of the run\n'
   [ "$cross_ran" -eq 0 ] || printf 'not proven by the macOS and Windows steps: linking, running, file-system semantics, real audio and MIDI devices\n'
   printf 'logs: %s\n' "$log_dir"
-} | tee "$log_dir/summary.txt"
+} | tee "$log_dir/summary.txt" || { echo "gate summary could not be saved" >&2; exit 1; }
 
 exit "$code"

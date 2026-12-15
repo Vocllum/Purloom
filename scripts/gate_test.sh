@@ -2,7 +2,8 @@
 set -uo pipefail
 
 gate="$(cd "$(dirname "$0")" && pwd)/gate.sh"
-work=$(mktemp -d)
+tmp_base="$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 2
+work="$(mktemp -d "$tmp_base/lotus-gate-test.XXXXXX")" || exit 2
 trap 'rm -rf "$work"' EXIT
 
 stubs="$work/stubs"
@@ -16,6 +17,16 @@ cat > "$stubs/cargo" << 'EOF'
 printf '%s|%s\n' "$*" "${RUSTFLAGS:-unset}" >> "$STUB_LOG"
 printf '%s|%s|%s|%s\n' "${PURLOOM_AUDIO:-unset}" "${DISPLAY:-unset}" "${WAYLAND_DISPLAY:-unset}" "${WAYLAND_SOCKET:-unset}" >> "$STUB_LOG.env"
 verb="$1"
+if [ -n "${STUB_R2_CONFIG:-}" ]; then
+  for path in "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$TMPDIR"; do
+    if [[ "$path" != "$PWD"/purloom-r2.*/* ]] || [ ! -d "$path" ]; then
+      echo "unsafe R2 scratch path: $path"
+      exit 72
+    fi
+  done
+  echo "R2 scratch paths are absolute and private"
+  exit 73
+fi
 if [ "$verb" = tree ]; then
   echo "purloom-app v0.1.0"
   exit 0
@@ -33,7 +44,57 @@ if [ "$verb" = test ]; then
         printf "%s\n" "$config" >> "$STUB_LOG.config"
     ' || exit 1
   fi
-  echo "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+  case "${STUB_DELIVERY:-}" in
+    empty) echo "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"; exit 0 ;;
+  esac
+  suite() {
+    local file="$1" name count ignored=0 status
+    shift
+    count=$#
+    if [ "$file" = "e2e_v2_suite/main.rs" ] && [ "${STUB_DELIVERY:-}" = wrong-target ]; then
+      file=unrelated.rs
+    fi
+    printf '     Running tests/%s (target/debug/deps/fixture)\nrunning %s tests\n' "$file" "$count"
+    for name in "$@"; do
+      status=ok
+      case "$name:${STUB_DELIVERY:-}" in
+        production_flow::*:absent) name=unrelated ;;
+        production_flow::*:ignored) status=ignored; ignored=1 ;;
+        production_flow::*:twice) echo "test $name ... ok" ;;
+        muted_live_warp_*:missing-engine) name=unrelated ;;
+      esac
+      echo "test $name ... $status"
+    done
+    if [ "$file" = production_signal_contract.rs ] && [ "${STUB_DELIVERY:-}" = truncated ]; then
+      return 0
+    fi
+    echo "test result: ok. $((count-ignored)) passed; 0 failed; $ignored ignored; 0 measured; 0 filtered out; finished in 0.00s"
+  }
+  suite app_integration_suite.rs \
+    a3_recording_take::recording_guard::recording_pdc::count_in::eight_bars_without_ui_polls_keep_the_exact_audible_take \
+    crash_recovery_live::recovery_escape_then_save_as_and_reopen_preserves_both_versions_and_audio
+  suite e2e_v2_suite/main.rs \
+    production_flow::production_flow_import_edit_mute_undo_reopen_and_deliver_native_pcm \
+    audio_clip_mute::audio_clip_dock_mute_preserves_its_neighbor_settings_and_saved_undoable_audio \
+    mpe_render::piano_roll_pitch_bend_changes_only_its_voice_in_export_after_save_and_undo
+  suite native_clap_delivery.rs \
+    n3u_pending_insert_cannot_publish_a_dry_master_or_track_print \
+    saved_insert_v2_manual_scan_delivers_verified_gain_on_two_distinct_tracks
+  suite native_instrument_delivery.rs \
+    isolated_vst3_print_survives_reopening_and_master_export_without_the_plugin
+  suite production_signal_contract.rs \
+    native_song_preserves_trim_position_and_send_tap_in_the_delivered_pcm
+  if [[ "$*" == *--workspace* ]]; then
+    suite clip_mute.rs \
+      live_clip_mute_retargets_a_full_overlap_without_dropping_pending_releases
+    suite clip_mute_retirement.rs \
+      a_mid_seam_switch_blends_the_neighbor_envelope_up_to_the_raw_comp_cut \
+      muted_live_warp_retires_its_pcm_and_voice_without_another_plan_swap
+    suite launcher_mute_live.rs \
+      launcher_mute_keeps_phase_across_loop_wraps_and_never_attenuates_incoming_audio
+    suite warp_continuity.rs \
+      pitched_warp_keeps_phase_when_recompiled_through_full_plan_or_one_bus
+  fi
 fi
 if [ -n "${STUB_EDIT_FILE:-}" ]; then
   echo edited >> "$STUB_EDIT_FILE"
@@ -145,9 +206,14 @@ expect_isolated_config() {
 run_gate env STUB_WRITE_CONFIG=1 "$gate"
 expect "a clean full run passes" 0 "GATE PASS head="
 expect "the verdict carries the tree hash" 0 "tree=$tree"
-expect "the test counts come from this run" 0 "workspace passed=3 failed=0 ignored=1 suites=1"
+expect "the test counts come from this run" 0 "workspace passed=14 failed=0 ignored=0 suites=9 | linux-audio passed=9 failed=0 ignored=0 suites=5"
 expect_isolated_config "both test steps write through an isolated config path and the gate removes it on success"
 first_config=$(sort -u "$work/cargo.log.config")
+
+for fault in empty absent ignored twice wrong-target truncated missing-engine; do
+  run_gate env STUB_DELIVERY="$fault" "$gate"
+  expect "a zero exit cannot hide $fault delivery evidence" 1 "GATE FAIL"
+done
 
 run_gate env TMPDIR=. STUB_WRITE_CONFIG=1 "$gate"
 expect "a relative TMPDIR inside the worktree does not affect the verdict" 0 "GATE PASS head="
@@ -322,6 +388,11 @@ sleep 1
 run_gate env GATE_LOCK_WAIT_SECONDS=1 "$gate"
 expect "a held lock is waited for and then given up" 2 "gave up waiting for the gate lock"
 wait "$holder"
+
+mkdir -p "$repo/scripts"
+cp "$(dirname "$gate")/e2e_r2_gate.sh" "$repo/scripts/" || exit 2
+run_gate env TMPDIR=. STUB_R2_CONFIG=1 R2_CARGO="$stubs/cargo" bash scripts/e2e_r2_gate.sh --baseline
+expect "R2 resolves a relative TMPDIR before launching any build step" 73 "R2 scratch paths are absolute and private"
 
 printf '%s runs, %s failures\n' "$runs" "$failures"
 [ "$failures" -eq 0 ]
