@@ -260,7 +260,7 @@ impl V2Controller {
                 if !is_note_clip && !is_audio_clip {
                     return;
                 }
-                let bar_ticks = self.studio.bar_ticks().max(1);
+                let bar_ticks = self.workbench.vm.bar_ticks().max(1.);
                 let start = start_tick
                     .filter(|v| v.is_finite())
                     .map(|v| Tick((v.round() as i64).clamp(0, MAX_TIME - 1)));
@@ -269,10 +269,7 @@ impl V2Controller {
                     .map(|v| Tick((v.round() as i64).clamp(1, MAX_TIME)));
                 let loop_length_ticks =
                     loop_bars.filter(|v| v.is_finite() && *v > 0.0).map(|bars| {
-                        Some(
-                            ((f64::from(bars) * bar_ticks as f64).round() as i64)
-                                .clamp(1, MAX_TIME),
-                        )
+                        Some(((f64::from(bars) * bar_ticks).round() as i64).clamp(1, MAX_TIME))
                     });
                 let gain = gain_db.filter(|v| v.is_finite());
 
@@ -928,6 +925,31 @@ impl V2Controller {
                 } else {
                     self.refresh_selected_clip_chords();
                 }
+            }
+            V2Action::SetClipLoopLength {
+                clip_id,
+                length_ticks,
+            } => {
+                let cid = ClipId(*clip_id);
+                if !self.studio.is_open()
+                    || !self.studio.project().clips().contains_key(&cid)
+                    || length_ticks.is_some_and(|ticks| !(1..=MAX_TIME).contains(&ticks))
+                    || self
+                        .studio
+                        .clip_mix_props(cid)
+                        .loop_length_ticks
+                        .map(|t| t.0)
+                        == *length_ticks
+                {
+                    return;
+                }
+                self.finish_active_gesture();
+                let patch = ClipPropertyPatch {
+                    loop_length_ticks: Some(*length_ticks),
+                    ..Default::default()
+                };
+                let applied = self.studio.set_displayed_clip_properties(cid, patch);
+                self.record_applied_message(applied.message);
             }
             V2Action::SetClipWarpMode { clip_id, mode } => {
                 self.finish_active_gesture();

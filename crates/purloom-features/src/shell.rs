@@ -154,14 +154,6 @@ pub(crate) enum DockInteractiveDrag {
         clip_id: u64,
         start_cents: i32,
     },
-    ClipLoopStart {
-        clip_id: u64,
-        start_bars: f32,
-    },
-    ClipLoopLen {
-        clip_id: u64,
-        start_bars: f32,
-    },
     ClipPreviewPlayhead {
         start_tick: f64,
     },
@@ -1094,6 +1086,8 @@ impl V2Workbench {
         });
         self.clip_dock
             .reconcile_stretch(&self.vm, dock_l.as_ref(), &self.input);
+        self.clip_dock
+            .reconcile_loop(&self.vm, dock_l.as_ref(), &self.input);
         if let Some(dock) = &dock_l {
             self.follow_dock_selection(dock);
         }
@@ -4116,6 +4110,9 @@ impl V2Workbench {
         if self
             .clip_dock
             .handle_warp(ev, &self.vm, dock, &self.input, actions)
+            || self
+                .clip_dock
+                .handle_loop(ev, &self.vm, dock, &self.input, actions)
         {
             return true;
         }
@@ -4481,27 +4478,6 @@ impl V2Workbench {
                     self.clip_dock.extras_mut(cid).fine_pitch_cents = 0;
                     return true;
                 }
-                if id == device_dock::ID_CLIP_DOCK_LOOP_START {
-                    if click_count >= 2 {
-                        self.clip_dock.extras_mut(cid).loop_start_bars = 0.0;
-                    } else {
-                        let ex = self.clip_dock.extras_mut(cid);
-                        ex.loop_start_bars = (ex.loop_start_bars + 0.5) % 4.0;
-                    }
-                    return true;
-                }
-                if id == device_dock::ID_CLIP_DOCK_LOOP_LEN {
-                    if let Some(clip) = self.vm.clips.iter_mut().find(|c| c.id == cid) {
-                        clip.loop_bars = if click_count >= 2 {
-                            4.0
-                        } else if clip.loop_bars >= 8.0 {
-                            1.0
-                        } else {
-                            clip.loop_bars + 1.0
-                        };
-                    }
-                    return true;
-                }
                 if id == device_dock::ID_CLIP_DOCK_PREVIEW_STRIP {
                     if let (Some(clip), Some(pos)) = (
                         self.vm.clips.iter().find(|c| c.id == cid),
@@ -4627,26 +4603,6 @@ impl V2Workbench {
                     });
                     return true;
                 }
-                if id == device_dock::ID_CLIP_DOCK_LOOP_START {
-                    self.dock_drag = Some(DockInteractiveDrag::ClipLoopStart {
-                        clip_id: cid,
-                        start_bars: self.clip_dock.extras(cid).loop_start_bars,
-                    });
-                    return true;
-                }
-                if id == device_dock::ID_CLIP_DOCK_LOOP_LEN {
-                    let start_bars = self
-                        .vm
-                        .clips
-                        .iter()
-                        .find(|c| c.id == cid)
-                        .map_or(4.0, |c| c.loop_bars);
-                    self.dock_drag = Some(DockInteractiveDrag::ClipLoopLen {
-                        clip_id: cid,
-                        start_bars,
-                    });
-                    return true;
-                }
                 false
             }
             UiEvent::DragMove { pos, total, .. } => {
@@ -4683,21 +4639,6 @@ impl V2Workbench {
                             (start_cents as f32 - total.y * 0.6)
                                 .round()
                                 .clamp(-50.0, 50.0) as i32;
-                    }
-                    DockInteractiveDrag::ClipLoopStart {
-                        clip_id,
-                        start_bars,
-                    } => {
-                        self.clip_dock.extras_mut(clip_id).loop_start_bars =
-                            (start_bars + total.x * 0.015).clamp(0.0, 16.0);
-                    }
-                    DockInteractiveDrag::ClipLoopLen {
-                        clip_id,
-                        start_bars,
-                    } => {
-                        if let Some(clip) = self.vm.clips.iter_mut().find(|c| c.id == clip_id) {
-                            clip.loop_bars = (start_bars + total.x * 0.02).clamp(0.25, 64.0);
-                        }
                     }
                     DockInteractiveDrag::ClipPreviewPlayhead { .. } => {
                         if let Some(clip_ed) = &dock.clip_editor {

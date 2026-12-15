@@ -277,6 +277,7 @@ pub struct ClipVm {
     pub fade_in_ticks: f64,
     pub fade_out_ticks: f64,
     pub loop_bars: f32,
+    pub loop_length_ticks: Option<i64>,
     pub gain_db: f32,
     pub transpose: i32,
     pub source_offset_ticks: i64,
@@ -287,6 +288,20 @@ pub struct ClipVm {
 }
 
 impl ClipVm {
+    pub(crate) fn loop_ticks(&self) -> i64 {
+        let limit = (self.length_ticks.round() as i64).max(1);
+        self.loop_length_ticks.unwrap_or(limit).clamp(1, limit)
+    }
+
+    pub(crate) fn loop_label(&self, vm: &StudioViewModel, ticks: i64) -> String {
+        let step = (vm.measure_at(self.start_tick).beat * 0.25).max(1.) as i64;
+        if ticks < step || (ticks != self.length_ticks.round() as i64 && ticks % step != 0) {
+            format!("{ticks} tk")
+        } else {
+            vm.musical_duration(self.start_tick, ticks as f64)
+        }
+    }
+
     pub(crate) fn overlaps(&self, track: u64, a: f64, b: f64) -> bool {
         self.track_id == track
             && self.start_tick < a.max(b)
@@ -1615,6 +1630,10 @@ pub enum V2Action {
     DiscardRecovery,
 
     // Phase 2: Audio Warp & D04/D17 Inline Modular Graph
+    SetClipLoopLength {
+        clip_id: u64,
+        length_ticks: Option<i64>,
+    },
     SetClipWarpMode {
         clip_id: u64,
         mode: String,
@@ -1888,11 +1907,8 @@ impl StudioViewModel {
             }),
             loop_enabled_mixed: first_clip
                 .is_some_and(|f| sel_clips.iter().any(|c| c.loop_enabled != f.loop_enabled)),
-            loop_bars_mixed: first_clip.is_some_and(|f| {
-                sel_clips
-                    .iter()
-                    .any(|c| (c.loop_bars - f.loop_bars).abs() > 1e-3)
-            }),
+            loop_bars_mixed: first_clip
+                .is_some_and(|f| sel_clips.iter().any(|c| c.loop_ticks() != f.loop_ticks())),
             kind_mixed: first_clip.is_some_and(|f| sel_clips.iter().any(|c| c.kind != f.kind)),
             gain_db: HistogramSummaryVm::from_samples(&clip_gain, -24.0, 12.0),
             transpose: HistogramSummaryVm::from_samples(&clip_transpose, -24.0, 24.0),

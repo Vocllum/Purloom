@@ -916,6 +916,21 @@ pub(crate) fn resolve_context_hint(
                 .modifiers("上下拖动 · Shift 精调 · 双击还原 · Esc 取消"),
         );
     }
+    if id == device_dock::ID_CLIP_DOCK_LOOP_START {
+        return Some(
+            ContextHint::new("片段", "循环起点")
+                .value("固定在片头")
+                .modifiers("不改变源文件偏移"),
+        );
+    }
+    if id == device_dock::ID_CLIP_DOCK_LOOP_LEN {
+        let clip = vm.clip_edit_target()?;
+        return Some(
+            ContextHint::new("片段", "循环长度")
+                .value(format!("{} tick", clip.loop_ticks()))
+                .modifiers("上下拖动 · Shift 微调 · 双击跟随片段 · Esc 取消"),
+        );
+    }
     if id == device_dock::ID_CLIP_DOCK_MUTE {
         return Some(
             ContextHint::new("片段", "片段静音")
@@ -938,9 +953,9 @@ pub(crate) fn resolve_context_hint(
             vm.selected_clip()
                 .map_or("—", |c| if c.loop_enabled { "开启" } else { "关闭" });
         return Some(
-            ContextHint::new("Clip", "片段循环")
+            ContextHint::new("片段", "片段循环")
                 .value(val)
-                .modifiers("Click Toggle"),
+                .modifiers("点击切换"),
         );
     }
     if id == device_dock::ID_CLIP_DOCK_OPEN_EDIT {

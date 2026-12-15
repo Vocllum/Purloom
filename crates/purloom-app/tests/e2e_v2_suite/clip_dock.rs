@@ -333,3 +333,258 @@ fn tapping_current_ratio_does_not_enable_warp_or_add_an_undo_step() {
         state.as_ref()
     );
 }
+
+#[test]
+fn dragging_the_audio_loop_subdivision_is_durable_and_never_changes_clip_duration() {
+    use crate::harness::TempDir;
+    use purloom_core::ClipId;
+    use purloom_gfx::Point;
+    use purloom_ui_core::Modifiers;
+    let (mut app, dock) = editor(ClipKindVm::Audio, 960, 600);
+    let id = ClipId(dock.clip_id);
+    let original_clip = app.studio().project().clips()[&id];
+    let initially = app.studio().clip_mix_props(id);
+    assert_eq!(initially.loop_length_ticks, None);
+    app.click_widget(device_dock::ID_CLIP_DOCK_LOOP);
+    app.tick();
+    let looping = app.studio().clip_mix_props(id);
+    assert!(looping.loop_enabled);
+    let duration = app.vm().selected_clip().unwrap().length_ticks;
+    let prior = app.studio().history().undo_len();
+    let start = dock.loop_len_field.center();
+    let end = Point::new(start.x, start.y + 10.);
+    app.drag_hold_from_to(start, end, Modifiers::default());
+    app.tick();
+    assert_eq!(app.studio().history().undo_len(), prior);
+    assert_eq!(app.studio().clip_mix_props(id), looping);
+    app.pointer_up(end);
+    app.tick();
+    let edited = app.studio().clip_mix_props(id);
+    let ticks = edited
+        .loop_length_ticks
+        .expect("loop must be written in project ticks")
+        .0;
+    assert!(
+        ticks > 0 && (ticks as f64) < duration,
+        "{ticks} of {duration}"
+    );
+    assert_eq!(ticks % 240, 0, "expected one-sixteenth resolution in 4/4");
+    assert!(edited.loop_enabled);
+    assert_eq!(app.studio().history().undo_len(), prior + 1);
+    assert_eq!(app.studio().project().clips()[&id], original_clip);
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().clip_mix_props(id), looping);
+    app.dispatch(&[V2Action::Redo]);
+    assert_eq!(app.studio().clip_mix_props(id), edited);
+    let dir = TempDir::new("loop_dock");
+    let folder = dir.child("project");
+    app.dispatch(&[V2Action::SaveAs {
+        folder: Some(folder.clone()),
+    }]);
+    assert!(app.pump_until(std::time::Duration::from_secs(4), |a| !a.vm().is_dirty));
+    drop(app);
+    let reopened = SilentE2eApp::open_folder(&folder).unwrap();
+    assert_eq!(reopened.studio().clip_mix_props(id), edited);
+    assert_eq!(reopened.studio().project().clips()[&id], original_clip);
+}
+
+#[test]
+fn resetting_a_loop_restores_the_source_length_rule_instead_of_writing_four_bars() {
+    use purloom_core::{ClipId, Tick};
+    let (mut app, dock) = editor(ClipKindVm::Audio, 1280, 720);
+    let cid = ClipId(dock.clip_id);
+    let mut mix = app.studio().clip_mix_props(cid);
+    mix.loop_enabled = true;
+    mix.loop_length_ticks = Some(Tick(120));
+    mix.gain_db = -3.;
+    assert!(app.studio_mut().set_clip_mix_props(cid, Some(mix)).changed);
+    app.tick();
+    let prior = app.studio().history().undo_len();
+    app.dblclick_widget(device_dock::ID_CLIP_DOCK_LOOP_LEN);
+    app.tick();
+    assert_eq!(app.studio().history().undo_len(), prior + 1);
+    let mut expected = mix;
+    expected.loop_length_ticks = None;
+    assert_eq!(app.studio().clip_mix_props(cid), expected);
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().clip_mix_props(cid), mix);
+}
+
+#[test]
+fn loop_origin_is_fixed_to_clip_start_and_cannot_change_source_offset() {
+    let (mut app, dock) = editor(ClipKindVm::Audio, 960, 600);
+    let id = device_dock::ID_CLIP_DOCK_LOOP_START;
+    let hit = *app.hit_stack().get(id).unwrap();
+    assert_eq!(hit.sense, Sense::HOVER);
+    let edits = app.studio().edits();
+    app.hover_widget(id);
+    assert!(app
+        .workbench()
+        .workspace
+        .hover_hint
+        .as_deref()
+        .is_some_and(|s| s.contains("片头")));
+    app.click_widget(id);
+    app.tick();
+    assert_eq!(
+        app.workbench()
+            .clip_dock
+            .extras(dock.clip_id)
+            .loop_start_bars,
+        0.
+    );
+    assert_eq!(app.studio().edits(), edits);
+}
+
+#[test]
+fn escaping_a_loop_or_leaving_the_editor_discards_the_pending_change() {
+    use purloom_core::ClipId;
+    use purloom_gfx::Point;
+    use purloom_ui_core::{Key, Modifiers};
+    for escape in [true, false] {
+        let (mut app, dock) = editor(ClipKindVm::Audio, 1280, 720);
+        let id = ClipId(dock.clip_id);
+        let original = app.studio().clip_mix_props(id);
+        let bars = app.vm().selected_clip().unwrap().loop_bars;
+        let history = app.studio().history().undo_len();
+        let start = dock.loop_len_field.center();
+        let end = Point::new(start.x - 25., start.y + 10.);
+        app.drag_hold_from_to(start, end, Modifiers::default());
+        if escape {
+            app.press_key(Key::Escape, Modifiers::default());
+        } else {
+            app.workbench_mut().workspace.bottom_open = false;
+            app.tick();
+        }
+        app.pointer_up(end);
+        app.workbench_mut().workspace.bottom_open = true;
+        app.tick();
+        assert_eq!(app.vm().selected_clip().unwrap().loop_bars, bars);
+        assert_eq!(app.studio().clip_mix_props(id), original);
+        assert_eq!(app.studio().history().undo_len(), history);
+    }
+}
+
+#[test]
+fn loop_fine_drag_moves_ticks_instead_of_fixed_four_four_fractions() {
+    use purloom_core::{ClipId, Tick};
+    use purloom_gfx::Point;
+    use purloom_ui_core::Modifiers;
+    let (mut app, dock) = editor(ClipKindVm::Audio, 1280, 720);
+    let cid = ClipId(dock.clip_id);
+    let mut mix = app.studio().clip_mix_props(cid);
+    mix.loop_enabled = true;
+    mix.loop_length_ticks = Some(Tick(120));
+    assert!(app.studio_mut().set_clip_mix_props(cid, Some(mix)).changed);
+    app.tick();
+    let start = dock.loop_len_field.center();
+    let end = Point::new(start.x, start.y - 9.);
+    app.drag_from_to(
+        start,
+        end,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    app.tick();
+    assert_eq!(
+        app.studio().clip_mix_props(cid).loop_length_ticks,
+        Some(Tick(129))
+    );
+}
+
+fn tone_editor(
+    dir: &crate::harness::TempDir,
+    frequency: f32,
+) -> (SilentE2eApp, purloom_core::ClipId) {
+    use crate::harness::write_test_wav;
+    use purloom_features::TrackKindVm;
+    let folder = dir.child("tone");
+    purloom_app::lifecycle::create_project(&folder).unwrap();
+    let mut app = SilentE2eApp::open_folder(&folder).unwrap();
+    app.set_viewport(960, 600, 1.);
+    let wav = dir.child("tone.wav");
+    write_test_wav(&wav, frequency, 0.40, 2.);
+    app.dispatch(&[V2Action::AddTrack {
+        kind: TrackKindVm::Audio,
+        name: Some("Reference".into()),
+    }]);
+    let tid = app
+        .studio()
+        .project()
+        .tracks()
+        .iter()
+        .find(|t| t.name == "Reference")
+        .unwrap()
+        .id;
+    app.dispatch(&[
+        V2Action::SelectTrack(tid.0),
+        V2Action::SetPlayheadTick(0.),
+        V2Action::ImportAudio { files: vec![wav] },
+    ]);
+    assert!(app.pump_until(std::time::Duration::from_secs(5), |a| !a
+        .studio()
+        .project()
+        .clips()
+        .is_empty()));
+    let clip = *app.studio().project().clips().values().next().unwrap();
+    assert_eq!(clip.start.0, 0);
+    app.dispatch(&[
+        V2Action::SelectTrack(clip.track.0),
+        V2Action::SelectClip(clip.id.0),
+    ]);
+    app.click_widget(selection_bar::ID_SELBAR_OPEN_EDITOR);
+    app.tick();
+    (app, clip.id)
+}
+
+#[test]
+fn one_subdivision_repeats_in_rendered_audio_and_undo_restores_the_original_pcm() {
+    use crate::phase2_loops::render_project_offline;
+    use purloom_core::Tick;
+    use purloom_ui_core::{Key, Modifiers};
+    let dir = crate::harness::TempDir::new("loop_pcm");
+    let (mut app, id) = tone_editor(&dir, 443.);
+    app.click_widget(device_dock::ID_CLIP_DOCK_LOOP);
+    app.tick();
+    let measure = Tick(240);
+    let frames = app
+        .studio()
+        .project()
+        .tempo_map()
+        .at_rate(48_000)
+        .unwrap()
+        .frame_at(measure) as usize;
+    let render =
+        |app: &SilentE2eApp| render_project_offline(app.app().controller(), (frames * 4) as u64);
+    let diff = |pcm: &[f32]| {
+        pcm[2 * frames..4 * frames]
+            .iter()
+            .zip(&pcm[4 * frames..6 * frames])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0., f32::max)
+    };
+    let before = render(&app);
+    assert!(diff(&before) > 0.05);
+    app.dispatch(&[V2Action::SetClipLoopLength {
+        clip_id: id.0,
+        length_ticks: Some(480),
+    }]);
+    let longer = render(&app);
+    assert!(diff(&longer) > 0.05);
+    app.click_widget(device_dock::ID_CLIP_DOCK_LOOP_LEN);
+    app.press_key(Key::Down, Modifiers::default());
+    app.tick();
+    assert_eq!(
+        app.studio().clip_mix_props(id).loop_length_ticks,
+        Some(measure)
+    );
+    let repeated = render(&app);
+    assert!(repeated.iter().any(|x| x.abs() > 0.05));
+    assert!(diff(&repeated) < 1e-5);
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(render(&app), longer);
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(render(&app), before);
+}

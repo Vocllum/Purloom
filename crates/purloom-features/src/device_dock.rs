@@ -1,5 +1,7 @@
 //! Bottom Dock (`设备 | 片段 | 混音台` tabs): Horizontal Device Chain cards or Night Mixer.
 
+#[path = "clip_dock_loop.rs"]
+mod clip_loop;
 #[path = "clip_dock_timing.rs"]
 mod clip_timing;
 #[path = "clip_dock_warp.rs"]
@@ -457,6 +459,7 @@ impl Default for ClipEditorExtras {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClipDockState {
     stretch: Option<clip_warp::StretchDraft>,
+    loop_draft: Option<clip_loop::LengthDraft>,
     pub per_clip: Vec<(u64, ClipEditorExtras)>,
 }
 
@@ -2013,7 +2016,6 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
             (ID_CLIP_DOCK_FADE_IN, clip.fade_in_knob),
             (ID_CLIP_DOCK_FADE_OUT, clip.fade_out_knob),
             (ID_CLIP_DOCK_STRETCH_RATIO, clip.stretch_ratio_field),
-            (ID_CLIP_DOCK_LOOP_START, clip.loop_start_field),
             (ID_CLIP_DOCK_LOOP_LEN, clip.loop_len_field),
         ] {
             if !r.is_empty() {
@@ -2028,6 +2030,13 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                     .auto_slop(),
                 );
             }
+        }
+        if !clip.loop_start_field.is_empty() {
+            hits.add(
+                HitRegion::new(ID_CLIP_DOCK_LOOP_START, clip.loop_start_field, Sense::HOVER)
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::NotAllowed),
+            );
         }
         if !clip.mute_btn.is_empty() {
             hits.add(
@@ -3350,8 +3359,7 @@ fn paint_clip_dock_editor(
 
     let extras = clip_state.extras(clip.id);
     let is_midi = clip.kind == ClipKindVm::Midi;
-    let bar_ticks = vm.bar_ticks().max(1.0);
-    let length_bars = clip.length_ticks / bar_ticks;
+    let loop_ticks = clip_state.loop_preview(clip);
     let fade_in_beats = (clip.fade_in_ticks / PPQ) as f32;
     let fade_out_beats = (clip.fade_out_ticks / PPQ) as f32;
 
@@ -3601,18 +3609,17 @@ fn paint_clip_dock_editor(
         );
     }
     if !clip_ed.loop_start_field.is_empty() {
-        let ls_lbl = format!("起 {:.2} 小节", extras.loop_start_bars + 1.0);
-        draw_scrub_field(
+        draw_pill_button(
             ctx,
             clip_ed.loop_start_field,
-            &ls_lbl,
+            Some("从片头循环"),
             None,
-            TextAlign::Center,
-            WidgetState::from_input(ID_CLIP_DOCK_LOOP_START, input),
+            PillVariant::Ghost,
+            WidgetState::NORMAL.disabled(true),
         );
     }
     if !clip_ed.loop_len_field.is_empty() {
-        let ll_lbl = format!("长 {:.2} 小节", clip.loop_bars.max(0.25));
+        let ll_lbl = format!("长 {}", clip.loop_label(vm, loop_ticks));
         draw_scrub_field(
             ctx,
             clip_ed.loop_len_field,
@@ -3703,17 +3710,35 @@ fn paint_clip_dock_editor(
         });
         clip_timing::paint_ruler(ctx, vm, clip, pr, ruler_r);
 
-        if !is_midi && clip.loop_enabled && length_bars > 0.0 {
-            let ls_frac = (extras.loop_start_bars / length_bars as f32).clamp(0.0, 0.95);
-            let ll_frac =
-                (clip.loop_bars.max(0.25) / length_bars as f32).clamp(0.05, 1.0 - ls_frac);
-            let lx = pr.x + ls_frac * pr.width;
-            let lw = (ll_frac * pr.width).max(6.0);
+        if !is_midi
+            && (clip.loop_enabled || clip_state.loop_draft.is_some())
+            && clip.length_ticks > 0.0
+        {
+            let width =
+                (pr.width * (loop_ticks as f64 / clip.length_ticks) as f32).clamp(1., pr.width);
+            let y = ruler_r.bottom() - 2.;
+            let accent = if clip.loop_enabled {
+                pal.playhead
+            } else {
+                pal.muted
+            };
             ctx.cmds.push(Command::Rect {
-                rect: Rect::new(lx, ruler_r.bottom() - 2., lw, 2.),
+                rect: Rect::new(pr.x, y, width, 2.),
                 radius: 0.,
-                color: pal.playhead,
+                color: accent,
             });
+            if width < pr.width - 1. {
+                ctx.cmds.push(Command::Rect {
+                    rect: Rect::new(pr.x + width, y, 1., pr.bottom() - y),
+                    radius: 0.,
+                    color: accent.with_alpha(0.7),
+                });
+                ctx.cmds.push(Command::Rect {
+                    rect: Rect::new(pr.x, y + 2., width, pr.bottom() - y - 2.),
+                    radius: 0.,
+                    color: accent.with_alpha(0.07),
+                });
+            }
         }
 
         let wave_r = Rect::new(

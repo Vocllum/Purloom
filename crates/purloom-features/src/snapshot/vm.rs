@@ -430,6 +430,7 @@ impl StudioViewModel {
                 muted: false,
                 fade_in_ticks: mix.map_or(0.0, |m| m.fade_in_ticks.0 as f64),
                 fade_out_ticks: mix.map_or(0.0, |m| m.fade_out_ticks.0 as f64),
+                loop_length_ticks: mix.and_then(|m| m.loop_length_ticks).map(|t| t.0),
                 loop_bars: mix
                     .and_then(|m| m.loop_length_ticks)
                     .map_or((len / vm.bar_ticks()) as f32, |lt| {
@@ -477,6 +478,7 @@ impl StudioViewModel {
                 muted: false,
                 fade_in_ticks: mix.map_or(0.0, |m| m.fade_in_ticks.0 as f64),
                 fade_out_ticks: mix.map_or(0.0, |m| m.fade_out_ticks.0 as f64),
+                loop_length_ticks: mix.and_then(|m| m.loop_length_ticks).map(|t| t.0),
                 loop_bars: mix
                     .and_then(|m| m.loop_length_ticks)
                     .map_or((len / vm.bar_ticks()) as f32, |lt| {

@@ -884,9 +884,6 @@ pub fn paint_inspector(
             trans_str,
             trans_mix,
         ) = if let Some(c) = inspected_clip {
-            let loop_whole = c.loop_bars.floor() as u32;
-            let loop_beats =
-                ((c.loop_bars.fract() * f32::from(meter)).round() as u32) % u32::from(meter);
             let loop_dot = if c.loop_enabled { "•" } else { "○" };
             let s_mix = multi_clip && summary.clips.start_mixed;
             let l_mix = multi_clip && summary.clips.length_mixed;
@@ -902,7 +899,7 @@ pub fn paint_inspector(
                 l_mix,
                 format_ticks_dur(c.source_offset_ticks.max(0) as f64, meter, beat_ticks),
                 o_mix,
-                format!("{loop_dot} {loop_whole}.{loop_beats}.0"),
+                format!("{loop_dot} {}", c.loop_label(vm, c.loop_ticks())),
                 lp_mix,
                 format!("{:.1} dB", c.gain_db),
                 g_mix,
