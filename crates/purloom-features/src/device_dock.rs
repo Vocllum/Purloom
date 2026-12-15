@@ -2,6 +2,9 @@
 
 #[path = "clip_dock_timing.rs"]
 mod clip_timing;
+#[path = "clip_dock_warp.rs"]
+mod clip_warp;
+pub use clip_warp::CLIP_WARP_MODES;
 
 #[path = "device_cards.rs"]
 mod cards;
@@ -426,8 +429,6 @@ impl ClipFollowAction {
     }
 }
 
-pub const CLIP_WARP_MODES: &[&str] = &["关闭", "Repitch", "Stretch", "Beats", "Tones", "Texture"];
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipEditorExtras {
     pub fine_pitch_cents: i32,
@@ -443,7 +444,7 @@ impl Default for ClipEditorExtras {
     fn default() -> Self {
         Self {
             fine_pitch_cents: 0,
-            warp_mode: "Stretch".to_owned(),
+            warp_mode: "关闭".to_owned(),
             stretch_ratio: 1.0,
             loop_start_bars: 0.0,
             follow_action: ClipFollowAction::None,
@@ -455,25 +456,11 @@ impl Default for ClipEditorExtras {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClipDockState {
+    stretch: Option<clip_warp::StretchDraft>,
     pub per_clip: Vec<(u64, ClipEditorExtras)>,
 }
 
 impl ClipDockState {
-    pub fn sync_from_vm(&mut self, vm: &StudioViewModel) {
-        for c in &vm.clips {
-            if !self.per_clip.iter().any(|(id, _)| *id == c.id) {
-                let mut ex = ClipEditorExtras::default();
-                if !c.stretch_mode.trim().is_empty() {
-                    ex.warp_mode = c.stretch_mode.clone();
-                } else if c.kind == ClipKindVm::Midi {
-                    ex.warp_mode = "关闭".to_owned();
-                }
-                ex.follow_bars = c.loop_bars.max(1.0);
-                self.per_clip.push((c.id, ex));
-            }
-        }
-    }
-
     pub fn extras(&self, clip_id: u64) -> ClipEditorExtras {
         self.per_clip
             .iter()
@@ -2783,6 +2770,16 @@ pub fn paint_dock_full(
             input,
             overlay.as_deref_mut(),
         );
+    } else if ws.bottom_tab == BottomTab::Clip {
+        draw_well(layout.body, radius::CARD, Some(pal.canvas), pal, ctx.cmds);
+        ctx.text.draw_label(
+            "在编排中选择要编辑的片段",
+            &type_scale::BODY_12,
+            layout.body,
+            TextAlign::Center,
+            pal.sub,
+            ctx.cmds,
+        );
     } else {
         ctx.cmds.push(Command::PushClip(layout.body));
         paint_grid_rack_chassis(ctx, layout, track_color);
@@ -3577,8 +3574,9 @@ fn paint_clip_dock_editor(
             WidgetState::from_input(ID_CLIP_DOCK_WARP_MODE, input).active(mode != "关闭"),
         );
     }
+    let active_ratio = clip_state.ratio(vm, clip.id);
     if !clip_ed.stretch_ratio_field.is_empty() {
-        let stretch_lbl = format!("比例 {:.2}×", extras.stretch_ratio);
+        let stretch_lbl = format!("比例 {active_ratio:.2}×");
         draw_scrub_field(
             ctx,
             clip_ed.stretch_ratio_field,
@@ -3637,13 +3635,10 @@ fn paint_clip_dock_editor(
                 .active(extras.follow_action != ClipFollowAction::None),
         );
     }
-    let active_ratio = vm
-        .clip_warp(clip.id)
-        .map_or(extras.stretch_ratio, |w| w.ratio);
     for (idx, &(ratio, r)) in clip_ed.warp_ratio_chips.iter().enumerate() {
         if !r.is_empty() {
             let lbl = format!("{ratio:.1}x");
-            let active = (active_ratio - ratio).abs() < 0.04;
+            let active = (active_ratio - ratio).abs() <= 0.001;
             draw_pill_button(
                 ctx,
                 r,

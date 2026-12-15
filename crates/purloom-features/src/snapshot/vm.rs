@@ -568,7 +568,7 @@ impl StudioViewModel {
         if self.view_mode == ViewMode::Comp {
             self.comp_reference_clip()
         } else {
-            self.selected_clip().or_else(|| self.clips.first())
+            self.selected_clip()
         }
     }
 

@@ -127,3 +127,209 @@ fn toggling_an_unwired_link_never_invents_an_envelope_on_the_waveform() {
         assert!(hint.contains("草稿") && hint.contains("回放"), "{hint}");
     }
 }
+
+#[test]
+fn a_new_track_does_not_borrow_the_first_tracks_clip_editor() {
+    let (mut app, old) = editor(ClipKindVm::Audio, 960, 600);
+    app.dispatch(&[V2Action::AddTrack {
+        kind: purloom_features::TrackKindVm::Audio,
+        name: Some("Empty".to_owned()),
+    }]);
+    let empty = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Empty")
+        .unwrap()
+        .id;
+    app.dispatch(&[V2Action::SelectTrack(empty)]);
+    app.tick();
+    assert_eq!(app.vm().selected_track_id, empty);
+    assert!(
+        app.vm().selected_clip().is_none(),
+        "stale selection: {:?}",
+        app.vm().selected_clip_id
+    );
+    assert_eq!(
+        app.workbench().workspace.bottom_tab,
+        purloom_ui_core::BottomTab::Clip
+    );
+    assert!(app.hit_rect(device_dock::ID_CLIP_DOCK_GAIN).is_none());
+    app.click_widget(purloom_features::footer::ID_VIEW_MIX);
+    app.tick();
+    app.click_widget(device_dock::ID_TAB_CLIP);
+    app.tick();
+    assert_eq!(app.vm().selected_track_id, empty);
+    assert!(app.vm().selected_clip().is_none());
+    assert_eq!(
+        app.workbench().workspace.bottom_tab,
+        purloom_ui_core::BottomTab::Clip
+    );
+    let layout = device_dock::layout_dock(
+        app.shell_regions().bottom.unwrap(),
+        app.vm(),
+        &app.workbench().workspace,
+    );
+    assert!(
+        layout.clip_editor.is_none(),
+        "empty track targets {:?}, old {}",
+        layout.clip_editor.map(|c| c.clip_id),
+        old.clip_id
+    );
+    for id in [
+        device_dock::ID_CLIP_DOCK_GAIN,
+        device_dock::ID_CLIP_DOCK_WARP_MODE,
+        device_dock::ID_CLIP_DOCK_OPEN_EDIT,
+        device_dock::ID_CLIP_DOCK_PREVIEW_STRIP,
+    ] {
+        assert!(app.hit_rect(id).is_none(), "{id:?}");
+    }
+}
+
+#[test]
+fn warp_mode_cycles_from_the_audible_project_mode_and_follows_undo() {
+    use purloom_core::{ClipId, WarpStretchMode as Mode};
+    let (mut app, dock) = editor(ClipKindVm::Audio, 960, 600);
+    let cid = ClipId(dock.clip_id);
+    let btn = device_dock::ID_CLIP_DOCK_WARP_MODE;
+    let expected = [
+        Mode::RePitch,
+        Mode::Uniform,
+        Mode::Beats,
+        Mode::Monophonic,
+        Mode::Polyphonic,
+        Mode::Texture,
+        Mode::Off,
+    ];
+    assert_eq!(app.studio().clip_warp_spec(cid).mode, Mode::Off);
+    for mode in expected {
+        let edits = app.studio().history().undo_len();
+        app.click_widget(btn);
+        app.tick();
+        assert_eq!(app.studio().clip_warp_spec(cid).mode, mode);
+        let label = purloom_features::snapshot::warp_mode_label(mode);
+        assert_eq!(app.vm().clip_warp(cid.0).unwrap().mode, label);
+        assert_eq!(app.workbench().clip_dock.extras(cid.0).warp_mode, label);
+        assert_eq!(app.studio().history().undo_len(), edits + 1);
+    }
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().clip_warp_spec(cid).mode, Mode::Texture);
+    app.click_widget(btn);
+    app.tick();
+    assert_eq!(app.studio().clip_warp_spec(cid).mode, Mode::Off);
+}
+
+#[test]
+fn drag_ratio_is_one_reversible_transaction_starting_from_the_saved_ratio() {
+    use crate::harness::TempDir;
+    use purloom_features::ControlPhase;
+    use purloom_gfx::Point;
+    use purloom_ui_core::Modifiers;
+    let (mut app, dock) = editor(ClipKindVm::Audio, 960, 600);
+    let cid = dock.clip_id;
+    app.dispatch(&[V2Action::SetClipWarpRatio {
+        clip_id: cid,
+        ratio: 2.,
+        phase: ControlPhase::End,
+    }]);
+    let ratio = |a: &SilentE2eApp| a.vm().clip_warp(cid).unwrap().ratio;
+    assert!((ratio(&app) - 2.).abs() < 0.002);
+    let before = app.studio().history().undo_len();
+    let start = dock.stretch_ratio_field.center();
+    let to = Point::new(start.x, start.y - 40.);
+    app.drag_hold_from_to(start, to, Modifiers::default());
+    app.tick();
+    assert_eq!(app.studio().history().undo_len(), before);
+    assert!((ratio(&app) - 2.).abs() < 0.002);
+    app.pointer_up(to);
+    app.tick();
+    assert_eq!(app.studio().history().undo_len(), before + 1);
+    let actual = ratio(&app);
+    assert!((actual - 2.2).abs() < 0.002, "{actual}");
+    app.dispatch(&[V2Action::Undo]);
+    assert!((ratio(&app) - 2.).abs() < 0.002);
+    app.dispatch(&[V2Action::Redo]);
+    assert_eq!(ratio(&app), actual);
+    let dir = TempDir::new("ratio_dock");
+    let folder = dir.child("project");
+    app.dispatch(&[V2Action::SaveAs {
+        folder: Some(folder.clone()),
+    }]);
+    assert!(app.pump_until(std::time::Duration::from_secs(4), |a| !a.vm().is_dirty));
+    drop(app);
+    let reopened = SilentE2eApp::open_folder(&folder).unwrap();
+    assert_eq!(ratio(&reopened), actual);
+}
+
+#[test]
+fn previewing_a_warp_then_escaping_does_not_change_the_project_or_break_redo() {
+    use purloom_core::ClipId;
+    use purloom_gfx::Point;
+    use purloom_ui_core::{Key, Modifiers};
+    let (mut app, dock) = editor(ClipKindVm::Audio, 1280, 720);
+    let cid = ClipId(dock.clip_id);
+    let old = app.studio().project().clips()[&cid].stretch_length;
+    app.click_widget(device_dock::ID_CLIP_DOCK_WARP_RATIO_CHIP_BASE.child(2));
+    app.dispatch(&[V2Action::Undo]);
+    assert!(app.studio().can_redo());
+    let before = app.studio().history().undo_len();
+    let start = dock.stretch_ratio_field.center();
+    let to = Point::new(start.x, start.y - 30.);
+    app.drag_hold_from_to(start, to, Modifiers::default());
+    app.press_key(Key::Escape, Modifiers::default());
+    app.pointer_up(to);
+    app.tick();
+    assert_eq!(app.studio().project().clips()[&cid].stretch_length, old);
+    assert_eq!(app.studio().history().undo_len(), before);
+    assert!(app.studio().can_redo());
+    app.dispatch(&[V2Action::Redo]);
+    assert!((app.vm().clip_warp(cid.0).unwrap().ratio - 2.).abs() < 0.002);
+}
+
+#[test]
+fn a_pending_stretch_is_discarded_if_the_clip_owner_changes() {
+    use purloom_core::ClipId;
+    use purloom_gfx::Point;
+    use purloom_ui_core::Modifiers;
+    let (mut app, dock) = editor(ClipKindVm::Audio, 960, 600);
+    let old = ClipId(dock.clip_id);
+    let other = app
+        .vm()
+        .clips
+        .iter()
+        .find(|c| c.kind == ClipKindVm::Audio && c.id != old.0)
+        .unwrap();
+    let next = ClipId(other.id);
+    let lengths =
+        |a: &SilentE2eApp| [old, next].map(|id| a.studio().project().clips()[&id].stretch_length);
+    let before = lengths(&app);
+    let history = app.studio().history().undo_len();
+    let start = dock.stretch_ratio_field.center();
+    let to = Point::new(start.x, start.y - 50.);
+    app.drag_hold_from_to(start, to, Modifiers::default());
+    app.dispatch(&[V2Action::SelectClip(next.0)]);
+    app.pointer_up(to);
+    app.tick();
+    assert_eq!(lengths(&app), before);
+    assert_eq!(app.studio().history().undo_len(), history);
+}
+
+#[test]
+fn tapping_current_ratio_does_not_enable_warp_or_add_an_undo_step() {
+    let (mut app, dock) = editor(ClipKindVm::Audio, 1280, 720);
+    let before = app.studio().history().undo_len();
+    let state = app
+        .studio()
+        .project()
+        .clip_warp_spec(purloom_core::ClipId(dock.clip_id))
+        .cloned();
+    app.click_widget(device_dock::ID_CLIP_DOCK_WARP_RATIO_CHIP_BASE.child(1));
+    app.tick();
+    assert_eq!(app.studio().history().undo_len(), before);
+    assert_eq!(
+        app.studio()
+            .project()
+            .clip_warp_spec(purloom_core::ClipId(dock.clip_id)),
+        state.as_ref()
+    );
+}

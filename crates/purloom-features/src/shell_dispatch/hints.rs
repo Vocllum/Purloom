@@ -907,6 +907,15 @@ pub(crate) fn resolve_context_hint(
                 .modifiers("Drag Adjust · Shift Fine · DblClick Type"),
         );
     }
+    if id == device_dock::ID_CLIP_DOCK_WARP_MODE {
+        return Some(ContextHint::new("片段", "变速模式").modifiers("点击切换处理方式"));
+    }
+    if id == device_dock::ID_CLIP_DOCK_STRETCH_RATIO {
+        return Some(
+            ContextHint::new("片段", "拉伸比例")
+                .modifiers("上下拖动 · Shift 精调 · 双击还原 · Esc 取消"),
+        );
+    }
     if id == device_dock::ID_CLIP_DOCK_MUTE {
         return Some(
             ContextHint::new("片段", "片段静音")

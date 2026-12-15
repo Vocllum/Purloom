@@ -29,9 +29,7 @@ use purloom_widgets::{
 
 use crate::arranger;
 use crate::comping;
-use crate::device_dock::{
-    self, ClipDockState, DockLayout, ModulatorDockState, ModulatorSlotKind, CLIP_WARP_MODES,
-};
+use crate::device_dock::{self, ClipDockState, DockLayout, ModulatorDockState, ModulatorSlotKind};
 use crate::footer::{self, FooterLayout, FOOTER_H};
 use crate::inspector::{self, InspectorHits};
 use crate::peek::{self, PeekLayout};
@@ -152,10 +150,6 @@ pub struct LauncherSlotLayout {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub(crate) enum DockInteractiveDrag {
-    ClipStretchRatio {
-        clip_id: u64,
-        start_ratio: f32,
-    },
     ClipFinePitch {
         clip_id: u64,
         start_cents: i32,
@@ -1098,6 +1092,8 @@ impl V2Workbench {
         let mut dock_l = regions.bottom.map(|r| {
             device_dock::layout_dock_with_state(r, &self.vm, &self.workspace, &self.mod_dock)
         });
+        self.clip_dock
+            .reconcile_stretch(&self.vm, dock_l.as_ref(), &self.input);
         if let Some(dock) = &dock_l {
             self.follow_dock_selection(dock);
         }
@@ -4117,6 +4113,12 @@ impl V2Workbench {
         dock: &DockLayout,
         actions: &mut Vec<V2Action>,
     ) -> bool {
+        if self
+            .clip_dock
+            .handle_warp(ev, &self.vm, dock, &self.input, actions)
+        {
+            return true;
+        }
         match ev {
             UiEvent::Key {
                 focus: Some(id),
@@ -4456,34 +4458,6 @@ impl V2Workbench {
                     return false;
                 };
                 let cid = clip_ed.clip_id;
-                if id == device_dock::ID_CLIP_DOCK_WARP_MODE {
-                    let cur = self.clip_dock.extras(cid).warp_mode;
-                    let idx = CLIP_WARP_MODES
-                        .iter()
-                        .position(|&m| m == cur)
-                        .map_or(0, |i| (i + 1) % CLIP_WARP_MODES.len());
-                    let next = CLIP_WARP_MODES[idx].to_owned();
-                    self.clip_dock.extras_mut(cid).warp_mode = next.clone();
-                    if let Some(clip) = self.vm.clips.iter_mut().find(|c| c.id == cid) {
-                        clip.stretch_mode = next.clone();
-                    }
-                    actions.push(V2Action::SetClipWarpMode {
-                        clip_id: cid,
-                        mode: next,
-                    });
-                    return true;
-                }
-                for (idx, &(ratio, _)) in clip_ed.warp_ratio_chips.iter().enumerate() {
-                    if id == device_dock::ID_CLIP_DOCK_WARP_RATIO_CHIP_BASE.child(idx as u64) {
-                        self.clip_dock.extras_mut(cid).stretch_ratio = ratio;
-                        actions.push(V2Action::SetClipWarpRatio {
-                            clip_id: cid,
-                            ratio,
-                            phase: ControlPhase::End,
-                        });
-                        return true;
-                    }
-                }
                 for (idx, &(take_id, _)) in clip_ed.comp_lane_chips.iter().enumerate() {
                     if id == device_dock::ID_CLIP_DOCK_COMP_LANE_BASE.child(take_id) {
                         actions.push(V2Action::AuditionTakeLane {
@@ -4505,15 +4479,6 @@ impl V2Workbench {
                 }
                 if id == device_dock::ID_CLIP_DOCK_PITCH_FINE && click_count >= 2 {
                     self.clip_dock.extras_mut(cid).fine_pitch_cents = 0;
-                    return true;
-                }
-                if id == device_dock::ID_CLIP_DOCK_STRETCH_RATIO && click_count >= 2 {
-                    self.clip_dock.extras_mut(cid).stretch_ratio = 1.0;
-                    actions.push(V2Action::SetClipWarpRatio {
-                        clip_id: cid,
-                        ratio: 1.0,
-                        phase: ControlPhase::End,
-                    });
                     return true;
                 }
                 if id == device_dock::ID_CLIP_DOCK_LOOP_START {
@@ -4655,13 +4620,6 @@ impl V2Workbench {
                     return false;
                 };
                 let cid = clip_ed.clip_id;
-                if id == device_dock::ID_CLIP_DOCK_STRETCH_RATIO {
-                    self.dock_drag = Some(DockInteractiveDrag::ClipStretchRatio {
-                        clip_id: cid,
-                        start_ratio: self.clip_dock.extras(cid).stretch_ratio,
-                    });
-                    return true;
-                }
                 if id == device_dock::ID_CLIP_DOCK_PITCH_FINE {
                     self.dock_drag = Some(DockInteractiveDrag::ClipFinePitch {
                         clip_id: cid,
@@ -4717,18 +4675,6 @@ impl V2Workbench {
                     return false;
                 };
                 match drag {
-                    DockInteractiveDrag::ClipStretchRatio {
-                        clip_id,
-                        start_ratio,
-                    } => {
-                        let next_ratio = (start_ratio + (-total.y * 0.005)).clamp(0.25, 4.0);
-                        self.clip_dock.extras_mut(clip_id).stretch_ratio = next_ratio;
-                        actions.push(V2Action::SetClipWarpRatio {
-                            clip_id,
-                            ratio: next_ratio,
-                            phase: ControlPhase::Update,
-                        });
-                    }
                     DockInteractiveDrag::ClipFinePitch {
                         clip_id,
                         start_cents,
@@ -4846,18 +4792,7 @@ impl V2Workbench {
                     });
                     return true;
                 }
-                if let Some(drag) = self.dock_drag.take() {
-                    if let DockInteractiveDrag::ClipStretchRatio { clip_id, .. } = drag {
-                        let ratio = self.clip_dock.extras(clip_id).stretch_ratio;
-                        actions.push(V2Action::SetClipWarpRatio {
-                            clip_id,
-                            ratio,
-                            phase: ControlPhase::End,
-                        });
-                    }
-                    return true;
-                }
-                false
+                self.dock_drag.take().is_some()
             }
             UiEvent::Cancel(_) => {
                 if self.graph_interaction.connecting.is_some()
