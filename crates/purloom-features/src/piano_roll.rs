@@ -513,6 +513,14 @@ fn note_row_insets(height: f32) -> (f32, f32) {
 }
 
 pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
+    layout_editor(rect, vm, false)
+}
+
+pub(crate) fn layout_docked_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
+    layout_editor(rect, vm, vm.view_mode == crate::ViewMode::Edit)
+}
+
+fn layout_editor(rect: Rect, vm: &StudioViewModel, secondary: bool) -> PianoRollLayout {
     let gap = 8.0;
     let (upper_sheet, lower_sheet) = if rect.height < 260.0 {
         (rect, Rect::new(rect.x, rect.bottom(), rect.width, 0.0))
@@ -551,21 +559,18 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
     let selbar_badge_w = if compact { 38.0 } else { 44.0 };
     let selbar_gap = 3.0_f32;
     let selbar_more_w = 24.0_f32;
-    let reserved_selbar_w = if has_sel_notes && upper_sheet.width >= 180.0 {
-        if upper_sheet.width >= 380.0 {
-            selbar_pad_x * 2.0
-                + selbar_badge_w
-                + 6.0
-                + 40.0
-                + selbar_gap
-                + 40.0
-                + selbar_gap
-                + selbar_more_w
+    let reserved_selbar_w = if has_sel_notes && upper_sheet.width >= 180. {
+        let common = if upper_sheet.width >= 380. {
+            NOTE_ACTIONS[..2]
+                .iter()
+                .map(|(_, _, w)| w + selbar_gap)
+                .sum::<f32>()
         } else {
-            selbar_pad_x * 2.0 + selbar_badge_w + 6.0 + selbar_more_w
-        }
+            0.
+        };
+        selbar_pad_x * 2. + selbar_badge_w + 6. + common + selbar_more_w
     } else {
-        0.0
+        0.
     };
 
     let max_x = if reserved_selbar_w > 0.0 {
@@ -677,11 +682,16 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
             + 6.0;
         let tb_right_banner = upper_sheet.right() - 104.0;
         let tb_right_full = upper_sheet.right() - 8.0;
-        let (bar_x, bar_w) = if tb_right_banner - tb_left >= ideal_w {
-            (tb_right_banner - ideal_w, ideal_w)
+        let preferred = if secondary {
+            reserved_selbar_w
+        } else {
+            ideal_w
+        };
+        let (bar_x, bar_w) = if tb_right_banner - tb_left >= preferred {
+            (tb_right_banner - preferred, preferred)
         } else {
             let avail = (tb_right_full - tb_left).max(0.0);
-            let w = ideal_w.min(avail);
+            let w = preferred.min(avail);
             ((tb_right_full - w).max(tb_left), w)
         };
         if bar_w >= pad_x * 2.0 + badge_w + 6.0 + selbar_more_w {

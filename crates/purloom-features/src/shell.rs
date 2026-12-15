@@ -4503,12 +4503,6 @@ impl V2Workbench {
                     ex.envelope_linked = !ex.envelope_linked;
                     return true;
                 }
-                if id == device_dock::ID_CLIP_DOCK_MUTE {
-                    if let Some(clip) = self.vm.clips.iter_mut().find(|c| c.id == cid) {
-                        clip.muted = !clip.muted;
-                    }
-                    return true;
-                }
                 if id == device_dock::ID_CLIP_DOCK_PITCH_FINE && click_count >= 2 {
                     self.clip_dock.extras_mut(cid).fine_pitch_cents = 0;
                     return true;
@@ -4548,11 +4542,7 @@ impl V2Workbench {
                         self.vm.clips.iter().find(|c| c.id == cid),
                         self.last_press_pos,
                     ) {
-                        let pr = clip_ed.preview_rect;
-                        let frac = ((pos.x - pr.x) / pr.width.max(1.0)).clamp(0.0, 1.0) as f64;
-                        let tick = (clip.start_tick + frac * clip.length_ticks.max(1.0))
-                            .round()
-                            .max(0.0);
+                        let tick = clip_ed.tick_at(clip, pos.x);
                         self.vm.playhead_tick = tick;
                         actions.push(V2Action::SetPlayheadTick(tick));
                     }
@@ -4603,11 +4593,7 @@ impl V2Workbench {
                     if id == device_dock::ID_CLIP_DOCK_PREVIEW_STRIP {
                         let cid = clip_ed.clip_id;
                         if let Some(clip) = self.vm.clips.iter().find(|c| c.id == cid) {
-                            let pr = clip_ed.preview_rect;
-                            let frac = ((pos.x - pr.x) / pr.width.max(1.0)).clamp(0.0, 1.0) as f64;
-                            let tick = (clip.start_tick + frac * clip.length_ticks.max(1.0))
-                                .round()
-                                .max(0.0);
+                            let tick = clip_ed.tick_at(clip, pos.x);
                             self.vm.playhead_tick = tick;
                             actions.push(V2Action::SetPlayheadTick(tick));
                             self.dock_drag =
@@ -4772,12 +4758,7 @@ impl V2Workbench {
                             if let Some(clip) =
                                 self.vm.clips.iter().find(|c| c.id == clip_ed.clip_id)
                             {
-                                let pr = clip_ed.preview_rect;
-                                let frac =
-                                    ((pos.x - pr.x) / pr.width.max(1.0)).clamp(0.0, 1.0) as f64;
-                                let tick = (clip.start_tick + frac * clip.length_ticks.max(1.0))
-                                    .round()
-                                    .max(0.0);
+                                let tick = clip_ed.tick_at(clip, pos.x);
                                 self.vm.playhead_tick = tick;
                                 actions.push(V2Action::SetPlayheadTick(tick));
                             }

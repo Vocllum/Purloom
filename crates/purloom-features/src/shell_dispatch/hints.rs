@@ -907,6 +907,23 @@ pub(crate) fn resolve_context_hint(
                 .modifiers("Drag Adjust · Shift Fine · DblClick Type"),
         );
     }
+    if id == device_dock::ID_CLIP_DOCK_MUTE {
+        return Some(
+            ContextHint::new("片段", "片段静音")
+                .value("不可用")
+                .modifiers("尚未接入播放和导出"),
+        );
+    }
+    if id == device_dock::ID_CLIP_DOCK_ENV_LINK || id == device_dock::ID_CLIP_DOCK_FOLLOW_ACTION {
+        let name = if id == device_dock::ID_CLIP_DOCK_ENV_LINK {
+            "包络关联草稿"
+        } else {
+            "后续动作草稿"
+        };
+        return Some(
+            ContextHint::new("片段", name).modifiers("仅保留在当前界面，不影响回放或导出"),
+        );
+    }
     if id == device_dock::ID_CLIP_DOCK_LOOP || id == inspector::ID_INSP_CLIP_LOOP {
         let val =
             vm.selected_clip()
