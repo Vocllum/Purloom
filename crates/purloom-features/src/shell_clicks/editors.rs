@@ -1,15 +1,15 @@
 //! Piano roll, comping, and device dock/card click handlers.
 
 use purloom_gfx::Rect;
-use purloom_ui_core::{BottomTab, PeekTarget, WidgetId, WorkspaceMsg, PPQ};
+use purloom_ui_core::{BottomTab, PeekTarget, WidgetId, WorkspaceMsg};
 use purloom_widgets::{knob_double_click_reset, FilterMode, OscWave};
 
 use crate::comping::{self, CompLayout};
 use crate::device_dock::{self, DockLayout};
 use crate::inspector;
 use crate::peek;
-use crate::piano_roll::{self, grid_pos_to_note, PianoRollLayout};
-use crate::shell::dispatch::{format_param_readout, snap_beats_from_label};
+use crate::piano_roll::{self, PianoRollLayout};
+use crate::shell::dispatch::format_param_readout;
 use crate::shell::{ActivePopover, V2Workbench};
 use crate::snapshot::{
     ClipKindVm, CompToolMode, CompZoomTab, ControlPhase, DeviceKindVm, EditTool, ExprLaneKind,
@@ -53,10 +53,6 @@ impl V2Workbench {
         if id == piano_roll::ID_PR_FOLLOW {
             self.vm.follow_playhead = !self.vm.follow_playhead;
             self.vm.pr_follow = self.vm.follow_playhead;
-            return true;
-        }
-        if id == piano_roll::ID_PR_AUDITION {
-            self.vm.pr_audition = !self.vm.pr_audition;
             return true;
         }
         for (idx, kind) in [
@@ -150,17 +146,7 @@ impl V2Workbench {
             return true;
         }
         if id == piano_roll::ID_PR_SELBAR_DELETE {
-            let sel_ids = self.vm.effective_selected_note_ids();
-            if cid != 0 && !sel_ids.is_empty() {
-                self.vm.midi_notes.retain(|n| !sel_ids.contains(&n.id));
-                self.vm.selected_note_ids.clear();
-                for nid in sel_ids {
-                    actions.push(V2Action::RemoveNote {
-                        clip_id: cid,
-                        note_id: nid,
-                    });
-                }
-            }
+            self.delete_selected_notes(actions);
             return true;
         }
         if let Some(pos) = self
@@ -172,6 +158,8 @@ impl V2Workbench {
             let nid = self.vm.midi_notes[pos].id;
             if self.vm.edit_tool == EditTool::Slice {
                 self.vm.midi_notes.remove(pos);
+                self.input
+                    .set_focus(Some(piano_roll::ID_PR_GRID), &mut Vec::new());
                 actions.push(V2Action::RemoveNote {
                     clip_id: cid,
                     note_id: nid,
@@ -186,20 +174,22 @@ impl V2Workbench {
             return true;
         }
         if id == piano_roll::ID_PR_GRID {
+            if self.vm.edit_tool == EditTool::Slice {
+                return true;
+            }
             if self.vm.edit_tool == EditTool::Draw || click_count >= 2 {
                 if let (Some(pl), Some(pos)) = (pr_l, self.last_press_pos) {
-                    let snap_b = snap_beats_from_label(&self.vm.snap_label);
-                    let (start_tick, key) = grid_pos_to_note(pl, pos, snap_b);
-                    let len_ticks = (f64::from(snap_b) * PPQ).round().max(240.0) as i64;
+                    let note = pl.note_at(&self.vm, pos);
                     actions.push(V2Action::AddNote {
                         clip_id: cid,
-                        start_tick,
-                        length_ticks: len_ticks,
-                        key,
+                        start_tick: note.start_tick,
+                        length_ticks: note.length_ticks,
+                        key: note.key,
                         velocity: 100,
                     });
                 }
             } else {
+                self.vm.selected_note_ids.clear();
                 for n in &mut self.vm.midi_notes {
                     n.selected = false;
                 }
@@ -209,11 +199,8 @@ impl V2Workbench {
         if id == piano_roll::ID_PR_AUTO_PLOT {
             if let (Some(pl), Some(pos)) = (pr_l, self.last_press_pos) {
                 let ap = pl.auto_plot;
-                let tx = ((pos.x - ap.x) / ap.width.max(1.0)).clamp(0.0, 1.0);
-                let val = ((ap.bottom() - pos.y) / ap.height.max(1.0)).clamp(0.0, 1.0);
-                let tick = (f64::from(pl.clip_start_beat)
-                    + f64::from(tx) * f64::from(pl.clip_beats))
-                    * PPQ;
+                let (tick, val) =
+                    piano_roll::auto_point_at(ap, pl.clip_start_beat, pl.clip_beats, pos);
                 self.upsert_piano_roll_auto_point(tick, val);
                 actions.push(V2Action::SetPianoRollAutoPoint {
                     clip_id: cid,
@@ -286,28 +273,10 @@ impl V2Workbench {
         } else if id == device_dock::ID_DOCK_LANES_TOGGLE {
             self.workspace.update(WorkspaceMsg::ToggleBottomLanesExpand);
         } else if id == device_dock::ID_DOCK_ADD_PARALLEL_LANE {
-            let tid = self.vm.selected_track_id;
-            if let Some(cont_dev) = self.vm.devices.iter().find(|d| d.container.is_some()) {
-                // D42: append an empty pass-through parallel layer at unity gain.
-                actions.push(V2Action::AddContainerParallelLayer {
-                    owner_id: cont_dev.id,
-                    module_kind: String::new(),
-                });
-            } else if let Some(target_dev) = self
-                .vm
-                .selected_device()
-                .or_else(|| self.vm.devices.last())
-                .map(|d| d.id)
+            if let Some(action) =
+                device_dock::ParallelDraft::for_chain(&self.vm).action(self.vm.selected_track_id)
             {
-                actions.push(V2Action::WrapDeviceInContainer {
-                    track_id: tid,
-                    device_id: target_dev,
-                });
-            } else if tid != 0 {
-                actions.push(V2Action::AddDevice {
-                    track_id: tid,
-                    kind: "purloom.fx-layer".to_owned(),
-                });
+                actions.push(action);
             }
         } else if id == device_dock::ID_MIX_TOGGLE_IO {
             self.vm.mixer_show_io = !self.vm.mixer_show_io;
@@ -436,6 +405,14 @@ impl V2Workbench {
         dock_l: &Option<DockLayout>,
         actions: &mut Vec<V2Action>,
     ) {
+        if self.hits.get(device_dock::ID_RACK_POSITION).is_some() {
+            if let Some(did) = device_dock::rack_target(&self.vm, id) {
+                self.show_inspected_device(did, actions);
+                self.input
+                    .set_focus(Some(device_dock::ID_RACK_POSITION), &mut Vec::new());
+                return;
+            }
+        }
         if click_count < 2 && !self.input.mods.shift {
             if let Some(device) = self
                 .vm

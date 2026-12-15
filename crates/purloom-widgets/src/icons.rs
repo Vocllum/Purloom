@@ -17,6 +17,7 @@ pub enum Icon {
     Export,
     Stop,
     Play,
+    Power,
     Record,
     Loop,
     Metronome,
@@ -245,6 +246,10 @@ fn draw_icon_impl(icon: Icon, g: &mut Canvas<'_>) {
             points: vec![g.pt(0.28, 0.20), g.pt(0.80, 0.50), g.pt(0.28, 0.80)],
             color: g.color,
         }),
+        Icon::Power => {
+            g.arc(0.5, 0.54, 0.32, -FRAC_PI_2 + 0.62, TAU - 1.24);
+            g.line(0.5, 0.10, 0.5, 0.51);
+        }
         Icon::Record => g.circle(0.50, 0.50, 0.28),
         Icon::Loop => {
             g.poly_stroke(&[(0.20, 0.44), (0.20, 0.32), (0.76, 0.32)], false);

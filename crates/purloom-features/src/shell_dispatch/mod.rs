@@ -9,7 +9,7 @@ mod keys_scroll;
 mod press;
 mod revert;
 
-pub(crate) use drag::{format_param_readout, snap_beats_from_label, snap_ticks_from_label};
+pub(crate) use drag::{format_param_readout, snap_ticks_from_label};
 
 use purloom_gfx::Rect;
 use purloom_ui_core::{UiEvent, WorkspaceMsg};

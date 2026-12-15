@@ -1076,6 +1076,7 @@ impl V2Workbench {
         self.last_frame_layout_passes = 0;
         self.frame_mod_ring = None;
         self.frame_drag_ghost = None;
+        self.vm.resolve_note_selection();
         self.mod_dock.sync_from_vm(&self.vm);
         self.clip_dock.sync_from_vm(&self.vm);
 

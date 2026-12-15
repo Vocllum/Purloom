@@ -3,6 +3,16 @@
 #[path = "device_cards.rs"]
 mod cards;
 
+#[path = "parallel_draft.rs"]
+mod parallel_draft;
+#[path = "rack_header.rs"]
+mod rack_header;
+pub(crate) use parallel_draft::ParallelDraft;
+pub(crate) use rack_header::rack_target;
+pub use rack_header::{
+    RackHeader, ID_RACK_JUMP_BASE, ID_RACK_NEXT, ID_RACK_POSITION, ID_RACK_PREV,
+};
+
 pub use cards::{
     apply_eq_band_double_click, apply_eq_band_drag, apply_eq_band_wheel, clamp_eq_freq_hz,
     clamp_eq_gain_db, clamp_eq_q, eq_display_rect, eq_freq_hz_to_x, eq_gain_db_to_y,
@@ -687,6 +697,7 @@ pub fn parallel_columns(card_r: Rect) -> (f32, f32, f32, f32) {
 
 #[derive(Clone, Debug, Default)]
 pub struct DockLayout {
+    pub rack_header: RackHeader,
     pub header: Rect,
     pub tab_bar: Rect,
     pub tab_rects: [Rect; 3],
@@ -696,6 +707,7 @@ pub struct DockLayout {
     pub body: Rect,
     pub parallel_lane: Option<Rect>,
     pub parallel_add_btn: Rect,
+    pub parallel_add_enabled: bool,
     pub cards: Vec<DeviceCardLayout>,
     pub chain_insert_slots: Vec<(usize, Rect)>,
     pub modular_graph: Option<crate::modular_graph::ModularGraphLayout>,
@@ -1324,11 +1336,7 @@ pub fn layout_dock_with_state(
             Rect::ZERO
         };
         let has_suite_graph = vm.device_graph(dev.id).is_some();
-        let audio_leaf = matches!(dev.kind, DeviceKindVm::Gain | DeviceKindVm::PeakEq)
-            || matches!(&dev.kind,DeviceKindVm::Generic{suite_id,..} if suite_id=="purloom.lowpass");
-        let wrap_container_rect = if audio_leaf
-            && !has_suite_graph
-            && dev.container.is_none()
+        let wrap_container_rect = if parallel_draft::can_wrap(dev, has_suite_graph)
             && card_r.width >= 104.0
             && card_r.height >= 30.0
         {
@@ -1352,14 +1360,14 @@ pub fn layout_dock_with_state(
                 .filter(|r| r.width > 0.0)
                 .map(|r| r.x - 4.0)
                 .fold(card_r.right() - 6.0, f32::min);
-            let gw = if card_r.width >= 198.0 {
+            let gw = if card_r.width >= GRID_CELL_W * 3.0 {
                 if dev.container.is_some() {
                     64.0
                 } else {
                     56.0
                 }
             } else {
-                26.0
+                22.0
             };
             if right_edge - gw >= card_r.x + 36.0 {
                 Rect::new(right_edge - gw, card_r.y + 7.0, gw, 18.0)
@@ -1379,7 +1387,11 @@ pub fn layout_dock_with_state(
                 .filter(|r| r.width > 0.0)
                 .map(|r| r.x - 4.0)
                 .fold(card_r.right() - 6.0, f32::min);
-            let aw = 40.0;
+            let aw = if card_r.width < GRID_CELL_W * 3.0 {
+                22.0
+            } else {
+                40.0
+            };
             if right_edge - aw >= card_r.x + 56.0 {
                 Rect::new(right_edge - aw, card_r.y + 7.0, aw, 18.0)
             } else {
@@ -1407,7 +1419,8 @@ pub fn layout_dock_with_state(
             } else {
                 card_r.center().x + SMALL_TARGET_SLOP + 2.0
             };
-            let px = if card_r.width < 135.0 && !wrap_container_rect.is_empty() {
+            let compact = card_r.width <= GRID_CELL_W * 2.0 && has_extra_btns;
+            let px = if compact || (card_r.width < 135.0 && !wrap_container_rect.is_empty()) {
                 right_lim - 18.0
             } else if has_extra_btns {
                 (right_lim - 56.0).max(min_px)
@@ -1415,7 +1428,9 @@ pub fn layout_dock_with_state(
                 (card_r.x + card_r.width * 0.58).max(min_px)
             };
             let pw = (right_lim - px).max(0.0);
-            let min_pw = if has_extra_btns {
+            let min_pw = if compact {
+                18.0
+            } else if has_extra_btns {
                 34.0
             } else if !wrap_container_rect.is_empty() {
                 18.0
@@ -1893,20 +1908,21 @@ pub fn layout_dock_with_state(
         if multi_lane && !has_container_card && body.width >= 240.0 {
             let lane2_y = body.y + lane1_h + 10.0;
             let lane2_h = (body.bottom() - lane2_y).max(60.0);
-            let lane2_r = Rect::new(
-                body.x - scroll_x,
-                lane2_y,
-                content_w.max(body.width),
-                lane2_h,
+            let lane2_r = Rect::new(body.x, lane2_y, body.width, lane2_h);
+            let add_w = 128.0_f32.min(lane2_r.width * 0.45);
+            let add_btn = Rect::new(
+                lane2_r.right() - 12.0 - add_w,
+                lane2_r.center().y - 15.0,
+                add_w,
+                30.0,
             );
-            let add_w = 248.0_f32.min((lane2_r.width - 80.0).max(110.0));
-            let add_btn = Rect::new(lane2_r.x + 62.0, lane2_r.center().y - 15.0, add_w, 30.0);
             (Some(lane2_r), add_btn)
         } else {
             (None, Rect::ZERO)
         };
 
     DockLayout {
+        rack_header: RackHeader::layout(header, tab_bar, lanes_toggle_btn, mod_header_btn, vm),
         header,
         tab_bar,
         tab_rects,
@@ -1916,6 +1932,7 @@ pub fn layout_dock_with_state(
         body,
         parallel_lane,
         parallel_add_btn,
+        parallel_add_enabled: parallel_lane.is_some() && ParallelDraft::for_chain(vm).enabled(),
         cards: cards_out,
         chain_insert_slots,
         modular_graph: None,
@@ -1966,6 +1983,7 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                 .cursor(CursorIcon::Pointer),
         );
     }
+    layout.rack_header.register(&layout.cards, hits);
     if !layout.lanes_toggle_btn.is_empty() {
         hits.add(
             HitRegion::new(ID_DOCK_LANES_TOGGLE, layout.lanes_toggle_btn, Sense::CLICK)
@@ -2086,14 +2104,14 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
     hits.push_clip(layout.body);
     let mut anchors = 0usize;
     if !layout.parallel_add_btn.is_empty() {
+        let (sense, cursor) = if layout.parallel_add_enabled {
+            (Sense::CLICK, CursorIcon::Pointer)
+        } else {
+            (Sense::HOVER, CursorIcon::NotAllowed)
+        };
         hits.add(
-            HitRegion::new(
-                ID_DOCK_ADD_PARALLEL_LANE,
-                layout.parallel_add_btn,
-                Sense::CLICK,
-            )
-            .layer(ZLayer::Base)
-            .cursor(CursorIcon::Pointer),
+            HitRegion::new(ID_DOCK_ADD_PARALLEL_LANE, layout.parallel_add_btn, sense)
+                .cursor(cursor),
         );
     }
     for card in &layout.cards {
@@ -2532,7 +2550,7 @@ pub fn paint_dock_full(
     // D12 Dynamic Empty Bottom Dock: compact 30px quiet prompt strip when no devices/clip selected
     if rect.height <= 36.0 {
         let prompt = match ws.bottom_tab {
-            BottomTab::Devices => "+ 添加乐器 / 音频效果器（从右侧浏览器拖入，或点击右侧添加按钮）",
+            BottomTab::Devices => "添加乐器或效果器",
             BottomTab::Clip => "双击编排片段以在下方展开编辑",
             BottomTab::Mixer => "混音台",
         };
@@ -2543,14 +2561,18 @@ pub fn paint_dock_full(
             (rect.width - btn_w - 28.0).max(20.0),
             rect.height,
         );
-        ctx.text.draw_label(
-            prompt,
-            &type_scale::SMALL_10_5,
-            prompt_r,
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
+        if ws.bottom_tab == BottomTab::Devices {
+            rack_header::paint_track_title(ctx, prompt_r, vm, Some(prompt));
+        } else {
+            ctx.text.draw_label(
+                prompt,
+                &type_scale::SMALL_10_5,
+                prompt_r,
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+        }
         if ws.bottom_tab == BottomTab::Devices && !layout.collapsed_add_btn.is_empty() {
             draw_pill_button(
                 ctx,
@@ -2589,6 +2611,18 @@ pub fn paint_dock_full(
         pressed,
         false,
     );
+    if let Some(index) = [ID_TAB_DEVICES, ID_TAB_CLIP, ID_TAB_MIXER]
+        .iter()
+        .position(|&id| input.focus() == Some(id))
+    {
+        ctx.cmds.push(Command::RoundedRect {
+            rect: layout.tab_rects[index],
+            radii: [radius::CONTROL; 4],
+            fill: Color::TRANSPARENT,
+            border_color: pal.select,
+            border_width: 1.5,
+        });
+    }
 
     let track_color = vm.track_color(vm.selected_track_id, ctx.theme);
     if ws.bottom_tab == BottomTab::Mixer {
@@ -2626,63 +2660,23 @@ pub fn paint_dock_full(
             ctx.cmds,
         );
     } else {
-        let right_bound = [layout.lanes_toggle_btn, layout.mod_header_btn]
-            .iter()
-            .filter(|r| !r.is_empty())
-            .map(|r| r.x - 8.0)
-            .fold(layout.header.right() - 10.0, f32::min);
-        let dot_x = layout.tab_bar.right() + 10.0;
-        let name_x = dot_x + 8.0;
-        let max_title_w = (right_bound - name_x).max(0.0);
-        if max_title_w >= 20.0 {
-            ctx.cmds.push(Command::Circle {
-                center: Point::new(dot_x, layout.header.center().y),
-                radius: 3.0,
-                color: track_color,
-            });
-            let tr_name = vm
-                .selected_track()
-                .map_or("未选择轨道", |t| t.name.as_str());
-            let name_w = ctx
-                .text
-                .measure(tr_name, &type_scale::LABEL_12)
-                .0
-                .ceil()
-                .clamp(24.0, 140.0)
-                .min(max_title_w);
-            ctx.text.draw_label(
-                tr_name,
-                &type_scale::LABEL_12,
-                Rect::new(name_x, layout.header.y, name_w, layout.header.height),
-                TextAlign::Start,
-                pal.ink,
-                ctx.cmds,
+        if layout.modular_graph.is_none() {
+            layout.rack_header.paint(ctx, vm, input);
+        } else {
+            rack_header::paint_track_title(
+                ctx,
+                Rect::new(
+                    layout.tab_bar.right() + 8.0,
+                    layout.header.y,
+                    (layout.header.right() - layout.tab_bar.right() - 18.0).max(0.0),
+                    layout.header.height,
+                ),
+                vm,
+                None,
             );
-            let mode_x = name_x + name_w + 8.0;
-            let mode_avail = (right_bound - mode_x).max(0.0);
-            if mode_avail >= 48.0 {
-                let grid_mode_lbl = if layout.body.height >= MULTI_LANE_BODY_MIN_H {
-                    format!("{} 个模块 · 2× 并行流", vm.devices.len())
-                } else {
-                    format!("{} 个模块 · 固定网格", vm.devices.len())
-                };
-                ctx.text.draw_label(
-                    &grid_mode_lbl,
-                    &type_scale::SMALL_10_5,
-                    Rect::new(
-                        mode_x,
-                        layout.header.y,
-                        mode_avail.min(136.0),
-                        layout.header.height,
-                    ),
-                    TextAlign::Start,
-                    pal.muted,
-                    ctx.cmds,
-                );
-            }
         }
         if !layout.lanes_toggle_btn.is_empty() {
-            let multi_active = layout.body.height >= MULTI_LANE_BODY_MIN_H;
+            let multi_active = ws.bottom_height >= 352.0;
             let variant = if multi_active {
                 PillVariant::Tinted(track_color)
             } else {
@@ -2700,15 +2694,15 @@ pub fn paint_dock_full(
                 );
             } else {
                 let lanes_lbl = if multi_active {
-                    "⇕ 2× 并行流"
+                    "收起并行"
                 } else {
-                    "⇕ 展开并行"
+                    "展开并行"
                 };
                 draw_pill_button(
                     ctx,
                     layout.lanes_toggle_btn,
                     Some(lanes_lbl),
-                    None,
+                    Some(Icon::Layers),
                     variant,
                     state,
                 );
@@ -2775,7 +2769,10 @@ pub fn paint_dock_full(
         );
     } else {
         ctx.cmds.push(Command::PushClip(layout.body));
-        paint_grid_rack_chassis(ctx, layout, track_color, input);
+        paint_grid_rack_chassis(ctx, layout, track_color);
+        if let Some(lane) = layout.parallel_lane {
+            ParallelDraft::for_chain(vm).paint(ctx, lane, layout.parallel_add_btn, vm, input);
+        }
         for card in &layout.cards {
             let exposed = card.rect.x >= layout.body.x - 0.01
                 && card.rect.right() <= layout.body.right() + 0.01;
@@ -2824,8 +2821,8 @@ pub fn paint_dock_full(
                     draw_pill_button(
                         ctx,
                         card.all_params_rect,
-                        Some(lbl),
-                        None,
+                        (card.all_params_rect.width >= 40.0).then_some(lbl),
+                        (card.all_params_rect.width < 40.0).then_some(Icon::Grid),
                         if dev.show_all_params {
                             PillVariant::Tinted(track_color)
                         } else {
@@ -2838,21 +2835,15 @@ pub fn paint_dock_full(
                 if !card.graph_toggle_rect.is_empty() {
                     let wide = card.graph_toggle_rect.width >= 48.0;
                     let lbl = if dev.container.is_some() {
-                        if wide {
-                            "自由模组"
-                        } else {
-                            "模"
-                        }
-                    } else if wide {
-                        "模块图"
+                        "自由模组"
                     } else {
-                        "图"
+                        "模块图"
                     };
                     draw_pill_button(
                         ctx,
                         card.graph_toggle_rect,
-                        Some(lbl),
-                        None,
+                        wide.then_some(lbl),
+                        (!wide).then_some(Icon::Link),
                         if dev.container.is_some() {
                             PillVariant::Tinted(track_color)
                         } else {
@@ -2943,12 +2934,7 @@ pub fn paint_dock_full(
     ctx.cmds.push(Command::PopClip);
 }
 
-fn paint_grid_rack_chassis(
-    ctx: &mut PaintCtx<'_>,
-    layout: &DockLayout,
-    track_color: Color,
-    input: &InputState,
-) {
+fn paint_grid_rack_chassis(ctx: &mut PaintCtx<'_>, layout: &DockLayout, track_color: Color) {
     if layout.body.is_empty() {
         return;
     }
@@ -2993,140 +2979,6 @@ fn paint_grid_rack_chassis(
                 width: 1.5,
                 color: track_color.with_alpha(0.38),
             });
-        }
-    }
-
-    let Some(lane2_r) = layout.parallel_lane else {
-        return;
-    };
-
-    ctx.cmds.push(Command::RoundedRect {
-        rect: lane2_r,
-        radii: [radius::CARD; 4],
-        fill: pal.well.with_alpha(0.34),
-        border_width: 1.0,
-        border_color: track_color.with_alpha(0.26),
-    });
-
-    let mut lgx = lane2_r.x + GRID_CELL_W;
-    while lgx < lane2_r.right() - 8.0 {
-        ctx.cmds.push(Command::Line {
-            from: Point::new(lgx, lane2_r.y + 5.0),
-            to: Point::new(lgx, lane2_r.bottom() - 5.0),
-            width: 1.0,
-            color: pal.line.with_alpha(0.18),
-        });
-        lgx += GRID_CELL_W;
-    }
-
-    let lane2_cy = lane2_r.center().y;
-    let split_x = (lane2_r.x + 8.0).min(lane2_r.right());
-    let sum_x = (lane2_r.right() - 10.0).max(split_x + 12.0);
-    let bus_col = track_color.with_alpha(0.52);
-
-    ctx.cmds.push(Command::Line {
-        from: Point::new(split_x, lane1_cy),
-        to: Point::new(split_x, lane2_cy),
-        width: 1.5,
-        color: bus_col,
-    });
-    ctx.cmds.push(Command::Line {
-        from: Point::new(split_x, lane2_cy),
-        to: Point::new((lane2_r.x + 15.0).min(sum_x), lane2_cy),
-        width: 1.5,
-        color: bus_col,
-    });
-    ctx.cmds.push(Command::Circle {
-        center: Point::new(split_x, lane1_cy),
-        radius: 2.6,
-        color: track_color.with_alpha(0.84),
-    });
-    ctx.cmds.push(Command::Circle {
-        center: Point::new(split_x, lane2_cy),
-        radius: 2.6,
-        color: track_color.with_alpha(0.84),
-    });
-
-    if sum_x > open_start_x + 4.0 {
-        ctx.cmds.push(Command::Line {
-            from: Point::new(open_start_x, lane1_cy),
-            to: Point::new(sum_x, lane1_cy),
-            width: 1.25,
-            color: track_color.with_alpha(0.24),
-        });
-    }
-    ctx.cmds.push(Command::Line {
-        from: Point::new(sum_x, lane2_cy),
-        to: Point::new(sum_x, lane1_cy),
-        width: 1.5,
-        color: track_color.with_alpha(0.42),
-    });
-    ctx.cmds.push(Command::Circle {
-        center: Point::new(sum_x, lane1_cy),
-        radius: 2.6,
-        color: track_color.with_alpha(0.76),
-    });
-    ctx.cmds.push(Command::Circle {
-        center: Point::new(sum_x, lane2_cy),
-        radius: 2.6,
-        color: track_color.with_alpha(0.76),
-    });
-
-    let badge_r = Rect::new(lane2_r.x + 16.0, lane2_cy - 10.0, 40.0, 20.0);
-    if badge_r.right() + 4.0 <= layout.parallel_add_btn.x {
-        ctx.cmds.push(Command::RoundedRect {
-            rect: badge_r,
-            radii: [radius::CHIP; 4],
-            fill: track_color.with_alpha(0.16),
-            border_width: 0.75,
-            border_color: track_color.with_alpha(0.36),
-        });
-        ctx.text.draw_label(
-            "路线 B",
-            &type_scale::CAPTION_10,
-            badge_r,
-            TextAlign::Center,
-            pal.sub,
-            ctx.cmds,
-        );
-    }
-
-    if !layout.parallel_add_btn.is_empty() {
-        let lbl = if layout.parallel_add_btn.width >= 196.0 {
-            "并行插入模块 · 建立并行流"
-        } else {
-            "并行插入模块"
-        };
-        draw_pill_button(
-            ctx,
-            layout.parallel_add_btn,
-            Some(lbl),
-            Some(Icon::Plus),
-            PillVariant::Tinted(track_color),
-            WidgetState::from_input(ID_DOCK_ADD_PARALLEL_LANE, input),
-        );
-
-        let lane_x0 = layout.parallel_add_btn.right() + 8.0;
-        if sum_x > lane_x0 + 6.0 {
-            ctx.cmds.push(Command::Line {
-                from: Point::new(lane_x0, lane2_cy),
-                to: Point::new(sum_x, lane2_cy),
-                width: 1.5,
-                color: track_color.with_alpha(0.32),
-            });
-        }
-        let hint_x = layout.parallel_add_btn.right() + 16.0;
-        let hint_w = sum_x - 14.0 - hint_x;
-        if hint_w >= 210.0 && lane2_r.height >= 64.0 {
-            let hint_r = Rect::new(hint_x, lane2_cy - 20.0, hint_w, 16.0);
-            ctx.text.draw_label(
-                "固定 1×1 · 2×1 · 3×1 模块网格 · 并行信号汇入主线",
-                &type_scale::CAPTION_10,
-                hint_r,
-                TextAlign::Start,
-                pal.muted,
-                ctx.cmds,
-            );
         }
     }
 }

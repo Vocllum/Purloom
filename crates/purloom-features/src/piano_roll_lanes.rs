@@ -37,10 +37,8 @@ pub const EXPR_PITCH_MAX_CENTS: f32 = 2400.0;
 
 pub(crate) const EXPR_PAD_TOP: f32 = 8.0;
 pub(crate) const EXPR_PAD_BOT: f32 = 6.0;
-const EXPR_TAB_W: f32 = 68.0;
-const EXPR_AXIS_X_OFFSET: f32 = 78.0;
-const EXPR_AXIS_W: f32 = 28.0;
-const EXPR_PLOT_LEFT_INSET: f32 = 110.0;
+const EXPR_AXIS_X_OFFSET: f32 = 6.0;
+const EXPR_AXIS_W: f32 = super::KEY_COL_W - EXPR_AXIS_X_OFFSET - 6.0;
 
 pub(crate) struct LowerLanesLayout {
     pub expr_list: Vec<(ExprLaneKind, Rect)>,
@@ -60,8 +58,30 @@ fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 
 fn note_stem_x(plot: Rect, start_beat: f32, beat_w: f32) -> f32 {
     let min_x = plot.x + 3.0;
-    let max_x = (plot.right() - 4.0).max(min_x);
-    (plot.x + start_beat * beat_w + 3.0).clamp(min_x, max_x)
+    let max_x = (plot.right() - 3.0).max(min_x);
+    (plot.x + start_beat * beat_w).clamp(min_x, max_x)
+}
+
+fn expression_x(plot: Rect, note: &MidiNoteVm, beat_w: f32, fraction: f32) -> f32 {
+    let beat = note.start_beat + note.len_beats * finite_clamp(fraction, 0.0, 1.0, 0.0);
+    note_stem_x(plot, beat, beat_w)
+}
+
+fn auto_vertical_span(plot: Rect) -> (f32, f32) {
+    let pad = 4.5_f32.min(plot.height * 0.18);
+    (plot.bottom() - pad, (plot.height - pad * 2.0).max(1.0))
+}
+
+pub(crate) fn auto_point_at(
+    plot: Rect,
+    clip_start_beat: f32,
+    clip_beats: f32,
+    pos: Point,
+) -> (f64, f32) {
+    let tx = ((pos.x - plot.x) / plot.width.max(1.0)).clamp(0.0, 1.0);
+    let tick = (f64::from(clip_start_beat) + f64::from(tx) * f64::from(clip_beats)) * PPQ;
+    let (bottom, height) = auto_vertical_span(plot);
+    (tick, ((bottom - pos.y) / height).clamp(0.0, 1.0))
 }
 
 /// Returns true for bipolar expression lanes centered around a horizontal zero midline.
@@ -137,36 +157,52 @@ pub(crate) fn note_has_lane_mpe_curve(note: &MidiNoteVm, lane: ExprLaneKind) -> 
 
 pub(crate) fn layout_lower_lanes(
     lower_sheet: Rect,
+    grid: Rect,
     vm: &StudioViewModel,
     clip_beats: f32,
 ) -> LowerLanesLayout {
-    let expr_h = if vm.pr_expr_visible {
-        (lower_sheet.height * 0.62).max(96.0)
-    } else {
+    let has_expr = vm.pr_expr_visible && lower_sheet.height >= 48.0;
+    let expr_h = if !has_expr {
         0.0
+    } else if lower_sheet.height >= 128.0 {
+        (lower_sheet.height * 0.62).min(lower_sheet.height - 54.0)
+    } else {
+        lower_sheet.height
     };
-    let plot_w = (lower_sheet.width - EXPR_PLOT_LEFT_INSET - 10.0).max(40.0);
-
-    let (expr_list, expr_plot, expr_stems, expr_points) = if vm.pr_expr_visible {
-        let item_h = ((expr_h - 28.0) / EXPR_LANES.len() as f32).clamp(13.0, 20.0);
+    let (expr_list, expr_plot, expr_stems, expr_points) = if has_expr {
+        let (columns, tab_offset, tab_gap) = if lower_sheet.width >= 348.0 {
+            (7, super::KEY_COL_W, 2.0)
+        } else if lower_sheet.width >= 258.0 {
+            (7, 6.0, 0.0)
+        } else {
+            (4, 6.0, 1.0)
+        };
+        let rows = EXPR_LANES.len().div_ceil(columns);
+        let reserve = if lower_sheet.width >= 440.0 {
+            98.0
+        } else {
+            6.0
+        };
+        let tab_w = ((lower_sheet.width - tab_offset - reserve) / columns as f32).min(74.0);
         let list = EXPR_LANES
             .iter()
             .enumerate()
             .map(|(i, &k)| {
                 let r = Rect::new(
-                    lower_sheet.x + 8.0,
-                    lower_sheet.y + 24.0 + i as f32 * item_h,
-                    EXPR_TAB_W,
-                    item_h,
+                    lower_sheet.x + tab_offset + (i % columns) as f32 * tab_w,
+                    lower_sheet.y + 4.0 + (i / columns) as f32 * 22.0,
+                    tab_w - tab_gap,
+                    20.0,
                 );
                 (k, r)
             })
             .collect();
+        let header = 6.0 + rows as f32 * 22.0;
         let plot = Rect::new(
-            lower_sheet.x + EXPR_PLOT_LEFT_INSET,
-            lower_sheet.y + 24.0,
-            plot_w,
-            (expr_h - 30.0).max(44.0),
+            grid.x,
+            lower_sheet.y + header,
+            grid.width,
+            (expr_h - header - 5.0).max(0.0),
         );
         let beat_w = plot.width / clip_beats.max(1.0);
         let mut stems = Vec::with_capacity(vm.midi_notes.len());
@@ -176,11 +212,8 @@ pub(crate) fn layout_lower_lanes(
                 let sx = note_stem_x(plot, note.start_beat, beat_w);
                 stems.push((note.id, Rect::new(sx - 5.0, plot.y, 10.0, plot.height)));
                 if note_has_lane_mpe_curve(note, vm.expr_lane) {
-                    let ex =
-                        (sx + (note.len_beats * beat_w - 4.0).max(6.0)).min(plot.right() - 2.0);
-                    let curve_w = (ex - sx).max(6.0);
                     for (pt_idx, &(tn, val)) in note.mpe_curve.iter().enumerate() {
-                        let px = sx + finite_clamp(tn, 0.0, 1.0, 0.0) * curve_w;
+                        let px = expression_x(plot, note, beat_w, tn);
                         if (px - sx).abs() <= 8.0 {
                             continue;
                         }
@@ -201,13 +234,8 @@ pub(crate) fn layout_lower_lanes(
         lower_sheet.y + 24.0
     };
     let auto_avail_h = lower_sheet.bottom() - auto_top - 6.0;
-    let auto_plot = if auto_avail_h >= 20.0 {
-        Rect::new(
-            lower_sheet.x + EXPR_PLOT_LEFT_INSET,
-            auto_top,
-            plot_w,
-            auto_avail_h,
-        )
+    let auto_plot = if auto_avail_h >= 24.0 {
+        Rect::new(grid.x, auto_top, grid.width, auto_avail_h)
     } else {
         Rect::ZERO
     };
@@ -292,21 +320,21 @@ pub(crate) fn paint_expression_and_automation(
         .contains(&ph_beats)
         .then(|| ph_beats / layout.clip_beats.max(1.0));
 
-    if vm.pr_expr_visible {
+    if !layout.expr_plot.is_empty() {
         paint_expression_section(ctx, layout, vm, input, track_color, ph_norm, &mut overlay);
     }
     paint_automation_section(ctx, layout, vm, input, track_color, ph_norm, &mut overlay);
 }
 
-fn lane_label(kind: ExprLaneKind) -> &'static str {
+pub(crate) fn lane_label(kind: ExprLaneKind) -> &'static str {
     match kind {
-        ExprLaneKind::Velocity => "Velocity",
-        ExprLaneKind::Chance => "Chance",
-        ExprLaneKind::Gain => "Gain",
-        ExprLaneKind::Pan => "Pan",
-        ExprLaneKind::Timbre => "Timbre",
-        ExprLaneKind::Pressure => "Pressure",
-        ExprLaneKind::Pitch => "Pitch",
+        ExprLaneKind::Velocity => "力度",
+        ExprLaneKind::Chance => "概率",
+        ExprLaneKind::Gain => "增益",
+        ExprLaneKind::Pan => "声像",
+        ExprLaneKind::Timbre => "音色",
+        ExprLaneKind::Pressure => "压力",
+        ExprLaneKind::Pitch => "音高",
     }
 }
 
@@ -379,25 +407,16 @@ fn paint_expression_section(
     let active_lane = vm.expr_lane;
     let lane_col = lane_accent(active_lane, track_color, pal, ctx.theme);
 
-    ctx.text.draw_label(
-        "⌄ 音符表情",
-        &type_scale::LABEL_12,
-        Rect::new(lo.x + 10.0, lo.y + 3.0, 110.0, 18.0),
-        TextAlign::Start,
-        pal.ink,
-        ctx.cmds,
-    );
-    let sel_cnt = vm.midi_notes.iter().filter(|n| n.selected).count();
-    let note_stats = format!("{} 个音符 · 已选 {sel_cnt}", vm.midi_notes.len());
-    ctx.text.draw_label(
-        &note_stats,
-        &type_scale::CAPTION_10,
-        Rect::new(lo.right() - 160.0, lo.y + 3.0, 150.0, 18.0),
-        TextAlign::End,
-        pal.muted,
-        ctx.cmds,
-    );
-
+    if lo.width >= 348.0 {
+        ctx.text.draw_label(
+            "表情",
+            &type_scale::SMALL_10_5,
+            Rect::new(lo.x + 6.0, lo.y + 4.0, EXPR_AXIS_W, 20.0),
+            TextAlign::Center,
+            pal.sub,
+            ctx.cmds,
+        );
+    }
     for (idx, &(kind, er)) in layout.expr_list.iter().enumerate() {
         let wid = ID_PR_EXPR_BASE.child(idx as u64);
         let active = active_lane == kind;
@@ -423,9 +442,9 @@ fn paint_expression_section(
         }
         ctx.text.draw_label(
             lane_label(kind),
-            &type_scale::CAPTION_10,
-            Rect::new(er.x + 7.0, er.y, (er.width - 19.5).max(8.0), er.height),
-            TextAlign::Start,
+            &type_scale::SMALL_10_5,
+            er.inflate_xy(-5.0, 0.0),
+            TextAlign::Center,
             if active || hovered {
                 pal.ink
             } else {
@@ -433,7 +452,7 @@ fn paint_expression_section(
             },
             ctx.cmds,
         );
-        if lane_has_activity(kind, &vm.midi_notes) {
+        if er.width >= 39.0 && lane_has_activity(kind, &vm.midi_notes) {
             ctx.cmds.push(Command::Circle {
                 center: Point::new(er.right() - 5.5, er.center().y),
                 radius: 2.0,
@@ -451,6 +470,13 @@ fn paint_expression_section(
         return;
     }
 
+    if let Some((_, last)) = layout.expr_list.last() {
+        let free = lo.right() - last.right() - 10.0;
+        if free >= 80.0 {
+            let readout = Rect::new(last.right() + 4.0, lo.y + 4.0, free, 20.0);
+            paint_expr_summary_badge(ctx, readout, vm, input, active_lane, lane_col);
+        }
+    }
     let (top_lbl, mid_lbl, bot_lbl) = lane_axis_labels(active_lane);
     let axis_x = lo.x + EXPR_AXIS_X_OFFSET;
     let inner_top = ep.y + EXPR_PAD_TOP;
@@ -461,6 +487,9 @@ fn paint_expression_section(
         (mid_lbl, mid_y - 6.0, expr_lane_is_bipolar(active_lane)),
         (bot_lbl, inner_bot - 6.0, false),
     ] {
+        if ep.height < 26.0 || (lbl == mid_lbl && ep.height < 40.0) {
+            continue;
+        }
         ctx.text.draw_label(
             lbl,
             &type_scale::CAPTION_10,
@@ -489,7 +518,7 @@ fn paint_expression_section(
         rect: ep,
         radius: radius::CHIP,
     });
-    paint_plot_bar_guides(ctx, ep, layout.clip_beats, vm);
+    paint_plot_bar_guides(ctx, ep, layout);
     paint_expr_horizontal_guides(ctx, ep, active_lane, inner_top, mid_y, inner_bot);
 
     let beat_w = ep.width / layout.clip_beats.max(1.0);
@@ -509,23 +538,23 @@ fn paint_expression_section(
         }
     }
     paint_playhead_hairline(ctx, ep, ph_norm, overlay);
-    paint_expr_summary_badge(ctx, ep, vm, input, active_lane, lane_col);
     ctx.cmds.push(Command::PopClip);
 }
 
-fn paint_plot_bar_guides(
-    ctx: &mut PaintCtx<'_>,
-    plot: Rect,
-    clip_beats: f32,
-    vm: &StudioViewModel,
-) {
-    let bar_q = (vm.bar_ticks() / PPQ).max(1.0) as f32;
-    let beat_w = plot.width / clip_beats.max(1.0);
-    let num_bars = (clip_beats / bar_q).ceil().max(1.0) as u32;
-    let col = ctx.palette.line.with_alpha(0.42);
-    for b in 1..num_bars {
-        let bx = plot.x + b as f32 * bar_q * beat_w;
-        push_line(ctx.cmds, bx, plot.y, bx, plot.bottom(), 0.75, col);
+fn paint_plot_bar_guides(ctx: &mut PaintCtx<'_>, plot: Rect, layout: &PianoRollLayout) {
+    for bar in &layout.bars {
+        if bar.x > plot.x && bar.x < plot.right() {
+            let strength = if bar.strong() { 0.6 } else { 0.33 };
+            push_line(
+                ctx.cmds,
+                bar.x,
+                plot.y,
+                bar.x,
+                plot.bottom(),
+                1.0,
+                ctx.palette.line_strong.with_alpha(strength),
+            );
+        }
     }
 }
 
@@ -573,7 +602,7 @@ fn paint_expr_note(
 ) {
     let pal = ctx.palette;
     let sx = note_stem_x(ep, note.start_beat, beat_w);
-    let ex = (sx + (note.len_beats * beat_w - 4.0).max(6.0)).min(ep.right() - 2.0);
+    let ex = expression_x(ep, note, beat_w, 1.0);
     let norm = expr_note_norm(note, lane);
     let sy = expr_norm_to_y(ep, norm);
     let stem_id = ID_PR_EXPR_STEM_BASE.child(note.id);
@@ -676,9 +705,9 @@ fn paint_expr_note(
         }
         ExprLaneKind::Timbre => {
             if note_has_lane_mpe_curve(note, lane) {
-                paint_note_mpe_curve(ctx, ep, note, sx, (ex - sx).max(6.0), inner_bot, col, input);
+                paint_note_mpe_curve(ctx, ep, note, beat_w, inner_bot, col, input);
             } else {
-                let w = (ex - sx).max(4.0);
+                let w = (ex - sx).max(0.5);
                 push_rect(
                     ctx.cmds,
                     Rect::new(sx, sy, w, (inner_bot - sy).max(1.0)),
@@ -704,9 +733,9 @@ fn paint_expr_note(
         }
         ExprLaneKind::Pressure => {
             if note_has_lane_mpe_curve(note, lane) {
-                paint_note_mpe_curve(ctx, ep, note, sx, (ex - sx).max(6.0), inner_bot, col, input);
+                paint_note_mpe_curve(ctx, ep, note, beat_w, inner_bot, col, input);
             } else {
-                let w = (ex - sx).max(4.0);
+                let w = (ex - sx).max(0.5);
                 push_rect(
                     ctx.cmds,
                     Rect::new(sx, sy, w, (inner_bot - sy).max(1.5)),
@@ -731,9 +760,9 @@ fn paint_expr_note(
         }
         ExprLaneKind::Pitch => {
             if note_has_lane_mpe_curve(note, lane) {
-                paint_note_mpe_curve(ctx, ep, note, sx, (ex - sx).max(6.0), mid_y, col, input);
+                paint_note_mpe_curve(ctx, ep, note, beat_w, mid_y, col, input);
             } else {
-                let w = (ex - sx).max(4.0);
+                let w = (ex - sx).max(0.5);
                 let delta = (sy - mid_y).abs();
                 if delta > 0.75 {
                     push_rect(
@@ -766,13 +795,11 @@ fn paint_expr_note(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_note_mpe_curve(
     ctx: &mut PaintCtx<'_>,
     ep: Rect,
     note: &MidiNoteVm,
-    sx: f32,
-    curve_w: f32,
+    beat_w: f32,
     baseline_y: f32,
     col: Color,
     input: &InputState,
@@ -780,9 +807,9 @@ fn paint_note_mpe_curve(
     let pal = ctx.palette;
     let mut fill_p = PathData::new();
     let mut stroke_p = PathData::new();
-    let mut last_x = sx;
+    let mut last_x = ep.x;
     for (pt_idx, &(tn, val)) in note.mpe_curve.iter().enumerate() {
-        let px = sx + finite_clamp(tn, 0.0, 1.0, 0.0) * curve_w;
+        let px = expression_x(ep, note, beat_w, tn);
         let py = expr_norm_to_y(ep, finite_clamp(val, 0.0, 1.0, 0.5));
         last_x = px;
         if pt_idx == 0 {
@@ -810,7 +837,7 @@ fn paint_note_mpe_curve(
         stroke: Some(st),
     });
     for (pt_idx, &(tn, val)) in note.mpe_curve.iter().enumerate() {
-        let px = sx + finite_clamp(tn, 0.0, 1.0, 0.0) * curve_w;
+        let px = expression_x(ep, note, beat_w, tn);
         let py = expr_norm_to_y(ep, finite_clamp(val, 0.0, 1.0, 0.5));
         let pid = ID_PR_EXPR_POINT_BASE.child(expr_point_child_id(note.id, pt_idx));
         let pt_hov = input.hovered() == Some(pid) || input.is_dragging(pid);
@@ -942,12 +969,24 @@ fn paint_expr_summary_badge(
 
     let pal = ctx.palette;
     let (tw, _) = ctx.text.measure(&badge_txt, &type_scale::CAPTION_10);
-    let pill_w = (tw + 14.0).clamp(64.0, (ep.width - 8.0).max(64.0));
-    let pill = Rect::new(ep.right() - pill_w - 4.0, ep.y + 3.0, pill_w, 16.0);
+    let pill_w = (tw + 12.0).clamp(60.0, ep.width);
+    let pill = Rect::new(ep.right() - pill_w, ep.y + 1.0, pill_w, 18.0);
+    if ep.width - pill_w > 136.0 {
+        let count = vm.midi_notes.iter().filter(|n| n.selected).count();
+        let stats = format!("{} 个音符 · 已选 {count}", vm.midi_notes.len());
+        ctx.text.draw_label(
+            &stats,
+            &type_scale::CAPTION_10,
+            Rect::new(ep.x, ep.y, ep.width - pill_w - 10.0, ep.height),
+            TextAlign::End,
+            pal.muted,
+            ctx.cmds,
+        );
+    }
     let bg = if hovered_note.is_some() {
         pal.select
     } else {
-        lane_col.mix(pal.select, 0.45)
+        pal.sheet.mix(lane_col, 0.14)
     };
     push_rect(ctx.cmds, pill, radius::CHIP, bg);
     ctx.text.draw_label(
@@ -955,7 +994,11 @@ fn paint_expr_summary_badge(
         &type_scale::CAPTION_10,
         pill,
         TextAlign::Center,
-        pal.on_primary,
+        if hovered_note.is_some() {
+            pal.on_primary
+        } else {
+            pal.ink
+        },
         ctx.cmds,
     );
 }
@@ -981,7 +1024,7 @@ fn paint_automation_section(
         push_line(ctx.cmds, lo.x, hdr_y, lo.right(), hdr_y, 1.0, pal.line);
     }
     ctx.text.draw_label(
-        "⌄ 自动化",
+        "自动化",
         &type_scale::LABEL_12,
         Rect::new(lo.x + 10.0, hdr_y + 2.0, 100.0, 18.0),
         TextAlign::Start,
@@ -998,7 +1041,7 @@ fn paint_automation_section(
     let default_lbl = if auto_pts.is_empty() {
         "无自动化"
     } else {
-        "Clip Envelope"
+        "轨道包络"
     };
     let auto_hdr = tr
         .map(|t| {
@@ -1019,7 +1062,7 @@ fn paint_automation_section(
     ctx.text.draw_label(
         &auto_hdr,
         &type_scale::CAPTION_10,
-        Rect::new(lo.right() - 220.0, hdr_y + 2.0, 210.0, 18.0),
+        Rect::new(lo.x + 70.0, hdr_y + 2.0, (lo.width - 80.0).max(0.0), 18.0),
         TextAlign::End,
         pal.muted,
         ctx.cmds,
@@ -1061,7 +1104,7 @@ fn paint_automation_section(
         rect: ap,
         radius: radius::CHIP,
     });
-    paint_plot_bar_guides(ctx, ap, layout.clip_beats, vm);
+    paint_plot_bar_guides(ctx, ap, layout);
     push_line(
         ctx.cmds,
         ap.x,
@@ -1076,43 +1119,25 @@ fn paint_automation_section(
     let clip_len_ticks = (f64::from(layout.clip_beats) * PPQ).max(1.0);
     let sampled = sample_auto_curve(auto_pts, clip_start_tick, clip_len_ticks);
     let pad_x = 4.5_f32.min(ap.width * 0.12);
-    let inner_x = ap.x + pad_x;
-    let inner_w = (ap.width - pad_x * 2.0).max(1.0);
-    let pad_y = 4.5_f32.min(ap.height * 0.18);
-    let inner_h = (ap.height - pad_y * 2.0).max(1.0);
-    let inner_bot = ap.bottom() - pad_y;
+    let (inner_bot, inner_h) = auto_vertical_span(ap);
+    let project = |tx: f32, ty: f32| Point::new(ap.x + tx * ap.width, inner_bot - ty * inner_h);
     let curve_col = track_color.mix(pal.select, 0.35);
 
-    if sampled.len() >= 2 {
+    if !sampled.is_empty() {
         let mut fill_p = PathData::new();
         let mut stroke_p = PathData::new();
+        fill_p.move_to(Point::new(ap.x, ap.bottom()));
         for (i, &(tx, ty, _)) in sampled.iter().enumerate() {
-            let p = Point::new(inner_x + tx * inner_w, inner_bot - ty * inner_h);
+            let p = project(tx, ty);
             if i == 0 {
                 stroke_p.move_to(p);
-                if tx <= 1e-3 {
-                    fill_p.move_to(Point::new(ap.x, ap.bottom()));
-                    fill_p.line_to(Point::new(ap.x, p.y));
-                } else {
-                    fill_p.move_to(Point::new(p.x, ap.bottom()));
-                }
-                fill_p.line_to(p);
             } else {
                 stroke_p.line_to(p);
-                fill_p.line_to(p);
             }
+            fill_p.line_to(p);
         }
-        if let Some(&(last_tx, last_ty, _)) = sampled.last() {
-            let last_x = inner_x + last_tx * inner_w;
-            let last_y = inner_bot - last_ty * inner_h;
-            if last_tx >= 1.0 - 1e-3 {
-                fill_p.line_to(Point::new(ap.right(), last_y));
-                fill_p.line_to(Point::new(ap.right(), ap.bottom()));
-            } else {
-                fill_p.line_to(Point::new(last_x, ap.bottom()));
-            }
-            fill_p.close();
-        }
+        fill_p.line_to(Point::new(ap.right(), ap.bottom()));
+        fill_p.close();
         ctx.cmds.push(Command::Path {
             path: Arc::new(fill_p),
             fill: Some(curve_col.with_alpha(0.20)),
@@ -1128,31 +1153,11 @@ fn paint_automation_section(
         });
         for &(tx, ty, is_real) in &sampled {
             if is_real {
-                paint_center_ring(
-                    ctx,
-                    Point::new(inner_x + tx * inner_w, inner_bot - ty * inner_h),
-                    3.0,
-                    curve_col,
-                    pal.raised,
-                );
+                let mut p = project(tx, ty);
+                p.x = p.x.clamp(ap.x + pad_x, ap.right() - pad_x);
+                paint_center_ring(ctx, p, 3.0, curve_col, pal.raised);
             }
         }
-    } else if let Some(&(tx, ty, _)) = sampled.first() {
-        let y = inner_bot - ty * inner_h;
-        push_rect(
-            ctx.cmds,
-            Rect::new(ap.x, y, ap.width, (ap.bottom() - y).max(1.0)),
-            0.0,
-            curve_col.with_alpha(0.16),
-        );
-        push_line(ctx.cmds, ap.x, y, ap.right(), y, 1.5, curve_col);
-        paint_center_ring(
-            ctx,
-            Point::new(inner_x + tx * inner_w, y),
-            3.0,
-            curve_col,
-            pal.raised,
-        );
     } else {
         ctx.text.draw_label(
             "点击或拖动绘制自动化曲线",
@@ -1175,66 +1180,34 @@ fn sample_auto_curve(
     clip_start_tick: f64,
     clip_len_ticks: f64,
 ) -> Vec<(f32, f32, bool)> {
-    if pts.is_empty() {
-        return Vec::new();
-    }
     let mut sorted: Vec<(f64, f32)> = pts
         .iter()
+        .filter(|p| p.tick.is_finite())
         .map(|p| (p.tick, finite_clamp(p.value, 0.0, 1.0, 0.0)))
         .collect();
+    if sorted.is_empty() {
+        return Vec::new();
+    }
     sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    if sorted.len() == 1 {
-        let (t, v) = sorted[0];
-        let tx = if clip_start_tick > 0.0 && t <= clip_len_ticks {
-            (t / clip_len_ticks) as f32
-        } else {
-            ((t - clip_start_tick) / clip_len_ticks) as f32
-        };
-        return vec![(finite_clamp(tx, 0.0, 1.0, 0.0), v, true)];
-    }
-
     let clip_end_tick = clip_start_tick + clip_len_ticks;
-    let first_t = sorted[0].0;
-    let last_t = sorted[sorted.len() - 1].0;
-
-    if first_t <= clip_end_tick && last_t >= clip_start_tick {
-        let mut out = Vec::with_capacity(sorted.len() + 2);
-        let has_start = sorted
-            .iter()
-            .any(|&(t, _)| (t - clip_start_tick).abs() < 1e-3);
-        let has_end = sorted
-            .iter()
-            .any(|&(t, _)| (t - clip_end_tick).abs() < 1e-3);
-        if first_t < clip_start_tick && !has_start {
-            out.push((0.0, eval_sorted_auto(&sorted, clip_start_tick), false));
-        }
-        for &(t, v) in &sorted {
-            if (clip_start_tick..=clip_end_tick).contains(&t) {
-                let tx = ((t - clip_start_tick) / clip_len_ticks).clamp(0.0, 1.0) as f32;
-                out.push((tx, v, true));
-            }
-        }
-        if last_t > clip_end_tick && !has_end {
-            out.push((1.0, eval_sorted_auto(&sorted, clip_end_tick), false));
-        }
-        if out.len() >= 2 && (out[out.len() - 1].0 - out[0].0) > 1e-4 {
-            return out;
-        }
+    let from = sorted.partition_point(|&(t, _)| t < clip_start_tick);
+    let to = sorted.partition_point(|&(t, _)| t <= clip_end_tick);
+    let visible = &sorted[from..to];
+    let mut out = Vec::with_capacity(visible.len() + 2);
+    if visible.first().is_none_or(|&(t, _)| t > clip_start_tick) {
+        out.push((0.0, eval_sorted_auto(&sorted, clip_start_tick), false));
     }
-
-    if clip_start_tick > 0.0 && last_t <= clip_len_ticks * 1.05 {
-        return sorted
-            .into_iter()
-            .map(|(t, v)| ((t / clip_len_ticks).clamp(0.0, 1.0) as f32, v, true))
-            .collect();
+    for &(tick, value) in visible {
+        out.push((
+            ((tick - clip_start_tick) / clip_len_ticks) as f32,
+            value,
+            true,
+        ));
     }
-
-    let span = (last_t - first_t).max(1.0);
-    sorted
-        .into_iter()
-        .map(|(t, v)| (((t - first_t) / span).clamp(0.0, 1.0) as f32, v, true))
-        .collect()
+    if visible.last().is_none_or(|&(t, _)| t < clip_end_tick) {
+        out.push((1.0, eval_sorted_auto(&sorted, clip_end_tick), false));
+    }
+    out
 }
 
 fn eval_sorted_auto(sorted: &[(f64, f32)], tick: f64) -> f32 {

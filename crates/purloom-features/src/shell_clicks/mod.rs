@@ -119,7 +119,8 @@ impl V2Workbench {
         if button != PointerButton::Primary && id == crate::device_dock::ID_DOCK_ADD_PARALLEL_LANE {
             return;
         }
-        if self.handle_piano_roll_click(id, click_count, pr_l, dock_l, actions)
+        if (button == PointerButton::Primary
+            && self.handle_piano_roll_click(id, click_count, pr_l, dock_l, actions))
             || self.handle_comping_and_dock_click(id, click_count, comp_l, actions)
         {
             return;

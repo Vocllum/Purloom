@@ -762,7 +762,9 @@ pub fn paint_inspector(
             let sel_hdr = if note_count == 0 {
                 "未选音符".to_owned()
             } else if note_count == 1 {
-                "已选 1".to_owned()
+                let pitch = crate::piano_roll::pitch_label(summary.notes.pitch.mean.round() as i32)
+                    .unwrap_or_default();
+                format!("{pitch} · 已选 1")
             } else {
                 format!("{note_count} 个音符")
             };
@@ -795,9 +797,10 @@ pub fn paint_inspector(
             } else if summary.notes.pitch_bend_cents.is_mixed {
                 ("混合".to_owned(), true)
             } else {
-                let transpose = vm.selected_clip().map_or(0, |c| c.transpose) as f32
-                    + summary.notes.pitch_bend_cents.mean / 100.0;
-                (format!("{:+.1} 半音", transpose), false)
+                (
+                    format!("{:+.1}", summary.notes.pitch_bend_cents.mean / 100.0),
+                    false,
+                )
             };
             let (press_str, press_mix) = if note_count == 0 {
                 ("—".to_owned(), false)
@@ -837,9 +840,9 @@ pub fn paint_inspector(
                 y,
                 inner_w,
                 [
-                    ("音高", pitch_str.as_str(), pitch_mix),
+                    ("弯音 st", pitch_str.as_str(), pitch_mix),
                     ("压力", press_str.as_str(), press_mix),
-                    ("滑动", slide_str.as_str(), slide_mix),
+                    ("音色", slide_str.as_str(), slide_mix),
                 ],
             );
             y += 46.0;
@@ -917,9 +920,9 @@ pub fn paint_inspector(
             let g_mix = multi_clip && summary.clips.gain_db.is_mixed;
             let t_mix = multi_clip && summary.clips.transpose.is_mixed;
             (
-                format_ticks_pos(c.start_tick, meter, beat_ticks),
+                clip_position(vm, c.start_tick),
                 s_mix,
-                format_ticks_dur(c.length_ticks, meter, beat_ticks),
+                clip_duration(vm, c.start_tick, c.length_ticks),
                 l_mix,
                 format_ticks_dur(c.source_offset_ticks.max(0) as f64, meter, beat_ticks),
                 o_mix,
@@ -1340,14 +1343,21 @@ fn draw_3col_mixed_fields(
     }
 }
 
-fn format_ticks_pos(ticks: f64, meter_num: u8, beat_ticks: f64) -> String {
-    let beats = (ticks / beat_ticks.max(1.0)).max(0.0);
-    let m = f64::from(meter_num.max(1));
-    let bar = (beats / m).floor() as u32 + 1;
-    let rem = beats % m;
-    let beat = rem.floor() as u32 + 1;
-    let sub = ((rem.fract() * 4.0).floor() as u32) + 1;
+fn clip_position(vm: &StudioViewModel, tick: f64) -> String {
+    let (bar, beat, sub) = vm.measure_at(tick).position(tick);
     format!("{bar}.{beat}.{sub}")
+}
+
+fn clip_duration(vm: &StudioViewModel, start: f64, duration: f64) -> String {
+    let origin = vm.measure_at(start);
+    let elapsed = origin.start + duration.max(0.0);
+    let (bar, beat, sub) = vm.measure_at(elapsed).position(elapsed);
+    format!(
+        "{}.{}.{}",
+        bar.saturating_sub(origin.index + 1),
+        beat - 1,
+        sub - 1
+    )
 }
 
 fn format_ticks_dur(ticks: f64, meter_num: u8, beat_ticks: f64) -> String {
@@ -1369,6 +1379,29 @@ mod tests {
         format_hybrid_input_label, histogram_apply_humanize, histogram_apply_offset,
         histogram_apply_spread, ClipVm, MidiNoteVm, TrackVm, HISTOGRAM_BINS,
     };
+
+    #[test]
+    fn inspector_times_follow_the_midi_editors_project_measures() {
+        use purloom_core::{Command as Edit, History, Meter, MeterMap, Project, Tick};
+        use purloom_ui_core::PPQ;
+        let mut project = Project::new();
+        let meter_map = MeterMap::new(&[
+            (Tick::ZERO, Meter::new(4, 4).unwrap()),
+            (Tick(7680), Meter::new(3, 4).unwrap()),
+            (Tick(13440), Meter::new(6, 8).unwrap()),
+        ])
+        .unwrap();
+        History::new()
+            .do_(&mut project, Edit::SetMeterMap { meter_map })
+            .unwrap();
+        let vm = StudioViewModel::from_project(&project, None);
+        assert_eq!(clip_duration(&vm, 0., 20. * PPQ), "6.0.0");
+        assert_eq!(clip_position(&vm, 14. * PPQ), "5.1.1");
+        assert_eq!(clip_position(&vm, 16.5 * PPQ), "5.6.1");
+        assert_eq!(clip_duration(&vm, 14. * PPQ, 2.75 * PPQ), "0.5.2");
+        assert_eq!(clip_duration(&vm, 11. * PPQ, 3.75 * PPQ), "1.1.2");
+        assert_eq!(clip_duration(&vm, 1.5 * PPQ, 2.5 * PPQ), "0.2.2");
+    }
 
     #[test]
     fn histogram_summary_bins_and_transforms_cover_mixed_and_uniform_distributions() {

@@ -867,3 +867,146 @@ fn a_crowded_chain_lets_a_wide_card_open_its_modulation_strip() {
         "the modulation strip did not open"
     );
 }
+
+#[test]
+fn click_or_arrows_locate_a_device_without_editing_the_chain() {
+    let mut app = SilentE2eApp::new();
+    app.dispatch(&[V2Action::AddTrack {
+        kind: TrackKindVm::Audio,
+        name: Some("Chain".to_owned()),
+    }]);
+    let track_id = app.vm().selected_track_id;
+    for _ in 0..8 {
+        app.dispatch(&[V2Action::AddDevice {
+            track_id,
+            kind: "purloom.gain".into(),
+        }]);
+    }
+    let order: Vec<_> = app.vm().devices.iter().map(|d| d.id).collect();
+    let undo = app.studio().history().undo_len();
+    app.set_viewport(1440, 900, 1.0);
+    settle(&mut app);
+    assert_eq!(order.len(), 8);
+    app.click_widget(device_dock::ID_RACK_JUMP_BASE.child(order[0]));
+    settle(&mut app);
+    assert_eq!(app.vm().selected_device_id, order[0]);
+    assert!(card_is_inside(&dock(&app), dock(&app).cards[0].rect));
+    assert!(app.hit_rect(device_dock::ID_RACK_PREV).is_none());
+    assert_eq!(
+        app.workbench().focused_widget(),
+        Some(device_dock::ID_RACK_POSITION)
+    );
+    app.set_viewport(960, 600, 1.0);
+    settle(&mut app);
+    assert!(app
+        .hit_rect(device_dock::ID_RACK_JUMP_BASE.child(order[0]))
+        .is_none());
+    app.click_widget(device_dock::ID_RACK_NEXT);
+    settle(&mut app);
+    assert_eq!(app.vm().selected_device_id, order[1]);
+    assert_eq!(
+        app.workbench().focused_widget(),
+        Some(device_dock::ID_RACK_POSITION)
+    );
+    let right = InputEvent::Key {
+        key: Key::Right,
+        mods: Modifiers::default(),
+    };
+    app.tick_events(&[right; 8]);
+    settle(&mut app);
+    assert_eq!(app.vm().selected_device_id, order[7]);
+    assert!(app.hit_rect(device_dock::ID_RACK_NEXT).is_none());
+    assert!(card_is_inside(&dock(&app), dock(&app).cards[7].rect));
+    app.press_key(Key::Delete, Modifiers::default());
+    app.press_key(Key::Left, Modifiers::default());
+    settle(&mut app);
+    assert_eq!(app.vm().selected_device_id, order[6]);
+    assert_eq!(app.vm().selected_track_id, track_id);
+    assert_eq!(
+        app.vm().devices.iter().map(|d| d.id).collect::<Vec<_>>(),
+        order
+    );
+    assert_eq!(app.studio().history().undo_len(), undo);
+}
+
+#[test]
+fn unsupported_and_bypassed_devices_have_no_active_conversion_control() {
+    let mut app = SilentE2eApp::new();
+    app.set_viewport(1440, 900, 1.0);
+    app.dispatch(&[V2Action::AddTrack {
+        kind: TrackKindVm::Midi,
+        name: Some("Layer".to_owned()),
+    }]);
+    let track_id = app.vm().selected_track_id;
+    app.dispatch(&[V2Action::AddDevice {
+        track_id,
+        kind: "purloom.wavetable-synth".into(),
+    }]);
+    app.click_widget(device_dock::ID_DOCK_LANES_TOGGLE);
+    app.tick();
+    let can_convert = |app: &SilentE2eApp| {
+        app.hit_stack()
+            .get(device_dock::ID_DOCK_ADD_PARALLEL_LANE)
+            .unwrap()
+            .sense
+            .contains(Sense::CLICK)
+    };
+    assert!(!can_convert(&app));
+    let undo = app.studio().history().undo_len();
+    app.click_point(dock(&app).parallel_add_btn.center());
+    assert_eq!(app.studio().history().undo_len(), undo);
+    app.dispatch(&[V2Action::AddDevice {
+        track_id,
+        kind: "purloom.gain".into(),
+    }]);
+    let gain = app.vm().devices.last().unwrap().id;
+    app.dispatch(&[V2Action::SelectDevice(gain)]);
+    settle(&mut app);
+    assert!(can_convert(&app));
+    app.click_widget(device_dock::ID_DEV_BYPASS_BASE.child(gain));
+    app.tick();
+    assert!(!can_convert(&app));
+    app.click_point(dock(&app).parallel_add_btn.center());
+    app.tick();
+    assert_eq!(app.vm().devices.len(), 2);
+    assert!(app.vm().devices.iter().all(|d| d.container.is_none()));
+    assert_eq!(app.studio().history().undo_len(), undo + 2);
+}
+
+#[test]
+fn a_two_column_card_still_has_a_readable_name_and_a_preset_menu() {
+    let mut app = SilentE2eApp::new();
+    app.set_viewport(960, 600, 1.0);
+    app.dispatch(&[V2Action::AddTrack {
+        kind: TrackKindVm::Audio,
+        name: Some("Side".to_owned()),
+    }]);
+    let track_id = app.vm().selected_track_id;
+    app.dispatch(&[V2Action::AddDevice {
+        track_id,
+        kind: "purloom.compressor".into(),
+    }]);
+    app.tick();
+    let layout = dock(&app);
+    let card = &layout.cards[0];
+    let did = card.device_id;
+    for base in [
+        device_dock::ID_DEV_PRESET_BASE,
+        device_dock::ID_DEV_ALL_PARAMS_BASE,
+        device_dock::ID_DEV_GRAPH_TOGGLE_BASE,
+        device_dock::ID_DEV_MOD_TOGGLE_BASE,
+    ] {
+        assert!(
+            app.hit_rect(base.child(did)).is_some(),
+            "missing {base:?} in compact card"
+        );
+    }
+    let label_width = card.preset_rect.x - card.bypass_dot.right() - 8.0;
+    assert!(
+        label_width >= 80.0,
+        "not enough room to label Compressor: {label_width}"
+    );
+    assert!(!card.preset_rect.intersects(card.all_params_rect));
+    assert!(!card.all_params_rect.intersects(card.graph_toggle_rect));
+    assert!(!card.graph_toggle_rect.intersects(card.mod_toggle_rect));
+}

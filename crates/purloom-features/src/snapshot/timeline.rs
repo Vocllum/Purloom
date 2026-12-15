@@ -24,6 +24,7 @@ pub(crate) struct Measure {
     pub start: f64,
     pub end: f64,
     pub beat: f64,
+    pub signature: (u8, u8),
 }
 
 impl Measure {
@@ -68,7 +69,8 @@ impl TimelineMap {
 impl StudioViewModel {
     pub(crate) fn measure_at(&self, tick: f64) -> Measure {
         let tick = tick.max(0.0);
-        let (origin, first, beat, bar, until) = match self.timeline.signatures.as_deref() {
+        let (origin, first, beat, bar, until, signature) = match self.timeline.signatures.as_deref()
+        {
             Some(parts) => {
                 let next = parts.partition_point(|p| p.tick <= tick);
                 let segment = parts[next.saturating_sub(1)];
@@ -78,9 +80,17 @@ impl StudioViewModel {
                     segment.meter.beat().0 as f64,
                     segment.meter.bar().0 as f64,
                     parts.get(next).map_or(f64::INFINITY, |s| s.tick),
+                    (segment.meter.numerator(), segment.meter.denominator()),
                 )
             }
-            None => (0.0, 0, self.beat_ticks(), self.bar_ticks(), f64::INFINITY),
+            None => (
+                0.0,
+                0,
+                self.beat_ticks(),
+                self.bar_ticks(),
+                f64::INFINITY,
+                (self.meter_num, self.meter_den),
+            ),
         };
         let offset = ((tick - origin) / bar).floor();
         let start = origin + offset * bar;
@@ -88,6 +98,7 @@ impl StudioViewModel {
             index: first.saturating_add(offset as u64),
             start,
             end: (start + bar).min(until),
+            signature,
             beat,
         }
     }

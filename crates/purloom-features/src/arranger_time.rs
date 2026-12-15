@@ -7,8 +7,10 @@ use crate::snapshot::StudioViewModel;
 const MIN_MARK_PITCH: f32 = 6.0;
 const MIN_MEASURE_PITCH: f32 = 4.0;
 
-pub(super) struct BarGuide {
+#[derive(Clone, Debug)]
+pub(crate) struct BarGuide {
     pub index: u64,
+    pub signature: (u8, u8),
     pub tick: f64,
     pub x: f32,
     pub right: f32,
@@ -40,6 +42,14 @@ impl BarGuide {
 }
 
 pub(super) fn metric_guides(vm: &StudioViewModel, vp: CanvasViewport) -> Vec<BarGuide> {
+    guides_for_grid(vm, vp, &vm.grid_label)
+}
+
+pub(crate) fn guides_for_grid(
+    vm: &StudioViewModel,
+    vp: CanvasViewport,
+    grid: &str,
+) -> Vec<BarGuide> {
     let mut guides = Vec::with_capacity(vm.visible_bars.min(128) as usize + 2);
     let mut tick = vp.origin_tick.max(0.0);
     let end = vp.x_to_tick(vp.bounds.right());
@@ -47,9 +57,9 @@ pub(super) fn metric_guides(vm: &StudioViewModel, vp: CanvasViewport) -> Vec<Bar
     if !px.is_finite() || px <= 0.0 {
         return guides;
     }
-    let grid = vm.grid_label.trim();
+    let grid = grid.trim();
     let adaptive = grid == "自适应" || grid.eq_ignore_ascii_case("adaptive");
-    let single = matches!(grid, "1 小节" | "1/1" | "1 bar" | "bar");
+    let single = crate::piano_roll::is_bar_snap(grid);
     let chosen =
         crate::piano_roll::snap_label_to_beats(grid, 4.0, PPQ as f32 * px) * PPQ as f32 * px;
     let min_ticks = f64::from(MIN_MEASURE_PITCH / px);
@@ -79,6 +89,7 @@ pub(super) fn metric_guides(vm: &StudioViewModel, vp: CanvasViewport) -> Vec<Bar
             }
             guides.push(BarGuide {
                 index: bar.index,
+                signature: bar.signature,
                 tick: bar.start,
                 x,
                 right,
@@ -95,7 +106,7 @@ pub(super) fn metric_guides(vm: &StudioViewModel, vp: CanvasViewport) -> Vec<Bar
     guides
 }
 
-pub(super) fn paint_grid(ctx: &mut PaintCtx<'_>, bounds: Rect, bars: &[BarGuide], scenic: bool) {
+pub(crate) fn paint_grid(ctx: &mut PaintCtx<'_>, bounds: Rect, bars: &[BarGuide], scenic: bool) {
     let pal = ctx.palette;
     let ink = if scenic {
         Color::rgb(0xCC, 0xF2, 0xF7)

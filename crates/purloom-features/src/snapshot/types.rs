@@ -1682,6 +1682,21 @@ impl StudioViewModel {
         }
     }
 
+    /// A restored ID list seeds an empty selection; visible highlights win over stale IDs.
+    pub(crate) fn resolve_note_selection(&mut self) {
+        if self.selected_note_ids.is_empty() || self.midi_notes.is_empty() {
+            return;
+        }
+        let mut ids = std::mem::take(&mut self.selected_note_ids);
+        if !self.midi_notes.iter().any(|n| n.selected) {
+            ids.sort_unstable();
+            for note in &mut self.midi_notes {
+                note.selected = ids.binary_search(&note.id).is_ok();
+            }
+        }
+        self.refresh_multi_select_summary();
+    }
+
     /// Returns all currently selected note IDs from `selected_note_ids` or `midi_notes[i].selected`.
     pub fn effective_selected_note_ids(&self) -> Vec<u64> {
         if !self.selected_note_ids.is_empty() {
