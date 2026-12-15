@@ -33,6 +33,15 @@ const ROOT: usize = usize::MAX;
 
 pub(crate) type AssetBindings = BTreeMap<u64, Vec<(&'static str, Arc<Pcm>)>>;
 
+fn event_input_capacity(limit: usize) -> usize {
+    let scratch = if limit == EVENT_CAP_VOICE {
+        super::voices::ATTACK_LANES
+    } else {
+        0
+    };
+    limit + 1 + scratch
+}
+
 fn event_limit(voiced: bool) -> usize {
     if voiced {
         EVENT_CAP_VOICE
@@ -297,7 +306,11 @@ impl InPort {
             audio: [[0.0; PERIOD]; 2],
             channels: audio.map_or(0, |port| port.channels.min(2)),
             slope: Slope::default(),
-            queue: Vec::with_capacity(if events { limit + 1 } else { 0 }),
+            queue: Vec::with_capacity(if events {
+                event_input_capacity(limit)
+            } else {
+                0
+            }),
             due: 0,
             limit,
         }

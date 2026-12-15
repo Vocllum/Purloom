@@ -163,6 +163,33 @@ fn a_non_finite_voice_output_is_zeroed_and_resets_only_its_own_instance() {
 }
 
 #[test]
+fn pending_mpe_replay_across_a_graph_swap_is_bounded_and_heap_free() {
+    let graph = instrument(poly(1, 1), 0.9, 0.0);
+    let (mut first, mut next) = (host(&graph, 48_000), host(&graph, 48_000));
+    let mut events = vec![on(0, 1, 56), on(20, 2, 64)];
+    for frame in 20..84 {
+        events.push(event(K::PitchBend, frame, 2, 64, frame as f32));
+        events.push(event(K::Timbre, frame, 2, 64, 0.5));
+        events.push(event(K::Pressure, frame, 2, 64, 0.75));
+    }
+    events.extend([event(K::PitchBend, 84, 2, 64, 700.0); 6]);
+    events.extend([trigger(84); 7]);
+    events.push(off(120, 2));
+    let split = events.partition_point(|e| e.frame < 48);
+    let (mut left, mut right) = ([0.0; 256], [0.0; 256]);
+    let heap = heap_events_during(|| {
+        first.block(&mut left[..48], &mut right[..48], &events[..split]);
+        next.plan.adopt(&mut first.plan);
+        (next.frame, next.timeline, next.restart) = (first.frame, first.timeline, false);
+        next.block(&mut left[48..], &mut right[48..], &events[split..]);
+    });
+    assert_eq!(heap, 0);
+    assert_eq!(first.plan.stats().dropped_events, 0);
+    assert_eq!(next.plan.stats().dropped_events, 0);
+    assert!((left[84] - 0.64).abs() < 1e-6 && left[200] == 0.0);
+}
+
+#[test]
 fn a_note_off_taking_the_spare_slot_of_a_full_voice_queue_never_touches_the_heap() {
     let mut host = host(&instrument(poly(1, 1), 0.9, 100_000.0), 48_000);
     let mut events = vec![on(0, 1, 60)];

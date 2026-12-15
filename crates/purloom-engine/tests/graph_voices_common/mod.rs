@@ -79,19 +79,15 @@ impl ModuleRuntime for Note {
     fn process(&mut self, io: &mut Io<'_>) {
         for e in io.events_in(0) {
             if let Some((instance, voice)) = self.log {
-                let what = match e.kind {
-                    EventKind::NoteOn => "on",
-                    EventKind::NoteOff => "off",
-                    _ => "other",
+                let (what, payload) = match e.kind {
+                    EventKind::NoteOn => ("on", io.grid() as f64),
+                    EventKind::NoteOff => ("off", io.grid() as f64),
+                    EventKind::PitchBend => ("bend", f64::from(e.value)),
+                    EventKind::Timbre => ("timbre", f64::from(e.value)),
+                    EventKind::Pressure => ("pressure", f64::from(e.value)),
+                    _ => ("other", io.grid() as f64),
                 };
-                record(
-                    instance,
-                    voice,
-                    what,
-                    e.frame,
-                    e.note as f64,
-                    io.grid() as f64,
-                );
+                record(instance, voice, what, e.frame, e.note as f64, payload);
             }
             match e.kind {
                 EventKind::NoteOn => {

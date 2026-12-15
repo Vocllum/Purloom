@@ -6,6 +6,7 @@ use super::build::{
 use super::run::push_sorted;
 use super::STEAL_FADE_FRAMES;
 
+pub(super) const ATTACK_LANES: usize = 3;
 const MAX_NOTE_ON: u32 = 256;
 const FADE: i64 = STEAL_FADE_FRAMES as i64;
 
@@ -23,6 +24,36 @@ pub(super) struct VoiceAt {
     pub voice: u16,
 }
 
+// Audio thread: coalesce a full fade's expression stream in-place; never
+// queue it on the outgoing voice or allocate storage per input event.
+#[derive(Clone, Copy)]
+pub(super) struct PendingNote {
+    onset: Event,
+    bend: Option<f32>,
+    timbre: Option<f32>,
+    pressure: Option<f32>,
+}
+
+impl PendingNote {
+    fn new(onset: Event) -> Self {
+        Self {
+            onset,
+            bend: None,
+            timbre: None,
+            pressure: None,
+        }
+    }
+
+    fn remember(&mut self, event: Event) {
+        match event.kind {
+            EventKind::PitchBend => self.bend = Some(event.value),
+            EventKind::Timbre => self.timbre = Some(event.value),
+            EventKind::Pressure => self.pressure = Some(event.value),
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct VoiceSlot {
     pub state: State,
@@ -31,7 +62,8 @@ pub(super) struct VoiceSlot {
     pub serial: u64,
     pub sustained: bool,
     pub fresh: bool,
-    pub pending: Option<Event>,
+    pub attack: Option<PendingNote>,
+    pub pending: Option<PendingNote>,
     pub since: i64,
 }
 
@@ -91,7 +123,9 @@ impl Region {
     fn holding(&self, note: u64) -> Option<usize> {
         self.voices.iter().position(|slot| match slot.state {
             State::Held => slot.note == note,
-            State::Stealing => slot.pending.is_some_and(|event| event.note == note),
+            State::Stealing => slot
+                .pending
+                .is_some_and(|pending| pending.onset.note == note),
             State::Free | State::Released => false,
         })
     }
@@ -206,7 +240,7 @@ impl Ctx<'_> {
         slot.note = event.note;
         slot.key = event.key;
         slot.sustained = sustained;
-        slot.pending = None;
+        slot.attack = slot.pending.take();
         slot.since = self.now;
         let newly = !std::mem::replace(&mut slot.fresh, true);
         self.region.fresh += u32::from(newly);
@@ -250,7 +284,7 @@ impl Ctx<'_> {
     fn steal(&mut self, voice: usize, event: Event, serial: u64) {
         let now = self.now;
         if let Some(slot) = self.region.voices.get_mut(voice) {
-            slot.pending = Some(event);
+            slot.pending = Some(PendingNote::new(event));
             slot.serial = serial;
             slot.sustained = false;
             slot.since = now;
@@ -264,7 +298,7 @@ impl Ctx<'_> {
             return;
         };
         if let Some(slot) = self.region.voices.get_mut(voice) {
-            let replaced = slot.pending.replace(event).is_some();
+            let replaced = slot.pending.replace(PendingNote::new(event)).is_some();
             slot.serial = serial;
             slot.sustained = false;
             self.stats.dropped_events += u64::from(replaced);
@@ -401,8 +435,15 @@ impl Ctx<'_> {
                 EventKind::PitchBend | EventKind::Timbre | EventKind::Pressure
             ) {
                 if let Some(voice) = self.region.holding(event.note) {
-                    if self.region.voices[voice].state == State::Held {
-                        self.send(voice, *event);
+                    let slot = &mut self.region.voices[voice];
+                    if slot.state == State::Held {
+                        if let Some(attack) = slot.attack.as_mut() {
+                            attack.remember(*event);
+                        } else {
+                            self.send(voice, *event);
+                        }
+                    } else if let Some(pending) = slot.pending.as_mut() {
+                        pending.remember(*event);
                     }
                 }
             }
@@ -428,14 +469,60 @@ impl Ctx<'_> {
                 continue;
             }
             match slot.pending {
-                Some(event) => {
-                    let event = Event {
+                Some(pending) => {
+                    let onset = Event {
                         frame: self.now,
-                        ..event
+                        ..pending.onset
                     };
-                    self.begin(voice, event, slot.sustained);
+                    self.begin(voice, onset, slot.sustained);
                 }
                 None => self.region.set_state(voice, State::Free),
+            }
+        }
+    }
+
+    fn prime_attacks(&mut self) {
+        // Audio thread: materialize the three initial values only after live
+        // events have used their queue budget, never at the expense of a key
+        // release or trigger. The plan preallocates this contiguous scratch.
+        for (voice, slot) in self.region.voices.iter_mut().enumerate() {
+            let Some(attack) = slot.attack.take() else {
+                continue;
+            };
+            let values: [(_, _); ATTACK_LANES] = [
+                (EventKind::PitchBend, attack.bend),
+                (EventKind::Timbre, attack.timbre),
+                (EventKind::Pressure, attack.pressure),
+            ];
+            for &(first, port) in self.region.inputs.iter() {
+                let node = self.nodes.get_mut(first as usize + voice);
+                let Some(input) = node.and_then(|node| node.inputs.get_mut(usize::from(port)))
+                else {
+                    continue;
+                };
+                let queue = &mut input.queue;
+                let Some(on) = queue.iter().position(|event| {
+                    event.kind == EventKind::NoteOn && event.note == attack.onset.note
+                }) else {
+                    continue;
+                };
+                for (kind, value) in values.into_iter().rev() {
+                    if let Some(value) = value {
+                        if queue.len() < queue.capacity() {
+                            queue.insert(
+                                on + 1,
+                                Event {
+                                    frame: self.now,
+                                    kind,
+                                    value,
+                                    ..attack.onset
+                                },
+                            );
+                        } else {
+                            self.stats.dropped_events += 1;
+                        }
+                    }
+                }
             }
         }
     }
@@ -547,9 +634,12 @@ impl GraphPlan {
 
     pub(super) fn voices_host(&mut self, events: &[Event], now: i64) {
         for index in 0..self.regions.len() {
-            if self.regions.get(index).is_some_and(|region| region.root) {
-                if let Some(mut ctx) = self.ctx(index, now) {
+            if let Some(mut ctx) = self.ctx(index, now) {
+                if ctx.region.root {
                     ctx.apply(events);
+                }
+                if ctx.region.fresh != 0 {
+                    ctx.prime_attacks();
                 }
             }
         }
@@ -581,7 +671,9 @@ impl GraphPlan {
         let voices = self.regions.iter().flat_map(|region| region.voices.iter());
         let held = voices.filter_map(|slot| match slot.state {
             State::Held => Some((slot.note, slot.key)),
-            State::Stealing => slot.pending.map(|event| (event.note, event.key)),
+            State::Stealing => slot
+                .pending
+                .map(|pending| (pending.onset.note, pending.onset.key)),
             State::Free | State::Released => None,
         });
         let queued = self.nodes.iter().flat_map(|node| {

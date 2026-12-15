@@ -421,6 +421,186 @@ fn a_restart_right_after_a_swap_moves_the_release_tail_by_the_frame_the_old_plan
 }
 
 #[test]
+fn pending_mpe_starts_after_the_fade_with_the_last_values_even_across_a_swap() {
+    let graph = instrument(logging(4431, 1), 0.9, 0.0);
+    let mut first = host(&graph, 48_000);
+    let events = [
+        on(0, 1, 50),
+        pedal(5, true),
+        event(EventKind::PitchBend, 20, 2, 69, -200.0),
+        on(20, 2, 69),
+        event(EventKind::Timbre, 20, 2, 69, 0.5),
+        event(EventKind::Pressure, 20, 2, 69, 0.875),
+        event(EventKind::PitchBend, 40, 2, 69, 700.0),
+        off(50, 2),
+        event(EventKind::Timbre, 62, 2, 69, 0.75),
+        event(EventKind::Pressure, 80, 2, 69, 0.0),
+        event(EventKind::PitchBend, 83, 1, 50, 300.0),
+        event(EventKind::PitchBend, 85, 2, 69, -100.0),
+        pedal(116, false),
+    ];
+    render_mono(&mut first, &events, 48, 17);
+    let mut next = swapped_into(&graph, &mut first);
+    render_mono(&mut next, &events, 120, 17);
+
+    let rows = logged(4431);
+    let history: Vec<_> = rows.iter().map(|r| (r.2, r.3, r.4)).collect();
+    assert_eq!(
+        history,
+        [
+            ("on", 0, 1.0),
+            ("on", 84, 2.0),
+            ("bend", 84, 2.0),
+            ("timbre", 84, 2.0),
+            ("pressure", 84, 2.0),
+            ("bend", 85, 2.0),
+            ("off", 116, 2.0),
+        ]
+    );
+    let values: Vec<_> = rows[2..6].iter().map(|r| r.5).collect();
+    assert_eq!(values, [700.0, 0.75, 0.0, -100.0]);
+    assert_eq!(next.plan.stats().dropped_events, 0);
+}
+
+#[test]
+fn pending_mpe_merges_same_sample_updates_without_losing_the_last_value_or_triggers() {
+    let graph = instrument(logging(4434, 1), 0.9, 0.0);
+    let mut h = host(&graph, 48_000);
+    let mut events = vec![
+        on(0, 1, 50),
+        on(20, 2, 69),
+        event(EventKind::PitchBend, 20, 2, 69, 700.0),
+        event(EventKind::Timbre, 25, 2, 69, 0.25),
+        event(EventKind::Pressure, 61, 2, 69, 0.5),
+    ];
+    for value in [100., 200., 300., 400., 500.] {
+        events.push(event(EventKind::PitchBend, 84, 2, 69, value));
+    }
+    events.push(event(EventKind::Pressure, 84, 2, 69, 0.875));
+    events.extend([trigger(84); 4]);
+    events.push(off(116, 2));
+    render_mono(&mut h, &events, 180, 15);
+
+    let rows = logged(4434);
+    assert_eq!((rows[1].2, rows[1].3, rows[1].4), ("on", 84, 2.0));
+    let values: Vec<_> = rows
+        .iter()
+        .filter(|r| r.3 == 84 && r.2 != "other" && r.2 != "on")
+        .map(|r| (r.2, r.5))
+        .collect();
+    assert_eq!(
+        values,
+        [("bend", 500.0), ("timbre", 0.25), ("pressure", 0.875)]
+    );
+    assert_eq!(rows.iter().filter(|r| r.2 == "other").count(), 4);
+    assert_eq!(rows.last().map(|r| (r.2, r.3)), Some(("off", 116)));
+    assert_eq!(h.plan.stats().dropped_events, 0);
+}
+
+#[test]
+fn initial_expression_does_not_take_space_from_the_ordinary_input_or_release_budget() {
+    for (test_id, count, delayed_bend) in [(4436, 5, false), (4437, 7, true), (4438, 9, true)] {
+        let graph = instrument(logging(test_id, 1), 0.9, 0.0);
+        let mut h = host(&graph, 48_000);
+        let mut events = vec![
+            on(0, 1, 50),
+            on(20, 2, 69),
+            event(EventKind::Timbre, 23, 2, 69, 0.25),
+            event(EventKind::Pressure, 24, 2, 69, 0.75),
+        ];
+        if delayed_bend {
+            events.push(event(EventKind::PitchBend, 55, 2, 69, 1200.0));
+        }
+        events.extend(vec![trigger(84); count]);
+        if delayed_bend {
+            events.push(off(84, 2));
+        } else {
+            events.push(event(EventKind::PitchBend, 84, 2, 69, 1200.0));
+            events.push(off(90, 2));
+        }
+        render_mono(&mut h, &events, 160, 17);
+        let rows = logged(test_id);
+        let values: Vec<_> = rows
+            .iter()
+            .filter(|r| r.4 == 2.0 && matches!(r.2, "bend" | "timbre" | "pressure"))
+            .map(|r| (r.2, r.5))
+            .collect();
+        assert_eq!(
+            values,
+            [("bend", 1200.0), ("timbre", 0.25), ("pressure", 0.75)],
+            "{rows:?}"
+        );
+        assert_eq!(rows.iter().filter(|r| r.2 == "other").count(), count.min(7));
+        assert_eq!(rows.last().map(|r| (r.2, r.4)), Some(("off", 2.0)));
+        assert_eq!(
+            h.plan.stats().dropped_events,
+            count.saturating_sub(7) as u64
+        );
+    }
+}
+
+#[test]
+fn pending_mpe_from_a_relay_lands_after_the_actual_delayed_onset() {
+    let id = 4435;
+    let mut graph = relayed(id, "vt.relay");
+    graph.nodes[0] = logging(id, 1);
+    let mut h = host(&graph, 48_000);
+    let events = [
+        on(0, 1, 50),
+        on(33, 2, 69),
+        event(EventKind::PitchBend, 40, 2, 69, 700.0),
+        event(EventKind::PitchBend, 120, 2, 69, 1200.0),
+        event(EventKind::Pressure, 120, 2, 69, 0.5),
+    ];
+    render_mono(&mut h, &events, 240, 15);
+    let rows = logged(id);
+    let new: Vec<_> = rows.iter().filter(|r| r.4 == 2.0).collect();
+    let start = new.iter().find(|r| r.2 == "on").unwrap().3;
+    assert!(start > 120, "{rows:?}");
+    let history: Vec<_> = new.iter().map(|r| (r.2, r.3)).collect();
+    assert_eq!(
+        history,
+        [("on", start), ("bend", start), ("pressure", start)],
+        "{rows:?}"
+    );
+    assert_eq!((new[1].5, new[2].5), (1200.0, 0.5));
+    assert_eq!(h.plan.stats().dropped_events, 0);
+}
+
+#[test]
+fn pending_mpe_does_not_survive_replacement_or_a_cancel_then_reuse_of_the_note_id() {
+    for (instance, cancel, new_note) in [(4432, false, 3), (4433, true, 2)] {
+        let graph = instrument(logging(instance, 1), 0.9, 0.0);
+        let mut h = host(&graph, 48_000);
+        let mut events = vec![
+            on(0, 1, 48),
+            on(20, 2, 60),
+            event(EventKind::PitchBend, 20, 2, 60, -500.0),
+            event(EventKind::Timbre, 25, 2, 60, 0.75),
+        ];
+        if cancel {
+            events.push(off(30, 2));
+        }
+        events.push(on(35, new_note, 64));
+        events.push(event(EventKind::Pressure, 36, new_note, 64, 0.125));
+        render_mono(&mut h, &events, 120, 13);
+        let history: Vec<_> = logged(instance)
+            .into_iter()
+            .map(|r| (r.2, r.3, r.4))
+            .collect();
+        assert_eq!(
+            history,
+            [
+                ("on", 0, 1.0),
+                ("on", 84, new_note as f64),
+                ("pressure", 84, new_note as f64),
+            ]
+        );
+        assert_eq!(h.plan.stats().dropped_events, u64::from(!cancel));
+    }
+}
+
+#[test]
 fn a_swap_in_the_middle_of_a_fade_or_a_release_tail_lets_both_end_on_schedule() {
     let graph = instrument(poly(1, 1), 0.9, 300.0);
     let cases: [(&[Event], usize, usize, f32); 2] = [

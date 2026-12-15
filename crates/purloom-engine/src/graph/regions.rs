@@ -336,6 +336,7 @@ const FREE: VoiceSlot = VoiceSlot {
     serial: 0,
     sustained: false,
     fresh: false,
+    attack: None,
     pending: None,
     since: 0,
 };

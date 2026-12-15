@@ -7,7 +7,8 @@ use super::super::params::{ParamBank, Slot};
 use super::super::voices::{AllocLink, Region, VoiceSlot};
 use super::super::EVENT_CAP_GLOBAL;
 use super::{
-    event_limit, GraphPlan, InPort, Link, Node, OutPort, PortInfo, PreparedGraph, Route, Source,
+    event_input_capacity, event_limit, GraphPlan, InPort, Link, Node, OutPort, PortInfo,
+    PreparedGraph, Route, Source,
 };
 use crate::pdc_delay::PdcDelay;
 
@@ -26,7 +27,14 @@ fn node_bytes(description: &ModuleDescription, voiced: bool) -> u64 {
     let params = description.params.definitions().len();
     let events: usize = ports
         .filter(|port| port.domain == Domain::Event)
-        .map(|port| event_limit(voiced) + usize::from(port.dir == Dir::In))
+        .map(|port| {
+            let limit = event_limit(voiced);
+            if port.dir == Dir::In {
+                event_input_capacity(limit)
+            } else {
+                limit
+            }
+        })
         .sum();
     arena.max(NODE_ARENA_BYTES)
         + bytes::<Slope>(params)
