@@ -67,6 +67,7 @@ pub enum Icon {
     Layers,
     Reverse,
     Normalize,
+    Trash,
 }
 
 impl Icon {
@@ -82,6 +83,7 @@ impl Icon {
         Self::Check, Self::DotsHorizontal, Self::TrackAudio, Self::TrackMidi, Self::WaveSaw,
         Self::WaveSquare, Self::WaveTriangle, Self::WaveSine, Self::SkipBack, Self::Minimize,
         Self::Maximize, Self::Grid, Self::Range, Self::Layers, Self::Reverse, Self::Normalize,
+        Self::Trash,
     ];
 }
 
@@ -352,6 +354,19 @@ fn draw_icon_impl(icon: Icon, g: &mut Canvas<'_>) {
         Icon::Close => {
             g.line(0.24, 0.24, 0.76, 0.76);
             g.line(0.76, 0.24, 0.24, 0.76);
+        }
+        Icon::Trash => {
+            g.line(0.16, 0.28, 0.84, 0.28);
+            g.poly_stroke(
+                &[(0.38, 0.27), (0.38, 0.15), (0.62, 0.15), (0.62, 0.27)],
+                false,
+            );
+            g.poly_stroke(
+                &[(0.25, 0.32), (0.30, 0.83), (0.70, 0.83), (0.75, 0.32)],
+                false,
+            );
+            g.line(0.42, 0.44, 0.43, 0.68);
+            g.line(0.58, 0.44, 0.57, 0.68);
         }
         Icon::Link => {
             g.outline_box(0.14, 0.36, 0.38, 0.28, 0.14);

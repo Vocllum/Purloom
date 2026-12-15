@@ -5987,3 +5987,88 @@ fn pv5_04_native_export_identifies_temporary_plugin_loss() {
         "{notice}"
     );
 }
+
+#[test]
+fn compact_selection_keeps_edit_split_and_delete_reachable_without_overflow() {
+    for audio in [false, true] {
+        let mut app = SilentE2eApp::new();
+        app.set_viewport(960, 600, 1.);
+        let id = if audio {
+            select_audio_clip(&mut app)
+        } else {
+            select_midi_clip(&mut app)
+        };
+        let bar = current_selection_bar(&app).unwrap();
+        assert!(!bar.folded.is_empty());
+        let visible: Vec<_> = bar.buttons.iter().map(|b| b.id).collect();
+        for key in [
+            selection_bar::ID_SELBAR_OPEN_EDITOR,
+            arranger::ID_SPLIT,
+            arranger::ID_DEL_CLIP,
+            selection_bar::ID_SELBAR_MORE,
+            selection_bar::ID_SELBAR_CUSTOMIZE,
+        ] {
+            assert!(visible.contains(&key), "{:?}", bar.buttons);
+            assert!(app.hit_rect(key).is_some());
+        }
+        let history = app.studio().history().undo_len();
+        app.click_widget(selection_bar::ID_SELBAR_OPEN_EDITOR);
+        app.tick();
+        assert_eq!(app.vm().selected_clip_id, id);
+        assert!(app.workbench().workspace.bottom_open);
+        assert_eq!(
+            app.workbench().workspace.bottom_tab,
+            purloom_ui_core::BottomTab::Clip
+        );
+        assert_eq!(app.studio().history().undo_len(), history);
+    }
+}
+
+#[test]
+fn compact_range_puts_the_loop_action_beside_split_without_losing_customize() {
+    let mut app = SilentE2eApp::new();
+    app.set_viewport(960, 600, 1.);
+    select_range(&mut app);
+    let bar = current_selection_bar(&app).unwrap();
+    for key in [
+        selection_bar::ID_SELBAR_LOOP_RANGE,
+        arranger::ID_SPLIT,
+        arranger::ID_DEL_CLIP,
+        selection_bar::ID_SELBAR_MORE,
+        selection_bar::ID_SELBAR_CUSTOMIZE,
+    ] {
+        assert!(bar.buttons.iter().any(|b| b.id == key), "{:?}", bar.buttons);
+    }
+}
+
+#[test]
+fn delete_has_a_distinct_icon_from_closing_the_editor_in_every_context() {
+    let mut app = SilentE2eApp::new();
+    for context in 0..4 {
+        match context {
+            0 => {
+                select_audio_clip(&mut app);
+            }
+            1 => {
+                select_midi_clip(&mut app);
+            }
+            2 => {
+                select_multi_clips(&mut app);
+            }
+            _ => select_range(&mut app),
+        }
+        for (w, h) in [(960, 600), (1280, 720), (1920, 1080)] {
+            app.set_viewport(w, h, 1.);
+            let bar = current_selection_bar(&app).unwrap();
+            let del = bar
+                .buttons
+                .iter()
+                .find(|b| b.id == arranger::ID_DEL_CLIP)
+                .unwrap();
+            assert_ne!(del.icon, Icon::Close);
+            if w >= 1440 || (w >= 1280 && context < 2) {
+                assert!(bar.show_badge);
+            }
+        }
+    }
+}
