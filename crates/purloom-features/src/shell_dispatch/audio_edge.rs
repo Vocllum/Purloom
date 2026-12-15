@@ -41,6 +41,10 @@ impl AudioEdge {
         })
     }
 
+    pub(super) fn tick(self) -> f64 {
+        self.tick as f64
+    }
+
     pub(super) fn inside(&self, at: f64) -> bool {
         at > self.min && at < self.max && at.round() as i64 != self.origin()
     }

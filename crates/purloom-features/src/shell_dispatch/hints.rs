@@ -2,7 +2,7 @@
 //! real error/notice routing helpers (`[B11]`) for `V2Workbench`.
 
 use purloom_gfx::{Point, Rect};
-use purloom_ui_core::{WidgetId, PPQ};
+use purloom_ui_core::{CursorIcon, WidgetId, PPQ};
 
 use crate::arranger::{self, SmartClipZone};
 use crate::comping;
@@ -101,6 +101,67 @@ fn detect_hover_clip_zone(clip: &ClipVm, cr: Rect, pos: Option<Point>) -> SmartC
         (clip.fade_in_ticks * ppt) as f32,
         (clip.fade_out_ticks * ppt) as f32,
     )
+}
+
+fn clip_hint(vm: &StudioViewModel, clip: &ClipVm, zone: SmartClipZone) -> ContextHint {
+    let tr_name = vm
+        .tracks
+        .iter()
+        .find(|t| t.id == clip.track_id)
+        .map_or("Track", |t| t.name.as_str());
+    let bar_ticks = vm.bar_ticks().max(1.0);
+    let start_bar = clip.start_tick / bar_ticks + 1.0;
+    let len_bars = clip.length_ticks / bar_ticks;
+    let end_bar = start_bar + len_bars;
+    let ms_per_tick = 60_000.0 / (vm.bpm.max(20.0) * PPQ);
+    let path = format!("{tr_name} / {}", clip.title);
+    if vm.edit_tool == EditTool::Range {
+        return ContextHint::new(path, "时间选区")
+            .value(format!(
+                "{} – {}",
+                vm.musical_position(clip.start_tick),
+                vm.musical_position(clip.start_tick + clip.length_ticks)
+            ))
+            .modifiers("拖动选区 · Shift 精调 · Esc 取消");
+    }
+    if vm.edit_tool == EditTool::Slice {
+        return ContextHint::new(path, "切片分割 (Slice)")
+            .value(format!("{start_bar:.2}–{end_bar:.2} 小节"))
+            .modifiers("Click/Drag Split · Shift Unsnapped · Esc Cancel");
+    }
+    match zone {
+        SmartClipZone::TrimLeft => ContextHint::new(path, "左边缘裁剪 (Trim Start)")
+            .value(format!("起点 {start_bar:.2} · 长 {len_bars:.2} 小节"))
+            .modifiers("Drag Trim · Shift Fine (No Snap) · Esc Cancel"),
+        SmartClipZone::TrimRight => ContextHint::new(path, "右边缘裁剪 (Trim End)")
+            .value(format!("长度 {len_bars:.2} 小节"))
+            .modifiers("Drag Trim · Shift Fine (No Snap) · Esc Cancel"),
+        SmartClipZone::FadeIn => ContextHint::new(path, "淡入角标 (Fade In)")
+            .value(format!("{:.0} ms", clip.fade_in_ticks * ms_per_tick))
+            .modifiers("Drag Fade Curve · Shift Fine · Esc Cancel"),
+        SmartClipZone::FadeOut => ContextHint::new(path, "淡出角标 (Fade Out)")
+            .value(format!("{:.0} ms", clip.fade_out_ticks * ms_per_tick))
+            .modifiers("Drag Fade Curve · Shift Fine · Esc Cancel"),
+        SmartClipZone::LoopBrace => ContextHint::new(path, "循环标尺 (Loop Brace)")
+            .value(format!(
+                "{:.2} 小节 ({})",
+                clip.loop_bars,
+                if clip.loop_enabled { "开" } else { "关" }
+            ))
+            .modifiers("Drag Loop Length · Shift Fine · Esc Cancel"),
+        SmartClipZone::TimeSelect => ContextHint::new(path, "片段时间选区 (Time Select)")
+            .value(format!("{start_bar:.2}–{end_bar:.2} 小节"))
+            .modifiers("Drag Select Loop · Upper Half Move · DblClick Edit"),
+        SmartClipZone::Move => {
+            let kind = match clip.kind {
+                ClipKindVm::Audio => "Audio",
+                ClipKindVm::Midi => "MIDI",
+            };
+            ContextHint::new(tr_name, clip.title.clone())
+                        .value(format!("{kind} · {start_bar:.2} 小节 ({len_bars:.2} 小节)"))
+                        .modifiers("Drag Move · Alt+Drag Dup · Edge Trim · Corner Fade · Shift+Click Peek · DblClick Edit")
+        }
+    }
 }
 
 fn format_pan_label(pan: f32) -> String {
@@ -703,58 +764,8 @@ pub(crate) fn resolve_context_hint(
     // Smart Clip Zones
     for clip in &vm.clips {
         if id == arranger::ID_CLIP_BASE.child(clip.id) {
-            let tr_name = vm
-                .tracks
-                .iter()
-                .find(|t| t.id == clip.track_id)
-                .map_or("Track", |t| t.name.as_str());
-            let bar_ticks = vm.bar_ticks().max(1.0);
-            let start_bar = clip.start_tick / bar_ticks + 1.0;
-            let len_bars = clip.length_ticks / bar_ticks;
-            let end_bar = start_bar + len_bars;
-            let ms_per_tick = 60_000.0 / (vm.bpm.max(20.0) * PPQ);
             let zone = detect_hover_clip_zone(clip, clip_rect.unwrap_or(Rect::ZERO), pointer);
-            let path = format!("{tr_name} / {}", clip.title);
-            if vm.edit_tool == EditTool::Slice {
-                return Some(
-                    ContextHint::new(path, "切片分割 (Slice)")
-                        .value(format!("{start_bar:.2}–{end_bar:.2} 小节"))
-                        .modifiers("Click/Drag Split · Shift Unsnapped · Esc Cancel"),
-                );
-            }
-            return Some(match zone {
-                SmartClipZone::TrimLeft => ContextHint::new(path, "左边缘裁剪 (Trim Start)")
-                    .value(format!("起点 {start_bar:.2} · 长 {len_bars:.2} 小节"))
-                    .modifiers("Drag Trim · Shift Fine (No Snap) · Esc Cancel"),
-                SmartClipZone::TrimRight => ContextHint::new(path, "右边缘裁剪 (Trim End)")
-                    .value(format!("长度 {len_bars:.2} 小节"))
-                    .modifiers("Drag Trim · Shift Fine (No Snap) · Esc Cancel"),
-                SmartClipZone::FadeIn => ContextHint::new(path, "淡入角标 (Fade In)")
-                    .value(format!("{:.0} ms", clip.fade_in_ticks * ms_per_tick))
-                    .modifiers("Drag Fade Curve · Shift Fine · Esc Cancel"),
-                SmartClipZone::FadeOut => ContextHint::new(path, "淡出角标 (Fade Out)")
-                    .value(format!("{:.0} ms", clip.fade_out_ticks * ms_per_tick))
-                    .modifiers("Drag Fade Curve · Shift Fine · Esc Cancel"),
-                SmartClipZone::LoopBrace => ContextHint::new(path, "循环标尺 (Loop Brace)")
-                    .value(format!(
-                        "{:.2} 小节 ({})",
-                        clip.loop_bars,
-                        if clip.loop_enabled { "开" } else { "关" }
-                    ))
-                    .modifiers("Drag Loop Length · Shift Fine · Esc Cancel"),
-                SmartClipZone::TimeSelect => ContextHint::new(path, "片段时间选区 (Time Select)")
-                    .value(format!("{start_bar:.2}–{end_bar:.2} 小节"))
-                    .modifiers("Drag Select Loop · Upper Half Move · DblClick Edit"),
-                SmartClipZone::Move => {
-                    let kind = match clip.kind {
-                        ClipKindVm::Audio => "Audio",
-                        ClipKindVm::Midi => "MIDI",
-                    };
-                    ContextHint::new(tr_name, clip.title.clone())
-                        .value(format!("{kind} · {start_bar:.2} 小节 ({len_bars:.2} 小节)"))
-                        .modifiers("Drag Move · Alt+Drag Dup · Edge Trim · Corner Fade · Shift+Click Peek · DblClick Edit")
-                }
-            });
+            return Some(clip_hint(vm, clip, zone));
         }
     }
 
@@ -1694,6 +1705,50 @@ pub(crate) fn resolve_context_hint(
 }
 
 impl V2Workbench {
+    pub(crate) fn update_clip_feedback(
+        &mut self,
+        layout: Option<&mut arranger::ArrangerLayout>,
+    ) -> Option<CursorIcon> {
+        let previous = self.clip_hover.take();
+        let layout = layout?;
+        if let Some(super::ActiveDrag::Clip { cur_tick, .. }) = self.drag {
+            if let Some(session) = &self.clip_gesture {
+                let preview = session.preview(&self.vm, cur_tick)?;
+                layout.clip_preview = Some(preview);
+                return Some(if preview.slice.is_some() {
+                    CursorIcon::Crosshair
+                } else {
+                    preview.zone.cursor(true)
+                });
+            }
+        }
+        let id = self.input.hovered()?;
+        let pos = self.input.pointer?;
+        if !layout.timeline_rect.contains(pos) || self.input.cursor(&self.hits) != CursorIcon::Grab
+        {
+            return None;
+        }
+        let &(cid, cr) = layout
+            .clip_rects
+            .iter()
+            .find(|(cid, _)| id == arranger::ID_CLIP_BASE.child(*cid))?;
+        let clip = self.vm.clips.iter().find(|clip| clip.id == cid)?;
+        let zone = detect_hover_clip_zone(clip, cr, Some(pos));
+        if !self.drag_active {
+            self.clip_hover = Some((id, zone, self.vm.edit_tool));
+            if previous != self.clip_hover {
+                self.workspace.hover_hint = Some(clip_hint(&self.vm, clip, zone).format_display());
+            }
+        }
+        Some(
+            if matches!(self.vm.edit_tool, EditTool::Range | EditTool::Slice) {
+                CursorIcon::Crosshair
+            } else {
+                zone.cursor(false)
+            },
+        )
+    }
+
     pub(crate) fn handle_hover_enter(&mut self, id: WidgetId) {
         if !self.drag_active {
             self.workspace.hover_hint = self.hover_hint_for_widget(id);

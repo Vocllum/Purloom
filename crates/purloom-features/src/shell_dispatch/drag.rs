@@ -1,12 +1,10 @@
 //! Drag update/end handling and readout/snap/comp drag helpers for `V2Workbench`.
 
-use std::cell::RefCell;
-
 use purloom_gfx::{Point, Rect, SpringSpec};
 use purloom_ui_core::{rubber_band_clamp, WorkspaceMsg, PPQ};
 use purloom_widgets::{fader_norm_to_db, knob_drag_delta, scrub_delta};
 
-use crate::arranger::{hit_smart_clip_zone, ArrangerLayout, SmartClipZone};
+use crate::arranger::{hit_smart_clip_zone, ArrangerLayout, ClipDragPreview, SmartClipZone};
 use crate::comping::{self, CompLayout};
 use crate::device_dock::DockLayout;
 use crate::piano_roll::{self, PianoRollLayout};
@@ -20,8 +18,8 @@ use crate::snapshot::{
 use super::{audio_edge::AudioEdge, ActiveDrag, FINE_SLIDER_MUL, MIXER_FADER_CAP_H};
 
 #[derive(Clone, Copy, Debug)]
-struct ClipDragSession {
-    key: (u64, u64, u64, u64),
+pub(crate) struct ClipDragSession {
+    clip_id: u64,
     zone: SmartClipZone,
     audio_edge: Option<AudioEdge>,
     is_slice: bool,
@@ -44,18 +42,28 @@ struct ClipDragSession {
     cur_sel_hi: f64,
 }
 
-thread_local! {
-    static CLIP_DRAG_SESSION: RefCell<Option<ClipDragSession>> = const { RefCell::new(None) };
-}
-
-fn clip_drag_key(clip_id: u64, press_pos: Option<Point>, start_tick: f64) -> (u64, u64, u64, u64) {
-    let p = press_pos.unwrap_or(Point::new(0.0, 0.0));
-    (
-        clip_id,
-        u64::from(p.x.to_bits()),
-        u64::from(p.y.to_bits()),
-        start_tick.to_bits(),
-    )
+impl ClipDragSession {
+    pub(super) fn preview(&self, vm: &StudioViewModel, current: f64) -> Option<ClipDragPreview> {
+        let clip = vm.clips.iter().find(|clip| clip.id == self.clip_id)?;
+        let trim = self.audio_edge.map(|e| e.tick());
+        let guides = match self.zone {
+            SmartClipZone::Move if !self.is_slice => {
+                [Some(current), Some(current + self.orig_length_ticks)]
+            }
+            SmartClipZone::TrimLeft => [Some(trim.unwrap_or(clip.start_tick)), None],
+            SmartClipZone::TrimRight => [
+                Some(trim.unwrap_or(clip.start_tick + clip.length_ticks)),
+                None,
+            ],
+            _ => [None, None],
+        };
+        Some(ClipDragPreview {
+            clip_id: self.clip_id,
+            zone: self.zone,
+            guides,
+            slice: self.is_slice.then_some(self.cur_slice_tick),
+        })
+    }
 }
 
 fn snap_arranger_tick(
@@ -100,7 +108,6 @@ fn init_clip_drag_session(
     clip_rect: Rect,
     px_per_tick: Option<f64>,
 ) -> ClipDragSession {
-    let key = clip_drag_key(clip_id, press_pos, start_tick);
     let clip_opt = vm.clips.iter().find(|c| c.id == clip_id);
     let orig_len = clip_opt.map_or(vm.bar_ticks(), |c| c.length_ticks);
     let orig_fi = clip_opt.map_or(0.0, |c| c.fade_in_ticks);
@@ -153,8 +160,8 @@ fn init_clip_drag_session(
         _ => 0.0,
     };
 
-    let session = ClipDragSession {
-        key,
+    ClipDragSession {
+        clip_id,
         zone,
         audio_edge: clip_opt.and_then(|c| AudioEdge::new(c, zone)),
         is_slice,
@@ -178,9 +185,7 @@ fn init_clip_drag_session(
         cur_slice_tick: press_tick,
         cur_sel_lo: press_tick,
         cur_sel_hi: press_tick,
-    };
-    CLIP_DRAG_SESSION.with(|slot| *slot.borrow_mut() = Some(session));
-    session
+    }
 }
 
 fn emit_clip_zone_action(
@@ -594,12 +599,11 @@ impl V2Workbench {
         else {
             return;
         };
-        let key = clip_drag_key(clip_id, self.last_press_pos, start_tick);
-        if let Some(edge) = CLIP_DRAG_SESSION.with(|slot| {
-            slot.borrow()
-                .filter(|s| s.key == key)
-                .and_then(|s| s.audio_edge)
-        }) {
+        if let Some(edge) = self
+            .clip_gesture
+            .filter(|s| s.clip_id == clip_id)
+            .and_then(|s| s.audio_edge)
+        {
             edge.paint(layout, overlay, color);
             return;
         }
@@ -653,7 +657,7 @@ impl V2Workbench {
         }
     }
 
-    pub(super) fn emit_drag_phase(&self, phase: ControlPhase, actions: &mut Vec<V2Action>) {
+    pub(super) fn emit_drag_phase(&mut self, phase: ControlPhase, actions: &mut Vec<V2Action>) {
         match &self.drag {
             Some(ActiveDrag::Bpm { cur_bpm, .. }) => actions.push(V2Action::SetBpm {
                 bpm: *cur_bpm,
@@ -670,32 +674,18 @@ impl V2Workbench {
                 clip_rect,
                 ..
             }) => {
-                let key = clip_drag_key(*clip_id, self.last_press_pos, *start_tick);
-                let session = if phase == ControlPhase::Begin {
-                    init_clip_drag_session(
-                        &self.vm,
-                        *clip_id,
-                        self.last_press_pos,
-                        *start_tick,
-                        *duplicate,
-                        *clip_rect,
-                        None,
-                    )
-                } else {
-                    CLIP_DRAG_SESSION
-                        .with(|slot| slot.borrow().filter(|s| s.key == key))
-                        .unwrap_or_else(|| {
-                            init_clip_drag_session(
-                                &self.vm,
-                                *clip_id,
-                                self.last_press_pos,
-                                *start_tick,
-                                *duplicate,
-                                *clip_rect,
-                                None,
-                            )
-                        })
-                };
+                let session = init_clip_drag_session(
+                    &self.vm,
+                    *clip_id,
+                    self.last_press_pos,
+                    *start_tick,
+                    *duplicate,
+                    *clip_rect,
+                    None,
+                );
+                if phase == ControlPhase::Begin {
+                    self.clip_gesture = Some(session);
+                }
                 if !session.is_slice && !duplicate && !session.group_move {
                     emit_clip_zone_action(&self.vm, *clip_id, session.zone, phase, actions);
                 }
@@ -909,24 +899,10 @@ impl V2Workbench {
         let Some(drag) = drag else {
             return;
         };
-        let clip_session = if let ActiveDrag::Clip {
-            clip_id,
-            start_tick,
-            ..
-        } = &drag
-        {
-            let key = clip_drag_key(*clip_id, self.last_press_pos, *start_tick);
-            CLIP_DRAG_SESSION.with(|slot| {
-                let mut borrow = slot.borrow_mut();
-                if borrow.is_some_and(|s| s.key == key) {
-                    borrow.take()
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
+        let clip_session = self
+            .clip_gesture
+            .take()
+            .filter(|s| matches!(&drag,ActiveDrag::Clip{clip_id,..} if *clip_id==s.clip_id));
         if canceled {
             self.frame_drag_ghost = None;
             if let Some(s) = clip_session {
@@ -1261,9 +1237,9 @@ impl V2Workbench {
             }) => {
                 if let Some(al) = arr_l {
                     let ppt = al.viewport.px_per_tick.max(1e-6);
-                    let key = clip_drag_key(clip_id, self.last_press_pos, start_tick);
-                    let mut session = CLIP_DRAG_SESSION
-                        .with(|slot| slot.borrow().filter(|s| s.key == key))
+                    let mut session = self
+                        .clip_gesture
+                        .filter(|s| s.clip_id == clip_id)
                         .unwrap_or_else(|| {
                             init_clip_drag_session(
                                 &self.vm,
@@ -1594,7 +1570,7 @@ impl V2Workbench {
                             }
                         }
                     }
-                    CLIP_DRAG_SESSION.with(|slot| *slot.borrow_mut() = Some(session));
+                    self.clip_gesture = Some(session);
                 }
             }
             Some(ActiveDrag::RangeSelect {

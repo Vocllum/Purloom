@@ -9,7 +9,7 @@ mod overview;
 #[path = "arranger_time.rs"]
 pub(crate) mod time;
 
-pub(crate) use lanes::{hit_smart_clip_zone, SmartClipZone};
+pub(crate) use lanes::{hit_smart_clip_zone, ClipDragPreview, SmartClipZone};
 
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
@@ -108,6 +108,7 @@ pub struct ArrangerLayout {
     pub viewport: CanvasViewport,
     pub rows: Vec<ArrangerRowLayout>,
     pub clip_rects: Vec<(u64, Rect)>,
+    pub(crate) clip_preview: Option<ClipDragPreview>,
 }
 
 /// Monotonic non-decreasing selection-bar width budget derived from the arranger toolbar width.
@@ -395,6 +396,7 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         viewport,
         rows,
         clip_rects,
+        clip_preview: None,
     }
 }
 

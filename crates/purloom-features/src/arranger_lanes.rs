@@ -5,7 +5,7 @@ use std::sync::Arc;
 use purloom_gfx::{
     Color, Command, LineCapStyle, LineJoinStyle, PathData, Point, Rect, StrokeStyle,
 };
-use purloom_ui_core::{radius, type_scale, Elevation, InputState, TextAlign, PPQ};
+use purloom_ui_core::{radius, type_scale, CursorIcon, Elevation, InputState, TextAlign, PPQ};
 use purloom_widgets::{
     clip_header_height, db_to_fader_norm, draw_clip_in_view, draw_icon, draw_well_crafted,
     ClipContent, ClipSpec, Icon, PaintCtx, WidgetState,
@@ -29,6 +29,27 @@ pub(crate) enum SmartClipZone {
     LoopBrace,
     Move,
     TimeSelect,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClipDragPreview {
+    pub clip_id: u64,
+    pub zone: SmartClipZone,
+    pub guides: [Option<f64>; 2],
+    pub slice: Option<f64>,
+}
+
+impl SmartClipZone {
+    pub(crate) fn cursor(self, dragging: bool) -> CursorIcon {
+        match self {
+            Self::Move if dragging => CursorIcon::Grabbing,
+            Self::Move => CursorIcon::Grab,
+            Self::TimeSelect => CursorIcon::Crosshair,
+            Self::TrimLeft | Self::TrimRight | Self::FadeIn | Self::FadeOut | Self::LoopBrace => {
+                CursorIcon::ResizeEw
+            }
+        }
+    }
 }
 
 /// Computes `(title_rect, count_badge_rect)` for a Group track header so the right-aligned
@@ -577,11 +598,14 @@ pub(super) fn paint_rows_and_clips(
             }
 
             let is_dragging = input.is_dragging(wid);
-            if (spec.hovered || is_dragging) && cr.width > 16.0 {
+            if (spec.hovered || is_dragging) && cr.width > 16.0 && vm.edit_tool != EditTool::Range {
                 if let Some(pos) = input.pointer {
-                    if vm.edit_tool == EditTool::Slice && cr.contains(pos) {
+                    let captured = layout.clip_preview.filter(|p| p.clip_id == clip.id);
+                    if vm.edit_tool == EditTool::Slice && (cr.contains(pos) || captured.is_some()) {
                         let raw_t = layout.viewport.x_to_tick(pos.x).max(0.0);
-                        let cut_t = if vm.arr_snap_enabled && !input.mods.shift {
+                        let cut_t = if let Some(cut) = captured.and_then(|p| p.slice) {
+                            cut
+                        } else if vm.arr_snap_enabled && !input.mods.shift {
                             layout.viewport.snap_tick(raw_t, snap_grid, None)
                         } else {
                             raw_t
@@ -603,7 +627,15 @@ pub(super) fn paint_rows_and_clips(
                             color: pal.record.with_alpha(0.88),
                         });
                     } else if cr.contains(pos) || is_dragging {
-                        let zone = hit_smart_clip_zone(cr, pos, spec.fade_in_px, spec.fade_out_px);
+                        let zone = captured.map_or_else(
+                            || hit_smart_clip_zone(cr, pos, spec.fade_in_px, spec.fade_out_px),
+                            |p| p.zone,
+                        );
+                        if is_dragging
+                            && matches!(zone, SmartClipZone::TrimLeft | SmartClipZone::TrimRight)
+                        {
+                            continue;
+                        }
                         paint_smart_clip_zone_affordance(
                             ctx,
                             cr,
@@ -618,14 +650,8 @@ pub(super) fn paint_rows_and_clips(
         }
     }
 
-    if vm.edit_tool != EditTool::Slice {
-        if let Some(drag_clip) = vm
-            .clips
-            .iter()
-            .find(|c| input.is_dragging(ID_CLIP_BASE.child(c.id)))
-        {
-            paint_snap_alignment_guides(ctx, layout, vm, drag_clip, snap_grid, input.mods.shift);
-        }
+    if let Some(preview) = layout.clip_preview {
+        paint_snap_alignment_guides(ctx, layout, vm, preview, snap_grid, input.mods.shift);
     }
     ctx.cmds.push(Command::PopClip);
     ctx.cmds.push(Command::PopClip);
@@ -723,17 +749,15 @@ fn paint_snap_alignment_guides(
     ctx: &mut PaintCtx<'_>,
     layout: &ArrangerLayout,
     vm: &StudioViewModel,
-    drag_clip: &ClipVm,
+    preview: ClipDragPreview,
     snap_grid: f64,
     fine_shift: bool,
 ) {
     let pal = ctx.palette;
-    let start_t = drag_clip.start_tick;
-    let end_t = drag_clip.start_tick + drag_clip.length_ticks;
-    for edge_t in [start_t, end_t] {
+    for edge_t in preview.guides.into_iter().flatten() {
         let mut aligned_peer = false;
         for other in &vm.clips {
-            if other.id == drag_clip.id {
+            if other.id == preview.clip_id {
                 continue;
             }
             if (other.start_tick - edge_t).abs() < 1.0

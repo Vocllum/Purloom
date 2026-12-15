@@ -352,6 +352,8 @@ pub struct V2Workbench {
     pub(crate) next_peek_id: u64,
     pub(crate) known_peeks: Vec<u64>,
     pub(crate) drag: Option<ActiveDrag>,
+    clip_gesture: Option<dispatch::ClipDragSession>,
+    clip_hover: Option<(WidgetId, arranger::SmartClipZone, crate::snapshot::EditTool)>,
     pub(crate) dock_drag: Option<DockInteractiveDrag>,
     pub(crate) drag_active: bool,
     pub(crate) last_press_pos: Option<Point>,
@@ -421,6 +423,8 @@ impl V2Workbench {
             next_peek_id: 1,
             known_peeks: Vec::new(),
             drag: None,
+            clip_gesture: None,
+            clip_hover: None,
             dock_drag: None,
             drag_active: false,
             last_press_pos: None,
@@ -486,6 +490,8 @@ impl V2Workbench {
         self.input = InputState::new();
         self.hits = HitStack::new();
         self.drag = None;
+        self.clip_gesture = None;
+        self.clip_hover = None;
         self.dock_drag = None;
         self.drag_active = false;
         self.last_press_pos = None;
@@ -604,6 +610,8 @@ impl V2Workbench {
         self.popover = ActivePopover::None;
         self.input = InputState::new();
         self.drag = None;
+        self.clip_gesture = None;
+        self.clip_hover = None;
         self.dock_drag = None;
         self.dock_pan = None;
         self.drag_active = false;
@@ -1802,6 +1810,7 @@ impl V2Workbench {
         let toast_opaque_over_glass = self.overlays.has_glass_below(ZLayer::Toast);
         let track_color = self.vm.track_color(self.vm.selected_track_id, theme);
         let draw_preview = self.active_note_draw_preview();
+        let clip_cursor = self.update_clip_feedback(arr_l.as_mut());
 
         {
             let mut ctx =
@@ -2105,7 +2114,7 @@ impl V2Workbench {
         let toast_active = self.toast.is_some();
 
         let cursor = {
-            let hit_cursor = self.input.cursor(&self.hits);
+            let hit_cursor = clip_cursor.unwrap_or_else(|| self.input.cursor(&self.hits));
             if self.mod_dock.mapping_slot.is_some()
                 && matches!(hit_cursor, CursorIcon::Default | CursorIcon::Pointer)
             {

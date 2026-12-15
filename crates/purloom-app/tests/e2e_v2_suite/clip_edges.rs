@@ -318,3 +318,166 @@ fn an_outward_pull_at_a_non_grid_asset_boundary_never_trims_inward() {
     assert_eq!(app.studio().project().clips()[&id], original);
     assert_eq!(app.studio().edits(), before);
 }
+
+#[test]
+fn simultaneous_clip_gestures_are_private_to_their_workbenches() {
+    let dir_a = TempDir::new("trim_window_a");
+    let dir_b = TempDir::new("trim_window_b");
+    let (mut a, first) = tone_editor(&dir_a, 443.);
+    let (mut b, second) = tone_editor(&dir_b, 557.);
+    let (a_from, a_to) = edge(&mut a, first, true, 0.25);
+    let (b_from, b_to) = edge(&mut b, second, true, 0.5);
+    assert_eq!(first, second);
+    assert_eq!(a_from, b_from);
+    a.drag_hold_from_to(a_from, a_to, Modifiers::default());
+    b.drag_hold_from_to(b_from, b_to, Modifiers::default());
+    a.tick();
+    b.tick();
+    a.pointer_up(a_to);
+    b.pointer_up(b_to);
+    a.tick();
+    b.tick();
+    assert_eq!(a.studio().project().clips()[&first].source_offset, 24000);
+    assert_eq!(b.studio().project().clips()[&second].source_offset, 48000);
+}
+
+#[test]
+fn moving_within_one_clip_switches_the_hover_readout_between_its_actual_zones() {
+    let dir = TempDir::new("trim_hover");
+    let (mut app, id) = tone_editor(&dir, 443.);
+    let (from, _) = edge(&mut app, id, true, 0.25);
+    let r = app.require_hit(arranger::ID_CLIP_BASE.child(id.0));
+    app.hover_point(r.center());
+    for (p, label) in [
+        (from, "左边缘"),
+        (Point::new(r.right() - 2., r.center().y), "右边缘"),
+        (Point::new(r.center().x, r.bottom() - 3.), "时间选区"),
+        (Point::new(r.center().x, r.y + 2.), "循环"),
+    ] {
+        app.hover_point(p);
+        let hint = app
+            .workbench()
+            .workspace
+            .hover_hint
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            hint.contains(label),
+            "{p:?}: expected {label}, got {hint:?}"
+        );
+    }
+}
+
+#[test]
+fn trim_cursor_and_snapped_guide_follow_the_captured_edge_across_the_body() {
+    use purloom_gfx::Command;
+    use purloom_ui_core::CursorIcon;
+    let dir = TempDir::new("trim_guide");
+    let (mut app, id) = tone_editor(&dir, 443.);
+    let (from, to) = edge(&mut app, id, true, 0.25);
+    let layout = arranger::layout_arranger(app.shell_regions().center, app.vm());
+    let target = layout.viewport.tick_to_x(960.);
+    let before = app.hover_point(from);
+    let drag = app.drag_hold_from_to(from, to, Modifiers::default());
+    let scene = &drag.frame.frame.base;
+    let guide = scene
+        .commands()
+        .iter()
+        .filter_map(|cmd| match cmd {
+            Command::Line {
+                from, to, color, ..
+            } if from.x == to.x
+                && from.y == layout.timeline_rect.y
+                && to.y == layout.timeline_rect.bottom()
+                && (color.a - 0.32).abs() < 0.01 =>
+            {
+                Some(from.x)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        guide.iter().any(|x| (*x - target).abs() < 0.01),
+        "{guide:?}, expected {target}"
+    );
+    assert!(
+        !guide
+            .iter()
+            .any(|x| (*x - layout.viewport.tick_to_x(3840.)).abs() < 0.01),
+        "{guide:?}"
+    );
+    assert_eq!(before.frame.cursor, CursorIcon::ResizeEw);
+    assert_eq!(drag.frame.cursor, CursorIcon::ResizeEw);
+    app.pointer_up(to);
+    app.tick();
+    let body = app.require_hit(arranger::ID_CLIP_BASE.child(id.0)).center();
+    assert_eq!(app.hover_point(body).frame.cursor, CursorIcon::Grab);
+    let selection = Point::new(body.x, body.y + 12.);
+    assert_eq!(
+        app.hover_point(selection).frame.cursor,
+        CursorIcon::Crosshair
+    );
+}
+
+#[test]
+fn a_panned_viewport_border_is_not_the_clips_hidden_trim_handle() {
+    use purloom_ui_core::CursorIcon;
+    let dir = TempDir::new("trim_pan");
+    let (mut app, id) = tone_editor(&dir, 443.);
+    app.set_viewport(1920, 1080, 1.);
+    let vm = &mut app.workbench_mut().vm;
+    vm.visible_bars = 4;
+    vm.arranger_origin_tick = 960.;
+    app.tick();
+    let r = app.require_hit(arranger::ID_CLIP_BASE.child(id.0));
+    let layout = arranger::layout_arranger(app.shell_regions().center, app.vm());
+    let original = layout
+        .clip_rects
+        .iter()
+        .find(|(cid, _)| *cid == id.0)
+        .unwrap()
+        .1;
+    assert!(original.x + 10. < r.x, "{original:?} {r:?}");
+    let p = Point::new(r.x + 2., r.center().y);
+    let step = app.hover_point(p);
+    let hint = app
+        .workbench()
+        .workspace
+        .hover_hint
+        .as_deref()
+        .unwrap_or_default();
+    assert!(!hint.is_empty() && !hint.contains("边缘"), "{hint:?}");
+    assert_eq!(step.frame.cursor, CursorIcon::Grab);
+    let to = Point::new(p.x + 16., p.y);
+    app.drag_from_to(p, to, Modifiers::default());
+    app.tick();
+    let clip = app.studio().project().clips()[&id];
+    assert!(clip.start > Tick::ZERO, "{clip:?}");
+    assert_eq!((clip.source_offset, clip.source_frames), (0, 96000));
+}
+
+#[test]
+fn range_and_slice_tools_never_advertise_an_edge_trim() {
+    use purloom_ui_core::CursorIcon;
+    let dir = TempDir::new("trim_range");
+    let (mut app, id) = tone_editor(&dir, 443.);
+    let (from, _) = edge(&mut app, id, true, 0.25);
+    for (tool, label) in [
+        (arranger::ID_TOOL_RANGE, "时间选区"),
+        (arranger::ID_TOOL_SLICE, "切片"),
+    ] {
+        app.click_widget(tool);
+        let cursor = app.hover_point(from).frame.cursor;
+        let hint = app
+            .workbench()
+            .workspace
+            .hover_hint
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            hint.contains(label) && !hint.contains("裁剪"),
+            "{label} {hint:?}"
+        );
+        assert_eq!(cursor, CursorIcon::Crosshair);
+    }
+}
