@@ -859,7 +859,7 @@ fn paint_auto_lane(
         for (i, ap) in tr.auto_points.iter().enumerate() {
             let pt = Point::new(
                 vp.tick_to_x(ap.tick),
-                row.lane.bottom() - pad - ap.value.clamp(0.0, 1.0) * usable,
+                row.lane.bottom() - pad - tr.auto_scale().norm(ap.value) * usable,
             );
             pts.push(pt);
             if i == 0 {

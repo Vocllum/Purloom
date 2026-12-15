@@ -794,19 +794,10 @@ impl V2Controller {
                 value,
                 phase,
             } => {
-                let tid = self
-                    .studio
-                    .project()
-                    .note_clip(ClipId(*clip_id))
-                    .map(|nc| nc.track)
-                    .or_else(|| {
-                        self.studio
-                            .project()
-                            .clips()
-                            .get(&ClipId(*clip_id))
-                            .map(|c| c.track)
-                    })
-                    .unwrap_or(TrackId(self.workbench.vm.selected_track_id));
+                let Some(clip) = self.studio.project().note_clip(ClipId(*clip_id)) else {
+                    return;
+                };
+                let tid = clip.track;
                 self.apply_track_auto_point(
                     tid,
                     ActiveGesture::PianoRollAuto { clip_id: *clip_id },
@@ -1903,8 +1894,8 @@ impl V2Controller {
                     .vm
                     .tracks
                     .iter()
-                    .find(|t| t.id == track_id.0 && !t.auto_label.is_empty())
-                    .and_then(|t| resolve_track_auto_target(&self.studio, track_id, &t.auto_label))
+                    .find(|t| t.id == track_id.0)
+                    .and_then(|t| t.auto_target.clone())
             })
             .unwrap_or(Target::Gain(track_id))
     }

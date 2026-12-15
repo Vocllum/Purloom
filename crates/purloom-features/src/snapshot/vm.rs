@@ -282,33 +282,42 @@ impl StudioViewModel {
             let fx_send = tr.sends.first().map_or(0.0, |s| s.gain.clamp(0.0, 1.0));
             let room_send = tr.sends.get(1).map_or(0.0, |s| s.gain.clamp(0.0, 1.0));
             let active_target = ui_meta.and_then(|m| m.active_automation_target.as_ref());
-            let track_lane = active_target
-                .and_then(|t| project.lanes().values().find(|l| &l.target == t))
-                .or_else(|| {
-                    project.lanes().values().find(|lane| match &lane.target {
-                        Target::Gain(tid) | Target::Pan(tid) => *tid == tr.id,
-                        Target::Param(addr) => tr.devices.iter().any(|d| d.id == addr.device),
-                    })
-                });
-            let (auto_label, auto_source, auto_points) = match track_lane {
-                Some(lane) => {
-                    let label = match &lane.target {
-                        Target::Gain(_) => "Volume".to_owned(),
-                        Target::Pan(_) => "Pan".to_owned(),
-                        Target::Param(addr) => addr.key.as_str().to_owned(),
-                    };
-                    let pts: Vec<AutoPointVm> = lane
-                        .points()
-                        .iter()
-                        .map(|pt| AutoPointVm {
-                            tick: pt.tick.0 as f64,
-                            value: pt.value as f32,
-                        })
-                        .collect();
-                    (label, "Automation".to_owned(), pts)
-                }
-                None => (String::new(), String::new(), Vec::new()),
+            let track_lane = match active_target {
+                Some(Target::Param(addr)) => project.resolve(addr).and_then(|leaf| {
+                    let target = Target::Param(leaf);
+                    project
+                        .lanes()
+                        .values()
+                        .find(|lane| project.lane_leaf(lane.id).as_ref() == Some(&target))
+                }),
+                Some(target) => project.lanes().values().find(|l| &l.target == target),
+                None => project.lanes().values().find(|lane| match &lane.target {
+                    Target::Gain(tid) | Target::Pan(tid) => *tid == tr.id,
+                    Target::Param(addr) => tr.devices.iter().any(|d| d.id == addr.device),
+                }),
             };
+            let auto_target = active_target
+                .or_else(|| track_lane.map(|lane| &lane.target))
+                .cloned();
+            let auto_label = match auto_target.as_ref() {
+                Some(Target::Gain(_)) => "Volume".to_owned(),
+                Some(Target::Pan(_)) => "Pan".to_owned(),
+                Some(Target::Param(addr)) => addr.key.as_str().to_owned(),
+                None => String::new(),
+            };
+            let auto_source = if track_lane.is_some() {
+                "Automation".to_owned()
+            } else {
+                String::new()
+            };
+            let auto_points: Vec<AutoPointVm> = track_lane
+                .into_iter()
+                .flat_map(|lane| lane.points())
+                .map(|pt| AutoPointVm {
+                    tick: pt.tick.0 as f64,
+                    value: pt.value as f32,
+                })
+                .collect();
             let mut auto_targets = vec!["Volume".to_owned(), "Pan".to_owned()];
             for dev in &tr.devices {
                 if let Some(suite) = dev.inner.as_deref() {
@@ -358,6 +367,7 @@ impl StudioViewModel {
                 folded: ui_meta.is_some_and(|m| m.folded),
                 auto_open: ui_meta.is_some_and(|m| m.automation_open) || !auto_points.is_empty(),
                 auto_label,
+                auto_target,
                 auto_source,
                 auto_readout: String::new(),
                 auto_targets,
@@ -496,6 +506,11 @@ impl StudioViewModel {
 
     pub fn selected_track(&self) -> Option<&TrackVm> {
         self.tracks.iter().find(|t| t.id == self.selected_track_id)
+    }
+
+    pub fn piano_roll_track(&self) -> Option<&TrackVm> {
+        let clip = self.selected_clip()?;
+        self.tracks.iter().find(|t| t.id == clip.track_id)
     }
 
     pub fn selected_clip(&self) -> Option<&ClipVm> {

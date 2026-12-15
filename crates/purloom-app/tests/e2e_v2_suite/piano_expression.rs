@@ -1,6 +1,8 @@
 use crate::harness::{SilentE2eApp, TempDir};
-use purloom_core::{ExprBreakpoint, NoteExpression, NoteId, SegmentCurve, Tick};
-use purloom_features::{footer, piano_roll, ExprLaneKind, MidiNoteVm, V2Action};
+use purloom_core::{
+    ExprBreakpoint, LanePoint, NoteExpression, NoteId, SegmentCurve, Shape, Target, Tick, TrackId,
+};
+use purloom_features::{footer, piano_roll, ControlPhase, ExprLaneKind, MidiNoteVm, V2Action};
 use purloom_gfx::Point;
 use purloom_ui_core::{Key, Modifiers, Sense};
 
@@ -336,4 +338,153 @@ fn short_note_at_clip_edge_keeps_a_flat_envelope_on_vertical_stem_drag() {
             .all(|pt| (pt.value - after.pressure).abs() < 1e-5),
         "{after:?}"
     );
+}
+
+fn auto_target(app: &mut SilentE2eApp, param: &str) -> TrackId {
+    let track_id = app.vm().selected_track_id;
+    app.dispatch(&[V2Action::SelectTrackAutomationTarget {
+        track_id,
+        param: param.into(),
+    }]);
+    app.tick();
+    TrackId(track_id)
+}
+
+fn lane_points(app: &SilentE2eApp, target: Target) -> &[LanePoint] {
+    app.studio()
+        .project()
+        .lanes()
+        .values()
+        .find(|l| l.target == target)
+        .map_or(&[], |l| l.points())
+}
+
+fn cancel_drag(app: &mut SilentE2eApp, start: Point, end: Point) {
+    app.drag_hold_from_to(start, end, Modifiers::default());
+    app.tick();
+    app.press_key(Key::Escape, Modifiers::default());
+    app.pointer_up(end);
+    app.tick();
+}
+
+#[test]
+fn cancelling_a_first_pressure_stroke_leaves_no_curve_or_history_entry() {
+    let (mut app, id) = editor();
+    tab(&mut app, ExprLaneKind::Pressure);
+    let stem = app.require_hit(piano_roll::ID_PR_EXPR_STEM_BASE.child(id.0));
+    let before = app.studio().history().undo_len();
+    cancel_drag(
+        &mut app,
+        stem.center(),
+        Point::new(stem.center().x, stem.y + 10.),
+    );
+    assert_eq!(app.studio().note_expression(id), NoteExpression::default());
+    assert!(note(&app, id).mpe_curve.is_empty());
+    assert_eq!(app.studio().history().undo_len(), before);
+}
+
+#[test]
+fn cancelling_drawn_automation_leaves_no_new_lane_and_preserves_redo() {
+    let (mut app, _) = editor();
+    let tid = auto_target(&mut app, "Pan");
+    assert!(lane_points(&app, Target::Pan(tid)).is_empty());
+    let original = app.studio().project().lanes().clone();
+    let dirty = app.studio().is_dirty();
+    let before = app.studio().history().undo_len();
+    let plot = app.require_hit(piano_roll::ID_PR_AUTO_PLOT);
+    let p = Point::new(plot.x + 20., plot.y + 8.);
+    let q = Point::new(plot.x + 116., plot.bottom() - 10.);
+    cancel_drag(&mut app, p, q);
+    assert_eq!(app.studio().project().lanes(), &original);
+    assert_eq!(app.studio().history().undo_len(), before);
+    assert_eq!(app.studio().is_dirty(), dirty);
+    app.drag_from_to(p, q, Modifiers::default());
+    assert_eq!(app.studio().history().undo_len(), before + 1);
+    assert!(app.studio_mut().undo().changed);
+    app.tick();
+    assert_eq!(app.studio().project().lanes(), &original);
+    assert!(app.studio().can_redo());
+    cancel_drag(&mut app, p, q);
+    assert!(app.studio().can_redo());
+    assert!(app.studio_mut().redo().changed);
+    assert!(!lane_points(&app, Target::Pan(tid)).is_empty());
+}
+
+#[test]
+fn empty_pan_does_not_display_or_overwrite_an_existing_gain_lane() {
+    let (mut app, _) = editor();
+    let tid = auto_target(&mut app, "Volume");
+    assert!(
+        app.studio_mut()
+            .set_automation_point(
+                Target::Gain(tid),
+                LanePoint {
+                    tick: Tick(120),
+                    value: 1.25,
+                    shape: Shape::Hold
+                }
+            )
+            .changed
+    );
+    app.tick();
+    let gain = lane_points(&app, Target::Gain(tid)).to_vec();
+    assert!(!app.vm().piano_roll_auto.is_empty());
+    auto_target(&mut app, "Pan");
+    let tr = app.vm().selected_track().unwrap();
+    assert_eq!(tr.auto_label, "Pan");
+    assert!(tr.auto_points.is_empty() && app.vm().piano_roll_auto.is_empty());
+    let plot = app.require_hit(piano_roll::ID_PR_AUTO_PLOT);
+    app.click_point(plot.center());
+    app.tick();
+    assert_eq!(lane_points(&app, Target::Gain(tid)), gain);
+    let pan = lane_points(&app, Target::Pan(tid));
+    assert_eq!(pan.len(), 1);
+    assert!(pan[0].value.abs() < 0.01, "{pan:?}");
+}
+
+#[test]
+fn left_and_right_pan_are_both_reachable_from_the_automation_plot() {
+    let (mut app, _) = editor();
+    let tid = auto_target(&mut app, "Pan");
+    let plot = app.require_hit(piano_roll::ID_PR_AUTO_PLOT);
+    for p in [
+        Point::new(plot.x + 20., plot.bottom() - 3.),
+        plot.center(),
+        Point::new(plot.right() - 20., plot.y + 3.),
+    ] {
+        app.click_point(p);
+    }
+    let pan = lane_points(&app, Target::Pan(tid));
+    assert_eq!(pan.len(), 3);
+    assert!(
+        pan[0].value < -0.99 && pan[1].value.abs() < 0.01 && pan[2].value > 0.99,
+        "{pan:?}"
+    );
+}
+
+#[test]
+fn gain_lane_has_a_unity_midpoint_and_can_draw_above_it() {
+    let (mut app, _) = editor();
+    let tid = auto_target(&mut app, "Volume");
+    let plot = app.require_hit(piano_roll::ID_PR_AUTO_PLOT);
+    app.click_point(plot.center());
+    app.click_point(Point::new(plot.right() - 20., plot.y + 3.));
+    let gain = lane_points(&app, Target::Gain(tid));
+    assert!(
+        gain.iter().any(|p| (p.value - 1.).abs() < 0.01) && gain.iter().any(|p| p.value > 1.),
+        "{gain:?}"
+    );
+}
+
+#[test]
+fn invalid_clip_never_writes_to_an_unrelated_selected_track() {
+    let (mut app, _) = editor();
+    let before = app.studio().project().lanes().clone();
+    app.dispatch(&[V2Action::SetPianoRollAutoPoint {
+        clip_id: u64::MAX,
+        tick: 42.,
+        value: 0.72,
+        phase: ControlPhase::End,
+    }]);
+    assert_eq!(app.studio().project().lanes(), &before);
 }

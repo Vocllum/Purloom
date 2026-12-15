@@ -834,6 +834,7 @@ fn make_track(
         folded: false,
         auto_open: false,
         auto_label: "Volume".into(),
+        auto_target: None,
         auto_source: "Mixer · Read".into(),
         auto_readout: format!("{gain_db:.1} dB"),
         auto_targets: vec!["Volume".into(), "Pan".into(), "Filter Cutoff".into()],

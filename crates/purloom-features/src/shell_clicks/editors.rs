@@ -194,6 +194,10 @@ impl V2Workbench {
                 let ap = pl.auto_plot;
                 let (tick, val) =
                     piano_roll::auto_point_at(ap, pl.clip_start_beat, pl.clip_beats, pos);
+                let Some(track) = self.vm.piano_roll_track() else {
+                    return true;
+                };
+                let val = track.auto_scale().value(val);
                 self.upsert_piano_roll_auto_point(tick, val);
                 actions.push(V2Action::SetPianoRollAutoPoint {
                     clip_id: cid,

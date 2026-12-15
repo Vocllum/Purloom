@@ -17,7 +17,9 @@ use super::{
     pitch_label, push_line, push_rect, push_rrect, PianoRollLayout, ID_PR_AUTO_PLOT,
     ID_PR_EXPR_BASE, ID_PR_EXPR_PLOT, ID_PR_EXPR_POINT_BASE, ID_PR_EXPR_STEM_BASE,
 };
-use crate::snapshot::{AutoPointVm, ExprLaneKind, MidiNoteVm, StudioViewModel};
+use crate::snapshot::{
+    automation_label, AutoPointVm, AutoScale, ExprLaneKind, MidiNoteVm, StudioViewModel,
+};
 
 /// Canonical tab order for the 7 Piano Roll expression lanes (matches `ID_PR_EXPR_BASE.child(0..7)`).
 pub const EXPR_LANES: [ExprLaneKind; 7] = [
@@ -1156,69 +1158,63 @@ fn paint_automation_section(
         push_line(ctx.cmds, lo.x, hdr_y, lo.right(), hdr_y, 1.0, pal.line);
     }
     ctx.text.draw_label(
-        "自动化",
-        &type_scale::LABEL_12,
-        Rect::new(lo.x + 10.0, hdr_y + 2.0, 100.0, 18.0),
+        "轨道自动化",
+        &type_scale::SMALL_10_5,
+        Rect::new(lo.x + 10.0, hdr_y + 2.0, 66.0, 18.0),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
     );
 
-    let tr = vm.selected_track();
-    let auto_pts: &[AutoPointVm] = if !vm.piano_roll_auto.is_empty() {
-        &vm.piano_roll_auto
-    } else {
+    let tr = vm.piano_roll_track();
+    let scale = tr.map_or(AutoScale::Gain, |t| t.auto_scale());
+    let auto_pts: &[AutoPointVm] = if vm.piano_roll_auto.is_empty() {
         tr.map_or(&[], |t| t.auto_points.as_slice())
-    };
-    let default_lbl = if auto_pts.is_empty() {
-        "无自动化"
     } else {
-        "轨道包络"
+        &vm.piano_roll_auto
     };
-    let auto_hdr = tr
-        .map(|t| {
-            let base = if t.auto_label.is_empty() {
-                default_lbl.to_owned()
-            } else if t.auto_source.is_empty() {
-                t.auto_label.clone()
-            } else {
-                format!("{} · {}", t.auto_label, t.auto_source)
-            };
-            if t.auto_readout.is_empty() {
-                base
-            } else {
-                format!("{base} · {}", t.auto_readout)
-            }
-        })
-        .unwrap_or_else(|| default_lbl.to_owned());
+    let label = tr
+        .map(|t| automation_label(&t.auto_label))
+        .filter(|label| !label.is_empty())
+        .unwrap_or("音量");
+    let hovered = input.hovered() == Some(ID_PR_AUTO_PLOT) || input.is_dragging(ID_PR_AUTO_PLOT);
+    let hdr = if let Some(pointer) = input.pointer.filter(|_| hovered) {
+        let (_, norm) = auto_point_at(ap, layout.clip_start_beat, layout.clip_beats, pointer);
+        format!("{label} · {}", scale.reading(scale.value(norm)))
+    } else if auto_pts.is_empty() {
+        format!("{label} · 未写入")
+    } else {
+        format!("{label} · {} 个点", auto_pts.len())
+    };
     ctx.text.draw_label(
-        &auto_hdr,
+        &hdr,
         &type_scale::CAPTION_10,
-        Rect::new(lo.x + 70.0, hdr_y + 2.0, (lo.width - 80.0).max(0.0), 18.0),
+        Rect::new(lo.x + 78.0, hdr_y + 2.0, (lo.width - 88.0).max(0.0), 18.0),
         TextAlign::End,
-        pal.muted,
+        if hovered { pal.ink } else { pal.muted },
         ctx.cmds,
     );
 
     let axis_x = lo.x + EXPR_AXIS_X_OFFSET;
-    ctx.text.draw_label(
-        "100%",
-        &type_scale::CAPTION_10,
-        Rect::new(axis_x, ap.y, EXPR_AXIS_W, 12.0),
-        TextAlign::End,
-        pal.muted,
-        ctx.cmds,
-    );
-    ctx.text.draw_label(
-        "0%",
-        &type_scale::CAPTION_10,
-        Rect::new(axis_x, (ap.bottom() - 12.0).max(ap.y), EXPR_AXIS_W, 12.0),
-        TextAlign::End,
-        pal.muted,
-        ctx.cmds,
-    );
-
-    let hovered = input.hovered() == Some(ID_PR_AUTO_PLOT) || input.is_dragging(ID_PR_AUTO_PLOT);
+    let labels = match scale {
+        AutoScale::Gain => ["+12", "0 dB", "−∞"],
+        AutoScale::Pan => ["R", "C", "L"],
+        AutoScale::Param => ["100%", "50%", "0%"],
+    };
+    for (i, label) in labels.iter().enumerate() {
+        if i == 1 && ap.height < 36.0 {
+            continue;
+        }
+        let y = ap.y + i as f32 * (ap.height - 12.).max(0.) * 0.5;
+        ctx.text.draw_label(
+            label,
+            &type_scale::CAPTION_10,
+            Rect::new(axis_x, y, EXPR_AXIS_W, 12.),
+            TextAlign::End,
+            pal.muted,
+            ctx.cmds,
+        );
+    }
     push_rrect(
         ctx.cmds,
         ap,
@@ -1252,7 +1248,8 @@ fn paint_automation_section(
     let sampled = sample_auto_curve(auto_pts, clip_start_tick, clip_len_ticks);
     let pad_x = 4.5_f32.min(ap.width * 0.12);
     let (inner_bot, inner_h) = auto_vertical_span(ap);
-    let project = |tx: f32, ty: f32| Point::new(ap.x + tx * ap.width, inner_bot - ty * inner_h);
+    let project =
+        |tx: f32, ty: f32| Point::new(ap.x + tx * ap.width, inner_bot - scale.norm(ty) * inner_h);
     let curve_col = track_color.mix(pal.select, 0.35);
 
     if !sampled.is_empty() {
@@ -1306,7 +1303,7 @@ fn paint_automation_section(
 }
 
 /// Samples automation points over `[clip_start_tick, clip_start_tick + clip_len_ticks]` into
-/// `(norm_x, norm_y, is_real_breakpoint)` with linear interpolation at clip edges.
+/// `(norm_x, value, is_real_breakpoint)` with linear interpolation at clip edges.
 fn sample_auto_curve(
     pts: &[AutoPointVm],
     clip_start_tick: f64,
@@ -1314,8 +1311,8 @@ fn sample_auto_curve(
 ) -> Vec<(f32, f32, bool)> {
     let mut sorted: Vec<(f64, f32)> = pts
         .iter()
-        .filter(|p| p.tick.is_finite())
-        .map(|p| (p.tick, finite_clamp(p.value, 0.0, 1.0, 0.0)))
+        .filter(|p| p.tick.is_finite() && p.value.is_finite())
+        .map(|p| (p.tick, p.value))
         .collect();
     if sorted.is_empty() {
         return Vec::new();

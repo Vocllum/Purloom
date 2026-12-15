@@ -425,35 +425,12 @@ pub(super) fn sync_master_waveform_peaks(
     }
 }
 
-pub(super) fn sync_chords_and_pr_auto(
-    studio: &Studio,
-    prev: &StudioViewModel,
-    next: &mut StudioViewModel,
-    gen_changed: bool,
-) {
-    sync_chords_for_selected_clip(studio, next);
-    let track_auto = next
-        .selected_track()
-        .map(|t| t.auto_points.clone())
-        .unwrap_or_default();
-    if !track_auto.is_empty() {
-        next.piano_roll_auto = track_auto;
-    } else if !gen_changed && next.selected_clip_id == prev.selected_clip_id {
-        next.piano_roll_auto = prev.piano_roll_auto.clone();
-    } else {
-        next.piano_roll_auto.clear();
-    }
-}
-
 pub(super) fn sync_chords_and_pr_auto_in_place(studio: &Studio, vm: &mut StudioViewModel) {
     sync_chords_for_selected_clip(studio, vm);
-    let track_auto = vm
-        .selected_track()
+    vm.piano_roll_auto = vm
+        .piano_roll_track()
         .map(|t| t.auto_points.clone())
         .unwrap_or_default();
-    if !track_auto.is_empty() {
-        vm.piano_roll_auto = track_auto;
-    }
 }
 
 fn sync_chords_for_selected_clip(studio: &Studio, vm: &mut StudioViewModel) {

@@ -762,6 +762,23 @@ impl V2Controller {
                     self.record_applied_message(applied.message);
                 }
             }
+            ControlPhase::Cancel
+                if matches!(
+                    tag,
+                    ActiveGesture::TrackAuto { .. }
+                        | ActiveGesture::PianoRollAuto { .. }
+                        | ActiveGesture::NoteExpression { .. }
+                        | ActiveGesture::NoteVelocity { .. }
+                        | ActiveGesture::EditNote { .. }
+                ) =>
+            {
+                if self.active_gesture.as_ref() == Some(&tag) && self.history_group_open {
+                    self.active_gesture = None;
+                    self.history_group_open = false;
+                    let applied = self.studio.discard_editor_gesture();
+                    self.record_applied_message(applied.message);
+                }
+            }
             ControlPhase::Cancel => {
                 if self.active_gesture.as_ref() == Some(&tag) && self.history_group_open {
                     let applied = run(&mut self.studio);

@@ -115,6 +115,22 @@ fn point_range(lane: &Lane, tick: Tick) -> std::ops::Range<usize> {
 }
 
 impl Studio {
+    pub(crate) fn discard_editor_gesture(&mut self) -> Applied {
+        self.edit(|_, project, history| {
+            if let Err(error) = history.cancel_group(project) {
+                return Applied::failed(&error);
+            }
+            Applied {
+                changed: true,
+                changes: purloom_core::ChangeSet {
+                    global: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        })
+    }
+
     pub fn automation_targets(&self, track: TrackId) -> Vec<AutomationTarget> {
         let Some(track) = self
             .project

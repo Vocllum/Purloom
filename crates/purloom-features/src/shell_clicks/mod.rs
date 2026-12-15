@@ -153,8 +153,10 @@ impl V2Workbench {
     }
 
     pub(crate) fn upsert_piano_roll_auto_point(&mut self, tick: f64, value: f32) {
+        let Some(tid) = self.vm.selected_clip().map(|clip| clip.track_id) else {
+            return;
+        };
         upsert_auto_point(&mut self.vm.piano_roll_auto, tick, value);
-        let tid = self.vm.selected_track_id;
         if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == tid) {
             upsert_auto_point(&mut tr.auto_points, tick, value);
         }
@@ -162,12 +164,12 @@ impl V2Workbench {
 }
 
 pub(crate) fn upsert_auto_point(points: &mut Vec<AutoPointVm>, tick: f64, value: f32) {
-    let val = value.clamp(0.0, 1.0);
-    if let Some(existing) = points.iter_mut().find(|p| (p.tick - tick).abs() < 60.0) {
-        existing.tick = tick;
-        existing.value = val;
-    } else {
-        points.push(AutoPointVm { tick, value: val });
-        points.sort_by(|a, b| a.tick.total_cmp(&b.tick));
+    if !tick.is_finite() || !value.is_finite() {
+        return;
+    }
+    let tick = tick.round();
+    match points.binary_search_by(|p| p.tick.total_cmp(&tick)) {
+        Ok(i) => points[i].value = value,
+        Err(i) => points.insert(i, AutoPointVm { tick, value }),
     }
 }

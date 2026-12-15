@@ -596,6 +596,10 @@ impl V2Workbench {
                 let ap = pl.auto_plot;
                 let (tick, val) =
                     piano_roll::auto_point_at(ap, pl.clip_start_beat, pl.clip_beats, pos);
+                let Some(track) = self.vm.piano_roll_track() else {
+                    return;
+                };
+                let val = track.auto_scale().value(val);
                 self.drag = Some(ActiveDrag::PrAutoPoint {
                     clip_id: self.vm.selected_clip_id,
                     plot: ap,
@@ -611,16 +615,15 @@ impl V2Workbench {
         if let Some(al) = arr_l {
             for row in &al.rows {
                 if row.is_auto_lane && id == arranger::ID_AUTO_LANE_BASE.child(row.track_id) {
-                    let start_points = self
-                        .vm
-                        .tracks
-                        .iter()
-                        .find(|t| t.id == row.track_id)
-                        .map_or_else(Vec::new, |t| t.auto_points.clone());
+                    let Some(track) = self.vm.tracks.iter().find(|t| t.id == row.track_id) else {
+                        return;
+                    };
+                    let start_points = track.auto_points.clone();
                     let tick = al.viewport.x_to_tick(pos.x).max(0.0);
                     let pad = 8.0;
                     let usable = (row.lane.height - pad * 2.0).max(4.0);
                     let val = ((row.lane.bottom() - pad - pos.y) / usable).clamp(0.0, 1.0);
+                    let val = track.auto_scale().value(val);
                     self.drag = Some(ActiveDrag::AutoPoint {
                         track_id: row.track_id,
                         lane: row.lane,

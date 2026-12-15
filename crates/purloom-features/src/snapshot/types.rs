@@ -305,6 +305,58 @@ pub struct SendVm {
     pub norm: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutoScale {
+    Gain,
+    Pan,
+    Param,
+}
+
+impl AutoScale {
+    pub(crate) fn norm(self, raw: f32) -> f32 {
+        let raw = if raw.is_finite() { raw } else { 0. };
+        match self {
+            Self::Gain => (raw.clamp(0., purloom_core::MAX_GAIN) / purloom_core::MAX_GAIN).sqrt(),
+            Self::Pan => raw.clamp(-1., 1.) * 0.5 + 0.5,
+            Self::Param => raw.clamp(0., 1.),
+        }
+    }
+
+    pub(crate) fn value(self, norm: f32) -> f32 {
+        let n = if (norm - 0.5).abs() < 1e-5 {
+            0.5
+        } else {
+            norm.clamp(0., 1.)
+        };
+        match self {
+            Self::Gain => n * n * purloom_core::MAX_GAIN,
+            Self::Pan => n * 2. - 1.,
+            Self::Param => n,
+        }
+    }
+
+    pub(crate) fn reading(self, value: f32) -> String {
+        match self {
+            Self::Gain if value <= 0. => "−∞ dB".to_owned(),
+            Self::Gain => format!("{:+.1} dB", 20. * value.log10()),
+            Self::Pan if value.abs() < 0.005 => "C".to_owned(),
+            Self::Pan if value < 0. => format!("L{:.0}", -value * 100.),
+            Self::Pan => format!("R{:.0}", value * 100.),
+            Self::Param => format!("{:.0}%", value * 100.),
+        }
+    }
+}
+
+impl TrackVm {
+    pub(crate) fn auto_scale(&self) -> AutoScale {
+        match self.auto_target.as_ref() {
+            Some(purloom_core::Target::Pan(_)) => AutoScale::Pan,
+            Some(purloom_core::Target::Param(_)) => AutoScale::Param,
+            _ => AutoScale::Gain,
+        }
+    }
+}
+
 pub(crate) fn automation_label(target: &str) -> &str {
     match target {
         "Volume" => "音量",
@@ -334,6 +386,7 @@ pub struct TrackVm {
     pub folded: bool,
     pub auto_open: bool,
     pub auto_label: String,
+    pub auto_target: Option<purloom_core::Target>,
     pub auto_source: String,
     pub auto_readout: String,
     pub auto_targets: Vec<String>,
