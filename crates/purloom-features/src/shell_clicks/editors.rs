@@ -55,10 +55,6 @@ impl V2Workbench {
             self.vm.pr_follow = self.vm.follow_playhead;
             return true;
         }
-        if id == piano_roll::ID_PR_AUDITION {
-            self.vm.pr_audition = !self.vm.pr_audition;
-            return true;
-        }
         for (idx, kind) in [
             ExprLaneKind::Velocity,
             ExprLaneKind::Chance,
@@ -150,17 +146,7 @@ impl V2Workbench {
             return true;
         }
         if id == piano_roll::ID_PR_SELBAR_DELETE {
-            let sel_ids = self.vm.effective_selected_note_ids();
-            if cid != 0 && !sel_ids.is_empty() {
-                self.vm.midi_notes.retain(|n| !sel_ids.contains(&n.id));
-                self.vm.selected_note_ids.clear();
-                for nid in sel_ids {
-                    actions.push(V2Action::RemoveNote {
-                        clip_id: cid,
-                        note_id: nid,
-                    });
-                }
-            }
+            self.delete_selected_notes(actions);
             return true;
         }
         if let Some(pos) = self
@@ -172,6 +158,8 @@ impl V2Workbench {
             let nid = self.vm.midi_notes[pos].id;
             if self.vm.edit_tool == EditTool::Slice {
                 self.vm.midi_notes.remove(pos);
+                self.input
+                    .set_focus(Some(piano_roll::ID_PR_GRID), &mut Vec::new());
                 actions.push(V2Action::RemoveNote {
                     clip_id: cid,
                     note_id: nid,
@@ -186,6 +174,9 @@ impl V2Workbench {
             return true;
         }
         if id == piano_roll::ID_PR_GRID {
+            if self.vm.edit_tool == EditTool::Slice {
+                return true;
+            }
             if self.vm.edit_tool == EditTool::Draw || click_count >= 2 {
                 if let (Some(pl), Some(pos)) = (pr_l, self.last_press_pos) {
                     let note = pl.note_at(&self.vm, pos);
@@ -198,6 +189,7 @@ impl V2Workbench {
                     });
                 }
             } else {
+                self.vm.selected_note_ids.clear();
                 for n in &mut self.vm.midi_notes {
                     n.selected = false;
                 }

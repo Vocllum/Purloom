@@ -113,21 +113,9 @@ fn format_pan_label(pan: f32) -> String {
     }
 }
 
-fn format_expr_lane_name(lane: ExprLaneKind) -> &'static str {
-    match lane {
-        ExprLaneKind::Velocity => "Velocity (力度)",
-        ExprLaneKind::Chance => "Chance (概率)",
-        ExprLaneKind::Gain => "Gain (音符增益)",
-        ExprLaneKind::Pan => "Pan (声像)",
-        ExprLaneKind::Timbre => "Timbre (音色/CC74)",
-        ExprLaneKind::Pressure => "Pressure (触后)",
-        ExprLaneKind::Pitch => "Pitch (弯音)",
-    }
-}
-
 fn format_note_expr_value(lane: ExprLaneKind, note: &crate::snapshot::MidiNoteVm) -> String {
     match lane {
-        ExprLaneKind::Velocity => format!("Vel {}", note.velocity),
+        ExprLaneKind::Velocity => note.velocity.to_string(),
         ExprLaneKind::Chance => format!("{:.0}%", note.chance * 100.0),
         ExprLaneKind::Gain => format!("{:+.1} dB", note.gain_db),
         ExprLaneKind::Pan => format_pan_label(note.pan),
@@ -1216,131 +1204,121 @@ pub(crate) fn resolve_context_hint(
 
     // --- Piano Roll Notes, MPE Expression Lanes & Clip Automation ---
     if id == piano_roll::ID_PR_DRAW {
-        return Some(
-            ContextHint::new("Piano Roll", "画笔工具").modifiers("Click / Drag Grid Draw Note"),
-        );
+        return Some(ContextHint::new("钢琴卷帘", "画笔").modifiers("单击添加音符 · 拖拽设定长度"));
     }
     if id == piano_roll::ID_PR_SELECT {
         return Some(
-            ContextHint::new("Piano Roll", "选择工具").modifiers("Click Select · Drag Move/Resize"),
+            ContextHint::new("钢琴卷帘", "选择")
+                .modifiers("单击选择音符 · 拖拽移动 · 拖拽右缘改长度"),
         );
     }
     if id == piano_roll::ID_PR_SLICE {
-        return Some(
-            ContextHint::new("Piano Roll", "切片工具").modifiers("Click Note Delete/Split"),
-        );
+        return Some(ContextHint::new("钢琴卷帘", "擦除").modifiers("单击删除一个音符"));
     }
     if id == piano_roll::ID_PR_SNAP {
         return Some(
-            ContextHint::new("Piano Roll", "网格吸附")
+            ContextHint::new("钢琴卷帘", "网格吸附")
                 .value(vm.snap_label.clone())
-                .modifiers("Click Cycle Division"),
+                .modifiers("单击切换网格"),
         );
     }
     if id == piano_roll::ID_PR_SCALE {
         return Some(
-            ContextHint::new("Piano Roll", "音阶锁定 (Scale Lock)")
+            ContextHint::new("钢琴卷帘", "音阶锁定")
                 .value(if vm.pr_scale_lock {
                     format!("开 ({})", vm.key_signature)
                 } else {
                     "关".to_owned()
                 })
-                .modifiers("Click Toggle"),
+                .modifiers("单击切换"),
         );
     }
-    if id == piano_roll::ID_PR_FOLD {
-        return Some(
-            ContextHint::new("Piano Roll", "折叠音高行 (Fold)")
-                .value(if vm.pr_fold { "开" } else { "关" })
-                .modifiers("Click Toggle"),
-        );
-    }
-    if id == piano_roll::ID_PR_GHOST {
-        return Some(
-            ContextHint::new("Piano Roll", "幽灵音符 (Ghost Notes)")
-                .value(if vm.pr_ghost_notes { "开" } else { "关" })
-                .modifiers("Click Toggle"),
-        );
-    }
-    if id == piano_roll::ID_PR_EXPR_TOGGLE {
-        return Some(
-            ContextHint::new("Piano Roll", "展开/收起 MPE 表情泳道").modifiers("Click Toggle"),
-        );
-    }
-    if id == piano_roll::ID_PR_FOLLOW {
-        return Some(ContextHint::new("Piano Roll", "跟随播放头").modifiers("Click Toggle"));
+    for (target, label, on) in [
+        (piano_roll::ID_PR_FOLD, "折叠音高行", vm.pr_fold),
+        (piano_roll::ID_PR_GHOST, "幽灵音符", vm.pr_ghost_notes),
+        (
+            piano_roll::ID_PR_EXPR_TOGGLE,
+            "表情编辑",
+            vm.pr_expr_visible,
+        ),
+        (piano_roll::ID_PR_FOLLOW, "跟随播放头", vm.pr_follow),
+    ] {
+        if target == id {
+            return Some(
+                ContextHint::new("钢琴卷帘", label)
+                    .value(if on { "开" } else { "关" })
+                    .modifiers("单击切换"),
+            );
+        }
     }
     if id == piano_roll::ID_PR_AUDITION {
-        return Some(ContextHint::new("Piano Roll", "试听音符").modifiers("Click Toggle"));
+        return Some(ContextHint::new("钢琴卷帘", "音符试听").value("当前不可用"));
     }
     if id == piano_roll::ID_PR_GRID {
         return Some(
-            ContextHint::new("Piano Roll", "音符网格")
-                .value(format!("{} 音符", vm.midi_notes.len()))
-                .modifiers("DblClick Add Note · Drag Draw · Click Clear Selection"),
+            ContextHint::new("钢琴卷帘", "音符网格")
+                .value(format!("{} 个音符", vm.midi_notes.len()))
+                .modifiers(piano_roll::tool_hint(vm.edit_tool)),
         );
     }
     if id == piano_roll::ID_PR_AUTO_PLOT {
         return Some(
-            ContextHint::new("Piano Roll", "片段自动化包络")
-                .value(format!("{} 点", vm.piano_roll_auto.len()))
-                .modifiers("Click / Drag Add or Edit Point · Esc Cancel"),
+            ContextHint::new("钢琴卷帘", "片段自动化")
+                .value(format!("{} 个点", vm.piano_roll_auto.len()))
+                .modifiers("单击添加控制点 · 拖拽调整"),
         );
     }
     if id == piano_roll::ID_PR_EXPR_PLOT {
         return Some(
-            ContextHint::new("Piano Roll / MPE", format_expr_lane_name(vm.expr_lane))
-                .modifiers("Drag Edit Expression · Esc Cancel"),
+            ContextHint::new("表情", piano_roll::lane_label(vm.expr_lane))
+                .modifiers("拖拽调整数值 · Esc 取消"),
         );
     }
     for (idx, lane) in piano_roll::EXPR_LANES.iter().enumerate() {
         if id == piano_roll::ID_PR_EXPR_BASE.child(idx as u64) {
             return Some(
-                ContextHint::new("Piano Roll / MPE", format_expr_lane_name(*lane))
-                    .modifiers("Click Switch Expression Lane"),
+                ContextHint::new("表情", piano_roll::lane_label(*lane)).modifiers("单击切换表情轨"),
             );
         }
     }
+    for (idx, chord) in vm.chords.iter().enumerate() {
+        if id == piano_roll::ID_PR_CHORD_BASE.child(idx as u64) {
+            return Some(ContextHint::new("和弦", &chord.name).value(&chord.roman));
+        }
+    }
+    let lane = piano_roll::lane_label(vm.expr_lane);
     for note in &vm.midi_notes {
         let pitch_name =
-            piano_roll::pitch_label(note.pitch).unwrap_or_else(|| format!("#{}", note.pitch));
+            || piano_roll::pitch_label(note.pitch).unwrap_or_else(|| format!("#{}", note.pitch));
         if id == piano_roll::ID_PR_NOTE_BASE.child(note.id) {
             let expr_val = format_note_expr_value(vm.expr_lane, note);
+            let modifiers = if vm.edit_tool == EditTool::Slice {
+                "单击擦除音符"
+            } else {
+                "拖拽移动 · 拖拽右缘改长度 · Shift+单击多选 · Del 删除"
+            };
             return Some(
-                ContextHint::new(format!("Piano Roll / {pitch_name}"), "MIDI Note")
-                    .value(format!(
-                        "{:.2} 拍 · Vel {} · {expr_val}",
-                        note.len_beats, note.velocity
-                    ))
-                    .modifiers("Drag Move · Right Edge Resize · Shift+Click Multi · Del Remove · RClick Menu"),
+                ContextHint::new("钢琴卷帘", pitch_name())
+                    .value(format!("{:.2} 拍 · {lane} {expr_val}", note.len_beats))
+                    .modifiers(modifiers),
             );
         }
         if id == piano_roll::ID_PR_EXPR_STEM_BASE.child(note.id) {
             return Some(
-                ContextHint::new(
-                    format!("MPE / {pitch_name}"),
-                    format_expr_lane_name(vm.expr_lane),
-                )
-                .value(format_note_expr_value(vm.expr_lane, note))
-                .modifiers("Drag Adjust Stem · Shift Fine · Esc Cancel"),
+                ContextHint::new(pitch_name(), lane)
+                    .value(format_note_expr_value(vm.expr_lane, note))
+                    .modifiers("拖拽调整数值 · Esc 取消"),
             );
         }
-        for pt_idx in 0..note.mpe_curve.len().min(32) {
+        for (pt_idx, &(_, val)) in note.mpe_curve.iter().enumerate() {
             if id
                 == piano_roll::ID_PR_EXPR_POINT_BASE
                     .child(piano_roll::expr_point_child_id(note.id, pt_idx))
             {
                 return Some(
-                    ContextHint::new(
-                        format!("MPE Curve / {pitch_name}"),
-                        format!(
-                            "{} 断点 #{}",
-                            format_expr_lane_name(vm.expr_lane),
-                            pt_idx + 1
-                        ),
-                    )
-                    .value(format_note_expr_value(vm.expr_lane, note))
-                    .modifiers("Drag Edit Breakpoint · Esc Cancel"),
+                    ContextHint::new(pitch_name(), format!("{lane} · 控制点 {}", pt_idx + 1))
+                        .value(format!("{:.0}%", val * 100.0))
+                        .modifiers("拖拽编辑控制点 · Esc 取消"),
                 );
             }
         }
@@ -1791,10 +1769,15 @@ mod tests {
         let note_hint =
             resolve_context_hint(&vm, piano_roll::ID_PR_NOTE_BASE.child(note_id), None, None)
                 .expect("Piano roll note hint");
-        assert_eq!(note_hint.control_name, "MIDI Note");
+        assert_eq!(
+            note_hint.control_name,
+            piano_roll::pitch_label(vm.midi_notes[0].pitch).unwrap()
+        );
+        assert_eq!(note_hint.target_path, "钢琴卷帘");
+        assert_eq!(note_hint.formatted_value.matches("力度").count(), 1);
         let mpe_hint = resolve_context_hint(&vm, piano_roll::ID_PR_EXPR_BASE.child(5), None, None)
             .expect("MPE Pressure tab hint");
-        assert!(mpe_hint.control_name.contains("Pressure"));
+        assert_eq!(mpe_hint.control_name, "压力");
 
         // 5. Mixer fader & send
         let tid = vm.tracks[0].id;

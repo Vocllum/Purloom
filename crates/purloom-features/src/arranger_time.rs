@@ -10,6 +10,7 @@ const MIN_MEASURE_PITCH: f32 = 4.0;
 #[derive(Clone, Debug)]
 pub(crate) struct BarGuide {
     pub index: u64,
+    pub signature: (u8, u8),
     pub tick: f64,
     pub x: f32,
     pub right: f32,
@@ -88,6 +89,7 @@ pub(crate) fn guides_for_grid(
             }
             guides.push(BarGuide {
                 index: bar.index,
+                signature: bar.signature,
                 tick: bar.start,
                 x,
                 right,

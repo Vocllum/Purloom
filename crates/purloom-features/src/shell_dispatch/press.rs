@@ -485,7 +485,7 @@ impl V2Workbench {
                 return;
             }
         }
-        if let Some(pl) = pr_l {
+        if let Some(pl) = pr_l.as_ref().filter(|_| button == PointerButton::Primary) {
             if id == piano_roll::ID_PR_GRID && self.vm.edit_tool == EditTool::Draw {
                 let note = pl.note_at(&self.vm, pos);
                 self.drag = Some(ActiveDrag::NoteDraw {
@@ -498,6 +498,9 @@ impl V2Workbench {
             }
             for &(nid, nr) in &pl.note_rects {
                 if id == piano_roll::ID_PR_NOTE_BASE.child(nid) {
+                    if self.vm.edit_tool == EditTool::Slice {
+                        return;
+                    }
                     if let Some(note) = self.vm.midi_notes.iter().find(|n| n.id == nid) {
                         let start_t = (f64::from(note.start_beat) * PPQ).round() as i64;
                         let len_t = (f64::from(note.len_beats) * PPQ).round().max(1.0) as i64;

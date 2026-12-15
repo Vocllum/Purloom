@@ -19,7 +19,7 @@ use purloom_widgets::{
     WidgetState,
 };
 
-pub(crate) use lanes::auto_point_at;
+pub(crate) use lanes::{auto_point_at, lane_label};
 pub use lanes::{
     expr_lane_is_bipolar, expr_norm_to_value, expr_norm_to_y, expr_note_norm, expr_point_child_id,
     expr_y_to_norm, EXPR_GAIN_MAX_DB, EXPR_LANES, EXPR_PITCH_MAX_CENTS,
@@ -32,6 +32,7 @@ pub const ID_PR_DRAW: WidgetId = WidgetId::named("pr.tool.draw");
 pub const ID_PR_SELECT: WidgetId = WidgetId::named("pr.tool.select");
 pub const ID_PR_SLICE: WidgetId = WidgetId::named("pr.tool.slice");
 pub const ID_PR_GRID: WidgetId = WidgetId::named("pr.grid");
+pub(crate) const ID_PR_CHORD_BASE: WidgetId = WidgetId::named("pr.chord");
 pub const ID_PR_NOTE_BASE: WidgetId = WidgetId::named("pr.note");
 pub const ID_PR_EXPR_BASE: WidgetId = WidgetId::named("pr.expr");
 pub const ID_PR_EXPR_PLOT: WidgetId = WidgetId::named("pr.expr.plot");
@@ -100,6 +101,9 @@ pub struct PianoRollLayout {
     pub toggle_rects: [Rect; 5],
     pub grid_rect: Rect,
     bars: Vec<BarGuide>,
+    ruler_y: f32,
+    chord_rects: Vec<(usize, Rect)>,
+    eraser: bool,
     pub pitch_min: i32,
     pub pitch_max: i32,
     pub visible_pitches: Vec<i32>,
@@ -605,7 +609,16 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
         }
     }
 
-    let grid_top = upper_sheet.y + if second_row { 112.0 } else { 88.0 };
+    let ruler_y = upper_sheet.y + if second_row { 64.0 } else { 40.0 };
+    let available = upper_sheet.bottom() - ruler_y;
+    let grid_top = ruler_y
+        + if available >= 78.0 {
+            48.0
+        } else if available >= 52.0 {
+            22.0
+        } else {
+            0.0
+        };
     let grid_rect = Rect::new(
         upper_sheet.x + KEY_COL_W,
         grid_top,
@@ -695,6 +708,17 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
         ..CanvasViewport::new(grid_rect)
     };
     let bars = guides_for_grid(vm, vp, &vm.snap_label);
+    let mut chord_rects = Vec::new();
+    if grid_top - ruler_y >= 47.5 {
+        for (idx, ch) in vm.chords.iter().enumerate() {
+            let left = (grid_rect.x + ch.start_beat * beat_w + 1.0).max(grid_rect.x);
+            let right = (grid_rect.x + (ch.start_beat + ch.len_beats) * beat_w - 1.0)
+                .min(grid_rect.right());
+            if right - left >= 1.0 {
+                chord_rects.push((idx, Rect::new(left, ruler_y + 22.0, right - left, 26.0)));
+            }
+        }
+    }
     PianoRollLayout {
         upper_sheet,
         lower_sheet,
@@ -705,6 +729,9 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
         toggle_rects,
         grid_rect,
         bars,
+        ruler_y,
+        chord_rects,
+        eraser: vm.edit_tool == EditTool::Slice,
         pitch_min,
         pitch_max,
         visible_pitches,
@@ -724,6 +751,28 @@ pub fn layout_piano_roll(rect: Rect, vm: &StudioViewModel) -> PianoRollLayout {
     }
 }
 
+pub(crate) fn tool_hint(tool: EditTool) -> &'static str {
+    match tool {
+        EditTool::Slice => "单击擦除音符",
+        EditTool::Draw => "单击添加音符 · 拖拽设定长度",
+        EditTool::Pointer | EditTool::Range => "双击添加音符 · Shift+单击多选 · Del 删除",
+    }
+}
+
+pub(crate) fn owns_note_focus(id: WidgetId, vm: &StudioViewModel) -> bool {
+    id == ID_PR_GRID
+        || id == ID_PR_EXPR_PLOT
+        || id == ID_PR_AUTO_PLOT
+        || id == ID_PR_SELBAR_MORE
+        || NOTE_ACTIONS.iter().any(|(target, _, _)| *target == id)
+        || vm.midi_notes.iter().any(|note| {
+            id == ID_PR_NOTE_BASE.child(note.id)
+                || id == ID_PR_EXPR_STEM_BASE.child(note.id)
+                || (0..note.mpe_curve.len())
+                    .any(|i| id == ID_PR_EXPR_POINT_BASE.child(expr_point_child_id(note.id, i)))
+        })
+}
+
 pub fn register_piano_roll_hits(layout: &PianoRollLayout, hits: &mut HitStack) {
     for (id, r) in [
         (ID_PR_DRAW, layout.tool_rects[0]),
@@ -735,7 +784,6 @@ pub fn register_piano_roll_hits(layout: &PianoRollLayout, hits: &mut HitStack) {
         (ID_PR_GHOST, layout.toggle_rects[1]),
         (ID_PR_EXPR_TOGGLE, layout.toggle_rects[2]),
         (ID_PR_FOLLOW, layout.toggle_rects[3]),
-        (ID_PR_AUDITION, layout.toggle_rects[4]),
     ] {
         if r.is_empty() {
             continue;
@@ -748,6 +796,19 @@ pub fn register_piano_roll_hits(layout: &PianoRollLayout, hits: &mut HitStack) {
         );
     }
 
+    if !layout.toggle_rects[4].is_empty() {
+        hits.add(
+            HitRegion::new(ID_PR_AUDITION, layout.toggle_rects[4], Sense::HOVER)
+                .cursor(CursorIcon::NotAllowed),
+        );
+    }
+    for &(idx, rect) in &layout.chord_rects {
+        hits.add(HitRegion::new(
+            ID_PR_CHORD_BASE.child(idx as u64),
+            rect,
+            Sense::HOVER,
+        ));
+    }
     hits.push_clip(layout.grid_rect);
     hits.add(
         HitRegion::new(
@@ -766,7 +827,11 @@ pub fn register_piano_roll_hits(layout: &PianoRollLayout, hits: &mut HitStack) {
                 Sense::CLICK | Sense::DRAG | Sense::FOCUS,
             )
             .layer(ZLayer::Base)
-            .cursor(CursorIcon::Grab)
+            .cursor(if layout.eraser {
+                CursorIcon::Crosshair
+            } else {
+                CursorIcon::Grab
+            })
             .auto_slop(),
         );
     }
@@ -855,10 +920,10 @@ pub fn paint_piano_roll_with_overlay(
     paint_toolbar(ctx, tb, layout, vm, input);
 
     let g = layout.grid_rect;
-    let ruler_y = g.y - 48.0;
+    let ruler_y = layout.ruler_y;
     let beat_w = layout.beat_width();
     let ph_beats = (vm.playhead_tick / PPQ) as f32 - layout.clip_start_beat;
-    paint_ruler_and_chords(ctx, up, g, ruler_y, beat_w, ph_beats, layout, vm);
+    paint_ruler_and_chords(ctx, layout, vm, input.hovered(), ph_beats);
 
     let active_preview = resolve_draw_preview(draw_preview, layout, vm, input);
     let active_scale = parse_key_signature(&vm.key_signature);
@@ -891,12 +956,8 @@ pub fn paint_piano_roll_with_overlay(
 
     if (0.0..=layout.clip_beats).contains(&ph_beats) {
         let ph_x = g.x + ph_beats * beat_w;
-        let ph_rect = Rect::new(
-            ph_x - 0.75,
-            ruler_y + 16.0,
-            1.5,
-            (g.bottom() - (ruler_y + 16.0)).max(0.0),
-        );
+        let head = (ruler_y + 16.0).min(g.y);
+        let ph_rect = Rect::new(ph_x - 0.75, head, 1.5, (g.bottom() - head).max(0.0));
         if let Some(ov) = overlay.as_mut() {
             ov.push_playhead(ph_rect);
         } else {
@@ -1071,7 +1132,7 @@ fn paint_toolbar(
         &[
             SegmentItem::text("绘制"),
             SegmentItem::text("选择"),
-            SegmentItem::text("切片"),
+            SegmentItem::text("擦除"),
         ],
         active_tool,
         hov_tool,
@@ -1131,7 +1192,7 @@ fn paint_toolbar(
         ),
         (ID_PR_EXPR_TOGGLE, "表情", vm.pr_expr_visible),
         (ID_PR_FOLLOW, "跟随", vm.pr_follow),
-        (ID_PR_AUDITION, "试听", vm.pr_audition),
+        (ID_PR_AUDITION, "试听", false),
     ]
     .into_iter()
     .enumerate()
@@ -1149,7 +1210,9 @@ fn paint_toolbar(
             } else {
                 PillVariant::Ghost
             },
-            WidgetState::from_input(wid, input).active(active),
+            WidgetState::from_input(wid, input)
+                .active(active)
+                .disabled(wid == ID_PR_AUDITION),
         );
     }
 
@@ -1203,30 +1266,33 @@ fn paint_toolbar(
     push_line(
         ctx.cmds,
         tb.x,
-        layout.grid_rect.y - 48.5,
+        layout.ruler_y - 0.5,
         tb.right(),
-        layout.grid_rect.y - 48.5,
+        layout.ruler_y - 0.5,
         1.0,
         pal.line,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_ruler_and_chords(
     ctx: &mut PaintCtx<'_>,
-    up: Rect,
-    g: Rect,
-    ruler_y: f32,
-    beat_w: f32,
-    ph_beats: f32,
     layout: &PianoRollLayout,
     vm: &StudioViewModel,
+    hovered: Option<WidgetId>,
+    ph_beats: f32,
 ) {
     let pal = ctx.palette;
+    let up = layout.upper_sheet;
+    let g = layout.grid_rect;
+    let ruler_y = layout.ruler_y;
     let chord_y = ruler_y + 22.0;
-
+    if g.y < chord_y - 0.5 {
+        return;
+    }
     let mut next_label_x = g.x;
+    let mut previous = None;
     for bar in &layout.bars {
+        let new_meter = previous.replace(bar.signature) != Some(bar.signature);
         let x = bar.x.max(g.x);
         if x >= g.right() {
             break;
@@ -1249,6 +1315,22 @@ fn paint_ruler_and_chords(
                     ctx.cmds,
                 );
                 next_label_x = x + width + 12.0;
+                if new_meter {
+                    let (num, den) = bar.signature;
+                    let meter = format!("{num}/{den}");
+                    let meter_w = ctx.text.measure(&meter, &type_scale::MONO_10_5).0.ceil() + 2.;
+                    if next_label_x + meter_w + 4.0 <= bar.right.min(g.right()) {
+                        ctx.text.draw_label(
+                            &meter,
+                            &type_scale::MONO_10_5,
+                            Rect::new(next_label_x, ruler_y + 2.0, meter_w, 18.0),
+                            TextAlign::Start,
+                            pal.select,
+                            ctx.cmds,
+                        );
+                        next_label_x += meter_w + 4.0;
+                    }
+                }
             }
         }
         if bar.x >= g.x {
@@ -1277,6 +1359,9 @@ fn paint_ruler_and_chords(
         }
     }
 
+    if g.y - ruler_y < 47.5 {
+        return;
+    }
     push_line(
         ctx.cmds,
         up.x,
@@ -1311,14 +1396,14 @@ fn paint_ruler_and_chords(
             ctx.cmds,
         );
     } else {
-        for ch in &vm.chords {
-            let x0 = (g.x + ch.start_beat * beat_w + 1.0).max(g.x);
-            let x1 = (g.x + (ch.start_beat + ch.len_beats) * beat_w - 1.0).min(g.right());
-            let w = x1 - x0;
-            if w < 1.0 {
+        for &(idx, rect) in &layout.chord_rects {
+            let Some(ch) = vm.chords.get(idx) else {
                 continue;
-            }
-            let active = (ch.start_beat..ch.start_beat + ch.len_beats).contains(&ph_beats);
+            };
+            let x0 = rect.x;
+            let w = rect.width;
+            let active = hovered == Some(ID_PR_CHORD_BASE.child(idx as u64))
+                || (ch.start_beat..ch.start_beat + ch.len_beats).contains(&ph_beats);
             let color = if active { pal.select } else { pal.sub };
             let room = w - 4.0;
             let style = if ctx.text.measure(&ch.name, &type_scale::LABEL_12).0.ceil() <= room {

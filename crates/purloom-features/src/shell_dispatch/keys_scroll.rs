@@ -10,6 +10,7 @@ use crate::device_dock;
 use crate::inspector;
 use crate::mixer;
 use crate::peek;
+use crate::piano_roll;
 use crate::shell::{
     V2Workbench, ANIM_ARR_OVERSCROLL, ID_COMMAND_BAR_INPUT, ID_COMMAND_BAR_SEND, ID_PEEK_XFADE_LEN,
 };
@@ -20,29 +21,31 @@ use crate::topbar;
 use super::format_param_readout;
 
 impl V2Workbench {
-    fn delete_selected_notes(&mut self, actions: &mut Vec<V2Action>) -> bool {
-        let cid = self.vm.selected_clip_id;
-        let mut removed: Vec<u64> = self
-            .vm
-            .midi_notes
-            .iter()
-            .filter(|n| n.selected)
-            .map(|n| n.id)
-            .collect();
-        removed.sort_unstable();
-        removed.dedup();
-        if removed.is_empty() {
-            return false;
+    pub(in crate::shell) fn delete_selected_notes(&mut self, actions: &mut Vec<V2Action>) {
+        let clip_id = self.vm.selected_clip_id;
+        if clip_id == 0 {
+            return;
         }
-        self.vm.midi_notes.retain(|n| !n.selected);
-        actions.reserve(removed.len());
-        for note_id in removed {
-            actions.push(V2Action::RemoveNote {
-                clip_id: cid,
-                note_id,
-            });
+        let mut ids = self.vm.effective_selected_note_ids();
+        if ids.is_empty() {
+            return;
         }
-        true
+        ids.sort_unstable();
+        ids.dedup();
+        self.vm.midi_notes.retain(|n| {
+            if ids.binary_search(&n.id).is_ok() {
+                actions.push(V2Action::RemoveNote {
+                    clip_id,
+                    note_id: n.id,
+                });
+                false
+            } else {
+                true
+            }
+        });
+        self.vm.selected_note_ids.clear();
+        self.input
+            .set_focus(Some(piano_roll::ID_PR_GRID), &mut Vec::new());
     }
 
     pub(in crate::shell) fn handle_command_bar_key(
@@ -270,7 +273,10 @@ impl V2Workbench {
                 }) {
                     return;
                 }
-                if self.vm.view_mode == ViewMode::Edit && self.delete_selected_notes(actions) {
+                if self.vm.view_mode == ViewMode::Edit
+                    || focus.is_some_and(|id| piano_roll::owns_note_focus(id, &self.vm))
+                {
+                    self.delete_selected_notes(actions);
                     return;
                 }
                 if self.vm.view_mode == ViewMode::Comp && self.vm.selected_clip_id == 0 {

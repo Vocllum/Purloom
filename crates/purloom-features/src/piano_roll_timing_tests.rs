@@ -494,3 +494,251 @@ fn expression_breakpoint_hits_follow_note_duration_not_a_shortened_bar() {
         assert!((r.center().x - expected).abs() < 0.02, "{r:?}: {expected}");
     }
 }
+
+mod workflow {
+    use super::*;
+    use crate::shell::V2Workbench;
+    use crate::snapshot::{ChordVm, MidiNoteVm, V2Action, ViewMode};
+    use purloom_ui_core::{BottomTab, InputEvent, Key, Modifiers, PointerButton};
+
+    fn frame(wb: &mut V2Workbench, events: &[InputEvent]) -> Vec<V2Action> {
+        wb.frame(960, 600, 1.0, 1.0 / 60., events).actions
+    }
+
+    fn editor(docked: bool) -> V2Workbench {
+        let mut vm = score(20.);
+        vm.midi_notes = vec![
+            MidiNoteVm {
+                id: 101,
+                pitch: 60,
+                len_beats: 2.,
+                selected: true,
+                ..MidiNoteVm::default()
+            },
+            MidiNoteVm {
+                id: 102,
+                pitch: 64,
+                start_beat: 3.,
+                len_beats: 2.,
+                ..MidiNoteVm::default()
+            },
+        ];
+        vm.chords = vec![ChordVm {
+            name: "Ebsus2".into(),
+            roman: "bIII".into(),
+            start_beat: 1.,
+            len_beats: 1.,
+        }];
+        vm.selected_note_ids = vec![101];
+        let mut wb = V2Workbench::bundled_for_tests(vm);
+        wb.set_view_mode(if docked {
+            ViewMode::Arrange
+        } else {
+            ViewMode::Edit
+        });
+        if docked {
+            wb.workspace.bottom_open = true;
+            wb.workspace.bottom_tab = BottomTab::Clip;
+            wb.workspace.bottom_height = 308.;
+        }
+        frame(&mut wb, &[]);
+        wb
+    }
+
+    fn target(wb: &V2Workbench, id: WidgetId) -> Rect {
+        wb.hit_stack()
+            .get(id)
+            .unwrap_or_else(|| panic!("target {id:?} absent"))
+            .rect
+    }
+
+    fn button_events(pos: Point, time: f64) -> [InputEvent; 2] {
+        let button = PointerButton::Primary;
+        [
+            InputEvent::PointerDown {
+                pos,
+                button,
+                mods: Modifiers::default(),
+                time,
+            },
+            InputEvent::PointerUp {
+                pos,
+                button,
+                time: time + 0.02,
+            },
+        ]
+    }
+
+    #[test]
+    fn clicking_a_new_note_replaces_the_ids_used_by_toolbar_transforms() {
+        let mut wb = editor(false);
+        let note = target(&wb, ID_PR_NOTE_BASE.child(102));
+        frame(&mut wb, &button_events(note.center(), 0.1));
+        assert_eq!(wb.vm.effective_selected_note_ids(), vec![102]);
+        let grid = target(&wb, ID_PR_GRID);
+        frame(&mut wb, &button_events(grid.center(), 0.6));
+        assert!(wb.vm.effective_selected_note_ids().is_empty());
+    }
+
+    #[test]
+    fn delete_targets_visible_notes_over_stale_ids_and_hydrates_id_only_selection() {
+        for (selected, expected) in [(true, 101), (false, 102)] {
+            let mut wb = editor(false);
+            wb.vm.selected_note_ids = vec![102, 102, 999];
+            wb.vm.midi_notes[0].selected = selected;
+            frame(&mut wb, &[]);
+            assert_eq!(wb.vm.effective_selected_note_ids(), vec![expected]);
+            assert_eq!(wb.vm.compute_multi_select_summary().notes.count, 1);
+            assert!(wb
+                .vm
+                .midi_notes
+                .iter()
+                .any(|n| n.selected && n.id == expected));
+            let out = frame(
+                &mut wb,
+                &[InputEvent::Key {
+                    key: Key::Delete,
+                    mods: Modifiers::default(),
+                }],
+            );
+            assert_eq!(
+                out,
+                vec![V2Action::RemoveNote {
+                    clip_id: wb.vm.selected_clip_id,
+                    note_id: expected
+                }]
+            );
+            assert!(wb.vm.midi_notes.iter().all(|n| n.id != expected));
+        }
+    }
+
+    #[test]
+    fn delete_in_the_editor_never_falls_through_to_a_whole_clip() {
+        for docked in [false, true] {
+            let mut wb = editor(docked);
+            let note = target(&wb, ID_PR_NOTE_BASE.child(102));
+            frame(&mut wb, &button_events(note.center(), 0.1));
+            let delete = [InputEvent::Key {
+                key: Key::Delete,
+                mods: Modifiers::default(),
+            }];
+            let first = frame(&mut wb, &delete);
+            assert!(
+                first
+                    .iter()
+                    .any(|a| matches!(a, V2Action::RemoveNote { note_id: 102, .. })),
+                "{docked} {first:?}"
+            );
+            let second = frame(&mut wb, &delete);
+            assert!(
+                second.iter().all(|a| !matches!(
+                    a,
+                    V2Action::DeleteSelectedClip
+                        | V2Action::DeleteSelectedTrack
+                        | V2Action::RemoveNote { .. }
+                )),
+                "{docked} {second:?}"
+            );
+            assert_eq!(wb.vm.midi_notes.len(), 1);
+            assert!(wb.vm.effective_selected_note_ids().is_empty());
+        }
+    }
+
+    #[test]
+    fn erasing_does_not_insert_notes_on_double_click_or_move_them_with_drag() {
+        let mut wb = editor(false);
+        let eraser = target(&wb, ID_PR_SLICE);
+        frame(&mut wb, &button_events(eraser.center(), 0.1));
+        assert_eq!(wb.vm.edit_tool, EditTool::Slice);
+        let g = target(&wb, ID_PR_GRID);
+        let double = [
+            button_events(g.center(), 0.6),
+            button_events(g.center(), 0.71),
+        ]
+        .concat();
+        let actions = frame(&mut wb, &double);
+        assert!(
+            actions
+                .iter()
+                .all(|a| !matches!(a, V2Action::AddNote { .. })),
+            "{actions:?}"
+        );
+        let n = target(&wb, ID_PR_NOTE_BASE.child(101)).center();
+        let [down, _] = button_events(n, 1.1);
+        let [_, up] = button_events(g.center(), 1.4);
+        let dragged = frame(
+            &mut wb,
+            &[
+                down,
+                InputEvent::PointerMove {
+                    pos: g.center(),
+                    time: 1.2,
+                },
+                up,
+            ],
+        );
+        assert!(
+            dragged.iter().all(|a| !matches!(
+                a,
+                V2Action::EditNote { .. } | V2Action::RemoveNote { .. } | V2Action::AddNote { .. }
+            )),
+            "{dragged:?}"
+        );
+        let erased = frame(&mut wb, &button_events(n, 2.1));
+        assert!(
+            erased
+                .iter()
+                .any(|a| matches!(a, V2Action::RemoveNote { note_id: 101, .. })),
+            "{erased:?}"
+        );
+        assert!(wb.vm.effective_selected_note_ids().is_empty());
+    }
+
+    #[test]
+    fn note_audition_without_audio_routing_does_not_mimic_a_working_switch() {
+        let mut wb = editor(false);
+        let audition = target(&wb, ID_PR_AUDITION);
+        let hover = wb.hit_stack().hit(audition.center(), Sense::HOVER).unwrap();
+        assert_eq!(hover.cursor, CursorIcon::NotAllowed);
+        assert!(!hover.sense.contains(Sense::CLICK));
+        frame(
+            &mut wb,
+            &[InputEvent::PointerMove {
+                pos: audition.center(),
+                time: 0.1,
+            }],
+        );
+        let hint = wb.workspace.hover_hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("不可用"), "{hint}");
+        frame(&mut wb, &button_events(audition.center(), 0.2));
+        assert!(!wb.vm.pr_audition);
+    }
+
+    #[test]
+    fn collapsed_chords_keep_their_full_harmony_available_on_hover() {
+        let mut wb = editor(false);
+        let g = target(&wb, ID_PR_GRID);
+        let pos = Point::new(g.x + g.width * 1.5 / 20., g.y - 13.);
+        frame(&mut wb, &[InputEvent::PointerMove { pos, time: 0.1 }]);
+        let text = wb.workspace.hover_hint.as_deref().unwrap_or_default();
+        assert!(text.contains("Ebsus2") && text.contains("bIII"), "{text}");
+    }
+}
+
+#[test]
+fn short_docks_keep_notes_and_the_grid_inside_the_preview() {
+    let vm = score(20.);
+    for w in [260., 344., 464., 844.] {
+        for h in [84., 98., 106., 120., 156., 161., 220., 259.] {
+            let l = layout_piano_roll(Rect::new(10., 10., w, h), &vm);
+            assert!(
+                l.grid_rect.bottom() <= l.upper_sheet.bottom() + 0.01,
+                "{:?} {:?}",
+                l.upper_sheet,
+                l.grid_rect
+            );
+            assert!(l.grid_rect.height >= 24.);
+            assert!(l.grid_rect.y >= l.tool_seg.bottom());
+        }
+    }
+}

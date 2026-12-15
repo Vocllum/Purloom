@@ -326,7 +326,7 @@ pub(crate) fn paint_expression_and_automation(
     paint_automation_section(ctx, layout, vm, input, track_color, ph_norm, &mut overlay);
 }
 
-fn lane_label(kind: ExprLaneKind) -> &'static str {
+pub(crate) fn lane_label(kind: ExprLaneKind) -> &'static str {
     match kind {
         ExprLaneKind::Velocity => "力度",
         ExprLaneKind::Chance => "概率",

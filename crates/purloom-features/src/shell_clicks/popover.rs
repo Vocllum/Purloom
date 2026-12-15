@@ -2022,6 +2022,9 @@ impl V2Workbench {
                 }
                 ContextTarget::MidiNote { clip_id, note_id } => {
                     self.vm.midi_notes.retain(|n| n.id != *note_id);
+                    self.vm.selected_note_ids.clear();
+                    self.input
+                        .set_focus(Some(piano_roll::ID_PR_GRID), &mut Vec::new());
                     actions.push(V2Action::RemoveNote {
                         clip_id: *clip_id,
                         note_id: *note_id,

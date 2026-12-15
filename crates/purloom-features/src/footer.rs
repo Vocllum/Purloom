@@ -15,7 +15,7 @@ use purloom_widgets::{
     FloatGlassOptions, Icon, PaintCtx, PillVariant, SegmentItem, WidgetState,
 };
 
-use crate::snapshot::{ExprLaneKind, StudioViewModel, ViewMode};
+use crate::snapshot::{StudioViewModel, ViewMode};
 
 pub const FOOTER_H: f32 = space::FOOTER_H;
 
@@ -1015,16 +1015,12 @@ pub fn default_hint_for_vm(vm: &StudioViewModel) -> HintSegments {
         }
         ViewMode::Edit => {
             let clip_name = vm.selected_clip().map_or("钢琴卷帘", |c| c.title.as_str());
-            let sel_cnt = vm.midi_notes.iter().filter(|n| n.selected).count();
-            let lane_lbl = match vm.expr_lane {
-                ExprLaneKind::Velocity => "力度",
-                ExprLaneKind::Chance => "概率",
-                ExprLaneKind::Gain => "增益",
-                ExprLaneKind::Pan => "声像",
-                ExprLaneKind::Timbre => "音色",
-                ExprLaneKind::Pressure => "触后",
-                ExprLaneKind::Pitch => "音高",
+            let sel_cnt = if vm.selected_note_ids.is_empty() {
+                vm.midi_notes.iter().filter(|n| n.selected).count()
+            } else {
+                vm.selected_note_ids.len()
             };
+            let lane_lbl = crate::piano_roll::lane_label(vm.expr_lane);
             let val = if sel_cnt > 0 {
                 format!("已选 {sel_cnt} 音符 · {lane_lbl}")
             } else {
@@ -1035,7 +1031,7 @@ pub fn default_hint_for_vm(vm: &StudioViewModel) -> HintSegments {
                 control_name: clip_name.to_owned(),
                 value_mod: val,
                 is_modulated: false,
-                modifiers: "双击添加音符 · Shift+单击多选 · Del 删除".to_owned(),
+                modifiers: crate::piano_roll::tool_hint(vm.edit_tool).to_owned(),
             }
         }
         ViewMode::Comp => {
@@ -1288,7 +1284,18 @@ fn paint_hint_bar(ctx: &mut PaintCtx<'_>, hint_rect: Rect, segs: &HintSegments) 
         x = chip_r.right();
     }
 
-    if draw_mod_w > 0.0 && !segs.modifiers.is_empty() {
+    let mut modifiers = segs.modifiers.as_str();
+    if draw_mod_w > 0.0 && draw_mod_w < mod_w {
+        let room = (hint_rect.right() - x - sep_dot_w).min(draw_mod_w);
+        while ctx.text.measure(modifiers, mod_style).0 > room {
+            let Some((head, _)) = modifiers.rsplit_once(" · ") else {
+                modifiers = "";
+                break;
+            };
+            modifiers = head;
+        }
+    }
+    if draw_mod_w > 0.0 && !modifiers.is_empty() {
         let sr = Rect::new(x, hint_rect.y, sep_dot_w, hint_rect.height);
         ctx.text.draw_label(
             sep_dot,
@@ -1306,7 +1313,7 @@ fn paint_hint_bar(ctx: &mut PaintCtx<'_>, hint_rect: Rect, segs: &HintSegments) 
             hint_rect.height,
         );
         ctx.text.draw_label(
-            &segs.modifiers,
+            modifiers,
             mod_style,
             mr,
             TextAlign::Start,
