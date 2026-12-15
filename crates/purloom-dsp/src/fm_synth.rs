@@ -148,11 +148,8 @@ impl FmOperator {
     }
 
     #[inline]
-    fn step(&mut self, base_hz: f64, inv_sr: f64, phase_mod_rad: f64) -> f64 {
+    fn step(&mut self, dt: f64, phase_mod_rad: f64) -> f64 {
         let env = f64::from(self.env.next_level());
-        let freq = (base_hz * f64::from(self.params.ratio) + f64::from(self.params.detune_hz))
-            .clamp(0.0, 0.49 / inv_sr);
-        let dt = freq * inv_sr;
         let out = (TAU * self.phase + phase_mod_rad).sin() * env * f64::from(self.params.level);
         self.phase += dt;
         if self.phase >= 1.0 {
@@ -190,6 +187,9 @@ pub struct FmVoice {
     frequency_hz: f32,
     velocity: f32,
     ops: [FmOperator; FM_OPERATORS],
+    pan_gains: [(f32, f32); FM_OPERATORS],
+    cached_steps: Option<[f64; FM_OPERATORS]>,
+    can_cache_steps: bool,
     fb_prev1: f64,
     fb_prev2: f64,
 }
@@ -241,7 +241,7 @@ impl FmVoice {
                 release: 0.18,
             },
         ];
-        Self {
+        let mut voice = Self {
             sample_rate: sr,
             algorithm: FmAlgorithm::DualPairs,
             feedback: 0.15,
@@ -249,9 +249,15 @@ impl FmVoice {
             frequency_hz: 440.0,
             velocity: 1.0,
             ops: defaults.map(|p| FmOperator::new(p, sr)),
+            pan_gains: [(0.0, 0.0); FM_OPERATORS],
+            cached_steps: None,
+            can_cache_steps: false,
             fb_prev1: 0.0,
             fb_prev2: 0.0,
-        }
+        };
+        voice.refresh_step_inputs();
+        voice.refresh_pan_gains();
+        voice
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
@@ -259,6 +265,7 @@ impl FmVoice {
         for op in &mut self.ops {
             op.apply_env(self.sample_rate);
         }
+        self.refresh_step_inputs();
     }
 
     pub fn sample_rate(&self) -> f32 {
@@ -266,7 +273,10 @@ impl FmVoice {
     }
 
     pub fn set_algorithm(&mut self, algorithm: FmAlgorithm) {
-        self.algorithm = algorithm;
+        if self.algorithm != algorithm {
+            self.algorithm = algorithm;
+            self.refresh_pan_gains();
+        }
     }
 
     pub fn algorithm(&self) -> FmAlgorithm {
@@ -282,17 +292,40 @@ impl FmVoice {
     }
 
     pub fn set_stereo_spread(&mut self, spread: f32) {
-        self.stereo_spread = if spread.is_finite() {
+        let spread = if spread.is_finite() {
             spread.clamp(0.0, 1.0)
         } else {
             0.0
         };
+        if self.stereo_spread.to_bits() != spread.to_bits() {
+            self.stereo_spread = spread;
+            self.refresh_pan_gains();
+        }
+    }
+
+    fn refresh_pan_gains(&mut self) {
+        let count = self
+            .algorithm
+            .carrier_mask()
+            .into_iter()
+            .filter(|&carrier| carrier)
+            .count();
+        for (i, gains) in self.pan_gains[..count].iter_mut().enumerate() {
+            let pan = if count == 1 {
+                0.0
+            } else {
+                let offset = 2.0 * (i as f32) / ((count - 1) as f32) - 1.0;
+                offset * self.stereo_spread
+            };
+            *gains = equal_power_pan(pan);
+        }
     }
 
     pub fn set_operator(&mut self, index: usize, params: FmOperatorParams) {
         if let Some(op) = self.ops.get_mut(index) {
             op.params = params.sanitized();
             op.apply_env(self.sample_rate);
+            self.refresh_step_inputs();
         }
     }
 
@@ -301,11 +334,39 @@ impl FmVoice {
     }
 
     pub fn set_frequency(&mut self, hz: f32) {
-        self.frequency_hz = if hz.is_finite() {
+        let hz = if hz.is_finite() {
             hz.clamp(0.0, self.sample_rate * 0.49)
         } else {
             0.0
         };
+        if self.frequency_hz.to_bits() != hz.to_bits() {
+            self.frequency_hz = hz;
+            self.refresh_steps();
+        }
+    }
+
+    fn refresh_step_inputs(&mut self) {
+        self.can_cache_steps = !self.sample_rate.is_subnormal()
+            && !self.ops.iter().any(|op| op.params.detune_hz.is_subnormal());
+        self.refresh_steps();
+    }
+
+    fn refresh_steps(&mut self) {
+        // Subnormal conversions use the render thread's denormal mode.
+        self.cached_steps =
+            (self.can_cache_steps && !self.frequency_hz.is_subnormal()).then(|| self.phase_steps());
+    }
+
+    fn phase_steps(&self) -> [f64; FM_OPERATORS] {
+        let base_hz = f64::from(self.frequency_hz);
+        let inv_sr = 1.0 / f64::from(self.sample_rate);
+        let max_hz = 0.49 / inv_sr;
+        std::array::from_fn(|i| {
+            let params = &self.ops[i].params;
+            let freq = (base_hz * f64::from(params.ratio) + f64::from(params.detune_hz))
+                .clamp(0.0, max_hz);
+            freq * inv_sr
+        })
     }
 
     pub fn set_velocity(&mut self, velocity: f32) {
@@ -350,8 +411,7 @@ impl FmVoice {
     /// Generates one stereo frame `[left, right]` with zero heap allocations.
     #[inline]
     pub fn next_frame(&mut self) -> [f32; 2] {
-        let base_hz = f64::from(self.frequency_hz);
-        let inv_sr = 1.0 / f64::from(self.sample_rate);
+        let [dt0, dt1, dt2, dt3] = self.cached_steps.unwrap_or_else(|| self.phase_steps());
         let vel = f64::from(self.velocity);
         // Velocity modulates timbre slightly stronger than unity floor so soft notes stay clean.
         let mod_scale = MAX_MOD_RADIANS * (0.35 + 0.65 * vel);
@@ -359,46 +419,46 @@ impl FmVoice {
         // 2-sample average anti-hunting filter places a zero at Nyquist.
         let fb_smoothed = 0.5 * (self.fb_prev1 + self.fb_prev2);
         let fb_mod = fb_smoothed * f64::from(self.feedback) * MAX_FEEDBACK_RADIANS;
-        let y3 = self.ops[3].step(base_hz, inv_sr, fb_mod);
+        let y3 = self.ops[3].step(dt3, fb_mod);
         self.fb_prev2 = self.fb_prev1;
         self.fb_prev1 = flush_f64(y3);
 
         let (carriers, count): ([f64; FM_OPERATORS], usize) = match self.algorithm {
             FmAlgorithm::SerialStack => {
-                let y2 = self.ops[2].step(base_hz, inv_sr, y3 * mod_scale);
-                let y1 = self.ops[1].step(base_hz, inv_sr, y2 * mod_scale);
-                let y0 = self.ops[0].step(base_hz, inv_sr, y1 * mod_scale);
+                let y2 = self.ops[2].step(dt2, y3 * mod_scale);
+                let y1 = self.ops[1].step(dt1, y2 * mod_scale);
+                let y0 = self.ops[0].step(dt0, y1 * mod_scale);
                 ([y0, 0.0, 0.0, 0.0], 1)
             }
             FmAlgorithm::ParallelCarriers => {
-                let y2 = self.ops[2].step(base_hz, inv_sr, 0.0);
-                let y1 = self.ops[1].step(base_hz, inv_sr, 0.0);
-                let y0 = self.ops[0].step(base_hz, inv_sr, 0.0);
+                let y2 = self.ops[2].step(dt2, 0.0);
+                let y1 = self.ops[1].step(dt1, 0.0);
+                let y0 = self.ops[0].step(dt0, 0.0);
                 ([y0, y1, y2, y3], 4)
             }
             FmAlgorithm::DualPairs => {
-                let y2 = self.ops[2].step(base_hz, inv_sr, y3 * mod_scale);
-                let y1 = self.ops[1].step(base_hz, inv_sr, 0.0);
-                let y0 = self.ops[0].step(base_hz, inv_sr, y1 * mod_scale);
+                let y2 = self.ops[2].step(dt2, y3 * mod_scale);
+                let y1 = self.ops[1].step(dt1, 0.0);
+                let y0 = self.ops[0].step(dt0, y1 * mod_scale);
                 ([y0, y2, 0.0, 0.0], 2)
             }
             FmAlgorithm::BranchModulators => {
-                let y2 = self.ops[2].step(base_hz, inv_sr, 0.0);
-                let y1 = self.ops[1].step(base_hz, inv_sr, 0.0);
-                let y0 = self.ops[0].step(base_hz, inv_sr, (y1 + y2 + y3) * mod_scale * 0.5);
+                let y2 = self.ops[2].step(dt2, 0.0);
+                let y1 = self.ops[1].step(dt1, 0.0);
+                let y0 = self.ops[0].step(dt0, (y1 + y2 + y3) * mod_scale * 0.5);
                 ([y0, 0.0, 0.0, 0.0], 1)
             }
             FmAlgorithm::StackPlusCarrier => {
-                let y2 = self.ops[2].step(base_hz, inv_sr, y3 * mod_scale);
-                let y1 = self.ops[1].step(base_hz, inv_sr, y2 * mod_scale);
-                let y0 = self.ops[0].step(base_hz, inv_sr, 0.0);
+                let y2 = self.ops[2].step(dt2, y3 * mod_scale);
+                let y1 = self.ops[1].step(dt1, y2 * mod_scale);
+                let y0 = self.ops[0].step(dt0, 0.0);
                 ([y0, y1, 0.0, 0.0], 2)
             }
             FmAlgorithm::ModulatorFan => {
                 let mod_sig = y3 * mod_scale;
-                let y2 = self.ops[2].step(base_hz, inv_sr, mod_sig);
-                let y1 = self.ops[1].step(base_hz, inv_sr, mod_sig);
-                let y0 = self.ops[0].step(base_hz, inv_sr, mod_sig);
+                let y2 = self.ops[2].step(dt2, mod_sig);
+                let y1 = self.ops[1].step(dt1, mod_sig);
+                let y0 = self.ops[0].step(dt0, mod_sig);
                 ([y0, y1, y2, 0.0], 3)
             }
         };
@@ -406,14 +466,7 @@ impl FmVoice {
         let norm = (vel as f32) / (count as f32);
         let mut left = 0.0f32;
         let mut right = 0.0f32;
-        for (i, &c) in carriers.iter().take(count).enumerate() {
-            let pan = if count == 1 {
-                0.0
-            } else {
-                let offset = 2.0 * (i as f32) / ((count - 1) as f32) - 1.0;
-                offset * self.stereo_spread
-            };
-            let (gl, gr) = equal_power_pan(pan);
+        for (&c, &(gl, gr)) in carriers.iter().take(count).zip(&self.pan_gains) {
             let sample = (c as f32) * norm;
             left += sample * gl;
             right += sample * gr;
@@ -429,6 +482,231 @@ impl FmVoice {
             let [l, r] = self.next_frame();
             left[i] = l;
             right[i] = r;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scalar_frame(voice: &mut FmVoice) -> [f32; 2] {
+        let base_hz = f64::from(voice.frequency_hz);
+        let inv_sr = 1.0 / f64::from(voice.sample_rate);
+        let vel = f64::from(voice.velocity);
+        let mod_scale = MAX_MOD_RADIANS * (0.35 + 0.65 * vel);
+
+        let fb_smoothed = 0.5 * (voice.fb_prev1 + voice.fb_prev2);
+        let fb_mod = fb_smoothed * f64::from(voice.feedback) * MAX_FEEDBACK_RADIANS;
+        let ops = &mut voice.ops;
+        let mut step = |index: usize, phase_mod_rad: f64| {
+            let op = &mut ops[index];
+            let env = f64::from(op.env.next_level());
+            let freq = (base_hz * f64::from(op.params.ratio) + f64::from(op.params.detune_hz))
+                .clamp(0.0, 0.49 / inv_sr);
+            let dt = freq * inv_sr;
+            let out = (TAU * op.phase + phase_mod_rad).sin() * env * f64::from(op.params.level);
+            op.phase += dt;
+            if op.phase >= 1.0 {
+                op.phase -= op.phase.floor();
+            }
+            out
+        };
+        let y3 = step(3, fb_mod);
+        voice.fb_prev2 = voice.fb_prev1;
+        voice.fb_prev1 = flush_f64(y3);
+
+        let (carriers, count): ([f64; FM_OPERATORS], usize) = match voice.algorithm {
+            FmAlgorithm::SerialStack => {
+                let y2 = step(2, y3 * mod_scale);
+                let y1 = step(1, y2 * mod_scale);
+                let y0 = step(0, y1 * mod_scale);
+                ([y0, 0.0, 0.0, 0.0], 1)
+            }
+            FmAlgorithm::ParallelCarriers => {
+                let y2 = step(2, 0.0);
+                let y1 = step(1, 0.0);
+                let y0 = step(0, 0.0);
+                ([y0, y1, y2, y3], 4)
+            }
+            FmAlgorithm::DualPairs => {
+                let y2 = step(2, y3 * mod_scale);
+                let y1 = step(1, 0.0);
+                let y0 = step(0, y1 * mod_scale);
+                ([y0, y2, 0.0, 0.0], 2)
+            }
+            FmAlgorithm::BranchModulators => {
+                let y2 = step(2, 0.0);
+                let y1 = step(1, 0.0);
+                let y0 = step(0, (y1 + y2 + y3) * mod_scale * 0.5);
+                ([y0, 0.0, 0.0, 0.0], 1)
+            }
+            FmAlgorithm::StackPlusCarrier => {
+                let y2 = step(2, y3 * mod_scale);
+                let y1 = step(1, y2 * mod_scale);
+                let y0 = step(0, 0.0);
+                ([y0, y1, 0.0, 0.0], 2)
+            }
+            FmAlgorithm::ModulatorFan => {
+                let mod_sig = y3 * mod_scale;
+                let y2 = step(2, mod_sig);
+                let y1 = step(1, mod_sig);
+                let y0 = step(0, mod_sig);
+                ([y0, y1, y2, 0.0], 3)
+            }
+        };
+
+        let norm = (vel as f32) / (count as f32);
+        let mut left = 0.0f32;
+        let mut right = 0.0f32;
+        for (i, &c) in carriers.iter().take(count).enumerate() {
+            let pan = if count == 1 {
+                0.0
+            } else {
+                let offset = 2.0 * (i as f32) / ((count - 1) as f32) - 1.0;
+                offset * voice.stereo_spread
+            };
+            let (gl, gr) = equal_power_pan(pan);
+            let sample = (c as f32) * norm;
+            left += sample * gl;
+            right += sample * gr;
+        }
+
+        [flush_f32(left), flush_f32(right)]
+    }
+
+    fn compare_frame(actual: &mut FmVoice, scalar: &mut FmVoice) {
+        let got = std::hint::black_box(&mut *actual).next_frame();
+        let want = scalar_frame(std::hint::black_box(&mut *scalar));
+        assert_eq!(
+            got.map(f32::to_bits),
+            want.map(f32::to_bits),
+            "{:?}",
+            actual.algorithm
+        );
+        for (a, b) in actual.ops.iter().zip(&scalar.ops) {
+            if !(a.phase.is_nan() && b.phase.is_nan()) {
+                assert_eq!(a.phase.to_bits(), b.phase.to_bits());
+            }
+        }
+        assert_eq!(actual.fb_prev1.to_bits(), scalar.fb_prev1.to_bits());
+        assert_eq!(actual.fb_prev2.to_bits(), scalar.fb_prev2.to_bits());
+    }
+
+    #[test]
+    fn fm_frames_match_scalar_through_automation() {
+        let mut actual = FmVoice::default();
+        let mut scalar = actual;
+        actual.note_on(440.0, 1.0);
+        scalar.note_on(440.0, 1.0);
+        for _ in 0..384 {
+            compare_frame(&mut actual, &mut scalar);
+        }
+        for index in 0..FmAlgorithm::COUNT {
+            for i in 0..1024 {
+                for voice in [&mut actual, &mut scalar] {
+                    match i {
+                        0 => {
+                            voice.set_algorithm(FmAlgorithm::from_index(index));
+                            voice.set_sample_rate(44_100.0);
+                            voice.note_on(220.37, 0.8);
+                            voice.set_feedback(0.35);
+                        }
+                        32 => voice.set_stereo_spread(index as f32 / 5.0),
+                        240 => voice.set_operator(
+                            2,
+                            FmOperatorParams {
+                                ratio: 7.31,
+                                detune_hz: -11.36,
+                                level: 0.83,
+                                attack: 0.008,
+                                decay: 0.003,
+                                ..FmOperatorParams::default()
+                            },
+                        ),
+                        400..=520 => {
+                            voice.set_frequency(109.83 + i as f32 * 9.27);
+                            voice.set_velocity((i - 400) as f32 / 120.0);
+                            voice.set_feedback((520 - i) as f32 / 120.0);
+                        }
+                        521 => voice.set_sample_rate(8_003.5),
+                        621 => voice.set_sample_rate(96_000.0),
+                        650 => voice.note_off(),
+                        730 => voice.reset(),
+                        731 => voice.note_on(f32::MAX, 0.49),
+                        _ => {}
+                    }
+                }
+                compare_frame(&mut actual, &mut scalar);
+            }
+        }
+    }
+
+    #[test]
+    fn fm_frames_match_scalar_at_parameter_edges() {
+        let mut actual = FmVoice::default();
+        let mut scalar = actual;
+        for edge in [-0.0_f32, f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -27.0] {
+            for voice in [&mut actual, &mut scalar] {
+                voice.set_sample_rate(edge);
+                voice.note_on(0.0, 0.85);
+                voice.set_stereo_spread(0.0);
+                voice.set_frequency(edge);
+                voice.set_stereo_spread(edge);
+                let zero = if edge.to_bits() == (-0.0_f32).to_bits() {
+                    -0.0_f32
+                } else {
+                    0.0_f32
+                };
+                assert_eq!(voice.frequency_hz.to_bits(), zero.to_bits());
+                assert_eq!(voice.stereo_spread.to_bits(), zero.to_bits());
+                voice.set_feedback(edge);
+                voice.set_operator(
+                    0,
+                    FmOperatorParams {
+                        ratio: edge,
+                        detune_hz: if edge.is_finite() { -0.0 } else { edge },
+                        level: 0.7,
+                        ..FmOperatorParams::default()
+                    },
+                );
+            }
+            for i in 0..384 {
+                if i == 256 {
+                    actual.set_velocity(edge);
+                    scalar.set_velocity(edge);
+                }
+                compare_frame(&mut actual, &mut scalar);
+            }
+        }
+    }
+
+    #[test]
+    fn fm_frames_match_scalar_across_denormal_modes() {
+        let tiny = std::hint::black_box(f32::from_bits(0x40_0000));
+        for case in 0..3 {
+            let mut actual = FmVoice::new(48_000.0);
+            actual.note_on(0.0, 1.0);
+            match case {
+                0 => actual.set_frequency(tiny),
+                1 => actual.set_operator(
+                    0,
+                    FmOperatorParams {
+                        detune_hz: tiny,
+                        ..FmOperatorParams::default()
+                    },
+                ),
+                _ => actual.set_sample_rate(tiny),
+            }
+            let mut scalar = actual;
+            compare_frame(&mut actual, &mut scalar);
+            {
+                let _guard = crate::DenormalGuard::enter();
+                compare_frame(&mut actual, &mut scalar);
+            }
+            actual.reset();
+            scalar.reset();
+            compare_frame(&mut actual, &mut scalar);
         }
     }
 }
