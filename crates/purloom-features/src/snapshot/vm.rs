@@ -389,6 +389,7 @@ impl StudioViewModel {
             });
         }
         let mut clips = Vec::new();
+        let mut trim_clocks = std::collections::BTreeMap::new();
         for clip in project.clips().values() {
             let tr_vm = tracks.iter().find(|t| t.id == clip.track.0);
             let hue = tr_vm.map_or(ClipHue::Blue, |t| t.hue);
@@ -441,6 +442,11 @@ impl StudioViewModel {
                 gain_db: mix.map_or(0.0, |m| m.gain_db),
                 transpose,
                 fine_pitch_cents,
+                audio_trim: Some(super::AudioTrimVm::from_project(
+                    project,
+                    *clip,
+                    &mut trim_clocks,
+                )),
                 source_offset_ticks: clip.source_offset,
                 source_rate_hz: project
                     .assets()
@@ -494,6 +500,7 @@ impl StudioViewModel {
                 gain_db: mix.map_or(0.0, |m| m.gain_db),
                 transpose: mix.map_or(0, |m| m.pitch_semitones.round() as i32),
                 fine_pitch_cents: 0,
+                audio_trim: None,
                 source_offset_ticks: 0,
                 source_rate_hz: 0,
                 loop_enabled: mix.is_some_and(|m| m.loop_enabled),

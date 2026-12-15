@@ -283,6 +283,7 @@ pub struct ClipVm {
     pub fine_pitch_cents: i32,
     pub source_offset_ticks: i64,
     pub source_rate_hz: u32,
+    pub audio_trim: Option<super::AudioTrimVm>,
     pub loop_enabled: bool,
     pub stretch_mode: String,
     pub peaks: Vec<(f32, f32)>,
@@ -1409,6 +1410,11 @@ pub enum V2Action {
     SetClipColor {
         clip_id: u64,
         custom_color: Option<[u8; 4]>,
+    },
+    TrimAudioEdge {
+        source: purloom_core::Clip,
+        left: bool,
+        at_tick: i64,
     },
     SetClipProperties {
         clip_id: u64,

@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod test_fixture;
 
+mod clip_trim;
+pub use clip_trim::AudioTrimVm;
 mod project;
 mod timeline;
 mod types;

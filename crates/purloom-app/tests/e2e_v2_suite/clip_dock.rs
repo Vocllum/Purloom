@@ -494,7 +494,7 @@ fn loop_fine_drag_moves_ticks_instead_of_fixed_four_four_fractions() {
     );
 }
 
-fn tone_editor(
+pub(super) fn tone_editor(
     dir: &crate::harness::TempDir,
     frequency: f32,
 ) -> (SilentE2eApp, purloom_core::ClipId) {

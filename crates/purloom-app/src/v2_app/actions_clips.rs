@@ -240,6 +240,29 @@ impl V2Controller {
                 };
                 self.record_applied_message(applied.message);
             }
+            V2Action::TrimAudioEdge {
+                source,
+                left,
+                at_tick,
+            } => {
+                if !self.studio.is_open() {
+                    return;
+                }
+                self.finish_active_gesture();
+                let Some(commands) = crate::editor::audio_edge_commands(
+                    self.studio.project(),
+                    *source,
+                    *left,
+                    Tick(*at_tick),
+                ) else {
+                    self.record_error("片段已改变或裁剪范围无效，请重新拖动边缘");
+                    return;
+                };
+                if !commands.is_empty() {
+                    let applied = self.studio.commit(CoreCommand::Batch(commands));
+                    self.record_applied_message(applied.message);
+                }
+            }
             V2Action::SetClipProperties {
                 clip_id,
                 start_tick,

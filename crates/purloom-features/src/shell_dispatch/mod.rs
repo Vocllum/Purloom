@@ -1,6 +1,7 @@
 //! Press, drag, scroll, hover-hint, and key dispatch for `V2Workbench`
 //! (clicks live in `shell_clicks`).
 
+mod audio_edge;
 mod browser_keys;
 mod dock_scroll;
 mod drag;

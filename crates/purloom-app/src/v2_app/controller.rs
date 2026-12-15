@@ -1060,6 +1060,7 @@ impl V2Controller {
             | V2Action::MoveClip { .. }
             | V2Action::CreateClip { .. }
             | V2Action::SetClipColor { .. }
+            | V2Action::TrimAudioEdge { .. }
             | V2Action::SetClipProperties { .. }
             | V2Action::SplitSelectedClip
             | V2Action::SplitSelectedAt(_)

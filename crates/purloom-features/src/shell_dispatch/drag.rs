@@ -17,12 +17,13 @@ use crate::snapshot::{
     V2Action,
 };
 
-use super::{ActiveDrag, FINE_SLIDER_MUL, MIXER_FADER_CAP_H};
+use super::{audio_edge::AudioEdge, ActiveDrag, FINE_SLIDER_MUL, MIXER_FADER_CAP_H};
 
 #[derive(Clone, Copy, Debug)]
 struct ClipDragSession {
     key: (u64, u64, u64, u64),
     zone: SmartClipZone,
+    audio_edge: Option<AudioEdge>,
     is_slice: bool,
     orig_start_tick: f64,
     group_move: bool,
@@ -155,6 +156,7 @@ fn init_clip_drag_session(
     let session = ClipDragSession {
         key,
         zone,
+        audio_edge: clip_opt.and_then(|c| AudioEdge::new(c, zone)),
         is_slice,
         orig_start_tick: start_tick,
         group_move: zone == SmartClipZone::Move
@@ -191,6 +193,11 @@ fn emit_clip_zone_action(
     let Some(c) = vm.clips.iter().find(|c| c.id == clip_id) else {
         return;
     };
+    if matches!(zone, SmartClipZone::TrimLeft | SmartClipZone::TrimRight)
+        && c.kind == crate::snapshot::ClipKindVm::Audio
+    {
+        return;
+    }
     match zone {
         SmartClipZone::Move => actions.push(V2Action::MoveClip {
             clip_id,
@@ -581,10 +588,22 @@ impl V2Workbench {
             clip_id,
             start_tick,
             cur_tick,
-            drop_track: Some(target),
+            drop_track,
             ..
         }) = self.drag
         else {
+            return;
+        };
+        let key = clip_drag_key(clip_id, self.last_press_pos, start_tick);
+        if let Some(edge) = CLIP_DRAG_SESSION.with(|slot| {
+            slot.borrow()
+                .filter(|s| s.key == key)
+                .and_then(|s| s.audio_edge)
+        }) {
+            edge.paint(layout, overlay, color);
+            return;
+        }
+        let Some(target) = drop_track else {
             return;
         };
         let Some(anchor) = self.vm.clips.iter().find(|clip| clip.id == clip_id) else {
@@ -915,7 +934,7 @@ impl V2Workbench {
                     clip_id, duplicate, ..
                 } = &drag
                 {
-                    if s.is_slice || *duplicate || s.group_move {
+                    if s.is_slice || *duplicate || s.group_move || s.audio_edge.is_some() {
                         return;
                     }
                     if s.zone == SmartClipZone::TimeSelect {
@@ -1013,6 +1032,10 @@ impl V2Workbench {
                             actions.push(V2Action::SelectClip(clip_id));
                             actions.push(V2Action::SetPlayheadTick(s.cur_slice_tick));
                             actions.push(V2Action::SplitSelectedClip);
+                        }
+                    } else if let Some(edge) = s.audio_edge {
+                        if let Some(action) = edge.action(&self.vm) {
+                            actions.push(action);
                         }
                     } else if s.zone == SmartClipZone::TimeSelect {
                         if s.cur_sel_hi > s.cur_sel_lo + 1.0 {
@@ -1284,6 +1307,15 @@ impl V2Workbench {
                         self.workspace.hover_hint = Some(format!(
                             "切片 › 小节 {bar_num:.2} · 释放分割 / Shift 精调 / Esc 取消"
                         ));
+                    } else if let Some(edge) = &mut session.audio_edge {
+                        session.raw_tick += dt_ticks;
+                        let at =
+                            if self.vm.arr_snap_enabled && !fine && edge.inside(session.raw_tick) {
+                                snap_arranger_tick(&self.vm, al, session.raw_tick, Some(clip_id))
+                            } else {
+                                session.raw_tick
+                            };
+                        self.workspace.hover_hint = Some(edge.update(&self.vm, at));
                     } else {
                         match session.zone {
                             SmartClipZone::Move => {
@@ -2351,7 +2383,6 @@ mod tests {
             .expect("clip hit")
             .rect;
 
-        // 1. Right-edge trim emits SetClipProperties Begin/Update/End and Esc reverts cleanly.
         let right_edge = Point::new(cr.right() - 2.5, cr.center().y);
         let out_trim = wb.frame(
             1440,
@@ -2364,16 +2395,12 @@ mod tests {
                 Modifiers::default(),
             ),
         );
-        assert!(out_trim.actions.iter().any(|a| matches!(
-            a,
-            V2Action::SetClipProperties {
-                clip_id,
-                length_ticks: Some(_),
-                phase: ControlPhase::End,
-                ..
-            } if *clip_id == cid
-        )));
-        assert!(wb.vm.clips[0].length_ticks < orig_len);
+        assert_eq!(out_trim.actions.iter().filter(|a|matches!(a,V2Action::TrimAudioEdge{source,left:false,at_tick}if source.id.0==cid && (*at_tick as f64)<orig_start+orig_len)).count(),1);
+        assert!(!out_trim
+            .actions
+            .iter()
+            .any(|a| matches!(a, V2Action::SetClipProperties { .. })));
+        assert_eq!(wb.vm.clips[0].length_ticks, orig_len);
 
         // Esc cancel on Left-edge trim restores start_tick & length_ticks without End.
         let cr2 = wb.hits.get(arranger::ID_CLIP_BASE.child(cid)).unwrap().rect;
@@ -2403,6 +2430,10 @@ mod tests {
         );
         assert!((wb.vm.clips[0].start_tick - orig_start).abs() < 1e-6);
         assert!((wb.vm.clips[0].length_ticks - len_before_cancel).abs() < 1e-6);
+        assert!(!out_cancel
+            .actions
+            .iter()
+            .any(|a| matches!(a, V2Action::TrimAudioEdge { .. })));
         assert!(!out_cancel.actions.iter().any(|a| matches!(
             a,
             V2Action::SetClipProperties {

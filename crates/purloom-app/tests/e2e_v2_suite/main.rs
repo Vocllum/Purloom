@@ -10,6 +10,7 @@
 //! and clean up temporary directories on drop.
 
 mod clip_dock;
+mod clip_edges;
 mod dock_scroll;
 mod harness;
 mod multi_clip;
