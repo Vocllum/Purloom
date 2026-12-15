@@ -594,6 +594,291 @@ fn midi_take_lane(
     id
 }
 
+fn mpe_comp_fixture() -> (Studio, TrackId, purloom_core::ClipId, NoteId) {
+    use purloom_core::{ExprBreakpoint, NoteExpression, SegmentCurve};
+
+    let mut studio = Studio::new();
+    let track = studio.track();
+    set_tempo(&mut studio, 120_000, &[]);
+    let clip = note_clip(&mut studio, track, 120, 1080);
+    let note = add_notes(&mut studio, clip, &[(120, 960, 64, 96)])[0];
+    let point = |offset, value| ExprBreakpoint::new(Tick(offset), value);
+    let held = |offset, value| ExprBreakpoint {
+        curve: SegmentCurve::Hold,
+        ..point(offset, value)
+    };
+    studio.run(Command::SetNoteExpression {
+        note,
+        expression: Some(NoteExpression {
+            release_velocity: 0,
+            pitch_envelope: vec![
+                held(0, -120.0),
+                point(120, -40.0),
+                ExprBreakpoint {
+                    curve: SegmentCurve::Curve { tension: -1.0 },
+                    ..point(240, 0.0)
+                },
+                held(480, 256.0),
+                point(660, -128.0),
+            ],
+            timbre_envelope: vec![
+                point(0, 0.125),
+                point(120, 0.25),
+                held(240, 0.75),
+                point(480, 0.5),
+            ],
+            pressure_envelope: vec![held(30, 0.25), point(120, 0.625), point(240, 0.875)],
+            ..Default::default()
+        }),
+    });
+    (studio, track, clip, note)
+}
+
+fn mpe_comp_select(
+    studio: &mut Studio,
+    track: TrackId,
+    clip: purloom_core::ClipId,
+    ranges: &[(i64, i64)],
+) {
+    let lane = midi_take_lane(studio, track, clip);
+    studio.run(Command::SetCompRegion {
+        take_lane: lane,
+        active_ranges: ranges
+            .iter()
+            .map(|&(start, end)| (Tick(240 + start), Tick(240 + end), clip))
+            .collect(),
+    });
+}
+
+fn mpe_comp_frame(offset: i64) -> i64 {
+    frame_of(240 + offset, RATE, &[(0, 120_000)])
+}
+
+fn mpe_values(table: &purloom_engine::EventTable, kind: EventKind) -> Vec<(i64, f32)> {
+    table
+        .events
+        .iter()
+        .filter(|e| e.kind == kind)
+        .map(|e| (e.frame, e.velocity))
+        .collect()
+}
+
+#[test]
+fn mpe_comp_cut_plays_one_initial_value_per_lane_and_keeps_the_active_shapes() {
+    let (mut studio, track, clip, note) = mpe_comp_fixture();
+    let f = mpe_comp_frame;
+    mpe_comp_select(&mut studio, track, clip, &[(360, 600), (720, 840)]);
+    let table = table_of(&studio.project, track, RATE);
+    assert!(table.events.iter().all(|e| e.note == note.0 && e.key == 64));
+    assert_eq!(
+        table
+            .events
+            .iter()
+            .copied()
+            .filter(|e| matches!(e.kind, EventKind::NoteOn | EventKind::NoteOff))
+            .collect::<Vec<_>>(),
+        [
+            gate_events(note, (64, 96), f(360), f(600)),
+            gate_events(note, (64, 96), f(720), f(840))
+        ]
+        .concat()
+    );
+
+    let pitch = mpe_values(&table, EventKind::PitchBend);
+    let pitch_start: Vec<_> = pitch
+        .iter()
+        .copied()
+        .take_while(|&(frame, _)| frame <= f(360))
+        .collect();
+    assert_eq!(pitch_start, [(f(360), 1.0)]);
+    let curved = pitch.partition_point(|&(frame, _)| frame < f(480));
+    assert!(curved > 4);
+    for &(frame, value) in &pitch[..curved] {
+        let progress = (frame - f(240)) as f64 / (f(480) - f(240)) as f64;
+        assert!(
+            (f64::from(value) - 256.0 * progress.powi(8)).abs() < 1e-5,
+            "{frame}: {value}"
+        );
+    }
+    assert_eq!(pitch[curved..], [(f(480), 256.0), (f(720), -128.0)]);
+    assert_eq!(
+        mpe_values(&table, EventKind::Timbre),
+        [(f(360), 0.75), (f(480), 0.5), (f(720), 0.5)]
+    );
+    assert_eq!(
+        mpe_values(&table, EventKind::Pressure),
+        [(f(360), 0.875), (f(720), 0.875)]
+    );
+}
+
+#[test]
+fn mpe_comp_cut_exactly_at_a_breakpoint_does_not_reattack_the_previous_value() {
+    let (mut studio, track, clip, _) = mpe_comp_fixture();
+    mpe_comp_select(&mut studio, track, clip, &[(240, 400)]);
+    let table = table_of(&studio.project, track, RATE);
+    let on = mpe_comp_frame(240);
+    for (kind, expected) in [
+        (EventKind::PitchBend, 0.0),
+        (EventKind::Timbre, 0.75),
+        (EventKind::Pressure, 0.875),
+    ] {
+        let at_start: Vec<_> = mpe_values(&table, kind)
+            .into_iter()
+            .take_while(|&(frame, _)| frame <= on)
+            .collect();
+        assert_eq!(at_start, [(on, expected)], "{kind:?}");
+    }
+}
+
+#[test]
+fn mpe_comp_with_the_whole_take_preserves_untrimmed_envelopes() {
+    let (mut studio, track, clip, _) = mpe_comp_fixture();
+    let plain = table_of(&studio.project, track, RATE);
+    let pressure = mpe_values(&plain, EventKind::Pressure);
+    assert_eq!(pressure.first(), Some(&(mpe_comp_frame(30), 0.25)));
+    assert_eq!(pressure.last(), Some(&(mpe_comp_frame(240), 0.875)));
+    mpe_comp_select(&mut studio, track, clip, &[(0, 960)]);
+    let whole = table_of(&studio.project, track, RATE);
+    assert_eq!(whole.events, plain.events);
+    assert_eq!(whole.offs, plain.offs);
+}
+
+#[test]
+fn mpe_comp_a_later_single_point_never_fires_in_the_previous_selection() {
+    use purloom_core::{ExprBreakpoint, NoteExpression};
+
+    let (mut studio, track, clip, note) = mpe_comp_fixture();
+    studio.run(Command::SetNoteExpression {
+        note,
+        expression: Some(NoteExpression {
+            pressure: 0.25,
+            pressure_envelope: vec![ExprBreakpoint::new(Tick(600), 0.625)],
+            ..Default::default()
+        }),
+    });
+    let f = mpe_comp_frame;
+    let all = table_of(&studio.project, track, RATE);
+    assert_eq!(mpe_values(&all, EventKind::Pressure), [(f(600), 0.625)]);
+
+    mpe_comp_select(
+        &mut studio,
+        track,
+        clip,
+        &[(120, 360), (480, 600), (720, 960)],
+    );
+    let picked = table_of(&studio.project, track, RATE);
+    assert_eq!(mpe_values(&picked, EventKind::Pressure), [(f(720), 0.625)]);
+}
+
+#[test]
+fn mpe_comp_clipped_source_does_not_advance_an_out_of_clip_point() {
+    use purloom_core::{ExprBreakpoint, NoteExpression};
+
+    let mut studio = Studio::new();
+    let track = studio.track();
+    set_tempo(&mut studio, 120_000, &[]);
+    let clip = note_clip(&mut studio, track, 120, 1080);
+    let note = add_notes(&mut studio, clip, &[(120, 1200, 64, 96)])[0];
+    studio.run(Command::SetNoteExpression {
+        note,
+        expression: Some(NoteExpression {
+            pressure_envelope: vec![ExprBreakpoint::new(Tick(1100), 0.625)],
+            ..Default::default()
+        }),
+    });
+    mpe_comp_select(&mut studio, track, clip, &[(480, 960)]);
+    let picked = table_of(&studio.project, track, RATE);
+    assert_eq!(&*picked.offs, &[(note.0, mpe_comp_frame(960))]);
+    assert!(mpe_values(&picked, EventKind::Pressure).is_empty());
+}
+
+fn mpe_quantized_window() -> purloom_engine::EventTable {
+    use purloom_core::{ExprBreakpoint, NoteExpression};
+
+    let (mut studio, track, clip, note) = mpe_comp_fixture();
+    set_tempo(&mut studio, 999_000, &[]);
+    studio.run(Command::SetNoteExpression {
+        note,
+        expression: Some(NoteExpression {
+            timbre_envelope: vec![
+                ExprBreakpoint::new(Tick(0), 0.125),
+                ExprBreakpoint::new(Tick(1), 0.5),
+                ExprBreakpoint::new(Tick(4), 0.75),
+            ],
+            pressure_envelope: vec![ExprBreakpoint::new(Tick(4), 0.625)],
+            ..Default::default()
+        }),
+    });
+    // [241,245) ticks becomes [120,122) frames; ticks 240 and 244 share those edges.
+    mpe_comp_select(&mut studio, track, clip, &[(1, 5)]);
+    let picked = table_of(&studio.project, track, 8_000);
+    assert_eq!(&*picked.offs, &[(note.0, 122)]);
+    picked
+}
+
+#[test]
+fn mpe_comp_cut_uses_latest_value_at_a_shared_start_frame() {
+    let picked = mpe_quantized_window();
+    assert_eq!(mpe_values(&picked, EventKind::Timbre), [(120, 0.5)]);
+}
+
+#[test]
+fn mpe_comp_cut_excludes_the_shared_end_frame() {
+    let picked = mpe_quantized_window();
+    assert!(mpe_values(&picked, EventKind::Pressure).is_empty());
+}
+
+#[test]
+fn mpe_comp_one_sample_gate_excludes_the_end_tick_but_interpolates_a_longer_ramp() {
+    use purloom_core::{ExprBreakpoint, NoteExpression};
+
+    let (mut studio, track, clip, note) = mpe_comp_fixture();
+    set_tempo(&mut studio, 999_000, &[]);
+    studio.run(Command::SetNoteExpression {
+        note,
+        expression: Some(NoteExpression {
+            timbre_envelope: vec![
+                ExprBreakpoint::new(Tick(0), 0.125),
+                ExprBreakpoint::new(Tick(2), 0.5),
+                ExprBreakpoint::new(Tick(3), 0.75),
+            ],
+            pressure_envelope: vec![
+                ExprBreakpoint::new(Tick(0), 0.25),
+                ExprBreakpoint::new(Tick(4), 0.75),
+            ],
+            ..Default::default()
+        }),
+    });
+    mpe_comp_select(&mut studio, track, clip, &[(2, 3)]);
+    let picked = table_of(&studio.project, track, 8_000);
+    assert_eq!(&*picked.offs, &[(note.0, 122)]);
+    assert_eq!(mpe_values(&picked, EventKind::Pressure), [(121, 0.5)]);
+    assert_eq!(mpe_values(&picked, EventKind::Timbre), [(121, 0.5)]);
+}
+
+#[test]
+fn mpe_comp_one_sample_attack_does_not_replay_the_next_tick() {
+    use purloom_core::{ExprBreakpoint, NoteExpression};
+
+    let (mut studio, track, clip, note) = mpe_comp_fixture();
+    set_tempo(&mut studio, 999_000, &[]);
+    studio.run(Command::SetNoteExpression {
+        note,
+        expression: Some(NoteExpression {
+            pitch_envelope: vec![
+                ExprBreakpoint::new(Tick(0), 300.0),
+                ExprBreakpoint::new(Tick(1), 700.0),
+                ExprBreakpoint::new(Tick(4), 900.0),
+            ],
+            ..Default::default()
+        }),
+    });
+    mpe_comp_select(&mut studio, track, clip, &[(0, 1)]);
+    let picked = table_of(&studio.project, track, 8_000);
+    assert_eq!(&*picked.offs, &[(note.0, 121)]);
+    assert_eq!(mpe_values(&picked, EventKind::PitchBend), [(120, 300.0)]);
+}
+
 #[test]
 fn midi_take_unselected_passes_do_not_spend_event_budget_or_mute_the_arrangement() {
     let mut studio = Studio::new();

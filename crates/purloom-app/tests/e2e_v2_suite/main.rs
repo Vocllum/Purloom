@@ -11,6 +11,7 @@
 
 mod dock_scroll;
 mod harness;
+mod mpe_render;
 mod multi_clip;
 mod phase2_loops;
 mod piano_expression;

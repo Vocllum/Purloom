@@ -145,22 +145,39 @@ fn extend_gates(
     extend_gates_range(project, gates, mpe, rates, clip, clip.start, Tick(clip_end));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sample_envelope(
     out: &mut Vec<PlanNoteEvent>,
     kind: EventKind,
-    note_id: u64,
-    key: u8,
+    gate: &Gate,
     note_start_tick: i64,
-    on: i64,
-    off: i64,
+    trim_end: Option<Tick>,
     rates: &RateMap,
     points: &[ExprBreakpoint],
 ) {
+    let Gate {
+        on,
+        off,
+        note: note_id,
+        key,
+        ..
+    } = *gate;
     if points.is_empty() || on >= off {
         return;
     }
     let frame_of = |offset: Tick| rates.frame_at(Tick(note_start_tick.saturating_add(offset.0)));
+    let in_window = |point: &ExprBreakpoint| trim_end.is_none_or(|end| point.offset_ticks < end);
+    // Quantization can expand a sub-sample gate to one frame. Its exclusive end
+    // tick must still be excluded, even if both ticks land on the same sample.
+    let points = if trim_end.is_some() {
+        if !in_window(&points[0]) || frame_of(points[0].offset_ticks) >= off {
+            return;
+        }
+        let next =
+            points.partition_point(|point| in_window(point) && frame_of(point.offset_ticks) <= on);
+        &points[next.saturating_sub(1)..]
+    } else {
+        points
+    };
     if points.len() == 1 {
         let f = frame_of(points[0].offset_ticks).clamp(on, off - 1);
         out.push(PlanNoteEvent {
@@ -179,7 +196,7 @@ fn sample_envelope(
         let raw_f1 = frame_of(p1.offset_ticks);
         let f0 = raw_f0.max(on);
         let f1 = raw_f1.min(off);
-        if f0 >= off {
+        if f0 >= off || !in_window(&p0) {
             break;
         }
         if f1 <= f0 || p0.curve == SegmentCurve::Hold || (p0.value - p1.value).abs() <= f32::EPSILON
@@ -213,7 +230,7 @@ fn sample_envelope(
     }
     if let Some(last) = points.last() {
         let last_f = frame_of(last.offset_ticks);
-        if (on..off).contains(&last_f) {
+        if in_window(last) && (on..off).contains(&last_f) {
             out.push(PlanNoteEvent {
                 frame: last_f,
                 kind,
@@ -234,14 +251,15 @@ fn extend_gates_range(
     window_start: Tick,
     window_end: Tick,
 ) {
-    let clip_end = clip.start.0.saturating_add(clip.length.0).min(window_end.0);
+    let clip_end = clip.start.0.saturating_add(clip.length.0);
     let inside = clip
         .notes()
         .iter()
         .take_while(|note| note.start.0 < clip.length.0);
     for note in inside.filter(|note| note.id.0 & LIVE_NOTE_BIT == 0) {
         let note_abs_start = clip.start.0.saturating_add(note.start.0);
-        let stop = note_abs_start.saturating_add(note.length.0).min(clip_end);
+        let note_end = note_abs_start.saturating_add(note.length.0);
+        let stop = note_end.min(clip_end).min(window_end.0);
         let start = note_abs_start.max(window_start.0);
         if stop <= start {
             continue;
@@ -274,80 +292,39 @@ fn extend_gates_range(
             }
             None => (base_vel, 0.0),
         };
-        gates.push(Gate {
+        let gate = Gate {
             on,
             off,
             note: note.id.0,
             key: note.key,
             velocity,
             release_velocity,
-        });
-
-        let Some(expr) = expr else {
-            continue;
         };
-        if !expr.pitch_envelope.is_empty() {
-            sample_envelope(
-                mpe,
-                EventKind::PitchBend,
-                note.id.0,
-                note.key,
-                note_abs_start,
-                on,
-                off,
-                rates,
-                &expr.pitch_envelope,
-            );
-        } else if expr.pitch_bend_cents != 0.0 {
-            mpe.push(PlanNoteEvent {
-                frame: on,
-                kind: EventKind::PitchBend,
-                note: note.id.0,
-                key: note.key,
-                velocity: expr.pitch_bend_cents,
-            });
+        if let Some(expr) = expr {
+            let trim_end =
+                (start > note_abs_start || stop < note_end).then_some(Tick(stop - note_abs_start));
+            for (kind, points, value) in [
+                (
+                    EventKind::PitchBend,
+                    &expr.pitch_envelope,
+                    expr.pitch_bend_cents,
+                ),
+                (EventKind::Timbre, &expr.timbre_envelope, expr.timbre),
+                (EventKind::Pressure, &expr.pressure_envelope, expr.pressure),
+            ] {
+                if !points.is_empty() {
+                    sample_envelope(mpe, kind, &gate, note_abs_start, trim_end, rates, points);
+                } else if value != 0.0 {
+                    mpe.push(PlanNoteEvent {
+                        frame: on,
+                        kind,
+                        note: note.id.0,
+                        key: note.key,
+                        velocity: value,
+                    });
+                }
+            }
         }
-        if !expr.timbre_envelope.is_empty() {
-            sample_envelope(
-                mpe,
-                EventKind::Timbre,
-                note.id.0,
-                note.key,
-                note_abs_start,
-                on,
-                off,
-                rates,
-                &expr.timbre_envelope,
-            );
-        } else if expr.timbre != 0.0 {
-            mpe.push(PlanNoteEvent {
-                frame: on,
-                kind: EventKind::Timbre,
-                note: note.id.0,
-                key: note.key,
-                velocity: expr.timbre,
-            });
-        }
-        if !expr.pressure_envelope.is_empty() {
-            sample_envelope(
-                mpe,
-                EventKind::Pressure,
-                note.id.0,
-                note.key,
-                note_abs_start,
-                on,
-                off,
-                rates,
-                &expr.pressure_envelope,
-            );
-        } else if expr.pressure != 0.0 {
-            mpe.push(PlanNoteEvent {
-                frame: on,
-                kind: EventKind::Pressure,
-                note: note.id.0,
-                key: note.key,
-                velocity: expr.pressure,
-            });
-        }
+        gates.push(gate);
     }
 }
