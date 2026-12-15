@@ -329,6 +329,7 @@ impl V2Workbench {
                         let pad = 8.0;
                         let usable = (row.lane.height - pad * 2.0).max(4.0);
                         let val = ((row.lane.bottom() - pad - pos.y) / usable).clamp(0.0, 1.0);
+                        let val = tr.auto_scale().value(val);
                         upsert_auto_point(&mut tr.auto_points, tick, val);
                         actions.push(V2Action::SetTrackAutoPoint {
                             track_id: tid,

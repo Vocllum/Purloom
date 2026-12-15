@@ -85,6 +85,7 @@ fn synth_master_track_vm(vm: &StudioViewModel) -> TrackVm {
         folded: false,
         auto_open: false,
         auto_label: String::new(),
+        auto_target: None,
         auto_source: String::new(),
         auto_readout: String::new(),
         auto_targets: Vec::new(),

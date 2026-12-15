@@ -190,6 +190,498 @@ mod recording_history {
         );
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AutomationFinish {
+        Release,
+        Escape,
+        OutputFaultAndCaptureLoss,
+    }
+
+    fn verify_take_while_holding_automation(looped: bool, finish: AutomationFinish) {
+        let escape = finish != AutomationFinish::Release;
+        let lost = finish == AutomationFinish::OutputFaultAndCaptureLoss;
+        use purloom_features::{arranger::ID_AUTO_LANE_BASE, ControlPhase};
+        use purloom_ui_core::{InputEvent, Key, Modifiers, PointerButton};
+
+        let mut rig = Rig::open("mpe-escape-take-boundary", 48_000);
+        if looped {
+            enable_loop_take_lanes(&mut rig);
+            rig.settle_audio();
+        }
+        let mut app = controller(&mut rig);
+        app.dispatch_actions(&[
+            V2Action::SelectTrack(rig.track.0),
+            V2Action::ToggleTrackAutomation(rig.track.0),
+            V2Action::ToggleRecord,
+        ]);
+        let before = app.studio().history().undo_len();
+        let original_lanes = app.studio().project().lanes().clone();
+        let port = rig.port();
+        port.advance(BLOCK_NS);
+        port.render(rig.block_frames() as usize);
+        rig.deliver_blocks(if looped { 150 } else { 100 });
+        let mut now = rig.now + 0.125;
+        app.step_logical(1280, 800, 1., 0.016, &[], now);
+        assert_eq!(
+            app.studio().recording_status().unwrap().phase,
+            RecordingPhase::Recording
+        );
+        let id = ID_AUTO_LANE_BASE.child(rig.track.0);
+        let hits = app.workbench().hit_stack();
+        let rect = hits.get(id).expect("armed track automation lane").rect;
+        let origin = purloom_gfx::Point::new(rect.x + 32., rect.center().y);
+        let moved = purloom_gfx::Point::new(origin.x + 36., origin.y - 5.);
+        now += 0.125;
+        let begin = app.step_logical(
+            1280,
+            800,
+            1.,
+            0.016,
+            &[
+                InputEvent::PointerDown {
+                    pos: origin,
+                    button: PointerButton::Primary,
+                    mods: Modifiers::default(),
+                    time: 0.1,
+                },
+                InputEvent::PointerMove {
+                    pos: moved,
+                    time: 0.2,
+                },
+            ],
+            now,
+        );
+        assert!(begin.frame.actions.iter().any(|action| matches!(
+            action, V2Action::SetTrackAutoPoint{track_id,phase:ControlPhase::Begin,..} if *track_id==rig.track.0
+        )), "{:?}", begin.frame.actions);
+
+        if lost {
+            port.out.emit(purloom_app::BackendEvent::Lost);
+        } else {
+            app.dispatch_actions(&[V2Action::ToggleRecord]);
+            assert_eq!(
+                app.studio().recording_status().unwrap().phase,
+                RecordingPhase::Stopping
+            );
+            rig.input
+                .deliver(port.clock.now_ns(), rig.next_frame, rig.block_frames());
+        }
+        let allow_finalize = Instant::now() + Duration::from_millis(900);
+        while app.studio().recording_activity() != RecordingActivity::Idle
+            && Instant::now() < allow_finalize
+        {
+            now += 0.125;
+            app.poll_and_sync(now);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let before_finish = app.studio().recording_activity();
+        let (event, expected_phase) = if lost {
+            (InputEvent::PointerCancel, ControlPhase::Cancel)
+        } else if escape {
+            (
+                InputEvent::Key {
+                    key: Key::Escape,
+                    mods: Modifiers::default(),
+                },
+                ControlPhase::Cancel,
+            )
+        } else {
+            (
+                InputEvent::PointerUp {
+                    pos: moved,
+                    button: PointerButton::Primary,
+                    time: 0.3,
+                },
+                ControlPhase::End,
+            )
+        };
+        now += 0.125;
+        let stop = app.step_logical(1280, 800, 1., 0.016, &[event], now);
+        assert!(stop.frame.actions.iter().any(|action| matches!(
+            action, V2Action::SetTrackAutoPoint{track_id, phase,..} if *track_id==rig.track.0 && *phase == expected_phase
+        )), "{:?}", stop.frame.actions);
+        let finished_lanes = app.studio().project().lanes().clone();
+        assert_eq!(finished_lanes == original_lanes, escape);
+
+        let deadline = Instant::now() + WATCHDOG;
+        while app.studio().recording_activity() != RecordingActivity::Idle {
+            now += 0.125;
+            assert!(
+                Instant::now() < deadline,
+                "take stuck behind the finished gesture"
+            );
+            app.poll_and_sync(now);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let project = app.studio().project();
+        assert_eq!(
+            project.assets().len(),
+            1,
+            "take lost: {before_finish:?}; {:?}",
+            app.notices()
+        );
+        if lost {
+            assert!(
+                app.notices()
+                    .iter()
+                    .any(|s| s.contains("录音在故障处中断，已保留前半段录音")),
+                "{:?}",
+                app.notices()
+            );
+        }
+        let asset = project.assets().values().next().unwrap();
+        let (spec, pcm) = read_wav_f32(&rig.temp.join("song").join(&asset.rel_path));
+        assert_eq!((spec.sample_rate, spec.channels), (48_000, 2));
+        assert_eq!(pcm.len() as u64, rig.next_frame * 2, "take truncated");
+        assert_eq!(max_abs_diff_from_ramp(&pcm, 0), 0.0);
+        assert_eq!(
+            app.studio().take_lanes(rig.track).len(),
+            if looped { 2 } else { 0 }
+        );
+        assert_eq!(
+            app.studio().history().undo_len(),
+            before + 1 + usize::from(!escape)
+        );
+        app.dispatch_actions(&[V2Action::Undo]);
+        assert!(app.studio().project().assets().is_empty());
+        assert!(app.studio().project().track(rig.track).is_some());
+        assert_eq!(app.studio().project().lanes(), &finished_lanes);
+        assert!(app.studio().take_lanes(rig.track).is_empty());
+        if !escape {
+            app.dispatch_actions(&[V2Action::Undo]);
+            assert_eq!(app.studio().project().lanes(), &original_lanes);
+            app.dispatch_actions(&[V2Action::Redo]);
+            assert_eq!(app.studio().project().lanes(), &finished_lanes);
+            assert!(app.studio().project().assets().is_empty());
+        }
+        app.dispatch_actions(&[V2Action::Redo]);
+        assert_eq!(app.studio().project().assets().len(), 1);
+        assert_eq!(
+            app.studio().take_lanes(rig.track).len(),
+            if looped { 2 } else { 0 }
+        );
+    }
+
+    #[test]
+    fn ui_automation_lost_capture_preserves_pcm_salvaged_after_output_fault() {
+        verify_take_while_holding_automation(false, AutomationFinish::OutputFaultAndCaptureLoss);
+    }
+
+    #[test]
+    fn ui_automation_escape_does_not_undo_a_finished_ordinary_take() {
+        verify_take_while_holding_automation(false, AutomationFinish::Escape);
+    }
+
+    #[test]
+    fn ui_automation_escape_does_not_discard_a_waiting_loop_take() {
+        verify_take_while_holding_automation(true, AutomationFinish::Escape);
+    }
+
+    #[test]
+    fn ui_automation_release_commits_a_distinct_history_item_before_a_recording() {
+        verify_take_while_holding_automation(false, AutomationFinish::Release);
+    }
+
+    #[test]
+    fn ui_automation_release_does_not_nest_a_loop_take_group() {
+        verify_take_while_holding_automation(true, AutomationFinish::Release);
+    }
+
+    fn finish_track_auto_as_touch_playback_starts(cancel: bool) {
+        use purloom_app::studio::AutoWriteMode;
+        use purloom_features::{arranger::ID_AUTO_LANE_BASE, ControlPhase};
+        use purloom_ui_core::{InputEvent, Key, Modifiers, PointerButton};
+
+        let mut rig = Rig::open("arranger-touch-play-drag", 48_000);
+        let mut app = controller(&mut rig);
+        app.dispatch_actions(&[
+            V2Action::SelectTrack(rig.track.0),
+            V2Action::ToggleTrackAutomation(rig.track.0),
+        ]);
+        app.set_auto_write_mode(AutoWriteMode::Touch);
+        let mut now = rig.now + 0.125;
+        app.step_logical(1280, 800, 1., 0.016, &[], now);
+        assert_eq!(app.auto_write_mode(), AutoWriteMode::Touch);
+        assert!(app.studio().automation_write_enabled());
+        assert!(!app.vm().playing);
+
+        let before = app.studio().project().lanes().clone();
+        let history = app.studio().history().undo_len();
+        let lane = app
+            .workbench()
+            .hit_stack()
+            .get(ID_AUTO_LANE_BASE.child(rig.track.0))
+            .expect("arranger automation lane")
+            .rect;
+        let from = purloom_gfx::Point::new(lane.x + 32., lane.center().y);
+        let to = purloom_gfx::Point::new(from.x + 36., from.y - 5.);
+        now += 0.125;
+        let begin = app.step_logical(
+            1280,
+            800,
+            1.,
+            0.016,
+            &[
+                InputEvent::PointerDown {
+                    pos: from,
+                    button: PointerButton::Primary,
+                    mods: Modifiers::default(),
+                    time: 0.1,
+                },
+                InputEvent::PointerMove { pos: to, time: 0.2 },
+            ],
+            now,
+        );
+        let phase_is = |expect, action: &V2Action| {
+            matches!(action, V2Action::SetTrackAutoPoint { track_id, phase, .. }
+                if *track_id == rig.track.0 && *phase == expect)
+        };
+        assert!(begin
+            .frame
+            .actions
+            .iter()
+            .any(|a| phase_is(ControlPhase::Begin, a)));
+        assert!(begin
+            .frame
+            .actions
+            .iter()
+            .any(|a| phase_is(ControlPhase::Update, a)));
+        assert!(app.studio().history().has_open_group());
+        assert!(!app.vm().playing);
+        let held = app.studio().project().lanes().clone();
+        assert_ne!(held, before);
+
+        let (finish, phase) = if cancel {
+            (InputEvent::PointerCancel, ControlPhase::Cancel)
+        } else {
+            (
+                InputEvent::PointerUp {
+                    pos: to,
+                    button: PointerButton::Primary,
+                    time: 0.3,
+                },
+                ControlPhase::End,
+            )
+        };
+        now += 0.125;
+        let finished = app.step_logical(
+            1280,
+            800,
+            1.,
+            0.016,
+            &[
+                InputEvent::Key {
+                    key: Key::Space,
+                    mods: Modifiers::default(),
+                },
+                finish,
+            ],
+            now,
+        );
+        let actions = &finished.frame.actions;
+        let play = actions
+            .iter()
+            .position(|a| matches!(a, V2Action::TogglePlay));
+        let end = actions.iter().position(|a| phase_is(phase, a));
+        assert!(
+            matches!((play, end), (Some(play), Some(end)) if play < end),
+            "{actions:?}"
+        );
+        assert!(app.vm().playing, "{:?}", app.notices());
+        assert!(
+            !app.studio().history().has_open_group(),
+            "{phase:?} left the edit group open"
+        );
+        let expected = if cancel { &before } else { &held };
+        assert_eq!(app.studio().project().lanes(), expected);
+        assert_eq!(
+            app.studio().history().undo_len(),
+            history + usize::from(!cancel)
+        );
+
+        let port = rig.port();
+        port.advance(BLOCK_NS);
+        port.render(rig.block_frames() as usize);
+        assert!(port.out.telemetry().is_playing());
+        app.dispatch_actions(&[V2Action::Stop]);
+        assert_eq!(app.studio().project().lanes(), expected);
+        assert_eq!(
+            app.studio().history().undo_len(),
+            history + usize::from(!cancel)
+        );
+        if !cancel {
+            app.dispatch_actions(&[V2Action::Undo]);
+            assert_eq!(app.studio().project().lanes(), &before);
+        }
+    }
+
+    #[test]
+    fn arranger_touch_play_and_pointer_cancel_close_the_stopped_automation_group() {
+        finish_track_auto_as_touch_playback_starts(true);
+    }
+
+    #[test]
+    fn arranger_touch_play_and_pointer_release_commit_the_stopped_automation_group_once() {
+        finish_track_auto_as_touch_playback_starts(false);
+    }
+
+    fn stop_live_arranger_touch(
+        expected: Option<&[purloom_core::LanePoint]>,
+    ) -> Vec<purloom_core::LanePoint> {
+        use purloom_app::studio::AutoWriteMode;
+        use purloom_core::Target;
+        use purloom_features::{arranger::ID_AUTO_LANE_BASE, ControlPhase};
+        use purloom_ui_core::{InputEvent, Key, Modifiers, PointerButton};
+
+        let mut rig = Rig::open("arranger-touch-stop-with-tail", 48_000);
+        let mut app = controller(&mut rig);
+        let port = rig.port();
+        let step = |app: &mut V2Controller, events: &[InputEvent], now| {
+            app.step_logical(1280, 800, 1., 0.016, events, now)
+        };
+        app.dispatch_actions(&[
+            V2Action::SelectTrack(rig.track.0),
+            V2Action::ToggleTrackAutomation(rig.track.0),
+        ]);
+        app.set_auto_write_mode(AutoWriteMode::Touch);
+        app.dispatch_actions(&[V2Action::TogglePlay]);
+        port.advance(BLOCK_NS);
+        port.render(rig.block_frames() as usize);
+        let mut now = rig.now + 0.125;
+        step(&mut app, &[], now);
+        assert!(port.out.telemetry().is_playing() && app.vm().playing);
+        assert_eq!(app.auto_write_mode(), AutoWriteMode::Touch);
+        assert!(app.studio().automation_write_enabled());
+        let target = Target::Gain(rig.track);
+        let points = |app: &V2Controller| {
+            app.studio()
+                .project()
+                .lanes_of_target(&target)
+                .flat_map(|lane| lane.points().iter().copied())
+                .collect::<Vec<_>>()
+        };
+        let history = app.studio().history().undo_len();
+        let before = points(&app);
+        assert!(before.is_empty());
+
+        let lane = app
+            .workbench()
+            .hit_stack()
+            .get(ID_AUTO_LANE_BASE.child(rig.track.0))
+            .expect("arranger automation lane")
+            .rect;
+        let from = purloom_gfx::Point::new(lane.x + 32., lane.center().y);
+        let to = purloom_gfx::Point::new(from.x + 36., from.y - 5.);
+        let late = purloom_gfx::Point::new(lane.x + lane.width * 0.72, lane.center().y + 7.);
+        now += 0.125;
+        let drag = step(
+            &mut app,
+            &[
+                InputEvent::PointerDown {
+                    pos: from,
+                    button: PointerButton::Primary,
+                    mods: Modifiers::default(),
+                    time: 0.1,
+                },
+                InputEvent::PointerMove { pos: to, time: 0.2 },
+            ],
+            now,
+        );
+        let point_at_phase = |action: &V2Action, expected| match action {
+            V2Action::SetTrackAutoPoint {
+                track_id,
+                tick,
+                phase,
+                ..
+            } if *track_id == rig.track.0 && *phase == expected => Some(Tick(tick.round() as i64)),
+            _ => None,
+        };
+        assert!(drag
+            .frame
+            .actions
+            .iter()
+            .any(|a| point_at_phase(a, ControlPhase::Begin).is_some()));
+        let live_tick = drag
+            .frame
+            .actions
+            .iter()
+            .find_map(|a| point_at_phase(a, ControlPhase::Update))
+            .unwrap();
+        assert_eq!(points(&app), before);
+        assert_eq!(app.studio().history().undo_len(), history);
+        assert!(!app.studio().history().has_open_group());
+
+        let mut events = vec![InputEvent::Key {
+            key: Key::Space,
+            mods: Modifiers::default(),
+        }];
+        if expected.is_some() {
+            events.extend([
+                InputEvent::PointerMove {
+                    pos: late,
+                    time: 0.3,
+                },
+                InputEvent::PointerUp {
+                    pos: late,
+                    button: PointerButton::Primary,
+                    time: 0.4,
+                },
+            ]);
+        }
+        port.advance(BLOCK_NS);
+        port.render(rig.block_frames() as usize);
+        now += 0.125;
+        let stop = step(&mut app, &events, now);
+        let actions = &stop.frame.actions;
+        let toggle = actions
+            .iter()
+            .position(|a| matches!(a, V2Action::TogglePlay))
+            .expect("Space toggles play");
+        assert!(!app.vm().playing, "{:?}", app.notices());
+        if let Some(control) = expected {
+            let tail = actions
+                .iter()
+                .enumerate()
+                .find_map(|(i, a)| point_at_phase(a, ControlPhase::Update).map(|t| (i, t)));
+            let release = actions
+                .iter()
+                .position(|a| point_at_phase(a, ControlPhase::End).is_some());
+            assert!(
+                matches!((tail, release), (Some((i, tick)), Some(end))
+                if toggle < i && i < end && tick.0 > live_tick.0 + purloom_core::PPQ / 4),
+                "{actions:?}"
+            );
+            let late_tick = tail.unwrap().1;
+            assert!(control.iter().all(|p| p.tick != late_tick));
+            assert_eq!(
+                points(&app),
+                control,
+                "a static point escaped at {late_tick:?}"
+            );
+        }
+        let after = points(&app);
+        assert!(
+            after.len() >= 2,
+            "stopping lost the live take: {:?}",
+            app.notices()
+        );
+        assert!(!app.studio().history().has_open_group());
+        assert_eq!(app.studio().history().undo_len(), history + 1);
+        app.dispatch_actions(&[V2Action::Undo]);
+        assert_eq!(points(&app), before);
+        assert_eq!(app.studio().history().undo_len(), history);
+        app.dispatch_actions(&[V2Action::Redo]);
+        assert_eq!(points(&app), after);
+        assert_eq!(app.studio().history().undo_len(), history + 1);
+        after
+    }
+
+    #[test]
+    fn arranger_touch_stop_and_pointer_tail_preserve_only_the_live_take() {
+        let stopped = stop_live_arranger_touch(None);
+        stop_live_arranger_touch(Some(&stopped));
+    }
+
     fn stop_then_step(mut rig: Rig, step: V2Action) {
         let mut app = controller(&mut rig);
         let before = app.studio().history().undo_len();

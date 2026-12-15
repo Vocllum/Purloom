@@ -213,13 +213,19 @@ impl V2App {
         }
     }
 
-    fn spawn_dialog_for_action(&mut self, action: &V2Action) -> bool {
-        self.spawn_dialog(action, NativeV2Dialogs::export_wav_path)
-    }
-
+    #[cfg(test)]
     fn spawn_dialog(
         &mut self,
         action: &V2Action,
+        pick_wav: impl FnOnce() -> Result<Option<PathBuf>, String> + Send + 'static,
+    ) -> bool {
+        self.spawn_dialog_after(action, &mut Vec::new(), pick_wav)
+    }
+
+    fn spawn_dialog_after(
+        &mut self,
+        action: &V2Action,
+        preceding: &mut Vec<V2Action>,
         pick_wav: impl FnOnce() -> Result<Option<PathBuf>, String> + Send + 'static,
     ) -> bool {
         enum DialogKind {
@@ -284,6 +290,29 @@ impl V2App {
         }
         if matches!(kind, DialogKind::ImportDawproject) && !self.controller.allow_archive_import() {
             return true;
+        }
+        if self.controller.workbench().has_pointer_capture() {
+            if !preceding.is_empty() {
+                self.controller.dispatch_actions(preceding);
+                preceding.clear();
+            }
+            // Native pickers may consume the button-up; route cancellation before
+            // the pending dialog starts dropping window input.
+            let (w, h, scale) =
+                self.window
+                    .as_ref()
+                    .map_or((WINDOW_WIDTH, WINDOW_HEIGHT, 1.), |window| {
+                        let size = window.inner_size();
+                        (
+                            size.width.max(1),
+                            size.height.max(1),
+                            window.scale_factor().max(0.5) as f32,
+                        )
+                    });
+            let frame =
+                self.controller
+                    .compose_frame(w, h, scale, 0., &[InputEvent::PointerCancel]);
+            self.controller.dispatch_actions(&frame.actions);
         }
         self.dialog_in_flight = Some((
             self.controller.studio().generation(),
@@ -413,7 +442,7 @@ impl V2App {
         if !out.actions.is_empty() {
             let mut immediate = Vec::new();
             for act in &out.actions {
-                if self.spawn_dialog_for_action(act) {
+                if self.spawn_dialog_after(act, &mut immediate, NativeV2Dialogs::export_wav_path) {
                     // A blocked action can post a notice instead of opening a picker.
                     immediate_dispatched = true;
                     break;
@@ -666,6 +695,7 @@ impl ApplicationHandler<V2UserEvent> for V2App {
         match event {
             WindowEvent::CloseRequested => {
                 if self.dialog_in_flight.is_none() && self.controller.pending_project.is_none() {
+                    self.events.push(InputEvent::PointerCancel);
                     self.close_after_frame = true;
                     self.dirty = true;
                 }
@@ -695,6 +725,11 @@ impl ApplicationHandler<V2UserEvent> for V2App {
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
+            }
+            WindowEvent::Focused(false) => {
+                self.mods = Modifiers::default();
+                self.events.push(InputEvent::PointerCancel);
+                self.dirty = true;
             }
             WindowEvent::Focused(true) | WindowEvent::Occluded(false) => {
                 self.dirty = true;
@@ -1221,6 +1256,142 @@ mod wav_export_tests {
             host.drain_dialog_responses();
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn picker_releases_the_held_automation_even_if_the_file_dialog_is_canceled() {
+        held_automation_at_picker(None);
+    }
+
+    #[test]
+    fn picker_releases_the_gesture_before_a_same_frame_button_up() {
+        held_automation_at_picker(Some(InputEvent::PointerUp {
+            pos: Point::new(64., 300.),
+            button: PointerButton::Primary,
+            time: 0.3,
+        }));
+    }
+
+    #[test]
+    fn picker_releases_the_gesture_before_a_same_frame_focus_loss() {
+        held_automation_at_picker(Some(InputEvent::PointerCancel));
+    }
+
+    fn held_automation_at_picker(terminal: Option<InputEvent>) {
+        use purloom_features::{arranger::ID_AUTO_LANE_BASE, ControlPhase};
+        let root = Scratch(create_session_dir("picker-held-automation").unwrap());
+        let folder = root.0.join("song");
+        crate::lifecycle::create_project(&folder).unwrap();
+        let fixture =
+            super::super::V2HeadlessApp::open_folder(&folder, Services::headless()).unwrap();
+        let mut host = V2App::with_controller(
+            fixture.controller,
+            &WindowArgs {
+                folder: None,
+                frames: None,
+                exit: false,
+            },
+            Arc::new(|| {}),
+        );
+        let ctrl = &mut host.controller;
+        ctrl.startup_probe = false;
+        assert!(
+            ctrl.studio_mut()
+                .commit(purloom_core::Command::AddTrack {
+                    name: "Automation".into()
+                })
+                .changed
+        );
+        let track = ctrl.studio().project().tracks()[0].id;
+        ctrl.dispatch_actions(&[
+            V2Action::SelectTrack(track.0),
+            V2Action::ToggleTrackAutomation(track.0),
+        ]);
+        ctrl.step_logical(1280, 800, 1., 0.016, &[], 0.);
+        let original = ctrl.studio().project().lanes().clone();
+        let before = ctrl.studio().history().undo_len();
+        let lane = ctrl
+            .workbench()
+            .hit_stack()
+            .get(ID_AUTO_LANE_BASE.child(track.0))
+            .unwrap()
+            .rect;
+        let from = Point::new(lane.x + 36., lane.center().y);
+        let to = Point::new(from.x + 44., from.y - 4.);
+        let drag = ctrl.step_logical(
+            1280,
+            800,
+            1.,
+            0.016,
+            &[
+                InputEvent::PointerDown {
+                    pos: from,
+                    button: PointerButton::Primary,
+                    mods: Modifiers::default(),
+                    time: 0.1,
+                },
+                InputEvent::PointerMove { pos: to, time: 0.2 },
+            ],
+            0.2,
+        );
+        assert!(drag.frame.actions.iter().any(|a| matches!(
+            a,
+            V2Action::SetTrackAutoPoint {
+                phase: ControlPhase::Begin,
+                ..
+            }
+        )));
+        assert!(ctrl.history_group_open);
+        assert_ne!(ctrl.studio().project().lanes(), &original);
+        if let Some(terminal) = terminal {
+            let frame = ctrl.compose_frame(
+                1280,
+                800,
+                1.,
+                0.016,
+                &[
+                    InputEvent::Key {
+                        key: Key::Char('s'),
+                        mods: Modifiers {
+                            ctrl: true,
+                            shift: true,
+                            ..Default::default()
+                        },
+                    },
+                    terminal,
+                ],
+            );
+            let picker = frame
+                .actions
+                .iter()
+                .position(|a| matches!(a, V2Action::SaveAs { folder: None }))
+                .expect("Save As shortcut");
+            assert!(!ctrl.workbench().has_pointer_capture());
+            ctrl.dispatch_actions(&frame.actions[..picker]);
+            assert!(
+                !ctrl.history_group_open,
+                "picker starts before ending the drag: {:?}",
+                frame.actions
+            );
+        } else {
+            assert!(host.spawn_dialog(&V2Action::Export, || Ok(None)));
+            await_dialog(&mut host);
+        }
+        assert!(!host.controller.history_group_open);
+        host.controller.step_logical(
+            1280,
+            800,
+            1.,
+            0.016,
+            &[InputEvent::PointerUp {
+                pos: to,
+                button: PointerButton::Primary,
+                time: 0.4,
+            }],
+            0.4,
+        );
+        assert_eq!(host.controller.studio().project().lanes(), &original);
+        assert_eq!(host.controller.studio().history().undo_len(), before);
     }
 
     #[test]

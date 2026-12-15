@@ -283,6 +283,7 @@ impl Exec {
 
 impl Studio {
     pub fn request(&mut self, request: Request) -> Applied {
+        self.release_held();
         match request {
             Request::Save if self.insert_job_pending() => Applied {
                 message: Some(super::saved_insert::SAVE_BUSY.into()),
@@ -351,6 +352,15 @@ impl Studio {
         }
     }
 
+    pub(crate) fn settle_imports_before_file_action(&mut self) -> bool {
+        let jobs = self.jobs();
+        if jobs.saving || jobs.opening || jobs.asking || self.edit_in_progress() {
+            return false;
+        }
+        self.drain_worker();
+        self.jobs().importing == 0
+    }
+
     pub(super) fn drain_worker(&mut self) {
         self.release_held();
         for done in self.exec.collect() {
@@ -365,7 +375,7 @@ impl Studio {
     fn release_held(&mut self) {
         let current = self.lifecycle.generation();
         self.exec.held.retain(|held| held.generation == current);
-        while !self.editor.busy() && !self.exec.held.is_empty() {
+        while !self.edit_in_progress() && !self.exec.held.is_empty() {
             let held = self.exec.held.remove(0);
             self.commit_import(held.destination, held.outcomes);
         }

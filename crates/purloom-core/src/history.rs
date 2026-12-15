@@ -179,6 +179,10 @@ impl History {
         Ok(Some(changes))
     }
 
+    pub fn has_open_group(&self) -> bool {
+        self.group.is_some()
+    }
+
     pub fn begin_group(&mut self) -> Result<()> {
         if self.group.is_some() {
             return Err(Error::GroupAlreadyOpen);

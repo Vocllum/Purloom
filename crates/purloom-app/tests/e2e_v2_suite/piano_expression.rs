@@ -1,6 +1,8 @@
 use crate::harness::{SilentE2eApp, TempDir};
-use purloom_core::{ExprBreakpoint, NoteExpression, NoteId, SegmentCurve, Tick};
-use purloom_features::{footer, piano_roll, ExprLaneKind, MidiNoteVm, V2Action};
+use purloom_core::{
+    ExprBreakpoint, LanePoint, NoteExpression, NoteId, SegmentCurve, Shape, Target, Tick, TrackId,
+};
+use purloom_features::{footer, piano_roll, ControlPhase, ExprLaneKind, MidiNoteVm, V2Action};
 use purloom_gfx::Point;
 use purloom_ui_core::{Key, Modifiers, Sense};
 
@@ -336,4 +338,346 @@ fn short_note_at_clip_edge_keeps_a_flat_envelope_on_vertical_stem_drag() {
             .all(|pt| (pt.value - after.pressure).abs() < 1e-5),
         "{after:?}"
     );
+}
+
+fn auto_target(app: &mut SilentE2eApp, param: &str) -> TrackId {
+    let track_id = app.vm().selected_track_id;
+    app.dispatch(&[V2Action::SelectTrackAutomationTarget {
+        track_id,
+        param: param.into(),
+    }]);
+    app.tick();
+    TrackId(track_id)
+}
+
+fn lane_points(app: &SilentE2eApp, target: Target) -> &[LanePoint] {
+    app.studio()
+        .project()
+        .lanes()
+        .values()
+        .find(|l| l.target == target)
+        .map_or(&[], |l| l.points())
+}
+
+fn cancel_drag(app: &mut SilentE2eApp, start: Point, end: Point) {
+    app.drag_hold_from_to(start, end, Modifiers::default());
+    app.tick();
+    app.press_key(Key::Escape, Modifiers::default());
+    app.pointer_up(end);
+    app.tick();
+}
+
+#[test]
+fn cancelling_a_first_pressure_stroke_leaves_no_curve_or_history_entry() {
+    let (mut app, id) = editor();
+    tab(&mut app, ExprLaneKind::Pressure);
+    let stem = app.require_hit(piano_roll::ID_PR_EXPR_STEM_BASE.child(id.0));
+    let before = app.studio().history().undo_len();
+    cancel_drag(
+        &mut app,
+        stem.center(),
+        Point::new(stem.center().x, stem.y + 10.),
+    );
+    assert_eq!(app.studio().note_expression(id), NoteExpression::default());
+    assert!(note(&app, id).mpe_curve.is_empty());
+    assert_eq!(app.studio().history().undo_len(), before);
+}
+
+#[test]
+fn cancelling_drawn_automation_leaves_no_new_lane_and_preserves_redo() {
+    let (mut app, _) = editor();
+    let tid = auto_target(&mut app, "Pan");
+    assert!(lane_points(&app, Target::Pan(tid)).is_empty());
+    let original = app.studio().project().lanes().clone();
+    let dirty = app.studio().is_dirty();
+    let before = app.studio().history().undo_len();
+    let plot = app.require_hit(piano_roll::ID_PR_AUTO_PLOT);
+    let p = Point::new(plot.x + 20., plot.y + 8.);
+    let q = Point::new(plot.x + 116., plot.bottom() - 10.);
+    cancel_drag(&mut app, p, q);
+    assert_eq!(app.studio().project().lanes(), &original);
+    assert_eq!(app.studio().history().undo_len(), before);
+    assert_eq!(app.studio().is_dirty(), dirty);
+    app.drag_from_to(p, q, Modifiers::default());
+    assert_eq!(app.studio().history().undo_len(), before + 1);
+    assert!(app.studio_mut().undo().changed);
+    app.tick();
+    assert_eq!(app.studio().project().lanes(), &original);
+    assert!(app.studio().can_redo());
+    cancel_drag(&mut app, p, q);
+    assert!(app.studio().can_redo());
+    assert!(app.studio_mut().redo().changed);
+    assert!(!lane_points(&app, Target::Pan(tid)).is_empty());
+}
+
+#[test]
+fn empty_pan_does_not_display_or_overwrite_an_existing_gain_lane() {
+    let (mut app, _) = editor();
+    let tid = auto_target(&mut app, "Volume");
+    assert!(
+        app.studio_mut()
+            .set_automation_point(
+                Target::Gain(tid),
+                LanePoint {
+                    tick: Tick(120),
+                    value: 1.25,
+                    shape: Shape::Hold
+                }
+            )
+            .changed
+    );
+    app.tick();
+    let gain = lane_points(&app, Target::Gain(tid)).to_vec();
+    assert!(!app.vm().piano_roll_auto.is_empty());
+    auto_target(&mut app, "Pan");
+    let tr = app.vm().selected_track().unwrap();
+    assert_eq!(tr.auto_label, "Pan");
+    assert!(tr.auto_points.is_empty() && app.vm().piano_roll_auto.is_empty());
+    let plot = app.require_hit(piano_roll::ID_PR_AUTO_PLOT);
+    app.click_point(plot.center());
+    app.tick();
+    assert_eq!(lane_points(&app, Target::Gain(tid)), gain);
+    let pan = lane_points(&app, Target::Pan(tid));
+    assert_eq!(pan.len(), 1);
+    assert!(pan[0].value.abs() < 0.01, "{pan:?}");
+}
+
+#[test]
+fn left_and_right_pan_are_both_reachable_from_the_automation_plot() {
+    let (mut app, _) = editor();
+    let tid = auto_target(&mut app, "Pan");
+    let plot = app.require_hit(piano_roll::ID_PR_AUTO_PLOT);
+    for p in [
+        Point::new(plot.x + 20., plot.bottom() - 3.),
+        plot.center(),
+        Point::new(plot.right() - 20., plot.y + 3.),
+    ] {
+        app.click_point(p);
+    }
+    let pan = lane_points(&app, Target::Pan(tid));
+    assert_eq!(pan.len(), 3);
+    assert!(
+        pan[0].value < -0.99 && pan[1].value.abs() < 0.01 && pan[2].value > 0.99,
+        "{pan:?}"
+    );
+}
+
+#[test]
+fn gain_lane_has_a_unity_midpoint_and_can_draw_above_it() {
+    let (mut app, _) = editor();
+    let tid = auto_target(&mut app, "Volume");
+    let plot = app.require_hit(piano_roll::ID_PR_AUTO_PLOT);
+    app.click_point(plot.center());
+    app.click_point(Point::new(plot.right() - 20., plot.y + 3.));
+    let gain = lane_points(&app, Target::Gain(tid));
+    assert!(
+        gain.iter().any(|p| (p.value - 1.).abs() < 0.01) && gain.iter().any(|p| p.value > 1.),
+        "{gain:?}"
+    );
+}
+
+#[test]
+fn invalid_clip_never_writes_to_an_unrelated_selected_track() {
+    let (mut app, _) = editor();
+    let before = app.studio().project().lanes().clone();
+    app.dispatch(&[V2Action::SetPianoRollAutoPoint {
+        clip_id: u64::MAX,
+        tick: 42.,
+        value: 0.72,
+        phase: ControlPhase::End,
+    }]);
+    assert_eq!(app.studio().project().lanes(), &before);
+}
+
+fn held_pan() -> (SilentE2eApp, TrackId, Vec<LanePoint>) {
+    let (mut app, _) = editor();
+    let tid = auto_target(&mut app, "Pan");
+    let clip = app.vm().selected_clip().unwrap();
+    let (origin, len) = (clip.start_tick, clip.length_ticks);
+    for (t, v) in [(0.125, -0.8), (0.5, 0.), (0.875, 0.72)] {
+        let tick = Tick((origin + t * len).round() as i64);
+        let point = LanePoint {
+            tick,
+            value: v,
+            shape: Shape::Hold,
+        };
+        assert!(
+            app.studio_mut()
+                .set_automation_point(Target::Pan(tid), point)
+                .changed
+        );
+    }
+    app.tick();
+    let before = lane_points(&app, Target::Pan(tid)).to_vec();
+    (app, tid, before)
+}
+
+#[test]
+fn moving_an_existing_point_moves_one_breakpoint_preserves_hold_and_undo() {
+    let (mut app, tid, before) = held_pan();
+    let undo = app.studio().history().undo_len();
+    let plot = app.require_hit(piano_roll::ID_PR_AUTO_PLOT);
+    let p = plot.center();
+    let q = Point::new(p.x + 34., p.y - 19.);
+    app.drag_hold_from_to(p, q, Modifiers::default());
+    app.tick();
+    let preview = &app.vm().piano_roll_auto;
+    assert_eq!(preview.len(), before.len());
+    assert!(preview[1].value > 0.1 && preview[1].tick > before[1].tick.0 as f64);
+    app.pointer_up(q);
+    app.tick();
+    let actual = lane_points(&app, Target::Pan(tid));
+    assert_eq!(actual.len(), before.len());
+    assert_eq!(actual[0], before[0]);
+    assert_eq!(actual[2], before[2]);
+    assert_eq!(actual[1].shape, Shape::Hold);
+    assert!(
+        actual[1].tick > before[1].tick && actual[1].value > 0.1,
+        "{actual:?}"
+    );
+    assert_eq!(app.studio().history().undo_len(), undo + 1);
+    assert!(app.studio_mut().undo().changed);
+    app.tick();
+    assert_eq!(lane_points(&app, Target::Pan(tid)), before);
+}
+
+#[test]
+fn clicking_a_handle_is_a_noop_and_cancelling_a_move_leaves_its_neighbors_untouched() {
+    let (mut app, tid, before) = held_pan();
+    let undo = app.studio().history().undo_len();
+    let plot = app.require_hit(piano_roll::ID_PR_AUTO_PLOT);
+    let p = plot.center();
+    app.click_point(Point::new(p.x + 2., p.y - 1.));
+    app.tick();
+    assert_eq!(lane_points(&app, Target::Pan(tid)), before);
+    cancel_drag(&mut app, p, Point::new(plot.right() - 1., plot.y));
+    assert_eq!(lane_points(&app, Target::Pan(tid)), before);
+    assert_eq!(app.studio().history().undo_len(), undo);
+    assert_eq!(app.vm().piano_roll_auto[1].tick, before[1].tick.0 as f64);
+}
+
+#[test]
+fn dragging_a_handle_past_the_next_point_never_deletes_other_automation_events() {
+    let (mut app, tid, before) = held_pan();
+    let plot = app.require_hit(piano_roll::ID_PR_AUTO_PLOT);
+    app.drag_from_to(
+        plot.center(),
+        Point::new(plot.right() - 1., plot.y + 8.),
+        Modifiers::default(),
+    );
+    let after = lane_points(&app, Target::Pan(tid));
+    assert_eq!(after.len(), 3);
+    assert_eq!(after[0], before[0]);
+    assert_eq!(after[2], before[2]);
+    assert!(after[1].tick > before[1].tick && after[1].tick < before[2].tick);
+    assert_eq!(after[1].shape, Shape::Hold);
+}
+
+#[test]
+fn fine_drag_changes_only_value_and_retains_the_step_after_reload() {
+    let (mut app, tid, before) = held_pan();
+    let plot = app.require_hit(piano_roll::ID_PR_AUTO_PLOT);
+    let p = plot.center();
+    let q = Point::new(p.x + 1., p.y - 18.);
+    let fine = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    app.drag_from_to(p, q, fine);
+    app.tick();
+    let after = lane_points(&app, Target::Pan(tid)).to_vec();
+    assert_eq!(after[1].tick, before[1].tick);
+    assert_eq!(after[1].shape, Shape::Hold);
+    let amount = 2. * 1.8 / (plot.height - 9.);
+    assert!(
+        (after[1].value as f32 - amount).abs() < 1e-4,
+        "{after:?}, expected {amount}"
+    );
+    assert!(app.vm().pr_auto_drag_index.is_none());
+    let dir = TempDir::new("pan_breakpoint");
+    let folder = dir.child("song");
+    app.dispatch(&[V2Action::SaveAs {
+        folder: Some(folder.clone()),
+    }]);
+    assert!(app.pump_until(std::time::Duration::from_secs(4), |a| !a.vm().is_dirty));
+    drop(app);
+    let mut reopened = SilentE2eApp::open_folder(&folder).expect("reopen pan project");
+    assert_eq!(lane_points(&reopened, Target::Pan(tid)), after);
+    reopened.dispatch(&[V2Action::SelectTrack(tid.0)]);
+    reopened.click_widget(footer::ID_VIEW_EDIT);
+    reopened.tick();
+    assert!(reopened.vm().piano_roll_auto[1].hold);
+}
+
+#[test]
+fn horizontal_move_preserves_sub_float_precision_and_rejects_stale_target() {
+    let (mut app, tid, before) = held_pan();
+    let precise = 0.0000001234567890123;
+    let middle = LanePoint {
+        value: precise,
+        ..before[1]
+    };
+    assert!(
+        app.studio_mut()
+            .set_automation_point(Target::Pan(tid), middle)
+            .changed
+    );
+    app.tick();
+    let plot = app.require_hit(piano_roll::ID_PR_AUTO_PLOT);
+    let p = plot.center();
+    app.drag_from_to(p, Point::new(p.x - 38., p.y), Modifiers::default());
+    app.tick();
+    let after = lane_points(&app, Target::Pan(tid)).to_vec();
+    assert_eq!(after[1].value.to_bits(), precise.to_bits());
+    assert!(after[1].tick < before[1].tick);
+    let from = app.vm().piano_roll_auto[1];
+    let action = V2Action::MovePianoRollAutoPoint {
+        clip_id: app.vm().selected_clip_id,
+        target: Target::Pan(tid),
+        from,
+        to: purloom_features::AutoPointVm {
+            value: -0.6,
+            ..from
+        },
+    };
+    auto_target(&mut app, "Volume");
+    let history = app.studio().history().undo_len();
+    app.dispatch(&[action]);
+    assert_eq!(app.studio().history().undo_len(), history);
+    assert_eq!(lane_points(&app, Target::Pan(tid)), after);
+}
+
+#[test]
+fn a_move_cannot_overwrite_a_changed_breakpoint_or_an_existing_neighbor() {
+    let (mut app, tid, before) = held_pan();
+    let from = app.vm().piano_roll_auto[1];
+    let clip_id = app.vm().selected_clip_id;
+    let change = |tick| V2Action::MovePianoRollAutoPoint {
+        clip_id,
+        target: Target::Pan(tid),
+        from,
+        to: purloom_features::AutoPointVm {
+            tick,
+            value: -0.6,
+            ..from
+        },
+    };
+    let history = app.studio().history().undo_len();
+    app.dispatch(&[change(before[2].tick.0 as f64)]);
+    assert_eq!(lane_points(&app, Target::Pan(tid)), before);
+    assert_eq!(app.studio().history().undo_len(), history);
+    let changed = LanePoint {
+        value: 0.61,
+        ..before[1]
+    };
+    assert!(
+        app.studio_mut()
+            .set_automation_point(Target::Pan(tid), changed)
+            .changed
+    );
+    app.tick();
+    let history = app.studio().history().undo_len();
+    app.dispatch(&[change(from.tick + 100.)]);
+    assert_eq!(lane_points(&app, Target::Pan(tid))[1], changed);
+    assert_eq!(app.studio().history().undo_len(), history);
 }

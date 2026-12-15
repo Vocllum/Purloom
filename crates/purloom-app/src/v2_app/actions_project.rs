@@ -908,6 +908,361 @@ mod temporary_insert_tests {
         ]
     }
 
+    struct HeldImport {
+        app: V2HeadlessApp,
+        root: Scratch,
+        source: PathBuf,
+        pcm: Vec<u8>,
+        track: TrackId,
+    }
+
+    fn import_during_automation_gesture() -> HeldImport {
+        use crate::lifecycle::{create_project, project_file};
+        use purloom_core::{Command, TrackUiMeta};
+        use purloom_features::{arranger::ID_AUTO_LANE_BASE, ControlPhase};
+        use purloom_gfx::Point;
+
+        let root = Scratch(create_session_dir("import-after-gesture").unwrap());
+        let folder = root.0.join("song");
+        let source = root.0.join("take.wav");
+        let pcm = purloom_audio_io::encode_wav(
+            &[0.125; 4800],
+            1,
+            48_000,
+            OutputFormat::Pcm24,
+            Dither::None,
+        )
+        .unwrap();
+        std::fs::write(&source, &pcm).unwrap();
+        let mut project = create_project(&folder).unwrap();
+        project
+            .apply(Command::AddTrack {
+                name: "Automation".into(),
+            })
+            .unwrap();
+        let track = project.tracks()[0].id;
+        project
+            .set_track_ui_meta(
+                track,
+                Some(TrackUiMeta {
+                    automation_open: true,
+                    ..TrackUiMeta::default()
+                }),
+            )
+            .unwrap();
+        project.save_atomic(project_file(&folder)).unwrap();
+
+        let (deliver, delivered) = std::sync::mpsc::channel();
+        let mut services = Services::headless();
+        services.wake = std::sync::Arc::new(move || {
+            if std::thread::current().name() == Some("purloom-project") {
+                let _ = deliver.send(());
+            }
+        });
+        let mut app = V2HeadlessApp::open_folder(&folder, services)
+            .unwrap()
+            .with_dialogs(Box::new(NativeV2Dialogs));
+        app.controller_mut().startup_probe = false;
+        assert!(!app.studio().is_dirty());
+        app.dispatch_actions(&[V2Action::SelectTrack(track.0)]);
+        app.tick(1280, 800, 1., 0.016, &[], 0.1);
+        assert!(!app.studio().is_dirty());
+        assert!(app.studio().project().lanes().is_empty());
+        let rect = app
+            .workbench()
+            .hit_stack()
+            .get(ID_AUTO_LANE_BASE.child(track.0))
+            .expect("arranger automation lane")
+            .rect;
+        let origin = Point::new(rect.x + 32., rect.center().y);
+        let moved = Point::new(origin.x + 36., origin.y - 5.);
+
+        let ctrl = app.controller_mut();
+        ctrl.dispatch_actions(&[V2Action::ImportAudio {
+            files: vec![source.clone()],
+        }]);
+        assert_eq!(ctrl.studio().jobs().importing, 1);
+        let drag = ctrl.compose_frame(
+            1280,
+            800,
+            1.,
+            0.016,
+            &[
+                InputEvent::PointerDown {
+                    pos: origin,
+                    button: PointerButton::Primary,
+                    mods: Modifiers::default(),
+                    time: 0.2,
+                },
+                InputEvent::PointerMove {
+                    pos: moved,
+                    time: 0.3,
+                },
+            ],
+        );
+        assert!(
+            drag.actions
+                .iter()
+                .any(|a| track_automation_phase(a, track, ControlPhase::Begin)),
+            "{:?}",
+            drag.actions
+        );
+        ctrl.dispatch_actions(&drag.actions);
+        assert!(ctrl.history_group_open);
+        assert!(!ctrl.studio().editor().busy());
+        assert!(!ctrl.studio().project().lanes().is_empty());
+        delivered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker has queued the WAV result");
+
+        HeldImport {
+            app,
+            root,
+            source,
+            pcm,
+            track,
+        }
+    }
+
+    fn track_automation_phase(
+        action: &V2Action,
+        track: TrackId,
+        want: purloom_features::ControlPhase,
+    ) -> bool {
+        matches!(
+            action,
+            V2Action::SetTrackAutoPoint { track_id, phase, .. }
+                if *track_id == track.0 && *phase == want
+        )
+    }
+
+    #[test]
+    fn v2_audio_import_does_not_join_a_canceled_automation_gesture() {
+        use purloom_features::ControlPhase;
+
+        let HeldImport {
+            root,
+            mut app,
+            source,
+            pcm,
+            track,
+        } = import_during_automation_gesture();
+        let phase = |a: &V2Action, want| track_automation_phase(a, track, want);
+        let folder = root.0.join("song");
+        let leave = app.tick(1280, 800, 1., 0.016, &[InputEvent::PointerLeave], 0.4);
+        assert!(!leave
+            .frame
+            .actions
+            .iter()
+            .any(|a| phase(a, ControlPhase::End) || phase(a, ControlPhase::Cancel)));
+        assert!(app.controller().history_group_open);
+        app.poll_and_sync(0.5);
+        let before_escape = (
+            app.studio().jobs().importing,
+            app.studio().project().assets().len(),
+            app.studio().project().clips().len(),
+        );
+
+        let canceled = app.tick(
+            1280,
+            800,
+            1.,
+            0.016,
+            &[InputEvent::Key {
+                key: Key::Escape,
+                mods: Modifiers::default(),
+            }],
+            0.6,
+        );
+        assert!(
+            canceled
+                .frame
+                .actions
+                .iter()
+                .any(|a| phase(a, ControlPhase::Cancel)),
+            "{:?}",
+            canceled.frame.actions
+        );
+        assert!(!app.controller().history_group_open);
+        app.poll_and_sync(0.7);
+        assert!(app.studio().project().lanes().is_empty());
+        assert_eq!(
+            app.studio().project().assets().len(),
+            1,
+            "Escape rolled back a published import; before Escape: {before_escape:?}",
+        );
+        assert_eq!(before_escape, (1, 0, 0), "import must wait for the gesture");
+        assert_eq!(app.studio().project().clips().len(), 1);
+        assert_eq!(app.studio().jobs().importing, 0);
+        assert_eq!(
+            app.notices()
+                .iter()
+                .filter(|text| text.as_str() == "Imported 1 file(s), skipped 0")
+                .count(),
+            1
+        );
+        let (id, asset) = app.studio().project().assets().iter().next().unwrap();
+        assert_eq!(
+            purloom_core::hash_file(&folder.join(&asset.rel_path)).unwrap(),
+            asset.content_hash
+        );
+        let imported = *id;
+        assert_eq!(app.studio().history().undo_len(), 1);
+        app.dispatch_actions(&[V2Action::Undo]);
+        assert!(app.studio().project().assets().is_empty());
+        assert!(app.studio().project().clips().is_empty());
+        assert!(app.studio().project().track(track).is_some());
+        assert!(app.studio().project().lanes().is_empty());
+        app.dispatch_actions(&[V2Action::Redo]);
+        assert!(app.studio().project().assets().contains_key(&imported));
+        assert_eq!(app.studio().project().clips().len(), 1);
+        assert_eq!(std::fs::read(&source).unwrap(), pcm);
+    }
+
+    fn focus_loss_and_project_action(
+        app: &mut V2HeadlessApp,
+        track: TrackId,
+        action: V2Action,
+        poll: bool,
+    ) {
+        if poll {
+            app.poll_and_sync(0.4);
+        }
+        assert!(app.controller().history_group_open);
+        assert_eq!(app.studio().jobs().importing, 1);
+        assert!(app.studio().project().assets().is_empty());
+        assert!(app.studio().project().clips().is_empty());
+        let ctrl = app.controller_mut();
+        let mut frame = ctrl.compose_frame(1280, 800, 1., 0.016, &[InputEvent::PointerCancel]);
+        assert!(
+            frame.actions.iter().any(|a| track_automation_phase(
+                a,
+                track,
+                purloom_features::ControlPhase::Cancel,
+            )),
+            "{:?}",
+            frame.actions
+        );
+        frame.actions.push(action);
+        ctrl.dispatch_actions(&frame.actions);
+        assert!(!ctrl.history_group_open);
+        assert!(ctrl.studio().project().lanes().is_empty());
+    }
+
+    #[test]
+    fn v2_focus_loss_and_close_in_the_same_frame_prompt_for_the_held_import() {
+        close_during_import(true);
+    }
+
+    #[test]
+    fn v2_focus_loss_and_close_after_the_last_poll_include_the_queued_import() {
+        close_during_import(false);
+    }
+
+    fn close_during_import(poll: bool) {
+        let HeldImport {
+            root: _root,
+            mut app,
+            track,
+            ..
+        } = import_during_automation_gesture();
+        focus_loss_and_project_action(&mut app, track, V2Action::CloseWindow, poll);
+        assert!(
+            !app.controller().should_close(),
+            "close discarded the held import"
+        );
+        assert!(app.studio().is_open());
+        assert_eq!(app.studio().jobs().importing, 0);
+        assert_eq!(app.studio().project().assets().len(), 1);
+        assert_eq!(app.studio().project().clips().len(), 1);
+        assert!(app.studio().is_dirty());
+        assert_eq!(
+            app.studio().question(),
+            Some(crate::studio::Question::SaveChanges {
+                then: crate::lifecycle::Intent::Close,
+            })
+        );
+        assert!(matches!(
+            &app.controller().pending_project,
+            Some(PendingProject::Unsaved(Request::Close))
+        ));
+    }
+
+    #[test]
+    fn v2_focus_loss_and_save_in_the_same_frame_include_the_held_import() {
+        save_during_import(true);
+    }
+
+    #[test]
+    fn v2_focus_loss_and_save_after_the_last_poll_include_the_queued_import() {
+        save_during_import(false);
+    }
+
+    fn save_during_import(poll: bool) {
+        let HeldImport {
+            root,
+            mut app,
+            track,
+            ..
+        } = import_during_automation_gesture();
+        focus_loss_and_project_action(&mut app, track, V2Action::Save, poll);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.studio().jobs().saving {
+            assert!(Instant::now() < deadline, "save did not finish");
+            app.poll_and_sync(1.);
+            std::thread::yield_now();
+        }
+        let folder = root.0.join("song");
+        let reopened = purloom_core::open_project(&crate::lifecycle::project_file(&folder))
+            .unwrap()
+            .project;
+        assert_eq!(reopened.assets().len(), 1);
+        assert_eq!(reopened.clips().len(), 1);
+        assert!(reopened.lanes().is_empty());
+        assert!(!app.studio().is_dirty());
+    }
+
+    #[test]
+    fn v2_focus_loss_and_save_as_in_the_same_frame_include_the_held_import() {
+        save_as_during_import(true);
+    }
+
+    #[test]
+    fn v2_focus_loss_and_save_as_after_the_last_poll_include_the_queued_import() {
+        save_as_during_import(false);
+    }
+
+    fn save_as_during_import(poll: bool) {
+        let HeldImport {
+            root,
+            mut app,
+            track,
+            ..
+        } = import_during_automation_gesture();
+        let copy = root.0.join("copy");
+        focus_loss_and_project_action(
+            &mut app,
+            track,
+            V2Action::SaveAs {
+                folder: Some(copy.clone()),
+            },
+            poll,
+        );
+        assert_eq!(app.studio().folder(), Some(copy.as_path()));
+        assert_eq!(app.studio().jobs().importing, 0);
+        let reopened = purloom_core::open_project(&crate::lifecycle::project_file(&copy))
+            .unwrap()
+            .project;
+        assert_eq!(reopened.assets().len(), 1);
+        assert_eq!(reopened.clips().len(), 1);
+        assert!(reopened.lanes().is_empty());
+        let asset = reopened.assets().values().next().unwrap();
+        assert_eq!(
+            purloom_core::hash_file(&copy.join(&asset.rel_path)).unwrap(),
+            asset.content_hash
+        );
+    }
+
     #[test]
     fn temporary_insert_recovery_only_accepts_a_click_after_the_new_offer_is_painted() {
         use purloom_features::dialogs_settings::layout_crash_recovery_modal;

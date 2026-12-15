@@ -1431,6 +1431,17 @@ impl V2Workbench {
                 if command_bar_dismissed {
                     continue;
                 }
+                if self.input.captured().is_some()
+                    && self.inline_edit.is_none()
+                    && !self.text_input_active()
+                {
+                    if key == Key::Delete {
+                        continue;
+                    }
+                    if Self::project_shortcut(key, mods).is_some() {
+                        ui_events.extend(self.input.handle(InputEvent::PointerCancel, &self.hits));
+                    }
+                }
                 let entry = match entry_shortcut {
                     Some(resolve) => resolve(key, mods),
                     None => ((mods.ctrl || mods.meta)
@@ -1498,11 +1509,6 @@ impl V2Workbench {
                         self.arranger_range = None;
                     } else if self.mod_dock.mapping_slot.is_some() {
                         self.mod_dock.mapping_slot = None;
-                    } else if self.graph_interaction.connecting.is_some()
-                        || self.graph_interaction.dragging_node.is_some()
-                    {
-                        self.graph_interaction.connecting = None;
-                        self.graph_interaction.dragging_node = None;
                     }
                 } else if key == Key::Enter
                     && mods.shift
@@ -1516,6 +1522,7 @@ impl V2Workbench {
                     } else {
                         ViewMode::Edit
                     };
+                    self.cancel_graph_interaction(&mut actions);
                     self.set_view_mode(next);
                     actions.push(V2Action::SetViewMode(next));
                     continue;
@@ -3932,6 +3939,25 @@ fn paint_active_dialog(
 }
 
 impl V2Workbench {
+    fn cancel_graph_interaction(&mut self, actions: &mut Vec<V2Action>) -> bool {
+        if let Some(drag) = self.graph_interaction.dragging_node.take() {
+            if self.input.captured()
+                == Some(crate::modular_graph::ID_GRAPH_NODE_BASE.child(drag.node_id))
+            {
+                self.input.release_capture();
+            }
+            actions.push(V2Action::MoveGraphNode {
+                owner_id: drag.owner_device_id,
+                node_id: drag.node_id,
+                x: drag.start_world.x,
+                y: drag.start_world.y,
+                phase: ControlPhase::Cancel,
+            });
+            return true;
+        }
+        self.graph_interaction.connecting.take().is_some()
+    }
+
     fn handle_w2_4_ui_events(
         &mut self,
         ui_events: &[UiEvent],
@@ -3941,6 +3967,21 @@ impl V2Workbench {
         actions: &mut Vec<V2Action>,
     ) -> Vec<UiEvent> {
         let mut pass_through = Vec::with_capacity(ui_events.len());
+        let graph = dock_l.as_ref().and_then(|dock| dock.modular_graph.as_ref());
+        if self
+            .graph_interaction
+            .dragging_node
+            .as_ref()
+            .is_some_and(|drag| {
+                !self.workspace.bottom_open
+                    || graph.is_none_or(|g| {
+                        g.owner_device_id != drag.owner_device_id
+                            || !g.nodes.iter().any(|node| node.node_id == drag.node_id)
+                    })
+            })
+        {
+            self.cancel_graph_interaction(actions);
+        }
         let Some(dock) = dock_l.as_ref() else {
             for &ev in ui_events {
                 if let UiEvent::Press { pos, .. } = ev {
@@ -5091,11 +5132,7 @@ impl V2Workbench {
                 false
             }
             UiEvent::Cancel(_) => {
-                if self.graph_interaction.connecting.is_some()
-                    || self.graph_interaction.dragging_node.is_some()
-                {
-                    self.graph_interaction.connecting = None;
-                    self.graph_interaction.dragging_node = None;
+                if self.cancel_graph_interaction(actions) {
                     return true;
                 }
                 if self.dock_drag.is_some() {

@@ -68,14 +68,44 @@ impl V2Workbench {
             ActiveDrag::AutoPoint {
                 track_id,
                 start_points,
+                cur_tick,
+                cur_val,
                 ..
             } => {
                 if let Some(t) = self.vm.tracks.iter_mut().find(|t| t.id == track_id) {
                     t.auto_points = start_points;
                 }
+                actions.push(V2Action::SetTrackAutoPoint {
+                    track_id,
+                    tick: cur_tick,
+                    value: cur_val,
+                    phase: ControlPhase::Cancel,
+                });
             }
-            ActiveDrag::PrAutoPoint { start_points, .. } => {
-                self.vm.piano_roll_auto = start_points;
+            ActiveDrag::PrAutoHandle(handle) => {
+                handle.finish(&mut self.vm, false);
+            }
+            ActiveDrag::PrAutoPoint {
+                clip_id,
+                start_points,
+                cur_tick,
+                cur_val,
+                ..
+            } => {
+                if let Some(clip) = self.vm.clips.iter().find(|c| c.id == clip_id) {
+                    if let Some(t) = self.vm.tracks.iter_mut().find(|t| t.id == clip.track_id) {
+                        t.auto_points.clone_from(&start_points);
+                    }
+                }
+                if self.vm.selected_clip_id == clip_id {
+                    self.vm.piano_roll_auto = start_points;
+                }
+                actions.push(V2Action::SetPianoRollAutoPoint {
+                    clip_id,
+                    tick: cur_tick,
+                    value: cur_val,
+                    phase: ControlPhase::Cancel,
+                });
             }
             ActiveDrag::Knob {
                 device_id,

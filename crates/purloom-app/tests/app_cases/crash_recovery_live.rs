@@ -185,6 +185,83 @@ fn autosave_respects_the_interval() {
     );
 }
 
+fn checkpoint_during_held_v2_automation(manual: bool) {
+    use purloom_core::Target;
+    use purloom_features::ControlPhase;
+
+    let dir = TempDir::new("held-v2-automation");
+    let folder = project_folder(&dir, "song");
+    let mut ctrl = controller(&folder, true);
+    pump_for(&mut ctrl, 0.0, SETTLE);
+    add_track(&mut ctrl, "Automation");
+    let track = ctrl
+        .studio()
+        .project()
+        .tracks()
+        .iter()
+        .find(|track| track.name == "Automation")
+        .unwrap()
+        .id;
+    let target = Target::Gain(track);
+    let before = ctrl.write_recovery_checkpoint_now().unwrap();
+    let before_journal = fs::read(&before.journal_path).unwrap();
+    let history = ctrl.studio().history().undo_len();
+    let point = |phase, tick, value| V2Action::SetTrackAutoPoint {
+        track_id: track.0,
+        tick,
+        value,
+        phase,
+    };
+    let points = |project: &Project| {
+        project
+            .lanes_of_target(&target)
+            .flat_map(|lane| lane.points())
+            .map(|point| (point.tick, point.value))
+            .collect::<Vec<_>>()
+    };
+    assert!(points(ctrl.studio().project()).is_empty());
+
+    ctrl.dispatch_actions(&[
+        point(ControlPhase::Begin, 120.0, 0.25),
+        point(ControlPhase::Update, 240.0, 0.75),
+    ]);
+    let held = [(Tick(120), 0.25), (Tick(240), 0.75)];
+    assert_eq!(points(ctrl.studio().project()), held);
+    assert!(!ctrl.studio().editor().busy());
+    assert!(ctrl.studio().is_dirty());
+    assert_eq!(ctrl.studio().history().undo_len(), history + 1);
+    if manual {
+        assert!(ctrl.write_recovery_checkpoint_now().is_err());
+    } else {
+        assert!(!ctrl.studio_mut().checkpoint_if_due(61.0, 60.0));
+        assert!(ctrl.studio_mut().checkpoint_wake_at(60.0).is_none());
+    }
+    pump_for(&mut ctrl, 61.0, SETTLE);
+    assert_eq!(Studio::probe_recovery_points(&folder), [before.clone()]);
+    assert_eq!(fs::read(&before.journal_path).unwrap(), before_journal);
+
+    ctrl.dispatch_actions(&[point(ControlPhase::End, 240.0, 0.75)]);
+    assert_eq!(ctrl.studio().history().undo_len(), history + 1);
+    let committed = ctrl.studio().revision();
+    assert!(pump_until(&mut ctrl, 61.0, |ctrl| {
+        checkpoint_revision(ctrl, &folder) == Some(committed)
+    }));
+    let after = Studio::probe_recovery_points(&folder).pop().unwrap();
+    assert!(after.revision > before.revision);
+    let recovered = Studio::recover_from_journal_at(&after.journal_path).unwrap();
+    assert_eq!(points(&recovered.project), held);
+}
+
+#[test]
+fn automatic_checkpoint_waits_for_a_v2_automation_group_to_finish() {
+    checkpoint_during_held_v2_automation(false);
+}
+
+#[test]
+fn manual_checkpoint_cannot_publish_a_held_v2_automation_group() {
+    checkpoint_during_held_v2_automation(true);
+}
+
 #[test]
 fn an_unchanged_project_is_not_checkpointed_twice() {
     let dir = TempDir::new("unchanged");

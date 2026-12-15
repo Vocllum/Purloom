@@ -1111,6 +1111,11 @@ impl V2Workbench {
                     cancel: false,
                 });
             }
+            ActiveDrag::PrAutoHandle(handle) => {
+                if let Some(action) = handle.finish(&mut self.vm, true) {
+                    actions.push(action);
+                }
+            }
             ActiveDrag::DockThumb { .. } => {}
             other => {
                 self.drag = Some(other);
@@ -1625,9 +1630,12 @@ impl V2Workbench {
                     let pad = 8.0;
                     let usable = (lane.height - pad * 2.0).max(4.0);
                     let val = ((lane.bottom() - pad - pos.y) / usable).clamp(0.0, 1.0);
-                    if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == track_id) {
-                        upsert_auto_point(&mut tr.auto_points, tick, val);
-                    }
+                    let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == track_id) else {
+                        return;
+                    };
+                    let scale = tr.auto_scale();
+                    let val = scale.value(val);
+                    upsert_auto_point(&mut tr.auto_points, tick, val);
                     if let Some(ActiveDrag::AutoPoint {
                         cur_tick, cur_val, ..
                     }) = &mut self.drag
@@ -1636,7 +1644,7 @@ impl V2Workbench {
                         *cur_val = val;
                     }
                     self.workspace.hover_hint =
-                        Some(format!("自动化  {:.0}% · Esc 取消", val * 100.0));
+                        Some(format!("轨道自动化  {} · Esc 取消", scale.reading(val)));
                     actions.push(V2Action::SetTrackAutoPoint {
                         track_id,
                         tick,
@@ -1645,14 +1653,20 @@ impl V2Workbench {
                     });
                 }
             }
-            Some(ActiveDrag::PrAutoPoint {
-                clip_id,
-                plot,
-                clip_start_beat,
-                clip_beats,
-                ..
-            }) => {
-                let (tick, val) = piano_roll::auto_point_at(plot, clip_start_beat, clip_beats, pos);
+            Some(ActiveDrag::PrAutoHandle(handle)) => {
+                self.workspace.hover_hint = handle.preview(&mut self.vm, total, fine);
+            }
+            Some(ActiveDrag::PrAutoPoint { clip_id, plot, .. }) => {
+                let (tick, val) = plot.read(pos);
+                let Some(track) = self.vm.piano_roll_track() else {
+                    return;
+                };
+                if clip_id != self.vm.selected_clip_id {
+                    return;
+                }
+                let scale = track.auto_scale();
+                self.workspace.hover_hint =
+                    Some(format!("轨道自动化  {} · Esc 取消", scale.reading(val)));
                 self.upsert_piano_roll_auto_point(tick, val);
                 if let Some(ActiveDrag::PrAutoPoint {
                     cur_tick, cur_val, ..

@@ -264,7 +264,7 @@ pub fn sync_from_studio(
         }
         sync.last_master_peak_range = None;
         peaks::sync_master_waveform_peaks(studio, &mut next, sync);
-        peaks::sync_chords_and_pr_auto(studio, vm, &mut next, gen_changed);
+        peaks::sync_chords_and_pr_auto_in_place(studio, &mut next);
         let selected_key = if gen_changed {
             None
         } else {

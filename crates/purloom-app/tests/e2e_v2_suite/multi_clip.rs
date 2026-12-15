@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use purloom_features::{arranger, topbar, ClipKindVm, V2Action};
 use purloom_gfx::Point;
-use purloom_ui_core::{Key, Modifiers};
+use purloom_ui_core::{InputEvent, Key, Modifiers, PointerButton};
 
 use crate::harness::{click_arrange_actions_tile, SilentE2eApp};
 
@@ -153,6 +153,78 @@ fn range_selection_delete_removes_every_selected_clip_in_one_undo() {
     let mut app = SilentE2eApp::new();
     let selection = range_select_first_three_kick_clips(&mut app);
     delete_removes_every_selected_clip(&mut app, &selection);
+}
+
+#[test]
+fn delete_and_focus_loss_in_one_frame_do_not_delete_the_previous_clip_selection() {
+    let mut app = SilentE2eApp::new();
+    let clips = kick_clips_in_time_order(&app);
+    let previously_selected = clips[3].0;
+    app.dispatch(&[V2Action::SelectClip(previously_selected)]);
+    app.click_widget(arranger::ID_TOOL_RANGE);
+    assert!(app.workbench().arranger_range.is_none());
+    assert_eq!(
+        app.vm().effective_selected_clip_ids(),
+        [previously_selected]
+    );
+    let before = clip_ids(&app);
+    let edits = app.studio().edits();
+
+    let track_id = app
+        .vm()
+        .clips
+        .iter()
+        .find(|clip| clip.id == clips[0].0)
+        .unwrap()
+        .track_id;
+    let layout = arranger::layout_arranger(app.shell_regions().center, app.vm());
+    let lane = layout
+        .rows
+        .iter()
+        .find(|row| row.track_id == track_id && !row.is_auto_lane)
+        .unwrap()
+        .lane;
+    let y = lane.center().y;
+    let from = Point::new(layout.viewport.tick_to_x(clips[0].1 + 1.0), y);
+    let to_tick = (clips[2].2 + clips[3].1) * 0.5;
+    let to = Point::new(layout.viewport.tick_to_x(to_tick), y);
+    app.tick_events(&[
+        InputEvent::PointerDown {
+            pos: from,
+            button: PointerButton::Primary,
+            mods: Modifiers::default(),
+            time: 100.0,
+        },
+        InputEvent::PointerMove {
+            pos: to,
+            time: 100.02,
+        },
+    ]);
+    assert_eq!(
+        sorted(app.workbench().arranger_range_clip_ids().unwrap()),
+        sorted(clips[..3].iter().map(|clip| clip.0).collect()),
+        "the held range must not include the previous selection"
+    );
+
+    let frame = app.tick_events(&[
+        InputEvent::Key {
+            key: Key::Delete,
+            mods: Modifiers::default(),
+        },
+        InputEvent::PointerCancel,
+    ]);
+    assert!(app.workbench().arranger_range.is_none());
+    assert!(
+        clip_ids(&app).contains(&previously_selected),
+        "Delete was retargeted to clip {previously_selected} when the held range was canceled: {:?}",
+        frame.frame.actions
+    );
+    assert_eq!(
+        clip_ids(&app),
+        before,
+        "a canceled range must not edit audio"
+    );
+    assert_eq!(app.studio().edits(), edits);
 }
 
 #[test]

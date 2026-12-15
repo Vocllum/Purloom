@@ -54,6 +54,7 @@ pub enum InputEvent {
         time: f64,
     },
     PointerLeave,
+    PointerCancel,
     Wheel {
         pos: Point,
         delta: Point,
@@ -296,6 +297,16 @@ impl InputState {
             InputEvent::PointerUp { pos, button, time } => {
                 self.on_up(pos, button, time, hits, &mut out)
             }
+            InputEvent::PointerCancel => {
+                if let Some(c) = self.capture.take() {
+                    out.push(UiEvent::Cancel(c.id));
+                }
+                self.pointer = None;
+                self.last_click = None;
+                self.velocity.reset();
+                self.mods = Modifiers::default();
+                self.refresh_hover(hits, &mut out);
+            }
             InputEvent::PointerLeave => {
                 self.pointer = None;
                 if self.capture.is_none() {
@@ -361,6 +372,13 @@ impl InputState {
         hits: &HitStack,
         out: &mut Vec<UiEvent>,
     ) {
+        if let Some(c) = self.capture {
+            if c.button != button {
+                return;
+            }
+            self.release_capture();
+            out.push(UiEvent::Cancel(c.id));
+        }
         self.pointer = Some(pos);
         self.mods = mods;
         self.velocity.reset();
@@ -487,6 +505,112 @@ pub fn next_focus(
 mod tests {
     use super::*;
     use crate::hit::HitRegion;
+
+    #[test]
+    fn losing_pointer_capture_cancels_the_gesture_without_firing_a_click_or_escape() {
+        let mut hits = HitStack::new();
+        let id = WidgetId::named("lost");
+        hits.add(HitRegion::new(
+            id,
+            Rect::new(0., 0., 60., 60.),
+            Sense::CLICK | Sense::DRAG,
+        ));
+        let mut input = InputState::new();
+        let pos = Point::new(20., 20.);
+        let down = InputEvent::PointerDown {
+            pos,
+            button: PointerButton::Primary,
+            mods: Modifiers::default(),
+            time: 0.1,
+        };
+        input.handle(down, &hits);
+        input.handle(
+            InputEvent::PointerMove {
+                pos: Point::new(40., 20.),
+                time: 0.2,
+            },
+            &hits,
+        );
+        assert!(input.is_dragging(id));
+        let cancel = input.handle(InputEvent::PointerCancel, &hits);
+        assert!(cancel.contains(&UiEvent::Cancel(id)));
+        assert!(!cancel.contains(&UiEvent::Escape));
+        assert!(input.handle(InputEvent::PointerCancel, &hits).is_empty());
+        assert!(!input
+            .handle(
+                InputEvent::PointerUp {
+                    pos,
+                    button: PointerButton::Primary,
+                    time: 0.3
+                },
+                &hits
+            )
+            .iter()
+            .any(|event| matches!(event, UiEvent::Click { .. } | UiEvent::DragEnd { .. })));
+        input.handle(down, &hits);
+        let again = input.handle(down, &hits);
+        assert!(matches!(again.first(),Some(UiEvent::Cancel(old)) if *old==id));
+        assert!(matches!(
+            again.last(),
+            Some(UiEvent::Press { click_count: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn a_second_button_cannot_take_a_drag_away_from_its_owner() {
+        let mut hits = HitStack::new();
+        let a = WidgetId::named("held");
+        let b = WidgetId::named("other");
+        for (id, x) in [(a, 0.), (b, 50.)] {
+            hits.add(HitRegion::new(
+                id,
+                Rect::new(x, 0., 40., 40.),
+                Sense::CLICK | Sense::DRAG,
+            ));
+        }
+        let mut input = InputState::new();
+        let held = Point::new(10., 20.);
+        let other = Point::new(60., 20.);
+        let down = |pos, button, time| InputEvent::PointerDown {
+            pos,
+            button,
+            mods: Modifiers::default(),
+            time,
+        };
+        input.handle(down(held, PointerButton::Primary, 0.1), &hits);
+        input.handle(
+            InputEvent::PointerMove {
+                pos: other,
+                time: 0.2,
+            },
+            &hits,
+        );
+        assert!(input.is_dragging(a));
+        let events = input.handle(down(other, PointerButton::Secondary, 0.3), &hits);
+        assert!(!events.iter().any(|e| matches!(e, UiEvent::Press { .. })));
+        input.handle(
+            InputEvent::PointerUp {
+                pos: other,
+                button: PointerButton::Secondary,
+                time: 0.4,
+            },
+            &hits,
+        );
+        input.handle(InputEvent::PointerLeave, &hits);
+        assert!(input.is_dragging(a));
+        let end = input.handle(
+            InputEvent::PointerUp {
+                pos: other,
+                button: PointerButton::Primary,
+                time: 0.5,
+            },
+            &hits,
+        );
+        assert!(end
+            .iter()
+            .any(|e| matches!(e, UiEvent::DragEnd { id, .. } if *id == a)));
+        assert!(input.captured().is_none());
+    }
 
     #[test]
     fn modifiers_changed_updates_mid_drag_without_breaking_capture() {

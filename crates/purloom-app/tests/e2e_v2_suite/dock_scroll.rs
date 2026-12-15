@@ -359,6 +359,31 @@ fn clicking_the_scrollbar_track_centres_the_thumb_there() {
 }
 
 #[test]
+fn lost_capture_ends_the_middle_button_pan() {
+    let mut app = long_chain();
+    let at = header_point(&app);
+    app.tick_events(&[
+        InputEvent::PointerDown {
+            pos: at,
+            button: PointerButton::Middle,
+            mods: Modifiers::default(),
+            time: 100.01,
+        },
+        InputEvent::PointerMove {
+            pos: Point::new(at.x - 50., at.y),
+            time: 100.03,
+        },
+    ]);
+    assert_eq!(scrolled_by(&dock(&app)), 50.);
+    app.tick_events(&[InputEvent::PointerCancel]);
+    app.tick_events(&[InputEvent::PointerMove {
+        pos: Point::new(at.x - 150., at.y),
+        time: 100.06,
+    }]);
+    assert_eq!(scrolled_by(&dock(&app)), 50.);
+}
+
+#[test]
 fn the_middle_button_pans_the_dock() {
     let mut app = long_chain();
     let at = header_point(&app);

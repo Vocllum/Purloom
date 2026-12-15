@@ -91,6 +91,25 @@ impl V2Workbench {
         true
     }
 
+    pub(in crate::shell) fn project_shortcut(key: Key, mods: Modifiers) -> Option<V2Action> {
+        if !mods.ctrl && !mods.meta {
+            return None;
+        }
+        match key {
+            Key::Char('n' | 'N' | '\u{0e}') if !mods.shift => {
+                Some(V2Action::NewProject { folder: None })
+            }
+            Key::Char('o' | 'O' | '\u{0f}') if !mods.shift => {
+                Some(V2Action::OpenProject { folder: None })
+            }
+            Key::Char('s' | 'S' | '\u{13}') if mods.shift => {
+                Some(V2Action::SaveAs { folder: None })
+            }
+            Key::Char('s' | 'S' | '\u{13}') => Some(V2Action::Save),
+            _ => None,
+        }
+    }
+
     pub(super) fn handle_key_event(
         &mut self,
         focus: Option<WidgetId>,
@@ -113,24 +132,12 @@ impl V2Workbench {
         {
             return;
         }
+        if let Some(command) = Self::project_shortcut(key, mods) {
+            actions.push(command);
+            return;
+        }
         if mods.ctrl || mods.meta {
             match key {
-                Key::Char('n' | 'N' | '\u{0e}') if !mods.shift => {
-                    actions.push(V2Action::NewProject { folder: None });
-                    return;
-                }
-                Key::Char('o' | 'O' | '\u{0f}') if !mods.shift => {
-                    actions.push(V2Action::OpenProject { folder: None });
-                    return;
-                }
-                Key::Char('s' | 'S' | '\u{13}') => {
-                    if mods.shift {
-                        actions.push(V2Action::SaveAs { folder: None });
-                    } else {
-                        actions.push(V2Action::Save);
-                    }
-                    return;
-                }
                 Key::Char('z' | 'Z' | '\u{1a}') => {
                     if mods.shift {
                         actions.push(V2Action::Redo);

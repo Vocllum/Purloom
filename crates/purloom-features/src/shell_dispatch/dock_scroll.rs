@@ -153,6 +153,9 @@ impl V2Workbench {
                 button: PointerButton::Middle,
                 ..
             } => {
+                if self.input.captured().is_some() {
+                    return false;
+                }
                 let Some(dock) = dock
                     .as_ref()
                     .filter(|d| d.max_scroll_x > 0.0 && d.body.contains(pos))
@@ -174,6 +177,10 @@ impl V2Workbench {
                 button: PointerButton::Middle,
                 ..
             } => self.dock_pan.take().is_some(),
+            InputEvent::PointerCancel => {
+                self.dock_pan = None;
+                false
+            }
             _ => false,
         }
     }

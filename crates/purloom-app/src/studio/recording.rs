@@ -653,7 +653,7 @@ impl Studio {
             Ok(next) => {
                 take.job = next;
                 match take.job {
-                    Job::Ready(media) if !self.editor.busy() => {
+                    Job::Ready(media) if !self.edit_in_progress() => {
                         let result = self.commit_recording(
                             take.status,
                             media,

@@ -582,6 +582,10 @@ impl Studio {
         }
     }
 
+    fn edit_in_progress(&self) -> bool {
+        self.editor.busy() || self.history.has_open_group()
+    }
+
     pub fn begin_edit_group(&mut self) -> Result<(), String> {
         if !self.is_open() {
             return Err(NO_PROJECT.to_owned());

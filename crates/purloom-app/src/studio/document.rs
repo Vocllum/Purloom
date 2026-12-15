@@ -89,7 +89,7 @@ impl Studio {
         destination: ImportDestination,
         outcomes: Vec<ImportOutcome>,
     ) {
-        if self.editor.busy() {
+        if self.edit_in_progress() {
             let generation = self.lifecycle.generation();
             self.exec.held.push(Held {
                 generation,
@@ -161,7 +161,7 @@ impl Studio {
         let jobs = self.jobs();
         if self.lifecycle.busy()
             || jobs.suite_files != 0
-            || (jobs.importing != 0 && self.editor.busy())
+            || (jobs.importing != 0 && self.edit_in_progress())
         {
             return Err(super::lifecycle::BUSY.to_owned());
         }

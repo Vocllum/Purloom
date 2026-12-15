@@ -210,6 +210,7 @@ pub struct V2Controller {
     pub(crate) dialogs: Box<dyn V2FileDialogs>,
     pub(crate) owned_starter_dir: Option<PathBuf>,
     pub(crate) active_gesture: Option<ActiveGesture>,
+    pub(crate) live_lane_gesture: Option<(ActiveGesture, purloom_core::Target)>,
     pub(crate) history_group_open: bool,
     pub(crate) auto_record: AutoRecordSession,
     pub(crate) was_playing: bool,

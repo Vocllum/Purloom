@@ -1355,3 +1355,189 @@ fn p2_wired_launcher_settings_custom_theme_and_docked_editors() {
         "playhead tick must move to clicked fraction (~{expected_tick:.1}), got {applied_tick:.1}"
     );
 }
+
+mod graph_node_pointer_cases {
+    use crate::harness::SilentE2eApp;
+    use purloom_core::{DeviceId, NodePosition};
+    use purloom_features::{device_dock, modular_graph, TrackKindVm, V2Action};
+    use purloom_gfx::Point;
+    use purloom_ui_core::{InputEvent, Key, Modifiers, Sense};
+
+    fn fixture() -> (SilentE2eApp, DeviceId, DeviceId) {
+        let mut app = SilentE2eApp::new_without_playback();
+        app.set_viewport(1920, 1080, 1.);
+        app.dispatch(&[V2Action::AddTrack {
+            kind: TrackKindVm::Midi,
+            name: Some("Node drag probe".into()),
+        }]);
+        app.dispatch(&[V2Action::AddDevice {
+            track_id: app.vm().selected_track_id,
+            kind: "purloom.wavetable-synth".into(),
+        }]);
+        let owner = DeviceId(app.vm().devices.last().expect("wavetable synth").id);
+        let node = app
+            .studio()
+            .project()
+            .device(owner)
+            .and_then(|device| device.inner.as_deref())
+            .expect("editable suite")
+            .nodes[0]
+            .id;
+        assert_eq!(position(&app, owner, node), None);
+        app.click_widget(device_dock::ID_DEV_GRAPH_TOGGLE_BASE.child(owner.0));
+        assert_eq!(app.vm().open_device_graph_id, Some(owner.0));
+        app.tick();
+        (app, owner, node)
+    }
+
+    fn position(app: &SilentE2eApp, owner: DeviceId, node: DeviceId) -> Option<NodePosition> {
+        let suite = app
+            .studio()
+            .project()
+            .device(owner)
+            .and_then(|device| device.inner.as_deref())
+            .expect("editable suite still exists");
+        assert!(suite.nodes.iter().any(|candidate| candidate.id == node));
+        suite.node_positions.get(&node).copied()
+    }
+
+    fn header(app: &SilentE2eApp, node: DeviceId) -> Point {
+        let id = modular_graph::ID_GRAPH_NODE_BASE.child(node.0);
+        let point = app.require_hit(id).center();
+        let hits = app.hit_stack();
+        assert_eq!(hits.hit(point, Sense::CLICK).map(|hit| hit.id), Some(id));
+        assert_eq!(hits.hit(point, Sense::DRAG).map(|hit| hit.id), Some(id));
+        point
+    }
+
+    fn move_while_held(app: &mut SilentE2eApp, owner: DeviceId, node: DeviceId) -> Point {
+        let original = app
+            .vm()
+            .device_graph(owner.0)
+            .and_then(|graph| graph.nodes.iter().find(|n| n.id == node.0))
+            .map(|n| (n.x, n.y))
+            .expect("visible graph node");
+        let from = header(app, node);
+        let to = Point::new(from.x + 40., from.y + 24.);
+        app.drag_hold_from_to(from, to, Modifiers::default());
+        let moved = position(app, owner, node).expect("live drag must reach the project");
+        assert!(
+            (moved.x() - original.0).abs() > 1. && (moved.y() - original.1).abs() > 1.,
+            "drag did not move node from {original:?}: {moved:?}"
+        );
+        assert!(
+            app.studio().history().has_open_group(),
+            "drag did not open history"
+        );
+        to
+    }
+
+    #[test]
+    fn click_does_nothing_and_drag_end_is_one_undoable_position() {
+        let (mut app, owner, node) = fixture();
+        let undo = app.studio().history().undo_len();
+        let at = header(&app, node);
+        app.click_point(at);
+        assert_eq!(position(&app, owner, node), None);
+        assert!(!app.studio().history().has_open_group());
+        assert_eq!(app.studio().history().undo_len(), undo);
+
+        let to = move_while_held(&mut app, owner, node);
+        let moved = position(&app, owner, node);
+        app.pointer_up(to);
+        assert_eq!(position(&app, owner, node), moved);
+        assert!(!app.studio().history().has_open_group());
+        assert_eq!(app.studio().history().undo_len(), undo + 1);
+        app.dispatch(&[V2Action::Undo]);
+        assert_eq!(position(&app, owner, node), None);
+        assert_eq!(app.studio().history().undo_len(), undo);
+    }
+
+    #[test]
+    fn cancel_after_hiding_the_graph_releases_the_held_edit() {
+        hide_during_node_drag(true);
+    }
+
+    #[test]
+    fn release_after_hiding_the_graph_cannot_trap_the_old_edit() {
+        hide_during_node_drag(false);
+    }
+
+    fn hide_during_node_drag(cancel: bool) {
+        let (mut app, owner, node) = fixture();
+        let undo = app.studio().history().undo_len();
+        let to = move_while_held(&mut app, owner, node);
+        app.press_key(
+            Key::Enter,
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        app.tick();
+        assert!(app
+            .hit_stack()
+            .get(modular_graph::ID_GRAPH_NODE_BASE.child(node.0))
+            .is_none());
+        if cancel {
+            app.tick_events(&[InputEvent::PointerCancel]);
+        } else {
+            app.pointer_up(to);
+        }
+        assert!(
+            !app.studio().history().has_open_group(),
+            "the graph disappeared but its gesture is still blocking edits"
+        );
+        assert_eq!(position(&app, owner, node), None);
+        app.pointer_up(to);
+        assert_eq!(app.studio().history().undo_len(), undo);
+    }
+
+    fn assert_cancel(event: InputEvent) {
+        let (mut app, owner, node) = fixture();
+        let undo = app.studio().history().undo_len();
+        let dirty = app.studio().is_dirty();
+        let committed_end = move_while_held(&mut app, owner, node);
+        let committed_position = position(&app, owner, node);
+        app.pointer_up(committed_end);
+        app.dispatch(&[V2Action::Undo]);
+        assert_eq!(position(&app, owner, node), None);
+        assert_eq!(app.studio().history().undo_len(), undo);
+        assert!(app.studio().can_redo());
+
+        let to = move_while_held(&mut app, owner, node);
+        app.tick_events(&[event]);
+        assert!(
+            !app.studio().history().has_open_group(),
+            "{event:?} left the node edit open"
+        );
+        assert_eq!(
+            position(&app, owner, node),
+            None,
+            "{event:?} did not restore auto layout"
+        );
+        assert_eq!(app.studio().history().undo_len(), undo);
+        assert_eq!(app.studio().is_dirty(), dirty);
+        app.pointer_up(to);
+        assert_eq!(position(&app, owner, node), None);
+        assert!(!app.studio().history().has_open_group());
+        assert_eq!(app.studio().history().undo_len(), undo);
+
+        assert!(app.studio().can_redo(), "{event:?} erased the parked redo");
+        app.dispatch(&[V2Action::Redo]);
+        assert_eq!(position(&app, owner, node), committed_position);
+    }
+
+    #[test]
+    fn pointer_cancel_restores_auto_layout_without_an_undo_entry() {
+        assert_cancel(InputEvent::PointerCancel);
+    }
+
+    #[test]
+    fn escape_restores_auto_layout_without_an_undo_entry() {
+        assert_cancel(InputEvent::Key {
+            key: Key::Escape,
+            mods: Modifiers::default(),
+        });
+    }
+}

@@ -84,6 +84,7 @@ impl V2Controller {
             dialogs,
             owned_starter_dir,
             active_gesture: None,
+            live_lane_gesture: None,
             history_group_open: false,
             auto_record: AutoRecordSession::new(auto_mode),
             was_playing: false,
@@ -217,6 +218,7 @@ impl V2Controller {
                 self.workbench.close_dialog();
             }
             self.active_gesture = None;
+            self.live_lane_gesture = None;
             self.history_group_open = false;
             self.param_mod_overrides.clear();
             self.auto_record = AutoRecordSession::with_config(
@@ -803,6 +805,24 @@ impl V2Controller {
                     self.record_applied_message(applied.message);
                 }
             }
+            ControlPhase::Cancel
+                if matches!(
+                    tag,
+                    ActiveGesture::TrackAuto { .. }
+                        | ActiveGesture::GraphNodeMove { .. }
+                        | ActiveGesture::PianoRollAuto { .. }
+                        | ActiveGesture::NoteExpression { .. }
+                        | ActiveGesture::NoteVelocity { .. }
+                        | ActiveGesture::EditNote { .. }
+                ) =>
+            {
+                if self.active_gesture.as_ref() == Some(&tag) && self.history_group_open {
+                    self.active_gesture = None;
+                    self.history_group_open = false;
+                    let applied = self.studio.discard_editor_gesture();
+                    self.record_applied_message(applied.message);
+                }
+            }
             ControlPhase::Cancel => {
                 if self.active_gesture.as_ref() == Some(&tag) && self.history_group_open {
                     let applied = run(&mut self.studio);
@@ -931,6 +951,26 @@ impl V2Controller {
     }
 
     pub(super) fn apply_action(&mut self, action: &V2Action) {
+        if matches!(
+            action,
+            V2Action::NewProject { .. }
+                | V2Action::OpenProject { .. }
+                | V2Action::Save
+                | V2Action::SaveAs { .. }
+                | V2Action::CloseWindow
+                | V2Action::ImportDawproject { .. }
+                | V2Action::RecoverLastSession
+        ) && self.studio.jobs().importing != 0
+        {
+            if !self.prepare_recording_for_project_io() {
+                return;
+            }
+            self.finish_active_gesture();
+            if !self.studio.settle_imports_before_file_action() {
+                self.record_notice("正在导入音频，请稍后再试");
+                return;
+            }
+        }
         if matches!(
             action,
             V2Action::CloseWindow
@@ -1108,6 +1148,7 @@ impl V2Controller {
             | V2Action::RemoveNote { .. }
             | V2Action::SetNoteVelocity { .. }
             | V2Action::SetNoteExpression { .. }
+            | V2Action::MovePianoRollAutoPoint { .. }
             | V2Action::SetPianoRollAutoPoint { .. }
             | V2Action::QuantizeNotes { .. }
             | V2Action::ToggleScaleLock(_)

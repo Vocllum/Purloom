@@ -3,6 +3,7 @@
 
 pub mod actions_menu;
 pub mod arranger;
+mod automation_curve;
 pub mod comping;
 pub mod device_dock;
 pub mod dialogs_settings;

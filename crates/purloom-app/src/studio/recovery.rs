@@ -26,6 +26,7 @@ const CHECKPOINT_SETTLE_LIMIT: Duration = Duration::from_secs(3);
 pub enum RecoveryError {
     NoProject,
     NoFolder,
+    EditInProgress,
     NotAvailable,
     Changed(String),
     Corrupted(String),
@@ -38,6 +39,7 @@ impl fmt::Display for RecoveryError {
         match self {
             Self::NoProject => f.write_str(NO_PROJECT),
             Self::NoFolder => f.write_str("project has no backing folder on disk"),
+            Self::EditInProgress => f.write_str("请先完成或取消当前编辑，再写入恢复检查点"),
             Self::NotAvailable => f.write_str("no dirty crash-recovery journal is present"),
             Self::Changed(reason) => f.write_str(reason),
             Self::Corrupted(reason) => write!(f, "corrupted crash-recovery journal: {reason}"),
@@ -164,6 +166,9 @@ impl Studio {
     pub fn write_recovery_checkpoint(&mut self) -> Result<RecoverySnapshotInfo, RecoveryError> {
         if !self.is_open() {
             return Err(RecoveryError::NoProject);
+        }
+        if self.edit_in_progress() {
+            return Err(RecoveryError::EditInProgress);
         }
         if self.checkpoint_state().pending_project_offer {
             return Err(RecoveryError::NotAvailable);
@@ -342,8 +347,7 @@ impl Studio {
     }
 
     fn checkpoint_wanted(&mut self) -> bool {
-        // A held control may be auditioning an edit that Escape will roll back.
-        if self.editor.busy() {
+        if self.edit_in_progress() {
             return false;
         }
         let needed = self.is_open()

@@ -7,7 +7,9 @@ use purloom_core::{
     CLIP_PITCH_MAX_SEMITONES, CLIP_PITCH_MIN_SEMITONES, MAX_NOTE_KEY, MAX_TIME, NOTE_GAIN_MAX_DB,
     NOTE_GAIN_MIN_DB, NOTE_PITCH_BEND_MAX_CENTS, NOTE_PITCH_BEND_MIN_CENTS,
 };
-use purloom_features::{ChordVm, ControlPhase, CrossfadeCurve, ExprLaneKind, V2Action};
+use purloom_features::{
+    AutoPointVm, ChordVm, ControlPhase, CrossfadeCurve, ExprLaneKind, V2Action,
+};
 use purloom_ui_core::{BottomTab, PeekState, PeekTarget, WorkspaceMsg, PPQ};
 
 use crate::studio::{
@@ -788,25 +790,24 @@ impl V2Controller {
                 };
                 self.commit_grouped_gesture(tag, *phase, cmd);
             }
+            V2Action::MovePianoRollAutoPoint {
+                clip_id,
+                target,
+                from,
+                to,
+            } => {
+                self.move_piano_roll_auto_point(*clip_id, target, *from, *to);
+            }
             V2Action::SetPianoRollAutoPoint {
                 clip_id,
                 tick,
                 value,
                 phase,
             } => {
-                let tid = self
-                    .studio
-                    .project()
-                    .note_clip(ClipId(*clip_id))
-                    .map(|nc| nc.track)
-                    .or_else(|| {
-                        self.studio
-                            .project()
-                            .clips()
-                            .get(&ClipId(*clip_id))
-                            .map(|c| c.track)
-                    })
-                    .unwrap_or(TrackId(self.workbench.vm.selected_track_id));
+                let Some(clip) = self.studio.project().note_clip(ClipId(*clip_id)) else {
+                    return;
+                };
+                let tid = clip.track;
                 self.apply_track_auto_point(
                     tid,
                     ActiveGesture::PianoRollAuto { clip_id: *clip_id },
@@ -1903,8 +1904,8 @@ impl V2Controller {
                     .vm
                     .tracks
                     .iter()
-                    .find(|t| t.id == track_id.0 && !t.auto_label.is_empty())
-                    .and_then(|t| resolve_track_auto_target(&self.studio, track_id, &t.auto_label))
+                    .find(|t| t.id == track_id.0)
+                    .and_then(|t| t.auto_target.clone())
             })
             .unwrap_or(Target::Gain(track_id))
     }
@@ -2094,6 +2095,85 @@ impl V2Controller {
         set.into_iter().collect()
     }
 
+    fn moving_automation_live(&self) -> bool {
+        self.studio.play_requested()
+            && self.studio.automation_write_enabled()
+            && !matches!(
+                self.auto_record.mode(),
+                AutoWriteMode::Off | AutoWriteMode::Read
+            )
+    }
+
+    fn move_piano_roll_auto_point(
+        &mut self,
+        clip_id: u64,
+        target: &Target,
+        from: AutoPointVm,
+        to: AutoPointVm,
+    ) {
+        if !self.studio.is_open()
+            || self.workbench.vm.selected_clip_id != clip_id
+            || from == to
+            || !from.tick.is_finite()
+            || !to.tick.is_finite()
+            || !to.value.is_finite()
+        {
+            return;
+        }
+        if self.moving_automation_live() {
+            self.record_notice("正在写入自动化，停止后可移动控制点");
+            return;
+        }
+        self.finish_active_gesture();
+        let project = self.studio.project();
+        let Some(clip) = project.note_clip(ClipId(clip_id)) else {
+            return;
+        };
+        if &self.active_track_auto_target(clip.track) != target {
+            return;
+        }
+        let Some(lane) = find_lane_for_target(project, target).and_then(|id| project.lane(id))
+        else {
+            return;
+        };
+        let points = lane.points();
+        let Ok(index) = points.binary_search_by_key(&Tick(from.tick as i64), |p| p.tick) else {
+            return;
+        };
+        let original = points[index];
+        let span = clip.start.0..=clip.start.0 + clip.length.0;
+        let tick = Tick(to.tick.round() as i64);
+        if original.tick.0 as f64 != from.tick
+            || original.value as f32 != from.value
+            || (original.shape == Shape::Hold) != from.hold
+            || !span.contains(&original.tick.0)
+            || !span.contains(&tick.0)
+            || (index > 0 && points[index - 1].tick >= tick)
+            || points.get(index + 1).is_some_and(|p| p.tick <= tick)
+        {
+            return;
+        }
+        let value = if to.value == from.value {
+            original.value
+        } else {
+            f64::from(to.value)
+        };
+        let point = LanePoint {
+            tick,
+            value,
+            ..original
+        };
+        if point == original {
+            return;
+        }
+        let applied = self.studio.commit(CoreCommand::EditLane {
+            id: lane.id,
+            remove: index..index + 1,
+            insert: vec![point],
+        });
+        self.record_applied_message(applied.message);
+    }
+
     fn apply_track_auto_point(
         &mut self,
         track_id: TrackId,
@@ -2116,20 +2196,42 @@ impl V2Controller {
             Target::Param(_) => f64::from(value.clamp(0.0, 1.0)),
         };
         let point_tick = Tick((tick.round() as i64).clamp(0, MAX_TIME - 1));
-        if self.studio.play_requested()
-            && self.studio.automation_write_enabled()
-            && !matches!(
-                self.auto_record.mode(),
-                AutoWriteMode::Off | AutoWriteMode::Read
-            )
+        let editing = self.history_group_open && self.active_gesture.as_ref() == Some(&tag);
+        let live = !editing && self.moving_automation_live();
+        if phase == ControlPhase::Begin {
+            self.live_lane_gesture = live.then(|| (tag.clone(), target.clone()));
+        } else if let Some((_, source)) = self
+            .live_lane_gesture
+            .as_ref()
+            .filter(|(owner, _)| *owner == tag)
         {
+            let continuing = live && source == &target && self.auto_record.is_touched(source);
+            if matches!(phase, ControlPhase::End | ControlPhase::Cancel) {
+                self.live_lane_gesture = None;
+            }
+            if !continuing {
+                return;
+            }
+        }
+        if live {
             self.record_automation_gesture(target, point_tick, clamped_val as f32, phase);
             return;
         }
+        let project = self.studio.project();
+        let shape = find_lane_for_target(project, &target)
+            .and_then(|id| project.lane(id))
+            .and_then(|lane| {
+                let points = lane.points();
+                points
+                    .binary_search_by_key(&point_tick, |p| p.tick)
+                    .ok()
+                    .map(|i| points[i].shape)
+            })
+            .unwrap_or(Shape::Linear);
         let point = LanePoint {
             tick: point_tick,
             value: clamped_val,
-            shape: Shape::Linear,
+            shape,
         };
         self.run_grouped_gesture(tag, phase, move |studio| {
             studio.set_automation_point(target, point)
