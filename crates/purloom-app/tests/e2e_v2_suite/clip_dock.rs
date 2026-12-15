@@ -588,3 +588,135 @@ fn one_subdivision_repeats_in_rendered_audio_and_undo_restores_the_original_pcm(
     app.dispatch(&[V2Action::Undo]);
     assert_eq!(render(&app), before);
 }
+
+fn measured_hz(app: &SilentE2eApp) -> f64 {
+    let pcm = crate::phase2_loops::render_project_offline(app.app().controller(), 48_000);
+    let crossings = (1024..46_000)
+        .filter_map(|i| {
+            let prev = f64::from(pcm[2 * i - 2]);
+            let now = f64::from(pcm[2 * i]);
+            (prev < 0. && now >= 0.).then(|| (i - 1) as f64 - prev / (now - prev))
+        })
+        .collect::<Vec<_>>();
+    assert!(crossings.len() > 32);
+    48_000. * (crossings.len() - 1) as f64 / (crossings.last().unwrap() - crossings[0])
+}
+
+#[test]
+fn cents_reach_the_rendered_pitch_and_survive_undo_redo_and_reopen() {
+    use crate::harness::TempDir;
+    let dir = TempDir::new("clip_cents");
+    let (mut app, id) = tone_editor(&dir, 440.);
+    let expected = 440. * 2.0_f64.powf(0.25 / 12.);
+    assert!((measured_hz(&app) - 440.).abs() < 0.02);
+    let history = app.studio().history().undo_len();
+    app.drag_widget(device_dock::ID_CLIP_DOCK_PITCH_FINE, 0., -25.);
+    app.tick();
+    let hz = measured_hz(&app);
+    assert!(
+        (hz - expected).abs() < 0.02,
+        "{hz} Hz instead of {expected} Hz"
+    );
+    assert_eq!(app.studio().clip_mix_props(id).pitch_semitones, 0.25);
+    assert_eq!(app.studio().history().undo_len(), history + 1);
+    app.dispatch(&[V2Action::Undo]);
+    assert!((measured_hz(&app) - 440.).abs() < 0.02);
+    app.dispatch(&[V2Action::Redo]);
+    assert!((measured_hz(&app) - expected).abs() < 0.02);
+    let folder = dir.child("reopen");
+    app.dispatch(&[V2Action::SaveAs {
+        folder: Some(folder.clone()),
+    }]);
+    assert!(app.pump_until(std::time::Duration::from_secs(4), |a| !a.vm().is_dirty));
+    drop(app);
+    let reopened = SilentE2eApp::open_folder(&folder).unwrap();
+    assert!((measured_hz(&reopened) - expected).abs() < 0.02);
+}
+
+#[test]
+fn transposing_an_audio_clip_preserves_its_existing_fine_tuning() {
+    use purloom_core::ClipId;
+    let (mut app, dock) = editor(ClipKindVm::Audio, 1280, 720);
+    let id = ClipId(dock.clip_id);
+    let mut mix = app.studio().clip_mix_props(id);
+    mix.pitch_semitones = -1.25;
+    mix.gain_db = -4.5;
+    assert!(app.studio_mut().set_clip_mix_props(id, Some(mix)).changed);
+    app.tick();
+    app.wheel_at(dock.transpose_knob.center(), 0., 1.);
+    app.tick();
+    let mut edited = mix;
+    edited.pitch_semitones = -0.25;
+    assert_eq!(app.studio().clip_mix_props(id), edited);
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().clip_mix_props(id), mix);
+    app.dblclick_widget(device_dock::ID_CLIP_DOCK_PITCH_FINE);
+    app.tick();
+    edited.pitch_semitones = -1.;
+    assert_eq!(app.studio().clip_mix_props(id), edited);
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().clip_mix_props(id), mix);
+}
+
+#[test]
+fn an_escaped_or_stale_cents_drag_never_leaks_into_a_later_edit() {
+    use purloom_core::ClipId;
+    use purloom_gfx::Point;
+    use purloom_ui_core::{Key, Modifiers};
+    for escape in [true, false] {
+        let (mut app, dock) = editor(ClipKindVm::Audio, 960, 600);
+        let id = ClipId(dock.clip_id);
+        let other = app
+            .vm()
+            .clips
+            .iter()
+            .find(|c| c.id != id.0 && c.kind == ClipKindVm::Audio)
+            .unwrap()
+            .id;
+        let history = app.studio().history().undo_len();
+        let before = app.studio().clip_mix_props(id);
+        let start = dock.pitch_fine_knob.center();
+        let end = Point::new(start.x, start.y + 24.);
+        app.drag_hold_from_to(start, end, Modifiers::default());
+        assert_eq!(app.studio().clip_mix_props(id), before);
+        if escape {
+            app.press_key(Key::Escape, Modifiers::default());
+        } else {
+            app.dispatch(&[V2Action::SelectClip(other)]);
+        }
+        app.pointer_up(end);
+        app.dispatch(&[V2Action::SelectClip(id.0)]);
+        assert_eq!(app.studio().clip_mix_props(id), before);
+        assert_eq!(app.studio().history().undo_len(), history);
+        assert_eq!(app.workbench().clip_dock.extras(id.0).fine_pitch_cents, 0);
+        app.click_widget(device_dock::ID_CLIP_DOCK_PITCH_FINE);
+        app.press_key(Key::Down, Modifiers::default());
+        app.tick();
+        assert!((app.studio().clip_mix_props(id).pitch_semitones + 0.01).abs() < 0.0001);
+    }
+}
+
+#[test]
+fn fine_tuning_does_not_apply_to_midi_or_reset_unrelated_properties() {
+    use purloom_core::ClipId;
+    let (app, _) = editor(ClipKindVm::Midi, 960, 600);
+    assert!(app
+        .hit_stack()
+        .get(device_dock::ID_CLIP_DOCK_PITCH_FINE)
+        .is_none());
+    let (mut app, dock) = editor(ClipKindVm::Audio, 960, 600);
+    let id = ClipId(dock.clip_id);
+    let mut mix = app.studio().clip_mix_props(id);
+    mix.pitch_semitones = 47.75;
+    mix.gain_db = -3.;
+    mix.loop_enabled = true;
+    assert!(app.studio_mut().set_clip_mix_props(id, Some(mix)).changed);
+    app.tick();
+    app.drag_widget(device_dock::ID_CLIP_DOCK_PITCH_FINE, 0., -48.);
+    app.tick();
+    let mut result = mix;
+    result.pitch_semitones = 48.;
+    assert_eq!(app.studio().clip_mix_props(id), result);
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().clip_mix_props(id), mix);
+}

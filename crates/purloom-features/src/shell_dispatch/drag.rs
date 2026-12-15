@@ -1954,7 +1954,13 @@ impl V2Workbench {
             Some(ActiveDrag::ClipTranspose {
                 clip_id, cur_st_f, ..
             }) => {
-                let next_f = (cur_st_f + scrub_delta(delta.y, 0.5, fine)).clamp(-24.0, 24.0);
+                let limit = self
+                    .vm
+                    .clips
+                    .iter()
+                    .find(|c| c.id == clip_id)
+                    .map_or(24., |clip| clip.transpose_limit());
+                let next_f = (cur_st_f + scrub_delta(delta.y, 0.5, fine)).clamp(-limit, limit);
                 let next = next_f.round() as i32;
                 if let Some(c) = self.vm.clips.iter_mut().find(|c| c.id == clip_id) {
                     c.transpose = next;

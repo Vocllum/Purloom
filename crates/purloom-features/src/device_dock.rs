@@ -2,6 +2,8 @@
 
 #[path = "clip_dock_loop.rs"]
 mod clip_loop;
+#[path = "clip_dock_scrub.rs"]
+mod clip_scrub;
 #[path = "clip_dock_timing.rs"]
 mod clip_timing;
 #[path = "clip_dock_warp.rs"]
@@ -458,8 +460,7 @@ impl Default for ClipEditorExtras {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClipDockState {
-    stretch: Option<clip_warp::StretchDraft>,
-    loop_draft: Option<clip_loop::LengthDraft>,
+    scrub: Option<clip_scrub::Draft>,
     pub per_clip: Vec<(u64, ClipEditorExtras)>,
 }
 
@@ -3428,10 +3429,11 @@ fn paint_clip_dock_editor(
     // 2. Knobs: Gain / Transpose / Fine Pitch / Fade In / Fade Out
     let gain_n = ((clip.gain_db + 24.0) / 36.0).clamp(0.0, 1.0);
     let gain_txt = format!("{:+.1} dB", clip.gain_db);
-    let trans_n = ((clip.transpose as f32 + 24.0) / 48.0).clamp(0.0, 1.0);
+    let trans_n = clip.transpose_norm();
     let trans_txt = format!("{:+} st", clip.transpose);
-    let fine_n = ((extras.fine_pitch_cents as f32 + 50.0) / 100.0).clamp(0.0, 1.0);
-    let fine_txt = format!("{:+} ct", extras.fine_pitch_cents);
+    let cents = clip_state.fine_preview(clip);
+    let fine_n = ((cents as f32 + 50.0) / 100.0).clamp(0.0, 1.0);
+    let fine_txt = format!("{cents:+} ct");
     let fi_n = (fade_in_beats / 4.0).clamp(0.0, 1.0);
     let fi_txt = format!("{:.2} b", fade_in_beats);
     let fo_n = (fade_out_beats / 4.0).clamp(0.0, 1.0);
@@ -3711,7 +3713,7 @@ fn paint_clip_dock_editor(
         clip_timing::paint_ruler(ctx, vm, clip, pr, ruler_r);
 
         if !is_midi
-            && (clip.loop_enabled || clip_state.loop_draft.is_some())
+            && (clip.loop_enabled || clip_state.loop_preview_active(clip))
             && clip.length_ticks > 0.0
         {
             let width =

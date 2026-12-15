@@ -280,6 +280,7 @@ pub struct ClipVm {
     pub loop_length_ticks: Option<i64>,
     pub gain_db: f32,
     pub transpose: i32,
+    pub fine_pitch_cents: i32,
     pub source_offset_ticks: i64,
     pub loop_enabled: bool,
     pub stretch_mode: String,
@@ -288,6 +289,31 @@ pub struct ClipVm {
 }
 
 impl ClipVm {
+    pub fn pitch_parts(pitch: f32) -> (i32, i32) {
+        let cents = (pitch.clamp(
+            purloom_core::CLIP_PITCH_MIN_SEMITONES,
+            purloom_core::CLIP_PITCH_MAX_SEMITONES,
+        ) * 100.)
+            .round() as i32;
+        let semitones = (cents + 50).div_euclid(100);
+        (semitones, cents - semitones * 100)
+    }
+
+    pub(crate) fn pitch(&self) -> f32 {
+        self.transpose as f32 + self.fine_pitch_cents as f32 * 0.01
+    }
+
+    pub(crate) fn transpose_limit(&self) -> f32 {
+        if self.kind == ClipKindVm::Audio {
+            purloom_core::CLIP_PITCH_MAX_SEMITONES
+        } else {
+            24.
+        }
+    }
+
+    pub(crate) fn transpose_norm(&self) -> f32 {
+        (0.5 + 0.5 * self.transpose as f32 / self.transpose_limit()).clamp(0., 1.)
+    }
     pub(crate) fn loop_ticks(&self) -> i64 {
         let limit = (self.length_ticks.round() as i64).max(1);
         self.loop_length_ticks.unwrap_or(limit).clamp(1, limit)
@@ -1630,6 +1656,10 @@ pub enum V2Action {
     DiscardRecovery,
 
     // Phase 2: Audio Warp & D04/D17 Inline Modular Graph
+    SetClipFinePitch {
+        clip_id: u64,
+        cents: i32,
+    },
     SetClipLoopLength {
         clip_id: u64,
         length_ticks: Option<i64>,
@@ -1877,7 +1907,7 @@ impl StudioViewModel {
         let mut clip_fo = Vec::with_capacity(sel_clips.len());
         for c in &sel_clips {
             clip_gain.push(c.gain_db);
-            clip_transpose.push(c.transpose as f32);
+            clip_transpose.push(c.pitch());
             let tr_pan = self
                 .tracks
                 .iter()
@@ -1911,7 +1941,11 @@ impl StudioViewModel {
                 .is_some_and(|f| sel_clips.iter().any(|c| c.loop_ticks() != f.loop_ticks())),
             kind_mixed: first_clip.is_some_and(|f| sel_clips.iter().any(|c| c.kind != f.kind)),
             gain_db: HistogramSummaryVm::from_samples(&clip_gain, -24.0, 12.0),
-            transpose: HistogramSummaryVm::from_samples(&clip_transpose, -24.0, 24.0),
+            transpose: HistogramSummaryVm::from_samples(
+                &clip_transpose,
+                purloom_core::CLIP_PITCH_MIN_SEMITONES,
+                purloom_core::CLIP_PITCH_MAX_SEMITONES,
+            ),
             pan: HistogramSummaryVm::from_samples(&clip_pan, -100.0, 100.0),
             fade_in_beats: HistogramSummaryVm::from_values_auto(&clip_fi),
             fade_out_beats: HistogramSummaryVm::from_values_auto(&clip_fo),

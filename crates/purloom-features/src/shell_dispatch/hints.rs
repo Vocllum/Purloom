@@ -907,6 +907,14 @@ pub(crate) fn resolve_context_hint(
                 .modifiers("Drag Adjust · Shift Fine · DblClick Type"),
         );
     }
+    if id == device_dock::ID_CLIP_DOCK_PITCH_FINE {
+        let clip = vm.clip_edit_target()?;
+        return Some(
+            ContextHint::new("片段", "音高微调")
+                .value(format!("{:+} 音分", clip.fine_pitch_cents))
+                .modifiers("上下拖动 · Shift 精调 · 双击归零 · Esc 取消"),
+        );
+    }
     if id == device_dock::ID_CLIP_DOCK_WARP_MODE {
         return Some(ContextHint::new("片段", "变速模式").modifiers("点击切换处理方式"));
     }

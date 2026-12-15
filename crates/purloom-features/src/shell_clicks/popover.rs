@@ -1810,7 +1810,7 @@ impl V2Workbench {
                         .clips
                         .iter()
                         .find(|c| c.id == *clip_id)
-                        .map(|c| ((c.transpose as f32 + 24.0) / 48.0).clamp(0.0, 1.0)),
+                        .map(|c| c.transpose_norm()),
                     _ => None,
                 };
                 if let Some(v) = val {
@@ -1949,7 +1949,11 @@ impl V2Workbench {
                         true
                     }
                     ContextTarget::ClipTranspose { clip_id } => {
-                        let st = (norm * 48.0 - 24.0).round().clamp(-24.0, 24.0) as i32;
+                        let Some(clip) = self.vm.clips.iter().find(|c| c.id == *clip_id) else {
+                            return false;
+                        };
+                        let st = ((norm.clamp(0., 1.) * 2. - 1.) * clip.transpose_limit()).round()
+                            as i32;
                         if let Some(c) = self.vm.clips.iter_mut().find(|c| c.id == *clip_id) {
                             c.transpose = st;
                         }
@@ -2259,8 +2263,8 @@ impl V2Workbench {
                         format!("{} st", c.transpose),
                         c.transpose as f32,
                         NumericDomain::Semitones {
-                            min: -24.0,
-                            max: 24.0,
+                            min: -c.transpose_limit(),
+                            max: c.transpose_limit(),
                         },
                     ),
                 });
@@ -2618,7 +2622,11 @@ impl V2Workbench {
                 true
             }
             NumericEditTarget::ClipTranspose { clip_id } => {
-                let st = parsed.round().clamp(-24.0, 24.0) as i32;
+                let Some(clip) = self.vm.clips.iter().find(|c| c.id == *clip_id) else {
+                    return false;
+                };
+                let limit = clip.transpose_limit();
+                let st = parsed.round().clamp(-limit, limit) as i32;
                 if let Some(c) = self.vm.clips.iter_mut().find(|c| c.id == *clip_id) {
                     c.transpose = st;
                 }

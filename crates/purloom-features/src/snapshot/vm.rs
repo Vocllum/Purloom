@@ -415,6 +415,8 @@ impl StudioViewModel {
                 .clip_color(clip.id)
                 .map(|[r, g, b, a]| Color::rgba(r, g, b, a))
                 .or_else(|| tr_vm.and_then(|t| t.custom_color));
+            let (transpose, fine_pitch_cents) =
+                ClipVm::pitch_parts(mix.map_or(0., |m| m.pitch_semitones));
             let stretch_mode = project
                 .clip_warp_spec(clip.id)
                 .map_or_else(|| "Elastic · Mono".to_owned(), |w| format!("{:?}", w.mode));
@@ -437,7 +439,8 @@ impl StudioViewModel {
                         (lt.0 as f64 / vm.bar_ticks()) as f32
                     }),
                 gain_db: mix.map_or(0.0, |m| m.gain_db),
-                transpose: mix.map_or(0, |m| m.pitch_semitones.round() as i32),
+                transpose,
+                fine_pitch_cents,
                 source_offset_ticks: clip.source_offset,
                 loop_enabled: mix.is_some_and(|m| m.loop_enabled),
                 stretch_mode,
@@ -486,6 +489,7 @@ impl StudioViewModel {
                     }),
                 gain_db: mix.map_or(0.0, |m| m.gain_db),
                 transpose: mix.map_or(0, |m| m.pitch_semitones.round() as i32),
+                fine_pitch_cents: 0,
                 source_offset_ticks: 0,
                 loop_enabled: mix.is_some_and(|m| m.loop_enabled),
                 stretch_mode: String::new(),

@@ -274,7 +274,15 @@ impl V2Controller {
                 let gain = gain_db.filter(|v| v.is_finite());
 
                 let pitch_semitones = transpose.map(|target| {
-                    (target as f32).clamp(CLIP_PITCH_MIN_SEMITONES, CLIP_PITCH_MAX_SEMITONES)
+                    let residual = if is_audio_clip {
+                        let current = self.studio.clip_mix_props(cid).pitch_semitones;
+                        let (coarse, _) = purloom_features::ClipVm::pitch_parts(current);
+                        current - coarse as f32
+                    } else {
+                        0.
+                    };
+                    (target as f32 + residual)
+                        .clamp(CLIP_PITCH_MIN_SEMITONES, CLIP_PITCH_MAX_SEMITONES)
                 });
                 let patch = ClipPropertyPatch {
                     start,
@@ -925,6 +933,29 @@ impl V2Controller {
                 } else {
                     self.refresh_selected_clip_chords();
                 }
+            }
+            V2Action::SetClipFinePitch { clip_id, cents } => {
+                let cid = ClipId(*clip_id);
+                if !self.studio.is_open()
+                    || !self.studio.project().clips().contains_key(&cid)
+                    || !(-50..50).contains(cents)
+                {
+                    return;
+                }
+                let previous = self.studio.clip_mix_props(cid).pitch_semitones;
+                let (coarse, _) = purloom_features::ClipVm::pitch_parts(previous);
+                let next = (coarse as f32 + *cents as f32 / 100.)
+                    .clamp(CLIP_PITCH_MIN_SEMITONES, CLIP_PITCH_MAX_SEMITONES);
+                if previous == next {
+                    return;
+                }
+                self.finish_active_gesture();
+                let patch = ClipPropertyPatch {
+                    pitch_semitones: Some(next),
+                    ..Default::default()
+                };
+                let applied = self.studio.set_displayed_clip_properties(cid, patch);
+                self.record_applied_message(applied.message);
             }
             V2Action::SetClipLoopLength {
                 clip_id,

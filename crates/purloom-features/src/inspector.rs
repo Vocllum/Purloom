@@ -903,7 +903,11 @@ pub fn paint_inspector(
                 lp_mix,
                 format!("{:.1} dB", c.gain_db),
                 g_mix,
-                format!("{} 半音", c.transpose),
+                if c.fine_pitch_cents == 0 {
+                    format!("{} 半音", c.transpose)
+                } else {
+                    format!("{:+.2} st", c.pitch())
+                },
                 t_mix,
             )
         } else {

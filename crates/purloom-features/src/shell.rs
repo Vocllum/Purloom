@@ -150,10 +150,6 @@ pub struct LauncherSlotLayout {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub(crate) enum DockInteractiveDrag {
-    ClipFinePitch {
-        clip_id: u64,
-        start_cents: i32,
-    },
     ClipPreviewPlayhead {
         start_tick: f64,
     },
@@ -1085,9 +1081,7 @@ impl V2Workbench {
             device_dock::layout_dock_with_state(r, &self.vm, &self.workspace, &self.mod_dock)
         });
         self.clip_dock
-            .reconcile_stretch(&self.vm, dock_l.as_ref(), &self.input);
-        self.clip_dock
-            .reconcile_loop(&self.vm, dock_l.as_ref(), &self.input);
+            .reconcile_scrub(&self.vm, dock_l.as_ref(), &self.input);
         if let Some(dock) = &dock_l {
             self.follow_dock_selection(dock);
         }
@@ -4109,10 +4103,10 @@ impl V2Workbench {
     ) -> bool {
         if self
             .clip_dock
-            .handle_warp(ev, &self.vm, dock, &self.input, actions)
+            .handle_scrub(ev, &self.vm, dock, &self.input, actions)
             || self
                 .clip_dock
-                .handle_loop(ev, &self.vm, dock, &self.input, actions)
+                .handle_warp_click(ev, &self.vm, dock, actions)
         {
             return true;
         }
@@ -4474,10 +4468,6 @@ impl V2Workbench {
                     ex.envelope_linked = !ex.envelope_linked;
                     return true;
                 }
-                if id == device_dock::ID_CLIP_DOCK_PITCH_FINE && click_count >= 2 {
-                    self.clip_dock.extras_mut(cid).fine_pitch_cents = 0;
-                    return true;
-                }
                 if id == device_dock::ID_CLIP_DOCK_PREVIEW_STRIP {
                     if let (Some(clip), Some(pos)) = (
                         self.vm.clips.iter().find(|c| c.id == cid),
@@ -4592,17 +4582,6 @@ impl V2Workbench {
                         }
                     }
                 }
-                let Some(clip_ed) = &dock.clip_editor else {
-                    return false;
-                };
-                let cid = clip_ed.clip_id;
-                if id == device_dock::ID_CLIP_DOCK_PITCH_FINE {
-                    self.dock_drag = Some(DockInteractiveDrag::ClipFinePitch {
-                        clip_id: cid,
-                        start_cents: self.clip_dock.extras(cid).fine_pitch_cents,
-                    });
-                    return true;
-                }
                 false
             }
             UiEvent::DragMove { pos, total, .. } => {
@@ -4631,15 +4610,6 @@ impl V2Workbench {
                     return false;
                 };
                 match drag {
-                    DockInteractiveDrag::ClipFinePitch {
-                        clip_id,
-                        start_cents,
-                    } => {
-                        self.clip_dock.extras_mut(clip_id).fine_pitch_cents =
-                            (start_cents as f32 - total.y * 0.6)
-                                .round()
-                                .clamp(-50.0, 50.0) as i32;
-                    }
                     DockInteractiveDrag::ClipPreviewPlayhead { .. } => {
                         if let Some(clip_ed) = &dock.clip_editor {
                             if let Some(clip) =
