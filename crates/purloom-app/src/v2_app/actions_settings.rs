@@ -265,6 +265,66 @@ pub struct V2SettingsRuntime {
     pub hosted_slots: BTreeMap<u64, HostedClapSlotMeta>,
 }
 
+enum PluginRootsWrite {
+    Saved,
+    Refreshed,
+}
+
+pub(super) struct PluginFolderTicket {
+    epoch: u64,
+    roots: Vec<PathBuf>,
+    defaults: bool,
+}
+
+enum PluginFolderChoice {
+    Existing(usize),
+    New(PathBuf),
+}
+
+pub(super) struct PluginFolderReply {
+    ticket: PluginFolderTicket,
+    choice: Result<Option<PluginFolderChoice>, String>,
+}
+
+impl PluginFolderTicket {
+    pub(super) fn resolve(self, result: Result<Option<PathBuf>, String>) -> PluginFolderReply {
+        let choice = result.and_then(|picked| {
+            picked
+                .map(|path| validate_plugin_folder(&self.roots, path))
+                .transpose()
+        });
+        PluginFolderReply {
+            ticket: self,
+            choice,
+        }
+    }
+}
+
+fn validate_plugin_folder(roots: &[PathBuf], path: PathBuf) -> Result<PluginFolderChoice, String> {
+    const INVALID: &str = "请选择可读取的插件文件夹，不要选择整个磁盘。";
+    const ENCODING: &str = "插件目录无法保存为 UTF-8，请选择其他目录。";
+    if !path.is_absolute() || path.parent().is_none() {
+        return Err(INVALID.into());
+    }
+    if path.to_str().is_none() {
+        return Err(ENCODING.into());
+    }
+    let canonical = fs::canonicalize(&path).map_err(|_| INVALID)?;
+    if canonical.to_str().is_none() {
+        return Err(ENCODING.into());
+    }
+    if canonical.parent().is_none() || fs::read_dir(&canonical).is_err() {
+        return Err(INVALID.into());
+    }
+    if let Some(index) = roots.iter().position(|existing| {
+        existing == &path || fs::canonicalize(existing).is_ok_and(|known| known == canonical)
+    }) {
+        Ok(PluginFolderChoice::Existing(index))
+    } else {
+        Ok(PluginFolderChoice::New(path))
+    }
+}
+
 impl Default for V2SettingsRuntime {
     fn default() -> Self {
         let prefs_path = preferences_path();
@@ -374,22 +434,94 @@ impl V2SettingsRuntime {
             .or_else(|| preferences_path().and_then(|p| p.parent().map(|d| d.join("themes"))))
     }
 
-    pub fn persist_profile(&self) -> Result<(), String> {
-        if let Some(path) = self.v2_settings_path.as_deref() {
-            self.profile.save_to_path(path)?;
+    fn plugin_write_base(&self) -> Result<(Option<Preferences>, V2SettingsProfile), String> {
+        if let Some(target) = self.prefs_path.as_deref() {
+            let (prefs, notices) = Preferences::load(target);
+            if !notices.is_empty() {
+                return Err("无法完整读取现有偏好设置，未覆盖原文件。".into());
+            }
+            let mut current = self.profile.clone();
+            if target.is_file() {
+                current
+                    .clap_search_paths
+                    .clone_from(&prefs.plugins().clap_search_paths);
+                current.include_default_clap_paths = prefs.plugins().include_default_clap_paths;
+            }
+            return Ok((Some(prefs), current));
         }
-        if let Some(pp) = self.prefs_path.as_deref() {
-            let (mut prefs, _) = Preferences::load(pp);
-            apply_profile_to_preferences(&self.profile, &mut prefs);
-            prefs.save(pp)?;
+        if let Some(target) = self.v2_settings_path.as_deref() {
+            if target.try_exists().map_err(|e| e.to_string())? {
+                return Ok((None, V2SettingsProfile::load_from_path(target)?));
+            }
+        }
+        Ok((None, self.profile.clone()))
+    }
+
+    fn persist_plugin_roots(
+        &mut self,
+        paths: Vec<PathBuf>,
+        defaults: bool,
+    ) -> Result<PluginRootsWrite, String> {
+        let (prefs, mut current) = self.plugin_write_base()?;
+        let outcome = if current.clap_search_paths != self.profile.clap_search_paths
+            || current.include_default_clap_paths != self.profile.include_default_clap_paths
+        {
+            PluginRootsWrite::Refreshed
+        } else {
+            current.clap_search_paths = paths;
+            current.include_default_clap_paths = defaults;
+            if let Some((target, mut prefs)) = self.prefs_path.as_deref().zip(prefs) {
+                let mut plugins = prefs.plugins().clone();
+                plugins
+                    .clap_search_paths
+                    .clone_from(&current.clap_search_paths);
+                plugins.include_default_clap_paths = defaults;
+                prefs.set_plugins(plugins);
+                prefs.save(target)?;
+            } else if let Some(target) = self.v2_settings_path.as_deref() {
+                current.save_to_path(target)?;
+            }
+            PluginRootsWrite::Saved
+        };
+        self.profile.clap_search_paths = current.clap_search_paths;
+        self.profile.include_default_clap_paths = current.include_default_clap_paths;
+        self.last_scan_report = None;
+        self.last_scan_error = None;
+        Ok(outcome)
+    }
+
+    pub fn persist_profile(&self) -> Result<(), String> {
+        let (prefs, current) = self.plugin_write_base()?;
+        let mut next = self.profile.clone();
+        next.clap_search_paths = current.clap_search_paths;
+        next.include_default_clap_paths = current.include_default_clap_paths;
+        if let Some(path) = self.v2_settings_path.as_deref() {
+            next.save_to_path(path)?;
+        }
+        if let Some((target, mut prefs)) = self.prefs_path.as_deref().zip(prefs) {
+            apply_profile_to_preferences(&next, &mut prefs);
+            prefs.save(target)?;
         }
         Ok(())
     }
 
+    fn is_verified_for_insert(&self) -> bool {
+        self.last_scan_report.is_some() && self.last_scan_error.is_none()
+    }
     pub fn sync_to_vm(
         &self,
         vm: &mut purloom_features::StudioViewModel,
         hosted_reports: &[HostedClapSlotReport],
+    ) {
+        self.sync_plugins_and_settings(vm, hosted_reports, None, true);
+    }
+
+    pub(super) fn sync_plugins_and_settings(
+        &self,
+        vm: &mut purloom_features::StudioViewModel,
+        hosted_reports: &[HostedClapSlotReport],
+        scan: Option<InsertDestination<'_>>,
+        show_listing: bool,
     ) {
         let shortcuts = collect_shortcut_rows(&self.registry, cfg!(target_os = "macos"))
             .into_iter()
@@ -439,32 +571,41 @@ impl V2SettingsRuntime {
                 vendor: slot.vendor.clone(),
                 version: slot.version.clone(),
                 path: slot.path.display().to_string(),
+                insert: None,
                 slot_id: Some(slot.slot_id),
                 status,
             });
         }
-        for desc in self.scan_cache.verified_descriptors() {
+        let listing = self
+            .last_scan_report
+            .as_ref()
+            .filter(|_| show_listing && self.last_scan_error.is_none());
+        for desc in listing.into_iter().flat_map(|r| &r.verified) {
             let is_vst3 = desc.format == purloom_engine::PluginFormat::Vst3;
-            if hosted_reports.iter().any(|slot| {
-                slot.stable_id == desc.stable_id
-                    && slot.is_vst3 == is_vst3
-                    && slot.path == desc.path
-            }) {
+            let insert = scan.as_ref().and_then(|ctx| ctx.vm(desc));
+            if insert.is_none()
+                && hosted_reports.iter().any(|slot| {
+                    slot.stable_id == desc.stable_id
+                        && slot.is_vst3 == is_vst3
+                        && slot.path == desc.path
+                })
+            {
                 continue;
             }
             clap_plugins.push(ClapPluginEntryVm {
-                stable_id: desc.stable_id,
+                stable_id: desc.stable_id.clone(),
                 is_vst3,
                 reconnect_from_saved: false,
-                name: desc.name,
-                vendor: desc.vendor,
-                version: desc.version,
+                name: desc.name.clone(),
+                vendor: desc.vendor.clone(),
+                version: desc.version.clone(),
                 path: desc.path.display().to_string(),
                 slot_id: None,
+                insert,
                 status: ClapPluginStatusVm::Verified,
             });
         }
-        for q in self.scan_cache.quarantined_plugins() {
+        for q in listing.into_iter().flat_map(|r| &r.quarantined) {
             clap_plugins.push(ClapPluginEntryVm {
                 stable_id: String::new(),
                 is_vst3: q
@@ -482,6 +623,7 @@ impl V2SettingsRuntime {
                 version: String::new(),
                 path: q.path.display().to_string(),
                 slot_id: None,
+                insert: None,
                 status: ClapPluginStatusVm::Quarantined {
                     reason: format_quarantine_reason(&q.reason),
                 },
@@ -531,10 +673,12 @@ impl V2SettingsRuntime {
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect(),
+            insert_target_name: scan.as_ref().map(|ctx| ctx.track_name.to_owned()),
             include_default_clap_paths: self.profile.include_default_clap_paths,
             selected_insert: None,
             clap_scan_summary: self.scan_summary(),
             scan_pending: false,
+            plugin_job_pending: false,
             clap_plugins,
         };
     }
@@ -551,8 +695,15 @@ impl V2SettingsRuntime {
                 report.cache_hits_verified + report.cache_hits_quarantined
             ));
         }
-        let verified = self.scan_cache.verified_descriptors().len();
-        let quarantined = self.scan_cache.quarantined_plugins().len();
+        let (verified, quarantined) = self.scan_cache.entries().values().fold(
+            (0usize, 0usize),
+            |(ok, bad), entry| match entry {
+                purloom_plugin_host::CacheEntry::Verified(record) => {
+                    (ok + record.descriptors.len(), bad)
+                }
+                purloom_plugin_host::CacheEntry::Quarantined { .. } => (ok, bad + 1),
+            },
+        );
         if verified > 0 || quarantined > 0 {
             Some(format!(
                 "上次缓存：{verified} 个插件 · {quarantined} 个隔离 · 请重新扫描"
@@ -811,6 +962,97 @@ fn clean_custom_theme_base(raw: &str, fallback: &str) -> String {
     }
 }
 
+pub(super) struct InsertDestination<'a> {
+    studio: &'a crate::studio::Studio,
+    track: TrackId,
+    track_name: &'a str,
+    scope: [u64; 3],
+}
+
+impl<'a> InsertDestination<'a> {
+    pub(super) fn resolve(
+        studio: &'a crate::studio::Studio,
+        runtime: &V2SettingsRuntime,
+        track: TrackId,
+        scope: Option<[u64; 3]>,
+    ) -> Option<Self> {
+        let scope = scope?;
+        if track.0 == 0
+            || !runtime.is_verified_for_insert()
+            || !studio.can_start_insert()
+            || studio.selected_insert(track).is_some()
+        {
+            return None;
+        }
+        let t = studio.project().track(track)?;
+        Some(Self {
+            studio,
+            track,
+            track_name: &t.name,
+            scope,
+        })
+    }
+    fn vm(
+        &self,
+        desc: &purloom_plugin_host::PluginDescriptor,
+    ) -> Option<purloom_features::dialogs_settings::ScannedInsertVm> {
+        let binary = self.studio.local_insert_hash(desc)?;
+        Some(purloom_features::dialogs_settings::ScannedInsertVm {
+            track: self.track.0,
+            revision: self.studio.revision(),
+            epoch: self.studio.plugin_topology_epoch(),
+            fingerprint: desc.local_scan_token(binary, self.scope),
+        })
+    }
+}
+
+impl V2Controller {
+    pub(super) fn scanned_insert_scope(&self) -> Option<[u64; 3]> {
+        (self.can_edit_plugin_settings()
+            && self.verified_scan_generation == self.studio.local_scan_generation())
+        .then_some([
+            self.studio.generation().0,
+            self.verified_scan_generation,
+            self.workbench.settings_state.plugin_picker_epoch,
+        ])
+    }
+
+    fn insert_scanned_plugin(
+        &mut self,
+        request: purloom_features::dialogs_settings::ScannedInsertVm,
+    ) -> Result<(), String> {
+        const STALE: &str = "轨道、工程或插件扫描已变化，请重新选择。";
+        let desc = {
+            let dest = InsertDestination::resolve(
+                &self.studio,
+                &self.settings_runtime,
+                TrackId(self.workbench.vm.selected_track_id),
+                self.scanned_insert_scope(),
+            )
+            .ok_or(STALE)?;
+            let mut matches = self
+                .settings_runtime
+                .last_scan_report
+                .as_ref()
+                .ok_or(STALE)?
+                .verified
+                .iter()
+                .filter(|d| dest.vm(d) == Some(request));
+            let chosen = matches.next().ok_or(STALE)?;
+            if matches.next().is_some() {
+                return Err("此插件在扫描列表中不唯一，请检查扫描目录。".into());
+            }
+            chosen.clone()
+        };
+        self.check_insert_destination()?;
+        let slot = self
+            .available_plugin_slot()
+            .ok_or("没有可用的外部插件槽位。")?;
+        self.studio
+            .request_scanned_insert(TrackId(request.track), slot, &desc)
+    }
+}
+
 impl V2Controller {
     pub(super) fn selected_insert_vm(
         &self,
@@ -896,6 +1138,11 @@ impl V2Controller {
 
     pub(super) fn apply_settings_action(&mut self, action: &V2Action) {
         match action {
+            V2Action::InsertScannedPlugin(request) => {
+                if let Err(err) = self.insert_scanned_plugin(*request) {
+                    self.record_error(err);
+                }
+            }
             // I. Audio Settings & Window Controls (5 variants)
             V2Action::SetAudioSampleRate(sr) => {
                 let clamped = (*sr).clamp(22_050, 384_000);
@@ -1091,18 +1338,28 @@ impl V2Controller {
                 let _ = self.reset_all_shortcut_bindings(&mut rt);
                 self.settings_runtime = rt;
             }
+            V2Action::AddPluginSearchPath => {
+                if let Some(ticket) = self.begin_plugin_folder() {
+                    let picked = self.dialogs.pick_plugin_folder();
+                    self.finish_plugin_folder(ticket.resolve(Ok(picked)));
+                }
+            }
+            V2Action::RemovePluginSearchPath { index, path } => {
+                self.remove_plugin_folder(*index, path)
+            }
             V2Action::ToggleDefaultClapPaths => {
-                self.invalidate_plugin_scan();
-                self.settings_runtime.last_scan_report = None;
-                self.settings_runtime.last_scan_error = None;
-                self.settings_runtime.profile.include_default_clap_paths =
-                    !self.settings_runtime.profile.include_default_clap_paths;
-                let _ = self.settings_runtime.persist_profile();
+                let profile = &self.settings_runtime.profile;
+                self.commit_plugin_paths(
+                    profile.clap_search_paths.clone(),
+                    !profile.include_default_clap_paths,
+                );
             }
             V2Action::RemoveClapSearchPath(idx) => {
                 let mut rt =
                     std::mem::replace(&mut self.settings_runtime, V2SettingsRuntime::in_memory());
-                let _ = self.remove_clap_search_path(&mut rt, *idx);
+                if let Err(err) = self.remove_clap_search_path(&mut rt, *idx) {
+                    self.record_error(format!("未能保存插件目录：{err}"));
+                }
                 self.settings_runtime = rt;
             }
             V2Action::ReleaseInsertConflict { track, slot_id, .. }
@@ -1940,9 +2197,7 @@ impl V2Controller {
         config: ScannerConfig,
         probe: P,
     ) -> Result<ScanReport, String> {
-        if self.plugin_scan.is_some() {
-            self.invalidate_plugin_scan();
-        }
+        self.invalidate_plugin_scan();
         let mut scanner = match PluginScanner::with_probe(config, probe) {
             Ok(s) => s,
             Err(err) => {
@@ -1981,17 +2236,123 @@ impl V2Controller {
         }
     }
 
+    fn can_edit_plugin_settings(&self) -> bool {
+        let state = &self.workbench.settings_state;
+        state.open
+            && state.tab == purloom_features::dialogs_settings::SettingsTab::Extensions
+            && matches!(
+                self.workbench.active_dialog,
+                Some(purloom_features::shell::ShellDialogSlot::Preferences { .. })
+            )
+            && self.plugin_scan.is_none()
+            && self.pending_project.is_none()
+            && !self.studio.insert_job_pending()
+            && !self.should_close
+    }
+
+    pub(super) fn begin_plugin_folder(&mut self) -> Option<PluginFolderTicket> {
+        if !self.can_edit_plugin_settings() {
+            return None;
+        }
+        self.workbench.settings_state.invalidate_plugin_picker();
+        let profile = &self.settings_runtime.profile;
+        Some(PluginFolderTicket {
+            epoch: self.workbench.settings_state.plugin_picker_epoch,
+            roots: profile.clap_search_paths.clone(),
+            defaults: profile.include_default_clap_paths,
+        })
+    }
+
+    pub(super) fn finish_plugin_folder(&mut self, reply: PluginFolderReply) {
+        let PluginFolderReply { ticket, choice } = reply;
+        if self.workbench.settings_state.plugin_picker_epoch != ticket.epoch {
+            return;
+        }
+        self.workbench.settings_state.invalidate_plugin_picker();
+        let profile = &self.settings_runtime.profile;
+        if !self.can_edit_plugin_settings()
+            || profile.clap_search_paths != ticket.roots
+            || profile.include_default_clap_paths != ticket.defaults
+        {
+            return;
+        }
+        match choice {
+            Err(message) => self.record_error(message),
+            Ok(None) => {}
+            Ok(Some(PluginFolderChoice::Existing(index))) => {
+                self.workbench.settings_state.select_plugin_folder(index);
+                self.record_notice("此目录已在列表中。");
+            }
+            Ok(Some(PluginFolderChoice::New(path))) => {
+                let mut roots = ticket.roots;
+                let added = roots.len();
+                roots.push(path);
+                if self.commit_plugin_paths(roots, ticket.defaults) {
+                    self.workbench.settings_state.select_plugin_folder(added);
+                    self.record_notice("已添加目录。点「重新扫描」查找插件。");
+                }
+            }
+        }
+    }
+
+    fn finish_plugin_paths(&mut self, outcome: PluginRootsWrite) -> Result<(), String> {
+        self.invalidate_plugin_scan();
+        match outcome {
+            PluginRootsWrite::Saved => Ok(()),
+            PluginRootsWrite::Refreshed => {
+                Err("其他窗口已更改目录，已刷新列表，请重新选择。".into())
+            }
+        }
+    }
+
+    fn commit_plugin_paths(&mut self, paths: Vec<PathBuf>, defaults: bool) -> bool {
+        let result = self
+            .settings_runtime
+            .persist_plugin_roots(paths, defaults)
+            .and_then(|outcome| self.finish_plugin_paths(outcome));
+        if let Err(err) = result {
+            self.record_error(format!("未能保存插件目录：{err}"));
+            return false;
+        }
+        true
+    }
+
+    fn remove_plugin_folder(&mut self, index: usize, path: &str) {
+        if !self.can_edit_plugin_settings() {
+            return;
+        }
+        let profile = &self.settings_runtime.profile;
+        if profile
+            .clap_search_paths
+            .get(index)
+            .and_then(|p| p.to_str())
+            != Some(path)
+        {
+            self.record_error("目录列表已变化，请重新选择。");
+            return;
+        }
+        let mut roots = profile.clap_search_paths.clone();
+        roots.remove(index);
+        let selected = index.min(roots.len().saturating_sub(1));
+        if self.commit_plugin_paths(roots, profile.include_default_clap_paths) {
+            self.workbench.settings_state.select_plugin_folder(selected);
+            self.record_notice("已从扫描范围移除目录，磁盘文件未改动。");
+        }
+    }
+
     pub fn add_clap_search_path(
         &mut self,
         runtime: &mut V2SettingsRuntime,
         path: PathBuf,
     ) -> Result<(), String> {
-        if !path.as_os_str().is_empty() && !runtime.profile.clap_search_paths.contains(&path) {
-            self.invalidate_plugin_scan();
-            runtime.last_scan_report = None;
-            runtime.last_scan_error = None;
-            runtime.profile.clap_search_paths.push(path);
-            runtime.persist_profile()?;
+        if let PluginFolderChoice::New(path) =
+            validate_plugin_folder(&runtime.profile.clap_search_paths, path)?
+        {
+            let mut paths = runtime.profile.clap_search_paths.clone();
+            paths.push(path);
+            let outcome =
+                runtime.persist_plugin_roots(paths, runtime.profile.include_default_clap_paths)?;
+            self.finish_plugin_paths(outcome)?;
         }
         Ok(())
     }
@@ -2002,11 +2363,11 @@ impl V2Controller {
         index: usize,
     ) -> Result<(), String> {
         if index < runtime.profile.clap_search_paths.len() {
-            self.invalidate_plugin_scan();
-            runtime.last_scan_report = None;
-            runtime.last_scan_error = None;
-            runtime.profile.clap_search_paths.remove(index);
-            runtime.persist_profile()?;
+            let mut paths = runtime.profile.clap_search_paths.clone();
+            paths.remove(index);
+            let outcome =
+                runtime.persist_plugin_roots(paths, runtime.profile.include_default_clap_paths)?;
+            self.finish_plugin_paths(outcome)?;
         }
         Ok(())
     }

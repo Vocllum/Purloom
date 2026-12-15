@@ -151,6 +151,7 @@ impl Studio {
     }
 
     pub fn configure_plugin_worker(&mut self, config: SupervisorConfig) {
+        self.invalidate_scanned_insert_job();
         self.plugin_topology_epoch = self.plugin_topology_epoch.saturating_add(1);
         self.plugin_backend = WorkerSupervisorBackend::new(config);
     }
@@ -161,6 +162,7 @@ impl Studio {
     }
 
     pub fn scan_external_plugins(&mut self, paths: &[PathBuf]) -> Vec<PluginDescriptor> {
+        self.invalidate_scanned_insert_job();
         self.plugin_backend.scan(paths)
     }
 
@@ -176,7 +178,11 @@ impl Studio {
         Ok(fence)
     }
 
-    fn check_plugin_target(&self, track: TrackId, slot_id: u64) -> Result<(), PluginError> {
+    pub(super) fn check_plugin_target(
+        &self,
+        track: TrackId,
+        slot_id: u64,
+    ) -> Result<(), PluginError> {
         if self.project.saved_insert(track).is_some()
             || self
                 .project
@@ -303,6 +309,17 @@ impl Studio {
         self.plugin_states.insert(slot_id, state);
     }
 
+    pub(super) fn require_current_insert_pin(
+        &self,
+        descriptor: &PluginDescriptor,
+        pin: Option<[u8; 32]>,
+    ) -> Result<(), String> {
+        if pin.is_some() && self.local_insert_hash(descriptor) != pin {
+            return Err("原插件未通过当前扫描或文件已更换。请重新扫描并核对版本。".into());
+        }
+        Ok(())
+    }
+
     pub fn recover_external_plugin(
         &mut self,
         slot_id: u64,
@@ -313,14 +330,11 @@ impl Studio {
                 actual: format!("unknown slot_id {slot_id}"),
             });
         };
-        if let Some(pin) = record.insert.as_ref().and_then(|i| i.verified_binary_hash) {
-            if self.plugin_backend.verified_binary_hash(&record.descriptor) != Some(pin) {
-                return Err(PluginError::LoadFailed(
-                    "原插件未通过当前扫描或文件已更换，已保留原实例。请重新扫描并核对版本。"
-                        .to_owned(),
-                ));
-            }
-        }
+        self.require_current_insert_pin(
+            &record.descriptor,
+            record.insert.as_ref().and_then(|i| i.verified_binary_hash),
+        )
+        .map_err(PluginError::LoadFailed)?;
         if self.project.saved_inserts().iter().any(|(&track, saved)| {
             (saved.slot_id == slot_id || track == record.track_id)
                 && (track != record.track_id
@@ -377,6 +391,8 @@ impl Studio {
         generation: WorkerGeneration,
         insert: crate::export::ExportInsert,
     ) -> Result<(WorkerFence, Vec<(u64, RestoreDisposition)>), PluginError> {
+        self.require_current_insert_pin(&descriptor, insert.verified_binary_hash)
+            .map_err(PluginError::LoadFailed)?;
         let rate = self
             .audio()
             .and_then(|status| status.rate)
@@ -458,6 +474,14 @@ impl Studio {
         for (id, record) in std::mem::take(&mut self.plugin_records) {
             let restored = match (record.offline_slot, record.insert) {
                 (Some(slot), insert) => self.bind_external_plugin(*slot, insert, record.reader),
+                (None, Some(_))
+                    if record.monitor.status() != PluginStatus::Ready
+                        || record.monitor.is_auto_bypassed() =>
+                {
+                    Err(PluginError::LoadFailed(
+                        "插件先前发生故障，请排查后手动重新连接。".into(),
+                    ))
+                }
                 (None, Some(insert)) => self
                     .activate_external_plugin(
                         id,
@@ -535,6 +559,9 @@ impl Studio {
         &self,
         only_track: Option<TrackId>,
     ) -> Result<(), String> {
+        if self.insert_job_affects(only_track) {
+            return Err("插件状态仍在处理，请等操作结束后再渲染。".into());
+        }
         if let Some((&track, saved)) = self.project.saved_inserts().iter().find(|(track, _)| {
             only_track.is_none_or(|id| id == **track) && !self.saved_insert_connected(**track)
         }) {

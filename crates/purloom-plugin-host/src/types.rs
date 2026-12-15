@@ -61,6 +61,32 @@ pub struct PluginDescriptor {
     pub default_latency_frames: u32,
 }
 
+impl PluginDescriptor {
+    /// Binds a local scan action to the full native path, verified binary, class and caller scope.
+    pub fn local_scan_token(&self, binary: [u8; 32], scope: [u64; 3]) -> [u8; 32] {
+        let mut digest = blake3::Hasher::new();
+        digest.update(b"lotus.scanned-insert.v1");
+        for generation in scope {
+            digest.update(&generation.to_le_bytes());
+        }
+        digest.update(&binary);
+        digest.update(&self.id.0.to_le_bytes());
+        digest.update(&[match self.format {
+            PluginFormat::Clap => 1,
+            PluginFormat::Vst3 => 2,
+        }]);
+        for bytes in [
+            self.path.as_os_str().as_encoded_bytes(),
+            self.stable_id.as_bytes(),
+            self.version.as_bytes(),
+        ] {
+            digest.update(&(bytes.len() as u64).to_le_bytes());
+            digest.update(bytes);
+        }
+        *digest.finalize().as_bytes()
+    }
+}
+
 pub fn sort_descriptors(descriptors: &mut [PluginDescriptor]) {
     descriptors.sort_by(|a, b| {
         a.format

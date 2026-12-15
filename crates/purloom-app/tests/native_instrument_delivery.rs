@@ -672,3 +672,203 @@ fn saved_insert_capture_is_cancelled_by_a_play_stop_pair_between_polls() {
     assert!(song.studio.project().saved_insert(track).is_none());
     assert_eq!(song.studio.revision(), revision);
 }
+
+#[test]
+fn saved_insert_v2_scanned_vst3_instrument_round_trips_through_extensions() {
+    use purloom_app::{v2_app::V2SettingsRuntime, QueuedV2Dialogs, V2Controller};
+    use purloom_features::{
+        dialogs_settings::{
+            layout_settings_modal, ClapRowAction, SettingsTab, ID_SETTINGS_CLAP_RESCAN,
+            ID_SETTINGS_INSERT_RESTORE, ID_SETTINGS_INSERT_SNAPSHOT,
+        },
+        V2Action,
+    };
+    use purloom_gfx::Rect;
+    use purloom_plugin_host::Vst3StateEnvelope;
+
+    fn settle(app: &mut V2Controller) {
+        let start = std::time::Instant::now();
+        loop {
+            app.poll_and_sync(start.elapsed().as_secs_f64());
+            if !app.vm().settings.scan_pending
+                && !app.studio().insert_job_pending()
+                && !app.studio().jobs().saving
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "{:?}",
+                app.notices()
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn click(
+        app: &mut V2Controller,
+        id: Option<purloom_ui_core::WidgetId>,
+        expected: V2Action,
+        t: f64,
+    ) {
+        use purloom_ui_core::{InputEvent, Modifiers, PointerButton, Sense};
+        let _ = app.step_logical(1280, 860, 1., 0.016, &[], t);
+        let hits = app.workbench().hit_stack();
+        let rect = if let Some(key) = id {
+            hits.get(key).expect("visible settings control").rect
+        } else {
+            let layout = layout_settings_modal(
+                Rect::new(0., 0., 1280., 860.),
+                &app.workbench().settings_state,
+                &app.vm().settings,
+            );
+            layout.clap_rows[0]
+                .action_rect
+                .expect("visible insert button")
+        };
+        let pos = rect.center();
+        let hit = hits.hit(pos, Sense::CLICK).expect("target is clickable");
+        if let Some(key) = id {
+            assert_eq!(hit.id, key);
+        }
+        let button = PointerButton::Primary;
+        let events = [
+            InputEvent::PointerMove {
+                pos,
+                time: t + 0.01,
+            },
+            InputEvent::PointerDown {
+                pos,
+                button,
+                mods: Modifiers::default(),
+                time: t + 0.02,
+            },
+            InputEvent::PointerUp {
+                pos,
+                button,
+                time: t + 0.04,
+            },
+        ];
+        let out = app.step_logical(1280, 860, 1., 0.016, &events, t + 0.05);
+        assert_eq!(out.frame.actions, [expected]);
+    }
+
+    let plugins = TempDir::new("vst3-extensions");
+    let bundle = build_synth(plugins.path());
+    let mut song = HeadlessStudio::new("vst3-settings", RATE);
+    let folder = song.temp.join("song");
+    song.studio.request(Request::New {
+        folder: folder.clone(),
+    });
+    song.idle();
+    let (track, _) = write_phrase(&mut song);
+    song.studio.request(Request::Save);
+    song.idle();
+    drop(song.studio);
+    drop(song.playback.borrow_mut().take());
+
+    let open = || {
+        let mut studio = Studio::open_folder(&folder, Services::headless()).unwrap();
+        studio.configure_plugin_worker(
+            SupervisorConfig::default()
+                .with_worker_binary(resolve_worker_binary(None).unwrap())
+                .with_process_timeout(Duration::from_secs(5)),
+        );
+        let mut app = V2Controller::new(studio, None, true, Box::<QueuedV2Dialogs>::default());
+        let mut rt = V2SettingsRuntime::in_memory();
+        rt.profile.autosave_enabled = false;
+        rt.profile.auto_recovery_enabled = false;
+        rt.profile.include_default_clap_paths = false;
+        rt.profile.clap_search_paths = vec![plugins.path().to_owned()];
+        app.set_settings_runtime(rt);
+        app.dispatch_actions(&[
+            V2Action::SelectTrack(track.0),
+            V2Action::OpenSettings(SettingsTab::Extensions),
+        ]);
+        settle(&mut app);
+        assert!(!app.vm().settings.include_default_clap_paths);
+        assert!(app.studio().external_plugin_slot_latencies().is_empty());
+        click(
+            &mut app,
+            Some(ID_SETTINGS_CLAP_RESCAN),
+            V2Action::RescanClapPlugins,
+            0.25,
+        );
+        settle(&mut app);
+        app
+    };
+    let mut app = open();
+    let vm = &app.vm().settings;
+    let [row] = vm.clap_plugins.as_slice() else {
+        panic!("{:?} {:?}", vm.clap_plugins, app.notices());
+    };
+    assert!(row.is_vst3 && row.slot_id.is_none());
+    assert_eq!(row.path, bundle.to_str().unwrap());
+    let uid = row.stable_id.clone();
+    let ticket = row.insert.unwrap();
+    assert_eq!(ticket.track, track.0);
+    let layout = layout_settings_modal(
+        Rect::new(0., 0., 1280., 860.),
+        &app.workbench().settings_state,
+        vm,
+    );
+    assert_eq!(
+        layout.clap_rows[0].action_kind,
+        ClapRowAction::Insert(ticket)
+    );
+    assert!(layout.clap_rows[0].action_rect.is_some());
+
+    click(&mut app, None, V2Action::InsertScannedPlugin(ticket), 1.);
+    settle(&mut app);
+    let card = app.vm().settings.selected_insert.as_ref().unwrap();
+    assert!(card.connected && card.can_snapshot && !card.saved);
+    let slot_id = card.slot_id;
+    let hosted = &app.vm().settings.clap_plugins[0];
+    assert!(hosted.is_vst3 && hosted.slot_id == Some(slot_id) && hosted.insert.is_none());
+    assert!(app
+        .poll_hosted_clap_slots(&V2SettingsRuntime::in_memory())
+        .is_empty());
+
+    click(
+        &mut app,
+        Some(ID_SETTINGS_INSERT_SNAPSHOT.child(track.0).child(slot_id)),
+        V2Action::SnapshotExternalInsert {
+            track: track.0,
+            slot_id,
+        },
+        2.,
+    );
+    settle(&mut app);
+    let saved = app.studio().project().saved_insert(track).unwrap().clone();
+    assert_eq!(saved.format, purloom_core::SavedInsertFormat::Vst3);
+    assert_eq!(saved.stable_id, uid);
+    let envelope = Vst3StateEnvelope::decode(&saved.state).unwrap();
+    assert_eq!(&envelope.component_state[..4], b"TSYN");
+    assert_eq!(&envelope.controller_state[..4], b"TCTR");
+    app.workbench_mut().close_dialog();
+    app.dispatch_actions(&[V2Action::Save]);
+    settle(&mut app);
+    assert!(!app.studio().is_dirty());
+    drop(app);
+
+    let mut app = open();
+    assert_eq!(app.studio().project().saved_insert(track), Some(&saved));
+    assert!(app.studio().external_plugin_monitor(slot_id).is_none());
+    click(
+        &mut app,
+        Some(ID_SETTINGS_INSERT_RESTORE.child(track.0).child(slot_id)),
+        V2Action::RestoreSavedInsert {
+            track: track.0,
+            slot_id,
+        },
+        2.,
+    );
+    settle(&mut app);
+    assert!(
+        app.studio().saved_insert_connected(track),
+        "{:?}",
+        app.notices()
+    );
+    song.studio = std::mem::replace(app.studio_mut(), Studio::empty(Services::headless()));
+    export_master_at_gain(&mut song, 0.5, ExportRange::Ticks(Tick(0)..END));
+}

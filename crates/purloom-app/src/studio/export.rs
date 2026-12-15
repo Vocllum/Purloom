@@ -148,6 +148,7 @@ impl Studio {
                     record.descriptor.name
                 )
             })?;
+            self.require_current_insert_pin(&record.descriptor, insert.verified_binary_hash)?;
             mix.inserts.push(MixInsert {
                 slot_id,
                 bus_id: record.track_id.0,

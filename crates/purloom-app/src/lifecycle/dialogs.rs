@@ -49,6 +49,9 @@ pub trait V2FileDialogs: Send {
     fn pick_new_project_folder(&mut self) -> Option<PathBuf>;
     fn pick_open_project_folder(&mut self) -> Option<PathBuf>;
     fn pick_save_as_folder(&mut self) -> Option<PathBuf>;
+    fn pick_plugin_folder(&mut self) -> Option<PathBuf> {
+        None
+    }
     fn pick_import_audio_files(&mut self) -> Vec<PathBuf>;
     fn pick_import_midi_file(&mut self) -> Option<PathBuf>;
     fn pick_import_dawproject_file(&mut self) -> Option<PathBuf>;
@@ -62,6 +65,7 @@ pub struct QueuedV2Dialogs {
     new_folders: VecDeque<Option<PathBuf>>,
     open_folders: VecDeque<Option<PathBuf>>,
     save_as_folders: VecDeque<Option<PathBuf>>,
+    plugin_folders: VecDeque<Option<PathBuf>>,
     audio_files: VecDeque<Vec<PathBuf>>,
     import_midi: VecDeque<Option<PathBuf>>,
     import_dawproject: VecDeque<Option<PathBuf>>,
@@ -77,6 +81,10 @@ impl QueuedV2Dialogs {
 
     pub fn queue_open_folder(&mut self, answer: Option<PathBuf>) {
         self.open_folders.push_back(answer);
+    }
+
+    pub fn queue_plugin_folder(&mut self, answer: Option<PathBuf>) {
+        self.plugin_folders.push_back(answer);
     }
 
     pub fn queue_save_as_folder(&mut self, answer: Option<PathBuf>) {
@@ -118,6 +126,10 @@ impl V2FileDialogs for QueuedV2Dialogs {
 
     fn pick_open_project_folder(&mut self) -> Option<PathBuf> {
         self.open_folders.pop_front().flatten()
+    }
+
+    fn pick_plugin_folder(&mut self) -> Option<PathBuf> {
+        self.plugin_folders.pop_front().flatten()
     }
 
     fn pick_save_as_folder(&mut self) -> Option<PathBuf> {
@@ -162,8 +174,8 @@ mod win_picker {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    fn run_powershell_sta(script: &str) -> Vec<PathBuf> {
-        let Ok(out) = Command::new("powershell.exe")
+    fn powershell_sta(script: &str) -> std::io::Result<std::process::Output> {
+        Command::new("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -175,7 +187,10 @@ mod win_picker {
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-        else {
+    }
+
+    fn run_powershell_sta(script: &str) -> Vec<PathBuf> {
+        let Ok(out) = powershell_sta(script) else {
             return Vec::new();
         };
         if !out.status.success() {
@@ -187,6 +202,28 @@ mod win_picker {
             .filter(|line| !line.is_empty())
             .map(PathBuf::from)
             .collect()
+    }
+
+    pub fn pick_plugin_folder() -> Result<Option<PathBuf>, String> {
+        // Windows PowerShell otherwise encodes redirected output using the console code page.
+        let out = powershell_sta(
+            r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false, $true)
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.FolderBrowserDialog
+$d.Description = '选择 CLAP / VST3 插件文件夹'
+$d.ShowNewFolderButton = $false
+if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($d.SelectedPath)
+}
+"#,
+        )
+        .map_err(|e| format!("无法启动插件文件夹选择器：{e}"))?;
+        if !out.status.success() {
+            return Err("无法打开插件文件夹选择器。".into());
+        }
+        super::decode_windows_plugin_folder(&out.stdout)
     }
 
     pub fn pick_folder(description: &str) -> Option<PathBuf> {
@@ -360,6 +397,17 @@ impl NativeV2Dialogs {
         }
     }
 
+    pub(crate) fn plugin_folder() -> Result<Option<PathBuf>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            win_picker::pick_plugin_folder()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self::project_folder("选择 CLAP / VST3 插件文件夹（Ctrl+H 显示隐藏目录）")
+        }
+    }
+
     pub(crate) fn new_project_folder() -> Result<Option<PathBuf>, String> {
         Self::project_folder("选择新建工程的空文件夹")
     }
@@ -500,6 +548,10 @@ impl NativeV2Dialogs {
 }
 
 impl V2FileDialogs for NativeV2Dialogs {
+    fn pick_plugin_folder(&mut self) -> Option<PathBuf> {
+        Self::plugin_folder().ok().flatten()
+    }
+
     fn pick_new_project_folder(&mut self) -> Option<PathBuf> {
         Self::new_project_folder().ok().flatten()
     }
@@ -534,5 +586,45 @@ impl V2FileDialogs for NativeV2Dialogs {
 
     fn pick_export_dawproject_path(&mut self) -> Option<PathBuf> {
         Self::export_dawproject_path().unwrap_or_default()
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn decode_windows_plugin_folder(bytes: &[u8]) -> Result<Option<PathBuf>, String> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(bytes)
+        .ok()
+        .filter(|path| !path.contains(['\0', '\r', '\n']))
+        .ok_or("系统没有返回有效的插件文件夹路径。")?;
+    Ok(Some(PathBuf::from(text)))
+}
+
+#[test]
+fn plugin_folder_answers_are_separate_from_project_folders() {
+    let mut dialogs = QueuedV2Dialogs::default();
+    let plugins = PathBuf::from("CLAP 与 VST3");
+    let song = PathBuf::from("Song");
+    dialogs.queue_plugin_folder(None);
+    dialogs.queue_open_folder(Some(song.clone()));
+    dialogs.queue_plugin_folder(Some(plugins.clone()));
+    let picker: &mut dyn V2FileDialogs = &mut dialogs;
+    assert_eq!(picker.pick_plugin_folder(), None);
+    assert_eq!(picker.pick_plugin_folder(), Some(plugins));
+    assert_eq!(picker.pick_plugin_folder(), None);
+    assert_eq!(picker.pick_open_project_folder(), Some(song));
+}
+
+#[test]
+fn plugin_folder_picker_preserves_exact_unicode_or_rejects_broken_output() {
+    let path = r"C:\音源库\CLAP 与 VST3";
+    assert_eq!(
+        decode_windows_plugin_folder(path.as_bytes()).unwrap(),
+        Some(PathBuf::from(path))
+    );
+    assert_eq!(decode_windows_plugin_folder(b"").unwrap(), None);
+    for bytes in [b"C:\\\xff".as_slice(), b"C:\\a\nD:\\b", b"C:\\a\0b"] {
+        assert!(decode_windows_plugin_folder(bytes).is_err());
     }
 }

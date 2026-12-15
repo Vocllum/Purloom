@@ -24,6 +24,7 @@ struct InsertToken {
     project: Generation,
     revision: u64,
     topology: u64,
+    scanned: bool,
     track: TrackId,
     slot_id: u64,
     rate: u32,
@@ -42,12 +43,18 @@ enum Completion {
         snapshot: Box<SavedInsert>,
         opaque: PluginOpaqueState,
     },
-    Restored {
+    Prepared {
         replacing: Option<FailedInstance>,
         slot: Box<HostedPluginSlot>,
         insert: Box<ExportInsert>,
         reader: WorkerStateReader,
     },
+}
+
+fn retire_slot(slot: Box<HostedPluginSlot>) {
+    let _ = thread::Builder::new()
+        .name("purloom-retire-insert".to_owned())
+        .spawn(move || drop(slot));
 }
 
 fn format_of(desc: &PluginDescriptor) -> SavedInsertFormat {
@@ -120,7 +127,27 @@ pub(crate) struct InsertSelection<'a> {
 }
 
 impl Studio {
+    pub(crate) fn local_insert_hash(&self, desc: &PluginDescriptor) -> Option<[u8; 32]> {
+        self.plugin_backend.verified_binary_hash(desc)
+    }
+
+    pub(crate) fn can_start_insert(&self) -> bool {
+        self.insert_job_ready().is_ok()
+    }
+
+    pub(crate) fn local_scan_generation(&self) -> u64 {
+        self.local_scan_generation
+    }
+
+    pub(super) fn invalidate_scanned_insert_job(&mut self) {
+        self.local_scan_generation = self.local_scan_generation.wrapping_add(1);
+        if let Some(job) = self.insert_job.as_mut().filter(|job| job.token.scanned) {
+            job.interrupted = true;
+        }
+    }
+
     pub(crate) fn clear_local_insert_scan(&mut self) {
+        self.invalidate_scanned_insert_job();
         self.plugin_backend.clear_verified_scan();
     }
 
@@ -137,6 +164,7 @@ impl Studio {
         cache: &purloom_plugin_host::PluginScanCache,
         report: &purloom_plugin_host::ScanReport,
     ) {
+        self.invalidate_scanned_insert_job();
         self.plugin_backend.adopt_verified_scan(cache, report);
     }
 
@@ -287,6 +315,12 @@ impl Studio {
         self.insert_job.is_some()
     }
 
+    pub(super) fn insert_job_affects(&self, only_track: Option<TrackId>) -> bool {
+        self.insert_job
+            .as_ref()
+            .is_some_and(|job| only_track.is_none_or(|id| id == job.token.track))
+    }
+
     pub fn saved_insert_connected(&self, track: TrackId) -> bool {
         let Some(saved) = self.project.saved_insert(track) else {
             return false;
@@ -332,6 +366,7 @@ impl Studio {
             project: self.generation(),
             revision: self.revision(),
             topology: self.plugin_topology_epoch(),
+            scanned: false,
             track,
             slot_id,
             rate: self.audio().and_then(|a| a.rate).unwrap_or(48_000),
@@ -488,6 +523,37 @@ impl Studio {
         Ok(None)
     }
 
+    fn check_scanned_target(&self, track: TrackId, slot_id: u64) -> Result<(), String> {
+        if slot_id == 0
+            || self
+                .disconnected_plugin_slots()
+                .any(|(_, slot)| slot == slot_id)
+        {
+            return Err("插件槽位无效或仍保留给失联实例。".into());
+        }
+        self.check_plugin_target(track, slot_id)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Uses only the current local scan, never a document path or a prior slot's preset.
+    pub fn request_scanned_insert(
+        &mut self,
+        track: TrackId,
+        slot_id: u64,
+        desc: &PluginDescriptor,
+    ) -> Result<(), String> {
+        self.insert_job_ready()?;
+        self.check_scanned_target(track, slot_id)?;
+        let pin = self
+            .local_insert_hash(desc)
+            .ok_or("请在本机重新扫描并选择已核验的插件。")?;
+        let token = InsertToken {
+            scanned: true,
+            ..self.insert_token(track, slot_id)
+        };
+        self.prepare_insert_job(token, desc.clone(), pin, None, None)
+    }
+
     pub fn request_saved_insert_restore(
         &mut self,
         track: TrackId,
@@ -501,6 +567,17 @@ impl Studio {
         let state = self.verified_project_preset(track, saved.slot_id, &desc)?;
         let token = self.insert_token(track, saved.slot_id);
         let replacing = self.restore_target(track, saved)?;
+        self.prepare_insert_job(token, desc, saved.binary_hash, Some(state), replacing)
+    }
+
+    fn prepare_insert_job(
+        &mut self,
+        token: InsertToken,
+        desc: PluginDescriptor,
+        pin: [u8; 32],
+        state: Option<PluginOpaqueState>,
+        replacing: Option<FailedInstance>,
+    ) -> Result<(), String> {
         let generation = replacing.map_or(WorkerGeneration::INITIAL, |old| old.generation.next());
         let insert = ExportInsert {
             config: self.plugin_backend.config().clone(),
@@ -508,13 +585,13 @@ impl Studio {
                 .plugin_backend
                 .resolve_spec(&desc)
                 .map_err(|err| err.to_string())?,
-            state: Some(state),
-            verified_binary_hash: Some(saved.binary_hash),
+            state,
+            verified_binary_hash: Some(pin),
         };
         self.spawn_insert_job(token, move || {
             let prepared = Self::prepare_external_plugin(
                 token.slot_id,
-                track,
+                token.track,
                 desc,
                 generation,
                 &insert,
@@ -524,7 +601,7 @@ impl Studio {
             .map_err(|e| e.to_string())?;
             verify_binary(prepared.slot.descriptor(), &insert)?;
             let reader = prepared.reader.ok_or("未取得当前插件读端。")?;
-            Ok(Completion::Restored {
+            Ok(Completion::Prepared {
                 replacing,
                 slot: Box::new(prepared.slot),
                 insert: Box::new(insert),
@@ -554,10 +631,8 @@ impl Studio {
             && self.audio().and_then(|a| a.rate).unwrap_or(48_000) == token.rate
             && self.insert_job_ready().is_ok();
         if !valid {
-            if let Ok(Completion::Restored { slot, .. }) = result {
-                let _ = thread::Builder::new()
-                    .name("purloom-retire-insert".to_owned())
-                    .spawn(move || drop(slot));
+            if let Ok(Completion::Prepared { slot, .. }) = result {
+                retire_slot(slot);
             }
             if current {
                 self.warn("工程、走带或插件已变更，已放弃旧的插件任务。".to_owned());
@@ -618,12 +693,28 @@ impl Studio {
                 }
                 Ok("已收录当前插件状态。请保存工程，重开后需手动连接本机插件。")
             }
-            Completion::Restored {
+            Completion::Prepared {
                 replacing,
                 slot,
                 insert,
                 reader,
             } => {
+                if token.scanned {
+                    if slot.bus_id() != track.0
+                        || slot.slot_id() != slot_id
+                        || replacing.is_some()
+                        || insert.state.is_some()
+                        || insert.verified_binary_hash.is_none()
+                        || self.local_insert_hash(slot.descriptor()) != insert.verified_binary_hash
+                        || self.check_scanned_target(track, slot_id).is_err()
+                    {
+                        retire_slot(slot);
+                        return Err("插件、扫描授权或目标槽位已变更，未插入。".to_owned());
+                    }
+                    self.bind_external_plugin(*slot, Some(*insert), Some(reader))
+                        .map_err(|err| err.to_string())?;
+                    return Ok("已插入临时插件。需收录插件状态并保存工程，重开后才能手动恢复。");
+                }
                 let desc = slot.descriptor();
                 let saved = self.project.saved_insert(track).ok_or("插件状态已移除。")?;
                 if slot.bus_id() != track.0

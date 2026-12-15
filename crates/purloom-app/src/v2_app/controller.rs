@@ -89,6 +89,7 @@ impl V2Controller {
             history_group_open: false,
             auto_record: AutoRecordSession::new(auto_mode),
             was_playing: false,
+            verified_scan_generation: 0,
             browser_preview_request: None,
             last_controller_gen: Some(initial_gen),
             preferred_sample_rate: None,
@@ -491,8 +492,20 @@ impl V2Controller {
             vm.latency_ms = lat;
         }
         let hosted_reports = self.poll_hosted_insert_slots(&self.settings_runtime);
-        self.settings_runtime
-            .sync_to_vm(&mut self.workbench.vm, &hosted_reports);
+        let insertion = super::actions_settings::InsertDestination::resolve(
+            &self.studio,
+            &self.settings_runtime,
+            purloom_core::TrackId(self.workbench.vm.selected_track_id),
+            self.scanned_insert_scope(),
+        );
+        self.settings_runtime.sync_plugins_and_settings(
+            &mut self.workbench.vm,
+            &hosted_reports,
+            insertion,
+            self.workbench.settings_state.open
+                && self.workbench.settings_state.tab
+                    == purloom_features::dialogs_settings::SettingsTab::Extensions,
+        );
         self.workbench.vm.settings.selected_insert = self.selected_insert_vm();
         self.sync_plugin_scan_status();
     }
@@ -1252,9 +1265,12 @@ impl V2Controller {
             | V2Action::RebindShortcut { .. }
             | V2Action::ResetShortcut(_)
             | V2Action::ResetAllShortcuts
+            | V2Action::AddPluginSearchPath
+            | V2Action::RemovePluginSearchPath { .. }
             | V2Action::ToggleDefaultClapPaths
             | V2Action::RemoveClapSearchPath(_)
             | V2Action::ReleaseInsertConflict { .. }
+            | V2Action::InsertScannedPlugin(_)
             | V2Action::SnapshotExternalInsert { .. }
             | V2Action::RestoreSavedInsert { .. }
             | V2Action::ForgetSavedInsert { .. }

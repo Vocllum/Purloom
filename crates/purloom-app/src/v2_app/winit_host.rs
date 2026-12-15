@@ -22,6 +22,7 @@ use crate::lifecycle::NativeV2Dialogs;
 use crate::studio::{Services, Studio};
 use crate::window::WindowArgs;
 
+use super::actions_settings::{PluginFolderReply, PluginFolderTicket};
 use super::{create_session_dir, V2Controller};
 
 const WINDOW_WIDTH: u32 = 1_440;
@@ -95,11 +96,21 @@ enum V2Target {
 
 enum DialogResponse {
     Action(V2Action),
+    PluginFolder(PluginFolderReply),
     Cancelled,
     Failed(String),
 }
 
 impl DialogResponse {
+    fn dispatch(self, controller: &mut V2Controller) {
+        match self {
+            Self::Action(act) => controller.dispatch_actions(&[act]),
+            Self::PluginFolder(reply) => controller.finish_plugin_folder(reply),
+            Self::Failed(message) => controller.record_error(message),
+            Self::Cancelled => {}
+        }
+    }
+
     fn picked_path(
         result: Result<Option<PathBuf>, String>,
         action: impl FnOnce(PathBuf) -> V2Action,
@@ -188,11 +199,7 @@ impl V2App {
             {
                 continue;
             }
-            match resp {
-                DialogResponse::Action(act) => self.controller.dispatch_actions(&[act]),
-                DialogResponse::Failed(message) => self.controller.record_error(message),
-                DialogResponse::Cancelled => {}
-            }
+            resp.dispatch(&mut self.controller);
         }
     }
 
@@ -209,6 +216,7 @@ impl V2App {
             ExportDawproject,
             ImportTheme,
             BackdropImage,
+            PluginFolder(PluginFolderTicket),
         }
         let kind = match action {
             V2Action::NewProject { folder: None } => DialogKind::NewProject,
@@ -221,6 +229,15 @@ impl V2App {
             V2Action::Export | V2Action::ExportWav { path: None } => DialogKind::ExportWav,
             V2Action::ExportMidi { path: None } => DialogKind::ExportMidi,
             V2Action::ExportDawproject { path: None } => DialogKind::ExportDawproject,
+            V2Action::AddPluginSearchPath => {
+                if self.dialog_in_flight.is_some() {
+                    return true;
+                }
+                let Some(ticket) = self.controller.begin_plugin_folder() else {
+                    return true;
+                };
+                DialogKind::PluginFolder(ticket)
+            }
             V2Action::ImportCustomTheme { path: None } => DialogKind::ImportTheme,
             V2Action::SetCustomBackdropImage { path: None } => DialogKind::BackdropImage,
             _ => return false,
@@ -233,8 +250,10 @@ impl V2App {
         {
             return false;
         }
-        if !matches!(kind, DialogKind::ImportTheme | DialogKind::BackdropImage)
-            && !self.controller.prepare_recording_for_project_io()
+        if !matches!(
+            kind,
+            DialogKind::ImportTheme | DialogKind::BackdropImage | DialogKind::PluginFolder(_)
+        ) && !self.controller.prepare_recording_for_project_io()
         {
             self.dirty = true;
             return true;
@@ -298,6 +317,9 @@ impl V2App {
                     DialogKind::ExportDawproject => DialogResponse::picked_path(
                         NativeV2Dialogs::export_dawproject_path(),
                         |p| V2Action::ExportDawproject { path: Some(p) },
+                    ),
+                    DialogKind::PluginFolder(ticket) => DialogResponse::PluginFolder(
+                        ticket.resolve(NativeV2Dialogs::plugin_folder()),
                     ),
                     DialogKind::ImportTheme => pick_open_file_dialog(
                         "导入主题 JSON",
@@ -947,4 +969,48 @@ fn overlay_occluders_refresh_the_presenter_but_live_readings_do_not() {
     assert_ne!(frame_static_signature(&frame, 0), covered);
     frame.overlay_occluders.clear();
     assert_eq!(frame_static_signature(&frame, 0), initial);
+}
+
+#[test]
+fn plugin_folder_responses_obey_current_settings_and_do_not_start_a_scan() {
+    use purloom_features::dialogs_settings::SettingsTab;
+    let mut app = super::V2HeadlessApp::new_starter(Services::headless()).unwrap();
+    let ctrl = app.controller_mut();
+    ctrl.settings_runtime.profile.include_default_clap_paths = false;
+    let directory = ctrl
+        .owned_starter_dir
+        .as_ref()
+        .unwrap()
+        .join("CLAP 与 VST3");
+    std::fs::create_dir(&directory).unwrap();
+    let revision = ctrl.studio().revision();
+    let picked = |ticket: PluginFolderTicket| {
+        DialogResponse::PluginFolder(ticket.resolve(Ok(Some(directory.clone()))))
+    };
+    ctrl.workbench.open_preferences_tab(SettingsTab::Extensions);
+    let old = ctrl.begin_plugin_folder().unwrap();
+    let error = ctrl.begin_plugin_folder().unwrap();
+    let current = ctrl.begin_plugin_folder().unwrap();
+    let previous = ctrl.last_error().map(str::to_owned);
+    picked(old).dispatch(ctrl);
+    DialogResponse::PluginFolder(error.resolve(Err("old".to_owned()))).dispatch(ctrl);
+    assert_eq!(ctrl.last_error(), previous.as_deref());
+    let epoch = ctrl.workbench.settings_state.plugin_picker_epoch;
+    DialogResponse::PluginFolder(current.resolve(Ok(None))).dispatch(ctrl);
+    assert_ne!(ctrl.workbench.settings_state.plugin_picker_epoch, epoch);
+    assert!(ctrl.settings_runtime.profile.clap_search_paths.is_empty());
+    let ticket = ctrl.begin_plugin_folder().unwrap();
+    ctrl.workbench.close_dialog();
+    picked(ticket).dispatch(ctrl);
+    assert!(ctrl.settings_runtime.profile.clap_search_paths.is_empty());
+    ctrl.workbench.open_preferences_tab(SettingsTab::Extensions);
+    let ticket = ctrl.begin_plugin_folder().unwrap();
+    picked(ticket).dispatch(ctrl);
+    assert_eq!(
+        ctrl.settings_runtime.profile.clap_search_paths,
+        vec![directory]
+    );
+    assert!(ctrl.plugin_scan.is_none());
+    assert!(ctrl.settings_runtime.last_scan_report.is_none());
+    assert_eq!(ctrl.studio().revision(), revision);
 }

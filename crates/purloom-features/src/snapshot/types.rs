@@ -1495,6 +1495,11 @@ pub enum V2Action {
     ResetAllShortcuts,
     ToggleDefaultClapPaths,
     RemoveClapSearchPath(usize),
+    AddPluginSearchPath,
+    RemovePluginSearchPath {
+        index: usize,
+        path: String,
+    },
     RescanClapPlugins,
     SnapshotExternalInsert {
         track: u64,
@@ -1516,6 +1521,7 @@ pub enum V2Action {
         epoch: u64,
         revision: u64,
     },
+    InsertScannedPlugin(crate::dialogs_settings::ScannedInsertVm),
     ReloadClapWorker(u64),
     UnquarantineClapPlugin(String),
     BypassClapSlot(u64),

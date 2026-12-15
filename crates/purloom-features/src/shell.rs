@@ -3853,6 +3853,29 @@ impl V2Workbench {
         actions: &mut Vec<V2Action>,
     ) {
         use crate::dialogs_settings::SettingsUiAction as SA;
+        if matches!(
+            act,
+            SA::ToggleDefaultClapPaths
+                | SA::RemoveClapSearchPath(_)
+                | SA::AddPluginSearchPath
+                | SA::RemovePluginSearchPath { .. }
+                | SA::RescanClapPlugins
+                | SA::InsertScannedPlugin(_)
+        ) && (self.vm.settings.plugin_controls_busy()
+            || actions.iter().any(|a| {
+                matches!(
+                    a,
+                    V2Action::ToggleDefaultClapPaths
+                        | V2Action::RemoveClapSearchPath(_)
+                        | V2Action::AddPluginSearchPath
+                        | V2Action::RemovePluginSearchPath { .. }
+                        | V2Action::RescanClapPlugins
+                        | V2Action::InsertScannedPlugin(_)
+                )
+            }))
+        {
+            return;
+        }
         match act {
             SA::CloseModal => self.close_dialog(),
             SA::SelectTab(tab) => {
@@ -3957,12 +3980,12 @@ impl V2Workbench {
             }
             SA::ToggleDefaultClapPaths => actions.push(V2Action::ToggleDefaultClapPaths),
             SA::RemoveClapSearchPath(idx) => actions.push(V2Action::RemoveClapSearchPath(idx)),
-            SA::RescanClapPlugins => {
-                if !self.vm.settings.scan_pending && !actions.contains(&V2Action::RescanClapPlugins)
-                {
-                    actions.push(V2Action::RescanClapPlugins);
-                }
+            SA::AddPluginSearchPath => actions.push(V2Action::AddPluginSearchPath),
+            SA::RemovePluginSearchPath { index, path } => {
+                actions.push(V2Action::RemovePluginSearchPath { index, path })
             }
+            SA::RescanClapPlugins => actions.push(V2Action::RescanClapPlugins),
+            SA::InsertScannedPlugin(ticket) => actions.push(V2Action::InsertScannedPlugin(ticket)),
             SA::SnapshotExternalInsert { track, slot_id } => {
                 actions.push(V2Action::SnapshotExternalInsert { track, slot_id })
             }
@@ -4034,6 +4057,12 @@ impl V2Workbench {
                 if let Some(dl) = dialog_l {
                     match dl {
                         ActiveDialogLayout::Settings(sl) => {
+                            if button != purloom_ui_core::PointerButton::Primary
+                                && (sl.is_plugin_folder_control(id)
+                                    || sl.clap_rows.iter().any(|row| row.is_insert(id)))
+                            {
+                                return true;
+                            }
                             if button != purloom_ui_core::PointerButton::Primary
                                 && sl
                                     .selected_insert

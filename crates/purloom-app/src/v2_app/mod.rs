@@ -213,6 +213,7 @@ pub struct V2Controller {
     pub(crate) history_group_open: bool,
     pub(crate) auto_record: AutoRecordSession,
     pub(crate) was_playing: bool,
+    pub(crate) verified_scan_generation: u64,
     pub(crate) browser_preview_request: Option<u64>,
     pub(crate) last_controller_gen: Option<u64>,
     pub(crate) preferred_sample_rate: Option<u32>,

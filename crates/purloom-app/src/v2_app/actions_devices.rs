@@ -1572,7 +1572,7 @@ impl V2Controller {
         applied.changed
     }
 
-    fn available_plugin_slot(&self) -> Option<u64> {
+    pub(super) fn available_plugin_slot(&self) -> Option<u64> {
         let project = self.studio.project();
         let saved = project
             .saved_inserts()
