@@ -313,6 +313,14 @@ impl Studio {
                 actual: format!("unknown slot_id {slot_id}"),
             });
         };
+        if let Some(pin) = record.insert.as_ref().and_then(|i| i.verified_binary_hash) {
+            if self.plugin_backend.verified_binary_hash(&record.descriptor) != Some(pin) {
+                return Err(PluginError::LoadFailed(
+                    "原插件未通过当前扫描或文件已更换，已保留原实例。请重新扫描并核对版本。"
+                        .to_owned(),
+                ));
+            }
+        }
         if self.project.saved_inserts().iter().any(|(&track, saved)| {
             (saved.slot_id == slot_id || track == record.track_id)
                 && (track != record.track_id

@@ -533,10 +533,18 @@ fn undo_reused_slot(same_track: bool) {
 
 #[test]
 fn saved_insert_crashed_clap_reconnects_only_after_a_successful_current_restore() {
+    assert_closed_loop_recovery("crash", purloom_plugin_host::PluginStatus::Crashed);
+}
+
+#[test]
+fn saved_insert_auto_bypassed_clap_can_reconnect_after_a_process_error() {
+    assert_closed_loop_recovery("bad", purloom_plugin_host::PluginStatus::Bypassed);
+}
+
+fn assert_closed_loop_recovery(fault: &str, expected: purloom_plugin_host::PluginStatus) {
     use e2e_r2_support::MS;
     use purloom_app::{QueuedV2Dialogs, V2Controller};
     use purloom_features::V2Action;
-    use purloom_plugin_host::PluginStatus;
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -597,8 +605,8 @@ fn saved_insert_crashed_clap_reconnects_only_after_a_successful_current_restore(
     assert!(app.studio().saved_insert_connected(track));
 
     let trace = plugins.join("gain.c.trace");
-    let crash = plugins.join("gain.c.crash");
-    fs::write(&crash, "exit on process").unwrap();
+    let crash = plugins.join(&format!("gain.c.{fault}"));
+    fs::write(&crash, "force processing fault").unwrap();
     app.studio_mut().set_play_start(120.0);
     app.dispatch_actions(&[V2Action::TogglePlay]);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -614,7 +622,7 @@ fn saved_insert_crashed_clap_reconnects_only_after_a_successful_current_restore(
         );
         std::thread::yield_now();
     }
-    assert_worker(&plugins, 'X');
+    assert_worker(&plugins, if fault == "crash" { 'X' } else { 'E' });
     fs::remove_file(crash).unwrap();
     app.dispatch_actions(&[V2Action::Stop]);
     for _ in 0..8 {
@@ -629,7 +637,7 @@ fn saved_insert_crashed_clap_reconnects_only_after_a_successful_current_restore(
         app.studio().audio().is_some_and(|a| !a.playing),
         "the simulated port must acknowledge stop"
     );
-    assert_eq!(failed.status(), PluginStatus::Crashed);
+    assert_eq!(failed.status(), expected);
     assert_eq!(failed.fault_count(), 1);
 
     let still_faulted = |app: &V2Controller| {
@@ -702,7 +710,7 @@ fn saved_insert_crashed_clap_reconnects_only_after_a_successful_current_restore(
     let healthy = app.studio().external_plugin_monitor(SLOT).unwrap();
     assert!(!Arc::ptr_eq(&failed, healthy));
     assert_eq!(healthy.generation(), generation.next());
-    assert_eq!(healthy.status(), PluginStatus::Ready);
+    assert_eq!(healthy.status(), purloom_plugin_host::PluginStatus::Ready);
     assert_eq!(healthy.fault_count(), 0);
     assert!(app.studio().saved_insert_connected(track));
     assert_eq!(app.studio().project().saved_insert(track), Some(&saved));
@@ -727,4 +735,84 @@ fn saved_insert_crashed_clap_reconnects_only_after_a_successful_current_restore(
     assert!(result.message.is_none(), "{result:?}");
     wait(&mut app, &mut now);
     assert_gain(&rendered, &source, GAIN);
+}
+
+fn temporary_clap_reload_requires_the_original_pin(revoked: bool) {
+    use purloom_core::{Command as Edit, TrackId};
+    use std::sync::Arc;
+
+    let plugins = TempDir::new("temporary-pin-fixture");
+    build_fixture(&plugins);
+    let mut song = HeadlessStudio::new("temporary-pin-project", RATE);
+    song.studio.request(Request::New {
+        folder: song.temp.join("song"),
+    });
+    song.idle();
+    let track = TrackId(
+        song.commit(Edit::AddTrack {
+            name: "First".into(),
+        })
+        .changes
+        .created[0],
+    );
+    song.settle_audio();
+    song.studio.configure_plugin_worker(config());
+    let desc = scan(&mut song, &plugins);
+    song.studio
+        .insert_external_plugin(SLOT, track, desc.clone())
+        .unwrap();
+    song.settle_audio();
+    assert!(song.studio.project().saved_insert(track).is_none());
+    let live = Arc::clone(song.studio.external_plugin_monitor(SLOT).unwrap());
+    let generation = live.generation();
+    let revision = song.studio.revision();
+    let original = plugins.join("original.bin");
+    let trace = plugins.join("gain.c.trace");
+    if revoked {
+        assert!(song.studio.scan_external_plugins(&[]).is_empty());
+    } else {
+        fs::rename(&desc.path, &original).unwrap();
+        let mut bytes = fs::read(&original).unwrap();
+        bytes.extend_from_slice(b"changed after temporary insert");
+        fs::write(&desc.path, bytes).unwrap();
+        fs::write(&trace, "").unwrap();
+        assert_eq!(scan(&mut song, &plugins), desc);
+    }
+
+    fs::write(&trace, "").unwrap();
+    let result = song.studio.recover_external_plugin(SLOT);
+    let calls = fs::read_to_string(&trace).unwrap();
+    assert!(calls.is_empty(), "unexpected worker calls: {calls:?}");
+    assert!(result.is_err(), "a temporary slot must retain its pin");
+    assert!(Arc::ptr_eq(
+        &live,
+        song.studio.external_plugin_monitor(SLOT).unwrap()
+    ));
+    assert_eq!(live.generation(), generation);
+    assert_eq!(song.studio.revision(), revision);
+    assert!(song.studio.project().saved_insert(track).is_none());
+
+    if !revoked {
+        fs::rename(original, &desc.path).unwrap();
+    }
+    assert_eq!(
+        song.studio
+            .scan_external_plugins(&[plugins.path().to_owned()])
+            .as_slice(),
+        std::slice::from_ref(&desc)
+    );
+    fs::write(&trace, "").unwrap();
+    let (fence, _) = song.studio.recover_external_plugin(SLOT).unwrap();
+    assert_worker(&plugins, 'I');
+    assert_eq!(fence.worker_generation, generation.next());
+}
+
+#[test]
+fn temporary_clap_reload_rejects_revoked_scan_before_initialization() {
+    temporary_clap_reload_requires_the_original_pin(true);
+}
+
+#[test]
+fn temporary_clap_reload_rejects_another_binary_with_the_same_descriptor() {
+    temporary_clap_reload_requires_the_original_pin(false);
 }

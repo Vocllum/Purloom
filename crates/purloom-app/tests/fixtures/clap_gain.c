@@ -132,6 +132,10 @@ static int32_t process(const Plugin *p, const Process *b) {
         trace('X');
         _exit(73);
     }
+    if (g->gain == 0.625f && access(__FILE__ ".bad", F_OK) == 0) {
+        trace('E');
+        return 0;
+    }
     const Events *events = b->events;
     for (uint32_t i = 0; events && i < events->size(events); ++i) {
         const Header *h = events->get(events, i);

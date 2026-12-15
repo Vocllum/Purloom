@@ -57,6 +57,7 @@ struct CacheCommit<'a> {
     source: &'a ScanSource,
     events: &'a mpsc::Sender<ScanEvent>,
     path: &'a Path,
+    baseline: &'a PluginScanCache,
 }
 
 impl WriteHook for CacheCommit<'_> {
@@ -67,7 +68,7 @@ impl WriteHook for CacheCommit<'_> {
                 .send(ScanEvent::BeforePublish(tx))
                 .map_err(|_| io::Error::other("扫描已取消"))?;
             rx.recv().map_err(|_| io::Error::other("扫描已取消"))?;
-            self.source.check_cache(self.path)?;
+            self.source.check_cache(self.path, self.baseline)?;
         }
         Ok(())
     }
@@ -84,9 +85,9 @@ impl ScanSource {
         Ok(())
     }
 
-    fn check_cache(&self, path: &Path) -> io::Result<()> {
-        if PluginScanCache::load_or_default(path).map_err(io::Error::other)? != self.cache {
-            return Err(io::Error::other("扫描缓存已变更，请重新打开设置后再试。"));
+    fn check_cache(&self, path: &Path, baseline: &PluginScanCache) -> io::Result<()> {
+        if PluginScanCache::load_or_default(path).map_err(io::Error::other)? != *baseline {
+            return Err(io::Error::other("扫描缓存已变更，请重新扫描。"));
         }
         self.check(path).map_err(io::Error::other)
     }
@@ -101,9 +102,12 @@ impl ScanSource {
         if self.cancelled.load(Ordering::Acquire) {
             return Err("扫描已取消".to_owned());
         }
-        if let Some(path) = &target {
-            self.check_cache(path).map_err(|err| err.to_string())?;
-        }
+        let disk_cache = target
+            .as_deref()
+            .map(PluginScanCache::load_or_default)
+            .transpose()
+            .map_err(|err| err.to_string())?;
+        let baseline = disk_cache.as_ref().unwrap_or(&self.cache);
         let mut scanner = PluginScanner::with_probe(
             config,
             CancellableProbe {
@@ -112,12 +116,12 @@ impl ScanSource {
             },
         )
         .map_err(|err| err.to_string())?;
-        *scanner.cache_mut() = self.cache.clone();
+        *scanner.cache_mut() = baseline.clone();
         let report = scanner.scan().map_err(|err| err.to_string())?;
         let cache = std::mem::take(scanner.cache_mut());
         if let Some(path) = &target {
             self.check(path).map_err(|err| err.to_string())?;
-            if cache != self.cache {
+            if cache != *baseline {
                 if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
                     std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
                 }
@@ -129,11 +133,13 @@ impl ScanSource {
                         source: self,
                         events,
                         path,
+                        baseline,
                     },
                 )
                 .map_err(|err| err.to_string())?;
             } else {
-                self.check_cache(path).map_err(|err| err.to_string())?;
+                self.check_cache(path, baseline)
+                    .map_err(|err| err.to_string())?;
             }
         }
         Ok((cache, report))
@@ -467,5 +473,118 @@ mod tests {
         assert_eq!(PluginScanCache::load(&path).unwrap(), newer);
         assert!(ctrl.settings_runtime.last_scan_error.is_some());
         assert!(ctrl.settings_runtime.last_scan_report.is_none());
+    }
+
+    fn cancel_after_cache_publication(quarantine: bool) {
+        use purloom_plugin_host::CacheEntry;
+
+        let (mut app, resume, path) = scanning();
+        let ctrl = app.controller_mut();
+        resume.send(()).unwrap();
+        let job = ctrl.plugin_scan.as_ref().unwrap();
+        let ScanEvent::BeforePublish(tx) = job.events.recv_timeout(LIMIT).unwrap() else {
+            panic!("expected a staged cache")
+        };
+        tx.send(()).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "cache was not published");
+            thread::yield_now();
+        }
+        let mut disk = PluginScanCache::load(&path).unwrap();
+        let [desc]: [purloom_plugin_host::PluginDescriptor; 1] =
+            disk.verified_descriptors().try_into().unwrap();
+        if quarantine {
+            let Some(CacheEntry::Verified(rec)) = disk.remove(&desc.path) else {
+                panic!("expected a verified entry")
+            };
+            let fp = rec.fingerprint;
+            disk.insert(CacheEntry::Quarantined {
+                path: rec.path,
+                blake3_hex: fp.blake3_hex,
+                size_bytes: fp.size_bytes,
+                mtime_unix_secs: fp.mtime_unix_secs,
+                mtime_subsec_nanos: fp.mtime_subsec_nanos,
+                reason: QuarantineReason::NoDescriptorsFound,
+                quarantined_at_unix_s: 1,
+            });
+            disk.save_atomic(&path).unwrap();
+        }
+        ctrl.workbench.close_dialog();
+        settle(ctrl);
+        assert!(!ctrl.studio.has_local_insert_candidate(&desc));
+        assert!(ctrl.settings_runtime.last_scan_report.is_none());
+        assert_eq!(PluginScanCache::load(&path).unwrap(), disk);
+        if quarantine {
+            assert!(ctrl
+                .settings_runtime
+                .scan_cache
+                .verified_descriptors()
+                .is_empty());
+            return;
+        }
+
+        ctrl.dispatch_actions(&[V2Action::OpenSettings(SettingsTab::Extensions)]);
+        assert!(!ctrl.studio.has_local_insert_candidate(&desc));
+        let (entered, _probe_rx) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        resume.send(()).unwrap();
+        ctrl.begin_plugin_scan(
+            ctrl.settings_runtime.plugin_scan_config(),
+            BarrierProbe {
+                ui: thread::current().id(),
+                entered,
+                release,
+            },
+        );
+        settle(ctrl);
+        assert!(
+            ctrl.settings_runtime.last_scan_error.is_none(),
+            "{:?}",
+            ctrl.settings_runtime.last_scan_error
+        );
+        let report = ctrl.settings_runtime.last_scan_report.as_ref().unwrap();
+        assert_eq!(report.verified.as_slice(), std::slice::from_ref(&desc));
+        assert_eq!(report.quarantined.len(), 1);
+        assert!(ctrl.studio.has_local_insert_candidate(&desc));
+        assert_eq!(
+            PluginScanCache::load(&path).unwrap(),
+            ctrl.settings_runtime.scan_cache
+        );
+    }
+
+    #[test]
+    fn n3u_scan_cancel_after_publish_allows_explicit_retry_but_does_not_authorize() {
+        cancel_after_cache_publication(false);
+    }
+
+    #[test]
+    fn n3u_scan_cancel_after_publish_does_not_overwrite_newer_quarantine() {
+        cancel_after_cache_publication(true);
+    }
+
+    #[test]
+    fn n3u_stale_unquarantine_cannot_erase_another_quarantined_entry() {
+        let (mut app, resume, path) = scanning();
+        let ctrl = app.controller_mut();
+        resume.send(()).unwrap();
+        settle(ctrl);
+        let mut newer = PluginScanCache::load(&path).unwrap();
+        let bad = newer.quarantined_plugins()[0].path.clone();
+        newer.insert(purloom_plugin_host::CacheEntry::Quarantined {
+            path: bad.with_file_name("another.clap"),
+            blake3_hex: "12".repeat(32),
+            size_bytes: 1,
+            mtime_unix_secs: 0,
+            mtime_subsec_nanos: 0,
+            reason: QuarantineReason::NoDescriptorsFound,
+            quarantined_at_unix_s: 2,
+        });
+        newer.save_atomic(&path).unwrap();
+        let mut rt = std::mem::replace(&mut ctrl.settings_runtime, V2SettingsRuntime::in_memory());
+        let result = ctrl.unquarantine_clap_plugin(&mut rt, &bad);
+        assert_eq!(PluginScanCache::load(&path).unwrap(), newer);
+        assert!(result.is_err());
+        assert_eq!(rt.scan_cache.quarantined_plugins()[0].path, bad);
     }
 }

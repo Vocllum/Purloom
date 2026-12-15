@@ -2023,6 +2023,13 @@ impl V2Controller {
         let removed = cache.unquarantine(plugin_path);
         if removed {
             if let Some(cache_path) = runtime.scan_cache_path.as_deref() {
+                let current =
+                    PluginScanCache::load_or_default(cache_path).map_err(|e| e.to_string())?;
+                if current != runtime.scan_cache {
+                    self.invalidate_plugin_scan();
+                    runtime.last_scan_report = None;
+                    return Err("插件列表已变更，请重新扫描后再解除隔离。".into());
+                }
                 cache.save_atomic(cache_path).map_err(|e| e.to_string())?;
             }
             runtime.scan_cache = cache;

@@ -467,7 +467,11 @@ impl Studio {
         if let Some(previous) = self.plugin_records.get(&saved.slot_id) {
             let monitor = &previous.monitor;
             if previous.track_id == track
-                && monitor.status() == PluginStatus::Crashed
+                && matches!(
+                    monitor.status(),
+                    PluginStatus::Crashed | PluginStatus::Bypassed
+                )
+                && monitor.fault_count() > 0
                 && monitor.is_auto_bypassed()
                 && previous.insert.as_ref().is_some_and(|recipe| {
                     matches_saved_insert(saved, saved.slot_id, &previous.descriptor, recipe)
