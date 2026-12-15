@@ -430,6 +430,32 @@ fn reroute_to(session: &mut Session, rate: u32) {
 }
 
 #[test]
+fn external_sample_streams_over_budget_and_stops_without_becoming_an_asset() {
+    let mut session = stream_song("preview-external-stream", &[("song.wav", 1_200)], |_| {});
+    let path = tone(&session.path("external.wav"), 9_600, RATE, 19);
+    let before = session.studio.project().snapshot();
+    session.studio.preview_file(&path);
+    session.until("external sample resolves", |studio| {
+        studio.preview_progress().is_some() || studio.preview_request().is_none()
+    });
+    let state = session
+        .studio
+        .preview_file_path()
+        .map(|(p, s)| (p.to_owned(), s));
+    assert_eq!(
+        state,
+        Some((path, PreviewState::Playing)),
+        "{:?}",
+        notices(&session.events())
+    );
+    assert!(!silent(&session.device().render(4_096)));
+    session.studio.stop_preview();
+    assert!(silent(&session.device().render(2_000)[2 * RAMP..]));
+    assert!(session.studio.preview_request().is_none());
+    assert_eq!(session.studio.project(), &before);
+}
+
+#[test]
 fn a_wav_over_the_budget_matches_the_whole_file_path_at_both_output_rates() {
     let files = [("sample.wav", 9_600)];
     let mut whole = gain_song("preview-whole-reference", &files);
@@ -2257,6 +2283,90 @@ mod browser_preset_audition {
             first == render(&port, rate, 8_192),
             "a cancelled preset displaced the selected sound"
         );
+    }
+
+    #[test]
+    fn external_sample_speaker_reaches_cue_without_import_then_hands_over_to_synth() {
+        use purloom_features::sidebar::ID_ITEM_AUDITION_BASE;
+        use purloom_ui_core::{InputEvent, Modifiers, PointerButton};
+
+        let (mut app, port, temp) = browser(RATE);
+        let path = tone(&temp.join("library/外部采样.wav"), 9_600, RATE, 42);
+        app.studio_mut().refresh_library();
+        let before = app.studio().project().snapshot();
+        app.dispatch_actions(&[V2Action::SetBrowserCategory(BrowserCategory::Samples)]);
+        app.step(960, 600, 1.0, 0.016, &[], 0.01);
+        let target = CatalogEntryId::SampleFile(path.clone());
+        let id = app
+            .vm()
+            .browser_items
+            .iter()
+            .find(|i| app.sync_state().browser_catalog_target(i.id) == Some(&target))
+            .expect("external WAV appears under Samples")
+            .id;
+        let pos = app
+            .workbench()
+            .hit_stack()
+            .get(ID_ITEM_AUDITION_BASE.child(id))
+            .expect("external WAV speaker")
+            .rect
+            .center();
+        let click = [
+            InputEvent::PointerDown {
+                pos,
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+                time: 0.03,
+            },
+            InputEvent::PointerUp {
+                pos,
+                button: PointerButton::Primary,
+                time: 0.05,
+            },
+        ];
+        assert_eq!(
+            app.step(960, 600, 1.0, 0.016, &click, 0.05).frame.actions,
+            [V2Action::StartBrowserAudition(id)]
+        );
+        let request = app
+            .studio()
+            .preview_request()
+            .expect("external sample queued");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            app.poll_and_sync(0.1);
+            assert_eq!(
+                app.studio().preview_request(),
+                Some(request),
+                "{:?}",
+                app.notices()
+            );
+            if app.studio().preview_progress().is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "sample never reached Cue");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            app.studio().preview_file_path(),
+            Some((path.as_path(), PreviewState::Playing))
+        );
+        let out = render(&port, RATE, 4_096);
+        assert!(out.iter().any(|v| v.abs() > 1e-5));
+        let meters = port.out.telemetry();
+        assert_eq!(meters.take_peaks(), [0.0; 2]);
+        assert!(meters.take_cue_peaks().iter().any(|v| *v > 1e-5));
+
+        app.dispatch_actions(&[V2Action::SetBrowserCategory(BrowserCategory::Presets)]);
+        app.poll_and_sync(0.2);
+        let next = start(&mut app, "Pluck Lead");
+        assert_ne!(request, next);
+        ready(&mut app, next);
+        assert!(!silent(&render(&port, RATE, 4_096)[2 * RAMP..]));
+        app.dispatch_actions(&[V2Action::StopBrowserAudition]);
+        assert!(silent(&port.render(2_000)[2 * RAMP..]));
+        assert_eq!(app.studio().project(), &before);
+        assert!(!app.studio().is_dirty());
     }
 
     #[test]

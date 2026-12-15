@@ -829,7 +829,7 @@ impl Studio {
             }
         };
         let content_hash = match hash_regular_file_bounded(path, 4 * 1024 * 1024 * 1024) {
-            Ok((hash, _)) => format!("{hash:016x}"),
+            Ok((_, hash)) => hash,
             Err(error) => {
                 self.warn(format!("Cannot preview \"{file_name}\": {error}"));
                 return Applied::default();
