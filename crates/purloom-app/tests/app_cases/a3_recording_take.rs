@@ -1237,12 +1237,10 @@ mod save_as_media {
         assert_eq!(reopened.project.tracks()[0].devices.len(), 1);
     }
 
-    #[test]
-    fn save_as_includes_an_import_held_until_a_control_drag_ends() {
+    fn with_held_import(tag: &str) -> Rig {
         use purloom_app::legacy_domain::views::{ArrangementAction, ControlPhase};
 
-        let mut rig = Rig::open("save-as-held", 48_000);
-        let new = rig.temp.join("copy");
+        let mut rig = Rig::open(tag, 48_000);
         let input = rig.temp.join("input.wav");
         fs::write(&input, tone(330.0)).unwrap();
         rig.studio.apply(
@@ -1262,6 +1260,50 @@ mod save_as_media {
         assert!(rig.studio.project().assets().is_empty());
         rig.studio.finish_held_control();
         assert!(!rig.studio.editor().busy());
+        rig
+    }
+
+    #[test]
+    fn save_flood_only_emits_its_own_notices_before_polling_a_held_import() {
+        use purloom_app::studio::{StudioEvent, EVENT_LIMIT};
+
+        let mut rig = with_held_import("save-burst-held");
+        let studio = &mut rig.studio;
+        studio.take_events();
+        let dropped = studio.dropped_events();
+        let notices = (0..300)
+            .filter(|_| studio.request(Request::Save).message.is_some())
+            .count();
+        assert_eq!(notices, 299);
+        let events = studio.take_events();
+        assert_eq!(events.len(), EVENT_LIMIT);
+        assert!(events
+            .iter()
+            .all(|e| matches!(e, StudioEvent::Notice { .. })));
+        assert_eq!(
+            studio.dropped_events() - dropped,
+            (notices - EVENT_LIMIT) as u64
+        );
+        assert_eq!(studio.jobs().importing, 1);
+        assert!(studio.project().assets().is_empty());
+
+        rig.until("import published after save burst", |s| {
+            !s.jobs().saving && s.jobs().importing == 0
+        });
+        assert_eq!(rig.studio.project().assets().len(), 1);
+        assert!(rig.studio.is_dirty());
+        assert!(rig.studio.request(Request::Save).message.is_none());
+        rig.until("save the published import", |s| !s.jobs().saving);
+        let reopened = open_project(&project_file(&rig.temp.join("song"))).unwrap();
+        assert_eq!(rig.studio.project(), &reopened.project);
+        assert_eq!(reopened.project.assets().len(), 1);
+        assert!(!rig.studio.is_dirty());
+    }
+
+    #[test]
+    fn save_as_includes_an_import_held_until_a_control_drag_ends() {
+        let mut rig = with_held_import("save-as-held");
+        let new = rig.temp.join("copy");
         rig.studio.save_as(new.clone()).unwrap();
         let reopened = open_project(&project_file(&new)).unwrap();
         assert_eq!(reopened.project.assets().len(), 1);

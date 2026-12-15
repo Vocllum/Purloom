@@ -1118,15 +1118,19 @@ pub(crate) fn resolve_context_hint(
                     .modifiers("Click Toggle"),
             );
         }
-        if id == arranger::ID_AUTO_BASE.child(tr.id) {
+        if id == arranger::ID_AUTO_BASE.child(tr.id)
+            || id == arranger::ID_AUTO_CLOSE_BASE.child(tr.id)
+        {
             return Some(
-                ContextHint::new(tr.name.clone(), "展开自动化泳道")
-                    .value(if tr.auto_open {
-                        "已展开"
+                ContextHint::new(
+                    tr.name.clone(),
+                    if tr.auto_open {
+                        "收起自动化"
                     } else {
-                        "已收起"
-                    })
-                    .modifiers("Click Toggle"),
+                        "展开自动化"
+                    },
+                )
+                .modifiers("单击切换"),
             );
         }
         if id == arranger::ID_AUTO_LANE_BASE.child(tr.id) {
@@ -1141,7 +1145,7 @@ pub(crate) fn resolve_context_hint(
                     crate::snapshot::automation_label(target),
                 )
                 .value(format!("{} 点", tr.auto_points.len()))
-                .modifiers("单击或拖动编辑节点 · Esc 取消"),
+                .modifiers("拖动节点移动 · Shift 精调 · 空白处绘制 · Esc 取消"),
             );
         }
         if id == arranger::ID_TRACK_BASE.child(tr.id) || id == mixer::ID_MIX_STRIP_BASE.child(tr.id)
@@ -1316,33 +1320,48 @@ pub(crate) fn resolve_context_hint(
     }
 
     // --- Inspector & Multi-Selection Histograms ---
+    if vm.view_mode == crate::snapshot::ViewMode::Edit {
+        if let Some(pitch) = inspector::inspector_pitch(id) {
+            let count = vm.midi_notes.iter().filter(|n| n.pitch == pitch).count();
+            return Some(
+                ContextHint::new(
+                    "音高分布",
+                    piano_roll::pitch_label(pitch).unwrap_or_default(),
+                )
+                .value(format!("{count} 个音符"))
+                .modifiers("单击选中同音高音符"),
+            );
+        }
+        if let Some(lane) = inspector::inspector_expression(id) {
+            return Some(
+                ContextHint::new("音符", piano_roll::lane_label(lane))
+                    .modifiers("单击打开下方表情编辑器"),
+            );
+        }
+    }
     if let Some(label) = inspector::panel_hint(id) {
         return Some(ContextHint::new("检查器", label));
     }
     if id == inspector::ID_TAB_INSPECTOR {
-        return Some(ContextHint::new("Inspector", "检查器标签页").modifiers("Click Switch"));
+        return Some(ContextHint::new("检查器", "选区").modifiers("单击切换"));
     }
     if id == inspector::ID_TAB_TRACK {
-        return Some(ContextHint::new("Inspector", "轨道概览标签页").modifiers("Click Switch"));
+        return Some(ContextHint::new("检查器", "轨道概览").modifiers("单击切换"));
     }
     if id == inspector::ID_CLIP_SWATCH {
-        return Some(
-            ContextHint::new("Inspector", "轨道 / 片段颜色").modifiers("Click Color Picker"),
-        );
+        return Some(ContextHint::new("检查器", "轨道 / 片段颜色").modifiers("单击选色"));
     }
     if id == inspector::ID_ADD_DEVICE {
-        return Some(
-            ContextHint::new("Inspector", "向轨道添加设备").modifiers("Click Device Menu"),
-        );
+        return Some(ContextHint::new("检查器", "向轨道添加设备").modifiers("单击打开设备菜单"));
     }
     if id == inspector::ID_ADD_SEND {
-        return Some(ContextHint::new("Inspector", "新建发送总线").modifiers("Click Add Send"));
+        return Some(ContextHint::new("检查器", "新建发送总线").modifiers("单击添加发送"));
     }
     if id == inspector::ID_INSP_QUANTIZE {
         return Some(
-            ContextHint::new("Inspector", "量化步进")
+            ContextHint::new("检查器", "量化步进")
                 .value(vm.snap_label.clone())
-                .modifiers("Click Open Menu"),
+                .modifiers("单击打开菜单"),
         );
     }
     if id == inspector::ID_INSP_IO_IN
@@ -1351,9 +1370,9 @@ pub(crate) fn resolve_context_hint(
     {
         let in_lbl = vm.selected_track().map_or("—", |t| t.input_label.as_str());
         return Some(
-            ContextHint::new("Inspector / I/O", "轨道输入")
+            ContextHint::new("检查器 / 路由", "轨道输入")
                 .value(in_lbl)
-                .modifiers("Click Open Menu"),
+                .modifiers("单击打开菜单"),
         );
     }
     if id == inspector::ID_INSP_IO_OUT {
@@ -1361,9 +1380,9 @@ pub(crate) fn resolve_context_hint(
             .selected_track()
             .map_or("—", |t| t.routing_label.as_str());
         return Some(
-            ContextHint::new("Inspector / I/O", "轨道输出 / PDC")
+            ContextHint::new("检查器 / 路由", "轨道输出 / PDC")
                 .value(out_lbl)
-                .modifiers("Click Open Menu"),
+                .modifiers("单击打开菜单"),
         );
     }
     if id == inspector::ID_INSP_AUTO_TARGET {

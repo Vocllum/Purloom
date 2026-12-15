@@ -1149,6 +1149,7 @@ impl V2Controller {
             | V2Action::SetNoteVelocity { .. }
             | V2Action::SetNoteExpression { .. }
             | V2Action::MovePianoRollAutoPoint { .. }
+            | V2Action::MoveTrackAutoPoint { .. }
             | V2Action::SetPianoRollAutoPoint { .. }
             | V2Action::QuantizeNotes { .. }
             | V2Action::ToggleScaleLock(_)

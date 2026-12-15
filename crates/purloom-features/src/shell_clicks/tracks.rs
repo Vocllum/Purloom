@@ -4,6 +4,7 @@ use purloom_gfx::Rect;
 use purloom_ui_core::{BottomTab, PeekTarget, PointerButton, WidgetId};
 
 use crate::arranger::{self, ArrangerLayout};
+use crate::automation_curve::AutomationPlot;
 use crate::inspector;
 use crate::mixer;
 use crate::piano_roll;
@@ -282,7 +283,9 @@ impl V2Workbench {
                 actions.push(V2Action::ToggleGroupFold(tid));
                 return true;
             }
-            if id == arranger::ID_AUTO_BASE.child(tid) {
+            if id == arranger::ID_AUTO_BASE.child(tid)
+                || (tr.auto_open && id == arranger::ID_AUTO_CLOSE_BASE.child(tid))
+            {
                 tr.auto_open = !tr.auto_open;
                 actions.push(V2Action::ToggleTrackAutomation(tid));
                 return true;
@@ -325,11 +328,12 @@ impl V2Workbench {
                 if let (Some(al), Some(pos)) = (arr_l, self.last_press_pos) {
                     if let Some(row) = al.rows.iter().find(|r| r.is_auto_lane && r.track_id == tid)
                     {
-                        let tick = al.viewport.x_to_tick(pos.x).max(0.0);
-                        let pad = 8.0;
-                        let usable = (row.lane.height - pad * 2.0).max(4.0);
-                        let val = ((row.lane.bottom() - pad - pos.y) / usable).clamp(0.0, 1.0);
-                        let val = tr.auto_scale().value(val);
+                        let plot = AutomationPlot::track(row.lane, &al.viewport, tr);
+                        if plot.nearest(&tr.auto_points, pos).is_some() {
+                            return true;
+                        }
+                        let (tick, val) = plot.read(pos);
+                        let tick = tick.max(0.);
                         upsert_auto_point(&mut tr.auto_points, tick, val);
                         actions.push(V2Action::SetTrackAutoPoint {
                             track_id: tid,

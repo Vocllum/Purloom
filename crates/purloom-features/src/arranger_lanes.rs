@@ -5,7 +5,7 @@ use std::sync::Arc;
 use purloom_gfx::{
     Color, Command, LineCapStyle, LineJoinStyle, PathData, Point, Rect, StrokeStyle,
 };
-use purloom_ui_core::{radius, type_scale, CanvasViewport, Elevation, InputState, TextAlign, PPQ};
+use purloom_ui_core::{radius, type_scale, Elevation, InputState, TextAlign, PPQ};
 use purloom_widgets::{
     clip_header_height, db_to_fader_norm, draw_clip_in_view, draw_icon, draw_well_crafted,
     ClipContent, ClipSpec, Icon, PaintCtx, WidgetState,
@@ -167,19 +167,11 @@ pub(super) fn paint_rows_and_clips(
             continue;
         };
         let tr = identity.track;
-        let tcol = tr.custom_color.unwrap_or_else(|| tr.hue.color(ctx.theme));
         if row.is_auto_lane {
-            paint_auto_lane(
-                ctx,
-                row,
-                tr,
-                tcol,
-                &layout.viewport,
-                body_vp,
-                dark_scenic_timeline,
-            );
+            paint_auto_lane(ctx, row, tr, layout, vm, input, dark_scenic_timeline);
             continue;
         }
+        let tcol = tr.custom_color.unwrap_or_else(|| tr.hue.color(ctx.theme));
         let selected = track_selection.contains(&tr.id);
         let wid = crate::arranger::ID_TRACK_BASE.child(tr.id);
         let surface = if tr.kind == TrackKindVm::Group {
@@ -785,12 +777,54 @@ fn paint_auto_lane(
     ctx: &mut PaintCtx<'_>,
     row: &ArrangerRowLayout,
     tr: &TrackVm,
-    tcol: Color,
-    vp: &CanvasViewport,
-    body_vp: Rect,
+    layout: &ArrangerLayout,
+    vm: &StudioViewModel,
+    input: &InputState,
     dark_scenic_timeline: bool,
 ) {
     let pal = ctx.palette;
+    let body_vp = layout.body_rect;
+    let tcol = tr.custom_color.unwrap_or_else(|| tr.hue.color(ctx.theme));
+    let plot = AutomationPlot::track(row.lane, &layout.viewport, tr);
+    let preview = vm
+        .arranger_auto_preview
+        .filter(|(id, _, _)| *id == tr.id)
+        .map(|(_, i, p)| (i, p));
+    let hovered = input.pointer.filter(|pos| {
+        row.lane.contains(*pos) && input.hovered() == Some(super::ID_AUTO_LANE_BASE.child(tr.id))
+    });
+    let focus = preview.or_else(|| {
+        let i = plot.nearest(&tr.auto_points, hovered?)?;
+        Some((i, tr.auto_points[i]))
+    });
+    let scale = tr.auto_scale();
+    let readout = if let Some((_, p)) = focus {
+        scale.reading(p.value)
+    } else if let Some(pos) = hovered {
+        scale.reading(plot.read(pos).1)
+    } else if let Some(v) = plot.value_at(&tr.auto_points, vm.playhead_tick) {
+        scale.reading(v)
+    } else {
+        tr.auto_readout.clone()
+    };
+    let meta = if let Some((index, p)) = focus {
+        format!(
+            "控制点 {}/{} · {}",
+            index + 1,
+            tr.auto_points.len(),
+            if p.hold { "保持" } else { "线性" }
+        )
+    } else if hovered.is_some() {
+        "单击添加 · 拖动绘制".to_owned()
+    } else if tr.auto_source.is_empty() || tr.auto_source == "Automation" {
+        if tr.auto_points.is_empty() {
+            "尚未写入".to_owned()
+        } else {
+            format!("{} 个控制点", tr.auto_points.len())
+        }
+    } else {
+        tr.auto_source.clone()
+    };
     let auto_col = if dark_scenic_timeline {
         tcol.mix(Color::rgb(0xEC, 0xFC, 0xFE), 0.38)
     } else {
@@ -806,16 +840,34 @@ fn paint_auto_lane(
         radius: 0.0,
         color: tcol.with_alpha(0.6),
     });
+    let close = super::ID_AUTO_CLOSE_BASE.child(tr.id);
+    let near_close = input.hovered() == Some(close) || input.is_pressed(close);
+    if near_close {
+        ctx.cmds.push(Command::Rect {
+            rect: Rect::new(row.header.x + 7., row.header.y + 6., 20., 20.),
+            color: pal.select.with_alpha(0.14),
+            radius: 4.,
+        });
+    }
     draw_icon(
         Icon::ChevronUp,
         Rect::new(row.header.x + 12.0, row.header.y + 11.0, 10.0, 10.0),
-        pal.muted,
+        if near_close { pal.ink } else { pal.muted },
         ctx.cmds,
     );
-    let label_rect = Rect::new(row.header.x + 26.0, row.header.y + 8.0, 96.0, 16.0);
+    let label_rect = Rect::new(
+        row.header.x + 31.,
+        row.header.y + 8.,
+        row.header.width - 116.,
+        16.,
+    );
     if label_rect.y >= body_vp.y && label_rect.bottom() <= body_vp.bottom() {
         ctx.text.draw_label(
-            crate::snapshot::automation_label(&tr.auto_label),
+            if tr.auto_label.is_empty() {
+                "音量"
+            } else {
+                crate::snapshot::automation_label(&tr.auto_label)
+            },
             &type_scale::LABEL_12,
             label_rect,
             TextAlign::Start,
@@ -823,21 +875,30 @@ fn paint_auto_lane(
             ctx.cmds,
         );
     }
-    let readout_rect = Rect::new(row.header.right() - 62.0, row.header.y + 8.0, 54.0, 16.0);
+    let readout_rect = Rect::new(row.header.right() - 80., row.header.y + 8., 70., 16.);
     if readout_rect.y >= body_vp.y && readout_rect.bottom() <= body_vp.bottom() {
         ctx.text.draw_label(
-            &tr.auto_readout,
-            &type_scale::MONO_10_5,
+            &readout,
+            &type_scale::READOUT_11,
             readout_rect,
             TextAlign::End,
-            tcol,
+            if focus.is_some() || hovered.is_some() {
+                pal.ink
+            } else {
+                pal.sub
+            },
             ctx.cmds,
         );
     }
-    let source_rect = Rect::new(row.header.x + 26.0, row.header.y + 28.0, 140.0, 14.0);
+    let source_rect = Rect::new(
+        label_rect.x,
+        row.header.y + 28.,
+        row.header.width - 41.,
+        14.,
+    );
     if source_rect.y >= body_vp.y && source_rect.bottom() <= body_vp.bottom() {
         ctx.text.draw_label(
-            &tr.auto_source,
+            &meta,
             &type_scale::CAPTION_10,
             source_rect,
             TextAlign::Start,
@@ -852,13 +913,7 @@ fn paint_auto_lane(
         color: auto_col.with_alpha(if dark_scenic_timeline { 0.08 } else { 0.05 }),
     });
     if !tr.auto_points.is_empty() {
-        let plot = AutomationPlot::arranger(
-            row.lane,
-            vp.x_to_tick(row.lane.x),
-            vp.x_to_tick(row.lane.right()),
-            tr.auto_scale(),
-        );
-        let samples = plot.samples(&tr.auto_points);
+        let samples = plot.preview_samples(&tr.auto_points, preview);
         let mut stroke_p = PathData::new();
         let mut fill_p = PathData::new();
         for (i, sample) in samples.iter().enumerate() {
@@ -891,14 +946,23 @@ fn paint_auto_lane(
         });
         for sample in samples.into_iter().filter(|s| s.index.is_some()) {
             let pt = plot.ring(sample);
+            let hot = focus.is_some_and(|(index, _)| sample.index == Some(index));
+            let radius = if hot { 4.5 } else { 3. };
+            if hot {
+                ctx.cmds.push(Command::Circle {
+                    center: pt,
+                    radius: 7.,
+                    color: auto_col.with_alpha(0.22),
+                });
+            }
             ctx.cmds.push(Command::Circle {
                 center: pt,
-                radius: 3.0,
-                color: pal.raised,
+                radius,
+                color: if hot { auto_col } else { pal.raised },
             });
             ctx.cmds.push(Command::Arc {
                 center: pt,
-                radius: 3.0,
+                radius,
                 start: 0.0,
                 sweep: std::f32::consts::TAU,
                 width: 1.5,

@@ -283,7 +283,6 @@ impl Exec {
 
 impl Studio {
     pub fn request(&mut self, request: Request) -> Applied {
-        self.release_held();
         match request {
             Request::Save if self.insert_job_pending() => Applied {
                 message: Some(super::saved_insert::SAVE_BUSY.into()),

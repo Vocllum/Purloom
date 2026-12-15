@@ -599,7 +599,7 @@ impl V2Workbench {
                 }
                 let plot = AutomationPlot::piano(pl, &self.vm);
                 if let Some(handle) = AutomationHandle::begin(plot, &self.vm, pos) {
-                    self.drag = Some(ActiveDrag::PrAutoHandle(handle));
+                    self.drag = Some(ActiveDrag::AutoHandle(handle));
                     return;
                 }
                 let (tick, val) = plot.read(pos);
@@ -619,15 +619,17 @@ impl V2Workbench {
                     let Some(track) = self.vm.tracks.iter().find(|t| t.id == row.track_id) else {
                         return;
                     };
+                    let plot = AutomationPlot::track(row.lane, &al.viewport, track);
+                    if let Some(handle) = AutomationHandle::arranger(plot, track, pos) {
+                        self.drag = Some(ActiveDrag::AutoHandle(handle));
+                        return;
+                    }
                     let start_points = track.auto_points.clone();
-                    let tick = al.viewport.x_to_tick(pos.x).max(0.0);
-                    let pad = 8.0;
-                    let usable = (row.lane.height - pad * 2.0).max(4.0);
-                    let val = ((row.lane.bottom() - pad - pos.y) / usable).clamp(0.0, 1.0);
-                    let val = track.auto_scale().value(val);
+                    let (tick, val) = plot.read(pos);
+                    let tick = tick.max(0.);
                     self.drag = Some(ActiveDrag::AutoPoint {
                         track_id: row.track_id,
-                        lane: row.lane,
+                        plot,
                         start_points,
                         cur_tick: tick,
                         cur_val: val,

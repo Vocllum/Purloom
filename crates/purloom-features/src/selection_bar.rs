@@ -231,7 +231,7 @@ pub fn layout_selection_bar_measured(
         specs.push((ID_SELBAR_OCTAVE_UP, "+12", Icon::ChevronUp));
     }
     specs.push((ID_BOUNCE, "并轨", Icon::Bounce));
-    specs.push((ID_DEL_CLIP, "删除", Icon::Close));
+    specs.push((ID_DEL_CLIP, "删除", Icon::Trash));
 
     if let Some(pins) = pinned_actions {
         specs.retain(|&(id, _, _)| {
@@ -268,12 +268,11 @@ pub fn layout_selection_bar_measured(
         return None;
     }
     let all_icons = PAD_X * 2.0 + CUSTOMIZE_W + specs.len() as f32 * (icon_width + gap);
-    let badge_budget = if dense { all_icons } else { min_no_badge };
-    let show_badge = budget >= badge_budget + BADGE_W + BADGE_GAP;
-    let budget = if dense || show_badge {
+    let show_badge = budget >= all_icons + BADGE_W + BADGE_GAP;
+    let budget = if show_badge {
         budget
     } else {
-        min_no_badge
+        budget.min(all_icons)
     };
     let chrome_base =
         PAD_X * 2.0 + if show_badge { BADGE_W + BADGE_GAP } else { 0.0 } + CUSTOMIZE_W;

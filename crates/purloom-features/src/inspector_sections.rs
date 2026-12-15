@@ -172,13 +172,7 @@ pub(crate) fn format_hist_value(v: f32, target: HistogramTargetKind) -> String {
     match target {
         HistogramTargetKind::NoteVelocity => format!("{:.0}", v.round()),
         HistogramTargetKind::NotePitch => {
-            let midi = (v.round() as i32).clamp(0, 127);
-            const NAMES: [&str; 12] = [
-                "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-            ];
-            let note = NAMES[(midi % 12) as usize];
-            let oct = (midi / 12) - 1;
-            format!("{note}{oct}")
+            crate::piano_roll::pitch_label((v.round() as i32).clamp(0, 127)).unwrap_or_default()
         }
         HistogramTargetKind::NoteTimingOffset => format!("{:+.2}", v),
         HistogramTargetKind::NoteDuration | HistogramTargetKind::ClipFades => format!("{:.2}", v),
@@ -234,7 +228,7 @@ pub(crate) fn paint_histogram_section(
         "—".to_owned()
     } else if hist.is_mixed {
         format!(
-            "{}..{} {}",
+            "{} – {} {}",
             format_hist_value(hist.min, active_target),
             format_hist_value(hist.max, active_target),
             active_target.unit()
@@ -325,9 +319,8 @@ pub(crate) fn paint_histogram_section(
     let bin_gap = 2.0;
     let bin_w =
         ((plot_r.width - bin_gap * (HISTOGRAM_BINS as f32 - 1.0)) / HISTOGRAM_BINS as f32).max(2.0);
-    let bar_alpha = if ctx.is_dark() { 0.78 } else { 0.68 };
-    let bar_col = track_color.with_alpha(bar_alpha);
-    let cap_col = track_color.with_alpha(0.96);
+    let bar_col = super::chart_ink(pal.well, track_color, pal.ink);
+    let cap_col = bar_col.mix(pal.ink, 0.2);
     let floor_col = pal.line_strong.with_alpha(0.45);
     for (i, &frac) in hist.buckets.iter().enumerate() {
         let bx = plot_r.x + i as f32 * (bin_w + bin_gap);

@@ -55,8 +55,26 @@ impl V2Workbench {
             self.vm.pr_follow = self.vm.follow_playhead;
             return true;
         }
+        if self.vm.view_mode == ViewMode::Edit {
+            if let Some(pitch) = inspector::inspector_pitch(id) {
+                if self.vm.midi_notes.iter().any(|n| n.pitch == pitch) {
+                    self.vm.selected_note_ids.clear();
+                    for note in &mut self.vm.midi_notes {
+                        note.selected = note.pitch == pitch;
+                    }
+                    self.vm.refresh_multi_select_summary();
+                    self.input
+                        .set_focus(Some(piano_roll::ID_PR_GRID), &mut Vec::new());
+                }
+                return true;
+            }
+        }
+        let readout = inspector::inspector_expression(id);
         for (idx, kind) in piano_roll::EXPR_LANES.iter().copied().enumerate() {
-            if id == piano_roll::ID_PR_EXPR_BASE.child(idx as u64) {
+            if id == piano_roll::ID_PR_EXPR_BASE.child(idx as u64) || readout == Some(kind) {
+                if readout.is_some() {
+                    self.vm.pr_expr_visible = true;
+                }
                 if self.vm.expr_lane != kind {
                     self.vm.expr_lane = kind;
                     for note in &mut self.vm.midi_notes {

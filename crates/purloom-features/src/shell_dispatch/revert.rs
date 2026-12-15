@@ -82,7 +82,7 @@ impl V2Workbench {
                     phase: ControlPhase::Cancel,
                 });
             }
-            ActiveDrag::PrAutoHandle(handle) => {
+            ActiveDrag::AutoHandle(handle) => {
                 handle.finish(&mut self.vm, false);
             }
             ActiveDrag::PrAutoPoint {

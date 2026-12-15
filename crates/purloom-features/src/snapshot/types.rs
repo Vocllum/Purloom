@@ -1148,6 +1148,7 @@ pub struct StudioViewModel {
     pub pr_audition: bool,
     pub piano_roll_auto: Vec<AutoPointVm>,
     pub pr_auto_drag_index: Option<usize>,
+    pub arranger_auto_preview: Option<(u64, usize, AutoPointVm)>,
     pub color_picker_open: bool,
     pub color_apply_to_track: bool,
     pub settings: crate::dialogs_settings::SettingsDialogVm,
@@ -1289,6 +1290,12 @@ pub enum V2Action {
     SelectTrackAutomationTarget {
         track_id: u64,
         param: String,
+    },
+    MoveTrackAutoPoint {
+        track_id: u64,
+        target: purloom_core::Target,
+        from: AutoPointVm,
+        to: AutoPointVm,
     },
     SetTrackAutoPoint {
         track_id: u64,

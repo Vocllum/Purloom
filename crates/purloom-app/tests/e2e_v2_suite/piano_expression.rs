@@ -681,3 +681,100 @@ fn a_move_cannot_overwrite_a_changed_breakpoint_or_an_existing_neighbor() {
     assert_eq!(lane_points(&app, Target::Pan(tid))[1], changed);
     assert_eq!(app.studio().history().undo_len(), history);
 }
+
+fn clear_note_selection(app: &mut SilentE2eApp) {
+    if app.vm().effective_selected_note_ids().is_empty() {
+        return;
+    }
+    let grid = app.require_hit(piano_roll::ID_PR_GRID);
+    app.click_point(Point::new(grid.right() - 5., grid.y + 4.));
+    app.tick();
+    assert!(app.vm().effective_selected_note_ids().is_empty());
+}
+
+#[test]
+fn inspector_profile_selects_only_matching_notes_without_writing_the_project() {
+    let (mut app, id) = editor();
+    let cid = app.vm().selected_clip_id;
+    app.dispatch(&[V2Action::AddNote {
+        clip_id: cid,
+        start_tick: 200,
+        length_ticks: 180,
+        key: 96,
+        velocity: 37,
+    }]);
+    clear_note_selection(&mut app);
+    let expected: Vec<_> = app
+        .vm()
+        .midi_notes
+        .iter()
+        .filter(|n| n.pitch == 96)
+        .map(|n| n.id)
+        .collect();
+    assert!(expected.len() >= 2 && expected.contains(&id.0));
+    let undo = app.studio().history().undo_len();
+    let bar = purloom_ui_core::WidgetId::named("inspector.pitch.bin").child(96);
+    app.click_widget(bar);
+    app.tick();
+    assert_eq!(app.vm().effective_selected_note_ids(), expected);
+    assert!(app.hit_rect(bar).is_none());
+    assert_eq!(app.studio().history().undo_len(), undo);
+    assert_eq!(app.vm().selected_clip_id, cid);
+    clear_note_selection(&mut app);
+    assert!(app.hit_rect(bar).is_some());
+}
+
+#[test]
+fn inspector_expression_readouts_open_the_corresponding_lane_even_if_folded() {
+    let (mut app, id) = editor();
+    app.click_widget(piano_roll::ID_PR_NOTE_BASE.child(id.0));
+    app.tick();
+    if app.vm().pr_expr_visible {
+        app.click_widget(piano_roll::ID_PR_EXPR_TOGGLE);
+    }
+    assert!(!app.vm().pr_expr_visible);
+    let undo = app.studio().history().undo_len();
+    let field = purloom_ui_core::WidgetId::named("inspector.note.readout");
+    assert!(app.hit_rect(field.child(1)).is_none());
+    for (index, lane) in [
+        (4, ExprLaneKind::Pressure),
+        (5, ExprLaneKind::Timbre),
+        (2, ExprLaneKind::Chance),
+        (3, ExprLaneKind::Pitch),
+        (0, ExprLaneKind::Velocity),
+    ] {
+        app.click_widget(field.child(index));
+        app.tick();
+        assert!(app.vm().pr_expr_visible);
+        assert_eq!(app.vm().expr_lane, lane);
+        assert_eq!(app.vm().effective_selected_note_ids(), vec![id.0]);
+    }
+    assert_eq!(app.studio().history().undo_len(), undo);
+}
+
+#[test]
+fn midi_inspector_uses_one_clip_row_with_transpose_not_disabled_audio_properties() {
+    use purloom_features::inspector;
+    let (mut app, _) = editor();
+    clear_note_selection(&mut app);
+    let transpose = app.require_hit(inspector::ID_INSP_CLIP_TRANSPOSE);
+    let quantize = app.require_hit(inspector::ID_INSP_QUANTIZE);
+    let swatch = app.require_hit(inspector::ID_CLIP_SWATCH);
+    assert!(app.hit_rect(inspector::ID_INSP_CLIP_GAIN).is_none());
+    assert!(app.hit_rect(inspector::ID_INSP_CLIP_LOOP).is_none());
+    assert!(transpose.y - swatch.y < 183., "{transpose:?} {swatch:?}");
+    assert!((quantize.y - transpose.y - 36.).abs() < 0.1);
+    let mut vm = app.vm().clone();
+    let track = vm.selected_track().unwrap().name.clone();
+    vm.clips
+        .iter_mut()
+        .find(|c| c.id == vm.selected_clip_id)
+        .unwrap()
+        .title = track.clone();
+    let (title, sub) = inspector::inspector_header_texts(&vm);
+    assert_eq!(title, track);
+    assert_eq!(sub, format!("MIDI · {} 个音符", vm.midi_notes.len()));
+}
+
+#[path = "automation_arranger.rs"]
+mod automation_arranger;
