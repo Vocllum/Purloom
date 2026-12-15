@@ -493,7 +493,7 @@ impl<R: Read, C: Fn() -> bool> Read for Cancellable<R, C> {
 }
 
 pub struct VerifiedWav<C> {
-    reader: WavReader<Cancellable<BufReader<File>, C>>,
+    reader: WavReader<Cancellable<BufReader<io::Take<File>>, C>>,
     rate: u32,
 }
 
@@ -539,12 +539,55 @@ impl<C: Fn() -> bool> VerifiedWav<C> {
             .map_err(|error| io_failure(&error))?;
         let reader = checked_header(
             Cancellable {
-                inner: BufReader::new(file.inner),
+                inner: BufReader::new(file.inner.take(u64::MAX)),
                 cancelled: file.cancelled,
             },
             asset,
         )?;
         Ok(Self { reader, rate })
+    }
+
+    /// Opens one bounded library sample for audition; project assets must use `open` with their saved digest.
+    pub fn open_library_sample(
+        path: &Path,
+        rate: u32,
+        cancelled: C,
+    ) -> Result<(Self, crate::WavSpec), AssetFailure> {
+        if rate == 0 {
+            return Err(AssetFailure::Unreadable(
+                "the engine sample rate must be positive".to_owned(),
+            ));
+        }
+        if cancelled() {
+            return Err(io_failure(&ErrorKind::ConnectionAborted.into()));
+        }
+        let inspect = |meta: std::fs::Metadata| {
+            if !meta.is_file() {
+                return Err(AssetFailure::Unreadable("not a regular file".to_owned()));
+            }
+            if meta.len() > MAX_PROBE_ASSET_BYTES {
+                return Err(AssetFailure::TooLarge {
+                    needed: meta.len(),
+                    budget: MAX_PROBE_ASSET_BYTES,
+                });
+            }
+            Ok(meta.len())
+        };
+        let length = inspect(path.symlink_metadata().map_err(|e| io_failure(&e))?)?;
+        let file = File::open(path).map_err(|e| io_failure(&e))?;
+        if inspect(file.metadata().map_err(|e| io_failure(&e))?)? != length {
+            return Err(AssetFailure::Changed);
+        }
+        let reader = WavReader::new(Cancellable {
+            inner: BufReader::new(file.take(length)),
+            cancelled,
+        })
+        .map_err(unreadable)?;
+        let spec = reader.spec();
+        if spec.frames == 0 {
+            return Err(AssetFailure::Unreadable("empty sample".to_owned()));
+        }
+        Ok((Self { reader, rate }, spec))
     }
 
     pub fn channels(&self) -> u16 {

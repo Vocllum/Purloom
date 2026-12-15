@@ -455,6 +455,177 @@ fn external_sample_streams_over_budget_and_stops_without_becoming_an_asset() {
     assert_eq!(session.studio.project(), &before);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn external_sample_reads_no_wav_data_on_dispatch_and_streams_before_a_full_scan() {
+    fn read_count() -> Option<u64> {
+        fs::read_to_string("/proc/thread-self/io")
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: ")?.parse().ok())
+    }
+    let first_wake = Arc::new(AtomicU64::new(u64::MAX));
+    let reads = Arc::clone(&first_wake);
+    let mut session = stream_song(
+        "external-wav-read-ahead",
+        &[("song.wav", 1_200)],
+        |services| {
+            let wake = Arc::clone(&services.wake);
+            services.wake = Arc::new(move || {
+                if thread::current().name() == Some("purloom-preview") {
+                    reads.fetch_min(read_count().unwrap_or(u64::MAX), Ordering::SeqCst);
+                }
+                wake();
+            });
+        },
+    );
+    let path = tone(&session.path("large.wav"), 144_000, RATE, 3);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(8 << 20)
+        .unwrap();
+    let Some(before) = read_count() else {
+        return;
+    };
+    session.studio.preview_file(&path);
+    let ui_read = read_count().unwrap().saturating_sub(before);
+    session.until("large sample becomes audible", |s| {
+        s.preview_progress().is_some() || s.preview_request().is_none()
+    });
+    assert!(
+        session.studio.preview_progress().is_some(),
+        "{:?}",
+        session.events()
+    );
+    wait_for("sample reader never reported its first block", || {
+        first_wake.load(Ordering::SeqCst) != u64::MAX
+    });
+    let worker_read = first_wake.load(Ordering::SeqCst);
+    assert!(!silent(&session.device().render(2_048)));
+    session.studio.stop_preview();
+    assert!(
+        ui_read < 4096 && worker_read < 1 << 20,
+        "dispatch read {ui_read} bytes, reader consumed {worker_read} before its first block"
+    );
+}
+
+#[test]
+fn external_sample_replacement_does_not_wait_for_a_held_header_or_replay_its_failure() {
+    let (frozen, configure) = freezing(1, 1);
+    let mut session = stream_song("external-wav-header", &[("song.wav", 1_200)], configure);
+    let corrupt = session.path("bad-header.wav");
+    fs::write(&corrupt, b"not a WAV").unwrap();
+    let next = tone(&session.path("next.wav"), 2_400, RATE, 28);
+    session.studio.preview_file(&corrupt);
+    assert_eq!(
+        session.studio.preview_file_path(),
+        Some((corrupt.as_path(), PreviewState::Loading))
+    );
+    session.until("external reader paused before opening", |_| {
+        frozen.polls() == 1
+    });
+    session.studio.preview_file(&next);
+    session.until("next file plays before the old header returns", |s| {
+        s.preview_progress().is_some() || s.preview_request().is_none()
+    });
+    assert_eq!(
+        session.studio.preview_file_path(),
+        Some((next.as_path(), PreviewState::Playing))
+    );
+    assert!(!silent(&session.device().render(1_000)));
+    frozen.release();
+    for _ in 0..10 {
+        session.poll();
+    }
+    assert_eq!(
+        session.studio.preview_file_path(),
+        Some((next.as_path(), PreviewState::Playing))
+    );
+    assert!(quiet_about_previews(&session.events()));
+}
+
+#[test]
+fn external_sample_held_across_project_reopen_never_reaches_either_output() {
+    let (frozen, configure) = freezing(1, 1);
+    let mut session = stream_song("external-wav-reopen", &[("song.wav", 1_200)], configure);
+    let path = tone(&session.path("waiting.wav"), 9_600, RATE, 72);
+    let other = session.path("other");
+    create_project(&other).unwrap();
+    let old = session.device();
+    let generation = session.studio.generation();
+    session.studio.preview_file(&path);
+    session.until("external reader held", |_| frozen.polls() == 1);
+    session.studio.request(Request::Open { folder: other });
+    if session.studio.question().is_some() {
+        session.studio.answer(Choice::Discard);
+    }
+    session.until("another project opens", |s| s.generation() != generation);
+    assert!(session.studio.preview_request().is_none());
+    frozen.release();
+    session.until("old reader went idle", |_| frozen.handed_back() == 1);
+    session.settle();
+    assert!(session.studio.preview_file_path().is_none());
+    assert!(silent(&old.render(2_000)));
+    assert!(silent(&session.device().render(2_000)));
+    assert!(quiet_about_previews(&session.events()));
+}
+
+#[cfg(unix)]
+#[test]
+fn external_sample_rejects_symlinks_and_files_over_the_bound_without_starting_cue() {
+    let mut session = stream_song("external-wav-refuse", &[("song.wav", 1_200)], |_| {});
+    let path = tone(&session.path("sample.wav"), 9_600, RATE, 13);
+    let link = session.path("link.wav");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    for file in [&link, &path] {
+        if file == &path {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_len((4_u64 << 30) + 1)
+                .unwrap();
+        }
+        session.studio.preview_file(file);
+        session.until("untrusted or oversized sample answered", |s| {
+            s.preview_progress().is_some() || s.preview_request().is_none()
+        });
+        assert!(session.studio.preview_request().is_none());
+        assert!(silent(&session.device().render(2_000)));
+        assert!(!notices(&session.events()).is_empty());
+    }
+}
+
+#[test]
+fn external_sample_vanishing_after_ready_reports_once_without_sounding() {
+    let (hold, configure) = holding();
+    let mut session = stream_song("external-wav-delivery", &[("song.wav", 1_200)], configure);
+    let path = tone(&session.path("gone.wav"), 2_400, RATE, 10);
+    hold.arm();
+    session.studio.preview_file(&path);
+    wait_for("reader queued audio before delivery", || {
+        !hold.armed.load(Ordering::Acquire)
+    });
+    fs::remove_file(&path).unwrap();
+    hold.release();
+    session.until("ready sample delivery rejected", |s| {
+        s.preview_request().is_none() || s.preview_progress().is_some()
+    });
+    assert!(session.studio.preview_request().is_none());
+    assert!(silent(&session.device().render(2_000)));
+    let events = session.events();
+    assert_eq!(
+        notices(&events)
+            .iter()
+            .filter(|text| text.contains("gone.wav"))
+            .count(),
+        1,
+        "{events:?}"
+    );
+}
+
 #[test]
 fn a_wav_over_the_budget_matches_the_whole_file_path_at_both_output_rates() {
     let files = [("sample.wav", 9_600)];
@@ -2367,6 +2538,108 @@ mod browser_preset_audition {
         assert!(silent(&port.render(2_000)[2 * RAMP..]));
         assert_eq!(app.studio().project(), &before);
         assert!(!app.studio().is_dirty());
+    }
+
+    #[test]
+    fn external_sample_missing_after_scan_names_the_file_without_import_or_output() {
+        let (mut app, port, temp) = browser(RATE);
+        let path = tone(&temp.join("library/未找到.wav"), 9_600, RATE, 13);
+        app.studio_mut().refresh_library();
+        app.dispatch_actions(&[V2Action::SetBrowserCategory(BrowserCategory::Samples)]);
+        app.poll_and_sync(0.1);
+        let target = CatalogEntryId::SampleFile(path.clone());
+        let id = app
+            .vm()
+            .browser_items
+            .iter()
+            .find(|i| app.sync_state().browser_catalog_target(i.id) == Some(&target))
+            .expect("catalog entry")
+            .id;
+        let before = app.studio().project().snapshot();
+        fs::remove_file(path).unwrap();
+        let _ = app.take_notices();
+        app.dispatch_actions(&[V2Action::StartBrowserAudition(id)]);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            app.poll_and_sync(0.2);
+            if app.studio().preview_request().is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing sample never settled");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            app.notices().iter().any(|n| n.contains("未找到.wav")),
+            "{:?}",
+            app.notices()
+        );
+        assert!(silent(&port.render(2_000)));
+        assert_eq!(app.studio().project(), &before);
+    }
+
+    #[test]
+    fn external_sample_catalog_cannot_bypass_the_saved_project_digest() {
+        let (mut app, port, temp) = browser(RATE);
+        let incoming = tone(&temp.join("source.wav"), 9_600, RATE, 74);
+        let generation = app.studio().generation();
+        app.studio_mut()
+            .import_project_audio(generation, vec![incoming]);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            app.poll_and_sync(0.1);
+            if app.studio().jobs().importing == 0 && app.studio().pending_waveforms() == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "asset import stalled");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let asset = app
+            .studio()
+            .project()
+            .assets()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let path = app.studio().folder().unwrap().join(&asset.rel_path);
+        app.studio_mut().add_library_root(path.parent().unwrap());
+        app.dispatch_actions(&[V2Action::SetBrowserCategory(BrowserCategory::Samples)]);
+        app.poll_and_sync(0.2);
+        let rows: Vec<_> = app.vm().browser_items.iter().map(|i| i.id).collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "project and library entries must deduplicate"
+        );
+        let id = rows[0];
+        assert_eq!(
+            app.sync_state().browser_catalog_target(id),
+            Some(&CatalogEntryId::ProjectAsset(asset.id))
+        );
+        let before = app.studio().project().snapshot();
+        tone(&path, 9_600, RATE, 97);
+        let _ = app.take_notices();
+        app.dispatch_actions(&[V2Action::StartBrowserAudition(id)]);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            app.poll_and_sync(0.3);
+            if app.studio().preview_request().is_none() || app.studio().preview_progress().is_some()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "changed asset never settled");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(app.studio().preview_request().is_none());
+        assert!(
+            app.notices()
+                .iter()
+                .any(|n| n.contains("changed since it was imported")),
+            "{:?}",
+            app.notices()
+        );
+        assert!(silent(&port.render(2_000)));
+        assert_eq!(app.studio().project(), &before);
     }
 
     #[test]

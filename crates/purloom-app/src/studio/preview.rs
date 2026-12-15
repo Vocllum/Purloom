@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use purloom_audio_io::{
-    hash_regular_file_bounded, needed_bytes, AssetFailure, Error, Pcm, VerifiedWav, WavReader,
+    hash_regular_file_bounded, needed_bytes, AssetFailure, Error, Pcm, VerifiedWav,
 };
 use purloom_core::{Asset, AssetId};
 use purloom_engine::{preview_stream, PreviewStream, PreviewStreamWriter};
@@ -159,6 +159,11 @@ pub type PreviewPoll = Arc<dyn Fn(u64) + Send + Sync>;
 
 enum ReadJob {
     Audio(PreviewRead),
+    File {
+        request: u64,
+        path: PathBuf,
+        rate: u32,
+    },
     Preset {
         request: u64,
         name: String,
@@ -170,7 +175,7 @@ impl ReadJob {
     fn request(&self) -> u64 {
         match self {
             Self::Audio(read) => read.request,
-            Self::Preset { request, .. } => *request,
+            Self::File { request, .. } | Self::Preset { request, .. } => *request,
         }
     }
 }
@@ -349,7 +354,13 @@ impl DiskReader {
         if needed > self.budget {
             let wav = VerifiedWav::open(&read.folder, &read.asset, read.rate, &cancelled)
                 .map_err(refuse)?;
-            return stream(read, wav, &cancelled, publish);
+            return stream(
+                &read.folder.join(&read.asset.rel_path),
+                read.rate,
+                wav,
+                &cancelled,
+                publish,
+            );
         }
         let reservation = self
             .ledger
@@ -357,7 +368,86 @@ impl DiskReader {
             .map_err(refuse)?;
         let wav =
             VerifiedWav::open(&read.folder, &read.asset, read.rate, &cancelled).map_err(refuse)?;
-        let pcm = Arc::new(wav.decode(self.budget).map_err(refuse)?);
+        self.decode(wav, reservation, &cancelled, publish)
+            .map_err(refuse)
+    }
+
+    fn load_file(
+        &self,
+        request: u64,
+        path: &Path,
+        rate: u32,
+        load: Option<&mut PreviewLoad>,
+        cancelled: impl Fn() -> bool,
+        publish: impl Fn(Input) -> bool,
+    ) -> Result<(), String> {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| "无法试听：文件名无效。".to_owned())?;
+        let refuse = |failure| {
+            let reason = match failure {
+                AssetFailure::Missing => "文件已移走或无法访问。",
+                AssetFailure::Unreadable(_) => "无法读取音频，请检查文件格式和访问权限。",
+                AssetFailure::Changed => "文件正在变化，请稍后重试。",
+                AssetFailure::TooLarge { .. } => "文件或解码缓存超出试听上限。",
+                AssetFailure::NotLoaded => "文件未加载，请重试。",
+            };
+            format!("无法试听「{name}」：{reason}")
+        };
+        let (wav, spec) =
+            VerifiedWav::open_library_sample(path, rate, &cancelled).map_err(refuse)?;
+        if let Some(load) = load {
+            if cancelled() {
+                return Ok(());
+            }
+            let (_, content_hash) = hash_regular_file_bounded(path, 4_u64 << 30)
+                .map_err(|error| format!("无法试听「{name}」：{error}"))?;
+            if !cancelled() {
+                let read = PreviewRead {
+                    request,
+                    asset: Asset {
+                        id: AssetId(0),
+                        rel_path: name.to_owned(),
+                        content_hash,
+                        channels: spec.channels,
+                        sample_rate: spec.sample_rate,
+                        frames: i64::try_from(spec.frames).unwrap_or(i64::MAX),
+                    },
+                    rate,
+                    folder: path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_owned(),
+                };
+                publish(Input::Whole(load(&read)?));
+            }
+            return Ok(());
+        }
+        let needed = wav
+            .total_frames()
+            .saturating_mul(u64::from(wav.channels()))
+            .saturating_mul(std::mem::size_of::<f32>() as u64);
+        if needed > self.budget {
+            return stream(path, rate, wav, &cancelled, publish);
+        }
+        let reservation = self
+            .ledger
+            .admit(needed, self.budget, self.wait, &cancelled)
+            .map_err(refuse)?;
+        self.decode(wav, reservation, &cancelled, publish)
+            .map_err(refuse)
+    }
+
+    fn decode(
+        &self,
+        wav: VerifiedWav<impl Fn() -> bool>,
+        reservation: Reservation,
+        cancelled: &impl Fn() -> bool,
+        publish: impl Fn(Input) -> bool,
+    ) -> Result<(), AssetFailure> {
+        let pcm = Arc::new(wav.decode(self.budget)?);
         if !cancelled() {
             self.ledger.record(&pcm, reservation);
             publish(Input::Whole(pcm));
@@ -367,16 +457,16 @@ impl DiskReader {
 }
 
 fn stream<C: Fn() -> bool>(
-    read: &PreviewRead,
+    path: &Path,
+    rate: u32,
     wav: VerifiedWav<C>,
     cancelled: &impl Fn() -> bool,
     publish: impl Fn(Input) -> bool,
 ) -> Result<(), String> {
     let channels = usize::from(wav.channels());
     let total = wav.total_frames();
-    let capacity = read.rate as usize * 2;
-    let prebuffer = total.min(u64::from(read.rate / 4).max(1)) as usize;
-    let path = read.folder.join(&read.asset.rel_path);
+    let capacity = rate as usize * 2;
+    let prebuffer = total.min(u64::from(rate / 4).max(1)) as usize;
     let present = || -> io::Result<()> {
         if path.metadata()?.is_file() {
             Ok(())
@@ -458,7 +548,10 @@ fn stream<C: Fn() -> bool>(
                 Error::Io(error) if error.kind() == ErrorKind::NotFound => AssetFailure::Missing,
                 error => AssetFailure::Unreadable(error.to_string()),
             };
-            Err(failure_text(&asset_name(&read.asset.rel_path), &failure))
+            Err(failure_text(
+                &asset_name(&path.file_name().unwrap_or_default().to_string_lossy()),
+                &failure,
+            ))
         }
     }
 }
@@ -504,21 +597,28 @@ impl Reader {
                         sent
                     };
                     let ready = |input| !cancelled() && publish(Update::Ready(input));
-                    let result = catch_unwind(AssertUnwindSafe(||match &read {
-                        ReadJob::Audio(read)=> match load.as_mut() {
+                    let result = catch_unwind(AssertUnwindSafe(|| match &read {
+                        ReadJob::Audio(read) => match load.as_mut() {
                             Some(load) => {
                                 ready(Input::Whole(load(read)?));
                                 Ok(())
                             }
                             None => disk.load(read, cancelled, ready),
                         },
-                        ReadJob::Preset{name,rate,..}=>disk.load_preset(name,*rate,cancelled,ready),
-                    })).unwrap_or_else(|_| match &read {
-                        ReadJob::Audio(read)=>Err(format!(
+                        ReadJob::File { request, path, rate } => {
+                            disk.load_file(*request, path, *rate, load.as_mut(), cancelled, ready)
+                        }
+                        ReadJob::Preset { name, rate, .. } => {
+                            disk.load_preset(name, *rate, cancelled, ready)
+                        }
+                    }))
+                    .unwrap_or_else(|_| match &read {
+                        ReadJob::Audio(read) => Err(format!(
                             "Cannot preview {}: something went wrong while reading the audio file. Try again.",
                             asset_name(&read.asset.rel_path)
                         )),
-                        ReadJob::Preset{..}=>Err("无法合成预设试听。".to_owned()),
+                        ReadJob::File { .. } => Err("无法读取试听文件。".to_owned()),
+                        ReadJob::Preset { .. } => Err("无法合成预设试听。".to_owned()),
                     });
                     if !publish(Update::Finished(result)) {
                         return;
@@ -575,18 +675,10 @@ enum Source {
 }
 
 impl Source {
-    fn valid(&self, project: &purloom_core::Project) -> bool {
-        match self {
-            Self::Asset(asset) => project.assets().get(&asset.id) == Some(asset),
-            Self::File(path) => path.is_file(),
-            Self::Preset(_) => true,
-        }
-    }
-
     fn label(&self) -> String {
         match self {
             Self::Asset(asset) => asset_name(&asset.rel_path),
-            Self::File(path) => asset_name(&path.to_string_lossy()),
+            Self::File(path) => asset_name(&path.file_name().unwrap_or_default().to_string_lossy()),
             Self::Preset(name) => name.clone(),
         }
     }
@@ -805,45 +897,6 @@ impl Studio {
         }
         self.enter_cue_audition_isolation();
         self.publish_preview_gain();
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            self.warn("Cannot preview audio file: invalid path.".to_owned());
-            return Applied::default();
-        };
-        let folder = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        let file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) => {
-                self.warn(format!("Cannot preview \"{file_name}\": {error}"));
-                return Applied::default();
-            }
-        };
-        let spec = match WavReader::new(std::io::BufReader::new(file)) {
-            Ok(reader) => reader.spec(),
-            Err(error) => {
-                self.warn(format!("Cannot preview \"{file_name}\": {error}"));
-                return Applied::default();
-            }
-        };
-        let content_hash = match hash_regular_file_bounded(path, 4 * 1024 * 1024 * 1024) {
-            Ok((_, hash)) => hash,
-            Err(error) => {
-                self.warn(format!("Cannot preview \"{file_name}\": {error}"));
-                return Applied::default();
-            }
-        };
-        let frames = i64::try_from(spec.frames).unwrap_or(i64::MAX);
-        let record = Asset {
-            id: AssetId(0),
-            rel_path: file_name.to_owned(),
-            content_hash,
-            channels: spec.channels,
-            sample_rate: spec.sample_rate,
-            frames,
-        };
         let output = match self.audio.port() {
             Some(port) => port.preview_output(),
             None => Err(NO_AUDIO.to_owned()),
@@ -860,20 +913,6 @@ impl Studio {
         if let Some(port) = self.audio.port() {
             port.preview_stop(request);
         }
-        let read = PreviewRead {
-            request,
-            asset: record.clone(),
-            rate: output.rate,
-            folder,
-        };
-        let disk = self.preview.load.is_none()
-            && self
-                .preview
-                .reader
-                .as_ref()
-                .is_none_or(|reader| !reader.custom);
-        let loading_notice_at = (disk && needed_bytes(&record, output.rate) > self.preview.budget)
-            .then(|| Instant::now() + LOADING_NOTICE_DELAY);
         self.preview.cancel_read();
         self.preview.current = Some(Current {
             request,
@@ -881,9 +920,13 @@ impl Studio {
             generation: self.lifecycle.generation(),
             output,
             phase: Phase::Loading,
-            loading_notice_at,
+            loading_notice_at: Some(Instant::now() + LOADING_NOTICE_DELAY),
         });
-        if let Err(text) = self.queue_preview(ReadJob::Audio(read)) {
+        if let Err(text) = self.queue_preview(ReadJob::File {
+            request,
+            path: path.to_owned(),
+            rate: output.rate,
+        }) {
             self.warn(text);
         }
         Applied::default()
@@ -1039,11 +1082,32 @@ impl Studio {
         }
     }
 
+    fn current_preview_source_valid(&mut self, check_file: bool) -> bool {
+        let Some(current) = self.preview.current.as_ref() else {
+            return false;
+        };
+        if !self.is_open() || self.lifecycle.generation() != current.generation {
+            return false;
+        }
+        match &current.source {
+            Source::Asset(asset) => self.project.assets().get(&asset.id) == Some(asset),
+            Source::File(path) => {
+                if !check_file || path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                    return true;
+                }
+                let name = current.source.label();
+                self.warn(format!("无法试听「{name}」：文件已移走或无法访问。"));
+                false
+            }
+            Source::Preset(_) => true,
+        }
+    }
+
     fn audit_preview(&mut self) -> Option<(u64, bool)> {
         let current = self.preview.current.as_ref()?;
         let (request, output, phase) = (current.request, current.output, current.phase);
-        let still_valid = current.source.valid(&self.project);
-        if !self.is_open() || self.lifecycle.generation() != current.generation || !still_valid {
+        // Validate the path at delivery and on the streaming worker, not on each UI poll.
+        if !self.current_preview_source_valid(false) {
             self.stop_preview();
             return None;
         }
@@ -1122,9 +1186,8 @@ impl Studio {
         else {
             return;
         };
-        let (output, generation) = (current.output, current.generation);
-        let unchanged = current.source.valid(&self.project);
-        if !(self.is_open() && generation == self.lifecycle.generation() && unchanged) {
+        let output = current.output;
+        if !self.current_preview_source_valid(true) {
             self.stop_preview();
             return;
         }
