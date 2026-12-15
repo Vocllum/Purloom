@@ -2,6 +2,10 @@
 //! Edit-mode MPE note parameters, Hybrid `AudioOrInstrument` badge & dual MIDI/Audio routing,
 //! multi-selection mixed-state striping & statistical Histograms, devices, sends, automation.
 
+#[path = "inspector_notes.rs"]
+mod notes;
+pub(crate) use notes::{inspector_expression, inspector_pitch};
+pub use notes::{ID_INSP_NOTE_BASE, ID_INSP_PITCH_BASE};
 #[path = "inspector_panels.rs"]
 mod panels;
 #[path = "inspector_sections.rs"]
@@ -112,7 +116,10 @@ fn active_hist_context(
         } else {
             HistContext::None
         }
-    } else if vm.view_mode == ViewMode::Edit && summary.notes.count > 1 {
+    } else if vm.view_mode == ViewMode::Edit
+        && summary.notes.count > 1
+        && inspector_clip(vm).is_some_and(|clip| clip.kind == ClipKindVm::Midi)
+    {
         HistContext::Notes
     } else if summary.clips.count > 1 {
         HistContext::Clips
@@ -164,6 +171,7 @@ fn select_histogram(
 #[derive(Clone, Debug, Default)]
 pub struct InspectorHits {
     panels: panels::Panels,
+    notes: notes::Notes,
     pub rect: Rect,
     pub tab_rects: [Rect; 2],
     pub swatch_rect: Rect,
@@ -218,17 +226,15 @@ pub(crate) fn layout_inspector_for(
             .selected_track()
             .is_some_and(|t| t.kind == TrackKindVm::AudioOrInstrument);
     let show_quantize = vm.view_mode != ViewMode::Comp;
-    let clip_height = 18.0 + 36.0 * 2.0 + if show_quantize { 46.0 } else { 10.0 };
+    let midi = inspector_clip(vm).is_some_and(|c| c.kind == ClipKindVm::Midi);
+    let show_notes = vm.view_mode == ViewMode::Edit && midi;
+    let clip_rows = if midi { 1. } else { 2. };
+    let clip_height = 18. + 36. * clip_rows + if show_quantize { 46. } else { 10. };
     let upper_content =
         64.0 + if ws.left_tab == LeftTab::Track {
             66.0
         } else {
-            clip_height
-                + if vm.view_mode == ViewMode::Edit {
-                    100.0
-                } else {
-                    0.0
-                }
+            clip_height + if show_notes { notes::HEIGHT } else { 0. }
         } + if matches!(hist_ctx, HistContext::Notes | HistContext::Tracks) {
             sections::HISTOGRAM_SECTION_HEIGHT
         } else {
@@ -252,9 +258,15 @@ pub(crate) fn layout_inspector_for(
     let mut hist_spread = Rect::ZERO;
     let mut hist_humanize = Rect::ZERO;
 
+    let mut notes = notes::Notes::default();
     if ws.left_tab == LeftTab::Inspector {
-        if vm.view_mode == ViewMode::Edit {
-            y += 18.0 + 36.0 * 2.0 + 10.0; // Note section
+        if show_notes {
+            notes = notes::Notes::new(
+                Rect::new(rect.x + pad, y, inner_w, notes::HEIGHT),
+                vm,
+                summary.notes.count,
+            );
+            y += notes::HEIGHT;
             if hist_ctx == HistContext::Notes {
                 let hb =
                     layout_histogram_block(rect.x + pad, y, inner_w, targets_for_context(hist_ctx));
@@ -268,15 +280,15 @@ pub(crate) fn layout_inspector_for(
         }
         // Clip section
         if let Some(clip) = inspector_clip(vm) {
-            let row2_y = y + 18.0 + 36.0 + 14.0;
+            let property_y = y + 18. + (clip_rows - 1.) * 36. + 14.;
             if clip.kind == ClipKindVm::Audio {
-                clip_loop = Rect::new(rect.x + pad, row2_y, cw3, 20.0);
-                clip_gain = Rect::new(rect.x + pad + (cw3 + gap3), row2_y, cw3, 20.0);
+                clip_loop = Rect::new(rect.x + pad, property_y, cw3, 20.0);
+                clip_gain = Rect::new(rect.x + pad + (cw3 + gap3), property_y, cw3, 20.0);
             }
-            clip_transpose = Rect::new(rect.x + pad + (cw3 + gap3) * 2.0, row2_y, cw3, 20.0);
+            clip_transpose = Rect::new(rect.x + pad + (cw3 + gap3) * 2.0, property_y, cw3, 20.0);
         }
         if show_quantize {
-            let q_y = y + 18.0 + 36.0 * 2.0 + 14.0;
+            let q_y = y + 18. + 36. * clip_rows + 14.;
             quantize_chip = Rect::new(rect.x + pad, q_y, half, 22.0);
             groove_field = Rect::new(rect.x + pad + half + 6.0, q_y, half, 22.0);
         }
@@ -344,6 +356,7 @@ pub(crate) fn layout_inspector_for(
     InspectorHits {
         rect,
         panels,
+        notes,
         tab_rects,
         swatch_rect,
         device_rows,
@@ -391,6 +404,7 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
         .cursor(CursorIcon::Pointer),
     );
     hits.push_clip(layout.panels.upper);
+    layout.notes.register(hits);
     hits.add(
         HitRegion::new(
             ID_CLIP_SWATCH,
@@ -586,15 +600,16 @@ pub fn inspector_header_texts(vm: &StudioViewModel) -> (String, String) {
             format!("音频 · {} · {} 条", tr_name, vm.comp_takes.len()),
         )
     } else if let Some(c) = vm.selected_clip() {
-        let sub = if vm.view_mode == ViewMode::Edit && summary.notes.count > 1 {
-            format!("{} 个音符 · {}", summary.notes.count, tr_name)
-        } else {
-            match c.kind {
-                ClipKindVm::Midi => {
-                    format!("MIDI 片段 · {} · {} 个音符", tr_name, vm.midi_notes.len())
+        let sub = match c.kind {
+            ClipKindVm::Midi => {
+                let caption = format!("MIDI · {} 个音符", vm.midi_notes.len());
+                if c.title.trim() == tr_name.trim() {
+                    caption
+                } else {
+                    format!("{caption} · {tr_name}")
                 }
-                ClipKindVm::Audio => format!("音频片段 · {}", tr_name),
             }
+            ClipKindVm::Audio => format!("音频片段 · {}", tr_name),
         };
         (c.title.clone(), sub)
     } else if let Some(t) = tr {
@@ -694,8 +709,6 @@ pub fn paint_inspector(
         Some(format!("{} 条轨道", summary.tracks.count))
     } else if summary.clips.count > 1 {
         Some(format!("{} 个片段", summary.clips.count))
-    } else if vm.view_mode == ViewMode::Edit && summary.notes.count > 1 {
-        Some(format!("{} 个音符", summary.notes.count))
     } else {
         None
     };
@@ -756,105 +769,20 @@ pub fn paint_inspector(
     let mut y = card_r.bottom() + 10.0;
 
     if ws.left_tab == LeftTab::Inspector {
-        // In Edit mode: Note MPE parameter grid
-        if vm.view_mode == ViewMode::Edit {
-            let note_count = summary.notes.count;
-            let sel_hdr = if note_count == 0 {
-                "未选音符".to_owned()
-            } else if note_count == 1 {
-                let pitch = crate::piano_roll::pitch_label(summary.notes.pitch.mean.round() as i32)
-                    .unwrap_or_default();
-                format!("{pitch} · 已选 1")
-            } else {
-                format!("{note_count} 个音符")
-            };
-            let (vel_str, vel_mix) = if note_count == 0 {
-                ("—".to_owned(), false)
-            } else if summary.notes.velocity.is_mixed {
-                ("混合".to_owned(), true)
-            } else {
-                (format!("{:.0}", summary.notes.velocity.mean.round()), false)
-            };
-            let (rel_str, rel_mix) = if note_count == 0 {
-                ("—".to_owned(), false)
-            } else if summary.notes.release_velocity.is_mixed {
-                ("混合".to_owned(), true)
-            } else {
-                (
-                    format!("{:.0}", summary.notes.release_velocity.mean.round()),
-                    false,
-                )
-            };
-            let (chance_str, chance_mix) = if note_count == 0 {
-                ("—".to_owned(), false)
-            } else if summary.notes.chance.is_mixed {
-                ("混合".to_owned(), true)
-            } else {
-                (format!("{:.0}%", summary.notes.chance.mean.round()), false)
-            };
-            let (pitch_str, pitch_mix) = if note_count == 0 {
-                ("—".to_owned(), false)
-            } else if summary.notes.pitch_bend_cents.is_mixed {
-                ("混合".to_owned(), true)
-            } else {
-                (
-                    format!("{:+.1}", summary.notes.pitch_bend_cents.mean / 100.0),
-                    false,
-                )
-            };
-            let (press_str, press_mix) = if note_count == 0 {
-                ("—".to_owned(), false)
-            } else if summary.notes.pressure.is_mixed {
-                ("混合".to_owned(), true)
-            } else {
-                (
-                    format!("{:.0}%", summary.notes.pressure.mean.round()),
-                    false,
-                )
-            };
-            let (slide_str, slide_mix) = if note_count == 0 {
-                ("—".to_owned(), false)
-            } else if summary.notes.timbre.is_mixed {
-                ("混合".to_owned(), true)
-            } else {
-                (format!("{:.0}%", summary.notes.timbre.mean.round()), false)
-            };
-
-            draw_section_header(ctx, rect.x + pad, y, inner_w, "音符", Some(&sel_hdr));
-            y += 18.0;
-            draw_3col_mixed_fields(
-                ctx,
-                rect.x + pad,
-                y,
-                inner_w,
-                [
-                    ("力度", vel_str.as_str(), vel_mix),
-                    ("释放力度", rel_str.as_str(), rel_mix),
-                    ("概率", chance_str.as_str(), chance_mix),
-                ],
-            );
-            y += 36.0;
-            draw_3col_mixed_fields(
-                ctx,
-                rect.x + pad,
-                y,
-                inner_w,
-                [
-                    ("弯音 st", pitch_str.as_str(), pitch_mix),
-                    ("压力", press_str.as_str(), press_mix),
-                    ("音色", slide_str.as_str(), slide_mix),
-                ],
-            );
-            y += 46.0;
-
+        let inspected_clip = inspector_clip(vm);
+        let midi = inspected_clip.is_some_and(|clip| clip.kind == ClipKindVm::Midi);
+        if vm.view_mode == ViewMode::Edit && midi {
+            layout
+                .notes
+                .paint(ctx, vm, &summary.notes, track_color, input);
+            y += notes::HEIGHT;
             if hist_ctx == HistContext::Notes {
-                let hist_title = format!("分布 · {note_count} 个音符");
                 paint_histogram_section(
                     ctx,
                     rect.x + pad,
                     y,
                     inner_w,
-                    &hist_title,
+                    "选区分布",
                     active_hist_target,
                     active_hist,
                     summary.hist_offset_delta,
@@ -868,8 +796,6 @@ pub fn paint_inspector(
             }
         }
 
-        // Clip parameter grid (`片段` / `音频片段`)
-        let inspected_clip = inspector_clip(vm);
         let clip_count = summary.clips.count;
         let clip_hdr = if clip_count > 1 && summary.clips.kind_mixed {
             "片段 · 混合"
@@ -950,47 +876,58 @@ pub fn paint_inspector(
             )
         };
 
-        draw_3col_mixed_fields(
-            ctx,
-            rect.x + pad,
-            y,
-            inner_w,
-            [
-                ("起点", start_str.as_str(), start_mix),
-                ("长度", len_str.as_str(), len_mix),
-                ("偏移", off_str.as_str(), off_mix),
-            ],
-        );
-        y += 36.0;
-        let midi = inspected_clip.is_some_and(|clip| clip.kind == ClipKindVm::Midi);
-        draw_3col_fields_with_ids(
-            ctx,
-            rect.x + pad,
-            y,
-            inner_w,
-            [
-                (
-                    "循环",
-                    if midi { "仅音频" } else { &loop_str },
-                    (!layout.clip_loop.is_empty()).then_some(ID_INSP_CLIP_LOOP),
-                    !midi && loop_mix,
-                ),
-                (
-                    "增益",
-                    if midi { "仅音频" } else { &gain_str },
-                    (!layout.clip_gain.is_empty()).then_some(ID_INSP_CLIP_GAIN),
-                    !midi && gain_mix,
-                ),
-                (
-                    "移调",
-                    trans_str.as_str(),
-                    (!layout.clip_transpose.is_empty()).then_some(ID_INSP_CLIP_TRANSPOSE),
-                    trans_mix,
-                ),
-            ],
-            input,
-        );
-        y += 36.0;
+        let transpose_id = (!layout.clip_transpose.is_empty()).then_some(ID_INSP_CLIP_TRANSPOSE);
+        if midi {
+            draw_3col_fields_with_ids(
+                ctx,
+                rect.x + pad,
+                y,
+                inner_w,
+                [
+                    ("起点", &start_str, None, start_mix),
+                    ("长度", &len_str, None, len_mix),
+                    ("移调", &trans_str, transpose_id, trans_mix),
+                ],
+                input,
+            );
+            y += 36.;
+        } else {
+            draw_3col_mixed_fields(
+                ctx,
+                rect.x + pad,
+                y,
+                inner_w,
+                [
+                    ("起点", &start_str, start_mix),
+                    ("长度", &len_str, len_mix),
+                    ("偏移", &off_str, off_mix),
+                ],
+            );
+            y += 36.;
+            draw_3col_fields_with_ids(
+                ctx,
+                rect.x + pad,
+                y,
+                inner_w,
+                [
+                    (
+                        "循环",
+                        &loop_str,
+                        (!layout.clip_loop.is_empty()).then_some(ID_INSP_CLIP_LOOP),
+                        loop_mix,
+                    ),
+                    (
+                        "增益",
+                        &gain_str,
+                        (!layout.clip_gain.is_empty()).then_some(ID_INSP_CLIP_GAIN),
+                        gain_mix,
+                    ),
+                    ("移调", &trans_str, transpose_id, trans_mix),
+                ],
+                input,
+            );
+            y += 36.;
+        }
 
         if !layout.quantize_chip.is_empty() {
             for (label, field) in [
@@ -1268,9 +1205,18 @@ fn draw_3col_fields_with_ids(
             pal.muted,
             ctx.cmds,
         );
-        let st = wid.map_or(WidgetState::NORMAL.disabled(true), |id| {
-            WidgetState::from_input(id, input)
-        });
+        let Some(id) = wid else {
+            ctx.text.draw_label(
+                if is_mixed { "混合" } else { val },
+                &type_scale::READOUT_11,
+                Rect::new(cx, y + 14., cw, 20.),
+                TextAlign::Start,
+                pal.sub,
+                ctx.cmds,
+            );
+            continue;
+        };
+        let st = WidgetState::from_input(id, input);
         draw_mixed_scrub_field(
             ctx,
             Rect::new(cx, y + 14.0, cw, 20.0),
@@ -1280,6 +1226,18 @@ fn draw_3col_fields_with_ids(
             st,
         );
     }
+}
+
+fn chart_ink(
+    bg: purloom_gfx::Color,
+    track: purloom_gfx::Color,
+    ink: purloom_gfx::Color,
+) -> purloom_gfx::Color {
+    [0.18, 0.32, 0.48, 0.64, 0.80]
+        .into_iter()
+        .map(|mix| track.mix(ink, mix).with_alpha(1.))
+        .find(|c| purloom_ui_core::wcag_contrast_ratio(bg, *c) >= 3.0)
+        .unwrap_or(ink)
 }
 
 pub(crate) fn draw_section_header(
