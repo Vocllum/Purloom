@@ -1118,15 +1118,19 @@ pub(crate) fn resolve_context_hint(
                     .modifiers("Click Toggle"),
             );
         }
-        if id == arranger::ID_AUTO_BASE.child(tr.id) {
+        if id == arranger::ID_AUTO_BASE.child(tr.id)
+            || id == arranger::ID_AUTO_CLOSE_BASE.child(tr.id)
+        {
             return Some(
-                ContextHint::new(tr.name.clone(), "展开自动化泳道")
-                    .value(if tr.auto_open {
-                        "已展开"
+                ContextHint::new(
+                    tr.name.clone(),
+                    if tr.auto_open {
+                        "收起自动化"
                     } else {
-                        "已收起"
-                    })
-                    .modifiers("Click Toggle"),
+                        "展开自动化"
+                    },
+                )
+                .modifiers("单击切换"),
             );
         }
         if id == arranger::ID_AUTO_LANE_BASE.child(tr.id) {
@@ -1141,7 +1145,7 @@ pub(crate) fn resolve_context_hint(
                     crate::snapshot::automation_label(target),
                 )
                 .value(format!("{} 点", tr.auto_points.len()))
-                .modifiers("单击或拖动编辑节点 · Esc 取消"),
+                .modifiers("拖动节点移动 · Shift 精调 · 空白处绘制 · Esc 取消"),
             );
         }
         if id == arranger::ID_TRACK_BASE.child(tr.id) || id == mixer::ID_MIX_STRIP_BASE.child(tr.id)

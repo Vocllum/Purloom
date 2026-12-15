@@ -1111,7 +1111,7 @@ impl V2Workbench {
                     cancel: false,
                 });
             }
-            ActiveDrag::PrAutoHandle(handle) => {
+            ActiveDrag::AutoHandle(handle) => {
                 if let Some(action) = handle.finish(&mut self.vm, true) {
                     actions.push(action);
                 }
@@ -1624,17 +1624,14 @@ impl V2Workbench {
                     ));
                 }
             }
-            Some(ActiveDrag::AutoPoint { track_id, lane, .. }) => {
-                if let Some(al) = arr_l {
-                    let tick = al.viewport.x_to_tick(pos.x).max(0.0);
-                    let pad = 8.0;
-                    let usable = (lane.height - pad * 2.0).max(4.0);
-                    let val = ((lane.bottom() - pad - pos.y) / usable).clamp(0.0, 1.0);
+            Some(ActiveDrag::AutoPoint { track_id, plot, .. }) => {
+                if arr_l.is_some() {
                     let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == track_id) else {
                         return;
                     };
+                    let (tick, val) = plot.read(pos);
+                    let tick = tick.max(0.);
                     let scale = tr.auto_scale();
-                    let val = scale.value(val);
                     upsert_auto_point(&mut tr.auto_points, tick, val);
                     if let Some(ActiveDrag::AutoPoint {
                         cur_tick, cur_val, ..
@@ -1653,7 +1650,7 @@ impl V2Workbench {
                     });
                 }
             }
-            Some(ActiveDrag::PrAutoHandle(handle)) => {
+            Some(ActiveDrag::AutoHandle(handle)) => {
                 self.workspace.hover_hint = handle.preview(&mut self.vm, total, fine);
             }
             Some(ActiveDrag::PrAutoPoint { clip_id, plot, .. }) => {

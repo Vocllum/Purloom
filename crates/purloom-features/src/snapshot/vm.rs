@@ -135,6 +135,7 @@ impl StudioViewModel {
             pr_audition: false,
             piano_roll_auto: Vec::new(),
             pr_auto_drag_index: None,
+            arranger_auto_preview: None,
             color_picker_open: false,
             color_apply_to_track: true,
             settings: crate::dialogs_settings::SettingsDialogVm::default(),
@@ -367,7 +368,8 @@ impl StudioViewModel {
                 solo: tr.mix.solo,
                 arm: false,
                 folded: ui_meta.is_some_and(|m| m.folded),
-                auto_open: ui_meta.is_some_and(|m| m.automation_open) || !auto_points.is_empty(),
+                auto_open: ui_meta.is_some_and(|m| m.automation_open)
+                    || (active_target.is_none() && !auto_points.is_empty()),
                 auto_label,
                 auto_target,
                 auto_source,

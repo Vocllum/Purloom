@@ -775,3 +775,6 @@ fn midi_inspector_uses_one_clip_row_with_transpose_not_disabled_audio_properties
     assert_eq!(title, track);
     assert_eq!(sub, format!("MIDI · {} 个音符", vm.midi_notes.len()));
 }
+
+#[path = "automation_arranger.rs"]
+mod automation_arranger;

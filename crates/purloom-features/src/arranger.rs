@@ -58,6 +58,7 @@ pub const ID_MINIMAP: WidgetId = WidgetId::named("arr.minimap");
 pub const ID_TRACK_BASE: WidgetId = WidgetId::named("arr.track");
 pub const ID_FOLD_BASE: WidgetId = WidgetId::named("arr.fold");
 pub const ID_AUTO_BASE: WidgetId = WidgetId::named("arr.auto");
+pub const ID_AUTO_CLOSE_BASE: WidgetId = WidgetId::named("arr.auto.close");
 pub const ID_AUTO_LANE_BASE: WidgetId = WidgetId::named("arr.auto_lane");
 pub const ID_MUTE_BASE: WidgetId = WidgetId::named("arr.mute");
 pub const ID_SOLO_BASE: WidgetId = WidgetId::named("arr.solo");
@@ -465,6 +466,15 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
     );
     for row in &layout.rows {
         if row.is_auto_lane {
+            hits.add(
+                HitRegion::new(
+                    ID_AUTO_CLOSE_BASE.child(row.track_id),
+                    Rect::new(row.header.x + 5., row.header.y + 4., 24., 24.),
+                    Sense::CLICK,
+                )
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer),
+            );
             hits.push_clip(layout.timeline_rect);
             hits.add(
                 HitRegion::new(

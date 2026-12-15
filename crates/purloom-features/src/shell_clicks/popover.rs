@@ -1566,10 +1566,15 @@ impl V2Workbench {
                 }
                 ContextTarget::MidiNote { .. } => {
                     let tid = self.vm.selected_track_id;
-                    if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == tid) {
+                    if let Some(tr) = self
+                        .vm
+                        .tracks
+                        .iter_mut()
+                        .find(|t| t.id == tid && !t.auto_open)
+                    {
                         tr.auto_open = true;
+                        actions.push(V2Action::ToggleTrackAutomation(tid));
                     }
-                    actions.push(V2Action::ToggleTrackAutomation(tid));
                     true
                 }
                 _ => false,

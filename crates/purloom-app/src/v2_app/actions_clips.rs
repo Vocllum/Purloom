@@ -21,6 +21,11 @@ use crate::AppAction;
 
 use super::{default_view_ctx, ActiveGesture, V2Controller};
 
+enum AutomationOrigin {
+    Arrangement(TrackId),
+    PianoRoll(ClipId),
+}
+
 /// Non-destructive MIDI transform operations exposed on `V2Controller` (A9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MidiTransformOp {
@@ -74,8 +79,24 @@ impl V2Controller {
                 if self.studio.project().track(tid).is_none() {
                     return;
                 }
-                let next = !self.studio.track_ui_meta(tid).automation_open;
-                let applied = self.studio.set_track_automation_open(tid, next);
+                let meta = self.studio.track_ui_meta(tid);
+                let implicit_target = self
+                    .workbench
+                    .vm
+                    .tracks
+                    .iter()
+                    .find(|tr| tr.id == *id && !tr.auto_points.is_empty())
+                    .and_then(|tr| tr.auto_target.clone());
+                let applied = if !meta.automation_open
+                    && meta.active_automation_target.is_none()
+                    && implicit_target.is_some()
+                {
+                    self.studio
+                        .set_track_automation_target(tid, implicit_target)
+                } else {
+                    self.studio
+                        .set_track_automation_open(tid, !meta.automation_open)
+                };
                 self.record_applied_message(applied.message);
             }
             V2Action::SelectTrackAutomationTarget { track_id, param } => {
@@ -89,6 +110,19 @@ impl V2Controller {
                 self.record_applied_message(applied_target.message);
                 let applied_open = self.studio.set_track_automation_open(tid, true);
                 self.record_applied_message(applied_open.message);
+            }
+            V2Action::MoveTrackAutoPoint {
+                track_id,
+                target,
+                from,
+                to,
+            } => {
+                self.move_auto_point(
+                    AutomationOrigin::Arrangement(TrackId(*track_id)),
+                    target,
+                    *from,
+                    *to,
+                );
             }
             V2Action::SetTrackAutoPoint {
                 track_id,
@@ -796,7 +830,12 @@ impl V2Controller {
                 from,
                 to,
             } => {
-                self.move_piano_roll_auto_point(*clip_id, target, *from, *to);
+                self.move_auto_point(
+                    AutomationOrigin::PianoRoll(ClipId(*clip_id)),
+                    target,
+                    *from,
+                    *to,
+                );
             }
             V2Action::SetPianoRollAutoPoint {
                 clip_id,
@@ -2104,16 +2143,16 @@ impl V2Controller {
             )
     }
 
-    fn move_piano_roll_auto_point(
+    fn move_auto_point(
         &mut self,
-        clip_id: u64,
+        origin: AutomationOrigin,
         target: &Target,
         from: AutoPointVm,
         to: AutoPointVm,
     ) {
         if !self.studio.is_open()
-            || self.workbench.vm.selected_clip_id != clip_id
             || from == to
+            || from.hold != to.hold
             || !from.tick.is_finite()
             || !to.tick.is_finite()
             || !to.value.is_finite()
@@ -2126,10 +2165,38 @@ impl V2Controller {
         }
         self.finish_active_gesture();
         let project = self.studio.project();
-        let Some(clip) = project.note_clip(ClipId(clip_id)) else {
-            return;
+        let (track_id, span) = match origin {
+            AutomationOrigin::PianoRoll(id) => {
+                let Some(clip) = project.note_clip(id) else {
+                    return;
+                };
+                if self.workbench.vm.selected_clip_id != id.0 {
+                    return;
+                }
+                (clip.track, clip.start.0..=clip.start.0 + clip.length.0)
+            }
+            AutomationOrigin::Arrangement(track_id) => {
+                if !self
+                    .workbench
+                    .vm
+                    .tracks
+                    .iter()
+                    .any(|tr| tr.id == track_id.0 && tr.auto_open)
+                {
+                    return;
+                }
+                (track_id, 0..=MAX_TIME - 1)
+            }
         };
-        if &self.active_track_auto_target(clip.track) != target {
+        if project.track(track_id).is_none() || &self.active_track_auto_target(track_id) != target {
+            return;
+        }
+        let range = match target {
+            Target::Gain(_) => 0.0..=purloom_core::MAX_GAIN,
+            Target::Pan(_) => -1.0..=1.0,
+            Target::Param(_) => 0.0..=1.0,
+        };
+        if to.value != from.value && !range.contains(&to.value) {
             return;
         }
         let Some(lane) = find_lane_for_target(project, target).and_then(|id| project.lane(id))
@@ -2141,7 +2208,6 @@ impl V2Controller {
             return;
         };
         let original = points[index];
-        let span = clip.start.0..=clip.start.0 + clip.length.0;
         let tick = Tick(to.tick.round() as i64);
         if original.tick.0 as f64 != from.tick
             || original.value as f32 != from.value

@@ -569,6 +569,7 @@ pub(crate) fn test_fixture_vm() -> StudioViewModel {
         pr_audition: false,
         piano_roll_auto: default_auto_points(),
         pr_auto_drag_index: None,
+        arranger_auto_preview: None,
         color_picker_open: false,
         color_apply_to_track: true,
         settings: crate::dialogs_settings::SettingsDialogVm::default(),
