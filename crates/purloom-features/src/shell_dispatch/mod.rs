@@ -62,11 +62,10 @@ pub(crate) enum ActiveDrag {
         cur_tick: f64,
         cur_val: f32,
     },
+    PrAutoHandle(crate::automation_curve::AutomationHandle),
     PrAutoPoint {
         clip_id: u64,
-        plot: Rect,
-        clip_start_beat: f32,
-        clip_beats: f32,
+        plot: crate::automation_curve::AutomationPlot,
         start_points: Vec<AutoPointVm>,
         cur_tick: f64,
         cur_val: f32,

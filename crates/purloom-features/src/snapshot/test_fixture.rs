@@ -568,6 +568,7 @@ pub(crate) fn test_fixture_vm() -> StudioViewModel {
         pr_follow: true,
         pr_audition: false,
         piano_roll_auto: default_auto_points(),
+        pr_auto_drag_index: None,
         color_picker_open: false,
         color_apply_to_track: true,
         settings: crate::dialogs_settings::SettingsDialogVm::default(),
@@ -620,6 +621,7 @@ pub fn default_auto_points() -> Vec<AutoPointVm> {
         .map(|(b, value)| AutoPointVm {
             tick: b * bar,
             value,
+            hold: false,
         })
         .collect()
 }

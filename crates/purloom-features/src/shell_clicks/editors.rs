@@ -4,6 +4,7 @@ use purloom_gfx::Rect;
 use purloom_ui_core::{BottomTab, PeekTarget, WidgetId, WorkspaceMsg};
 use purloom_widgets::{knob_double_click_reset, FilterMode, OscWave};
 
+use crate::automation_curve::AutomationPlot;
 use crate::comping::{self, CompLayout};
 use crate::device_dock::{self, DockLayout};
 use crate::inspector;
@@ -191,13 +192,13 @@ impl V2Workbench {
         }
         if id == piano_roll::ID_PR_AUTO_PLOT {
             if let (Some(pl), Some(pos)) = (pr_l, self.last_press_pos) {
-                let ap = pl.auto_plot;
-                let (tick, val) =
-                    piano_roll::auto_point_at(ap, pl.clip_start_beat, pl.clip_beats, pos);
-                let Some(track) = self.vm.piano_roll_track() else {
+                let plot = AutomationPlot::piano(pl, &self.vm);
+                if self.vm.piano_roll_track().is_none()
+                    || plot.nearest(&self.vm.piano_roll_auto, pos).is_some()
+                {
                     return true;
-                };
-                let val = track.auto_scale().value(val);
+                }
+                let (tick, val) = plot.read(pos);
                 self.upsert_piano_roll_auto_point(tick, val);
                 actions.push(V2Action::SetPianoRollAutoPoint {
                     clip_id: cid,

@@ -256,10 +256,11 @@ pub struct SectionMarkerVm {
     pub end_tick: f64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AutoPointVm {
     pub tick: f64,
     pub value: f32,
+    pub hold: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1146,6 +1147,7 @@ pub struct StudioViewModel {
     pub pr_follow: bool,
     pub pr_audition: bool,
     pub piano_roll_auto: Vec<AutoPointVm>,
+    pub pr_auto_drag_index: Option<usize>,
     pub color_picker_open: bool,
     pub color_apply_to_track: bool,
     pub settings: crate::dialogs_settings::SettingsDialogVm,
@@ -1401,6 +1403,12 @@ pub enum V2Action {
         lane: ExprLaneKind,
         value: f32,
         phase: ControlPhase,
+    },
+    MovePianoRollAutoPoint {
+        clip_id: u64,
+        target: purloom_core::Target,
+        from: AutoPointVm,
+        to: AutoPointVm,
     },
     SetPianoRollAutoPoint {
         clip_id: u64,

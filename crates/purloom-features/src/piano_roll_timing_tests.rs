@@ -444,10 +444,12 @@ fn automation_uses_absolute_project_ticks_without_fake_points_outside_the_clip()
     let l = layout_piano_roll(Rect::new(10., 20., 464., 508.), &vm);
     vm.piano_roll_auto = vec![
         AutoPointVm {
+            hold: false,
             tick: 1. * PPQ,
             value: 0.5,
         },
         AutoPointVm {
+            hold: false,
             tick: 5. * PPQ,
             value: 0.25,
         },
@@ -457,6 +459,7 @@ fn automation_uses_absolute_project_ticks_without_fake_points_outside_the_clip()
         "previous bars leaked into this automation lane"
     );
     vm.piano_roll_auto = vec![AutoPointVm {
+        hold: false,
         tick: 15. * PPQ,
         value: 0.8,
     }];
@@ -467,6 +470,7 @@ fn automation_uses_absolute_project_ticks_without_fake_points_outside_the_clip()
         "{points:?}"
     );
     vm.piano_roll_auto.push(AutoPointVm {
+        hold: false,
         tick: 30. * PPQ,
         value: 0.7,
     });

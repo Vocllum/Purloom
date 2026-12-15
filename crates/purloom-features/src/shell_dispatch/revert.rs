@@ -82,6 +82,9 @@ impl V2Workbench {
                     phase: ControlPhase::Cancel,
                 });
             }
+            ActiveDrag::PrAutoHandle(handle) => {
+                handle.finish(&mut self.vm, false);
+            }
             ActiveDrag::PrAutoPoint {
                 clip_id,
                 start_points,

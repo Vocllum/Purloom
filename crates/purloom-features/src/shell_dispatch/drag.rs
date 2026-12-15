@@ -1111,6 +1111,11 @@ impl V2Workbench {
                     cancel: false,
                 });
             }
+            ActiveDrag::PrAutoHandle(handle) => {
+                if let Some(action) = handle.finish(&mut self.vm, true) {
+                    actions.push(action);
+                }
+            }
             ActiveDrag::DockThumb { .. } => {}
             other => {
                 self.drag = Some(other);
@@ -1648,14 +1653,11 @@ impl V2Workbench {
                     });
                 }
             }
-            Some(ActiveDrag::PrAutoPoint {
-                clip_id,
-                plot,
-                clip_start_beat,
-                clip_beats,
-                ..
-            }) => {
-                let (tick, val) = piano_roll::auto_point_at(plot, clip_start_beat, clip_beats, pos);
+            Some(ActiveDrag::PrAutoHandle(handle)) => {
+                self.workspace.hover_hint = handle.preview(&mut self.vm, total, fine);
+            }
+            Some(ActiveDrag::PrAutoPoint { clip_id, plot, .. }) => {
+                let (tick, val) = plot.read(pos);
                 let Some(track) = self.vm.piano_roll_track() else {
                     return;
                 };
@@ -1663,7 +1665,6 @@ impl V2Workbench {
                     return;
                 }
                 let scale = track.auto_scale();
-                let val = scale.value(val);
                 self.workspace.hover_hint =
                     Some(format!("轨道自动化  {} · Esc 取消", scale.reading(val)));
                 self.upsert_piano_roll_auto_point(tick, val);

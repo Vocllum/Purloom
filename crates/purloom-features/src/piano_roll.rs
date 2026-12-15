@@ -19,7 +19,7 @@ use purloom_widgets::{
 };
 
 pub(crate) use lanes::{
-    auto_point_at, breakpoint_reading, expression_drag_fraction, lane_label, note_expr_reading,
+    breakpoint_reading, expression_drag_fraction, lane_label, note_expr_reading,
 };
 pub use lanes::{
     expr_lane_is_bipolar, expr_norm_to_value, expr_norm_to_y, expr_note_norm, expr_point_child_id,
@@ -1945,14 +1945,17 @@ mod tests {
         let bar = PPQ * 4.0;
         vm.piano_roll_auto = vec![
             AutoPointVm {
+                hold: false,
                 tick: 24.0 * bar,
                 value: 0.0,
             },
             AutoPointVm {
+                hold: false,
                 tick: 28.0 * bar,
                 value: 0.55,
             },
             AutoPointVm {
+                hold: false,
                 tick: 32.0 * bar,
                 value: 1.0,
             },

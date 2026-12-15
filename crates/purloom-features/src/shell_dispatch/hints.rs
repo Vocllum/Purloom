@@ -1253,7 +1253,7 @@ pub(crate) fn resolve_context_hint(
         return Some(
             ContextHint::new("钢琴卷帘", "轨道自动化")
                 .value(format!("{} 个点", vm.piano_roll_auto.len()))
-                .modifiers("单击加点 · 拖动绘制 · Esc 取消"),
+                .modifiers("单击加点 · 拖动移点 · Shift 精调 · Esc 取消"),
         );
     }
     if id == piano_roll::ID_PR_EXPR_PLOT {

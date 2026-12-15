@@ -134,6 +134,7 @@ impl StudioViewModel {
             pr_follow: true,
             pr_audition: false,
             piano_roll_auto: Vec::new(),
+            pr_auto_drag_index: None,
             color_picker_open: false,
             color_apply_to_track: true,
             settings: crate::dialogs_settings::SettingsDialogVm::default(),
@@ -316,6 +317,7 @@ impl StudioViewModel {
                 .map(|pt| AutoPointVm {
                     tick: pt.tick.0 as f64,
                     value: pt.value as f32,
+                    hold: pt.shape == purloom_core::Shape::Hold,
                 })
                 .collect();
             let mut auto_targets = vec!["Volume".to_owned(), "Pan".to_owned()];

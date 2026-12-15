@@ -15,6 +15,7 @@ use crate::arranger::{
     ArrangerLayout, ArrangerRowLayout, ID_ARM_BASE, ID_AUTO_BASE, ID_CLIP_BASE, ID_GAIN_BASE,
     ID_MUTE_BASE, ID_SOLO_BASE, TRACK_HEADER_W,
 };
+use crate::automation_curve::AutomationPlot;
 use crate::snapshot::{ClipKindVm, ClipVm, EditTool, StudioViewModel, TrackKindVm, TrackVm};
 use crate::track_identity::{self, TrackIdentity};
 
@@ -850,18 +851,18 @@ fn paint_auto_lane(
         radius: 0.0,
         color: auto_col.with_alpha(if dark_scenic_timeline { 0.08 } else { 0.05 }),
     });
-    if tr.auto_points.len() >= 2 {
+    if !tr.auto_points.is_empty() {
+        let plot = AutomationPlot::arranger(
+            row.lane,
+            vp.x_to_tick(row.lane.x),
+            vp.x_to_tick(row.lane.right()),
+            tr.auto_scale(),
+        );
+        let samples = plot.samples(&tr.auto_points);
         let mut stroke_p = PathData::new();
         let mut fill_p = PathData::new();
-        let pad = 8.0;
-        let usable = (row.lane.height - pad * 2.0).max(4.0);
-        let mut pts = Vec::with_capacity(tr.auto_points.len());
-        for (i, ap) in tr.auto_points.iter().enumerate() {
-            let pt = Point::new(
-                vp.tick_to_x(ap.tick),
-                row.lane.bottom() - pad - tr.auto_scale().norm(ap.value) * usable,
-            );
-            pts.push(pt);
+        for (i, sample) in samples.iter().enumerate() {
+            let pt = sample.point;
             if i == 0 {
                 stroke_p.move_to(pt);
                 fill_p.move_to(Point::new(pt.x, row.lane.bottom()));
@@ -871,8 +872,8 @@ fn paint_auto_lane(
                 fill_p.line_to(pt);
             }
         }
-        if let Some(last) = pts.last() {
-            fill_p.line_to(Point::new(last.x, row.lane.bottom()));
+        if let Some(last) = samples.last() {
+            fill_p.line_to(Point::new(last.point.x, row.lane.bottom()));
             fill_p.close();
         }
         ctx.cmds.push(Command::Path {
@@ -888,7 +889,8 @@ fn paint_auto_lane(
             fill: None,
             stroke: Some(st),
         });
-        for pt in pts {
+        for sample in samples.into_iter().filter(|s| s.index.is_some()) {
+            let pt = plot.ring(sample);
             ctx.cmds.push(Command::Circle {
                 center: pt,
                 radius: 3.0,

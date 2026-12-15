@@ -5,6 +5,7 @@ use purloom_ui_core::{springs, Modifiers, PointerButton, WidgetId, PPQ};
 use purloom_widgets::{db_to_fader_norm, fader_norm_to_db};
 
 use crate::arranger::{self, ArrangerLayout};
+use crate::automation_curve::{AutomationHandle, AutomationPlot};
 use crate::comping::{self, CompLayout};
 use crate::device_dock::{self, DockLayout};
 use crate::inspector;
@@ -593,18 +594,18 @@ impl V2Workbench {
                 }
             }
             if id == piano_roll::ID_PR_AUTO_PLOT {
-                let ap = pl.auto_plot;
-                let (tick, val) =
-                    piano_roll::auto_point_at(ap, pl.clip_start_beat, pl.clip_beats, pos);
-                let Some(track) = self.vm.piano_roll_track() else {
+                if self.vm.piano_roll_track().is_none() {
                     return;
-                };
-                let val = track.auto_scale().value(val);
+                }
+                let plot = AutomationPlot::piano(pl, &self.vm);
+                if let Some(handle) = AutomationHandle::begin(plot, &self.vm, pos) {
+                    self.drag = Some(ActiveDrag::PrAutoHandle(handle));
+                    return;
+                }
+                let (tick, val) = plot.read(pos);
                 self.drag = Some(ActiveDrag::PrAutoPoint {
                     clip_id: self.vm.selected_clip_id,
-                    plot: ap,
-                    clip_start_beat: pl.clip_start_beat,
-                    clip_beats: pl.clip_beats,
+                    plot,
                     start_points: self.vm.piano_roll_auto.clone(),
                     cur_tick: tick,
                     cur_val: val,

@@ -170,6 +170,13 @@ pub(crate) fn upsert_auto_point(points: &mut Vec<AutoPointVm>, tick: f64, value:
     let tick = tick.round();
     match points.binary_search_by(|p| p.tick.total_cmp(&tick)) {
         Ok(i) => points[i].value = value,
-        Err(i) => points.insert(i, AutoPointVm { tick, value }),
+        Err(i) => points.insert(
+            i,
+            AutoPointVm {
+                tick,
+                value,
+                hold: false,
+            },
+        ),
     }
 }
