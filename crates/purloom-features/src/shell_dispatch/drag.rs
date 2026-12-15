@@ -472,16 +472,29 @@ fn apply_note_expr_to_vm(
     t_frac: f32,
     point_idx: Option<usize>,
 ) {
+    if let Some(idx) = point_idx {
+        if let Some(pt) = note.mpe_curve.get_mut(idx) {
+            pt.1 = norm.clamp(0.0, 1.0);
+        }
+        return;
+    }
     match lane {
         ExprLaneKind::Velocity => {
             note.velocity = value.round().clamp(1.0, 127.0) as u8;
             return;
         }
-        ExprLaneKind::Chance => note.chance = value.clamp(0.0, 1.0),
+        ExprLaneKind::Chance => {
+            note.chance = value.clamp(0.0, 1.0);
+            return;
+        }
         ExprLaneKind::Gain => {
             note.gain_db = value.clamp(-piano_roll::EXPR_GAIN_MAX_DB, piano_roll::EXPR_GAIN_MAX_DB);
+            return;
         }
-        ExprLaneKind::Pan => note.pan = value.clamp(-1.0, 1.0),
+        ExprLaneKind::Pan => {
+            note.pan = value.clamp(-1.0, 1.0);
+            return;
+        }
         ExprLaneKind::Timbre => note.timbre = value.clamp(0.0, 1.0),
         ExprLaneKind::Pressure => note.pressure = value.clamp(0.0, 1.0),
         ExprLaneKind::Pitch => {
@@ -493,14 +506,14 @@ fn apply_note_expr_to_vm(
     }
     let y_norm = norm.clamp(0.0, 1.0);
     let tf = t_frac.clamp(0.0, 1.0);
-    if let Some(idx) = point_idx {
-        if let Some(pt) = note.mpe_curve.get_mut(idx) {
-            pt.1 = y_norm;
-            return;
-        }
-    }
     if note.mpe_curve.is_empty() {
         note.mpe_curve = vec![(0.0, y_norm), (1.0, y_norm)];
+    } else if tf < 0.12
+        && note.mpe_curve.len() == 2
+        && (note.mpe_curve[0].1 - note.mpe_curve[1].1).abs() < 1.0e-5
+    {
+        note.mpe_curve[0].1 = y_norm;
+        note.mpe_curve[1].1 = y_norm;
     } else if let Some(existing) = note.mpe_curve.iter_mut().find(|p| (p.0 - tf).abs() < 0.12) {
         existing.1 = y_norm;
     } else {
@@ -837,46 +850,23 @@ impl V2Workbench {
                 lane,
                 cur_vel,
                 cur_val,
-                point_idx,
                 ..
             }) => {
-                let target_ids: Vec<u64> = if point_idx.is_none() && *lane != ExprLaneKind::Velocity
-                {
-                    if let Some(primary) = self.vm.midi_notes.iter().find(|n| n.id == *note_id) {
-                        if !primary.selected {
-                            let sb = primary.start_beat;
-                            self.vm
-                                .midi_notes
-                                .iter()
-                                .filter(|n| !n.selected && (n.start_beat - sb).abs() < 1e-4)
-                                .map(|n| n.id)
-                                .collect()
-                        } else {
-                            vec![*note_id]
-                        }
-                    } else {
-                        vec![*note_id]
-                    }
+                if *lane == ExprLaneKind::Velocity {
+                    actions.push(V2Action::SetNoteVelocity {
+                        clip_id: *clip_id,
+                        note_id: *note_id,
+                        velocity: *cur_vel,
+                        phase,
+                    });
                 } else {
-                    vec![*note_id]
-                };
-                for nid in target_ids {
-                    if *lane == ExprLaneKind::Velocity {
-                        actions.push(V2Action::SetNoteVelocity {
-                            clip_id: *clip_id,
-                            note_id: nid,
-                            velocity: *cur_vel,
-                            phase,
-                        });
-                    } else {
-                        actions.push(V2Action::SetNoteExpression {
-                            clip_id: *clip_id,
-                            note_id: nid,
-                            lane: *lane,
-                            value: *cur_val,
-                            phase,
-                        });
-                    }
+                    actions.push(V2Action::SetNoteExpression {
+                        clip_id: *clip_id,
+                        note_id: *note_id,
+                        lane: *lane,
+                        value: *cur_val,
+                        phase,
+                    });
                 }
             }
             _ => {}
@@ -2180,49 +2170,24 @@ impl V2Workbench {
                 lane,
                 plot,
                 point_idx,
+                orig_val,
                 ..
             }) => {
                 let norm = piano_roll::expr_y_to_norm(plot, pos.y);
                 let domain_val = piano_roll::expr_norm_to_value(lane, norm);
                 let vel = domain_val.round().clamp(1.0, 127.0) as u8;
-                let t_frac = if let Some(pl) = pr_l {
-                    let beat_w = pl.beat_width();
-                    let beat = (pos.x - plot.x) / beat_w;
-                    self.vm
-                        .midi_notes
-                        .iter()
-                        .find(|n| n.id == note_id)
-                        .map_or(0.5, |n| {
-                            ((beat - n.start_beat) / n.len_beats.max(0.01)).clamp(0.0, 1.0)
-                        })
-                } else {
-                    0.5
+                let Some(note) = self.vm.midi_notes.iter_mut().find(|n| n.id == note_id) else {
+                    return;
                 };
-                let target_ids: Vec<u64> = if point_idx.is_none() && lane != ExprLaneKind::Velocity
-                {
-                    if let Some(primary) = self.vm.midi_notes.iter().find(|n| n.id == note_id) {
-                        if !primary.selected {
-                            let sb = primary.start_beat;
-                            self.vm
-                                .midi_notes
-                                .iter()
-                                .filter(|n| !n.selected && (n.start_beat - sb).abs() < 1e-4)
-                                .map(|n| n.id)
-                                .collect()
-                        } else {
-                            vec![note_id]
-                        }
-                    } else {
-                        vec![note_id]
-                    }
+                let t_frac = pr_l.as_ref().map_or(0., |pl| {
+                    piano_roll::expression_drag_fraction(plot, note, pl.beat_width(), pos.x)
+                });
+                apply_note_expr_to_vm(note, lane, domain_val, norm, t_frac, point_idx);
+                let value = if point_idx.is_some() {
+                    orig_val
                 } else {
-                    vec![note_id]
+                    domain_val
                 };
-                for &nid in &target_ids {
-                    if let Some(n) = self.vm.midi_notes.iter_mut().find(|n| n.id == nid) {
-                        apply_note_expr_to_vm(n, lane, domain_val, norm, t_frac, point_idx);
-                    }
-                }
                 if let Some(ActiveDrag::NoteExpr {
                     cur_vel, cur_val, ..
                 }) = &mut self.drag
@@ -2230,30 +2195,32 @@ impl V2Workbench {
                     if lane == ExprLaneKind::Velocity {
                         *cur_vel = vel;
                     }
-                    *cur_val = domain_val;
+                    *cur_val = value;
                 }
                 if lane == ExprLaneKind::Velocity {
                     self.workspace.hover_hint = Some(format!("力度  {vel} · Esc 取消"));
-                    for nid in target_ids {
-                        actions.push(V2Action::SetNoteVelocity {
-                            clip_id,
-                            note_id: nid,
-                            velocity: vel,
-                            phase: ControlPhase::Update,
-                        });
-                    }
+                    actions.push(V2Action::SetNoteVelocity {
+                        clip_id,
+                        note_id,
+                        velocity: vel,
+                        phase: ControlPhase::Update,
+                    });
                 } else {
-                    self.workspace.hover_hint =
-                        Some(format!("{lane:?}  {domain_val:.2} · Esc 取消"));
-                    for nid in target_ids {
-                        actions.push(V2Action::SetNoteExpression {
-                            clip_id,
-                            note_id: nid,
-                            lane,
-                            value: domain_val,
-                            phase: ControlPhase::Update,
-                        });
-                    }
+                    let label = piano_roll::lane_label(lane);
+                    let reading = match lane {
+                        ExprLaneKind::Pitch => format!("{:+.1} st", domain_val / 100.),
+                        ExprLaneKind::Gain => format!("{domain_val:+.1} dB"),
+                        ExprLaneKind::Pan => format!("{:+.0}%", domain_val * 100.),
+                        _ => format!("{:.0}%", domain_val * 100.),
+                    };
+                    self.workspace.hover_hint = Some(format!("{label}  {reading} · Esc 取消"));
+                    actions.push(V2Action::SetNoteExpression {
+                        clip_id,
+                        note_id,
+                        lane,
+                        value,
+                        phase: ControlPhase::Update,
+                    });
                 }
             }
             Some(ActiveDrag::BrowserItem { name, .. }) => {

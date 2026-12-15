@@ -62,6 +62,15 @@ fn note_stem_x(plot: Rect, start_beat: f32, beat_w: f32) -> f32 {
     (plot.x + start_beat * beat_w).clamp(min_x, max_x)
 }
 
+pub(crate) fn expression_drag_fraction(plot: Rect, note: &MidiNoteVm, beat_w: f32, x: f32) -> f32 {
+    let stem = note_stem_x(plot, note.start_beat, beat_w);
+    if (x - stem).abs() <= 5. {
+        return 0.;
+    }
+    let start = plot.x + note.start_beat * beat_w;
+    ((x - start) / (note.len_beats * beat_w).max(0.01)).clamp(0., 1.)
+}
+
 fn expression_x(plot: Rect, note: &MidiNoteVm, beat_w: f32, fraction: f32) -> f32 {
     let beat = note.start_beat + note.len_beats * finite_clamp(fraction, 0.0, 1.0, 0.0);
     note_stem_x(plot, beat, beat_w)
@@ -100,7 +109,7 @@ pub const fn expr_point_child_id(note_id: u64, point_idx: usize) -> u64 {
 /// Projects a note's real per-note value for `lane` into `[0.0, 1.0]` (`0.5` = zero for bipolar lanes).
 pub fn expr_note_norm(note: &MidiNoteVm, lane: ExprLaneKind) -> f32 {
     let raw = match lane {
-        ExprLaneKind::Velocity => f32::from(note.velocity) / 127.0,
+        ExprLaneKind::Velocity => (f32::from(note.velocity) - 1.0) / 126.0,
         ExprLaneKind::Chance => note.chance,
         ExprLaneKind::Gain => (note.gain_db / EXPR_GAIN_MAX_DB) * 0.5 + 0.5,
         ExprLaneKind::Pan => note.pan * 0.5 + 0.5,
@@ -140,19 +149,10 @@ pub fn expr_norm_to_y(plot: Rect, norm: f32) -> f32 {
 
 /// Returns true when `note.mpe_curve` carries active multi-point expression data for `lane`.
 pub(crate) fn note_has_lane_mpe_curve(note: &MidiNoteVm, lane: ExprLaneKind) -> bool {
-    if note.mpe_curve.len() < 2 {
-        return false;
-    }
-    match lane {
-        ExprLaneKind::Timbre => true,
-        ExprLaneKind::Pressure => {
-            note.pressure > 1e-3
-                || ((note.timbre - 0.5).abs() <= 1e-3
-                    && note.mpe_curve.iter().any(|&(_, v)| v > 1e-3))
-        }
-        ExprLaneKind::Pitch => note.pitch_bend_cents.abs() > 0.5,
-        _ => false,
-    }
+    matches!(
+        lane,
+        ExprLaneKind::Timbre | ExprLaneKind::Pressure | ExprLaneKind::Pitch
+    ) && note.mpe_curve.len() >= 2
 }
 
 pub(crate) fn layout_lower_lanes(
@@ -207,18 +207,47 @@ pub(crate) fn layout_lower_lanes(
         let beat_w = plot.width / clip_beats.max(1.0);
         let mut stems = Vec::with_capacity(vm.midi_notes.len());
         let mut points = Vec::new();
-        for sel_pass in [false, true] {
-            for note in vm.midi_notes.iter().filter(|n| n.selected == sel_pass) {
-                let sx = note_stem_x(plot, note.start_beat, beat_w);
-                stems.push((note.id, Rect::new(sx - 5.0, plot.y, 10.0, plot.height)));
-                if note_has_lane_mpe_curve(note, vm.expr_lane) {
-                    for (pt_idx, &(tn, val)) in note.mpe_curve.iter().enumerate() {
-                        let px = expression_x(plot, note, beat_w, tn);
-                        if (px - sx).abs() <= 8.0 {
-                            continue;
+        let mut levels = Vec::new();
+        let y_for = |note: &MidiNoteVm| {
+            let norm = note
+                .mpe_curve
+                .first()
+                .map_or_else(|| expr_note_norm(note, vm.expr_lane), |p| p.1);
+            expr_norm_to_y(plot, norm)
+        };
+        for chord in vm.midi_notes.chunk_by(|a, b| a.start_beat == b.start_beat) {
+            levels.clear();
+            if chord.len() > 1 {
+                levels.extend(chord.iter().map(y_for));
+                levels.sort_unstable_by(f32::total_cmp);
+                levels.dedup();
+            }
+            for sel_pass in [false, true] {
+                for note in chord.iter().rev().filter(|n| n.selected == sel_pass) {
+                    let sx = note_stem_x(plot, note.start_beat, beat_w);
+                    let mut sr = Rect::new(sx - 5., plot.y, 10., plot.height);
+                    if levels.len() > 1 {
+                        let y = y_for(note);
+                        let i = levels.partition_point(|p| *p < y);
+                        let top = if i == 0 {
+                            plot.y
+                        } else {
+                            (levels[i - 1] + y) / 2.
+                        };
+                        let bottom = levels.get(i + 1).map_or(plot.bottom(), |v| (v + y) / 2.);
+                        sr.y = top;
+                        sr.height = bottom - top;
+                    }
+                    stems.push((note.id, sr));
+                    if note_has_lane_mpe_curve(note, vm.expr_lane) {
+                        for (pt_idx, &(tn, val)) in note.mpe_curve.iter().enumerate() {
+                            let px = expression_x(plot, note, beat_w, tn);
+                            if (px - sx).abs() <= 8.0 {
+                                continue;
+                            }
+                            let py = expr_norm_to_y(plot, finite_clamp(val, 0.0, 1.0, 0.5));
+                            points.push((note.id, pt_idx, Rect::new(px - 4.0, py - 4.0, 8.0, 8.0)));
                         }
-                        let py = expr_norm_to_y(plot, finite_clamp(val, 0.0, 1.0, 0.5));
-                        points.push((note.id, pt_idx, Rect::new(px - 4.0, py - 4.0, 8.0, 8.0)));
                     }
                 }
             }
@@ -351,22 +380,27 @@ fn lane_accent(kind: ExprLaneKind, track_color: Color, pal: &Palette, theme: The
 }
 
 fn lane_has_activity(kind: ExprLaneKind, notes: &[MidiNoteVm]) -> bool {
+    let has_curve = |n: &MidiNoteVm| {
+        n.envelopes
+            .as_ref()
+            .is_some_and(|e| !e.points(kind).is_empty())
+    };
     match kind {
         ExprLaneKind::Velocity => !notes.is_empty(),
         ExprLaneKind::Chance => notes.iter().any(|n| (n.chance - 1.0).abs() > 1e-3),
         ExprLaneKind::Gain => notes.iter().any(|n| n.gain_db.abs() > 1e-2),
         ExprLaneKind::Pan => notes.iter().any(|n| n.pan.abs() > 1e-3),
-        ExprLaneKind::Timbre => notes
+        ExprLaneKind::Timbre => notes.iter().any(|n| n.timbre > 1e-3 || has_curve(n)),
+        ExprLaneKind::Pressure => notes.iter().any(|n| n.pressure > 1e-3 || has_curve(n)),
+        ExprLaneKind::Pitch => notes
             .iter()
-            .any(|n| (n.timbre - 0.5).abs() > 1e-3 || !n.mpe_curve.is_empty()),
-        ExprLaneKind::Pressure => notes.iter().any(|n| n.pressure > 1e-3),
-        ExprLaneKind::Pitch => notes.iter().any(|n| n.pitch_bend_cents.abs() > 0.5),
+            .any(|n| n.pitch_bend_cents.abs() > 0.5 || has_curve(n)),
     }
 }
 
 fn lane_axis_labels(kind: ExprLaneKind) -> (&'static str, &'static str, &'static str) {
     match kind {
-        ExprLaneKind::Velocity => ("127", "64", "0"),
+        ExprLaneKind::Velocity => ("127", "64", "1"),
         ExprLaneKind::Chance | ExprLaneKind::Timbre | ExprLaneKind::Pressure => {
             ("100%", "50%", "0%")
         }
@@ -523,7 +557,12 @@ fn paint_expression_section(
 
     let beat_w = ep.width / layout.clip_beats.max(1.0);
     for sel_pass in [false, true] {
-        for note in vm.midi_notes.iter().filter(|n| n.selected == sel_pass) {
+        for note in vm
+            .midi_notes
+            .chunk_by(|a, b| a.start_beat == b.start_beat)
+            .flat_map(|chord| chord.iter().rev())
+            .filter(|n| n.selected == sel_pass)
+        {
             paint_expr_note(
                 ctx,
                 ep,
@@ -608,6 +647,20 @@ fn paint_expr_note(
     let stem_id = ID_PR_EXPR_STEM_BASE.child(note.id);
     let hovered = input.hovered() == Some(stem_id) || input.is_dragging(stem_id);
     let active = note.selected || hovered;
+    if !active
+        && matches!(
+            lane,
+            ExprLaneKind::Timbre | ExprLaneKind::Pressure | ExprLaneKind::Pitch
+        )
+        && !lane_has_activity(lane, std::slice::from_ref(note))
+    {
+        ctx.cmds.push(Command::Circle {
+            center: Point::new(sx, sy),
+            radius: 1.8,
+            color: pal.muted.with_alpha(0.62),
+        });
+        return;
+    }
     let base_col = if note.selected { pal.select } else { lane_col };
     let col = if hovered {
         base_col.mix(pal.raised, 0.22)
@@ -705,7 +758,7 @@ fn paint_expr_note(
         }
         ExprLaneKind::Timbre => {
             if note_has_lane_mpe_curve(note, lane) {
-                paint_note_mpe_curve(ctx, ep, note, beat_w, inner_bot, col, input);
+                paint_note_mpe_curve(ctx, ep, note, beat_w, lane, col, input);
             } else {
                 let w = (ex - sx).max(0.5);
                 push_rect(
@@ -733,7 +786,7 @@ fn paint_expr_note(
         }
         ExprLaneKind::Pressure => {
             if note_has_lane_mpe_curve(note, lane) {
-                paint_note_mpe_curve(ctx, ep, note, beat_w, inner_bot, col, input);
+                paint_note_mpe_curve(ctx, ep, note, beat_w, lane, col, input);
             } else {
                 let w = (ex - sx).max(0.5);
                 push_rect(
@@ -760,7 +813,7 @@ fn paint_expr_note(
         }
         ExprLaneKind::Pitch => {
             if note_has_lane_mpe_curve(note, lane) {
-                paint_note_mpe_curve(ctx, ep, note, beat_w, mid_y, col, input);
+                paint_note_mpe_curve(ctx, ep, note, beat_w, lane, col, input);
             } else {
                 let w = (ex - sx).max(0.5);
                 let delta = (sy - mid_y).abs();
@@ -795,34 +848,77 @@ fn paint_expr_note(
     }
 }
 
+pub(super) fn curve_paths(
+    note: &MidiNoteVm,
+    lane: ExprLaneKind,
+    baseline: f32,
+    map: impl Fn(f32, f32) -> Point,
+) -> (PathData, PathData) {
+    use purloom_core::{eval_curve_progress, SegmentCurve};
+    let mut stroke = PathData::new();
+    let mut fill = PathData::new();
+    let Some(&(t, v)) = note.mpe_curve.first() else {
+        return (fill, stroke);
+    };
+    let mut prev = map(t, v);
+    stroke.move_to(prev);
+    fill.move_to(Point::new(prev.x, baseline)).line_to(prev);
+    for pair in note.mpe_curve.windows(2) {
+        let (at, _) = pair[0];
+        let (t, v) = pair[1];
+        let next = map(t, v);
+        let shape = note
+            .envelopes
+            .as_deref()
+            .and_then(|env| {
+                let source = env.points(lane);
+                let tick = (at * env.length_ticks as f32).round() as i64;
+                source
+                    .binary_search_by_key(&tick, |bp| bp.offset_ticks.0)
+                    .ok()
+                    .map(|idx| source[idx].curve)
+            })
+            .unwrap_or_default();
+        let mut add = |p| {
+            stroke.line_to(p);
+            fill.line_to(p);
+        };
+        match shape {
+            SegmentCurve::Linear => {}
+            SegmentCurve::Hold => add(Point::new(next.x, prev.y)),
+            _ => {
+                let steps = ((next.x - prev.x) / 3.).ceil().clamp(4., 48.) as usize;
+                for i in 1..steps {
+                    let t = i as f32 / steps as f32;
+                    let u = eval_curve_progress(f64::from(t), shape) as f32;
+                    add(Point::new(
+                        prev.x + (next.x - prev.x) * t,
+                        prev.y + (next.y - prev.y) * u,
+                    ));
+                }
+            }
+        }
+        add(next);
+        prev = next;
+    }
+    fill.line_to(Point::new(prev.x, baseline)).close();
+    (fill, stroke)
+}
+
 fn paint_note_mpe_curve(
     ctx: &mut PaintCtx<'_>,
     ep: Rect,
     note: &MidiNoteVm,
     beat_w: f32,
-    baseline_y: f32,
+    lane: ExprLaneKind,
     col: Color,
     input: &InputState,
 ) {
     let pal = ctx.palette;
-    let mut fill_p = PathData::new();
-    let mut stroke_p = PathData::new();
-    let mut last_x = ep.x;
-    for (pt_idx, &(tn, val)) in note.mpe_curve.iter().enumerate() {
-        let px = expression_x(ep, note, beat_w, tn);
-        let py = expr_norm_to_y(ep, finite_clamp(val, 0.0, 1.0, 0.5));
-        last_x = px;
-        if pt_idx == 0 {
-            stroke_p.move_to(Point::new(px, py));
-            fill_p.move_to(Point::new(px, baseline_y));
-            fill_p.line_to(Point::new(px, py));
-        } else {
-            stroke_p.line_to(Point::new(px, py));
-            fill_p.line_to(Point::new(px, py));
-        }
-    }
-    fill_p.line_to(Point::new(last_x, baseline_y));
-    fill_p.close();
+    let baseline = expr_norm_to_y(ep, if expr_lane_is_bipolar(lane) { 0.5 } else { 0. });
+    let (fill_p, stroke_p) = curve_paths(note, lane, baseline, |tn, val| {
+        Point::new(expression_x(ep, note, beat_w, tn), expr_norm_to_y(ep, val))
+    });
     ctx.cmds.push(Command::Path {
         path: Arc::new(fill_p),
         fill: Some(col.with_alpha(if note.selected { 0.22 } else { 0.14 })),
@@ -869,24 +965,23 @@ fn paint_center_ring(ctx: &mut PaintCtx<'_>, center: Point, r: f32, stroke: Colo
 
 fn format_pan_value(pan: f32) -> String {
     if pan.abs() < 0.01 {
-        "声像 C".to_owned()
+        "C".to_owned()
     } else if pan > 0.0 {
-        format!("声像 {:.0}R", pan * 100.0)
+        format!("R{:.0}", pan * 100.0)
     } else {
-        format!("声像 {:.0}L", -pan * 100.0)
+        format!("L{:.0}", -pan * 100.0)
     }
 }
 
-fn format_single_note_expr(note: &MidiNoteVm, lane: ExprLaneKind) -> String {
-    let p_lbl = pitch_label(note.pitch).unwrap_or_else(|| format!("#{}", note.pitch));
+pub(crate) fn note_expr_reading(lane: ExprLaneKind, note: &MidiNoteVm) -> String {
     match lane {
-        ExprLaneKind::Velocity => format!("{p_lbl} · 力度 {}", note.velocity),
-        ExprLaneKind::Chance => format!("{p_lbl} · 概率 {:.0}%", note.chance * 100.0),
-        ExprLaneKind::Gain => format!("{p_lbl} · 增益 {:+.1} dB", note.gain_db),
-        ExprLaneKind::Pan => format!("{p_lbl} · {}", format_pan_value(note.pan)),
-        ExprLaneKind::Timbre => format!("{p_lbl} · 音色 {:.0}%", note.timbre * 100.0),
-        ExprLaneKind::Pressure => format!("{p_lbl} · 压力 {:.0}%", note.pressure * 100.0),
-        ExprLaneKind::Pitch => format!("{p_lbl} · 音高 {:+.1} st", note.pitch_bend_cents / 100.0),
+        ExprLaneKind::Velocity => note.velocity.to_string(),
+        ExprLaneKind::Chance => format!("{:.0}%", note.chance * 100.0),
+        ExprLaneKind::Gain => format!("{:+.1} dB", note.gain_db),
+        ExprLaneKind::Pan => format_pan_value(note.pan),
+        ExprLaneKind::Timbre => format!("{:.0}%", note.timbre * 100.0),
+        ExprLaneKind::Pressure => format!("{:.0}%", note.pressure * 100.0),
+        ExprLaneKind::Pitch => format!("{:+.1} st", note.pitch_bend_cents / 100.0),
     }
 }
 
@@ -914,7 +1009,10 @@ fn format_group_expr(notes: &[&MidiNoteVm], lane: ExprLaneKind) -> String {
                 notes.iter().map(|n| n.gain_db).sum::<f32>() / count
             )
         }
-        ExprLaneKind::Pan => format_pan_value(notes.iter().map(|n| n.pan).sum::<f32>() / count),
+        ExprLaneKind::Pan => format!(
+            "声像 {}",
+            format_pan_value(notes.iter().map(|n| n.pan).sum::<f32>() / count)
+        ),
         ExprLaneKind::Timbre => {
             format!(
                 "音色 {:.0}%",
@@ -940,6 +1038,46 @@ fn format_group_expr(notes: &[&MidiNoteVm], lane: ExprLaneKind) -> String {
     }
 }
 
+pub(crate) fn breakpoint_reading(lane: ExprLaneKind, norm: f32) -> String {
+    if lane == ExprLaneKind::Pitch {
+        format!("{:+.1} st", expr_norm_to_value(lane, norm) / 100.)
+    } else {
+        format!("{:.0}%", norm * 100.)
+    }
+}
+
+fn hovered_expression(
+    vm: &StudioViewModel,
+    input: &InputState,
+    lane: ExprLaneKind,
+    compact: bool,
+) -> Option<String> {
+    let id = input.captured().or_else(|| input.hovered())?;
+    for note in &vm.midi_notes {
+        let stem = ID_PR_EXPR_STEM_BASE.child(note.id);
+        let pitch = || pitch_label(note.pitch).unwrap_or_else(|| format!("#{}", note.pitch));
+        if note_has_lane_mpe_curve(note, lane) {
+            for (idx, &(_, value)) in note.mpe_curve.iter().enumerate() {
+                if (idx == 0 && id == stem)
+                    || id == ID_PR_EXPR_POINT_BASE.child(expr_point_child_id(note.id, idx))
+                {
+                    return Some(format!("{} · {}", pitch(), breakpoint_reading(lane, value)));
+                }
+            }
+        }
+        if id == stem {
+            let value = note_expr_reading(lane, note);
+            let text = if compact {
+                format!("{} · {value}", pitch())
+            } else {
+                format!("{} · {} {value}", pitch(), lane_label(lane))
+            };
+            return Some(text);
+        }
+    }
+    None
+}
+
 fn paint_expr_summary_badge(
     ctx: &mut PaintCtx<'_>,
     ep: Rect,
@@ -948,12 +1086,10 @@ fn paint_expr_summary_badge(
     lane: ExprLaneKind,
     lane_col: Color,
 ) {
-    let hovered_note = vm.midi_notes.iter().find(|n| {
-        let sid = ID_PR_EXPR_STEM_BASE.child(n.id);
-        input.hovered() == Some(sid) || input.is_dragging(sid)
-    });
-    let badge_txt = if let Some(n) = hovered_note {
-        format_single_note_expr(n, lane)
+    let hovered = hovered_expression(vm, input, lane, ep.width < 128.);
+    let is_hovered = hovered.is_some();
+    let badge_txt = if let Some(text) = hovered {
+        text
     } else {
         let sel: Vec<&MidiNoteVm> = vm.midi_notes.iter().filter(|n| n.selected).collect();
         let target: Vec<&MidiNoteVm> = if sel.is_empty() {
@@ -983,7 +1119,7 @@ fn paint_expr_summary_badge(
             ctx.cmds,
         );
     }
-    let bg = if hovered_note.is_some() {
+    let bg = if is_hovered {
         pal.select
     } else {
         pal.sheet.mix(lane_col, 0.14)
@@ -994,11 +1130,7 @@ fn paint_expr_summary_badge(
         &type_scale::CAPTION_10,
         pill,
         TextAlign::Center,
-        if hovered_note.is_some() {
-            pal.on_primary
-        } else {
-            pal.ink
-        },
+        if is_hovered { pal.on_primary } else { pal.ink },
         ctx.cmds,
     );
 }

@@ -8,8 +8,9 @@ use purloom_widgets::{FilterMode, OscWave};
 use super::types::{
     device_kind_from_id, BrowserItemVm, ClipWarpVm, CompTakeVm, ContainerCellVm, ContainerLayerVm,
     DeviceContainerVm, DeviceGraphVm, DeviceParamVm, DevicePresetVm, DeviceSurfaceVm,
-    DeviceViewportKind, DeviceVm, GraphNodeVm, GraphPortDomainVm, GraphPortVm, GraphWireVm,
-    MidiNoteVm, SendVm, StudioViewModel, SurfaceControlVm, SurfaceWidgetKindVm, TrackKindVm,
+    DeviceViewportKind, DeviceVm, ExprLaneKind, GraphNodeVm, GraphPortDomainVm, GraphPortVm,
+    GraphWireVm, MidiNoteVm, NoteEnvelopesVm, SendVm, StudioViewModel, SurfaceControlVm,
+    SurfaceWidgetKindVm, TrackKindVm,
 };
 
 pub fn infer_viewport_kind(kind: &super::types::DeviceKindVm) -> DeviceViewportKind {
@@ -815,6 +816,14 @@ pub fn project_sends_for_track(project: &Project, track_id: u64) -> Vec<SendVm> 
 }
 
 pub fn project_notes_for_clip(project: &Project, clip_id: u64) -> Vec<MidiNoteVm> {
+    project_notes_for_lane(project, clip_id, ExprLaneKind::Timbre)
+}
+
+pub(super) fn project_notes_for_lane(
+    project: &Project,
+    clip_id: u64,
+    lane: ExprLaneKind,
+) -> Vec<MidiNoteVm> {
     let Some(nc) = project.note_clip(ClipId(clip_id)) else {
         return Vec::new();
     };
@@ -822,21 +831,21 @@ pub fn project_notes_for_clip(project: &Project, clip_id: u64) -> Vec<MidiNoteVm
         .iter()
         .map(|n| {
             let expr = project.note_expression(n.id);
-            let note_len = n.length.0.max(1) as f32;
-            let mpe_curve = expr
-                .map(|e| {
-                    e.timbre_envelope
-                        .iter()
-                        .map(|bp| {
-                            (
-                                (bp.offset_ticks.0 as f32 / note_len).clamp(0.0, 1.0),
-                                bp.value,
-                            )
-                        })
-                        .collect()
+            let envelopes = expr
+                .filter(|e| {
+                    !(e.timbre_envelope.is_empty()
+                        && e.pressure_envelope.is_empty()
+                        && e.pitch_envelope.is_empty())
                 })
-                .unwrap_or_default();
-            MidiNoteVm {
+                .map(|e| {
+                    Box::new(NoteEnvelopesVm {
+                        length_ticks: n.length.0.max(1),
+                        timbre: e.timbre_envelope.clone(),
+                        pressure: e.pressure_envelope.clone(),
+                        pitch: e.pitch_envelope.clone(),
+                    })
+                });
+            let mut note = MidiNoteVm {
                 id: n.id.0,
                 start_beat: (n.start.0 as f64 / PPQ) as f32,
                 len_beats: ((n.length.0 as f64) / PPQ).max(0.01) as f32,
@@ -846,12 +855,15 @@ pub fn project_notes_for_clip(project: &Project, clip_id: u64) -> Vec<MidiNoteVm
                 chance: expr.map_or(1.0, |e| e.chance),
                 gain_db: expr.map_or(0.0, |e| e.gain_db),
                 pan: expr.map_or(0.0, |e| e.pan),
-                timbre: expr.map_or(0.5, |e| e.timbre),
+                timbre: expr.map_or(0.0, |e| e.timbre),
                 pressure: expr.map_or(0.0, |e| e.pressure),
                 pitch_bend_cents: expr.map_or(0.0, |e| e.pitch_bend_cents),
                 selected: false,
-                mpe_curve,
-            }
+                envelopes,
+                mpe_curve: Vec::new(),
+            };
+            note.project_curve(lane);
+            note
         })
         .collect()
 }

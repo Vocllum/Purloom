@@ -141,6 +141,7 @@ mod media {
                     pressure: if sel { 0.71 } else { 0.0 },
                     pitch_bend_cents: 0.0,
                     selected: sel,
+                    envelopes: None,
                     mpe_curve,
                 }
             })

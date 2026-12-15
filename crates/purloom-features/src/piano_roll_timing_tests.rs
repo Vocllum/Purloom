@@ -742,3 +742,135 @@ fn short_docks_keep_notes_and_the_grid_inside_the_preview() {
         }
     }
 }
+
+#[test]
+fn note_preview_and_expression_plot_keep_hold_then_s_curve_shapes() {
+    use crate::snapshot::NoteEnvelopesVm;
+    use purloom_core::{eval_curve_progress, ExprBreakpoint, SegmentCurve, Tick};
+    use purloom_gfx::PathVerb;
+    let mut vm = score(8.);
+    vm.midi_notes.truncate(1);
+    vm.pr_fold = true;
+    vm.expr_lane = ExprLaneKind::Timbre;
+    let n = &mut vm.midi_notes[0];
+    n.start_beat = 1.;
+    n.len_beats = 4.;
+    n.selected = true;
+    let mut pts = vec![
+        ExprBreakpoint::new(Tick(0), 0.1),
+        ExprBreakpoint::new(Tick(1920), 0.9),
+        ExprBreakpoint::new(Tick(3840), 0.2),
+    ];
+    pts[0].curve = SegmentCurve::Hold;
+    let s = SegmentCurve::SCurve { tension: 0.7 };
+    pts[1].curve = s;
+    n.envelopes = Some(Box::new(NoteEnvelopesVm {
+        length_ticks: 3840,
+        timbre: pts,
+        pressure: vec![],
+        pitch: vec![],
+    }));
+    n.project_curve(vm.expr_lane);
+    let layout = layout_piano_roll(Rect::new(0., 0., 844., 808.), &vm);
+    let commands = paint_fixture(&vm, &layout);
+    for region in [layout.expr_plot, layout.note_rects[0].1] {
+        let path = commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Command::Path {
+                    path,
+                    stroke: Some(_),
+                    ..
+                } if path.bounds().is_some_and(|r| region.contains(r.center())) => Some(path),
+                _ => None,
+            })
+            .max_by_key(|path| path.verbs().len())
+            .expect("visible curve");
+        let points = path
+            .verbs()
+            .iter()
+            .filter_map(|verb| match verb {
+                PathVerb::MoveTo(p) | PathVerb::LineTo(p) => Some(*p),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(points.len() > 5, "{region:?} {points:?}");
+        assert!((points[0].y - points[1].y).abs() < 0.01, "{points:?}");
+        assert!((points[1].x - points[2].x).abs() < 0.01, "{points:?}");
+        let a = points[2];
+        let b = *points.last().unwrap();
+        for p in &points[3..points.len() - 1] {
+            let t = (p.x - a.x) / (b.x - a.x);
+            let u = eval_curve_progress(t as f64, s) as f32;
+            assert!((p.y - (a.y + (b.y - a.y) * u)).abs() < 0.01, "{p:?} at {t}");
+        }
+    }
+}
+
+#[test]
+fn simultaneous_chord_stems_target_their_own_velocity_and_prefer_selected_ties() {
+    let mut vm = score(8.);
+    vm.selected_note_ids.clear();
+    let (low, high) = (vm.midi_notes[0].id, vm.midi_notes[1].id);
+    vm.midi_notes[0].velocity = 32;
+    vm.midi_notes[1].velocity = 112;
+    for n in &mut vm.midi_notes {
+        n.start_beat = 2.;
+        n.selected = false;
+    }
+    for size in [(464., 508.), (844., 808.)] {
+        let make_hits = |vm: &StudioViewModel| {
+            let l = layout_piano_roll(Rect::new(0., 0., size.0, size.1), vm);
+            let mut hits = HitStack::default();
+            register_piano_roll_hits(&l, &mut hits);
+            (l, hits)
+        };
+        vm.expr_lane = ExprLaneKind::Velocity;
+        let (l, hits) = make_hits(&vm);
+        for n in &vm.midi_notes {
+            let p = Point::new(
+                l.expr_plot.x + 2. * l.beat_width(),
+                expr_norm_to_y(l.expr_plot, expr_note_norm(n, vm.expr_lane)),
+            );
+            assert_eq!(
+                hits.hit(p, Sense::DRAG).unwrap().id,
+                ID_PR_EXPR_STEM_BASE.child(n.id)
+            );
+        }
+        vm.expr_lane = ExprLaneKind::Pressure;
+        vm.midi_notes[1].selected = false;
+        let (_, hits) = make_hits(&vm);
+        let target = hits
+            .get(ID_PR_EXPR_STEM_BASE.child(low))
+            .unwrap()
+            .rect
+            .center();
+        assert_eq!(
+            hits.hit(target, Sense::DRAG).unwrap().id,
+            ID_PR_EXPR_STEM_BASE.child(low)
+        );
+        vm.midi_notes[1].selected = true;
+        let (_, hits) = make_hits(&vm);
+        assert_eq!(
+            hits.hit(target, Sense::DRAG).unwrap().id,
+            ID_PR_EXPR_STEM_BASE.child(high)
+        );
+        vm.midi_notes[1].selected = false;
+    }
+}
+
+#[test]
+fn every_playable_velocity_roundtrips_through_the_visible_stem() {
+    let mut vm = score(8.);
+    let n = &mut vm.midi_notes[0];
+    let plot = Rect::new(245., 420., 320., 58.);
+    let lane = ExprLaneKind::Velocity;
+    for velocity in 1..=127 {
+        n.velocity = velocity;
+        let y = expr_norm_to_y(plot, expr_note_norm(n, lane));
+        assert_eq!(
+            expr_norm_to_value(lane, expr_y_to_norm(plot, y)) as u8,
+            velocity
+        );
+    }
+}

@@ -5,9 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::legacy_domain::views::ControlPhase as UiControlPhase;
 use purloom_audio_io::OutputFormat;
 use purloom_core::{ClipId, Command as CoreCommand, NoteId, Target, TrackId};
-use purloom_features::{
-    ControlPhase, CrossfadeCurve, ExprLaneKind, StudioViewModel, V2Action, V2Workbench,
-};
+use purloom_features::{ControlPhase, CrossfadeCurve, StudioViewModel, V2Action, V2Workbench};
 use purloom_ui_core::InputEvent;
 
 use crate::export_job::ExportSummary;
@@ -394,67 +392,6 @@ impl V2Controller {
                 .clip_color(cid)
                 .map(|[r, g, b, a]| purloom_gfx::Color::rgba(r, g, b, a))
                 .or(tr_custom);
-        }
-
-        // Project timbre / pressure / pitch MPE envelopes into `mpe_curve` when viewing those lanes so
-        // MPE curves remain faithfully reflected in the Piano Roll.
-        if matches!(
-            vm.expr_lane,
-            ExprLaneKind::Timbre | ExprLaneKind::Pressure | ExprLaneKind::Pitch
-        ) {
-            if let Some(nc) = project.note_clip(ClipId(vm.selected_clip_id)) {
-                for note_vm in &mut vm.midi_notes {
-                    let Some(expr) = project.note_expression(NoteId(note_vm.id)) else {
-                        continue;
-                    };
-                    let note_len = nc
-                        .notes()
-                        .iter()
-                        .find(|n| n.id == NoteId(note_vm.id))
-                        .map_or(1.0_f32, |n| n.length.0.max(1) as f32);
-                    match vm.expr_lane {
-                        ExprLaneKind::Timbre if !expr.timbre_envelope.is_empty() => {
-                            note_vm.mpe_curve = expr
-                                .timbre_envelope
-                                .iter()
-                                .map(|bp| {
-                                    (
-                                        (bp.offset_ticks.0 as f32 / note_len).clamp(0.0, 1.0),
-                                        bp.value.clamp(0.0, 1.0),
-                                    )
-                                })
-                                .collect();
-                        }
-                        ExprLaneKind::Pressure if !expr.pressure_envelope.is_empty() => {
-                            note_vm.mpe_curve = expr
-                                .pressure_envelope
-                                .iter()
-                                .map(|bp| {
-                                    (
-                                        (bp.offset_ticks.0 as f32 / note_len).clamp(0.0, 1.0),
-                                        bp.value.clamp(0.0, 1.0),
-                                    )
-                                })
-                                .collect();
-                        }
-                        ExprLaneKind::Pitch if !expr.pitch_envelope.is_empty() => {
-                            note_vm.mpe_curve = expr
-                                .pitch_envelope
-                                .iter()
-                                .map(|bp| {
-                                    let norm = ((bp.value
-                                        / purloom_features::piano_roll::EXPR_PITCH_MAX_CENTS)
-                                        * 0.5
-                                        + 0.5)
-                                        .clamp(0.0, 1.0);
-                                    ((bp.offset_ticks.0 as f32 / note_len).clamp(0.0, 1.0), norm)
-                                })
-                                .collect();
-                        }
-                        _ => {}
-                    }
-                }
-            }
         }
 
         // Preserve fallback modulation depth indicators for devices without internal suite wires.

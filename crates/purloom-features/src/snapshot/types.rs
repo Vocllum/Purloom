@@ -517,6 +517,25 @@ pub struct DeviceVm {
 }
 
 #[derive(Clone, Debug)]
+pub struct NoteEnvelopesVm {
+    pub(crate) length_ticks: i64,
+    pub(crate) timbre: Vec<purloom_core::ExprBreakpoint>,
+    pub(crate) pressure: Vec<purloom_core::ExprBreakpoint>,
+    pub(crate) pitch: Vec<purloom_core::ExprBreakpoint>,
+}
+
+impl NoteEnvelopesVm {
+    pub(crate) fn points(&self, lane: ExprLaneKind) -> &[purloom_core::ExprBreakpoint] {
+        match lane {
+            ExprLaneKind::Timbre => &self.timbre,
+            ExprLaneKind::Pressure => &self.pressure,
+            ExprLaneKind::Pitch => &self.pitch,
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct MidiNoteVm {
     pub id: u64,
     pub start_beat: f32,
@@ -531,7 +550,30 @@ pub struct MidiNoteVm {
     pub pressure: f32,
     pub pitch_bend_cents: f32,
     pub selected: bool,
+    pub envelopes: Option<Box<NoteEnvelopesVm>>,
+    /// Editable normalized breakpoints for the active expression lane only.
     pub mpe_curve: Vec<(f32, f32)>,
+}
+
+impl MidiNoteVm {
+    pub(crate) fn project_curve(&mut self, lane: ExprLaneKind) {
+        self.mpe_curve.clear();
+        let Some(source) = self.envelopes.as_deref() else {
+            return;
+        };
+        let len = source.length_ticks as f32;
+        self.mpe_curve.extend(source.points(lane).iter().map(|bp| {
+            let norm = if lane == ExprLaneKind::Pitch {
+                bp.value / (2. * crate::piano_roll::EXPR_PITCH_MAX_CENTS) + 0.5
+            } else {
+                bp.value
+            };
+            (
+                (bp.offset_ticks.0 as f32 / len).clamp(0., 1.),
+                norm.clamp(0., 1.),
+            )
+        }));
+    }
 }
 
 impl Default for MidiNoteVm {
@@ -546,10 +588,11 @@ impl Default for MidiNoteVm {
             chance: 1.0,
             gain_db: 0.0,
             pan: 0.0,
-            timbre: 0.5,
+            timbre: 0.0,
             pressure: 0.0,
             pitch_bend_cents: 0.0,
             selected: false,
+            envelopes: None,
             mpe_curve: Vec::new(),
         }
     }
@@ -1716,12 +1759,7 @@ impl StudioViewModel {
             note_rel.push(f32::from(n.release_velocity));
             note_chance.push(n.chance * 100.0);
             note_press.push(n.pressure * 100.0);
-            let timbre_val = n
-                .mpe_curve
-                .last()
-                .map_or(n.timbre, |&(_, v)| v)
-                .clamp(0.0, 1.0);
-            note_timbre.push(timbre_val * 100.0);
+            note_timbre.push(n.timbre.clamp(0., 1.) * 100.0);
             note_bend.push(n.pitch_bend_cents);
         }
 
