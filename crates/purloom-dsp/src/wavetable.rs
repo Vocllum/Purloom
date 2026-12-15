@@ -1,7 +1,10 @@
 use std::f64::consts::{PI, TAU};
 use std::sync::OnceLock;
 
+use crate::audio_rate_interp::catmull_finite;
+#[cfg(test)]
 use crate::audio_rate_interp::catmull_rom;
+use crate::dynamics::finite;
 use crate::sample_rate::validated;
 use crate::units::equal_power_pan;
 
@@ -95,7 +98,7 @@ impl WavetableLibrary {
                     let offset = table_offset(bank_idx, frame, mip);
                     let dst = &mut data[offset..offset + WAVETABLE_SIZE];
                     for (d, &src) in dst.iter_mut().zip(re.iter()) {
-                        *d = (src * scale) as f32;
+                        *d = finite((src * scale) as f32, 0.0);
                     }
                 }
             }
@@ -283,7 +286,7 @@ fn ifft_inplace(re: &mut [f64], im: &mut [f64]) {
     }
 }
 
-#[inline]
+#[cfg(test)]
 fn sample_table(table: &[f32], phase: f64) -> f32 {
     let pos = phase.rem_euclid(1.0) * WAVETABLE_SIZE as f64;
     let i1 = (pos as usize) & TABLE_MASK;
@@ -303,6 +306,24 @@ fn flush_denormal(x: f32) -> f32 {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Evaluations {
+    ratios: usize,
+    pans: usize,
+    steps: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct UnisonLane {
+    ratio: f64,
+    step: f64,
+    gains: (f32, f32),
+    mip_fraction: f32,
+    mip_lo: u8,
+    mip_hi: u8,
+}
+
 /// Band-limited mipmapped morphing wavetable oscillator with stereo unison.
 #[derive(Clone, Copy, Debug)]
 pub struct WavetableOsc {
@@ -315,6 +336,13 @@ pub struct WavetableOsc {
     detune_cents: f32,
     stereo_spread: f32,
     phases: [f64; WAVETABLE_MAX_UNISON],
+    lanes: [UnisonLane; WAVETABLE_MAX_UNISON],
+    norm: f32,
+    ratios_dirty: bool,
+    pans_dirty: bool,
+    steps_dirty: bool,
+    #[cfg(test)]
+    evaluations: Evaluations,
 }
 
 impl Default for WavetableOsc {
@@ -336,13 +364,22 @@ impl WavetableOsc {
             detune_cents: 12.0,
             stereo_spread: 0.5,
             phases: [0.0; WAVETABLE_MAX_UNISON],
+            lanes: [UnisonLane::default(); WAVETABLE_MAX_UNISON],
+            norm: 1.0,
+            ratios_dirty: true,
+            pans_dirty: true,
+            steps_dirty: true,
+            #[cfg(test)]
+            evaluations: Evaluations::default(),
         };
         osc.reset();
         osc
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
-        self.sample_rate = validated(sample_rate);
+        let rate = validated(sample_rate);
+        self.steps_dirty |= rate.to_bits() != self.sample_rate.to_bits();
+        self.sample_rate = rate;
     }
 
     pub fn sample_rate(&self) -> f32 {
@@ -358,11 +395,13 @@ impl WavetableOsc {
     }
 
     pub fn set_frequency(&mut self, hz: f32) {
-        if hz.is_finite() {
-            self.frequency_hz = hz.clamp(0.0, self.sample_rate * 0.49);
+        let hz = if hz.is_finite() {
+            hz.clamp(0.0, self.sample_rate * 0.49)
         } else {
-            self.frequency_hz = 0.0;
-        }
+            0.0
+        };
+        self.steps_dirty |= hz.to_bits() != self.frequency_hz.to_bits();
+        self.frequency_hz = hz;
     }
 
     pub fn set_morph(&mut self, morph: f32) {
@@ -374,17 +413,83 @@ impl WavetableOsc {
     }
 
     pub fn set_unison(&mut self, voices: usize, detune_cents: f32, stereo_spread: f32) {
-        self.unison_voices = voices.clamp(1, WAVETABLE_MAX_UNISON);
-        self.detune_cents = if detune_cents.is_finite() {
+        let count = voices.clamp(1, WAVETABLE_MAX_UNISON);
+        let detune = if detune_cents.is_finite() {
             detune_cents.clamp(0.0, 100.0)
         } else {
             0.0
         };
-        self.stereo_spread = if stereo_spread.is_finite() {
+        let spread = if stereo_spread.is_finite() {
             stereo_spread.clamp(0.0, 1.0)
         } else {
             0.0
         };
+        let resized = count != self.unison_voices;
+        self.ratios_dirty |= resized || detune.to_bits() != self.detune_cents.to_bits();
+        self.pans_dirty |= resized || spread.to_bits() != self.stereo_spread.to_bits();
+        if resized {
+            self.norm = 1.0 / (count as f32).sqrt();
+        }
+        self.unison_voices = count;
+        self.detune_cents = detune;
+        self.stereo_spread = spread;
+    }
+
+    fn refresh_unison(&mut self) {
+        let count = self.unison_voices;
+        for (v, lane) in self.lanes[..count].iter_mut().enumerate() {
+            let offset = if count == 1 {
+                0.0
+            } else {
+                2.0 * v as f32 / (count - 1) as f32 - 1.0
+            };
+            if self.ratios_dirty {
+                #[cfg(test)]
+                {
+                    self.evaluations.ratios += 1;
+                }
+                let cents = offset * self.detune_cents;
+                lane.ratio = (f64::from(cents) / 1200.0).exp2();
+            }
+            if self.pans_dirty {
+                #[cfg(test)]
+                {
+                    self.evaluations.pans += 1;
+                }
+                let pan = if count == 1 {
+                    0.0
+                } else {
+                    offset * self.stereo_spread
+                };
+                lane.gains = equal_power_pan(pan);
+            }
+        }
+        self.steps_dirty |= self.ratios_dirty;
+        self.ratios_dirty = false;
+        self.pans_dirty = false;
+    }
+
+    fn refresh_steps(&mut self) {
+        let rate = f64::from(self.sample_rate);
+        let inv_sr = 1.0 / rate;
+        for lane in &mut self.lanes[..self.unison_voices] {
+            #[cfg(test)]
+            {
+                self.evaluations.steps += 1;
+            }
+            let freq = (f64::from(self.frequency_hz) * lane.ratio).clamp(0.0, rate * 0.49);
+            lane.step = (freq * inv_sr).clamp(0.0, 0.49);
+            if lane.step > 0.0 {
+                let mip = (lane.step as f32 * MAX_HARMONIC as f32 / NYQUIST_SAFE_RATIO)
+                    .max(1.0)
+                    .log2()
+                    .clamp(0.0, (WAVETABLE_MIP_LEVELS - 1) as f32);
+                lane.mip_lo = mip as u8;
+                lane.mip_hi = (lane.mip_lo + 1).min((WAVETABLE_MIP_LEVELS - 1) as u8);
+                lane.mip_fraction = mip - f32::from(lane.mip_lo);
+            }
+        }
+        self.steps_dirty = false;
     }
 
     /// Resets all unison voice phases deterministically.
@@ -399,7 +504,12 @@ impl WavetableOsc {
     /// Generates one stereo frame `[left, right]` with zero heap allocations.
     #[inline]
     pub fn next_frame(&mut self) -> [f32; 2] {
-        let count = self.unison_voices;
+        if self.ratios_dirty || self.pans_dirty {
+            self.refresh_unison();
+        }
+        if self.steps_dirty {
+            self.refresh_steps();
+        }
         let bank_idx = self.bank.index();
 
         let morph_pos = self.morph * (WAVETABLE_FRAMES_PER_BANK - 1) as f32;
@@ -407,63 +517,48 @@ impl WavetableOsc {
         let frame_hi = (frame_lo + 1).min(WAVETABLE_FRAMES_PER_BANK - 1);
         let frame_frac = morph_pos - frame_lo as f32;
 
-        let norm = 1.0 / (count as f32).sqrt();
-        let inv_sr = 1.0 / f64::from(self.sample_rate);
         let mut left = 0.0f32;
         let mut right = 0.0f32;
-
-        for v in 0..count {
-            let offset = if count == 1 {
-                0.0f32
-            } else {
-                2.0 * (v as f32) / ((count - 1) as f32) - 1.0
-            };
-            let cents = offset * self.detune_cents;
-            let freq = (f64::from(self.frequency_hz) * (f64::from(cents) / 1200.0).exp2())
-                .clamp(0.0, f64::from(self.sample_rate) * 0.49);
-            let dt = (freq * inv_sr).clamp(0.0, 0.49);
-
-            let sample = if dt > 0.0 {
-                let raw_mip = ((dt as f32) * (MAX_HARMONIC as f32) / NYQUIST_SAFE_RATIO)
-                    .max(1.0)
-                    .log2()
-                    .clamp(0.0, (WAVETABLE_MIP_LEVELS - 1) as f32);
-                let m_lo = raw_mip.floor() as usize;
-                let m_hi = (m_lo + 1).min(WAVETABLE_MIP_LEVELS - 1);
-                let m_frac = raw_mip - m_lo as f32;
-
-                let phase = self.phases[v];
-                let s_lo_a = sample_table(self.tables.table(bank_idx, frame_lo, m_lo), phase);
-                let s_lo_b = sample_table(self.tables.table(bank_idx, frame_lo, m_hi), phase);
-                let s_lo = s_lo_a + (s_lo_b - s_lo_a) * m_frac;
-
-                let s = if frame_lo == frame_hi {
-                    s_lo
-                } else {
-                    let s_hi_a = sample_table(self.tables.table(bank_idx, frame_hi, m_lo), phase);
-                    let s_hi_b = sample_table(self.tables.table(bank_idx, frame_hi, m_hi), phase);
-                    let s_hi = s_hi_a + (s_hi_b - s_hi_a) * m_frac;
-                    s_lo + (s_hi - s_lo) * frame_frac
+        for (phase, lane) in self
+            .phases
+            .iter_mut()
+            .zip(&self.lanes[..self.unison_voices])
+        {
+            let sample = if lane.step > 0.0 {
+                // Phase stays in [0, 1); every mip and morph tap shares this cubic position.
+                let pos = *phase * WAVETABLE_SIZE as f64;
+                let index = pos as usize;
+                let frac = (pos - index as f64) as f32;
+                let i0 = index.wrapping_sub(1) & TABLE_MASK;
+                let i1 = index & TABLE_MASK;
+                let i2 = (index + 1) & TABLE_MASK;
+                let i3 = (index + 2) & TABLE_MASK;
+                let read = |frame| {
+                    let tap = |mip: u8| {
+                        let table = self.tables.table(bank_idx, frame, usize::from(mip));
+                        catmull_finite(table[i0], table[i1], table[i2], table[i3], frac)
+                    };
+                    let a = tap(lane.mip_lo);
+                    let b = tap(lane.mip_hi);
+                    a + (b - a) * lane.mip_fraction
                 };
-
-                let mut next_phase = phase + dt;
-                if next_phase >= 1.0 {
-                    next_phase -= 1.0;
+                let lo = read(frame_lo);
+                let value = if frame_lo == frame_hi {
+                    lo
+                } else {
+                    lo + (read(frame_hi) - lo) * frame_frac
+                };
+                *phase += lane.step;
+                if *phase >= 1.0 {
+                    *phase -= 1.0;
                 }
-                self.phases[v] = next_phase;
-                s
+                value
             } else {
                 0.0
             };
-
-            let pan = if count == 1 {
-                0.0
-            } else {
-                offset * self.stereo_spread
-            };
-            let (gl, gr) = equal_power_pan(pan);
-            left += sample * gl * norm;
-            right += sample * gr * norm;
+            let (gl, gr) = lane.gains;
+            left += sample * gl * self.norm;
+            right += sample * gr * self.norm;
         }
 
         [flush_denormal(left), flush_denormal(right)]
@@ -477,5 +572,153 @@ impl WavetableOsc {
             left[i] = l;
             right[i] = r;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scalar(osc: &WavetableOsc, phases: &mut [f64; WAVETABLE_MAX_UNISON]) -> [f32; 2] {
+        let count = osc.unison_voices;
+        let bank = osc.bank.index();
+        let morph = osc.morph * (WAVETABLE_FRAMES_PER_BANK - 1) as f32;
+        let lo = (morph.floor() as usize).min(WAVETABLE_FRAMES_PER_BANK - 1);
+        let hi = (lo + 1).min(WAVETABLE_FRAMES_PER_BANK - 1);
+        let norm = 1.0 / (count as f32).sqrt();
+        let rate = f64::from(osc.sample_rate);
+        let mut out = [0.0; 2];
+        for (i, phase) in phases.iter_mut().take(count).enumerate() {
+            let offset = if count == 1 {
+                0.0
+            } else {
+                2.0 * i as f32 / (count - 1) as f32 - 1.0
+            };
+            let ratio = (f64::from(offset * osc.detune_cents) / 1200.0).exp2();
+            let freq = (f64::from(osc.frequency_hz) * ratio).clamp(0.0, rate * 0.49);
+            let dt = (freq * (1.0 / rate)).clamp(0.0, 0.49);
+            if dt <= 0.0 {
+                continue;
+            }
+            let mip = (dt as f32 * MAX_HARMONIC as f32 / NYQUIST_SAFE_RATIO)
+                .max(1.0)
+                .log2()
+                .clamp(0.0, (WAVETABLE_MIP_LEVELS - 1) as f32);
+            let a = mip.floor() as usize;
+            let b = (a + 1).min(WAVETABLE_MIP_LEVELS - 1);
+            let read = |frame| {
+                let x = sample_table(osc.tables.table(bank, frame, a), *phase);
+                let y = sample_table(osc.tables.table(bank, frame, b), *phase);
+                x + (y - x) * (mip - a as f32)
+            };
+            let mut sample = read(lo);
+            if lo != hi {
+                sample += (read(hi) - sample) * (morph - lo as f32);
+            }
+            *phase += dt;
+            if *phase >= 1.0 {
+                *phase -= 1.0;
+            }
+            let (gl, gr) = equal_power_pan(offset * osc.stereo_spread);
+            out[0] += sample * gl * norm;
+            out[1] += sample * gr * norm;
+        }
+        out.map(flush_denormal)
+    }
+
+    #[test]
+    fn modulated_unison_matches_scalar_samples_and_phases() {
+        let mut osc = WavetableOsc::new(44_100.0);
+        let initial = osc.phases;
+        let mut phases = initial;
+        for (pass, count) in [1, 7, 2, 7, 3, 4, 5, 6, 0, usize::MAX]
+            .into_iter()
+            .enumerate()
+        {
+            osc.set_sample_rate([44_100.0, 96_000.0, 48_000.0, f32::NAN][pass % 4]);
+            for i in 0..257_u32 {
+                let t = (i % 64) as f32 / 63.0;
+                let hz = match i {
+                    0..=31 => 440.0,
+                    32..=63 => f32::from_bits(440.0_f32.to_bits() + i % 2),
+                    64..=191 => (i - 64) as f32 * 193.25,
+                    192 => f32::NAN,
+                    193 => f32::INFINITY,
+                    194 => -1.0,
+                    _ => f32::MAX,
+                };
+                let detune = if i < 96 { 14.0 } else { t * 102.0 };
+                let spread = if i < 128 { 0.65 } else { 1.0 - t };
+                osc.set_unison(count, detune, spread);
+                osc.set_frequency(hz);
+                osc.set_morph(t);
+                osc.set_bank(WavetableBank::from_index((i as usize / 32) % 4));
+                if i == 196 {
+                    osc.set_sample_rate(32_000.0);
+                }
+                if i == 220 {
+                    osc.reset();
+                    phases = initial;
+                }
+                let expected = scalar(&osc, &mut phases);
+                let actual = osc.next_frame();
+                assert_eq!(
+                    actual.map(f32::to_bits),
+                    expected.map(f32::to_bits),
+                    "{pass}:{i}"
+                );
+                assert_eq!(
+                    osc.phases.map(f64::to_bits),
+                    phases.map(f64::to_bits),
+                    "{pass}:{i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unison_recalculates_only_changed_layers() {
+        let mut osc = WavetableOsc::new(48_000.0);
+        let check = |osc: &mut WavetableOsc, ratios, pans, steps| {
+            assert_eq!(
+                std::mem::take(&mut osc.evaluations),
+                Evaluations {
+                    ratios,
+                    pans,
+                    steps
+                }
+            );
+        };
+        for i in 0..256 {
+            osc.set_frequency(440.0);
+            osc.set_unison(3, 14.0, 0.65);
+            osc.set_sample_rate(48_000.0);
+            osc.set_morph(i as f32 / 255.0);
+            osc.set_bank(WavetableBank::from_index(i / 64));
+            osc.next_frame();
+        }
+        check(&mut osc, 3, 3, 3);
+        osc.reset();
+        osc.next_frame();
+        check(&mut osc, 0, 0, 0);
+        for i in 1..=64 {
+            osc.set_frequency(f32::from_bits(440.0_f32.to_bits() + i));
+            osc.next_frame();
+        }
+        check(&mut osc, 0, 0, 3 * 64);
+        osc.set_unison(3, 14.0, 0.25);
+        osc.next_frame();
+        check(&mut osc, 0, 3, 0);
+        osc.set_unison(3, 28.0, 0.25);
+        osc.next_frame();
+        check(&mut osc, 3, 0, 3);
+        osc.set_sample_rate(96_000.0);
+        osc.next_frame();
+        check(&mut osc, 0, 0, 3);
+        osc.set_unison(9, f32::NAN, -1.0);
+        osc.next_frame();
+        osc.set_unison(7, 0.0, 0.0);
+        osc.next_frame();
+        check(&mut osc, 7, 7, 7);
     }
 }

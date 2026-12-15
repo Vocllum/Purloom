@@ -1,7 +1,7 @@
 use purloom_dsp::sample_rate::validated;
 use purloom_dsp::{WavetableBank, WavetableOsc};
 
-use super::{audio_port, control_port, describe, fallback, same};
+use super::{audio_port, control_port, describe, fallback, same, TUNE};
 use crate::builtin::Range;
 use crate::Dir::{In, Out};
 use crate::ScopeCap::Either;
@@ -9,7 +9,7 @@ use crate::{Build, Curve, Io, ModuleDef, ModuleRuntime, Unit};
 
 const BANK: Range = Range::new(0.0, 3.0, 0.0);
 const MORPH: Range = Range::new(0.0, 1.0, 0.25);
-const TUNE: Range = Range::new(-24.0, 24.0, 0.0);
+
 const UNISON: Range = Range::new(1.0, 7.0, 3.0);
 const DETUNE: Range = Range::new(0.0, 100.0, 14.0);
 const SPREAD: Range = Range::new(0.0, 1.0, 0.65);
@@ -26,8 +26,6 @@ const UNISON_PARAM: usize = 3;
 const DETUNE_PARAM: usize = 4;
 const SPREAD_PARAM: usize = 5;
 const GAIN_PARAM: usize = 6;
-
-const SEMITONES: (f64, f64) = (-200.0, 400.0);
 
 pub(super) fn def() -> Option<ModuleDef> {
     let mut out = audio_port("out", "Output", Out)?;
@@ -73,15 +71,6 @@ struct WavetableOscModule {
     unison: usize,
 }
 
-fn semitones_to_hz(semitones: f64) -> f32 {
-    let clamped = if semitones.is_finite() {
-        semitones.clamp(SEMITONES.0, SEMITONES.1)
-    } else {
-        0.0
-    };
-    (440.0 * ((clamped - 69.0) / 12.0).exp2()) as f32
-}
-
 impl ModuleRuntime for WavetableOscModule {
     fn process(&mut self, io: &mut Io<'_>) {
         if io.tick().is_some() {
@@ -98,16 +87,18 @@ impl ModuleRuntime for WavetableOscModule {
         let p_spread = io.param(SPREAD_PARAM);
         let p_gain = io.param(GAIN_PARAM);
 
-        for i in 0..io.frames() {
-            let tune = f64::from(TUNE.clamp(io.ramp(p_tune, i)));
-            let hz = semitones_to_hz(f64::from(io.ramp(pitch, i)) + tune);
-            let morph = MORPH.clamp(io.ramp(p_morph, i));
-            let detune = DETUNE.clamp(io.ramp(p_detune, i));
-            let spread = SPREAD.clamp(io.ramp(p_spread, i));
+        let segment = io.segment();
+        let frequency = super::pitch_hz(segment, pitch, p_tune);
+        let [out_l, out_r] = io.stereo_out(OUT_PORT);
+        for i in 0..segment.frames as usize {
+            let hz = frequency(i) as f32;
+            let morph = MORPH.clamp(segment.ramp(p_morph, i));
+            let detune = DETUNE.clamp(segment.ramp(p_detune, i));
+            let spread = SPREAD.clamp(segment.ramp(p_spread, i));
             let raw_gain = gain_in
                 .get(i)
                 .copied()
-                .unwrap_or_else(|| GAIN.clamp(io.ramp(p_gain, i)));
+                .unwrap_or_else(|| GAIN.clamp(segment.ramp(p_gain, i)));
             let g = if raw_gain.is_finite() {
                 raw_gain.clamp(-4.0, 4.0)
             } else {
@@ -118,7 +109,6 @@ impl ModuleRuntime for WavetableOscModule {
             self.osc.set_morph(morph);
             self.osc.set_unison(self.unison, detune, spread);
             let [l, r] = self.osc.next_frame();
-            let [out_l, out_r] = io.stereo_out(OUT_PORT);
             if let Some(slot) = out_l.get_mut(i) {
                 *slot = l * g;
             }

@@ -2,20 +2,18 @@ use std::f64::consts::TAU;
 
 use purloom_dsp::sample_rate::validated;
 
-use super::{audio_port, control_port, describe, same};
+use super::{audio_port, control_port, describe, same, TUNE};
 use crate::builtin::Range;
 use crate::Dir::{In, Out};
 use crate::ScopeCap::Either;
 use crate::{Build, Curve, Io, ModuleDef, ModuleRuntime, Unit};
 
 const WAVE: Range = Range::new(0.0, 3.0, 0.0);
-const TUNE: Range = Range::new(-24.0, 24.0, 0.0);
 
 const PITCH: usize = 0;
 const OUT: usize = 1;
 const WAVE_PARAM: usize = 0;
 const TUNE_PARAM: usize = 1;
-const SEMITONES: (f64, f64) = (-200.0, 400.0);
 
 pub(super) fn def() -> Option<ModuleDef> {
     let ports = vec![
@@ -87,27 +85,19 @@ struct Osc {
     rate: f64,
 }
 
-impl Osc {
-    fn step(&self, semitones: f64) -> f64 {
-        let semitones = match semitones.is_finite() {
-            true => semitones.clamp(SEMITONES.0, SEMITONES.1),
-            false => 0.0,
-        };
-        (440.0 * ((semitones - 69.0) / 12.0).exp2() / self.rate).min(0.5)
-    }
-}
-
 impl ModuleRuntime for Osc {
     fn process(&mut self, io: &mut Io<'_>) {
         if io.tick().is_some() {
             self.wave = Wave::from_value(io.param(WAVE_PARAM).to);
         }
         let (pitch, tune) = (io.control_in(PITCH), io.param(TUNE_PARAM));
-        for i in 0..io.frames() {
-            let offset = f64::from(TUNE.clamp(io.ramp(tune, i)));
-            let step = self.step(f64::from(io.ramp(pitch, i)) + offset);
+        let hz = super::pitch_hz(io.segment(), pitch, tune);
+        let n = io.frames();
+        let out = io.audio_out(OUT, 0);
+        for i in 0..n {
+            let step = (hz(i) / self.rate).min(0.5);
             let sample = self.wave.at(self.phase, step) as f32;
-            if let Some(slot) = io.audio_out(OUT, 0).get_mut(i) {
+            if let Some(slot) = out.get_mut(i) {
                 *slot = sample;
             }
             self.phase += step;

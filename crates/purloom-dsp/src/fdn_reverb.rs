@@ -226,23 +226,24 @@ impl FdnReverb {
         let mix = f64::from(self.mix_smoother.process_sample(self.mix));
 
         let pre_len = self.pre_delay_l.len();
-        self.pre_write = (self.pre_write + 1) % pre_len;
+        self.pre_write = advance(self.pre_write, pre_len);
         self.pre_delay_l[self.pre_write] = dry_l;
         self.pre_delay_r[self.pre_write] = dry_r;
 
-        let in_l = f64::from(read_linear(&self.pre_delay_l, self.pre_write, pre_delay));
-        let in_r = f64::from(read_linear(&self.pre_delay_r, self.pre_write, pre_delay));
+        let [in_l, in_r] = read_linear(
+            [&self.pre_delay_l, &self.pre_delay_r],
+            self.pre_write,
+            pre_delay,
+        )
+        .map(f64::from);
 
         let mut tapped = [0.0_f64; LINES];
         for (i, tap) in tapped.iter_mut().enumerate() {
             let target = self.delay_lengths[i] as f32;
             let delay = f64::from(self.delay_smoothers[i].process_sample(target))
                 .clamp(1.0, self.max_line_delay_samples as f64);
-            let raw = f64::from(read_linear(
-                &self.lines[i],
-                self.writes[i],
-                (delay - 1.0).max(0.0),
-            ));
+            let [raw] = read_linear([&self.lines[i]], self.writes[i], (delay - 1.0).max(0.0))
+                .map(f64::from);
             let filtered = raw * (1.0 - self.damp_coeff) + self.damp_state[i] * self.damp_coeff;
             let clean = flush_tiny_f64(filtered);
             self.damp_state[i] = clean;
@@ -268,7 +269,7 @@ impl FdnReverb {
                 inj_r[i / 2]
             };
             let line_len = self.lines[i].len();
-            self.writes[i] = (self.writes[i] + 1) % line_len;
+            self.writes[i] = advance(self.writes[i], line_len);
             self.lines[i][self.writes[i]] = flush_tiny(finite((mixed[i] + inj) as f32, 0.0));
         }
 
@@ -368,10 +369,19 @@ fn is_coprime_with(prior: &[usize], candidate: usize) -> bool {
     prior.iter().all(|&other| gcd(other, candidate) == 1)
 }
 
-fn read_linear(buffer: &[f32], write: usize, delay: f64) -> f32 {
-    let len = buffer.len();
+fn advance(write: usize, len: usize) -> usize {
+    let next = write + 1;
+    if next == len {
+        0
+    } else {
+        next
+    }
+}
+
+fn read_linear<const N: usize>(channels: [&[f32]; N], write: usize, delay: f64) -> [f32; N] {
+    let len = channels[0].len();
     if len <= 2 {
-        return 0.0;
+        return [0.0; N];
     }
     let delay = if delay.is_finite() {
         delay.clamp(0.0, (len - 2) as f64)
@@ -381,11 +391,17 @@ fn read_linear(buffer: &[f32], write: usize, delay: f64) -> f32 {
     let whole = delay.floor();
     let frac = (delay - whole) as f32;
     let offset = whole as usize;
-    let newer = (write + len - (offset % len)) % len;
-    let older = (newer + len - 1) % len;
-    let a = buffer[newer];
-    let b = buffer[older];
-    flush_tiny(finite(a + (b - a) * frac, 0.0))
+    let newer = if write >= offset {
+        write - offset
+    } else {
+        write + len - offset
+    };
+    let older = if newer == 0 { len - 1 } else { newer - 1 };
+    channels.map(|buffer| {
+        let a = buffer[newer];
+        let b = buffer[older];
+        flush_tiny(finite(a + (b - a) * frac, 0.0))
+    })
 }
 
 fn flush_tiny_f64(value: f64) -> f64 {
@@ -393,5 +409,71 @@ fn flush_tiny_f64(value: f64) -> f64 {
         0.0
     } else {
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_linear_matches_scalar_modulo_bit_for_bit() {
+        let left = [0.7, -0.2, 0.1, 0.9, -0.4, 0.6, -0.8, 0.3, 0.0, 0.5, -1.0];
+        let mut right = left;
+        right.reverse();
+        let edges = [
+            -1.5,
+            -0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+        ];
+        for len in [2, 3, 8, 11] {
+            let channels = [&left[..len], &right[..len]];
+            let sweep = (0..=len).flat_map(|n| [n as f64, n as f64 + 0.37]);
+            for delay in edges.into_iter().chain(sweep) {
+                for write in 0..len {
+                    let expected = channels.map(|buffer| {
+                        if len <= 2 {
+                            return 0.0;
+                        }
+                        let d = if delay.is_finite() {
+                            delay.clamp(0.0, (len - 2) as f64)
+                        } else {
+                            0.0
+                        };
+                        let base = d.floor() as usize;
+                        let t = (d - d.floor()) as f32;
+                        let newer = (write + len - (base % len)) % len;
+                        let a = buffer[newer];
+                        let b = buffer[(newer + len - 1) % len];
+                        flush_tiny(finite(a + (b - a) * t, 0.0))
+                    });
+                    let actual = read_linear(channels, write, delay);
+                    let [mono] = read_linear([channels[0]], write, delay);
+                    assert_eq!(mono.to_bits(), expected[0].to_bits());
+                    assert_eq!(
+                        actual.map(f32::to_bits),
+                        expected.map(f32::to_bits),
+                        "len={len} write={write} delay={delay}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ring_writes_wrap_at_capacity() {
+        let mut fx = FdnReverb::new(48_000.0);
+        let pre = fx.pre_delay_l.len();
+        let line = fx.lines[0].len();
+        fx.pre_write = pre - 2;
+        fx.writes.fill(line - 2);
+        for n in 1..=4 {
+            fx.process_frame(0.5, -0.25);
+            assert_eq!(fx.pre_write, (pre - 2 + n) % pre);
+            assert_eq!(fx.writes, [(line - 2 + n) % line; LINES]);
+        }
     }
 }

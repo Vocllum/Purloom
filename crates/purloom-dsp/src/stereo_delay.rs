@@ -388,8 +388,8 @@ impl StereoDelay {
 
         let delay_samples = self.delay_state.clamp(1.0, self.max_delay_samples as f64);
         let read_delay = (delay_samples - 1.0).max(0.0);
-        let delayed_l = f64::from(read_catmull(&self.buf_l, self.write, read_delay));
-        let delayed_r = f64::from(read_catmull(&self.buf_r, self.write, read_delay));
+        let [delayed_l, delayed_r] =
+            read_catmull([&self.buf_l, &self.buf_r], self.write, read_delay).map(f64::from);
 
         let filtered_l = self
             .filter_l
@@ -409,8 +409,10 @@ impl StereoDelay {
             )
         };
 
-        let len = self.buf_l.len();
-        self.write = (self.write + 1) % len;
+        self.write += 1;
+        if self.write == self.buf_l.len() {
+            self.write = 0;
+        }
         self.buf_l[self.write] = flush_tiny(finite(write_l as f32, 0.0));
         self.buf_r[self.write] = flush_tiny(finite(write_r as f32, 0.0));
 
@@ -466,10 +468,10 @@ impl StereoDelay {
     }
 }
 
-fn read_catmull(buffer: &[f32], write: usize, delay: f64) -> f32 {
-    let len = buffer.len();
+fn read_catmull(channels: [&[f32]; 2], write: usize, delay: f64) -> [f32; 2] {
+    let len = channels[0].len();
     if len <= 6 {
-        return 0.0;
+        return [0.0; 2];
     }
     let delay = if delay.is_finite() {
         delay.clamp(0.0, (len - 5) as f64)
@@ -479,15 +481,18 @@ fn read_catmull(buffer: &[f32], write: usize, delay: f64) -> f32 {
     let whole = delay.floor();
     let t = (delay - whole) as f32;
     let base = whole as usize;
-    let idx = |offset: isize| -> usize {
-        let back = (base as isize + offset).max(0) as usize;
-        (write + len - (back % len)) % len
+    let idx = |back: usize| {
+        if write >= back {
+            write - back
+        } else {
+            write + len - back
+        }
     };
-    let y0 = buffer[idx(-1)];
-    let y1 = buffer[idx(0)];
-    let y2 = buffer[idx(1)];
-    let y3 = buffer[idx(2)];
-    catmull_rom(y0, y1, y2, y3, t)
+    let i0 = idx(base.saturating_sub(1));
+    let i1 = idx(base);
+    let i2 = idx(base + 1);
+    let i3 = idx(base + 2);
+    channels.map(|buffer| catmull_rom(buffer[i0], buffer[i1], buffer[i2], buffer[i3], t))
 }
 
 fn flush_f64(value: f64) -> f64 {
@@ -495,5 +500,68 @@ fn flush_f64(value: f64) -> f64 {
         0.0
     } else {
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_catmull_matches_scalar_modulo_bit_for_bit() {
+        let left = [0.7, -0.2, 0.1, 0.9, -0.4, 0.6, -0.8, 0.3, 0.0, 0.5, -1.0];
+        let mut right = left;
+        right.reverse();
+        let edges = [
+            -1.5,
+            -0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+        ];
+        for len in [6, 7, 8, 11] {
+            let channels = [&left[..len], &right[..len]];
+            let sweep = (0..=len).flat_map(|n| [n as f64, n as f64 + 0.37]);
+            for delay in edges.into_iter().chain(sweep) {
+                for write in 0..len {
+                    let expected = channels.map(|buffer| {
+                        if len <= 6 {
+                            return 0.0;
+                        }
+                        let d = if delay.is_finite() {
+                            delay.clamp(0.0, (len - 5) as f64)
+                        } else {
+                            0.0
+                        };
+                        let base = d.floor() as usize;
+                        let t = (d - d.floor()) as f32;
+                        let sample = |offset: isize| {
+                            let back = (base as isize + offset).max(0) as usize;
+                            buffer[(write + len - (back % len)) % len]
+                        };
+                        catmull_rom(sample(-1), sample(0), sample(1), sample(2), t)
+                    });
+                    let actual = read_catmull(channels, write, delay);
+                    assert_eq!(
+                        actual.map(f32::to_bits),
+                        expected.map(f32::to_bits),
+                        "len={len} write={write} delay={delay}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ring_writes_wrap_at_capacity() {
+        let mut fx = StereoDelay::with_max_seconds(48_000.0, 0.1);
+        let len = fx.buf_l.len();
+        fx.write = len - 2;
+        for n in 1..=4 {
+            fx.process_frame(0.5, -0.25);
+            assert_eq!(fx.write, (len - 2 + n) % len);
+            assert_eq!([fx.buf_l[fx.write], fx.buf_r[fx.write]], [0.5, -0.25]);
+        }
     }
 }

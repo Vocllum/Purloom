@@ -1,4 +1,3 @@
-use std::cell::UnsafeCell;
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -236,8 +235,8 @@ struct SharedPoolState {
     panicked: AtomicBool,
     panicked_waves: AtomicU64,
     job_count: AtomicUsize,
-    next_job: AtomicUsize,
-    workers_done: AtomicUsize,
+    available: AtomicUsize,
+    finished: AtomicUsize,
     worker_sleeping: Box<[AtomicBool]>,
     job_fn: AtomicPtr<()>,
     job_ctx: AtomicPtr<()>,
@@ -245,7 +244,7 @@ struct SharedPoolState {
 }
 
 // SAFETY: `SharedPoolState` coordinates access to `job_fn`, `job_ctx`, and `job_slots`
-// via Release/Acquire epoch publication and `workers_done` barrier synchronization.
+// via Release/Acquire job tickets and the finished-job barrier.
 unsafe impl Sync for SharedPoolState {}
 
 impl SharedPoolState {
@@ -264,8 +263,8 @@ impl SharedPoolState {
             panicked: AtomicBool::new(false),
             panicked_waves: AtomicU64::new(0),
             job_count: AtomicUsize::new(0),
-            next_job: AtomicUsize::new(0),
-            workers_done: AtomicUsize::new(0),
+            available: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
             worker_sleeping,
             job_fn: AtomicPtr::new(std::ptr::null_mut()),
             job_ctx: AtomicPtr::new(std::ptr::null_mut()),
@@ -283,24 +282,48 @@ fn trampoline<F: Fn(usize) + Sync>(ctx: *const (), node_index: usize) {
     f(node_index);
 }
 
-fn run_wave_jobs(shared: &SharedPoolState) {
-    let count = shared.job_count.load(Ordering::Acquire);
-    let raw_fn = shared.job_fn.load(Ordering::Acquire);
-    let ctx = shared.job_ctx.load(Ordering::Acquire).cast_const();
-    if raw_fn.is_null() || count == 0 {
-        return;
+fn claim_job(shared: &SharedPoolState) -> Option<usize> {
+    shared
+        .available
+        .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| n.checked_sub(1))
+        .ok()
+}
+
+struct ClaimedBatch<'a> {
+    shared: &'a SharedPoolState,
+    jobs: usize,
+}
+
+impl Drop for ClaimedBatch<'_> {
+    fn drop(&mut self) {
+        self.shared.finished.fetch_add(self.jobs, Ordering::Release);
     }
-    // SAFETY: `raw_fn` was stored from `trampoline::<F> as *mut ()` with signature `ErasedJobFn`.
+}
+
+fn run_wave_jobs(shared: &SharedPoolState) {
+    // A late worker may win a ticket from a newer wave. Read *no* stack state before the
+    // successful acquire; the first outstanding ticket pins this wave until the batch drops.
+    let Some(mut ticket) = claim_job(shared) else {
+        return;
+    };
+    let mut batch = ClaimedBatch { shared, jobs: 1 };
+    let count = shared.job_count.load(Ordering::Relaxed);
+    let raw_fn = shared.job_fn.load(Ordering::Relaxed);
+    let ctx = shared.job_ctx.load(Ordering::Relaxed).cast_const();
+    // SAFETY: the ticket acquired the release publishing trampoline::<F> as ErasedJobFn.
     let job_fn: ErasedJobFn = unsafe { std::mem::transmute(raw_fn) };
     loop {
-        let slot = shared.next_job.fetch_add(1, Ordering::AcqRel);
-        if slot >= count {
-            break;
-        }
-        let node_index = shared.job_slots[slot].load(Ordering::Relaxed);
-        if panic::catch_unwind(AssertUnwindSafe(|| job_fn(ctx, node_index))).is_err() {
+        let node_index = shared.job_slots[count - ticket].load(Ordering::Relaxed);
+        if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| job_fn(ctx, node_index))) {
             shared.panicked.store(true, Ordering::Release);
+            // A panicking destructor must not strand unclaimed jobs on the audio thread.
+            if let Err(nested) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(nested);
+            }
         }
+        let Some(next) = claim_job(shared) else { break };
+        ticket = next;
+        batch.jobs += 1;
     }
 }
 
@@ -336,7 +359,6 @@ fn worker_loop(shared: Arc<SharedPoolState>, worker_id: usize) {
         }
         last_epoch = observed;
         run_wave_jobs(&shared);
-        shared.workers_done.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -350,13 +372,13 @@ impl Drop for DispatchGuard<'_> {
 
 struct WaveBarrierGuard<'a> {
     shared: &'a SharedPoolState,
-    background_workers: usize,
+    jobs: usize,
 }
 
 impl Drop for WaveBarrierGuard<'_> {
     fn drop(&mut self) {
         let mut spins = 0usize;
-        while self.shared.workers_done.load(Ordering::Acquire) < self.background_workers {
+        while self.shared.finished.load(Ordering::Acquire) < self.jobs {
             if spins < WORKER_SPIN_ITERS {
                 std::hint::spin_loop();
                 spins += 1;
@@ -474,7 +496,6 @@ impl DagThreadPool {
         }
         let _dispatch = DispatchGuard(&self.dispatch_active);
         let cap = self.shared.job_slots.len();
-        let bg = self.workers.len();
         let fn_ptr = (trampoline::<F> as ErasedJobFn) as *mut ();
         let ctx_ptr = (&f as *const F).cast::<()>().cast_mut();
 
@@ -483,25 +504,34 @@ impl DagThreadPool {
                 self.shared.job_slots[slot].store(node, Ordering::Relaxed);
             }
             self.shared.job_count.store(chunk.len(), Ordering::Relaxed);
-            self.shared.next_job.store(0, Ordering::Relaxed);
-            self.shared.workers_done.store(0, Ordering::Relaxed);
+            self.shared.finished.store(0, Ordering::Relaxed);
             self.shared.panicked.store(false, Ordering::Relaxed);
             self.shared.job_fn.store(fn_ptr, Ordering::Relaxed);
             self.shared.job_ctx.store(ctx_ptr, Ordering::Relaxed);
 
-            let next_epoch = self.last_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+            let barrier = WaveBarrierGuard {
+                shared: &self.shared,
+                jobs: chunk.len(),
+            };
+            self.shared.available.store(chunk.len(), Ordering::Release);
+            let next_epoch = self
+                .last_epoch
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
             self.shared.epoch.store(next_epoch, Ordering::SeqCst);
 
-            for (idx, sleeping) in self.shared.worker_sleeping.iter().enumerate() {
+            for (idx, sleeping) in self
+                .shared
+                .worker_sleeping
+                .iter()
+                .take(chunk.len() - 1)
+                .enumerate()
+            {
                 if sleeping.load(Ordering::SeqCst) {
                     self.worker_threads[idx].unpark();
                 }
             }
 
-            let barrier = WaveBarrierGuard {
-                shared: &self.shared,
-                background_workers: bg,
-            };
             run_wave_jobs(&self.shared);
             drop(barrier);
 
@@ -548,12 +578,6 @@ impl fmt::Debug for DagThreadPool {
     }
 }
 
-struct SyncUnsafeSlice<T>(UnsafeCell<Box<[T]>>);
-
-// SAFETY: `StereoSlotBuffers` enforces strictly disjoint per-node index ranges during parallel
-// wave writes and synchronizes via the `DagThreadPool` epoch barrier before any read.
-unsafe impl<T: Send> Sync for SyncUnsafeSlice<T> {}
-
 /// Pre-allocated per-node stereo output slices with deterministic canonical-order reduction.
 ///
 /// Each node writes exclusively into its own pre-allocated `(left, right)` slice during a wave;
@@ -562,8 +586,8 @@ unsafe impl<T: Send> Sync for SyncUnsafeSlice<T> {}
 pub struct StereoSlotBuffers {
     slots: usize,
     stride: usize,
-    left: SyncUnsafeSlice<f32>,
-    right: SyncUnsafeSlice<f32>,
+    left: Box<[f32]>,
+    right: Box<[f32]>,
     seen_epoch: Box<[u64]>,
     check_epoch: u64,
 }
@@ -574,8 +598,8 @@ impl StereoSlotBuffers {
         Self {
             slots,
             stride: max_frames,
-            left: SyncUnsafeSlice(UnsafeCell::new(vec![0.0; total].into_boxed_slice())),
-            right: SyncUnsafeSlice(UnsafeCell::new(vec![0.0; total].into_boxed_slice())),
+            left: vec![0.0; total].into_boxed_slice(),
+            right: vec![0.0; total].into_boxed_slice(),
             seen_epoch: vec![0u64; slots].into_boxed_slice(),
             check_epoch: 0,
         }
@@ -593,18 +617,14 @@ impl StereoSlotBuffers {
         assert!(slot < self.slots, "slot index out of bounds");
         assert!(frames <= self.stride, "frames exceeds max_frames");
         let base = slot * self.stride;
-        // SAFETY: `&self` guarantees no parallel wave write is active.
-        let buf = unsafe { &*self.left.0.get() };
-        &buf[base..base + frames]
+        &self.left[base..base + frames]
     }
 
     pub fn slot_right(&self, slot: usize, frames: usize) -> &[f32] {
         assert!(slot < self.slots, "slot index out of bounds");
         assert!(frames <= self.stride, "frames exceeds max_frames");
         let base = slot * self.stride;
-        // SAFETY: `&self` guarantees no parallel wave write is active.
-        let buf = unsafe { &*self.right.0.get() };
-        &buf[base..base + frames]
+        &self.right[base..base + frames]
     }
 
     /// Executes `f(node, out_left, out_right)` for every distinct `node` in `wave` using `pool`.
@@ -638,16 +658,16 @@ impl StereoSlotBuffers {
         }
 
         let stride = self.stride;
-        let left_ref = &self.left;
-        let right_ref = &self.right;
+        let left_ref = DisjointSlicePtr::new(&mut self.left);
+        let right_ref = DisjointSlicePtr::new(&mut self.right);
 
         pool.execute_wave(wave, |node| {
             let base = node * stride;
             // SAFETY: every `node` in `wave` was verified unique and `< self.slots`, and
             // `frames <= stride`, so `[base..base + frames]` is strictly disjoint per job.
             let (out_l, out_r) = unsafe {
-                let l_ptr = (*left_ref.0.get()).as_mut_ptr().add(base);
-                let r_ptr = (*right_ref.0.get()).as_mut_ptr().add(base);
+                let l_ptr = left_ref.at(base);
+                let r_ptr = right_ref.at(base);
                 (
                     std::slice::from_raw_parts_mut(l_ptr, frames),
                     std::slice::from_raw_parts_mut(r_ptr, frames),
@@ -667,13 +687,11 @@ impl StereoSlotBuffers {
     ) {
         assert!(frames <= self.stride, "frames exceeds max_frames");
         let n = frames.min(dst_left.len()).min(dst_right.len());
-        // SAFETY: `&self` guarantees no parallel wave write is active.
-        let (left_all, right_all) = unsafe { (&*self.left.0.get(), &*self.right.0.get()) };
         for &node in canonical_order {
             assert!(node < self.slots, "node index out of bounds");
             let base = node * self.stride;
-            let src_l = &left_all[base..base + n];
-            let src_r = &right_all[base..base + n];
+            let src_l = &self.left[base..base + n];
+            let src_r = &self.right[base..base + n];
             for i in 0..n {
                 dst_left[i] += src_l[i];
                 dst_right[i] += src_r[i];
@@ -690,13 +708,11 @@ impl StereoSlotBuffers {
     ) {
         assert!(frames <= self.stride, "frames exceeds max_frames");
         let n = frames.min(out.len() / 2);
-        // SAFETY: `&self` guarantees no parallel wave write is active.
-        let (left_all, right_all) = unsafe { (&*self.left.0.get(), &*self.right.0.get()) };
         for &node in canonical_order {
             assert!(node < self.slots, "node index out of bounds");
             let base = node * self.stride;
-            let src_l = &left_all[base..base + n];
-            let src_r = &right_all[base..base + n];
+            let src_l = &self.left[base..base + n];
+            let src_r = &self.right[base..base + n];
             for (frame, (&sl, &sr)) in out
                 .chunks_exact_mut(2)
                 .take(n)
@@ -709,21 +725,28 @@ impl StereoSlotBuffers {
     }
 }
 
-struct DisjointSlicePtr<T> {
+struct DisjointSlicePtr<'a, T> {
+    _exclusive: std::marker::PhantomData<&'a mut [T]>,
     ptr: *mut T,
     len: usize,
 }
 
-// SAFETY: Every parallel job borrows a strictly distinct element index verified before
-// dispatching the wave, and all workers join at the epoch barrier before returning.
-unsafe impl<T: Send> Sync for DisjointSlicePtr<T> {}
+// SAFETY: Each job borrows a strictly disjoint element or range verified before
+// dispatching the wave, and all claimed jobs complete at the barrier before returning.
+unsafe impl<T: Send> Sync for DisjointSlicePtr<'_, T> {}
 
-impl<T> DisjointSlicePtr<T> {
-    fn new(slice: &mut [T]) -> Self {
+impl<'a, T> DisjointSlicePtr<'a, T> {
+    fn new(slice: &'a mut [T]) -> Self {
         Self {
-            ptr: slice.as_mut_ptr(),
+            _exclusive: std::marker::PhantomData,
             len: slice.len(),
+            ptr: slice.as_mut_ptr(),
         }
+    }
+
+    fn at(&self, base: usize) -> *mut T {
+        debug_assert!(base <= self.len);
+        self.ptr.wrapping_add(base)
     }
 
     #[allow(clippy::mut_from_ref)]
@@ -740,13 +763,13 @@ pub(crate) struct ParallelMixWorkspace {
     slot_capacity: usize,
     max_frames: usize,
     slot_indices: Box<[usize]>,
-    pre_left: SyncUnsafeSlice<f32>,
-    pre_right: SyncUnsafeSlice<f32>,
-    post_left: SyncUnsafeSlice<f32>,
-    post_right: SyncUnsafeSlice<f32>,
-    slot_stats: SyncUnsafeSlice<ProcessStats>,
-    slot_pre_audible: SyncUnsafeSlice<bool>,
-    slot_cue_gains: SyncUnsafeSlice<[f32; 2]>,
+    pre_left: Box<[f32]>,
+    pre_right: Box<[f32]>,
+    post_left: Box<[f32]>,
+    post_right: Box<[f32]>,
+    slot_stats: Box<[ProcessStats]>,
+    slot_pre_audible: Box<[bool]>,
+    slot_cue_gains: Box<[[f32; 2]]>,
     seen_epoch: Box<[u64]>,
     check_epoch: u64,
 }
@@ -764,19 +787,13 @@ impl ParallelMixWorkspace {
             slot_capacity,
             max_frames,
             slot_indices,
-            pre_left: SyncUnsafeSlice(UnsafeCell::new(vec![0.0; total].into_boxed_slice())),
-            pre_right: SyncUnsafeSlice(UnsafeCell::new(vec![0.0; total].into_boxed_slice())),
-            post_left: SyncUnsafeSlice(UnsafeCell::new(vec![0.0; total].into_boxed_slice())),
-            post_right: SyncUnsafeSlice(UnsafeCell::new(vec![0.0; total].into_boxed_slice())),
-            slot_stats: SyncUnsafeSlice(UnsafeCell::new(
-                vec![ProcessStats::default(); slot_capacity].into_boxed_slice(),
-            )),
-            slot_pre_audible: SyncUnsafeSlice(UnsafeCell::new(
-                vec![false; slot_capacity].into_boxed_slice(),
-            )),
-            slot_cue_gains: SyncUnsafeSlice(UnsafeCell::new(
-                vec![[0.0; 2]; slot_capacity].into_boxed_slice(),
-            )),
+            pre_left: vec![0.0; total].into_boxed_slice(),
+            pre_right: vec![0.0; total].into_boxed_slice(),
+            post_left: vec![0.0; total].into_boxed_slice(),
+            post_right: vec![0.0; total].into_boxed_slice(),
+            slot_stats: vec![ProcessStats::default(); slot_capacity].into_boxed_slice(),
+            slot_pre_audible: vec![false; slot_capacity].into_boxed_slice(),
+            slot_cue_gains: vec![[0.0; 2]; slot_capacity].into_boxed_slice(),
             seen_epoch: vec![0u64; slot_capacity.max(256)].into_boxed_slice(),
             check_epoch: 0,
         }
@@ -812,9 +829,9 @@ impl ParallelMixWorkspace {
             let chunk_len = (count - offset).min(self.slot_capacity);
             let bus_chunk = &mut buses[offset..offset + chunk_len];
             let bus_ptr = DisjointSlicePtr::new(bus_chunk);
-            let pre_l_ref = &self.pre_left;
-            let pre_r_ref = &self.pre_right;
-            let stats_ref = &self.slot_stats;
+            let pre_l_ref = DisjointSlicePtr::new(&mut self.pre_left);
+            let pre_r_ref = DisjointSlicePtr::new(&mut self.pre_right);
+            let stats_ref = DisjointSlicePtr::new(&mut self.slot_stats);
 
             self.pool
                 .execute_wave(&self.slot_indices[..chunk_len], |slot| {
@@ -823,33 +840,25 @@ impl ParallelMixWorkspace {
                     // `bus_chunk[slot]`, `pre_left/right[base..base+frames]`, and `slot_stats[slot]`.
                     unsafe {
                         let bus = bus_ptr.get_unchecked_mut(slot);
-                        let l_ptr = (*pre_l_ref.0.get()).as_mut_ptr().add(base);
-                        let r_ptr = (*pre_r_ref.0.get()).as_mut_ptr().add(base);
+                        let l_ptr = pre_l_ref.at(base);
+                        let r_ptr = pre_r_ref.at(base);
                         let left = std::slice::from_raw_parts_mut(l_ptr, frames);
                         let right = std::slice::from_raw_parts_mut(r_ptr, frames);
-                        let st = &mut (*stats_ref.0.get())[slot];
+                        let st = stats_ref.get_unchecked_mut(slot);
                         *st = ProcessStats::default();
                         render_one(bus, left, right, st);
                     }
                 });
 
-            // SAFETY: wave barrier completed; no worker accesses scratch buffers now.
-            let (pre_l_all, pre_r_all, stats_all) = unsafe {
-                (
-                    &*self.pre_left.0.get(),
-                    &*self.pre_right.0.get(),
-                    &*self.slot_stats.0.get(),
-                )
-            };
             for slot in 0..chunk_len {
                 let idx = offset + slot;
                 let base = slot * stride;
                 reduce_one(
                     &buses[idx],
                     &mut states[idx],
-                    &pre_l_all[base..base + frames],
-                    &pre_r_all[base..base + frames],
-                    stats_all[slot],
+                    &self.pre_left[base..base + frames],
+                    &self.pre_right[base..base + frames],
+                    self.slot_stats[slot],
                 );
             }
             offset += chunk_len;
@@ -919,13 +928,13 @@ impl ParallelMixWorkspace {
             let bus_ptr = DisjointSlicePtr::new(buses);
             let state_ptr = DisjointSlicePtr::new(states);
             let route_ptr = DisjointSlicePtr::new(routes);
-            let pre_l_ref = &self.pre_left;
-            let pre_r_ref = &self.pre_right;
-            let post_l_ref = &self.post_left;
-            let post_r_ref = &self.post_right;
-            let stats_ref = &self.slot_stats;
-            let pre_aud_ref = &self.slot_pre_audible;
-            let cue_gains_ref = &self.slot_cue_gains;
+            let pre_l_ref = DisjointSlicePtr::new(&mut self.pre_left);
+            let pre_r_ref = DisjointSlicePtr::new(&mut self.pre_right);
+            let post_l_ref = DisjointSlicePtr::new(&mut self.post_left);
+            let post_r_ref = DisjointSlicePtr::new(&mut self.post_right);
+            let stats_ref = DisjointSlicePtr::new(&mut self.slot_stats);
+            let pre_aud_ref = DisjointSlicePtr::new(&mut self.slot_pre_audible);
+            let cue_gains_ref = DisjointSlicePtr::new(&mut self.slot_cue_gains);
 
             {
                 let accum_l_ro: &[Box<[f32]>] = accum_left;
@@ -942,54 +951,23 @@ impl ParallelMixWorkspace {
                             let bus = bus_ptr.get_unchecked_mut(idx);
                             let state = state_ptr.get_unchecked_mut(idx);
                             let route = route_ptr.get_unchecked_mut(idx);
-                            let pre_l = std::slice::from_raw_parts_mut(
-                                (*pre_l_ref.0.get()).as_mut_ptr().add(base),
-                                frames,
-                            );
-                            let pre_r = std::slice::from_raw_parts_mut(
-                                (*pre_r_ref.0.get()).as_mut_ptr().add(base),
-                                frames,
-                            );
-                            let post_l = std::slice::from_raw_parts_mut(
-                                (*post_l_ref.0.get()).as_mut_ptr().add(base),
-                                frames,
-                            );
-                            let post_r = std::slice::from_raw_parts_mut(
-                                (*post_r_ref.0.get()).as_mut_ptr().add(base),
-                                frames,
-                            );
-                            let st = &mut (*stats_ref.0.get())[slot];
+                            let pre_l = std::slice::from_raw_parts_mut(pre_l_ref.at(base), frames);
+                            let pre_r = std::slice::from_raw_parts_mut(pre_r_ref.at(base), frames);
+                            let post_l =
+                                std::slice::from_raw_parts_mut(post_l_ref.at(base), frames);
+                            let post_r =
+                                std::slice::from_raw_parts_mut(post_r_ref.at(base), frames);
+                            let st = stats_ref.get_unchecked_mut(slot);
                             *st = ProcessStats::default();
                             let (pre_aud, cue_gains) = render_one(
                                 idx, bus, state, route, accum_l_ro, accum_r_ro, sc_l_ro, sc_r_ro,
                                 pre_l, pre_r, post_l, post_r, st,
                             );
-                            (*pre_aud_ref.0.get())[slot] = pre_aud;
-                            (*cue_gains_ref.0.get())[slot] = cue_gains;
+                            *pre_aud_ref.get_unchecked_mut(slot) = pre_aud;
+                            *cue_gains_ref.get_unchecked_mut(slot) = cue_gains;
                         }
                     });
             }
-
-            // SAFETY: wave barrier completed; no worker accesses scratch buffers now.
-            let (
-                pre_l_all,
-                pre_r_all,
-                post_l_all,
-                post_r_all,
-                stats_all,
-                pre_aud_all,
-                cue_gains_all,
-            ) = unsafe {
-                (
-                    &*self.pre_left.0.get(),
-                    &*self.pre_right.0.get(),
-                    &*self.post_left.0.get(),
-                    &*self.post_right.0.get(),
-                    &*self.slot_stats.0.get(),
-                    &*self.slot_pre_audible.0.get(),
-                    &*self.slot_cue_gains.0.get(),
-                )
-            };
 
             for (slot, &idx) in chunk.iter().enumerate() {
                 let base = slot * stride;
@@ -1000,13 +978,13 @@ impl ParallelMixWorkspace {
                     accum_right,
                     sc_left,
                     sc_right,
-                    &pre_l_all[base..base + frames],
-                    &pre_r_all[base..base + frames],
-                    &post_l_all[base..base + frames],
-                    &post_r_all[base..base + frames],
-                    stats_all[slot],
-                    pre_aud_all[slot],
-                    cue_gains_all[slot],
+                    &self.pre_left[base..base + frames],
+                    &self.pre_right[base..base + frames],
+                    &self.post_left[base..base + frames],
+                    &self.post_right[base..base + frames],
+                    self.slot_stats[slot],
+                    self.slot_pre_audible[slot],
+                    self.slot_cue_gains[slot],
                 );
             }
         }
@@ -1045,6 +1023,155 @@ impl ParallelMixWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn controlled_pool(shared: Arc<SharedPoolState>, worker: JoinHandle<()>) -> DagThreadPool {
+        DagThreadPool {
+            worker_count: 2,
+            shared,
+            worker_threads: vec![worker.thread().clone()].into_boxed_slice(),
+            workers: vec![worker],
+            dispatch_active: AtomicBool::new(false),
+            last_epoch: AtomicU64::new(0),
+        }
+    }
+
+    #[test]
+    fn delayed_worker_uses_only_the_live_stack_and_disjoint_slots() {
+        use std::sync::{mpsc, Mutex};
+        let limit = Duration::from_secs(2);
+        let (start, wait_for_first) = mpsc::channel();
+        let (seen, first_seen) = mpsc::channel();
+        let (resume, wait_for_second) = mpsc::channel();
+        let (entered, in_second) = mpsc::channel();
+        let first_seen = Mutex::new(first_seen);
+        let in_second = Mutex::new(in_second);
+        let shared = Arc::new(SharedPoolState::new(3, 1));
+        let background = Arc::clone(&shared);
+        let worker = thread::spawn(move || {
+            wait_for_first.recv_timeout(limit).unwrap();
+            seen.send((
+                background.epoch.load(Ordering::Acquire),
+                background.available.load(Ordering::Relaxed),
+            ))
+            .unwrap();
+            wait_for_second.recv_timeout(limit).unwrap();
+            run_wave_jobs(&background);
+        });
+        let pool = controlled_pool(shared, worker);
+        let total = AtomicUsize::new(0);
+        pool.execute_wave(&[4, 7], |node| {
+            total.fetch_add(node, Ordering::Relaxed);
+            if node == 4 {
+                start.send(()).unwrap();
+                assert_eq!(
+                    first_seen.lock().unwrap().recv_timeout(limit).unwrap(),
+                    (1, 1)
+                );
+            }
+        });
+        let owner = thread::current().id();
+        let mut buffers = StereoSlotBuffers::new(4, 5);
+        buffers.execute_wave(&pool, &[1, 3], 4, |node, l, r| {
+            if node == 1 {
+                assert_eq!(pool.shared.available.load(Ordering::Relaxed), 1);
+                resume.send(()).unwrap();
+                in_second.lock().unwrap().recv_timeout(limit).unwrap();
+            } else {
+                assert_ne!(owner, thread::current().id());
+                entered.send(()).unwrap();
+                let start = std::time::Instant::now();
+                while pool.shared.finished.load(Ordering::Acquire) != 1 {
+                    assert!(start.elapsed() < limit);
+                    thread::yield_now();
+                }
+                assert!(!pool.shared.job_ctx.load(Ordering::Acquire).is_null());
+            }
+            l.fill(node as f32);
+            r.fill(-(node as f32));
+        });
+        assert_eq!(total.load(Ordering::Relaxed), 11);
+        assert_eq!(pool.panicked_waves(), 0);
+        for (idx, v) in [0.0, 1.0, 0.0, 3.0].into_iter().enumerate() {
+            assert_eq!(buffers.slot_left(idx, 5), [v, v, v, v, 0.0]);
+            assert_eq!(buffers.slot_right(idx, 5), [-v, -v, -v, -v, 0.0]);
+        }
+    }
+
+    #[test]
+    fn a_thread_that_never_claimed_a_job_cannot_block_the_callback() {
+        use std::sync::mpsc;
+        let shared = Arc::new(SharedPoolState::new(3, 1));
+        let background = Arc::clone(&shared);
+        let (drained, wait_for_drain) = mpsc::channel();
+        let (resume, wait_for_return) = mpsc::channel();
+        let released = Arc::new(AtomicBool::new(false));
+        let after_return = Arc::clone(&released);
+        let worker = thread::spawn(move || {
+            wait_for_drain.recv().unwrap();
+            let ready = wait_for_return.recv_timeout(Duration::from_secs(2)).is_ok();
+            after_return.store(ready, Ordering::Release);
+            worker_loop(background, 0);
+        });
+        let pool = controlled_pool(shared, worker);
+        let calls = AtomicUsize::new(0);
+        pool.execute_wave(&[2, 0, 1], |_| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 2 {
+                drained.send(()).unwrap();
+            }
+        });
+        let _ = resume.send(());
+        drop(pool);
+        assert!(
+            released.load(Ordering::Acquire),
+            "empty worker held the callback"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn mixed_chunks_cannot_reuse_a_previous_stack_capture() {
+        let pool = DagThreadPool::with_slot_capacity(8, 3);
+        for round in 0..512 {
+            let widths = [7, 2, 6, 3, 1];
+            let width = widths[round % widths.len()];
+            let mask = [4, 1, 2, 5, 3, 0, 6];
+            let visits = mask.map(|_| AtomicUsize::new(0));
+            pool.execute_wave(&mask[..width], |node| {
+                visits[node].fetch_add(round + 1, Ordering::Relaxed);
+            });
+            for (i, node) in mask.into_iter().enumerate() {
+                assert_eq!(
+                    visits[node].load(Ordering::Relaxed),
+                    if i < width { round + 1 } else { 0 }
+                );
+            }
+        }
+        assert_eq!(pool.panicked_waves(), 0);
+    }
+
+    #[test]
+    fn a_nested_panic_cannot_strand_tickets_or_poison_the_next_wave() {
+        struct FailedNode;
+        impl Drop for FailedNode {
+            fn drop(&mut self) {
+                panic!("payload cleanup failed");
+            }
+        }
+        let pool = DagThreadPool::with_slot_capacity(4, 3);
+        let visits = AtomicUsize::new(0);
+        let nodes = [0, 1, 2, 3, 4];
+        pool.execute_wave(&nodes, |idx| {
+            visits.fetch_add(1, Ordering::Relaxed);
+            if idx == 0 {
+                panic::panic_any(FailedNode);
+            }
+        });
+        pool.execute_wave(&nodes, |_| {
+            visits.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(pool.panicked_waves(), 1);
+        assert_eq!(visits.load(Ordering::Relaxed), 2 * nodes.len());
+    }
 
     #[test]
     fn levels_decompose_diamond_graph_canonically() {

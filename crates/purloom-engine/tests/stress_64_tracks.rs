@@ -227,7 +227,7 @@ fn add_latency_device(project: &mut Project, history: &mut History, track: Track
         .unwrap();
 }
 
-fn build_64_track_project() -> Project {
+fn build_track_project(tracks: usize) -> Project {
     let mut project = Project::new();
     let mut history = History::new();
 
@@ -341,7 +341,7 @@ fn build_64_track_project() -> Project {
     ];
     let drum_keys = [36u8, 38, 42, 46];
 
-    for i in 0..64usize {
+    for i in 0..tracks {
         let parent = groups[i % 4];
         let tid = add_bus(
             &mut project,
@@ -442,12 +442,13 @@ fn build_64_track_project() -> Project {
             .unwrap();
     }
 
-    assert_eq!(project.tracks().len(), 71);
+    assert_eq!(project.tracks().len(), tracks + 7);
     project
 }
 
 struct RenderReport {
     samples: Vec<f32>,
+    block_times_ms: Vec<f64>,
     avg_ms: f64,
     p95_ms: f64,
     max_ms: f64,
@@ -462,7 +463,7 @@ fn compile_and_verify(
     store: &AssetStore,
     registry: &ModuleRegistry,
 ) -> Compiled {
-    let compiled = compile(project, store, registry, RATE).expect("compile 64-track project");
+    let compiled = compile(project, store, registry, RATE).expect("compile multibus project");
     let errors: Vec<_> = compiled
         .diagnostics
         .iter()
@@ -470,7 +471,7 @@ fn compile_and_verify(
         .collect();
     assert!(
         errors.is_empty(),
-        "unexpected compile errors in 64-track project: {errors:?}"
+        "unexpected compile errors in multibus project: {errors:?}"
     );
     let plan_bytes: u64 = compiled.costs.values().copied().sum();
     assert!(
@@ -535,11 +536,11 @@ fn render_with_workers(
     let max_ms = block_times_ms.iter().copied().fold(0.0_f64, f64::max);
     let mut sorted = block_times_ms;
     sorted.sort_by(f64::total_cmp);
-    let p95_idx = ((sorted.len() * 95) / 100).min(sorted.len() - 1);
-    let p95_ms = sorted[p95_idx];
+    let p95_ms = latency_quantile(&sorted, 950);
 
     RenderReport {
         samples: out,
+        block_times_ms: sorted,
         avg_ms,
         p95_ms,
         max_ms,
@@ -572,7 +573,80 @@ fn check_audio_hygiene(samples: &[f32], label: &str) {
     let rms = (sum_sq / samples.len() as f64).sqrt();
     assert!(
         peak > 0.01 && rms > 0.001,
-        "{label}: expected audible non-silent 64-track mix, got peak={peak}, rms={rms}"
+        "{label}: expected audible non-silent mix, got peak={peak}, rms={rms}"
+    );
+}
+
+fn latency_quantile(sorted_ms: &[f64], per_mille: usize) -> f64 {
+    sorted_ms[(sorted_ms.len() * per_mille).div_ceil(1_000) - 1]
+}
+
+#[test]
+#[ignore = "run the deadline gate alone on a release build with --ignored --exact --nocapture"]
+fn repeated_realtime_deadlines_for_dense_and_small_mixes() {
+    let _exclusive = ALLOC_GATE.write().unwrap();
+    assert!(
+        !cfg!(debug_assertions),
+        "deadline gate needs a release build"
+    );
+    const ROUNDS: usize = 9;
+    const WORKERS: [usize; 3] = [1, 4, 8];
+    let registry = registry_with_pdc();
+    let store = AssetStore::new(std::env::temp_dir(), DEFAULT_BUDGET_BYTES);
+    let mut total_late = 0;
+    for tracks in [64, 4] {
+        let project = build_track_project(tracks);
+        let mut reference = None;
+        let mut times = WORKERS.map(|_| Vec::with_capacity(ROUNDS * MEASURE_BLOCKS));
+        for round in 0..ROUNDS {
+            for step in 0..WORKERS.len() {
+                let lane = (round + step) % WORKERS.len();
+                let workers = WORKERS[lane];
+                let report = render_with_workers(&project, &store, &registry, workers);
+                assert_eq!((report.allocs, report.deallocs), (0, 0));
+                check_audio_hygiene(&report.samples, "repeated render");
+                let expected = reference.get_or_insert_with(|| report.samples.clone());
+                assert_eq!(
+                    expected.len(),
+                    (WARMUP_BLOCKS + MEASURE_BLOCKS) * BLOCK_FRAMES * 2
+                );
+                assert!(
+                    report
+                        .samples
+                        .iter()
+                        .map(|s| s.to_bits())
+                        .eq(expected.iter().map(|s| s.to_bits())),
+                    "{tracks} tracks, {workers} workers, round {round} changed audio"
+                );
+                let late = report
+                    .block_times_ms
+                    .iter()
+                    .filter(|&&ms| ms > BUDGET_MS)
+                    .count();
+                total_late += late;
+                println!("round={round} tracks={tracks} workers={workers} avg={:.4} p95={:.4} max={:.4} late={late}", report.avg_ms, report.p95_ms, report.max_ms);
+                times[lane].extend(report.block_times_ms);
+            }
+        }
+        let fingerprint = reference
+            .unwrap()
+            .iter()
+            .fold(0xcbf29ce484222325_u64, |hash, s| {
+                (hash ^ u64::from(s.to_bits())).wrapping_mul(0x100000001b3)
+            });
+        for (workers, mut measured) in WORKERS.into_iter().zip(times) {
+            measured.sort_by(f64::total_cmp);
+            let n = measured.len();
+            assert_eq!(n, ROUNDS * MEASURE_BLOCKS);
+            let late = measured.iter().filter(|&&ms| ms > BUDGET_MS).count();
+            let avg = measured.iter().sum::<f64>() / n as f64;
+            println!("summary tracks={tracks} workers={workers} n={n} avg={avg:.4} p50={:.4} p95={:.4} p99={:.4} p999={:.4} max={:.4} late={late} budget_ms={BUDGET_MS:.6} pcm={fingerprint:016x}",
+                latency_quantile(&measured, 500), latency_quantile(&measured, 950), latency_quantile(&measured, 990), latency_quantile(&measured, 999), measured[n-1]);
+        }
+    }
+    assert_eq!(
+        total_late, 0,
+        "callback deadline misses in repeated release gate"
     );
 }
 
@@ -580,7 +654,7 @@ fn check_audio_hygiene(samples: &[f32], label: &str) {
 fn stress_64_tracks_multibus_pdc_parity_zero_alloc_and_budget() {
     let _exclusive = ALLOC_GATE.write().unwrap();
 
-    let project = build_64_track_project();
+    let project = build_track_project(64);
     let registry = registry_with_pdc();
     let store = AssetStore::new(std::env::temp_dir(), DEFAULT_BUDGET_BYTES);
 

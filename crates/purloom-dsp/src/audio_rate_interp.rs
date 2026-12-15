@@ -187,11 +187,26 @@ pub fn cubic_hermite(y1: f32, y2: f32, m1: f32, m2: f32, t: f32) -> f32 {
 
 // Catmull-Rom 4-point C1 cubic spline in Horner form.
 pub fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
-    let t = f64::from(finite(t, 0.0).clamp(0.0, 1.0));
-    let y0 = f64::from(finite(y0, 0.0));
-    let y1 = f64::from(finite(y1, 0.0));
-    let y2 = f64::from(finite(y2, 0.0));
-    let y3 = f64::from(finite(y3, 0.0));
+    catmull_finite(
+        finite(y0, 0.0),
+        finite(y1, 0.0),
+        finite(y2, 0.0),
+        finite(y3, 0.0),
+        finite(t, 0.0).clamp(0.0, 1.0),
+    )
+}
+
+/// All four taps must be finite and t must already be in [0, 1].
+#[inline]
+pub(crate) fn catmull_finite(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    debug_assert!(
+        y0.is_finite()
+            && y1.is_finite()
+            && y2.is_finite()
+            && y3.is_finite()
+            && (0.0..=1.0).contains(&t)
+    );
+    let [y0, y1, y2, y3, t] = [y0, y1, y2, y3, t].map(f64::from);
     let c0 = y1;
     let c1 = 0.5 * (y2 - y0);
     let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;

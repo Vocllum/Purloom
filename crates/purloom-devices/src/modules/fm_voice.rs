@@ -35,7 +35,6 @@ const RELEASE_PARAM: usize = 8;
 const VELOCITY_PARAM: usize = 9;
 
 const GATE_THRESHOLD: f32 = 0.5;
-const SEMITONES: (f64, f64) = (-200.0, 400.0);
 
 pub(super) fn def() -> Option<ModuleDef> {
     let mut out = audio_port("out", "Output", Out)?;
@@ -100,15 +99,6 @@ struct FmVoiceModule {
     mod_index: f32,
     ratios: [f32; 3],
     env: [f32; 3],
-}
-
-fn semitones_to_hz(semitones: f64) -> f32 {
-    let clamped = if semitones.is_finite() {
-        semitones.clamp(SEMITONES.0, SEMITONES.1)
-    } else {
-        0.0
-    };
-    (440.0 * ((clamped - 69.0) / 12.0).exp2()) as f32
 }
 
 impl FmVoiceModule {
@@ -185,14 +175,17 @@ impl ModuleRuntime for FmVoiceModule {
         let p_fb = io.param(FEEDBACK_PARAM);
         let p_vel = io.param(VELOCITY_PARAM);
 
-        for i in 0..io.frames() {
-            let hz = semitones_to_hz(f64::from(io.ramp(pitch, i)));
-            let fb = FEEDBACK.clamp(io.ramp(p_fb, i));
+        let segment = io.segment();
+        let frequency = super::pitch_hz(segment, pitch, crate::Slope::default());
+        let [out_l, out_r] = io.stereo_out(OUT_PORT);
+        for i in 0..segment.frames as usize {
+            let hz = frequency(i) as f32;
+            let fb = FEEDBACK.clamp(segment.ramp(p_fb, i));
             let vel = vel_in
                 .get(i)
                 .copied()
                 .map(|v| VELOCITY.clamp(v))
-                .unwrap_or_else(|| VELOCITY.clamp(io.ramp(p_vel, i)));
+                .unwrap_or_else(|| VELOCITY.clamp(segment.ramp(p_vel, i)));
             let high = gate_in.get(i).is_some_and(|&g| g >= GATE_THRESHOLD);
 
             self.voice.set_feedback(fb);
@@ -209,7 +202,6 @@ impl ModuleRuntime for FmVoiceModule {
             }
 
             let [l, r] = self.voice.next_frame();
-            let [out_l, out_r] = io.stereo_out(OUT_PORT);
             if let Some(slot) = out_l.get_mut(i) {
                 *slot = l;
             }
