@@ -392,18 +392,13 @@ fn sync_live_state_inner(
     } else {
         "已保存".to_owned()
     };
-    vm.loop_enabled = studio.editor().loop_enabled();
+    vm.sync_transport_loop(studio.project(), studio.editor().loop_enabled());
     vm.recording = studio.recording_activity() != RecordingActivity::Idle;
 
     let flags = studio.studio_flags();
     vm.metronome = flags.metronome_enabled;
     vm.automation_arm = flags.automation_write_enabled;
     vm.groove_pct = flags.groove_pct;
-
-    if let Some(lr) = studio.project().loop_range() {
-        vm.loop_start_tick = lr.start.0 as f64;
-        vm.loop_end_tick = lr.end.0 as f64;
-    }
 
     let dt_cpu = sync
         .last_cpu_time

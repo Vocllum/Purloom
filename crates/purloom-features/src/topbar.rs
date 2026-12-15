@@ -940,16 +940,22 @@ pub fn paint_topbar_with_auto_mode(
         );
     }
 
-    let bar_ticks = vm.bar_ticks();
-    let loop_label = format!(
-        "{}-{}",
-        (vm.loop_start_tick / bar_ticks).round() as u32 + 1,
-        (vm.loop_end_tick / bar_ticks).round() as u32 + 1
-    );
+    let region = vm.loop_end_tick > vm.loop_start_tick;
+    let a = vm.measure_at(vm.loop_start_tick);
+    let b = vm.measure_at(vm.loop_end_tick);
+    let label = if region && a.start == vm.loop_start_tick && b.start == vm.loop_end_tick {
+        format!("{}–{}", a.index + 1, b.index + 1)
+    } else {
+        "循环".to_owned()
+    };
+    let loop_label = [label.as_str(), "循环"].into_iter().find(|&s| {
+        purloom_widgets::pill_ideal_width(ctx.text, Some(s), true, layout.loop_pill.height)
+            <= layout.loop_pill.width
+    });
     draw_pill_button(
         ctx,
         layout.loop_pill,
-        Some(&loop_label),
+        loop_label,
         Some(Icon::Loop),
         if vm.loop_enabled {
             PillVariant::Tinted(pal.playhead)

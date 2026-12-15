@@ -218,11 +218,7 @@ impl StudioViewModel {
         vm.comp_hide_unused = flags.comp_settings.hide_unused;
         vm.audio_summary.sample_rate = project.preferred_sample_rate();
 
-        if let Some(lr) = project.loop_range() {
-            vm.loop_start_tick = lr.start.0 as f64;
-            vm.loop_end_tick = lr.end.0 as f64;
-            vm.loop_enabled = true;
-        }
+        vm.sync_transport_loop(project, true);
         if project.tracks().is_empty() {
             return vm;
         }
@@ -533,6 +529,32 @@ impl StudioViewModel {
     pub fn piano_roll_track(&self) -> Option<&TrackVm> {
         let clip = self.selected_clip()?;
         self.tracks.iter().find(|t| t.id == clip.track_id)
+    }
+
+    pub fn sync_transport_loop(&mut self, project: &Project, enabled: bool) {
+        let range = project.loop_range();
+        self.loop_enabled = enabled && range.is_some();
+        self.loop_start_tick = range.map_or(0., |r| r.start.0 as f64);
+        self.loop_end_tick = range.map_or(0., |r| r.end.0 as f64);
+    }
+
+    pub(crate) fn clip_path<'a>(&'a self, clip: &'a ClipVm) -> (&'a str, &'a str) {
+        let kind = if clip.kind == ClipKindVm::Audio {
+            "音频片段"
+        } else {
+            "MIDI 片段"
+        };
+        let name = clip.title.trim();
+        let track = self
+            .tracks
+            .iter()
+            .find(|t| t.id == clip.track_id)
+            .map(|t| t.name.trim())
+            .filter(|s| !s.is_empty() && *s != name);
+        (
+            track.unwrap_or(kind),
+            if name.is_empty() { "未命名" } else { name },
+        )
     }
 
     pub fn selected_clip(&self) -> Option<&ClipVm> {

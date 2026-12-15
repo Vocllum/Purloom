@@ -168,3 +168,113 @@ fn empty_time_still_has_a_track_but_cancel_never_steals_it() {
     assert!(app.vm().effective_selected_clip_ids().is_empty());
     assert_eq!(app.studio().edits(), history);
 }
+
+#[test]
+fn first_loop_stops_on_the_fifth_downbeat_including_truncated_measures() {
+    use crate::clip_dock::tone_editor;
+    use crate::harness::TempDir;
+    use purloom_core::{Command, Meter, MeterMap, Tick};
+    use purloom_features::topbar;
+    for (case, changes, end) in [
+        (
+            "compound",
+            vec![
+                (Tick(0), Meter::COMMON),
+                (Tick(3840), Meter::new(3, 4).unwrap()),
+                (Tick(6720), Meter::new(6, 8).unwrap()),
+            ],
+            12480,
+        ),
+        (
+            "partial",
+            vec![
+                (Tick(0), Meter::COMMON),
+                (Tick(1920), Meter::new(3, 4).unwrap()),
+            ],
+            10560,
+        ),
+        ("short", vec![(Tick(0), Meter::new(1, 16).unwrap())], 960),
+    ] {
+        let dir = TempDir::new(case);
+        let (mut app, _) = tone_editor(&dir, 440.);
+        app.set_viewport(1920, 1080, 1.);
+        let meter_map = MeterMap::new(&changes).unwrap();
+        assert!(
+            app.studio_mut()
+                .commit(Command::SetMeterMap { meter_map })
+                .changed
+        );
+        app.tick();
+        assert!(app.studio().project().loop_range().is_none());
+        let before = app.studio().history().undo_len();
+        app.click_widget(topbar::ID_LOOP);
+        app.tick();
+        let range = app.studio().project().loop_range().unwrap();
+        assert_eq!((range.start.0, range.end.0), (0, end), "{case}");
+        assert_eq!(app.studio().history().undo_len(), before + 1);
+        assert!(app.vm().loop_enabled);
+        app.hover_widget(topbar::ID_LOOP);
+        let hint = app
+            .workbench()
+            .workspace
+            .hover_hint
+            .as_deref()
+            .unwrap_or_default();
+        assert!(hint.contains("1.1.1") && hint.contains("5.1.1"), "{hint:?}");
+        app.dispatch(&[V2Action::Undo]);
+        app.tick();
+        assert!(app.studio().project().loop_range().is_none());
+        assert!(!app.vm().loop_enabled);
+        assert_eq!((app.vm().loop_start_tick, app.vm().loop_end_tick), (0., 0.));
+        app.dispatch(&[V2Action::ToggleLoop]);
+        app.tick();
+        assert_eq!(app.studio().project().loop_range(), Some(range));
+        assert!(app.vm().loop_enabled);
+        app.dispatch(&[V2Action::ToggleLoop]);
+        assert!(!app.vm().loop_enabled);
+        assert_eq!(app.studio().project().loop_range(), Some(range));
+    }
+}
+
+#[test]
+fn lower_clip_drag_previews_then_commits_one_actual_transport_loop_and_escape_keeps_history() {
+    use crate::clip_dock::tone_editor;
+    use crate::harness::TempDir;
+    use purloom_core::Tick;
+    let dir = TempDir::new("clip_transport_loop");
+    let (mut app, id) = tone_editor(&dir, 440.);
+    app.set_viewport(1920, 1080, 1.);
+    app.workbench_mut().vm.visible_bars = 4;
+    app.tick();
+    let r = app.require_hit(arranger::ID_CLIP_BASE.child(id.0));
+    let a = Point::new(r.x + r.width * 0.25, r.bottom() - 6.);
+    let b = Point::new(r.x + r.width * 0.75, r.bottom() - 6.);
+    let original = app.studio().project().clips()[&id];
+    let before = app.studio().history().undo_len();
+    app.drag_hold_from_to(b, a, Modifiers::default());
+    app.tick();
+    assert!(app.studio().project().loop_range().is_none());
+    assert!(!app.vm().loop_enabled);
+    app.pointer_up(a);
+    app.tick();
+    let lr = app.studio().project().loop_range().expect("released loop");
+    assert_eq!((lr.start, lr.end), (Tick(960), Tick(2880)));
+    assert_eq!(app.studio().editor().play_start(), lr.start);
+    assert!(app.vm().loop_enabled);
+    assert_eq!(app.studio().project().clips()[&id], original);
+    assert_eq!(app.studio().history().undo_len(), before + 1);
+    app.dispatch(&[V2Action::Undo]);
+    app.tick();
+    assert!(!app.vm().loop_enabled);
+    assert!(app.studio().project().loop_range().is_none());
+    app.drag_hold_from_to(a, r.center(), Modifiers::default());
+    app.press_key(Key::Escape, Modifiers::default());
+    app.pointer_up(r.center());
+    app.tick();
+    assert!(app.studio().project().loop_range().is_none());
+    assert_eq!(app.studio().history().undo_len(), before);
+    app.dispatch(&[V2Action::Redo]);
+    app.tick();
+    assert_eq!(app.studio().project().loop_range(), Some(lr));
+    assert!(app.vm().loop_enabled);
+}

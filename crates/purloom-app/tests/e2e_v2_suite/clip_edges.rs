@@ -670,3 +670,65 @@ fn loop_uses_a_fixed_frame_period_across_tempo_changes_after_release() {
     app.dispatch(&[V2Action::Undo]);
     assert!(!app.studio().clip_mix_props(id).loop_enabled);
 }
+
+#[test]
+fn dragging_a_midi_clip_across_a_meter_change_previews_the_dropped_bar() {
+    use purloom_core::{Command, Meter, MeterMap};
+    use purloom_features::ClipKindVm;
+    let mut app = SilentE2eApp::new();
+    app.set_viewport(1920, 1080, 1.);
+    let meter_map = MeterMap::new(&[
+        (Tick::ZERO, Meter::COMMON),
+        (Tick(3840), Meter::new(3, 4).unwrap()),
+        (Tick(6720), Meter::new(6, 8).unwrap()),
+    ])
+    .unwrap();
+    assert!(
+        app.studio_mut()
+            .commit(Command::SetMeterMap { meter_map })
+            .changed
+    );
+    app.tick();
+    let c = app
+        .vm()
+        .clips
+        .iter()
+        .find(|c| c.kind == ClipKindVm::Midi && c.start_tick == 0.)
+        .unwrap()
+        .clone();
+    app.dispatch(&[
+        V2Action::SelectTrack(c.track_id),
+        V2Action::SelectClip(c.id),
+    ]);
+    let vm = &mut app.workbench_mut().vm;
+    vm.visible_bars = 8;
+    vm.arranger_origin_tick = 0.;
+    vm.follow_playhead = false;
+    app.tick();
+    let layout = arranger::layout_arranger(app.shell_regions().center, app.vm());
+    let r = app.require_hit(arranger::ID_CLIP_BASE.child(c.id));
+    let p = Point::new(r.x + 40., r.center().y);
+    let q = Point::new(p.x + (layout.viewport.px_per_tick * 6720.) as f32, p.y);
+    app.drag_hold_from_to(p, q, Modifiers::default());
+    let hint = app
+        .workbench()
+        .workspace
+        .hover_hint
+        .as_deref()
+        .unwrap_or_default();
+    assert!(hint.contains("3.1.1"), "{hint:?}");
+    app.pointer_up(q);
+    app.tick();
+    let now = app.vm().clips.iter().find(|n| n.id == c.id).unwrap();
+    assert_eq!(now.start_tick, 6720.);
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(
+        app.vm()
+            .clips
+            .iter()
+            .find(|n| n.id == c.id)
+            .unwrap()
+            .start_tick,
+        0.
+    );
+}

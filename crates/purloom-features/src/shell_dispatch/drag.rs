@@ -29,10 +29,6 @@ pub(crate) struct ClipDragSession {
     orig_fade_in_ticks: f64,
     orig_fade_out_ticks: f64,
     loop_draft: Option<LengthDraft>,
-    orig_loop_start_tick: f64,
-    orig_loop_end_tick: f64,
-    orig_vm_loop_enabled: bool,
-    orig_playhead_tick: f64,
     raw_tick: f64,
     raw_fade_ticks: f64,
     anchor_tick: f64,
@@ -180,10 +176,6 @@ fn init_clip_drag_session(
         orig_fade_in_ticks: orig_fi,
         orig_fade_out_ticks: orig_fo,
         loop_draft,
-        orig_loop_start_tick: vm.loop_start_tick,
-        orig_loop_end_tick: vm.loop_end_tick,
-        orig_vm_loop_enabled: vm.loop_enabled,
-        orig_playhead_tick: vm.playhead_tick,
         raw_tick,
         raw_fade_ticks,
         anchor_tick: press_tick,
@@ -909,14 +901,8 @@ impl V2Workbench {
                         || s.group_move
                         || s.audio_edge.is_some()
                         || s.loop_draft.is_some()
+                        || s.zone == SmartClipZone::TimeSelect
                     {
-                        return;
-                    }
-                    if s.zone == SmartClipZone::TimeSelect {
-                        self.vm.loop_enabled = s.orig_vm_loop_enabled;
-                        self.vm.loop_start_tick = s.orig_loop_start_tick;
-                        self.vm.loop_end_tick = s.orig_loop_end_tick;
-                        self.vm.playhead_tick = s.orig_playhead_tick;
                         return;
                     }
                     if let Some(c) = self.vm.clips.iter_mut().find(|c| c.id == *clip_id) {
@@ -1015,10 +1001,14 @@ impl V2Workbench {
                             draft.commit(clip, true, actions);
                         }
                     } else if s.zone == SmartClipZone::TimeSelect {
-                        if s.cur_sel_hi > s.cur_sel_lo + 1.0 {
+                        if s.cur_sel_hi.round() > s.cur_sel_lo.round() {
                             self.vm.playhead_tick = s.cur_sel_lo;
                             actions.push(V2Action::SelectClip(clip_id));
                             actions.push(V2Action::SetPlayheadTick(s.cur_sel_lo));
+                            actions.push(V2Action::LoopSelectedRange {
+                                start_tick: s.cur_sel_lo,
+                                end_tick: s.cur_sel_hi,
+                            });
                         }
                     } else if let Some(track) = drop_track {
                         actions.push(V2Action::SelectClipForCommand(clip_id));
@@ -1280,9 +1270,9 @@ impl V2Workbench {
                         let sx = al.viewport.tick_to_x(slice_t);
                         self.frame_drag_ghost =
                             Some(Rect::new(sx - 1.0, clip_rect.y, 2.0, clip_rect.height));
-                        let bar_num = (slice_t / bar_ticks) + 1.0;
                         self.workspace.hover_hint = Some(format!(
-                            "切片 › 小节 {bar_num:.2} · 释放分割 / Shift 精调 / Esc 取消"
+                            "切片 › {} · 松手分割 · Shift 精调 · Esc 取消",
+                            self.vm.musical_position(slice_t)
                         ));
                     } else if let Some(edge) = &mut session.audio_edge {
                         session.raw_tick += dt_ticks;
@@ -1353,12 +1343,12 @@ impl V2Workbench {
                                             });
                                     }
                                 }
-                                let bar_num = (next / bar_ticks) + 1.0;
+                                let dest = self.vm.musical_position(next);
                                 if preview {
                                     self.workspace.hover_hint = Some(format!(
-                                        "{}片段 › 小节 {bar_num:.2} · {:+.2} 拍 · Esc 取消",
+                                        "{}片段 › {} → {dest} · Esc 取消",
                                         if duplicate { "复制" } else { "移动" },
-                                        (next - start_tick) / self.vm.beat_ticks()
+                                        self.vm.musical_position(start_tick)
                                     ));
                                 } else {
                                     if let Some(c) =
@@ -1366,9 +1356,8 @@ impl V2Workbench {
                                     {
                                         c.start_tick = next;
                                     }
-                                    self.workspace.hover_hint = Some(format!(
-                                        "移动片段 › 小节 {bar_num:.2} · Shift 精调 / Esc 取消"
-                                    ));
+                                    self.workspace.hover_hint =
+                                        Some(format!("移动片段 › {dest} · Shift 精调 · Esc 取消"));
                                     actions.push(V2Action::MoveClip {
                                         clip_id,
                                         start_tick: next,
@@ -1402,10 +1391,10 @@ impl V2Workbench {
                                     c.start_tick = new_start;
                                     c.length_ticks = new_len;
                                 }
-                                let bar_num = (new_start / bar_ticks) + 1.0;
-                                let len_bars = new_len / bar_ticks;
                                 self.workspace.hover_hint = Some(format!(
-                                    "左边缘裁剪 › 小节 {bar_num:.2} (长 {len_bars:.2} 小节) · Shift 精调 / Esc 取消"
+                                    "左边缘裁剪 › {} · 长 {} · Shift 精调 · Esc 取消",
+                                    self.vm.musical_position(new_start),
+                                    self.vm.musical_duration(new_start, new_len)
                                 ));
                                 emit_clip_zone_action(
                                     &self.vm,
@@ -1435,9 +1424,10 @@ impl V2Workbench {
                                 {
                                     c.length_ticks = new_len;
                                 }
-                                let len_bars = new_len / bar_ticks;
                                 self.workspace.hover_hint = Some(format!(
-                                    "右边缘裁剪 › 长度 {len_bars:.2} 小节 · Shift 精调 / Esc 取消"
+                                    "右边缘裁剪 › {} · 长 {} · Shift 精调 · Esc 取消",
+                                    self.vm.musical_position(new_end),
+                                    self.vm.musical_duration(session.orig_start_tick, new_len)
                                 ));
                                 emit_clip_zone_action(
                                     &self.vm,
@@ -1545,9 +1535,6 @@ impl V2Workbench {
                                 let hi = anchor_t.max(cur_t);
                                 session.cur_sel_lo = lo;
                                 session.cur_sel_hi = hi;
-                                self.vm.loop_enabled = true;
-                                self.vm.loop_start_tick = lo;
-                                self.vm.loop_end_tick = hi;
                                 let x0 = al.viewport.tick_to_x(lo);
                                 let x1 = al.viewport.tick_to_x(hi);
                                 self.frame_drag_ghost = Some(Rect::new(
@@ -1556,10 +1543,11 @@ impl V2Workbench {
                                     (x1 - x0).max(2.0),
                                     clip_rect.height,
                                 ));
-                                let b0 = (lo / bar_ticks) + 1.0;
-                                let b1 = (hi / bar_ticks) + 1.0;
                                 self.workspace.hover_hint = Some(format!(
-                                    "时间选择 › 小节 {b0:.2} – {b1:.2} · Shift 精调 / Esc 取消"
+                                    "走带循环 › {} – {} · {} · Shift 精调 · Esc 取消",
+                                    self.vm.musical_position(lo),
+                                    self.vm.musical_position(hi),
+                                    self.vm.timecode_between(lo, hi)
                                 ));
                             }
                         }
@@ -1624,8 +1612,9 @@ impl V2Workbench {
                         (lane_rect.height - 6.0).max(8.0),
                     ));
                     self.workspace.hover_hint = Some(format!(
-                        "绘制片段 › {:.2} 小节 · Esc 取消",
-                        len / self.vm.bar_ticks().max(1.0)
+                        "绘制片段 › {} · 长 {} · Esc 取消",
+                        self.vm.musical_position(start_tick),
+                        self.vm.musical_duration(start_tick, len)
                     ));
                 }
             }
@@ -2459,6 +2448,11 @@ mod tests {
 
         // 4. Bottom-half TimeSelect updates loop range without moving clip.
         let start_before_sel = wb.vm.clips[0].start_tick;
+        let orig_loop = (
+            wb.vm.loop_start_tick,
+            wb.vm.loop_end_tick,
+            wb.vm.loop_enabled,
+        );
         let sel_pt = Point::new(cr2.x + 24.0, cr2.bottom() - 8.0);
         let out_sel = wb.frame(
             1440,
@@ -2472,7 +2466,15 @@ mod tests {
             ),
         );
         assert!((wb.vm.clips[0].start_tick - start_before_sel).abs() < 1e-6);
-        assert!(wb.vm.loop_end_tick > wb.vm.loop_start_tick);
+        assert_eq!(
+            orig_loop,
+            (
+                wb.vm.loop_start_tick,
+                wb.vm.loop_end_tick,
+                wb.vm.loop_enabled
+            )
+        );
+        assert_eq!(out_sel.actions.iter().filter(|a| matches!(a, V2Action::LoopSelectedRange{start_tick,end_tick} if end_tick>start_tick)).count(),1);
         assert!(out_sel
             .actions
             .iter()
