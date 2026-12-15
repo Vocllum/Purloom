@@ -1136,8 +1136,13 @@ impl V2Workbench {
                 let next =
                     (cur_bpm + f64::from(scrub_delta(delta.y, 1.0, fine))).clamp(40.0, 260.0);
                 self.vm.bpm = next;
+                let name = if self.vm.tempo_clock().is_some() {
+                    "起始速度"
+                } else {
+                    "速度"
+                };
                 self.workspace.hover_hint =
-                    Some(format!("速度  {next:.2} BPM · Shift 精调 / Esc 取消"));
+                    Some(format!("{name} › {next:.2} BPM · Shift 精调 · Esc 取消"));
                 if let Some(ActiveDrag::Bpm { cur_bpm: c, .. }) = &mut self.drag {
                     *c = next;
                 }
@@ -1166,8 +1171,15 @@ impl V2Workbench {
                 });
             }
             Some(ActiveDrag::PlayheadScrub { cur_tick, .. }) => {
-                let next = (cur_tick + f64::from(scrub_delta(delta.y, 1.0, fine)) * PPQ).max(0.0);
+                let next = self
+                    .vm
+                    .offset_beats(cur_tick, f64::from(scrub_delta(delta.y, 1.0, fine)));
                 self.vm.playhead_tick = next;
+                self.workspace.hover_hint = Some(format!(
+                    "播放头 › {} · {} · Shift 精调 · Esc 取消",
+                    self.vm.musical_position(next),
+                    self.vm.timecode_at(next)
+                ));
                 if let Some(ActiveDrag::PlayheadScrub { cur_tick: ct, .. }) = &mut self.drag {
                     *ct = next;
                 }

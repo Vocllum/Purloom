@@ -380,14 +380,18 @@ pub(crate) fn resolve_context_hint(
         );
     }
     if id == topbar::ID_BPM_FIELD {
-        return Some(
-            ContextHint::new("走带", "速度")
-                .value(format!(
-                    "{:.2} BPM · {}/{}",
-                    vm.bpm, vm.meter_num, vm.meter_den
-                ))
-                .modifiers("拖拽调整 · Shift 精调 · 双击输入或重置"),
-        );
+        let (num, den) = vm.measure_at(vm.playhead_tick).signature;
+        let mut line = format!("{:.2} BPM · {num}/{den}", vm.playhead_bpm());
+        if vm.tempo_clock().is_some() {
+            line.push_str(&format!(" · 起始 {:.2} BPM", vm.bpm));
+        }
+        return Some(ContextHint::new("走带", "当前速度").value(line).modifiers(
+            if vm.tempo_clock().is_some() {
+                "拖动或双击调整起始速度 · Shift 精调"
+            } else {
+                "拖动调整 · Shift 精调 · 双击输入"
+            },
+        ));
     }
     if id == topbar::ID_GROOVE || id == inspector::ID_INSP_GROOVE {
         return Some(
@@ -399,8 +403,12 @@ pub(crate) fn resolve_context_hint(
     if id == topbar::ID_POS_FIELD {
         return Some(
             ContextHint::new("走带", "播放头位置")
-                .value(vm.format_playhead_bar_beat())
-                .modifiers("拖拽调整 · Shift 精调"),
+                .value(format!(
+                    "{} · {}",
+                    vm.format_playhead_bar_beat(),
+                    vm.timecode_at(vm.playhead_tick)
+                ))
+                .modifiers("拖动按拍移动 · Shift 精调"),
         );
     }
     if id == topbar::ID_LAYOUT_PRESET {
@@ -1717,8 +1725,12 @@ impl V2Workbench {
         layout: Option<&mut arranger::ArrangerLayout>,
     ) -> Option<CursorIcon> {
         let previous = self.clip_hover.take();
-        if !self.drag_active && self.input.hovered() == Some(topbar::ID_LOOP) {
-            self.workspace.hover_hint = self.hover_hint_for_widget(topbar::ID_LOOP);
+        if !self.drag_active {
+            if let Some(id @ (topbar::ID_LOOP | topbar::ID_POS_FIELD | topbar::ID_BPM_FIELD)) =
+                self.input.hovered()
+            {
+                self.workspace.hover_hint = self.hover_hint_for_widget(id);
+            }
         }
         let layout = layout?;
         if let Some(super::ActiveDrag::Clip { cur_tick, .. }) = self.drag {

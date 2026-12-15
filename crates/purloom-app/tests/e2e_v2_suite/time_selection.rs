@@ -278,3 +278,85 @@ fn lower_clip_drag_previews_then_commits_one_actual_transport_loop_and_escape_ke
     assert_eq!(app.studio().project().loop_range(), Some(lr));
     assert!(app.vm().loop_enabled);
 }
+
+fn lcd_editor(dir: &crate::harness::TempDir) -> SilentE2eApp {
+    use purloom_core::{Command, Meter, MeterMap, Tempo, TempoMap, Tick};
+    let (mut app, _) = crate::clip_dock::tone_editor(dir, 440.);
+    let tempo_map = TempoMap::new(
+        Tempo::from_bpm(120).unwrap(),
+        &[(Tick(6720), Tempo::from_bpm(150).unwrap())],
+    )
+    .unwrap();
+    let meter_map = MeterMap::new(&[
+        (Tick(0), Meter::COMMON),
+        (Tick(3840), Meter::new(3, 4).unwrap()),
+        (Tick(6720), Meter::new(6, 8).unwrap()),
+    ])
+    .unwrap();
+    assert!(
+        app.studio_mut()
+            .commit(Command::SetTempoMap { tempo_map })
+            .changed
+    );
+    assert!(
+        app.studio_mut()
+            .commit(Command::SetMeterMap { meter_map })
+            .changed
+    );
+    app.tick();
+    app
+}
+
+#[test]
+fn lcd_follows_tick_boundaries_and_names_the_edited_tempo_even_without_pointer_motion() {
+    use purloom_features::topbar;
+    let dir = crate::harness::TempDir::new("lcd_hint");
+    let mut app = lcd_editor(&dir);
+    app.hover_widget(topbar::ID_BPM_FIELD);
+    for (tick, bpm, meter) in [
+        (0., "120.00 BPM", "4/4"),
+        (3840., "120.00 BPM", "3/4"),
+        (6719., "120.00 BPM", "3/4"),
+        (6720., "150.00 BPM", "6/8"),
+        (3840., "120.00 BPM", "3/4"),
+    ] {
+        app.dispatch(&[V2Action::SetPlayheadTick(tick)]);
+        app.tick();
+        assert_eq!(app.vm().playhead_tick, tick);
+        assert_eq!(app.vm().bpm, 120.);
+        let line = app
+            .workbench()
+            .workspace
+            .hover_hint
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            line.contains(bpm) && line.contains(meter),
+            "{tick} {line:?}"
+        );
+        if tick >= 6720. {
+            assert!(line.contains("起始") && line.contains("120.00"), "{line}");
+        }
+    }
+}
+
+#[test]
+fn lcd_scrubbing_moves_in_notated_beats_on_both_sides_of_the_meter_boundary() {
+    use purloom_features::topbar;
+    let dir = crate::harness::TempDir::new("lcd_drag");
+    let mut app = lcd_editor(&dir);
+    let depth = app.studio().history().undo_len();
+    for (from, dy, to) in [
+        (6720., -12., 7680.),
+        (7680., 12., 6720.),
+        (5760., -12., 7200.),
+        (7200., 12., 5760.),
+    ] {
+        app.dispatch(&[V2Action::SetPlayheadTick(from)]);
+        app.tick();
+        app.drag_widget(topbar::ID_POS_FIELD, 0., dy);
+        app.tick();
+        assert_eq!(app.vm().playhead_tick, to, "from {from} dy {dy}");
+    }
+    assert_eq!(app.studio().history().undo_len(), depth);
+}
