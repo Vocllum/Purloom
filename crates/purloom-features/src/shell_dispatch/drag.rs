@@ -243,16 +243,6 @@ fn emit_clip_zone_action(
     }
 }
 
-/// Converts a snap label (`"1/16"`, `"1/8"`, `"1/4"`, `"1/1"`, etc.) into quarter-note beats.
-pub(crate) fn snap_beats_from_label(label: &str) -> f32 {
-    let beats = piano_roll::snap_label_to_beats(label, 4.0, 64.0);
-    if beats > 0.0 {
-        beats
-    } else {
-        0.25
-    }
-}
-
 /// Converts a snap label into ticks for the current view model meter.
 pub(crate) fn snap_ticks_from_label(label: &str, vm: &StudioViewModel) -> f64 {
     let bar_beats = (vm.bar_ticks() / PPQ).max(1.0) as f32;
@@ -1672,10 +1662,7 @@ impl V2Workbench {
                 clip_beats,
                 ..
             }) => {
-                let tx = ((pos.x - plot.x) / plot.width.max(1.0)).clamp(0.0, 1.0);
-                let val = ((plot.bottom() - pos.y) / plot.height.max(1.0)).clamp(0.0, 1.0);
-                let tick =
-                    (f64::from(clip_start_beat) + f64::from(tx) * f64::from(clip_beats)) * PPQ;
+                let (tick, val) = piano_roll::auto_point_at(plot, clip_start_beat, clip_beats, pos);
                 self.upsert_piano_roll_auto_point(tick, val);
                 if let Some(ActiveDrag::PrAutoPoint {
                     cur_tick, cur_val, ..
@@ -2072,7 +2059,7 @@ impl V2Workbench {
             }
             Some(ActiveDrag::NoteDraw { start_tick, .. }) => {
                 if let Some(pl) = pr_l {
-                    let beat_w = (pl.grid_rect.width / pl.clip_beats.max(1.0)).max(1.0);
+                    let beat_w = pl.beat_width();
                     let snap_b = if fine {
                         0.0
                     } else {
@@ -2085,7 +2072,13 @@ impl V2Workbench {
                     };
                     let end_tick =
                         (f64::from((pos.x - pl.grid_rect.x) / beat_w) * PPQ).round() as i64;
-                    let len = ((end_tick - start_tick) / step_ticks).max(1) * step_ticks;
+                    let len = if !fine && piano_roll::is_bar_snap(&self.vm.snap_label) {
+                        let (downbeat, _) = pl.bar_edges(&self.vm, end_tick);
+                        let (_, minimum) = pl.bar_edges(&self.vm, start_tick);
+                        downbeat.max(minimum) - start_tick
+                    } else {
+                        ((end_tick - start_tick) / step_ticks).max(1) * step_ticks
+                    };
                     if let Some(ActiveDrag::NoteDraw { cur_len_ticks, .. }) = &mut self.drag {
                         *cur_len_ticks = len;
                     }
@@ -2103,7 +2096,7 @@ impl V2Workbench {
                 ..
             }) => {
                 if let Some(pl) = pr_l {
-                    let beat_w = (pl.grid_rect.width / pl.clip_beats.max(1.0)).max(1.0);
+                    let beat_w = pl.beat_width();
                     let snap_b = if fine {
                         0.0
                     } else {
@@ -2115,11 +2108,36 @@ impl V2Workbench {
                         30
                     };
                     let raw_dt = f64::from(total.x / beat_w) * PPQ;
-                    let d_ticks = (raw_dt / step_ticks as f64).round() as i64 * step_ticks;
+                    let bar_snap = !fine && piano_roll::is_bar_snap(&self.vm.snap_label);
+                    let initial = if resize_right {
+                        orig_start_tick + orig_len_ticks
+                    } else {
+                        orig_start_tick
+                    };
+                    let d_ticks = if bar_snap {
+                        let destination = initial + raw_dt.round() as i64;
+                        let (left, right) = pl.bar_edges(&self.vm, destination);
+                        let nearest = if destination - left <= right - destination {
+                            left
+                        } else {
+                            right
+                        };
+                        if (nearest - destination).abs() < (destination - initial).abs() {
+                            nearest - initial
+                        } else {
+                            0
+                        }
+                    } else {
+                        (raw_dt / step_ticks as f64).round() as i64 * step_ticks
+                    };
                     let (new_start, new_len, new_key) = if resize_right {
                         (
                             orig_start_tick,
-                            (orig_len_ticks + d_ticks).max(step_ticks),
+                            (orig_len_ticks + d_ticks).max(if bar_snap {
+                                pl.bar_edges(&self.vm, orig_start_tick).1 - orig_start_tick
+                            } else {
+                                step_ticks
+                            }),
                             orig_key,
                         )
                     } else {
@@ -2168,7 +2186,7 @@ impl V2Workbench {
                 let domain_val = piano_roll::expr_norm_to_value(lane, norm);
                 let vel = domain_val.round().clamp(1.0, 127.0) as u8;
                 let t_frac = if let Some(pl) = pr_l {
-                    let beat_w = (plot.width / pl.clip_beats.max(1.0)).max(1.0);
+                    let beat_w = pl.beat_width();
                     let beat = (pos.x - plot.x) / beat_w;
                     self.vm
                         .midi_notes

@@ -266,7 +266,7 @@ impl V2Workbench {
                 if target.is_some_and(|id| {
                     id != self.vm.selected_track_id
                         || !self.vm.track_selection().contains(&id)
-                        || !focus.is_some_and(|wid| self.hits.get(wid).is_some())
+                        || focus.is_none_or(|wid| self.hits.get(wid).is_none())
                 }) {
                     return;
                 }

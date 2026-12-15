@@ -7,7 +7,7 @@ mod lanes;
 #[path = "arranger_overview.rs"]
 mod overview;
 #[path = "arranger_time.rs"]
-mod time;
+pub(crate) mod time;
 
 pub(crate) use lanes::{hit_smart_clip_zone, SmartClipZone};
 
@@ -833,9 +833,11 @@ mod tests {
 
     #[test]
     fn musical_grid_resolves_the_chosen_division_and_stays_legible_when_zoomed_out() {
-        let mut vm = StudioViewModel::default();
-        vm.visible_bars = 8;
-        vm.grid_label = "1/4".to_owned();
+        let mut vm = StudioViewModel {
+            visible_bars: 8,
+            grid_label: "1/4".to_owned(),
+            ..StudioViewModel::default()
+        };
         let (layout, quarters) = timeline_lines(&vm, 1024.0);
         let start = layout.timeline_rect.x;
         assert!(quarters.iter().any(|x| (*x - start - 32.0).abs() < 0.55));

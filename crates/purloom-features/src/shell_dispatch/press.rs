@@ -10,7 +10,7 @@ use crate::device_dock::{self, DockLayout};
 use crate::inspector;
 use crate::mixer;
 use crate::peek::{self, PeekLayout};
-use crate::piano_roll::{self, grid_pos_to_note, PianoRollLayout};
+use crate::piano_roll::{self, PianoRollLayout};
 use crate::shell::{
     V2Workbench, ANIM_PRESS, ID_PEEK_XFADE_LEN, ID_SPLIT_BOTTOM, ID_SPLIT_LEFT, ID_SPLIT_RIGHT,
 };
@@ -487,19 +487,12 @@ impl V2Workbench {
         }
         if let Some(pl) = pr_l {
             if id == piano_roll::ID_PR_GRID && self.vm.edit_tool == EditTool::Draw {
-                let beat_w = (pl.grid_rect.width / pl.clip_beats.max(1.0)).max(1.0);
-                let snap_b = piano_roll::snap_beats_for_vm(&self.vm, beat_w);
-                let (start_tick, key) = grid_pos_to_note(pl, pos, snap_b);
-                let default_len = if snap_b > 0.0 {
-                    (f64::from(snap_b) * PPQ).round().max(120.0) as i64
-                } else {
-                    480
-                };
+                let note = pl.note_at(&self.vm, pos);
                 self.drag = Some(ActiveDrag::NoteDraw {
                     clip_id: self.vm.selected_clip_id,
-                    start_tick,
-                    key,
-                    cur_len_ticks: default_len,
+                    start_tick: note.start_tick,
+                    key: note.key,
+                    cur_len_ticks: note.length_ticks,
                 });
                 return;
             }
@@ -507,7 +500,7 @@ impl V2Workbench {
                 if id == piano_roll::ID_PR_NOTE_BASE.child(nid) {
                     if let Some(note) = self.vm.midi_notes.iter().find(|n| n.id == nid) {
                         let start_t = (f64::from(note.start_beat) * PPQ).round() as i64;
-                        let len_t = (f64::from(note.len_beats) * PPQ).round().max(120.0) as i64;
+                        let len_t = (f64::from(note.len_beats) * PPQ).round().max(1.0) as i64;
                         let k = note.pitch.clamp(0, 127) as u8;
                         let resize_right = nr.width > 12.0 && pos.x >= nr.right() - 6.0;
                         self.drag = Some(ActiveDrag::NoteEdit {
@@ -570,7 +563,7 @@ impl V2Workbench {
             }
             if id == piano_roll::ID_PR_EXPR_PLOT {
                 let target_note = self.vm.midi_notes.iter().find(|n| n.selected).or_else(|| {
-                    let beat_w = (pl.expr_plot.width / pl.clip_beats.max(1.0)).max(1.0);
+                    let beat_w = pl.beat_width();
                     let beat = (pos.x - pl.expr_plot.x) / beat_w;
                     self.vm.midi_notes.iter().min_by(|a, b| {
                         (a.start_beat - beat)
@@ -598,11 +591,8 @@ impl V2Workbench {
             }
             if id == piano_roll::ID_PR_AUTO_PLOT {
                 let ap = pl.auto_plot;
-                let tx = ((pos.x - ap.x) / ap.width.max(1.0)).clamp(0.0, 1.0);
-                let val = ((ap.bottom() - pos.y) / ap.height.max(1.0)).clamp(0.0, 1.0);
-                let tick = (f64::from(pl.clip_start_beat)
-                    + f64::from(tx) * f64::from(pl.clip_beats))
-                    * PPQ;
+                let (tick, val) =
+                    piano_roll::auto_point_at(ap, pl.clip_start_beat, pl.clip_beats, pos);
                 self.drag = Some(ActiveDrag::PrAutoPoint {
                     clip_id: self.vm.selected_clip_id,
                     plot: ap,

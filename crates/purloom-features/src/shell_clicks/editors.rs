@@ -1,15 +1,15 @@
 //! Piano roll, comping, and device dock/card click handlers.
 
 use purloom_gfx::Rect;
-use purloom_ui_core::{BottomTab, PeekTarget, WidgetId, WorkspaceMsg, PPQ};
+use purloom_ui_core::{BottomTab, PeekTarget, WidgetId, WorkspaceMsg};
 use purloom_widgets::{knob_double_click_reset, FilterMode, OscWave};
 
 use crate::comping::{self, CompLayout};
 use crate::device_dock::{self, DockLayout};
 use crate::inspector;
 use crate::peek;
-use crate::piano_roll::{self, grid_pos_to_note, PianoRollLayout};
-use crate::shell::dispatch::{format_param_readout, snap_beats_from_label};
+use crate::piano_roll::{self, PianoRollLayout};
+use crate::shell::dispatch::format_param_readout;
 use crate::shell::{ActivePopover, V2Workbench};
 use crate::snapshot::{
     ClipKindVm, CompToolMode, CompZoomTab, ControlPhase, DeviceKindVm, EditTool, ExprLaneKind,
@@ -188,14 +188,12 @@ impl V2Workbench {
         if id == piano_roll::ID_PR_GRID {
             if self.vm.edit_tool == EditTool::Draw || click_count >= 2 {
                 if let (Some(pl), Some(pos)) = (pr_l, self.last_press_pos) {
-                    let snap_b = snap_beats_from_label(&self.vm.snap_label);
-                    let (start_tick, key) = grid_pos_to_note(pl, pos, snap_b);
-                    let len_ticks = (f64::from(snap_b) * PPQ).round().max(240.0) as i64;
+                    let note = pl.note_at(&self.vm, pos);
                     actions.push(V2Action::AddNote {
                         clip_id: cid,
-                        start_tick,
-                        length_ticks: len_ticks,
-                        key,
+                        start_tick: note.start_tick,
+                        length_ticks: note.length_ticks,
+                        key: note.key,
                         velocity: 100,
                     });
                 }
@@ -209,11 +207,8 @@ impl V2Workbench {
         if id == piano_roll::ID_PR_AUTO_PLOT {
             if let (Some(pl), Some(pos)) = (pr_l, self.last_press_pos) {
                 let ap = pl.auto_plot;
-                let tx = ((pos.x - ap.x) / ap.width.max(1.0)).clamp(0.0, 1.0);
-                let val = ((ap.bottom() - pos.y) / ap.height.max(1.0)).clamp(0.0, 1.0);
-                let tick = (f64::from(pl.clip_start_beat)
-                    + f64::from(tx) * f64::from(pl.clip_beats))
-                    * PPQ;
+                let (tick, val) =
+                    piano_roll::auto_point_at(ap, pl.clip_start_beat, pl.clip_beats, pos);
                 self.upsert_piano_roll_auto_point(tick, val);
                 actions.push(V2Action::SetPianoRollAutoPoint {
                     clip_id: cid,
