@@ -7,6 +7,7 @@ use purloom_core::{
     CLIP_PITCH_MAX_SEMITONES, CLIP_PITCH_MIN_SEMITONES, MAX_NOTE_KEY, MAX_TIME, NOTE_GAIN_MAX_DB,
     NOTE_GAIN_MIN_DB, NOTE_PITCH_BEND_MAX_CENTS, NOTE_PITCH_BEND_MIN_CENTS,
 };
+use purloom_features::snapshot::{AudioTrimVm, AUDIO_EDGE_STALE_NOTICE};
 use purloom_features::{
     AutoPointVm, ChordVm, ControlPhase, CrossfadeCurve, ExprLaneKind, V2Action,
 };
@@ -258,6 +259,46 @@ impl V2Controller {
                     .studio
                     .set_clip_mix_props(clip, (!mix.is_default()).then_some(mix));
                 self.record_applied_message(applied.message);
+            }
+            V2Action::TrimAudioEdge {
+                source,
+                scope,
+                left,
+                at_tick,
+            } => {
+                let current = |studio: &Studio| {
+                    studio.is_open()
+                        && *scope == (studio.generation().0, studio.revision())
+                        && studio.project().clips().get(&source.id) == Some(source)
+                };
+                if !current(&self.studio) {
+                    self.record_error(AUDIO_EDGE_STALE_NOTICE);
+                    return;
+                }
+                if let Some(problem) =
+                    AudioTrimVm::blocked_reason(self.studio.project(), *source, *left)
+                {
+                    self.record_error(problem);
+                    return;
+                }
+                let Some(commands) = crate::editor::audio_edge_commands(
+                    self.studio.project(),
+                    *source,
+                    *left,
+                    Tick(*at_tick),
+                ) else {
+                    self.record_error("裁剪范围无效，请重新拖动边缘");
+                    return;
+                };
+                if !commands.is_empty() {
+                    self.finish_active_gesture();
+                    if !current(&self.studio) {
+                        self.record_error(AUDIO_EDGE_STALE_NOTICE);
+                        return;
+                    }
+                    let applied = self.studio.commit(CoreCommand::Batch(commands));
+                    self.record_applied_message(applied.message);
+                }
             }
             V2Action::SetClipProperties {
                 clip_id,
@@ -979,23 +1020,33 @@ impl V2Controller {
             V2Action::SetClipLoopLength {
                 clip_id,
                 length_ticks,
+                activate,
             } => {
+                if !self.studio.is_open() || (*activate && length_ticks.is_none()) {
+                    return;
+                }
                 let cid = ClipId(*clip_id);
-                if !self.studio.is_open()
-                    || !self.studio.project().clips().contains_key(&cid)
-                    || length_ticks.is_some_and(|ticks| !(1..=MAX_TIME).contains(&ticks))
-                    || self
-                        .studio
-                        .clip_mix_props(cid)
-                        .loop_length_ticks
-                        .map(|t| t.0)
-                        == *length_ticks
+                let project = self.studio.project();
+                let Some(clip) = project.clips().get(&cid) else {
+                    return;
+                };
+                let Some(end) = project
+                    .complete_warp_clip_end(cid, None)
+                    .or_else(|| project.clip_end(cid))
+                else {
+                    return;
+                };
+                let prev = self.studio.clip_mix_props(cid);
+                if length_ticks.is_some_and(|ticks| !(1..=end.0 - clip.start.0).contains(&ticks))
+                    || (prev.loop_length_ticks.map(|t| t.0) == *length_ticks
+                        && (!*activate || prev.loop_enabled))
                 {
                     return;
                 }
                 self.finish_active_gesture();
                 let patch = ClipPropertyPatch {
                     loop_length_ticks: Some(*length_ticks),
+                    loop_enabled: activate.then_some(true),
                     ..Default::default()
                 };
                 let applied = self.studio.set_displayed_clip_properties(cid, patch);

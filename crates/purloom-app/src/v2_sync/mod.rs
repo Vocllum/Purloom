@@ -225,6 +225,7 @@ pub fn sync_from_studio(
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned());
         let mut next = StudioViewModel::from_project(studio.project(), title.as_deref());
+        next.audio_edge_scope = (cur_gen, cur_rev);
         let flags = studio.studio_flags();
 
         preserve_ui_only_state(vm, &mut next, &flags, gen_changed);

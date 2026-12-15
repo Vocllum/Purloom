@@ -1,6 +1,7 @@
 //! Press, drag, scroll, hover-hint, and key dispatch for `V2Workbench`
 //! (clicks live in `shell_clicks`).
 
+mod audio_edge;
 mod browser_keys;
 mod dock_scroll;
 mod drag;
@@ -9,6 +10,7 @@ mod keys_scroll;
 mod press;
 mod revert;
 
+pub(super) use drag::ClipDragSession;
 pub(crate) use drag::{format_param_readout, snap_ticks_from_label};
 
 use purloom_gfx::Rect;
@@ -261,6 +263,7 @@ impl V2Workbench {
         }
         self.input.release_capture();
         self.drag = None;
+        self.clip_gesture = None;
         self.eq_interactive.dragging = None;
         self.drag_active = false;
         self.workspace.hover_hint = None;
@@ -343,6 +346,7 @@ impl V2Workbench {
                         actions,
                     );
                     self.drag = None;
+                    self.clip_gesture = None;
                     self.drag_active = false;
                 }
                 UiEvent::Press {
@@ -354,6 +358,7 @@ impl V2Workbench {
                 } => {
                     self.last_press_pos = Some(pos);
                     self.drag = None;
+                    self.clip_gesture = None;
                     self.drag_active = false;
                     self.trigger_press_spring();
                     self.handle_press(

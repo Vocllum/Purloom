@@ -274,7 +274,7 @@ pub fn layout_topbar_with_pins(rect: Rect, requested_pins: usize) -> TopBarLayou
     } else {
         106.0
     };
-    let loop_w = if compact_center { 56.0 } else { 64.0 };
+    let loop_w = if w < 960. { 56.0 } else { 64.0 };
     let gap_c = if compact_center { 5.0 } else { 8.0 };
 
     let transport_w = (if show_rewind { 24.0 + 2.0 } else { 0.0 })
@@ -852,8 +852,11 @@ pub fn paint_topbar_with_auto_mode(
         } else {
             6.0
         };
-        if layout.pos_field.width >= 96.0 && layout.lcd_well.height >= 30.0 {
-            let timecode = vm.timecode_at(vm.playhead_tick);
+        let timecode = vm.timecode_at(vm.playhead_tick);
+        let sub_text = type_scale::MONO_10_5.with_size(9.5);
+        if layout.lcd_well.height >= 30.0
+            && ctx.text.measure(&timecode, &sub_text).0 <= layout.pos_field.width - 2. * pos_pad
+        {
             ctx.text.draw_label(
                 &pos_text,
                 &type_scale::LABEL_13.with_size(13.5),
@@ -869,7 +872,7 @@ pub fn paint_topbar_with_auto_mode(
             );
             ctx.text.draw_label(
                 &timecode,
-                &type_scale::MONO_10_5.with_size(9.5),
+                &sub_text,
                 Rect::new(
                     layout.pos_field.x + pos_pad,
                     layout.pos_field.y + 18.0,
@@ -899,17 +902,25 @@ pub fn paint_topbar_with_auto_mode(
             width: 1.0,
             color: capsule_div,
         });
-        let bpm_text = format!("{:.2} BPM", vm.bpm);
-        let meter_key = if layout.bpm_field.width >= 120.0 && !vm.key_signature.trim().is_empty() {
-            format!(
-                "{}/{} · {}",
-                vm.meter_num,
-                vm.meter_den,
-                vm.key_signature.trim()
-            )
+        let actual_bpm = vm.playhead_bpm();
+        let base_edit = input.is_pressed(ID_BPM_FIELD) && vm.tempo_clock().is_some();
+        let display_bpm = if base_edit { vm.bpm } else { actual_bpm };
+        let bpm_text = format!("{display_bpm:.2} BPM");
+        let (num, den) = vm.measure_at(vm.playhead_tick).signature;
+        let mut meter_key = format!("{num}/{den}");
+        let extra = if base_edit {
+            "调整起始速度"
+        } else if actual_bpm != vm.bpm {
+            "变速"
         } else {
-            format!("{}/{}", vm.meter_num, vm.meter_den)
+            vm.key_signature.trim()
         };
+        if !extra.is_empty() {
+            let joined = format!("{meter_key} · {extra}");
+            if ctx.text.measure(&joined, &sub_text).0 <= layout.bpm_field.width - 12. {
+                meter_key = joined;
+            }
+        }
         let bpm_top = Rect::new(
             layout.bpm_field.x + 6.0,
             layout.bpm_field.y + 3.0,
@@ -932,7 +943,7 @@ pub fn paint_topbar_with_auto_mode(
         );
         ctx.text.draw_label(
             &meter_key,
-            &type_scale::MONO_10_5.with_size(9.5),
+            &sub_text,
             bpm_bot,
             TextAlign::Center,
             capsule_sub,
@@ -940,16 +951,22 @@ pub fn paint_topbar_with_auto_mode(
         );
     }
 
-    let bar_ticks = vm.bar_ticks();
-    let loop_label = format!(
-        "{}-{}",
-        (vm.loop_start_tick / bar_ticks).round() as u32 + 1,
-        (vm.loop_end_tick / bar_ticks).round() as u32 + 1
-    );
+    let region = vm.loop_end_tick > vm.loop_start_tick;
+    let a = vm.measure_at(vm.loop_start_tick);
+    let b = vm.measure_at(vm.loop_end_tick);
+    let label = if region && a.start == vm.loop_start_tick && b.start == vm.loop_end_tick {
+        format!("{}–{}", a.index + 1, b.index + 1)
+    } else {
+        "循环".to_owned()
+    };
+    let loop_label = [label.as_str(), "循环"].into_iter().find(|&s| {
+        purloom_widgets::pill_ideal_width(ctx.text, Some(s), true, layout.loop_pill.height)
+            <= layout.loop_pill.width
+    });
     draw_pill_button(
         ctx,
         layout.loop_pill,
-        Some(&loop_label),
+        loop_label,
         Some(Icon::Loop),
         if vm.loop_enabled {
             PillVariant::Tinted(pal.playhead)
@@ -1188,6 +1205,26 @@ mod tests {
                 idle_footer != active_footer,
                 "missing output meter in footer at {width}"
             );
+        }
+    }
+
+    #[test]
+    fn changing_a_single_digit_loop_keeps_both_bar_numbers_on_a_small_screen() {
+        let l = layout_topbar(Rect::new(0., 0., 960., TOPBAR_H));
+        for mut text in [TextEngine::new(), TextEngine::bundled_only()] {
+            for label in ["1–5", "3–5", "5–6", "8–9"] {
+                let wanted = purloom_widgets::pill_ideal_width(
+                    &mut text,
+                    Some(label),
+                    true,
+                    l.loop_pill.height,
+                );
+                assert!(
+                    l.loop_pill.width >= wanted,
+                    "{label} needs {wanted} at {:?}",
+                    l.loop_pill
+                );
+            }
         }
     }
 

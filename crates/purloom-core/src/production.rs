@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::model::{within_cap, Device};
 use crate::{
     ClipId, DeviceId, Error, InvariantViolation, LaneId, LauncherClip, NoteId, Panel, PanelId,
-    ParamKey, Project, Result, Shape, Target, Tick, TrackId, MAX_CLIPS, MAX_LANES,
-    MAX_NOTES_PER_PROJECT, MAX_NOTE_VELOCITY, MAX_TIME, MAX_TRACKS,
+    ParamKey, Project, RateMap, Result, Shape, Target, Tick, TrackId, MAX_CLIPS, MAX_LANES,
+    MAX_NOTES_PER_PROJECT, MAX_NOTE_VELOCITY, MAX_TIME, MAX_TRACKS, PPQ,
 };
 
 pub const CLIP_GAIN_MIN_DB: f32 = -60.0;
@@ -1269,6 +1269,52 @@ impl Project {
 
     pub fn clip_warp_spec(&self, clip: ClipId) -> Option<&ClipWarpSpec> {
         self.production.clip_warps.get(&clip)
+    }
+
+    /// Timeline end for an unstretched audio clip with explicit pins at both source edges.
+    pub fn complete_warp_clip_end(&self, id: ClipId, clock: Option<&RateMap>) -> Option<Tick> {
+        let clip = self.clips.get(&id)?;
+        if clip.stretch_length.is_some() {
+            return None;
+        }
+        let spec = self
+            .clip_warp_spec(id)
+            .filter(|spec| spec.mode != WarpStretchMode::Off)?;
+        let offset = u64::try_from(clip.source_offset).ok()?;
+        let len = u64::try_from(clip.source_frames).ok()?;
+        let absolute = offset > 0
+            && (spec.pins.first()?.source_frame >= offset || spec.pins.last()?.source_frame > len);
+        let start = if absolute { offset } else { 0 };
+        let end = start.checked_add(len)?;
+        let pin_at = |source_frame| {
+            let at = spec
+                .pins
+                .binary_search_by_key(&source_frame, |pin| pin.source_frame)
+                .ok()?;
+            Some(spec.pins[at].song_tick)
+        };
+        let span = pin_at(end)?.0 - pin_at(start)?.0;
+        if span <= 0 {
+            return None;
+        }
+
+        let owned_clock;
+        let clock = match clock {
+            Some(clock) => clock,
+            None => {
+                owned_clock = self.tempo_map.at_rate(self.preferred_sample_rate()).ok()?;
+                &owned_clock
+            }
+        };
+        let nominal_bpm = self.tempo_map.tempo_at(clip.start).bpm();
+        let frames_per_beat = (60.0 / nominal_bpm) * f64::from(clock.rate());
+        let duration_frames = (span as f64 / PPQ as f64 * frames_per_beat).round().max(1.) as i128;
+        let end_frame = clock.frame_at_wide(clip.start.0) + duration_frames;
+        Some(Tick(
+            clock
+                .ceil_tick_at_wide(end_frame)
+                .clamp(i128::from(clip.start.0 + 1), i128::from(MAX_TIME)) as i64,
+        ))
     }
 
     pub fn set_clip_warp_spec(

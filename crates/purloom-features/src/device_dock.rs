@@ -2,6 +2,7 @@
 
 #[path = "clip_dock_loop.rs"]
 mod clip_loop;
+pub(crate) use clip_loop::LengthDraft;
 #[path = "clip_dock_scrub.rs"]
 mod clip_scrub;
 #[path = "clip_dock_timing.rs"]

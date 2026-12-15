@@ -85,7 +85,7 @@ impl Draft {
             return;
         }
         match self.value {
-            Value::Loop(d) => d.commit(clip, actions),
+            Value::Loop(d) => d.commit(clip, false, actions),
             Value::Stretch { origin, ratio } => ratio_change(actions, self.clip_id, origin, ratio),
             Value::Fine { origin, cents, .. } => {
                 if origin != cents {
@@ -243,6 +243,7 @@ impl ClipDockState {
                             actions.push(V2Action::SetClipLoopLength {
                                 clip_id,
                                 length_ticks: None,
+                                activate: false,
                             })
                         }
                         FINE if clip.fine_pitch_cents != 0 => {

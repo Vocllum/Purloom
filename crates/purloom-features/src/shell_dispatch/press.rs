@@ -381,6 +381,15 @@ impl V2Workbench {
                         return;
                     }
                 }
+                if !mods.alt && clip.audio_trim.is_some() {
+                    self.clip_gesture = super::ClipDragSession::held_edge(
+                        &self.vm,
+                        clip.id,
+                        pos,
+                        clip.start_tick,
+                        clip_rect,
+                    );
+                }
                 self.drag = Some(ActiveDrag::Clip {
                     clip_id: clip.id,
                     start_tick: clip.start_tick,

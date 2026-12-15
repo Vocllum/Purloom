@@ -40,17 +40,34 @@ fn default_recording_route(choices: RecordingInputChoices) -> Result<InputRoute,
 }
 
 impl V2Controller {
+    fn apply_loop_range(&mut self, range: LoopRange) {
+        self.finish_active_gesture();
+        if self.studio.project().loop_range() != Some(range) {
+            let applied = self.studio.commit(CoreCommand::SetLoopRange(Some(range)));
+            self.record_applied_message(applied.message);
+        }
+        if self.studio.project().loop_range() == Some(range) && !self.studio.editor().loop_enabled()
+        {
+            let t = self
+                .studio
+                .perform(AppAction::ToggleLoop, default_view_ctx());
+            self.record_applied_message(t.message);
+        }
+        self.workbench
+            .vm
+            .sync_transport_loop(self.studio.project(), self.studio.editor().loop_enabled());
+    }
+
     pub(super) fn apply_transport_action(&mut self, action: &V2Action) {
         if matches!(
             action,
             V2Action::ToggleLoop | V2Action::LoopSelectedRange { .. }
         ) {
             if let Some(reason) = self.studio.recording_blocks_loop_change() {
-                self.workbench.vm.loop_enabled = self.studio.editor().loop_enabled();
-                if let Some(range) = self.studio.project().loop_range() {
-                    self.workbench.vm.loop_start_tick = range.start.0 as f64;
-                    self.workbench.vm.loop_end_tick = range.end.0 as f64;
-                }
+                self.workbench.vm.sync_transport_loop(
+                    self.studio.project(),
+                    self.studio.editor().loop_enabled(),
+                );
                 self.record_notice(reason);
                 return;
             }
@@ -113,21 +130,23 @@ impl V2Controller {
                 }
             }
             V2Action::ToggleLoop => {
-                if self.studio.is_open() {
+                if !self.studio.is_open() {
+                    return;
+                }
+                if self.studio.project().loop_range().is_none() {
+                    self.apply_loop_range(LoopRange {
+                        start: Tick::ZERO,
+                        end: self.studio.comp_bar_beat_to_tick(4, 0.),
+                    });
+                } else {
                     let applied = self
                         .studio
                         .perform(AppAction::ToggleLoop, default_view_ctx());
                     self.record_applied_message(applied.message);
-                    if self.studio.editor().loop_enabled()
-                        && self.studio.project().loop_range().is_none()
-                    {
-                        let bar = self.studio.bar_ticks().max(960);
-                        let start = Tick(0);
-                        let end = Tick(bar * 4);
-                        let _ = self
-                            .studio
-                            .commit(CoreCommand::SetLoopRange(Some(LoopRange { start, end })));
-                    }
+                    self.workbench.vm.sync_transport_loop(
+                        self.studio.project(),
+                        self.studio.editor().loop_enabled(),
+                    );
                 }
             }
             V2Action::ToggleMetronome => {
@@ -393,27 +412,10 @@ impl V2Controller {
                 if hi <= lo {
                     return;
                 }
-                self.finish_active_gesture();
-                let range = LoopRange {
+                self.apply_loop_range(LoopRange {
                     start: Tick(lo),
                     end: Tick(hi),
-                };
-                if self.studio.project().loop_range() != Some(range) {
-                    let applied = self.studio.commit(CoreCommand::SetLoopRange(Some(range)));
-                    self.record_applied_message(applied.message);
-                    if !applied.changed {
-                        return;
-                    }
-                }
-                if !self.studio.editor().loop_enabled() {
-                    let t = self
-                        .studio
-                        .perform(AppAction::ToggleLoop, default_view_ctx());
-                    self.record_applied_message(t.message);
-                }
-                self.workbench.vm.loop_enabled = self.studio.editor().loop_enabled();
-                self.workbench.vm.loop_start_tick = lo as f64;
-                self.workbench.vm.loop_end_tick = hi as f64;
+                });
             }
 
             _ => {}

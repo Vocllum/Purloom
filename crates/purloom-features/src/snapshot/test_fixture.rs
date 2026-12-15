@@ -407,6 +407,7 @@ pub(crate) fn test_fixture_vm() -> StudioViewModel {
     let bar = PPQ * 4.0;
     let mut vm = StudioViewModel {
         project_title: "Reference Session".to_owned(),
+        audio_edge_scope: (0, 0),
         save_status: "已保存 · v14".to_owned(),
         is_dirty: false,
         playing: false,
@@ -998,7 +999,20 @@ fn audio_clip(
         transpose: 0,
         fine_pitch_cents: 0,
         source_offset_ticks: 0,
-        source_rate_hz: 0,
+        source_rate_hz: 48000,
+        audio_trim: Some(super::AudioTrimVm {
+            source: purloom_core::Clip {
+                id: purloom_core::ClipId(id),
+                track: purloom_core::TrackId(track_id),
+                asset: purloom_core::AssetId(id),
+                start: purloom_core::Tick(start as i64),
+                source_offset: 0,
+                source_frames: (len * 25.) as i64,
+                stretch_length: None,
+            },
+            extension: None,
+            blocks: [None; 2],
+        }),
         loop_enabled: true,
         stretch_mode: "Elastic · Mono".into(),
         peaks: synth_waveform(id, 480, d),
@@ -1034,6 +1048,7 @@ fn midi_clip(
         fine_pitch_cents: 0,
         source_offset_ticks: 0,
         source_rate_hz: 0,
+        audio_trim: None,
         loop_enabled: true,
         stretch_mode: String::new(),
         peaks: Vec::new(),

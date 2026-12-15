@@ -106,6 +106,15 @@ fn normalized_warp_pins(
             locked: pin.locked,
         });
     }
+    if clip.stretch_length.is_none()
+        && raw.first().is_some_and(|pin| pin.source_frame == src_start)
+        && raw.last().is_some_and(|pin| pin.source_frame == src_end)
+    {
+        let origin = raw[0].song_tick.0;
+        for pin in &mut raw {
+            pin.song_tick = Tick(clip.start.0 + (pin.song_tick.0 - origin));
+        }
+    }
     if clip.stretch_length.is_some() && !raw.is_empty() {
         let stretch_ticks = (end.0 - clip.start.0).max(1);
         let first = raw[0];
@@ -166,6 +175,9 @@ fn normalized_warp_pins(
 }
 
 pub(crate) fn warped_clip_end(project: &Project, clip: &Clip) -> Option<Tick> {
+    if let Some(end) = project.complete_warp_clip_end(clip.id, None) {
+        return Some(end);
+    }
     let base_end = project.clip_end(clip.id)?;
     if clip.stretch_length.is_some() {
         return Some(base_end);
@@ -455,7 +467,11 @@ pub(crate) fn trim_warped_clip_commands(
     Some(commands)
 }
 
-pub(super) fn split_commands(project: &Project, clip: &Clip, at: Tick) -> Option<Vec<Command>> {
+pub(super) fn split_commands(
+    project: &Project,
+    clip: &Clip,
+    at: Tick,
+) -> Result<Option<Vec<Command>>, &'static str> {
     let mut next_id = project.next_id();
     split_commands_with_next_id(project, clip, at, &mut next_id)
 }
@@ -465,11 +481,28 @@ fn split_commands_with_next_id(
     clip: &Clip,
     at: Tick,
     next_id: &mut u64,
-) -> Option<Vec<Command>> {
-    let end = warped_clip_end(project, clip)?;
+) -> Result<Option<Vec<Command>>, &'static str> {
+    let Some(end) = warped_clip_end(project, clip) else {
+        return Ok(None);
+    };
     if !(clip.start < at && at < end) {
-        return None;
+        return Ok(None);
     }
+    if !project.tempo_map().is_constant_between(clip.start, end)
+        && project.complete_warp_clip_end(clip.id, None).is_some()
+    {
+        return Err("变速锚点跨过了速度变化，分割会导致声音错位。此次未分割。");
+    }
+    Ok(build_split(project, clip, at, end, next_id))
+}
+
+fn build_split(
+    project: &Project,
+    clip: &Clip,
+    at: Tick,
+    end: Tick,
+    next_id: &mut u64,
+) -> Option<Vec<Command>> {
     let active_warp = project
         .clip_warp_spec(clip.id)
         .filter(|w| w.mode != WarpStretchMode::Off);
@@ -609,12 +642,18 @@ impl Editor {
     }
 
     pub(super) fn can_split(&self, project: &Project) -> bool {
-        let audio = self
+        let mut audio = false;
+        for clip in self
             .selection
             .clips
             .iter()
             .filter_map(|id| project.clips().get(id))
-            .any(|clip| split_commands(project, clip, self.play_start).is_some());
+        {
+            let Ok(plan) = split_commands(project, clip, self.play_start) else {
+                return false;
+            };
+            audio |= plan.is_some();
+        }
         let notes = self
             .selection
             .note_clips
@@ -733,7 +772,11 @@ impl Editor {
         let mut next_id = project.next_id();
         let mut commands = Vec::new();
         for clip in &clips {
-            if let Some(split) = split_commands_with_next_id(project, clip, at, &mut next_id) {
+            let plan = match split_commands_with_next_id(project, clip, at, &mut next_id) {
+                Ok(plan) => plan,
+                Err(reason) => return Applied::failed(&reason),
+            };
+            if let Some(split) = plan {
                 if project.clip_referenced_by_take_lane(clip.id) {
                     return Applied::failed(&TAKE_SPLIT_HINT);
                 }

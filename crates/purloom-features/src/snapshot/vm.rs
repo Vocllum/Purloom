@@ -30,6 +30,7 @@ impl StudioViewModel {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("未命名工程")
                 .to_owned(),
+            audio_edge_scope: (0, 0),
             save_status: String::new(),
             is_dirty: false,
             playing: false,
@@ -218,11 +219,7 @@ impl StudioViewModel {
         vm.comp_hide_unused = flags.comp_settings.hide_unused;
         vm.audio_summary.sample_rate = project.preferred_sample_rate();
 
-        if let Some(lr) = project.loop_range() {
-            vm.loop_start_tick = lr.start.0 as f64;
-            vm.loop_end_tick = lr.end.0 as f64;
-            vm.loop_enabled = true;
-        }
+        vm.sync_transport_loop(project, true);
         if project.tracks().is_empty() {
             return vm;
         }
@@ -389,11 +386,13 @@ impl StudioViewModel {
             });
         }
         let mut clips = Vec::new();
+        let mut trim_clocks = std::collections::BTreeMap::new();
         for clip in project.clips().values() {
             let tr_vm = tracks.iter().find(|t| t.id == clip.track.0);
             let hue = tr_vm.map_or(ClipHue::Blue, |t| t.hue);
-            let len = project
-                .clip_end(clip.id)
+            let pin_end = project.complete_warp_clip_end(clip.id, vm.tempo_clock());
+            let len = pin_end
+                .or_else(|| project.clip_end(clip.id))
                 .map(|end| (end.0 - clip.start.0).max(1) as f64)
                 .unwrap_or_else(|| {
                     clip.stretch_length
@@ -441,6 +440,12 @@ impl StudioViewModel {
                 gain_db: mix.map_or(0.0, |m| m.gain_db),
                 transpose,
                 fine_pitch_cents,
+                audio_trim: Some(super::AudioTrimVm::from_project(
+                    project,
+                    *clip,
+                    pin_end,
+                    &mut trim_clocks,
+                )),
                 source_offset_ticks: clip.source_offset,
                 source_rate_hz: project
                     .assets()
@@ -494,6 +499,7 @@ impl StudioViewModel {
                 gain_db: mix.map_or(0.0, |m| m.gain_db),
                 transpose: mix.map_or(0, |m| m.pitch_semitones.round() as i32),
                 fine_pitch_cents: 0,
+                audio_trim: None,
                 source_offset_ticks: 0,
                 source_rate_hz: 0,
                 loop_enabled: mix.is_some_and(|m| m.loop_enabled),
@@ -526,6 +532,32 @@ impl StudioViewModel {
     pub fn piano_roll_track(&self) -> Option<&TrackVm> {
         let clip = self.selected_clip()?;
         self.tracks.iter().find(|t| t.id == clip.track_id)
+    }
+
+    pub fn sync_transport_loop(&mut self, project: &Project, enabled: bool) {
+        let range = project.loop_range();
+        self.loop_enabled = enabled && range.is_some();
+        self.loop_start_tick = range.map_or(0., |r| r.start.0 as f64);
+        self.loop_end_tick = range.map_or(0., |r| r.end.0 as f64);
+    }
+
+    pub(crate) fn clip_path<'a>(&'a self, clip: &'a ClipVm) -> (&'a str, &'a str) {
+        let kind = if clip.kind == ClipKindVm::Audio {
+            "音频片段"
+        } else {
+            "MIDI 片段"
+        };
+        let name = clip.title.trim();
+        let track = self
+            .tracks
+            .iter()
+            .find(|t| t.id == clip.track_id)
+            .map(|t| t.name.trim())
+            .filter(|s| !s.is_empty() && *s != name);
+        (
+            track.unwrap_or(kind),
+            if name.is_empty() { "未命名" } else { name },
+        )
     }
 
     pub fn selected_clip(&self) -> Option<&ClipVm> {

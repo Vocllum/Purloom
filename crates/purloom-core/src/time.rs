@@ -177,6 +177,13 @@ impl TempoMap {
             .map(|segment| (Tick(segment.tick), segment.tempo))
     }
 
+    /// Whether the tempo stays unchanged over the half-open interval [start, end).
+    pub fn is_constant_between(&self, start: Tick, end: Tick) -> bool {
+        let initial = self.tempo_at(start);
+        self.changes_between(start, end)
+            .all(|(_, tempo)| tempo == initial)
+    }
+
     pub fn changes_between(
         &self,
         start: Tick,

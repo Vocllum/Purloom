@@ -46,7 +46,7 @@ impl RangePlan {
     fn split(&mut self, id: ClipId, at: Tick) -> Result<ClipId, String> {
         let command = if let Some(clip) = self.preview.clips().get(&id) {
             Command::Batch(
-                split_commands(&self.preview, clip, at).ok_or("区间边界无法映射到有效的音频帧")?,
+                split_commands(&self.preview, clip, at)?.ok_or("区间边界无法映射到有效的音频帧")?,
             )
         } else {
             Command::SplitNoteClip { id, at }

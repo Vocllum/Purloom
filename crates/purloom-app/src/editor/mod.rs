@@ -16,6 +16,7 @@ mod selection;
 mod shortcuts_config;
 mod tracks;
 mod trim;
+pub(crate) use trim::audio_edge_commands;
 
 use std::collections::BTreeSet;
 use std::fmt::Display;

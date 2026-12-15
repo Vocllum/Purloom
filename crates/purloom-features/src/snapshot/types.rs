@@ -283,6 +283,7 @@ pub struct ClipVm {
     pub fine_pitch_cents: i32,
     pub source_offset_ticks: i64,
     pub source_rate_hz: u32,
+    pub audio_trim: Option<super::AudioTrimVm>,
     pub loop_enabled: bool,
     pub stretch_mode: String,
     pub peaks: Vec<(f32, f32)>,
@@ -1139,6 +1140,8 @@ pub struct DeviceTelemetryVm {
 #[derive(Clone, Debug)]
 pub struct StudioViewModel {
     pub project_title: String,
+    /// Studio generation and revision that produced the clip geometry.
+    pub audio_edge_scope: (u64, u64),
     pub save_status: String,
     pub is_dirty: bool,
     pub playing: bool,
@@ -1417,6 +1420,12 @@ pub enum V2Action {
     SetAudioClipMuted {
         clip_id: u64,
         muted: bool,
+    },
+    TrimAudioEdge {
+        source: purloom_core::Clip,
+        scope: (u64, u64),
+        left: bool,
+        at_tick: i64,
     },
     SetClipProperties {
         clip_id: u64,
@@ -1742,6 +1751,7 @@ pub enum V2Action {
     SetClipLoopLength {
         clip_id: u64,
         length_ticks: Option<i64>,
+        activate: bool,
     },
     SetClipWarpMode {
         clip_id: u64,

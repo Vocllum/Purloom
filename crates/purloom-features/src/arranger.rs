@@ -8,8 +8,10 @@ mod lanes;
 mod overview;
 #[path = "arranger_time.rs"]
 pub(crate) mod time;
+#[path = "arranger_titles.rs"]
+mod titles;
 
-pub(crate) use lanes::{hit_smart_clip_zone, SmartClipZone};
+pub(crate) use lanes::{hit_smart_clip_zone, ClipDragPreview, SmartClipZone};
 
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
@@ -108,6 +110,8 @@ pub struct ArrangerLayout {
     pub viewport: CanvasViewport,
     pub rows: Vec<ArrangerRowLayout>,
     pub clip_rects: Vec<(u64, Rect)>,
+    clip_indices: Vec<usize>,
+    pub(crate) clip_preview: Option<ClipDragPreview>,
 }
 
 /// Monotonic non-decreasing selection-bar width budget derived from the arranger toolbar width.
@@ -350,12 +354,15 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         }
     }
 
+    let lane_by_track: std::collections::BTreeMap<_, _> = rows
+        .iter()
+        .filter(|row| !row.is_auto_lane)
+        .map(|row| (row.track_id, row))
+        .collect();
     let mut clip_rects = Vec::new();
-    for clip in &vm.clips {
-        if let Some(row) = rows
-            .iter()
-            .find(|r| !r.is_auto_lane && r.track_id == clip.track_id)
-        {
+    let mut clip_indices = Vec::new();
+    for (i, clip) in vm.clips.iter().enumerate() {
+        if let Some(row) = lane_by_track.get(&clip.track_id) {
             let x0 = viewport.tick_to_x(clip.start_tick);
             let x1 = viewport.tick_to_x(clip.start_tick + clip.length_ticks);
             let cr = Rect::new(
@@ -366,6 +373,7 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
             );
             if cr.right() >= timeline_rect.x && cr.x <= timeline_rect.right() {
                 clip_rects.push((clip.id, cr));
+                clip_indices.push(i);
             }
         }
     }
@@ -395,6 +403,23 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         viewport,
         rows,
         clip_rects,
+        clip_indices,
+        clip_preview: None,
+    }
+}
+
+impl ArrangerLayout {
+    pub(crate) fn matching_clip<'a>(
+        &self,
+        vm: &'a StudioViewModel,
+        slot: usize,
+        id: u64,
+    ) -> Option<&'a crate::snapshot::ClipVm> {
+        self.clip_indices
+            .get(slot)
+            .and_then(|&i| vm.clips.get(i))
+            .filter(|clip| clip.id == id)
+            .or_else(|| vm.clips.iter().find(|clip| clip.id == id))
     }
 }
 

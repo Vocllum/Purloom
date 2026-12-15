@@ -914,7 +914,7 @@ fn is_modifier_segment(seg: &str) -> bool {
     }
     const KEYS: &[&str] = &[
         "Shift", "Alt", "Ctrl", "DblClick", "RClick", "Click", "Drag", "Esc", "Scroll", "Arrow",
-        "Space", "Del", "精调", "取消", "拖拽", "双击", "单击", "右键", "滚轮", "释放",
+        "Space", "Del", "精调", "取消", "拖拽", "拖动", "双击", "单击", "右键", "滚轮", "释放",
     ];
     KEYS.iter().any(|k| s.contains(k))
 }
@@ -1011,14 +1011,10 @@ fn workspace_hint(vm: &StudioViewModel, ws: &Workspace) -> HintSegments {
                     ..Default::default()
                 };
             };
-            let path = vm
-                .tracks
-                .iter()
-                .find(|t| t.id == clip.track_id)
-                .map_or("片段", |t| t.name.as_str());
+            let (path, title) = vm.clip_path(clip);
             HintSegments {
                 target_path: path.into(),
-                control_name: clip.title.clone(),
+                control_name: title.into(),
                 value_mod: format!(
                     "{} · {}",
                     vm.musical_position(clip.start_tick),

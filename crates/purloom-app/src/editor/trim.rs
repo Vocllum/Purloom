@@ -23,6 +23,63 @@ pub(super) struct Trim {
     pub(super) preview: Preview,
 }
 
+pub(crate) fn audio_edge_commands(
+    project: &Project,
+    source: Clip,
+    left: bool,
+    at: Tick,
+) -> Option<Vec<Command>> {
+    if project.audio_clip(source.id) != Some(&source) {
+        return None;
+    }
+    let end = super::warped_clip_end(project, &source)?;
+    let original_edge = if left { source.start } else { end };
+    if at == original_edge {
+        return Some(Vec::new());
+    }
+    if (left && at > source.start) || (!left && at < end) {
+        let (first, last) = if left { (at, end) } else { (source.start, at) };
+        return super::trim_warped_clip_commands(project, &source, first, last);
+    }
+    if source.stretch_length.is_some()
+        || project
+            .clip_warp_spec(source.id)
+            .is_some_and(|w| w.mode != purloom_core::WarpStretchMode::Off && !w.pins.is_empty())
+    {
+        return Some(Vec::new());
+    }
+
+    let edge = if left { ClipEdge::Start } else { ClipEdge::End };
+    let mut trim = Trim::begin(project, source.id, edge)?;
+    let reversed = project.clip_mix_props(source.id).is_some_and(|m| m.reverse);
+    if reversed {
+        trim.original.source_offset =
+            trim.asset_frames - source.source_frames - source.source_offset;
+    }
+    let at = at.0.clamp(0, MAX_TIME);
+    let outcome = if left {
+        trim.moved_start(at)
+    } else {
+        trim.moved_end(at)
+    };
+    let offset = if reversed {
+        trim.asset_frames - outcome.frames - outcome.offset
+    } else {
+        outcome.offset
+    };
+    if (outcome.start, offset, outcome.frames)
+        == (source.start.0, source.source_offset, source.source_frames)
+    {
+        return Some(Vec::new());
+    }
+    Some(vec![Command::TrimClip {
+        id: source.id,
+        start: Tick(outcome.start),
+        source_offset: offset,
+        source_frames: outcome.frames,
+    }])
+}
+
 impl Trim {
     pub(super) fn begin(project: &Project, clip: ClipId, edge: ClipEdge) -> Option<Self> {
         let original = *project.clips().get(&clip)?;

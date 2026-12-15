@@ -11,6 +11,7 @@
 
 mod audio_clip_mute;
 mod clip_dock;
+mod clip_edges;
 mod dock_scroll;
 mod harness;
 mod mpe_render;

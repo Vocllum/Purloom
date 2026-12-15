@@ -140,8 +140,10 @@ pub fn sea_glass_content_colors(
     (tune(3.2), tune(3.6))
 }
 
+pub const MIN_CLIP_TITLE_WIDTH: f32 = 36.;
+
 pub fn clip_header_height(rect: Rect) -> f32 {
-    if rect.width < 36.0 || rect.height < 18.0 {
+    if rect.width < MIN_CLIP_TITLE_WIDTH || rect.height < 18.0 {
         (rect.height * 0.14).clamp(2.0, 7.0)
     } else if rect.height >= 34.0 {
         17.0
@@ -169,6 +171,18 @@ pub fn draw_clip_in_view(
     ctx: &mut PaintCtx<'_>,
     rect: Rect,
     viewport: Rect,
+    surface: Color,
+    spec: &ClipSpec<'_>,
+) {
+    draw_clip_in_title_slot(ctx, rect, viewport, viewport, surface, spec);
+}
+
+/// The title slot limits lettering, not the waveform, note coordinates or hit area.
+pub fn draw_clip_in_title_slot(
+    ctx: &mut PaintCtx<'_>,
+    rect: Rect,
+    viewport: Rect,
+    title_slot: Rect,
     surface: Color,
     spec: &ClipSpec<'_>,
 ) {
@@ -312,9 +326,9 @@ pub fn draw_clip_in_view(
         }
     };
 
-    let title_band = header_rect.intersect(visible);
+    let title_band = header_rect.intersect(visible).intersect(title_slot);
     let sand_pill = clip_mat.header_style == ClipHeaderMaterial::SandGrain
-        && title_band.width >= 36.0
+        && title_band.width >= MIN_CLIP_TITLE_WIDTH
         && title_band.height >= 12.0;
     if sand_pill {
         ctx.cmds.push(Command::Rect {
@@ -324,7 +338,10 @@ pub fn draw_clip_in_view(
         });
     }
 
-    if title_band.width >= 36.0 && title_band.height >= 12.0 && !spec.title.is_empty() {
+    if title_band.width >= MIN_CLIP_TITLE_WIDTH
+        && title_band.height >= 12.0
+        && !spec.title.is_empty()
+    {
         let pad = if sand_pill { 11.0 } else { 5.0 };
         let text_rect = Rect::new(
             title_band.x + pad,
@@ -420,16 +437,18 @@ pub fn draw_clip_in_view(
     }
 
     // 5. Fade-in / fade-out envelopes & interactive corner handles
-    draw_fades(
-        rect,
-        header_rect.bottom(),
-        spec.fade_in_px,
-        spec.fade_out_px,
-        spec.selected || spec.hovered,
-        spec.color,
-        pal.raised,
-        ctx.cmds,
-    );
+    if matches!(spec.content, ClipContent::AudioWaveform(_)) {
+        draw_fades(
+            rect,
+            header_rect.bottom(),
+            spec.fade_in_px,
+            spec.fade_out_px,
+            spec.selected || spec.hovered,
+            spec.color,
+            pal.raised,
+            ctx.cmds,
+        );
+    }
 
     ctx.cmds.push(Command::PopClip);
 
@@ -777,6 +796,44 @@ mod tests {
                 assert!(contrast >= 3.0, "{theme} {hue:?}: {contrast}");
             }
         }
+    }
+
+    #[test]
+    fn a_constrained_name_does_not_crop_or_rescale_the_waveform() {
+        let theme = ThemeId::Day;
+        let craft = ThemeCraft::for_theme(theme);
+        let peaks = [(-1., 1.), (-0.1, 0.1)];
+        let mut text = purloom_ui_core::TextEngine::bundled_only();
+        let mut cmds = Vec::new();
+        let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+        let spec = ClipSpec::new(
+            "Room microphones",
+            ClipHue::Blue.color(theme),
+            ClipContent::AudioWaveform(&peaks),
+        );
+        let rect = Rect::new(0., 0., 240., 52.);
+        let slot = Rect::new(72., 0., 84., 52.);
+        draw_clip_in_title_slot(&mut ctx, rect, rect, slot, theme.palette().canvas, &spec);
+        let mut ink = 0;
+        let mut left = false;
+        let mut right = false;
+        for cmd in cmds {
+            match cmd {
+                Command::Rect { rect, .. } if rect.width <= 1. => {
+                    left |= rect.x < 4. && rect.height > 22.;
+                    right |= rect.x > 232. && rect.height < 5.;
+                }
+                Command::Mask { x, .. } => {
+                    assert!((72..156).contains(&x), "{x}");
+                    ink += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            left && right && ink > 4,
+            "left {left} right {right} glyphs {ink}"
+        );
     }
 
     #[test]

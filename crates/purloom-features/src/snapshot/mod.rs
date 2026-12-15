@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod test_fixture;
 
+mod clip_trim;
+pub use clip_trim::{AudioTrimVm, AUDIO_EDGE_STALE_NOTICE};
 mod project;
 mod timeline;
 mod types;

@@ -168,3 +168,195 @@ fn empty_time_still_has_a_track_but_cancel_never_steals_it() {
     assert!(app.vm().effective_selected_clip_ids().is_empty());
     assert_eq!(app.studio().edits(), history);
 }
+
+#[test]
+fn first_loop_stops_on_the_fifth_downbeat_including_truncated_measures() {
+    use crate::clip_dock::tone_editor;
+    use crate::harness::TempDir;
+    use purloom_core::{Command, Meter, MeterMap, Tick};
+    use purloom_features::topbar;
+    for (case, changes, end) in [
+        (
+            "compound",
+            vec![
+                (Tick(0), Meter::COMMON),
+                (Tick(3840), Meter::new(3, 4).unwrap()),
+                (Tick(6720), Meter::new(6, 8).unwrap()),
+            ],
+            12480,
+        ),
+        (
+            "partial",
+            vec![
+                (Tick(0), Meter::COMMON),
+                (Tick(1920), Meter::new(3, 4).unwrap()),
+            ],
+            10560,
+        ),
+        ("short", vec![(Tick(0), Meter::new(1, 16).unwrap())], 960),
+    ] {
+        let dir = TempDir::new(case);
+        let (mut app, _) = tone_editor(&dir, 440.);
+        app.set_viewport(1920, 1080, 1.);
+        let meter_map = MeterMap::new(&changes).unwrap();
+        assert!(
+            app.studio_mut()
+                .commit(Command::SetMeterMap { meter_map })
+                .changed
+        );
+        app.tick();
+        assert!(app.studio().project().loop_range().is_none());
+        let before = app.studio().history().undo_len();
+        app.click_widget(topbar::ID_LOOP);
+        app.tick();
+        let range = app.studio().project().loop_range().unwrap();
+        assert_eq!((range.start.0, range.end.0), (0, end), "{case}");
+        assert_eq!(app.studio().history().undo_len(), before + 1);
+        assert!(app.vm().loop_enabled);
+        app.hover_widget(topbar::ID_LOOP);
+        let hint = app
+            .workbench()
+            .workspace
+            .hover_hint
+            .as_deref()
+            .unwrap_or_default();
+        assert!(hint.contains("1.1.1") && hint.contains("5.1.1"), "{hint:?}");
+        app.dispatch(&[V2Action::Undo]);
+        app.tick();
+        assert!(app.studio().project().loop_range().is_none());
+        assert!(!app.vm().loop_enabled);
+        assert_eq!((app.vm().loop_start_tick, app.vm().loop_end_tick), (0., 0.));
+        app.dispatch(&[V2Action::ToggleLoop]);
+        app.tick();
+        assert_eq!(app.studio().project().loop_range(), Some(range));
+        assert!(app.vm().loop_enabled);
+        app.dispatch(&[V2Action::ToggleLoop]);
+        assert!(!app.vm().loop_enabled);
+        assert_eq!(app.studio().project().loop_range(), Some(range));
+    }
+}
+
+#[test]
+fn lower_clip_drag_previews_then_commits_one_actual_transport_loop_and_escape_keeps_history() {
+    use crate::clip_dock::tone_editor;
+    use crate::harness::TempDir;
+    use purloom_core::Tick;
+    let dir = TempDir::new("clip_transport_loop");
+    let (mut app, id) = tone_editor(&dir, 440.);
+    app.set_viewport(1920, 1080, 1.);
+    app.workbench_mut().vm.visible_bars = 4;
+    app.tick();
+    let r = app.require_hit(arranger::ID_CLIP_BASE.child(id.0));
+    let a = Point::new(r.x + r.width * 0.25, r.bottom() - 6.);
+    let b = Point::new(r.x + r.width * 0.75, r.bottom() - 6.);
+    let original = app.studio().project().clips()[&id];
+    let before = app.studio().history().undo_len();
+    app.drag_hold_from_to(b, a, Modifiers::default());
+    app.tick();
+    assert!(app.studio().project().loop_range().is_none());
+    assert!(!app.vm().loop_enabled);
+    app.pointer_up(a);
+    app.tick();
+    let lr = app.studio().project().loop_range().expect("released loop");
+    assert_eq!((lr.start, lr.end), (Tick(960), Tick(2880)));
+    assert_eq!(app.studio().editor().play_start(), lr.start);
+    assert!(app.vm().loop_enabled);
+    assert_eq!(app.studio().project().clips()[&id], original);
+    assert_eq!(app.studio().history().undo_len(), before + 1);
+    app.dispatch(&[V2Action::Undo]);
+    app.tick();
+    assert!(!app.vm().loop_enabled);
+    assert!(app.studio().project().loop_range().is_none());
+    app.drag_hold_from_to(a, r.center(), Modifiers::default());
+    app.press_key(Key::Escape, Modifiers::default());
+    app.pointer_up(r.center());
+    app.tick();
+    assert!(app.studio().project().loop_range().is_none());
+    assert_eq!(app.studio().history().undo_len(), before);
+    app.dispatch(&[V2Action::Redo]);
+    app.tick();
+    assert_eq!(app.studio().project().loop_range(), Some(lr));
+    assert!(app.vm().loop_enabled);
+}
+
+fn lcd_editor(dir: &crate::harness::TempDir) -> SilentE2eApp {
+    use purloom_core::{Command, Meter, MeterMap, Tempo, TempoMap, Tick};
+    let (mut app, _) = crate::clip_dock::tone_editor(dir, 440.);
+    let tempo_map = TempoMap::new(
+        Tempo::from_bpm(120).unwrap(),
+        &[(Tick(6720), Tempo::from_bpm(150).unwrap())],
+    )
+    .unwrap();
+    let meter_map = MeterMap::new(&[
+        (Tick(0), Meter::COMMON),
+        (Tick(3840), Meter::new(3, 4).unwrap()),
+        (Tick(6720), Meter::new(6, 8).unwrap()),
+    ])
+    .unwrap();
+    assert!(
+        app.studio_mut()
+            .commit(Command::SetTempoMap { tempo_map })
+            .changed
+    );
+    assert!(
+        app.studio_mut()
+            .commit(Command::SetMeterMap { meter_map })
+            .changed
+    );
+    app.tick();
+    app
+}
+
+#[test]
+fn lcd_follows_tick_boundaries_and_names_the_edited_tempo_even_without_pointer_motion() {
+    use purloom_features::topbar;
+    let dir = crate::harness::TempDir::new("lcd_hint");
+    let mut app = lcd_editor(&dir);
+    app.hover_widget(topbar::ID_BPM_FIELD);
+    for (tick, bpm, meter) in [
+        (0., "120.00 BPM", "4/4"),
+        (3840., "120.00 BPM", "3/4"),
+        (6719., "120.00 BPM", "3/4"),
+        (6720., "150.00 BPM", "6/8"),
+        (3840., "120.00 BPM", "3/4"),
+    ] {
+        app.dispatch(&[V2Action::SetPlayheadTick(tick)]);
+        app.tick();
+        assert_eq!(app.vm().playhead_tick, tick);
+        assert_eq!(app.vm().bpm, 120.);
+        let line = app
+            .workbench()
+            .workspace
+            .hover_hint
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            line.contains(bpm) && line.contains(meter),
+            "{tick} {line:?}"
+        );
+        if tick >= 6720. {
+            assert!(line.contains("起始") && line.contains("120.00"), "{line}");
+        }
+    }
+}
+
+#[test]
+fn lcd_scrubbing_moves_in_notated_beats_on_both_sides_of_the_meter_boundary() {
+    use purloom_features::topbar;
+    let dir = crate::harness::TempDir::new("lcd_drag");
+    let mut app = lcd_editor(&dir);
+    let depth = app.studio().history().undo_len();
+    for (from, dy, to) in [
+        (6720., -12., 7680.),
+        (7680., 12., 6720.),
+        (5760., -12., 7200.),
+        (7200., 12., 5760.),
+    ] {
+        app.dispatch(&[V2Action::SetPlayheadTick(from)]);
+        app.tick();
+        app.drag_widget(topbar::ID_POS_FIELD, 0., dy);
+        app.tick();
+        assert_eq!(app.vm().playhead_tick, to, "from {from} dy {dy}");
+    }
+    assert_eq!(app.studio().history().undo_len(), depth);
+}
