@@ -356,8 +356,8 @@ impl InputState {
                     total,
                     grab_offset: c.grab_offset,
                 });
+                c.last = pos;
             }
-            c.last = pos;
             return;
         }
         self.refresh_hover(hits, out);
@@ -610,6 +610,76 @@ mod tests {
             .iter()
             .any(|e| matches!(e, UiEvent::DragEnd { id, .. } if *id == a)));
         assert!(input.captured().is_none());
+    }
+
+    #[test]
+    fn delayed_drag_activation_preserves_the_full_path_and_click_slop() {
+        let mut hits = HitStack::new();
+        let knob = WidgetId::named("test.scrub");
+        hits.add(HitRegion::new(
+            knob,
+            Rect::new(0., 0., 60., 60.),
+            Sense::CLICK | Sense::DRAG,
+        ));
+        let origin = Point::new(30., 30.);
+        for (path, want) in [
+            (&[2.][..], false),
+            (&[12.][..], true),
+            (&[2., 4., 6., 8., 10., 12.][..], true),
+            (&[-2., 1., -2., 5., 3., 12.][..], true),
+        ] {
+            let mut input = InputState::new();
+            input.handle(
+                InputEvent::PointerDown {
+                    pos: origin,
+                    button: PointerButton::Primary,
+                    mods: Modifiers::default(),
+                    time: 0.,
+                },
+                &hits,
+            );
+            let mut sum = 0.;
+            let mut started = 0;
+            let mut pos = origin;
+            for (idx, dy) in path.iter().enumerate() {
+                pos = Point::new(origin.x, origin.y + dy);
+                let events = input.handle(
+                    InputEvent::PointerMove {
+                        pos,
+                        time: (idx + 1) as f64 * 0.01,
+                    },
+                    &hits,
+                );
+                for event in events {
+                    match event {
+                        UiEvent::DragStart { .. } => started += 1,
+                        UiEvent::DragMove { delta, total, .. } => {
+                            sum += delta.y;
+                            assert_eq!(sum, total.y, "path={path:?}");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let end = input.handle(
+                InputEvent::PointerUp {
+                    pos,
+                    button: PointerButton::Primary,
+                    time: 0.2,
+                },
+                &hits,
+            );
+            assert_eq!(started, usize::from(want));
+            assert_eq!(sum, if want { 12. } else { 0. });
+            assert_eq!(
+                end.iter().any(|e| matches!(e, UiEvent::Click { .. })),
+                !want
+            );
+            assert_eq!(
+                end.iter().any(|e| matches!(e, UiEvent::DragEnd { .. })),
+                want
+            );
+        }
     }
 
     #[test]

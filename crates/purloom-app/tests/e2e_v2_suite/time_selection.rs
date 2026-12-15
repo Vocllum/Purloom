@@ -341,6 +341,49 @@ fn lcd_follows_tick_boundaries_and_names_the_edited_tempo_even_without_pointer_m
 }
 
 #[test]
+fn lcd_small_pointer_steps_keep_the_first_two_pixels_on_a_meter_boundary() {
+    use purloom_features::topbar;
+    use purloom_ui_core::{InputEvent, PointerButton};
+    let dir = crate::harness::TempDir::new("lcd_slow_scrub");
+    let mut app = lcd_editor(&dir);
+    let depth = app.studio().history().undo_len();
+    for (from, step, to) in [
+        (6720., -2., 7680.),
+        (7680., 2., 6720.),
+        (5760., -2., 7200.),
+        (7200., 2., 5760.),
+    ] {
+        app.dispatch(&[V2Action::SetPlayheadTick(from)]);
+        app.tick();
+        let p = app.require_hit(topbar::ID_POS_FIELD).center();
+        app.tick_events(&[
+            InputEvent::PointerMove { pos: p, time: 0.01 },
+            InputEvent::PointerDown {
+                pos: p,
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+                time: 0.02,
+            },
+        ]);
+        let mut pos = p;
+        for i in 1..=6 {
+            pos.y = p.y + i as f32 * step;
+            app.tick_events(&[InputEvent::PointerMove {
+                pos,
+                time: 0.02 + i as f64 * 0.01,
+            }]);
+            if i == 1 {
+                assert_eq!(app.vm().playhead_tick, from);
+            }
+        }
+        app.pointer_up(pos);
+        app.tick();
+        assert_eq!(app.vm().playhead_tick, to, "from {from}, 6 × {step} px");
+    }
+    assert_eq!(app.studio().history().undo_len(), depth);
+}
+
+#[test]
 fn lcd_scrubbing_moves_in_notated_beats_on_both_sides_of_the_meter_boundary() {
     use purloom_features::topbar;
     let dir = crate::harness::TempDir::new("lcd_drag");
