@@ -108,6 +108,7 @@ pub struct Telemetry {
     pub(crate) deadline_misses: AtomicU64,
     pub(crate) late_callbacks: AtomicU64,
     pub(crate) max_callback_ns: AtomicU64,
+    pub(crate) peak_callback_pct: AtomicU32,
     pub(crate) midi_accepted: AtomicU64,
     pub(crate) midi_dropped: AtomicU64,
     pub(crate) midi_late: AtomicU64,
@@ -225,6 +226,11 @@ impl Telemetry {
     /// Longest callback since the previous call, which resets it to zero.
     pub fn take_max_callback_ns(&self) -> u64 {
         self.max_callback_ns.swap(0, Ordering::Relaxed)
+    }
+
+    /// Highest percentage of any callback's own frame budget since the previous read.
+    pub fn take_peak_callback_pct(&self) -> f32 {
+        f32::from_bits(self.peak_callback_pct.swap(0, Ordering::Relaxed))
     }
 
     /// MIDI messages queued for the audio thread.

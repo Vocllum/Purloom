@@ -580,6 +580,12 @@ impl Pump {
         telemetry
             .max_callback_ns
             .fetch_max(duration, Ordering::Relaxed);
+        // Variable block sizes make maximum duration and maximum load independent.
+        let cost = duration as f64 * f64::from(self.sample_rate);
+        let load = (cost * 100. / (frames as f64 * NANOS_PER_SECOND as f64)) as f32;
+        telemetry
+            .peak_callback_pct
+            .fetch_max(load.to_bits(), Ordering::Relaxed);
         if over_budget(duration, frames, self.sample_rate, 1) {
             telemetry.deadline_misses.fetch_add(1, Ordering::Relaxed);
         }

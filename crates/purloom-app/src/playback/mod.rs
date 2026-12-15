@@ -62,6 +62,8 @@ pub struct PlaybackStatus {
     pub rate: Option<u32>,
     pub buffer_frames: Option<u32>,
     pub muted: bool,
+    /// Peak callback cost since the last status on the current output stream,
+    /// as a percentage of each callback's own frame budget.
     pub cpu_pct: f32,
     pub latency_ms: f32,
     pub playing: bool,

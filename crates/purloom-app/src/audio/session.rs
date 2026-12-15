@@ -673,6 +673,10 @@ impl Session {
     }
 
     pub fn status(&self) -> SessionStatus {
+        self.status_with_callback_load().0
+    }
+
+    pub(crate) fn status_with_callback_load(&self) -> (SessionStatus, f32) {
         let state = self.state();
         let (rate, buffer_frames, pdc_latency_frames, snapshot) = match self.host.as_ref() {
             Some(host) => {
@@ -703,7 +707,11 @@ impl Session {
                 },
             ),
         };
-        SessionStatus {
+        let load = self
+            .host
+            .as_ref()
+            .map_or(0.0, |host| host.telemetry.take_peak_callback_pct());
+        let status = SessionStatus {
             state,
             rate,
             buffer_frames,
@@ -722,7 +730,8 @@ impl Session {
                 .map_or_else(Vec::new, MidiInputs::connected_names),
             notices: self.notices.clone(),
             notices_total: self.notices_total,
-        }
+        };
+        (status, load)
     }
 
     /// Collects driver events and compile results, retries a failed open when it is due and scans for MIDI ports.

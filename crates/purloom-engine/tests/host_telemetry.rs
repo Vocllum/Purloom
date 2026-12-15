@@ -135,6 +135,21 @@ fn deadline_misses_accumulate_and_the_longest_callback_is_kept() {
 }
 
 #[test]
+fn callback_load_keeps_its_own_budget_and_can_be_read_independently() {
+    let (telemetry, clock) = timed(48_000, &[(128, 0, 4_000_000), (512, 4_000_000, 12_000_000)]);
+    assert_eq!(clock.reads(), 4);
+    assert_eq!(telemetry.buffer_frames(), 512);
+    assert_eq!(telemetry.deadline_misses(), 1);
+    assert_eq!(telemetry.take_max_callback_ns(), 8_000_000);
+    assert_eq!(telemetry.take_peak_callback_pct(), 150.);
+    assert_eq!(telemetry.take_peak_callback_pct(), 0.);
+    let (telemetry, _) = timed(48_000, &[(512, 0, 8_000_000), (128, 8_000_000, 9_000_000)]);
+    assert_eq!(telemetry.take_peak_callback_pct(), 75.);
+    assert_eq!(telemetry.take_max_callback_ns(), 8_000_000);
+    assert_eq!(telemetry.deadline_misses(), 0);
+}
+
+#[test]
 fn taking_the_longest_callback_resets_it_so_a_shorter_later_one_shows() {
     let clock = Arc::new(ScriptedClock::new(vec![0, 50, 100, 120, 200, 230]));
     let mut pump = timing_pump(48_000, clock);

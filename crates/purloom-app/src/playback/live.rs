@@ -128,6 +128,7 @@ pub struct LivePlayback {
     announced: Vec<String>,
     fresh: Vec<String>,
     max_callback_ns: u64,
+    peak_callback_pct: f32,
     stats: LiveStats,
     dag_workers: usize,
     muted: bool,
@@ -183,6 +184,7 @@ impl LivePlayback {
             announced: Vec::new(),
             fresh: Vec::new(),
             max_callback_ns: 0,
+            peak_callback_pct: 0.0,
             stats: LiveStats::default(),
             dag_workers: dag_workers.clamp(1, MAX_DAG_WORKERS),
             muted,
@@ -219,6 +221,7 @@ impl LivePlayback {
 
     fn begin(&mut self) {
         drop(self.session.take());
+        self.peak_callback_pct = 0.0;
         self.bus_inserts.clear();
         self.sync_insert_layout();
         self.last_start = Some(self.clock.now_ns());
@@ -302,14 +305,16 @@ impl LivePlayback {
             self.time.set_rate(None);
             return None;
         };
-        let status = session.status();
+        let (status, load) = session.status_with_callback_load();
         self.state = status.state.into();
         self.max_callback_ns = self.max_callback_ns.max(status.snapshot.max_callback_ns);
         self.stats.plan_version = status.plan_version;
         if self.stats.counters.rebuilds != status.counters.rebuilds {
+            self.peak_callback_pct = 0.0;
             self.bus_inserts.clear();
             self.edit_pending |= self.sync_insert_layout();
         }
+        self.peak_callback_pct = self.peak_callback_pct.max(load);
         self.stats.counters = status.counters;
         self.take_notices(&status);
         self.take_diagnostics();
@@ -654,12 +659,11 @@ impl PlaybackPort for LivePlayback {
             .as_ref()
             .map_or(0, |status| status.pdc_latency_frames);
         let max_callback_ns = std::mem::take(&mut self.max_callback_ns);
-        let cpu_pct = match (rate, buffer_frames) {
-            (Some(r), Some(b)) if r > 0 && b > 0 => {
-                let budget_ns = (f64::from(b) / f64::from(r)) * 1_000_000_000.0;
-                ((max_callback_ns as f64 / budget_ns) * 100.0).max(0.0) as f32
-            }
-            _ => 0.0,
+        let peak = std::mem::take(&mut self.peak_callback_pct);
+        let cpu_pct = if rate.is_some_and(|r| r > 0) {
+            peak
+        } else {
+            0.
         };
         let latency_ms = match rate {
             Some(r) if r > 0 => {
