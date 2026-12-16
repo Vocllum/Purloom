@@ -12,6 +12,7 @@
 mod audio_clip_mute;
 mod clip_dock;
 mod clip_edges;
+mod comp_phase;
 mod dock_scroll;
 mod dock_value;
 mod harness;

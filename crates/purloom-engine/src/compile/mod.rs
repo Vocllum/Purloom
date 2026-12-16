@@ -50,6 +50,7 @@ pub use pass::{
 pub use pass::{compile_with_edge_fade, compile_with_event_limit};
 use pdc::GraphCompileSummary;
 pub use prepare::prepare_assets;
+pub use seam::keeps_arrangement_edges;
 pub(in crate::compile) use sources::Sources;
 pub use sources::{OfflineLoopEnd, OfflineTakeEnd};
 pub use time::{place_clip, Placement};

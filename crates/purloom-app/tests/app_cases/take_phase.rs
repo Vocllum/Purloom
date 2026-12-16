@@ -255,3 +255,6 @@ fn crossfade_handles_keep_the_take_clock_and_use_the_slice_envelope() {
 
 #[path = "take_print.rs"]
 mod print;
+
+#[path = "take_flatten.rs"]
+mod flatten;

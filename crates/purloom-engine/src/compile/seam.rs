@@ -57,6 +57,21 @@ impl SeamRun {
     }
 }
 
+/// Check that the given clips retain independent input edges on a lane-free arrangement track.
+pub fn keeps_arrangement_edges(project: &Project, track: TrackId, ids: &BTreeSet<ClipId>) -> bool {
+    !project
+        .take_lanes()
+        .values()
+        .any(|lane| lane.track == track)
+        && merged_runs(project, track, &BTreeSet::new())
+            .iter()
+            .all(|run| {
+                run.following.is_empty()
+                    || (!ids.contains(&run.clip.id)
+                        && run.following.iter().all(|(_, id)| !ids.contains(id)))
+            })
+}
+
 type RunEnd = (Option<ContainerId>, AssetId, i64, i64, u32);
 
 pub(super) fn merged_runs(

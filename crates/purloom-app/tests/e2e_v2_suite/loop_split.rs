@@ -11,6 +11,31 @@ use purloom_core::{
 use purloom_engine::EXPORT_RATES;
 use purloom_features::{V2Action, ViewMode};
 
+use purloom_app::{PlaybackPort, PlaybackStatus};
+pub(super) struct SimulatedOutput(pub(super) PlaybackStatus);
+impl PlaybackPort for SimulatedOutput {
+    fn play_from(&mut self, tick: Tick) {
+        self.0.position = tick;
+        self.0.playing = true;
+    }
+    fn stop(&mut self) -> Tick {
+        self.0.playing = false;
+        self.0.position
+    }
+    fn seek(&mut self, at: Tick) {
+        self.0.position = at;
+    }
+    fn set_loop(&mut self, _: Option<purloom_core::LoopRange>) {}
+    fn project_changed(&mut self, _: &Project, _: &purloom_core::ChangeSet) {}
+    fn poll(&mut self) {}
+    fn status(&mut self) -> PlaybackStatus {
+        self.0.clone()
+    }
+    fn take_peaks(&mut self) -> [f32; 2] {
+        [0.; 2]
+    }
+}
+
 fn fixture(dir: &TempDir, rate: u32, reverse: bool, other: bool) -> (SilentE2eApp, ClipId) {
     let mut studio = Studio::from_project(
         Project::new(),
@@ -302,30 +327,6 @@ fn an_implicit_full_length_loop_still_splits_like_a_reversed_take() {
 
 #[test]
 fn split_checks_the_negotiated_output_rate_even_when_the_project_rate_did_not_change() {
-    use purloom_app::{PlaybackPort, PlaybackStatus};
-    struct SimulatedOutput(PlaybackStatus);
-    impl PlaybackPort for SimulatedOutput {
-        fn play_from(&mut self, tick: Tick) {
-            self.0.position = tick;
-            self.0.playing = true;
-        }
-        fn stop(&mut self) -> Tick {
-            self.0.playing = false;
-            self.0.position
-        }
-        fn seek(&mut self, at: Tick) {
-            self.0.position = at;
-        }
-        fn set_loop(&mut self, _: Option<purloom_core::LoopRange>) {}
-        fn project_changed(&mut self, _: &Project, _: &purloom_core::ChangeSet) {}
-        fn poll(&mut self) {}
-        fn status(&mut self) -> PlaybackStatus {
-            self.0.clone()
-        }
-        fn take_peaks(&mut self) -> [f32; 2] {
-            [0.; 2]
-        }
-    }
     for reverse in [false, true] {
         for (action, range) in [
             (V2Action::SplitSelectedAt(224), false),

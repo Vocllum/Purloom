@@ -10,6 +10,8 @@ use super::{refused, Studio};
 use crate::editor::Applied;
 use crate::lifecycle::Generation;
 
+mod phase;
+
 /// Named crossfade curve presets preserved when flattening comp seams into arranged clips.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompCrossfadeCurve {
@@ -919,6 +921,7 @@ impl Studio {
         if raw_segments.is_empty() {
             return Err(CompingError::NoActiveCompSegments(track_id));
         }
+        phase::preflight(&self.project, &raw_segments)?;
         let segments = normalize_comp_segments(raw_segments);
         if segments.is_empty() {
             return Err(CompingError::NoActiveCompSegments(track_id));
@@ -933,9 +936,6 @@ impl Studio {
                 .get(&seg.clip_id)
                 .copied()
                 .ok_or(CompingError::MissingTakeClip(seg.clip_id))?;
-            if source_clip.stretch_length.is_some() {
-                return Err(CompingError::StretchedTakeClipUnsupported(seg.clip_id));
-            }
             let asset = self
                 .project
                 .assets()
@@ -1152,6 +1152,13 @@ impl Studio {
             }
         }
 
+        let check_joins = phase::align(
+            &self.project,
+            self.audio().and_then(|status| status.rate),
+            crossfade_ticks,
+            &segments,
+            &mut planned,
+        )?;
         let removed_lanes: Vec<LaneId> = lanes.iter().map(|lane| lane.id).collect();
         let take_clip_set: BTreeSet<_> = lanes
             .iter()
@@ -1204,7 +1211,11 @@ impl Studio {
             });
         }
 
-        let applied = self.commit(Command::Batch(commands));
+        let batch = Command::Batch(commands);
+        if check_joins {
+            phase::check_joins(&self.project, track_id, &batch, &clips)?;
+        }
+        let applied = self.commit(batch);
         if !applied.changed {
             let reason = applied
                 .message
