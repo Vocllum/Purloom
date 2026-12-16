@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::num::NonZeroU64;
 
 use purloom_core::{ClipId, Project, RateMap, Tick, Track};
 
 use super::overlap;
 use super::seam;
 use super::sources::Sources;
-use super::time::Placement;
 use super::{ClipFades, ClipOrigins, Diagnostic, DiagnosticKind, Subject};
+use crate::bus::clip_switch::TakeRead;
 use crate::plan::{BusWarpClip, PlanClip, MAX_PLAN_FRAMES};
 use crate::warp_player::{ClipWarpSource, WarpedAudioPlayer};
 
@@ -30,9 +30,66 @@ struct CompSlice {
     fade_out: Option<(u32, f32)>,
 }
 
+struct PlannedTake {
+    audio: PlanClip,
+    transformed: bool,
+}
+
+impl PlannedTake {
+    fn place(&self, comp: &CompSlice, rate: u32, fades: ClipFades) -> (PlanClip, Option<TakeRead>) {
+        let audio = &self.audio;
+        let offset = (comp.f_start - audio.start) as u64;
+        let frames = (comp.f_end - comp.f_start) as u64;
+        let read = NonZeroU64::new(audio.frames)
+            .filter(|_| self.transformed && (offset != 0 || frames != audio.frames))
+            .map(|frames| TakeRead { offset, frames });
+        let mut clip = PlanClip {
+            start: comp.f_start,
+            frames,
+            fade_in: 0,
+            fade_out: 0,
+            gain: 1.0,
+            ..audio.clone()
+        };
+        if read.is_none() {
+            clip.pcm_start += offset;
+            let available = clip.pcm.available_frames().saturating_sub(clip.pcm_start);
+            clip.loop_frames = clip
+                .loop_frames
+                .map(|l| l.min(frames).min(available))
+                .filter(|&l| l > 0);
+        }
+        let (edge_in, edge_out) = fades.for_edges(rate, frames, |at| {
+            let relative = offset + at;
+            if read.is_some() && relative != 0 && relative + 1 != audio.frames {
+                crate::bus::mixed_edge_peak(&clip, read, at) > super::EDGE_FADE_PEAK
+            } else {
+                super::needs_edge_fade(&audio.pcm, audio.pcm_start + relative)
+            }
+        });
+        let (raw_in, in_curve) = comp.fade_in.unwrap_or((edge_in, audio.fade_in_curve));
+        let (raw_out, out_curve) = comp.fade_out.unwrap_or((edge_out, audio.fade_out_curve));
+        (clip.fade_in, clip.fade_out) = clamp_slice_fades(
+            frames,
+            u64::from(raw_in),
+            u64::from(raw_out),
+            comp.fade_in.is_some(),
+            comp.fade_out.is_some(),
+        );
+        clip.fade_in_curve = in_curve;
+        clip.fade_out_curve = out_curve;
+        clip.gain = audio.gain;
+        (clip, read)
+    }
+}
+
 enum CandidateOrigin<'a> {
     Run(&'a seam::SeamRun),
-    Take { id: ClipId, release_end: i64 },
+    Take {
+        id: ClipId,
+        release_end: i64,
+        read: Option<TakeRead>,
+    },
 }
 
 struct PlacedCandidate<'a> {
@@ -242,7 +299,7 @@ pub(super) fn place_track(
         comp_ranges.push((start, end, clip_id));
     }
 
-    let mut planned_takes: BTreeMap<ClipId, PlanClip> = BTreeMap::new();
+    let mut planned_takes: BTreeMap<ClipId, PlannedTake> = BTreeMap::new();
     for &(_, _, clip_id) in &comp_ranges {
         if planned_takes.contains_key(&clip_id) {
             continue;
@@ -256,13 +313,19 @@ pub(super) fn place_track(
         };
         if let Some((audio, _warp_player)) = sources.plan_clip(view, clip, diagnostics, edge_fades)
         {
-            planned_takes.insert(clip_id, audio);
+            let transformed =
+                (audio.reverse || audio.loop_frames.is_some() || audio.pitch_semitones != 0.0)
+                    && clip.stretch_length.is_none()
+                    && project
+                        .clip_warp_spec(clip_id)
+                        .is_none_or(|w| w.mode == purloom_core::WarpStretchMode::Off);
+            planned_takes.insert(clip_id, PlannedTake { audio, transformed });
         }
     }
 
     let mut slices: Vec<CompSlice> = Vec::with_capacity(comp_ranges.len());
     for &(r_start, r_end, r_clip) in &comp_ranges {
-        let Some(audio) = planned_takes.get(&r_clip) else {
+        let Some(PlannedTake { audio, .. }) = planned_takes.get(&r_clip) else {
             continue;
         };
         let max_pcm_frames = audio.pcm.available_frames().saturating_sub(audio.pcm_start);
@@ -296,57 +359,16 @@ pub(super) fn place_track(
     apply_comp_seam_crossfades(&mut slices, comp_xfade_frames, comp_curve);
 
     for comp in slices {
-        let Some(audio) = planned_takes.get(&comp.clip_id) else {
+        let Some(take) = planned_takes.get(&comp.clip_id) else {
             continue;
         };
-        let delta = (comp.f_start - audio.start) as u64;
-        let frames = (comp.f_end - comp.f_start) as u64;
-        let pcm_start = audio.pcm_start + delta;
-        let slice = Placement {
-            start: comp.f_start,
-            pcm_start,
-            frames,
-        };
-        let (edge_in, edge_out) = edge_fades.for_slice(view.rate(), &audio.pcm, slice);
-        let (raw_in, fade_in_curve) = match comp.fade_in {
-            Some((fade, curve)) => (u64::from(fade), curve),
-            None => (u64::from(edge_in), audio.fade_in_curve),
-        };
-        let (raw_out, fade_out_curve) = match comp.fade_out {
-            Some((fade, curve)) => (u64::from(fade), curve),
-            None => (u64::from(edge_out), audio.fade_out_curve),
-        };
-        let (fade_in, fade_out) = clamp_slice_fades(
-            frames,
-            raw_in,
-            raw_out,
-            comp.fade_in.is_some(),
-            comp.fade_out.is_some(),
-        );
-        let available = audio.pcm.available_frames();
-        let loop_frames = audio
-            .loop_frames
-            .map(|l| l.min(frames).min(available.saturating_sub(pcm_start)))
-            .filter(|&l| l > 0);
-        let comp_clip = PlanClip {
-            pcm: Arc::clone(&audio.pcm),
-            start: comp.f_start,
-            pcm_start,
-            frames,
-            fade_in,
-            fade_out,
-            gain: audio.gain,
-            fade_in_curve,
-            fade_out_curve,
-            reverse: audio.reverse,
-            loop_frames,
-            pitch_semitones: audio.pitch_semitones,
-        };
+        let (comp_clip, read) = take.place(&comp, view.rate(), edge_fades);
         candidates.push(PlacedCandidate {
             subject: Subject::Clip(comp.clip_id),
             origin: CandidateOrigin::Take {
                 id: comp.clip_id,
                 release_end: comp.orig_end,
+                read,
             },
             clip: comp_clip,
             warp: None,
@@ -372,10 +394,14 @@ pub(super) fn place_track(
                 &candidate.clip,
                 &mut placed.identities,
             ),
-            CandidateOrigin::Take { id, release_end } => {
+            CandidateOrigin::Take {
+                id,
+                release_end,
+                read,
+            } => {
                 placed
                     .identities
-                    .push_comp((candidate.clip.start, id.0), release_end);
+                    .push_comp((candidate.clip.start, id.0), release_end, read);
             }
         }
         placed.clips.push(candidate.clip);

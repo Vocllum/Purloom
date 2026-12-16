@@ -1,5 +1,7 @@
 pub(crate) mod clip_switch;
 
+use clip_switch::TakeRead;
+
 use purloom_audio_io::Pcm;
 use purloom_devices::modulator::CONTROL_FRAMES;
 use purloom_devices::{Event, EventKind};
@@ -536,7 +538,7 @@ fn mix_launcher_audio(launcher: &mut Launcher, frame: i64, left: &mut [f32], rig
     if let Some((clip, position, gain)) = launcher.audio_at(frame) {
         if let Some(gain) = gain {
             clip_switch::mix_transition(
-                clip,
+                (clip, None),
                 None,
                 (&mut [], &mut []),
                 position,
@@ -545,7 +547,7 @@ fn mix_launcher_audio(launcher: &mut Launcher, frame: i64, left: &mut [f32], rig
                 gain,
             );
         } else {
-            add_clip(clip, position, left, right);
+            add_clip(clip, None, position, left, right);
         }
     }
 }
@@ -1155,9 +1157,9 @@ fn is_plain_mix(clip: &PlanClip) -> bool {
         && clip.pitch_semitones == 0.0
 }
 
-fn add_clip(clip: &PlanClip, at: i64, left: &mut [f32], right: &mut [f32]) {
-    if !is_plain_mix(clip) {
-        add_clip_mixed(clip, at, left, right);
+fn add_clip(clip: &PlanClip, read: Option<TakeRead>, at: i64, left: &mut [f32], right: &mut [f32]) {
+    if read.is_some() || !is_plain_mix(clip) {
+        add_clip_mixed(clip, read, at, left, right);
         return;
     }
     let offset = (at - clip.start) as u64;
@@ -1211,19 +1213,32 @@ fn read_pcm_frame(pcm: &Pcm, frame: u64) -> (f32, f32) {
     }
 }
 
-pub(crate) fn loop_edge_peak(clip: &PlanClip, offset: u64) -> f32 {
+pub(crate) fn mixed_edge_peak(clip: &PlanClip, read: Option<TakeRead>, offset: u64) -> f32 {
     let (mut left, mut right) = ([0.0], [0.0]);
-    add_clip_mixed(clip, clip.start + offset as i64, &mut left, &mut right);
+    add_clip_mixed(
+        clip,
+        read,
+        clip.start + offset as i64,
+        &mut left,
+        &mut right,
+    );
     left[0].abs().max(right[0].abs())
 }
 
-fn add_clip_mixed(clip: &PlanClip, at: i64, left: &mut [f32], right: &mut [f32]) {
+fn add_clip_mixed(
+    clip: &PlanClip,
+    read: Option<TakeRead>,
+    at: i64,
+    left: &mut [f32],
+    right: &mut [f32],
+) {
     let offset = (at - clip.start) as u64;
+    let (phase, source_frames) = read.map_or((0, clip.frames), |r| (r.offset, r.frames.get()));
     let block = left.len();
     let available = clip.pcm.available_frames();
     let source_span = clip
         .loop_frames
-        .unwrap_or(clip.frames)
+        .unwrap_or(source_frames)
         .min(available.saturating_sub(clip.pcm_start));
     if source_span == 0 {
         return;
@@ -1234,8 +1249,8 @@ fn add_clip_mixed(clip: &PlanClip, at: i64, left: &mut [f32], right: &mut [f32])
         2.0_f64.powf(f64::from(clip.pitch_semitones) / 12.0)
     };
     for i in 0..block {
-        let timeline_off = offset + i as u64;
-        let env = clip_envelope_gain(clip, timeline_off);
+        let timeline_off = phase + offset + i as u64;
+        let env = clip_envelope_gain(clip, offset + i as u64);
         if env == 0.0 {
             continue;
         }

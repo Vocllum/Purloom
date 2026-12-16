@@ -979,3 +979,6 @@ fn take_edit_v2_allows_ordinary_slices_and_explicit_whole_clip_removal() {
 fn take_edit_v2_range_duplicate_cannot_stack_every_pass_on_the_next_beat() {
     edit_second_beat_of_swiped_takes(purloom_features::V2Action::DuplicateSelectedClip);
 }
+
+#[path = "take_phase.rs"]
+mod take_phase;

@@ -255,3 +255,114 @@ fn muting_a_source_selected_by_two_overlapping_take_lanes_releases_both_slices()
         );
     }
 }
+
+fn transformed_take(muted: bool) -> (Studio, ClipId, ClipMixProps) {
+    let mut studio = session();
+    let track = studio.track();
+    let raw: Vec<f32> = (1..=7_337).map(|n| n as f32 / 16_384.0).collect();
+    let asset = studio.float("ascending.wav", &raw, 1, RATE);
+    let clip = studio.clip(track, asset, 48, 137, 7_200);
+    let lane = LaneId(studio.project.next_id());
+    studio.run(Command::AddTakeLane {
+        track,
+        name: "Edited".into(),
+    });
+    studio.run(Command::SetCompRegion {
+        take_lane: lane,
+        active_ranges: vec![(Tick(192), Tick(264), clip)],
+    });
+    let props = ClipMixProps {
+        reverse: true,
+        loop_enabled: true,
+        loop_length_ticks: Some(Tick(96)),
+        pitch_semitones: 12.0,
+        muted,
+        ..Default::default()
+    };
+    studio.run(Command::SetClipMixProps {
+        clip,
+        props: Some(props),
+    });
+    (studio, clip, props)
+}
+
+#[test]
+fn live_take_switch_keeps_its_original_read_clock_in_both_ramps() {
+    for was_muted in [false, true] {
+        for chunk in [17, 128, 257, 512] {
+            let (mut studio, clip, mut props) = transformed_take(was_muted);
+            let mut store = studio.store(BUDGET);
+            let (mut engine, mut processor) =
+                Engine::new(EngineConfig::new(RATE), plan(&studio, &mut store)).unwrap();
+            engine.play().unwrap();
+            let first = 192 * 25 + 930;
+            let mut warm = vec![0.0; 2 * first];
+            process(&mut processor, &mut warm, chunk);
+            props.muted = !was_muted;
+            studio.run(Command::SetClipMixProps {
+                clip,
+                props: Some(props),
+            });
+            engine.swap_plan(plan(&studio, &mut store)).unwrap();
+            let mut tail = [0.0; 2 * (FADE + 41)];
+            process(&mut processor, &mut tail[..2 * 57], chunk);
+            engine.swap_plan(plan(&studio, &mut store)).unwrap();
+            process(&mut processor, &mut tail[2 * 57..], chunk);
+            let mut gain = Ramp::new(if was_muted { 0.0 } else { 1.0 });
+            gain.set_target(if was_muted { 1.0 } else { 0.0 }, FADE as u32);
+            for (frame, pair) in tail.chunks_exact(2).enumerate() {
+                let relative = first + frame - 48 * 25;
+                let source = 137 + 2_399 - (2 * relative) % 2_400;
+                let wanted = (source + 1) as f32 / 16_384.0 * gain.next_value();
+                assert!(
+                    pair.iter().all(|&sample| (sample - wanted).abs() < 1e-7),
+                    "start muted {was_muted}, chunk {chunk}, frame {frame}: {pair:?} != {wanted}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn transformed_take_edge_decisions_use_the_actual_first_and_last_source_samples() {
+    for (head, tail) in [(true, false), (false, true), (false, false), (true, true)] {
+        let mut studio = session();
+        let track = studio.track();
+        studio.run(Command::SetEdgeFades(EdgeFades {
+            mode: purloom_core::EdgeFadeMode::OnDemand,
+            length_us: 4000,
+        }));
+        let mut raw = vec![0.0; 7_200];
+        raw[1199] = if head { 0.5 } else { 0.0 };
+        raw[0] = if tail { 0.5 } else { 0.0 };
+        raw[3600] = if head { 0.0 } else { 0.5 };
+        raw[4799] = if tail { 0.0 } else { 0.5 };
+        let asset = studio.float("audible-edge.wav", &raw, 1, RATE);
+        let clip = studio.clip(track, asset, 0, 0, 7_200);
+        let lane = LaneId(studio.project.next_id());
+        studio.run(Command::AddTakeLane {
+            track,
+            name: "Edited".into(),
+        });
+        studio.run(Command::SetCompRegion {
+            take_lane: lane,
+            active_ranges: vec![(Tick(144), Tick(192), clip)],
+        });
+        studio.run(Command::SetClipMixProps {
+            clip,
+            props: Some(ClipMixProps {
+                reverse: true,
+                loop_enabled: true,
+                loop_length_ticks: Some(Tick(96)),
+                ..Default::default()
+            }),
+        });
+        let mut store = studio.store(BUDGET);
+        let built = plan(&studio, &mut store);
+        let slice = &built.buses()[0].clips[0];
+        assert_eq!(
+            (slice.fade_in, slice.fade_out),
+            (u32::from(head) * 192, u32::from(tail) * 192)
+        );
+    }
+}

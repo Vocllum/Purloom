@@ -53,7 +53,7 @@ pub struct PlanTrack {
     pub notes: Vec<PlanNote>,
 }
 
-/// `fade_in` and `fade_out` are linear gain ramps in frames over the first and last frames of the clip.
+/// Fades use audible frames; compiled take read origins and Warp voices belong to the owning `PlanBus`.
 #[derive(Clone, Debug)]
 pub struct PlanClip {
     pub pcm: Arc<Pcm>,

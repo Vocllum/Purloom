@@ -203,7 +203,7 @@ impl<'a> Sources<'a> {
                         if at == 0 {
                             super::needs_edge_fade(&plan.pcm, slice.pcm_start)
                         } else {
-                            crate::bus::loop_edge_peak(&plan, at) > super::EDGE_FADE_PEAK
+                            crate::bus::mixed_edge_peak(&plan, None, at) > super::EDGE_FADE_PEAK
                         }
                     })
                 } else {

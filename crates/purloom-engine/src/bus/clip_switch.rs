@@ -1,4 +1,5 @@
 use std::mem;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use purloom_audio_io::Pcm;
@@ -14,11 +15,51 @@ pub(crate) struct Source {
     pub(crate) muted: bool,
 }
 
+/// Source clock of a transformed take, independent of its audible slice and fade clock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TakeRead {
+    pub(crate) offset: u64,
+    pub(crate) frames: NonZeroU64,
+}
+
+#[derive(Debug, Default)]
+struct TakeRows {
+    cuts: Vec<(u32, i64)>,
+    pages: Vec<(u64, usize)>,
+    reads: Vec<TakeRead>,
+}
+
+impl TakeRows {
+    fn push(&mut self, index: u32, end: i64, read: Option<TakeRead>) {
+        self.cuts.push((index, end));
+        let Some(read) = read else {
+            return;
+        };
+        let page = index as usize / 64;
+        if page >= self.pages.len() {
+            self.pages.resize(page + 1, (0, self.reads.len()));
+        }
+        self.pages[page].0 |= 1u64 << (index % 64);
+        self.reads.push(read);
+    }
+
+    // RT: one mask and one rank lookup, even when unrelated comp cuts split the block.
+    fn read(&self, index: u32) -> Option<TakeRead> {
+        let &(mask, first) = self.pages.get(index as usize / 64)?;
+        let bit = 1u64 << (index % 64);
+        if mask & bit == 0 {
+            return None;
+        }
+        let rank = (mask & (bit - 1)).count_ones() as usize;
+        self.reads.get(first + rank).copied()
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ClipOrigins {
     ends: Vec<u32>,
     members: Vec<(i64, u64)>,
-    release_ends: Vec<(u32, i64)>,
+    takes: Option<Box<TakeRows>>,
 }
 
 impl ClipOrigins {
@@ -41,18 +82,32 @@ impl ClipOrigins {
             .unwrap_or_default()
     }
 
+    fn read(&self, index: u32) -> Option<TakeRead> {
+        self.takes.as_deref()?.read(index)
+    }
+
     pub(crate) fn release_end(&self, index: u32) -> i64 {
-        self.release_ends
+        let Some(rows) = &self.takes else {
+            return i64::MAX;
+        };
+        rows.cuts
             .binary_search_by_key(&index, |&(row, _)| row)
             .ok()
-            .and_then(|at| self.release_ends.get(at))
+            .and_then(|at| rows.cuts.get(at))
             .map_or(i64::MAX, |&(_, end)| end)
     }
 
-    pub(crate) fn push_comp(&mut self, first: (i64, u64), release_end: i64) {
-        let row = self.len() as u32;
+    pub(crate) fn push_comp(
+        &mut self,
+        first: (i64, u64),
+        release_end: i64,
+        read: Option<TakeRead>,
+    ) {
+        let index = self.len() as u32;
         self.push(first, std::iter::empty());
-        self.release_ends.push((row, release_end));
+        self.takes
+            .get_or_insert_default()
+            .push(index, release_end, read);
     }
 
     pub(crate) fn push(
@@ -93,6 +148,7 @@ impl Gate {
 
 struct Release {
     gate: Gate,
+    read: Option<TakeRead>,
     clip: PlanClip,
     warp: Option<Box<WarpVoice>>,
 }
@@ -106,6 +162,7 @@ impl Release {
                 until: 0,
                 level: Ramp::new(0.0),
             },
+            read: None,
             clip: PlanClip {
                 pcm,
                 start: 0,
@@ -140,7 +197,7 @@ pub(crate) struct ClipSwitches {
 impl ClipSwitches {
     pub(crate) fn new(sources: Box<[Source]>, rows: ClipOrigins, count: usize) -> Self {
         let has_muted = count != 0;
-        let count = if rows.release_ends.is_empty() {
+        let count = if rows.takes.is_none() {
             count
         } else {
             2 * MAX_OVERLAP
@@ -196,7 +253,7 @@ impl ClipSwitches {
     }
 
     fn comp_transition(&self, other: &Self, active: &[u32], at: i64) -> (bool, i64) {
-        if self.rows.release_ends.is_empty() {
+        if self.rows.takes.is_none() {
             return (false, i64::MAX);
         }
         let mut changed = false;
@@ -349,6 +406,7 @@ pub(crate) fn adopt(new: &mut PlanBus, old: &mut PlanBus, at: i64, frames: u32) 
         }
         gate.retarget(0.0, at, if comp { comp_frames } else { frames });
         slot.gate = gate;
+        slot.read = was.rows.read(index);
         mem::swap(&mut slot.clip, clip);
         if let Some(player) = voice(&mut old.warps, index) {
             mem::swap(&mut slot.warp, player);
@@ -407,7 +465,7 @@ pub(crate) fn retire_finished(bus: &mut PlanBus, queue: &mut Producer<RetiredAud
 // RT: keep the ordinary mix path unchanged; only a switching source uses the bounded dry buffer.
 #[inline(never)]
 pub(super) fn mix_transition(
-    clip: &PlanClip,
+    (clip, read): (&PlanClip, Option<TakeRead>),
     mut warp: Option<&mut WarpVoice>,
     scratch: (&mut [f32], &mut [f32]),
     at: i64,
@@ -427,7 +485,7 @@ pub(super) fn mix_transition(
         if let Some(player) = warp.as_deref_mut() {
             add_warped_clip(clip, player, scratch.0, scratch.1, frame, sl, sr);
         } else {
-            add_clip(clip, frame, sl, sr);
+            add_clip(clip, read, frame, sl, sr);
         }
         for i in 0..n {
             let level = ramp.next_value();
@@ -440,6 +498,7 @@ pub(super) fn mix_transition(
 
 pub(super) fn attack(bus: &mut PlanBus, index: u32, at: i64, left: &mut [f32], right: &mut [f32]) {
     let clip = &bus.clips[index as usize];
+    let read = bus.switches.rows.read(index);
     let warp = voice(&mut bus.warps, index).and_then(Option::as_deref_mut);
     let opening = bus
         .switches
@@ -448,7 +507,7 @@ pub(super) fn attack(bus: &mut PlanBus, index: u32, at: i64, left: &mut [f32], r
         .find(|gate| gate.index == index && !gate.finished(at));
     if let Some(gate) = opening {
         mix_transition(
-            clip,
+            (clip, read),
             warp,
             (&mut bus.warp_scratch_l, &mut bus.warp_scratch_r),
             at,
@@ -467,7 +526,7 @@ pub(super) fn attack(bus: &mut PlanBus, index: u32, at: i64, left: &mut [f32], r
             right,
         );
     } else {
-        add_clip(clip, at, left, right);
+        add_clip(clip, read, at, left, right);
     }
 }
 
@@ -482,7 +541,7 @@ pub(super) fn finish(bus: &mut PlanBus, at: i64, left: &mut [f32], right: &mut [
         let n = (release.gate.until - at).clamp(0, left.len() as i64) as usize;
         if n != 0 {
             mix_transition(
-                &release.clip,
+                (&release.clip, release.read),
                 release.warp.as_deref_mut(),
                 (&mut bus.warp_scratch_l, &mut bus.warp_scratch_r),
                 at,
@@ -498,4 +557,33 @@ pub(super) fn finish(bus: &mut PlanBus, at: i64, left: &mut [f32], right: &mut [
             i += 1;
         }
     }
+}
+
+#[test]
+fn take_clock_pages_skip_plain_rows_and_preserve_rank_across_long_gaps() {
+    let mut rows = ClipOrigins::default();
+    let transformed = |i| matches!(i, 0 | 15 | 63..=128 | 190 | 192 | 4095 | 4096);
+    for i in 0..=4200u32 {
+        let first = (i64::from(i), u64::from(i) + 1);
+        if transformed(i) || i % 3 == 0 {
+            let read = transformed(i).then(|| TakeRead {
+                offset: u64::from(i) * 5,
+                frames: NonZeroU64::new(32_000).unwrap(),
+            });
+            rows.push_comp(first, i64::from(i) + 2, read);
+        } else {
+            rows.push(first, std::iter::empty());
+        }
+    }
+    for i in 0..=4200u32 {
+        let offset = transformed(i).then_some(u64::from(i) * 5);
+        assert_eq!(rows.read(i).map(|take| take.offset), offset, "row {i}");
+        let end = if transformed(i) || i % 3 == 0 {
+            i64::from(i) + 2
+        } else {
+            i64::MAX
+        };
+        assert_eq!(rows.release_end(i), end);
+    }
+    assert!(rows.read(u32::MAX).is_none());
 }
