@@ -95,14 +95,29 @@ impl ModuleRuntime for DrumPadBank {
         let p_tune = io.param(TUNE_PARAM);
         let p_drive = io.param(DRIVE_PARAM);
 
-        for i in 0..io.frames() {
-            self.machine.set_master_gain(GAIN.clamp(io.ramp(p_gain, i)));
-            self.machine
-                .set_global_tuning(TUNE.clamp(io.ramp(p_tune, i)));
-            self.machine.set_drive(DRIVE.clamp(io.ramp(p_drive, i)));
+        let segment = io.segment();
+        let frames = segment.frames as usize;
+        let [out_l, out_r] = io.stereo_out(OUT_PORT);
+        let update = |machine: &mut DrumMachine, i| {
+            machine.set_master_gain(GAIN.clamp(segment.ramp(p_gain, i)));
+            machine.set_global_tuning(TUNE.clamp(segment.ramp(p_tune, i)));
+            machine.set_drive(DRIVE.clamp(segment.ramp(p_drive, i)));
+        };
+        if frames > 1
+            && out_l.len() == frames
+            && out_r.len() == frames
+            && [p_gain, p_tune, p_drive]
+                .iter()
+                .all(|s| s.from.to_bits() == s.to.to_bits())
+        {
+            update(&mut self.machine, 0);
+            self.machine.process(out_l, out_r);
+            return;
+        }
 
+        for i in 0..frames {
+            update(&mut self.machine, i);
             let [l, r] = self.machine.next_frame();
-            let [out_l, out_r] = io.stereo_out(OUT_PORT);
             if let Some(slot) = out_l.get_mut(i) {
                 *slot = l;
             }
@@ -133,5 +148,46 @@ impl ModuleRuntime for DrumPadBank {
         self.machine.set_sample_rate(sr);
         self.decay = previous.decay;
         true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn drum_segments_match_single_frames_at_notes_and_ramps() {
+    use crate::{Event, Rig};
+
+    let def = def().unwrap();
+    let render = |step| {
+        let mut rig = Rig::new(&def.description, 48_000);
+        rig.set_param(GAIN_PARAM, &[1.0, 0.42, 0.42, 1.0, 1.0]);
+        rig.set_param(TUNE_PARAM, &[-0.0, 7.2, 7.2, -3.1, -3.1]);
+        rig.set_param(DRIVE_PARAM, &[-0.0, 0.9, 0.9, f32::NAN, f32::NAN]);
+        for (frame, key) in [(17, 36), (41, 46), (71, 42), (105, 37), (149, 46)] {
+            rig.push_event(
+                NOTES_PORT,
+                Event {
+                    frame,
+                    kind: EventKind::NoteOn,
+                    note: frame as u64,
+                    key,
+                    value: 0.83,
+                },
+            );
+        }
+        let mut module = rig.build(def.build);
+        for _ in 0..320 / step {
+            rig.run(module.as_mut(), step);
+        }
+        rig
+    };
+    let block = render(320);
+    let scalar = render(1);
+    for ch in 0..2 {
+        let got = block.audio_out(OUT_PORT, ch);
+        assert!(got[..17].iter().all(|x| x.to_bits() == 0));
+        assert_ne!(got[17], 0.0);
+        for (&a, &b) in got.iter().zip(scalar.audio_out(OUT_PORT, ch)) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
 }

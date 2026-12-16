@@ -229,6 +229,10 @@ impl PadVoice {
         self.choke_step = self.choke_gain / fade_samples;
     }
 
+    fn pitch_ratio(&self, global_tuning: f32) -> f32 {
+        ((self.params.tuning + global_tuning) / 12.0).exp2()
+    }
+
     fn trigger(
         &mut self,
         velocity: f32,
@@ -260,7 +264,7 @@ impl PadVoice {
 
         let decay_scale = (self.params.decay * global_decay).clamp(0.05, 6.0);
         let tone = (self.params.tone * 0.65 + global_tone * 0.35).clamp(0.0, 1.0);
-        let pitch_ratio = ((self.params.tuning + global_tuning) / 12.0).exp2();
+        let pitch_ratio = self.pitch_ratio(global_tuning);
 
         self.amp_env = 1.0;
         self.body_env = 1.0;
@@ -386,13 +390,9 @@ impl PadVoice {
     }
 
     #[inline]
-    fn step(&mut self, sample_rate: f32, global_tuning: f32) -> [f32; 2] {
-        if !self.active {
-            return [0.0, 0.0];
-        }
-
+    fn step(&mut self, sample_rate: f32, pitch_ratio: f32) -> f32 {
         let inv_sr = 1.0 / f64::from(sample_rate);
-        let pitch_ratio = f64::from(((self.params.tuning + global_tuning) / 12.0).exp2());
+        let pitch_ratio = f64::from(pitch_ratio);
 
         let raw = match self.kind {
             DrumPad::Kick => {
@@ -516,9 +516,7 @@ impl PadVoice {
         }
 
         let gain = self.velocity * self.params.gain * self.choke_gain;
-        let sample = flush_f32(raw * gain);
-        let (gl, gr) = equal_power_pan(self.params.pan);
-        [sample * gl, sample * gr]
+        flush_f32(raw * gain)
     }
 }
 
@@ -698,9 +696,11 @@ impl DrumMachine {
         let tuning = self.global_tuning;
         for voice in &mut self.pads {
             if voice.active {
-                let [l, r] = voice.step(sr, tuning);
-                left += l;
-                right += r;
+                let pitch = voice.pitch_ratio(tuning);
+                let sample = voice.step(sr, pitch);
+                let (gl, gr) = equal_power_pan(voice.params.pan);
+                left += sample * gl;
+                right += sample * gr;
             }
         }
 
@@ -724,10 +724,115 @@ impl DrumMachine {
     /// Renders stereo audio into `left` and `right` slices with zero heap allocations.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         let frames = left.len().min(right.len());
-        for i in 0..frames {
-            let [l, r] = self.next_frame();
-            left[i] = l;
-            right[i] = r;
+        let (left, right) = (&mut left[..frames], &mut right[..frames]);
+        left.fill(0.0);
+        right.fill(0.0);
+        if frames == 0 || !self.is_active() {
+            return;
+        }
+
+        for voice in self.pads.iter_mut().filter(|v| v.active) {
+            let pitch = voice.pitch_ratio(self.global_tuning);
+            let (gl, gr) = equal_power_pan(voice.params.pan);
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                let sample = voice.step(self.sample_rate, pitch);
+                *l += sample * gl;
+                *r += sample * gr;
+                if !voice.active {
+                    break;
+                }
+            }
+        }
+
+        let pre = 1.0 + self.drive * 2.5;
+        let comp = if self.drive > 0.0 {
+            1.0 / pre.tanh()
+        } else {
+            1.0
+        };
+        let finish = |x: f32| flush_f32((x * self.master_gain * pre).tanh() * comp);
+        for (l, r) in left.iter_mut().zip(right) {
+            *l = finish(*l);
+            *r = finish(*r);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drum_blocks_match_scalar_through_chokes_tails_and_retriggers() {
+        for rate in [44_100.0, 48_000.0, 96_000.0] {
+            let mut block = DrumMachine::new(rate);
+            let mut scalar = block;
+            for n in 0..64 {
+                for dm in [&mut block, &mut scalar] {
+                    match n {
+                        0 => {
+                            for pad in 0..DRUM_PADS {
+                                dm.trigger_pad(pad, 0.61);
+                            }
+                        }
+                        1 => dm.trigger_pad(DrumPad::OpenHat.index(), 1.0),
+                        2 => dm.trigger_pad(DrumPad::ClosedHat.index(), 0.7),
+                        3 => dm.choke_group(2),
+                        4 => {
+                            dm.set_global_tuning(-5.17);
+                            dm.set_drive(0.0);
+                            let mut kick = dm.pad_params(0).unwrap();
+                            kick.pan = -0.75;
+                            kick.tuning = 6.5;
+                            dm.set_pad_params(0, kick);
+                        }
+                        5 => dm.all_sound_off(),
+                        6 => dm.trigger_pad(0, f32::NAN),
+                        7 => dm.trigger_pad(0, 0.9),
+                        8 => dm.reset(),
+                        9 => {
+                            dm.set_drive(f32::NAN);
+                            dm.set_global_tuning(f32::INFINITY);
+                            dm.set_master_gain(f32::NAN);
+                            dm.set_global_decay(0.1);
+                            for pad in 0..DRUM_PADS {
+                                let mut params = dm.pad_params(pad).unwrap();
+                                params.choke_group = 0;
+                                params.decay = 0.1;
+                                dm.set_pad_params(pad, params);
+                                dm.trigger_pad(pad, 0.95);
+                            }
+                        }
+                        10 => dm.set_drive(0.73),
+                        11 => dm.set_global_tuning(11.63),
+                        _ => {}
+                    }
+                }
+                let frames = match n {
+                    0 => 0,
+                    1 => 1,
+                    2 => 95,
+                    _ => 257,
+                };
+                let mut left = [f32::NAN; 258];
+                let mut right = [f32::NAN; 257];
+                block.process(&mut left[..=frames], &mut right[..frames]);
+                assert!(left[frames].is_nan());
+                for i in 0..frames {
+                    assert_eq!(
+                        [left[i], right[i]].map(f32::to_bits),
+                        scalar.next_frame().map(f32::to_bits),
+                        "rate {rate} block {n} frame {i}"
+                    );
+                }
+                for (a, b) in block.pads.iter().zip(&scalar.pads) {
+                    assert_eq!(a.active, b.active);
+                    assert_eq!(a.choking, b.choking);
+                    assert_eq!(a.sample_index, b.sample_index);
+                    assert_eq!(a.rng.0, b.rng.0);
+                }
+            }
+            assert!(!block.is_active());
         }
     }
 }
