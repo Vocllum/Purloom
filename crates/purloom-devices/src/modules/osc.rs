@@ -94,6 +94,23 @@ impl ModuleRuntime for Osc {
         let hz = super::pitch_hz(io.segment(), pitch, tune);
         let n = io.frames();
         let out = io.audio_out(OUT, 0);
+        if matches!(self.wave, Wave::Saw)
+            && out.len() == n
+            && pitch.from.to_bits() == pitch.to.to_bits()
+            && tune.from.to_bits() == tune.to.to_bits()
+        {
+            let step = (hz(0) / self.rate).min(0.5);
+            let mut phase = self.phase;
+            for sample in out {
+                *sample = Wave::Saw.at(phase, step) as f32;
+                phase += step;
+                if phase >= 1.0 {
+                    phase -= 1.0;
+                }
+            }
+            self.phase = phase;
+            return;
+        }
         for i in 0..n {
             let step = (hz(i) / self.rate).min(0.5);
             let sample = self.wave.at(self.phase, step) as f32;

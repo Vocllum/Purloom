@@ -103,6 +103,7 @@ impl Adsr {
         self.stage != AdsrStage::Idle
     }
 
+    #[inline]
     pub fn next_level(&mut self) -> f32 {
         match self.stage {
             AdsrStage::Idle => {}

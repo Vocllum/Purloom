@@ -29,12 +29,20 @@ struct Vca;
 impl ModuleRuntime for Vca {
     fn process(&mut self, io: &mut Io<'_>) {
         let (input, gain) = (io.audio_in(INPUT, 0), io.audio_in(GAIN_INPUT, 0));
+        let segment = io.segment();
         let param = io.param(0);
-        for i in 0..io.frames() {
-            let g = gain.get(i).copied();
-            let g = g.unwrap_or_else(|| GAIN.clamp(io.ramp(param, i)));
-            let x = input.get(i).copied().unwrap_or(0.0);
-            if let Some(slot) = io.audio_out(OUT, 0).get_mut(i) {
+        let out = io.audio_out(OUT, 0);
+        if out.len() == input.len() && out.len() == gain.len() {
+            for ((slot, &x), &g) in out.iter_mut().zip(input).zip(gain) {
+                *slot = x * g;
+            }
+        } else {
+            for (i, slot) in out.iter_mut().enumerate() {
+                let g = gain
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| GAIN.clamp(segment.ramp(param, i)));
+                let x = input.get(i).copied().unwrap_or(0.0);
                 *slot = x * g;
             }
         }

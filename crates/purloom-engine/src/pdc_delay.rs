@@ -270,6 +270,57 @@ impl PdcDelay {
         }
     }
 
+    fn add_fixed_route(
+        &mut self,
+        sources: [&[f32]; 2],
+        outputs: [&mut [f32]; 2],
+        gains: [f32; 2],
+        frames: usize,
+    ) {
+        let cap = self.left.len();
+        let head = frames.min(self.delay);
+        let read = (self.write_pos + cap - self.delay) & self.mask;
+        let head_first = head.min(cap - read);
+        let history_len = frames.min(cap);
+        let history_start = frames - history_len;
+        let write = self.write_pos.wrapping_add(history_start) & self.mask;
+        let write_first = history_len.min(cap - write);
+
+        let clean = |x: f32| if x.is_finite() { x } else { 0.0 };
+        for (((ring, input), output), gain) in [&mut self.left, &mut self.right]
+            .into_iter()
+            .zip(sources)
+            .zip(outputs)
+            .zip(gains)
+        {
+            // A fixed tap reads old history before it reaches the current block.
+            let (old, live) = output[..frames].split_at_mut(head);
+            let (old_before_wrap, old_after_wrap) = old.split_at_mut(head_first);
+            for (dst, &sample) in old_before_wrap
+                .iter_mut()
+                .zip(&ring[read..read + head_first])
+            {
+                *dst += sample * gain;
+            }
+            for (dst, &sample) in old_after_wrap.iter_mut().zip(&ring[..head - head_first]) {
+                *dst += sample * gain;
+            }
+            for (dst, &sample) in live.iter_mut().zip(&input[..frames - head]) {
+                *dst += clean(sample) * gain;
+            }
+
+            // Only inputs still in the ring when this call returns are observable.
+            let (first, second) = input[history_start..frames].split_at(write_first);
+            for (dst, &sample) in ring[write..write + write_first].iter_mut().zip(first) {
+                *dst = clean(sample);
+            }
+            for (dst, &sample) in ring[..second.len()].iter_mut().zip(second) {
+                *dst = clean(sample);
+            }
+        }
+        self.write_pos = self.write_pos.wrapping_add(frames) & self.mask;
+    }
+
     pub(crate) fn process_into_add(
         &mut self,
         src_left: &[f32],
@@ -288,6 +339,20 @@ impl PdcDelay {
                 *dl += sl * gain_left;
                 *dr += sr * gain_right;
             }
+            return;
+        }
+        let frames = src_left
+            .len()
+            .min(src_right.len())
+            .min(dst_left.len())
+            .min(dst_right.len());
+        if frames >= 16 && self.history_frames == self.max_delay && !self.is_crossfading() {
+            self.add_fixed_route(
+                [src_left, src_right],
+                [dst_left, dst_right],
+                [gain_left, gain_right],
+                frames,
+            );
             return;
         }
         for ((dl, dr), (&sl, &sr)) in dst_left
@@ -358,6 +423,140 @@ pub(crate) fn adopt_delay_slot<T: BorrowMut<PdcDelay>>(
 #[cfg(test)]
 mod tests {
     use super::PdcDelay;
+
+    #[test]
+    fn fixed_routing_matches_the_scalar_output_and_history_through_transitions() {
+        use purloom_dsp::DenormalGuard;
+
+        fn pcm_bits(samples: &[f32]) -> Vec<u32> {
+            samples.iter().map(|x| x.to_bits()).collect()
+        }
+
+        fn state(a: &PdcDelay, b: &PdcDelay) {
+            assert_eq!(a.delay, b.delay);
+            assert_eq!(a.prev_delay, b.prev_delay);
+            assert_eq!(a.max_delay, b.max_delay);
+            assert_eq!(a.mask, b.mask);
+            assert_eq!(a.write_pos, b.write_pos);
+            assert_eq!(a.history_frames, b.history_frames);
+            assert_eq!(a.fade_pos, b.fade_pos);
+            assert_eq!(a.fade_len, b.fade_len);
+            assert_eq!(a.pending_fade, b.pending_fade);
+            assert_eq!(pcm_bits(&a.left), pcm_bits(&b.left));
+            assert_eq!(pcm_bits(&a.right), pcm_bits(&b.right));
+        }
+
+        let count = 1_061;
+        let sample = |i: usize| match i % 17 {
+            0 => -0.0,
+            1 => 0.0,
+            2 => f32::from_bits(1),
+            3 => -f32::from_bits(1),
+            4 => f32::NAN,
+            5 => f32::INFINITY,
+            6 => f32::NEG_INFINITY,
+            _ => ((i * 23 % 219) as i32 - 109) as f32 / 128.0,
+        };
+        let input_l: Vec<_> = (0..count).map(sample).collect();
+        let input_r: Vec<_> = (0..count).rev().map(sample).collect();
+        for ftz in [false, true] {
+            let _guard = ftz.then(DenormalGuard::enter);
+            for (capacity, delay) in [
+                (0, 0),
+                (64, 0),
+                (1, 1),
+                (16, 16),
+                (32, 32),
+                (63, 63),
+                (64, 16),
+                (128, 128),
+                (128, 48),
+                (1024, 511),
+                (1024, 729),
+            ] {
+                let seed = PdcDelay::with_capacity(capacity, delay);
+                for phase in 0..4 {
+                    let mut actual = seed.clone();
+                    let mut scalar = seed.clone();
+                    for tap in [&mut actual, &mut scalar] {
+                        for _ in 0..37 {
+                            tap.process_sample(-0.25, 0.75);
+                        }
+                        match phase {
+                            1 => tap.reset(),
+                            2 if capacity > 0 => tap.set_delay_crossfaded(capacity, 53),
+                            3 if capacity > 0 => {
+                                tap.set_delay_crossfaded(capacity ^ delay, 91);
+                                tap.set_delay_crossfaded(delay, 35);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let lengths = [0, 1, 7, 16, 31, 32, 63, 127, 257, count, 11];
+                    for length in lengths {
+                        let gain_l = -0.8125;
+                        let gain_r = if length % 2 == 0 { -0.0 } else { 0.375 };
+                        let n = length.min(count);
+                        let mut lhs: Vec<_> = (0..n)
+                            .map(|i| if i % 2 == 0 { -0.0 } else { 0.5 })
+                            .collect();
+                        let mut rhs = lhs.clone();
+                        let mut oracle_l = lhs.clone();
+                        let mut oracle_r = rhs.clone();
+                        actual.process_into_add(
+                            &input_l[..n],
+                            &input_r,
+                            &mut lhs,
+                            &mut rhs,
+                            gain_l,
+                            gain_r,
+                        );
+                        for i in 0..n {
+                            let [l, r] = if scalar.left.is_empty() {
+                                [input_l[i], input_r[i]]
+                            } else {
+                                scalar.process_sample(input_l[i], input_r[i])
+                            };
+                            oracle_l[i] += l * gain_l;
+                            oracle_r[i] += r * gain_r;
+                        }
+                        for (value, want) in
+                            lhs.iter().chain(&rhs).zip(oracle_l.iter().chain(&oracle_r))
+                        {
+                            if want.is_nan() {
+                                assert!(value.is_nan());
+                            } else {
+                                assert_eq!(
+                                    value.to_bits(),
+                                    want.to_bits(),
+                                    "delay={delay} phase={phase} n={n}"
+                                );
+                            }
+                        }
+                        state(&actual, &scalar);
+                    }
+                    for tap in [&mut actual, &mut scalar] {
+                        tap.set_delay_crossfaded(delay / 2, 111);
+                    }
+                    let adopt_capacity = (capacity * 2).max(127);
+                    let mut next = PdcDelay::with_capacity(adopt_capacity, delay / 3);
+                    let mut oracle = next.clone();
+                    assert!(next.adopt(&mut actual));
+                    assert!(oracle.adopt(&mut scalar));
+                    for i in 0..137 {
+                        assert_eq!(
+                            next.process_sample(input_l[i], input_r[i])
+                                .map(f32::to_bits),
+                            oracle
+                                .process_sample(input_l[i], input_r[i])
+                                .map(f32::to_bits),
+                        );
+                    }
+                    state(&next, &oracle);
+                }
+            }
+        }
+    }
 
     #[test]
     fn pdc_delay_delays_by_exact_frame_count() {

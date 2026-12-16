@@ -1,5 +1,5 @@
 use crate::audio_rate_interp::AudioRateSmoother;
-use crate::dynamics::{finite, flush_tiny};
+use crate::dynamics::finite;
 use crate::sample_rate::validated;
 
 const LINES: usize = 8;
@@ -226,8 +226,8 @@ impl FdnReverb {
         right: f32,
         offsets: &[usize; LINES],
     ) -> (f32, f32) {
-        let dry_l = flush_tiny(finite(left, 0.0));
-        let dry_r = flush_tiny(finite(right, 0.0));
+        let dry_l = clean_f32(left);
+        let dry_r = clean_f32(right);
 
         let pre_target = ((f64::from(self.pre_delay_ms) / 1000.0) * f64::from(self.sample_rate))
             .clamp(0.0, self.max_pre_delay_samples as f64) as f32;
@@ -284,7 +284,7 @@ impl FdnReverb {
             };
             let line_len = self.lines[i].len();
             self.writes[i] = advance(self.writes[i], line_len);
-            self.lines[i][self.writes[i]] = flush_tiny(finite((mixed[i] + inj) as f32, 0.0));
+            self.lines[i][self.writes[i]] = clean_f32((mixed[i] + inj) as f32);
         }
 
         if mix <= 0.0 && self.mix <= 0.0 {
@@ -293,10 +293,7 @@ impl FdnReverb {
 
         let out_l = f64::from(dry_l) * (1.0 - mix) + wet_l * mix;
         let out_r = f64::from(dry_r) * (1.0 - mix) + wet_r * mix;
-        (
-            flush_tiny(finite(out_l as f32, 0.0)),
-            flush_tiny(finite(out_r as f32, 0.0)),
-        )
+        (clean_f32(out_l as f32), clean_f32(out_r as f32))
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -445,21 +442,81 @@ fn read_linear_at<const N: usize>(
     channels.map(|buffer| {
         let a = buffer[newer];
         let b = buffer[older];
-        flush_tiny(finite(a + (b - a) * frac, 0.0))
+        clean_f32(a + (b - a) * frac)
     })
 }
 
-fn flush_tiny_f64(value: f64) -> f64 {
-    if !value.is_finite() || value.abs() < 1.0e-30 {
-        0.0
-    } else {
+#[inline]
+fn clean_f32(value: f32) -> f32 {
+    let magnitude = value.to_bits() & 0x7fff_ffff;
+    if (1.0e-30_f32.to_bits()..f32::INFINITY.to_bits()).contains(&magnitude) {
         value
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn flush_tiny_f64(value: f64) -> f64 {
+    let magnitude = value.to_bits() & 0x7fff_ffff_ffff_ffff;
+    if (1.0e-30_f64.to_bits()..f64::INFINITY.to_bits()).contains(&magnitude) {
+        value
+    } else {
+        0.0
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dynamics::flush_tiny;
+
+    #[test]
+    fn integer_cleanup_matches_scalar_finite_and_tiny_boundaries() {
+        let low = 1.0e-30_f32.to_bits();
+        let high = f32::INFINITY.to_bits();
+        for sign in [0, 1 << 31] {
+            for mag in [
+                0,
+                1,
+                0x7f_ffff,
+                low - 1,
+                low,
+                low + 1,
+                high - 1,
+                high,
+                high + 1,
+                0x7fff_ffff,
+            ] {
+                let x = f32::from_bits(sign | mag);
+                assert_eq!(clean_f32(x).to_bits(), flush_tiny(finite(x, 0.0)).to_bits());
+            }
+        }
+        let low = 1.0e-30_f64.to_bits();
+        let high = f64::INFINITY.to_bits();
+        for sign in [0, 1 << 63] {
+            for mag in [
+                0,
+                1,
+                0xf_ffff_ffff_ffff,
+                low - 1,
+                low,
+                low + 1,
+                high - 1,
+                high,
+                high + 1,
+                0x7fff_ffff_ffff_ffff,
+            ] {
+                let x = f64::from_bits(sign | mag);
+                let old = if !x.is_finite() || x.abs() < 1.0e-30 {
+                    0.0
+                } else {
+                    x
+                };
+                assert_eq!(flush_tiny_f64(x).to_bits(), old.to_bits());
+            }
+        }
+    }
 
     #[test]
     fn ring_linear_matches_scalar_modulo_bit_for_bit() {

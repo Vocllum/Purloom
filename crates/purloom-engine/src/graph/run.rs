@@ -38,16 +38,18 @@ pub struct RunAt<'a> {
 }
 
 fn clean(samples: &mut [f32]) -> u64 {
-    let mut bad = 0;
+    debug_assert!(samples.len() <= PERIOD);
+    let mut bad = 0_u32;
     for sample in samples {
-        if !sample.is_finite() {
-            *sample = 0.0;
-            bad += 1;
-        } else if sample.abs() < 1e-30 {
-            *sample = 0.0;
-        }
+        let invalid = !sample.is_finite();
+        bad += u32::from(invalid);
+        *sample = if invalid || sample.abs() < 1e-30 {
+            0.0
+        } else {
+            *sample
+        };
     }
-    bad
+    u64::from(bad)
 }
 
 fn ramp(slope: Slope, offset: u32, length: u32, i: usize) -> f32 {
@@ -1027,26 +1029,30 @@ impl GraphPlan {
                 continue;
             };
             let list = span(sinks, sink_spans.get(param));
-            let mut modulations = [Modulation {
-                source: 0.0,
-                amount: 0.0,
-            }; MAX_FAN_IN];
-            for (modulation, route) in modulations.iter_mut().zip(list) {
-                modulation.source = if let Some(tb_idx) = route.temporal_block {
-                    self.temporal_blocks
-                        .get(tb_idx as usize)
-                        .map_or(0.0, |tb| tb.read_control)
-                } else if let Some(ts_idx) = route.temporal_sample {
-                    self.temporal_samples
-                        .get(ts_idx as usize)
-                        .map_or(0.0, |ts| ts.prev_control)
-                } else {
-                    slope_of(before, route.src).to
-                };
-                modulation.amount = route.amount;
-            }
             slope.from = slope.to;
-            if slot.changed || force || !list.is_empty() {
+            if list.is_empty() {
+                if slot.changed || force {
+                    slope.to = slot.actual(&[]);
+                }
+            } else {
+                let mut modulations = [Modulation {
+                    source: 0.0,
+                    amount: 0.0,
+                }; MAX_FAN_IN];
+                for (modulation, route) in modulations.iter_mut().zip(list) {
+                    modulation.source = if let Some(tb_idx) = route.temporal_block {
+                        self.temporal_blocks
+                            .get(tb_idx as usize)
+                            .map_or(0.0, |tb| tb.read_control)
+                    } else if let Some(ts_idx) = route.temporal_sample {
+                        self.temporal_samples
+                            .get(ts_idx as usize)
+                            .map_or(0.0, |ts| ts.prev_control)
+                    } else {
+                        slope_of(before, route.src).to
+                    };
+                    modulation.amount = route.amount;
+                }
                 slope.to = slot.actual(&modulations[..list.len().min(MAX_FAN_IN)]);
             }
             if jump {
@@ -1684,4 +1690,48 @@ fn pass(node: &mut Node, (input, output): (u16, u16), frames: usize, stats: &mut
         }
     }
     stats.sanitized += settle(ports, &mut outputs[..], &[], frames);
+}
+
+#[test]
+fn sanitize_partial_periods_preserves_threshold_bits_and_reset_counts() {
+    let small = 1.0e-30_f32.to_bits();
+    let cases = [
+        0,
+        1,
+        small - 1,
+        small,
+        small + 1,
+        0.25_f32.to_bits(),
+        f32::MAX.to_bits(),
+        f32::INFINITY.to_bits(),
+        0x7f80_0001,
+        0x7fc0_0033,
+    ];
+    for guarded in [false, true] {
+        let _guard = guarded.then(purloom_dsp::DenormalGuard::enter);
+        for offset in 0..2 * cases.len() {
+            let input: [f32; PERIOD] = std::array::from_fn(|i| {
+                let index = i + offset;
+                let sign = (index as u32 & 1) << 31;
+                f32::from_bits(cases[(index / 2) % cases.len()] | sign)
+            });
+            for len in 0..=PERIOD {
+                let mut actual = input;
+                let hits = clean(&mut actual[..len]);
+                let mut expected = input.map(f32::to_bits);
+                let mut bad = 0;
+                for bits in &mut expected[..len] {
+                    let magnitude = *bits & 0x7fff_ffff;
+                    if magnitude >= f32::INFINITY.to_bits() {
+                        bad += 1;
+                        *bits = 0;
+                    } else if magnitude < small {
+                        *bits = 0;
+                    }
+                }
+                assert_eq!(hits, bad);
+                assert_eq!(actual.map(f32::to_bits), expected);
+            }
+        }
+    }
 }

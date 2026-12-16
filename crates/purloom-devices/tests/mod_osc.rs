@@ -176,6 +176,27 @@ fn a_pitch_ramp_follows_the_per_sample_frequency_and_every_cut_gives_the_same_bi
 }
 
 #[test]
+fn held_saw_is_bit_identical_to_the_scalar_path() {
+    // A signed-zero slope changes the route, not the tuning.
+    let scalar = Slope {
+        from: -0.0,
+        to: 0.0,
+    };
+    for rate in RATES {
+        for pitch in [0.0, 45.0, 63.125, 127.0, f32::NAN, f32::INFINITY] {
+            let held = render(rate, SAW, flat(pitch), flat(0.0), 67);
+            let moving = render(rate, SAW, flat(pitch), scalar, 67);
+            assert!(
+                held.iter()
+                    .map(|x| x.to_bits())
+                    .eq(moving.iter().map(|x| x.to_bits())),
+                "rate {rate}, pitch {pitch}",
+            );
+        }
+    }
+}
+
+#[test]
 fn a_tune_ramp_follows_the_per_sample_frequency() {
     let tune = Slope {
         from: -12.0,

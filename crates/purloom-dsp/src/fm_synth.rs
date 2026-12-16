@@ -153,7 +153,8 @@ impl FmOperator {
         let out = (TAU * self.phase + phase_mod_rad).sin() * env * f64::from(self.params.level);
         self.phase += dt;
         if self.phase >= 1.0 {
-            self.phase -= self.phase.floor();
+            // A finite step is less than half a cycle.
+            self.phase -= 1.0;
         }
         out
     }
@@ -283,6 +284,7 @@ impl FmVoice {
         self.algorithm
     }
 
+    #[inline]
     pub fn set_feedback(&mut self, feedback: f32) {
         self.feedback = if feedback.is_finite() {
             feedback.clamp(0.0, 1.0)
@@ -333,6 +335,7 @@ impl FmVoice {
         self.ops.get(index).map(|op| op.params)
     }
 
+    #[inline]
     pub fn set_frequency(&mut self, hz: f32) {
         let hz = if hz.is_finite() {
             hz.clamp(0.0, self.sample_rate * 0.49)
@@ -369,6 +372,7 @@ impl FmVoice {
         })
     }
 
+    #[inline]
     pub fn set_velocity(&mut self, velocity: f32) {
         self.velocity = if velocity.is_finite() {
             velocity.clamp(0.0, 1.0)
@@ -638,6 +642,52 @@ mod tests {
                     }
                 }
                 compare_frame(&mut actual, &mut scalar);
+            }
+        }
+    }
+
+    #[test]
+    fn phase_wrap_matches_floor_near_each_boundary_and_at_rate_extremes() {
+        for guarded in [false, true] {
+            let _guard = guarded.then(crate::DenormalGuard::enter);
+            for rate in [
+                std::hint::black_box(f32::from_bits(1)),
+                f32::MIN_POSITIVE,
+                1.0,
+                8_003.5,
+                44_100.0,
+                48_000.0,
+                96_000.0,
+                f32::MAX,
+            ] {
+                for (i, pitch) in [-0.0, 0.0, rate * 0.25, rate * 0.48, rate * 0.49, f32::MAX]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut actual = FmVoice::new(rate);
+                    actual.set_algorithm(FmAlgorithm::from_index(i));
+                    actual.set_operator(
+                        0,
+                        FmOperatorParams {
+                            ratio: 32.0,
+                            detune_hz: 50.0,
+                            ..FmOperatorParams::default()
+                        },
+                    );
+                    actual.note_on(pitch, 1.0);
+                    for (op, phase) in actual.ops.iter_mut().zip([
+                        0.0,
+                        f64::from_bits(0.51_f64.to_bits() - 1),
+                        0.51,
+                        f64::from_bits(1.0_f64.to_bits() - 1),
+                    ]) {
+                        op.phase = phase;
+                    }
+                    let mut scalar = actual;
+                    for _ in 0..128 {
+                        compare_frame(&mut actual, &mut scalar);
+                    }
+                }
             }
         }
     }
