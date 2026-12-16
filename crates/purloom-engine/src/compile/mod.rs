@@ -166,7 +166,7 @@ pub struct TrackBuild {
     pub tail: u64,
     /// Estimated graph runtime bytes charged, or 0 for a bypass or legacy chain.
     pub cost: u64,
-    /// `end` and `tail` count toward the project's content end and tail only for a heard track.
+    /// Flat mixer audibility, before group, return and master routing.
     pub heard: bool,
     pub(crate) bypass_chain_latency: u32,
     pub(crate) summary: GraphCompileSummary,

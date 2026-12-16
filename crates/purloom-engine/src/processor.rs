@@ -1208,18 +1208,36 @@ fn apply_route_fader<const METER: bool>(
     post_l: &mut [f32],
     post_r: &mut [f32],
 ) -> (bool, [f32; 2]) {
+    let lane_gate = bus
+        .lanes
+        .as_ref()
+        .is_some_and(|lanes| route.lane_gate(lanes));
     if let Some(safe_state) = route.solo_safe_state.as_mut() {
         if METER {
             safe_state.peaks = [0.0; 2];
         }
-        bus::apply_fader_split::<METER>(bus, safe_state, time, post_l, post_r, pre_l, pre_r);
+        bus::apply_fader_split::<METER>(
+            bus,
+            safe_state,
+            time,
+            [post_l, post_r],
+            [pre_l, pre_r],
+            lane_gate,
+        );
         if METER {
             state.peaks = safe_state.peaks;
         }
         let gains = safe_state.current_gains();
         (!route.track_muted, gains)
     } else {
-        bus::apply_fader_split::<METER>(bus, state, time, post_l, post_r, pre_l, pre_r);
+        bus::apply_fader_split::<METER>(
+            bus,
+            state,
+            time,
+            [post_l, post_r],
+            [pre_l, pre_r],
+            lane_gate,
+        );
         let gains = state.current_gains();
         (!route.track_muted && (!any_solo || route.soloed), gains)
     }

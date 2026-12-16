@@ -20,7 +20,7 @@ use crate::bus::BusState;
 use crate::cue::CuePlan;
 use crate::graph::{GraphDiag, LaneTable, LiveHandle};
 use crate::launcher::{AudioOrigin, CompiledSlot, Content, LaunchGrid, Launcher};
-use crate::mix::{audible, bus_target};
+use crate::mix::{audible, bus_target, routed_audible, solo_safe};
 use crate::pdc_delay::PdcDelay;
 use crate::plan::{
     BusLanes, BusMixRoute, CompiledSend, CompiledSidechainSend, EventTable, MixDest, MixPlan,
@@ -64,6 +64,62 @@ fn reserve_cue_delays(plan: &mut RenderPlan, delays: &[u32], budget: &mut Budget
     for (i, frames) in taps {
         mix.routes[i].cue_delay = Some(Box::new(PdcDelay::new(frames)));
     }
+}
+
+// Walk audio outputs in reverse order. Parallel sends share the same clock; only
+// the longest serial tail that reaches the output can extend the arrangement.
+fn routed_tail(mix: &MixPlan, buses: &[PlanBus], timing: &[(i64, u64)], content_end: i64) -> u64 {
+    let mut to_output = vec![None; buses.len()];
+    for &index in mix.topo_order.iter().rev() {
+        let i = index as usize;
+        let route = &mix.routes[i];
+        let bus = &buses[i];
+        let pre = !route.track_muted && (route.solo_safe || !mix.any_solo || route.soloed);
+        let post = match &bus.lanes {
+            Some(lanes) => {
+                route.lane_gate(lanes)
+                    && lanes.tables[0]
+                        .as_ref()
+                        .filter(|table| !table.points.is_empty())
+                        .map_or_else(
+                            || lanes.base[0] > 0.0,
+                            |table| table.points.iter().any(|p| p.value > 0.0),
+                        )
+            }
+            None if route.solo_safe => route.solo_safe_target != [0.0; 2],
+            None => bus.target != [0.0; 2],
+        };
+        let mut downstream = if post {
+            match route.dest {
+                MixDest::Output => Some(0),
+                MixDest::Bus(dst) => to_output[dst as usize],
+            }
+        } else {
+            None
+        };
+        for send in route.sends.iter() {
+            let open = match send.tap {
+                MixSendTap::PreFader => pre,
+                MixSendTap::PostFader => post,
+            };
+            if open && send.enabled && send.gain.target() > 0.0 {
+                downstream = downstream.max(to_output[send.target_bus as usize]);
+            }
+        }
+        to_output[i] = downstream.map(|tail: u64| tail.saturating_add(timing[i].1));
+    }
+    to_output
+        .into_iter()
+        .zip(timing)
+        .filter_map(|(tail, &(end, _))| {
+            if end <= 0 {
+                return None;
+            }
+            Some(tail?.saturating_add(end as u64))
+        })
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(content_end as u64)
 }
 
 /// Compiles a render plan from prepared assets without reading disk.
@@ -272,14 +328,23 @@ fn compile_limited(
     let (mut live, mut costs) = (BTreeMap::new(), BTreeMap::new());
     let mut budget = Budget::new();
     let (mut content_end, mut tail) = (0_i64, 0_u64);
+    let has_hierarchy = project.tracks().iter().any(|t| {
+        t.kind != TrackKind::AudioOrInstrument || t.parent_group.is_some() || !t.sends.is_empty()
+    });
+    let mut timing = has_hierarchy.then(|| Vec::with_capacity(buses.capacity()));
     let mut project_summary = GraphCompileSummary {
         bypass_policy,
         ..GraphCompileSummary::default()
     };
     for track in project.tracks() {
         let built = pass.build(track, &mut budget, note_inputs.contains(&track.id.0));
-        if built.heard {
+        if let Some(timing) = timing.as_mut() {
+            timing.push((built.end, built.tail));
+        }
+        if routed_audible(track, pass.any_solo) {
             content_end = content_end.max(built.end);
+        }
+        if built.heard {
             tail = tail.max(built.tail);
         }
         if let Some(handle) = built.live {
@@ -385,9 +450,6 @@ fn compile_limited(
             .and_then(|(idx, _)| u16::try_from(idx).ok());
     }
 
-    let has_hierarchy = project.tracks().iter().any(|t| {
-        t.kind != TrackKind::AudioOrInstrument || t.parent_group.is_some() || !t.sends.is_empty()
-    });
     let has_sidechains = project.tracks().iter().any(|t| {
         project
             .track_io_route(t.id)
@@ -482,10 +544,7 @@ fn compile_limited(
                     });
                 }
             }
-            let solo_safe = matches!(
-                track.kind,
-                TrackKind::Master | TrackKind::Return | TrackKind::Group
-            );
+            let solo_safe = solo_safe(track.kind);
             let solo_safe_target = bus_target(
                 f64::from(track.mix.gain),
                 f64::from(track.mix.pan),
@@ -611,6 +670,10 @@ fn compile_limited(
     } else {
         None
     };
+
+    if let (Some(mix), Some(timing)) = (&mix_plan, timing) {
+        tail = tail.max(routed_tail(mix, &buses, &timing, content_end));
+    }
 
     let mut plan = RenderPlan::empty()
         .with_buses(rate, buses)

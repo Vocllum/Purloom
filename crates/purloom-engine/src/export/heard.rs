@@ -2,16 +2,16 @@ use std::collections::BTreeSet;
 
 use purloom_core::{AssetId, Clip, Project, TrackId};
 
-use crate::mix::audible;
+use crate::mix::routed_audible;
 use crate::{Diagnostic, Severity, Subject};
 
-/// The Error-level diagnostics whose subject can be heard, judged with the mixer's own `audible`.
+/// The Error-level diagnostics whose subject can be heard, including solo-safe buses unless explicitly muted.
 pub fn audible_errors<'a>(project: &Project, diagnostics: &'a [Diagnostic]) -> Vec<&'a Diagnostic> {
     let any_solo = project.tracks().iter().any(|track| track.mix.solo);
     let heard: Vec<_> = project
         .tracks()
         .iter()
-        .filter(|track| audible(any_solo, track.mix.solo, track.mix.mute))
+        .filter(|track| routed_audible(track, any_solo))
         .collect();
     let tracks: BTreeSet<TrackId> = heard.iter().map(|track| track.id).collect();
     let audible_clip = |clip: &Clip| {

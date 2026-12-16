@@ -309,6 +309,7 @@ impl BusState {
     fn follow_lane(
         &mut self,
         lanes: &BusLanes,
+        audible: bool,
         at: &RunAt<'_>,
         done: usize,
         frames: usize,
@@ -337,7 +338,7 @@ impl BusState {
             at.timeline
         };
         let period = u32::try_from(length).unwrap_or(CONTROL_FRAMES);
-        self.follow(lane_target(lanes, timeline), period, restart);
+        self.follow(lane_target_for(lanes, timeline, audible), period, restart);
         frames.min(done.saturating_add(usize::try_from(length).unwrap_or(usize::MAX)))
     }
 
@@ -720,10 +721,9 @@ pub(crate) fn apply_fader_split<const METER: bool>(
     bus: &PlanBus,
     state: &mut BusState,
     time: &BusAt<'_>,
-    post_left: &mut [f32],
-    post_right: &mut [f32],
-    left: &[f32],
-    right: &[f32],
+    [post_left, post_right]: [&mut [f32]; 2],
+    [left, right]: [&[f32]; 2],
+    lane_gate: bool,
 ) {
     match &bus.lanes {
         Some(lanes) => {
@@ -735,7 +735,7 @@ pub(crate) fn apply_fader_split<const METER: bool>(
                 .min(post_right.len());
             let mut done = 0;
             while done < frames {
-                let end = state.follow_lane(lanes, &at, done, frames);
+                let end = state.follow_lane(lanes, lane_gate, &at, done, frames);
                 let (Some(dl), Some(dr), Some(sl), Some(sr)) = (
                     post_left.get_mut(done..end),
                     post_right.get_mut(done..end),
@@ -759,6 +759,10 @@ pub(crate) fn steady_target(bus: &PlanBus, timeline: i64) -> [f32; 2] {
 }
 
 pub(crate) fn lane_target(lanes: &BusLanes, timeline: i64) -> [f32; 2] {
+    lane_target_for(lanes, timeline, lanes.audible)
+}
+
+pub(crate) fn lane_target_for(lanes: &BusLanes, timeline: i64, audible: bool) -> [f32; 2] {
     let value = |index: usize| {
         let table = lanes.tables.get(index).and_then(Option::as_ref);
         let base = lanes.base.get(index).copied().unwrap_or_default();
@@ -766,7 +770,7 @@ pub(crate) fn lane_target(lanes: &BusLanes, timeline: i64) -> [f32; 2] {
             .and_then(|table| table.value_at(timeline))
             .unwrap_or(base)
     };
-    bus_target(f64::from(value(0)), f64::from(value(1)), lanes.audible)
+    bus_target(f64::from(value(0)), f64::from(value(1)), audible)
 }
 
 pub(crate) fn control_period_frames(frame: i64, anchor_end: i64) -> i64 {
@@ -788,7 +792,7 @@ fn accumulate_lanes<const METER: bool>(
     let frames = left.len().min(right.len()).min(out.len() / 2);
     let mut done = 0;
     while done < frames {
-        let end = state.follow_lane(lanes, at, done, frames);
+        let end = state.follow_lane(lanes, lanes.audible, at, done, frames);
         let (Some(out), Some(left), Some(right)) = (
             out.get_mut(done * 2..end * 2),
             left.get(done..end),

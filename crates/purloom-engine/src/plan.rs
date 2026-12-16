@@ -427,9 +427,24 @@ pub(crate) struct BusMixRoute {
     pub(crate) sidechain_sends: Box<[CompiledSidechainSend]>,
 }
 
+impl BusMixRoute {
+    pub(crate) fn lane_gate(&self, lanes: &BusLanes) -> bool {
+        if self.solo_safe {
+            !self.track_muted
+        } else {
+            lanes.audible
+        }
+    }
+
+    fn safe_target_at(&self, bus: &PlanBus, position: i64) -> [f32; 2] {
+        bus.lanes.as_ref().map_or(self.solo_safe_target, |lanes| {
+            crate::bus::lane_target_for(lanes, position, self.lane_gate(lanes))
+        })
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct MixPlan {
-    #[allow(dead_code)]
     pub(crate) topo_order: Box<[u32]>,
     pub(crate) dag_levels: DagLevels,
     pub(crate) routes: Box<[BusMixRoute]>,
@@ -706,13 +721,19 @@ impl RenderPlan {
                                 }
                             }
                         }
-                        if let (Some(to_state), Some(old_state)) = (
-                            new_route.solo_safe_state.as_mut(),
-                            old_route.solo_safe_state,
-                        ) {
-                            let mut st = old_state;
-                            st.retarget(new_route.solo_safe_target, fade_frames);
-                            *to_state = st;
+                        if let (true, Some(mut state)) =
+                            (new_route.solo_safe, old_route.solo_safe_state)
+                        {
+                            let was = &previous.buses[old_idx];
+                            let is = &self.buses[new_idx];
+                            let target = new_route.safe_target_at(is, position);
+                            let same = was.lanes.is_some()
+                                && is.lanes.is_some()
+                                && old_route.safe_target_at(was, position) == target;
+                            if !same {
+                                state.retarget(target, fade_frames);
+                            }
+                            new_route.solo_safe_state = Some(state);
                         }
                         old_r += 1;
                         new_r += 1;
@@ -801,6 +822,15 @@ impl RenderPlan {
                 {
                     target.lanes = None;
                     state.follow_manual(target.target);
+                    if let Some(route) = self
+                        .mix_plan
+                        .as_deref_mut()
+                        .and_then(|mix| mix.routes.get_mut(at))
+                    {
+                        if let Some(safe) = route.solo_safe_state.as_mut() {
+                            safe.follow_manual(route.solo_safe_target);
+                        }
+                    }
                 }
                 (Some(table), true)
             }
@@ -861,6 +891,7 @@ impl RenderPlan {
                         !route.track_muted,
                     );
                     route.solo_safe_target = target;
+                    let target = route.safe_target_at(bus, lane_frame);
                     if let Some(state) = route.solo_safe_state.as_mut() {
                         state.retarget(target, fade_frames);
                     }
