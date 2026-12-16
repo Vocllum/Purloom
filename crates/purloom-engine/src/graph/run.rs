@@ -5,7 +5,8 @@ use std::ops::Range;
 use arrayvec::ArrayVec;
 use purloom_devices::modulator::Tick;
 use purloom_devices::{
-    Conversion, Dir, Domain, Event, Frame, Io, Modulation, PortIn, PortOut, Slope, MAX_MODULE_PORTS,
+    Conversion, Dir, Domain, Event, Frame, Io, Modulation, ModuleRuntime, PortIn, PortOut, Slope,
+    MAX_MODULE_PORTS,
 };
 
 use super::build::{
@@ -661,6 +662,22 @@ impl GraphPlan {
     }
 
     pub fn tail_frames(&self) -> u64 {
+        self.longest_tail(|_, module| module.tail_frames())
+    }
+
+    // Compile only: the realtime query must not walk automation points.
+    pub(crate) fn compiled_tail_frames(&self) -> u64 {
+        self.longest_tail(|node, module| {
+            module.tail_frames_with_controls(&|param| {
+                node.params.get(param)?;
+                let slot = self.slots.get(node.slot0 + param)?;
+                let inputs = span(&node.sinks, node.sink_spans.get(param));
+                slot.compiled_maximum(inputs.iter().any(|route| route.amount != 0.0))
+            })
+        })
+    }
+
+    fn longest_tail(&self, duration: impl Fn(&Node, &dyn ModuleRuntime) -> u64) -> u64 {
         let mut reach = [0u64; MAX_PLAN_COST];
         let mut longest = 0;
         for (at, node) in self.nodes.iter().enumerate() {
@@ -673,8 +690,8 @@ impl GraphPlan {
                 });
             let own = node
                 .module
-                .as_ref()
-                .map_or(0, |module| module.tail_frames());
+                .as_deref()
+                .map_or(0, |module| duration(node, module));
             let tail = upstream.max().unwrap_or(0).saturating_add(own);
             if let Some(cell) = reach.get_mut(at) {
                 *cell = tail;

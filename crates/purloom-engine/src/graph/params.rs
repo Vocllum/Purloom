@@ -215,6 +215,16 @@ impl Slot {
         }
     }
 
+    pub(super) fn compiled_maximum(&self, modulated: bool) -> Option<f32> {
+        if modulated {
+            return Some(self.param.spec().max());
+        }
+        let points = &self.lane.as_ref()?.points;
+        let peak = points.iter().map(|p| p.value).reduce(f32::max)?;
+        let normalized = Normalized::new(peak.max(self.current())).ok()?;
+        Some(self.param.spec().denormalize(normalized))
+    }
+
     pub(super) fn swap_lane(&mut self, lane: Option<Box<LaneTable>>) -> Option<Box<LaneTable>> {
         std::mem::replace(&mut self.lane, lane)
     }

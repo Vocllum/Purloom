@@ -19,7 +19,7 @@ const BUS_EVENT_BYTES: u64 = (2 * EVENT_CAP_GLOBAL * size_of::<Event>()) as u64;
 pub(super) struct Effects {
     pub chain: Vec<Box<dyn StereoEffect>>,
     pub graph: Option<(Box<GraphPlan>, LiveHandle)>,
-    pub tail: u64,
+    pub chain_tail: u64,
     pub cost: u64,
     pub bypass_chain_latency: u32,
     pub summary: GraphCompileSummary,
@@ -30,7 +30,7 @@ impl Effects {
         Self {
             chain: Vec::new(),
             graph: None,
-            tail: 0,
+            chain_tail: 0,
             cost: 0,
             bypass_chain_latency: 0,
             summary: GraphCompileSummary {
@@ -85,7 +85,7 @@ pub(super) fn effects(
         return Effects {
             chain: built.effects,
             graph: None,
-            tail: built.tail,
+            chain_tail: built.tail,
             cost: 0,
             bypass_chain_latency: built.bypass_latency,
             summary: GraphCompileSummary {
@@ -121,12 +121,11 @@ pub(super) fn effects(
             .into_iter()
             .map(|diag| report(track.id, diag)),
     );
-    let tail = built.plan.tail_frames();
     let summary = built.plan.summary().clone();
     Effects {
         chain: Vec::new(),
         graph: Some((Box::new(built.plan), built.live)),
-        tail,
+        chain_tail: 0,
         cost,
         bypass_chain_latency: 0,
         summary,

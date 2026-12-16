@@ -278,6 +278,11 @@ pub trait ModuleRuntime: Send + AsAnyMut {
         0
     }
 
+    /// Optional compile-time bound in native parameter units; defaults to the runtime estimate.
+    fn tail_frames_with_controls(&self, _maximum: &dyn Fn(usize) -> Option<f32>) -> u64 {
+        self.tail_frames()
+    }
+
     fn latency_samples(&self) -> u32 {
         0
     }

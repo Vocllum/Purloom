@@ -61,6 +61,13 @@ struct DrumPadBank {
     decay: f32,
 }
 
+impl DrumPadBank {
+    fn pad_tail(&self, decay: f32) -> u64 {
+        let seconds = 2.0 * f64::from(DrumMachine::FACTORY_MAX_T60_SECONDS) * f64::from(decay);
+        (seconds * f64::from(self.rate)).ceil() as u64
+    }
+}
+
 impl ModuleRuntime for DrumPadBank {
     fn process(&mut self, io: &mut Io<'_>) {
         if io.tick().is_some() {
@@ -71,7 +78,13 @@ impl ModuleRuntime for DrumPadBank {
             self.machine.set_global_tone(tone);
         }
 
-        for event in io.events_in(NOTES_PORT) {
+        let p_tune = io.param(TUNE_PARAM);
+        let events = io.events_in(NOTES_PORT);
+        if !events.is_empty() {
+            self.machine
+                .set_global_tuning(TUNE.clamp(io.ramp(p_tune, 0)));
+        }
+        for event in events {
             match event.kind {
                 EventKind::NoteOn => {
                     let vel = if event.value.is_finite() {
@@ -92,7 +105,6 @@ impl ModuleRuntime for DrumPadBank {
         }
 
         let p_gain = io.param(GAIN_PARAM);
-        let p_tune = io.param(TUNE_PARAM);
         let p_drive = io.param(DRIVE_PARAM);
 
         let segment = io.segment();
@@ -132,7 +144,11 @@ impl ModuleRuntime for DrumPadBank {
     }
 
     fn tail_frames(&self) -> u64 {
-        (1.5 * f64::from(self.decay) * f64::from(self.rate)).ceil() as u64
+        self.pad_tail(self.decay)
+    }
+
+    fn tail_frames_with_controls(&self, maximum: &dyn Fn(usize) -> Option<f32>) -> u64 {
+        self.pad_tail(maximum(DECAY_PARAM).map_or(self.decay, |peak| DECAY.clamp(peak)))
     }
 
     fn active(&self) -> bool {

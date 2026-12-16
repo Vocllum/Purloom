@@ -351,7 +351,7 @@ impl PadVoice {
             }
             DrumPad::Crash | DrumPad::Ride => {
                 let base_decay = if self.kind == DrumPad::Crash {
-                    1.25
+                    DrumMachine::FACTORY_MAX_T60_SECONDS
                 } else {
                     0.95
                 };
@@ -539,6 +539,9 @@ impl Default for DrumMachine {
 }
 
 impl DrumMachine {
+    /// Longest factory pad time to −60 dB, before global and per-pad decay scaling.
+    pub const FACTORY_MAX_T60_SECONDS: f32 = 1.25;
+
     pub fn new(sample_rate: f32) -> Self {
         let pads =
             std::array::from_fn(|i| PadVoice::new(DrumPad::from_index(i).unwrap_or(DrumPad::Kick)));

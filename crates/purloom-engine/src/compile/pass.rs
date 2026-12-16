@@ -746,6 +746,10 @@ impl<'a> Pass<'a> {
             &mut effects,
             &mut diagnostics,
         );
+        let tail = effects
+            .graph
+            .as_ref()
+            .map_or(effects.chain_tail, |(plan, _)| plan.compiled_tail_frames());
         let owners = self.dangling.get(&track.id).into_iter().flatten();
         diagnostics.extend(
             owners.map(|&owner| {
@@ -797,7 +801,7 @@ impl<'a> Pass<'a> {
             live,
             diagnostics,
             end,
-            tail: effects.tail,
+            tail,
             cost: effects.cost,
             heard,
             bypass_chain_latency: effects.bypass_chain_latency,
