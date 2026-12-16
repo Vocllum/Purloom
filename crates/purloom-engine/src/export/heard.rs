@@ -2,8 +2,7 @@ use std::collections::BTreeSet;
 
 use purloom_core::{AssetId, Clip, Project, TrackId};
 
-use crate::mix::routed_audible;
-use crate::{Diagnostic, Severity, Subject};
+use crate::{routed_audible, Diagnostic, Severity, Subject};
 
 /// The Error-level diagnostics whose subject can be heard, including solo-safe buses unless explicitly muted.
 pub fn audible_errors<'a>(project: &Project, diagnostics: &'a [Diagnostic]) -> Vec<&'a Diagnostic> {

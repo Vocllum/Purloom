@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use purloom_audio_io::Pcm;
-use purloom_core::{EdgeFadeMode, EdgeFades, TrackId};
+use purloom_core::{EdgeFadeMode, EdgeFades, Track, TrackId, TrackKind};
 
 use crate::graph::LiveHandle;
 #[cfg(test)]
@@ -57,6 +57,21 @@ pub use upgrade::{
     plan_upgrade_report, plan_upgrade_to, plan_upgrade_with, template_def, Dropped, Planned,
     UpgradeError,
 };
+
+fn solo_safe(kind: TrackKind) -> bool {
+    matches!(
+        kind,
+        TrackKind::Master | TrackKind::Return | TrackKind::Group
+    )
+}
+
+pub(crate) fn routed_audible(track: &Track, any_solo: bool) -> bool {
+    if solo_safe(track.kind) {
+        !track.mix.mute
+    } else {
+        crate::mix::audible(any_solo, track.mix.solo, track.mix.mute)
+    }
+}
 
 pub const EDGE_FADE_MS: f64 = EdgeFades::LEGACY.length_us as f64 / 1_000.0;
 

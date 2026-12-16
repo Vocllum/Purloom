@@ -1,7 +1,5 @@
 use std::f64::consts::FRAC_PI_4;
 
-use purloom_core::{Track, TrackKind};
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BusMix {
     pub gain: f32,
@@ -34,21 +32,6 @@ pub fn audible(any_solo: bool, solo: bool, mute: bool) -> bool {
         solo
     } else {
         !mute
-    }
-}
-
-pub(crate) fn solo_safe(kind: TrackKind) -> bool {
-    matches!(
-        kind,
-        TrackKind::Master | TrackKind::Return | TrackKind::Group
-    )
-}
-
-pub(crate) fn routed_audible(track: &Track, any_solo: bool) -> bool {
-    if solo_safe(track.kind) {
-        !track.mix.mute
-    } else {
-        audible(any_solo, track.mix.solo, track.mix.mute)
     }
 }
 

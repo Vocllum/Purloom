@@ -14,13 +14,14 @@ use super::pdc::{self, BusCompileSummary, BypassPolicy, GraphCompileSummary};
 use super::prepare::prepare;
 use super::sources::{clip_muted, Sources};
 use super::{
-    check_rate, ClipFades, CompileError, Compiled, Diagnostic, DiagnosticKind, Subject, TrackBuild,
+    check_rate, routed_audible, solo_safe, ClipFades, CompileError, Compiled, Diagnostic,
+    DiagnosticKind, Subject, TrackBuild,
 };
 use crate::bus::BusState;
 use crate::cue::CuePlan;
 use crate::graph::{GraphDiag, LaneTable, LiveHandle};
 use crate::launcher::{AudioOrigin, CompiledSlot, Content, LaunchGrid, Launcher};
-use crate::mix::{audible, bus_target, routed_audible, solo_safe};
+use crate::mix::{audible, bus_target};
 use crate::pdc_delay::PdcDelay;
 use crate::plan::{
     BusLanes, BusMixRoute, CompiledSend, CompiledSidechainSend, EventTable, MixDest, MixPlan,
