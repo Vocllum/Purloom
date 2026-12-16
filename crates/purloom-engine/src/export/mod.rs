@@ -10,11 +10,11 @@ use purloom_audio_io::{
 use purloom_core::{Project, Tick};
 use purloom_devices::ModuleRegistry;
 
-use crate::plan::MAX_PLAN_FRAMES;
+use crate::plan::{PlanBus, PlanClip, PlanError, MAX_PLAN_FRAMES};
 use crate::{
     compile_with_edge_fade, compile_with_insert_layout, compile_with_project_fades, prepare_assets,
     render_blocks, CompileError, Compiled, Diagnostic, DiagnosticKind, EngineConfig, GraphDiag,
-    HostedPluginSlot, OfflineLoopEnd, PluginStatus, RenderError,
+    HostedPluginSlot, OfflineLoopEnd, OfflineTakeEnd, PluginStatus, RenderError,
 };
 
 mod heard;
@@ -293,6 +293,38 @@ pub fn compile_offline_mix_with_loop_end(
     inserts: Vec<HostedPluginSlot>,
     loop_end: Option<OfflineLoopEnd>,
 ) -> Result<(Compiled, OfflineInsertGuard), ExportError> {
+    compile_offline_mix_with_take_context(project, store, registry, rate, inserts, loop_end, None)
+}
+
+fn stop_take_inputs(bus: &mut PlanBus, end: i64) -> Result<(), PlanError> {
+    let mut stops = None;
+    for index in bus.switches.take_indices() {
+        let clip = bus.clips.get(index).ok_or(PlanError::ClipRange)?;
+        if clip.end() > end {
+            let ends = stops
+                .get_or_insert_with(|| bus.clips.iter().map(PlanClip::end).collect::<Vec<_>>());
+            ends[index] = end;
+        }
+    }
+    if let Some(ends) = stops {
+        bus.map = crate::ClipMap::build_with_ends(bus, &ends)?;
+    }
+    Ok(())
+}
+
+/// Keep the original take seam geometry for excluded neighbors without opening their media.
+pub fn compile_offline_mix_with_take_context(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    inserts: Vec<HostedPluginSlot>,
+    loop_end: Option<OfflineLoopEnd>,
+    take_context: Option<OfflineTakeEnd<'_>>,
+) -> Result<(Compiled, OfflineInsertGuard), ExportError> {
+    if take_context.is_some_and(|end| !(0..=crate::plan::MAX_PLAN_FRAMES).contains(&end.frame)) {
+        return Err(io::Error::other("录音并轨范围超出可用帧数。").into());
+    }
     if loop_end.as_ref().is_some_and(|end| !end.valid_for(project)) {
         return Err(io::Error::other("只能在未变形的普通循环片段上设置并轨输入范围。").into());
     }
@@ -309,7 +341,7 @@ pub fn compile_offline_mix_with_loop_end(
         }
         monitors.push((slot.descriptor().stable_id.clone(), latency, slot.monitor()));
     }
-    let mut compiled = if latencies.is_empty() && loop_end.is_none() {
+    let mut compiled = if latencies.is_empty() && loop_end.is_none() && take_context.is_none() {
         compile_with_project_fades(project, store, registry, rate)
     } else {
         compile_with_insert_layout(
@@ -317,11 +349,17 @@ pub fn compile_offline_mix_with_loop_end(
             store,
             registry,
             rate,
-            loop_end,
+            (loop_end, take_context),
             &latencies,
             &note_inputs,
         )
     }?;
+    if let Some(window) = take_context {
+        for bus in &mut compiled.plan.buses {
+            stop_take_inputs(bus, window.frame)
+                .map_err(|_| io::Error::other("无法按指定范围截取录音输入。"))?;
+        }
+    }
     if !inserts.is_empty()
         && compiled.diagnostics.iter().any(|d| {
             matches!(

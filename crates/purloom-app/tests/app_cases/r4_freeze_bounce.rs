@@ -743,7 +743,11 @@ fn bounce_inside_a_sustained_note_matches_the_same_frames_of_the_full_take() {
     );
 }
 
-fn hosted_print(studio: &mut Studio, track: TrackId, spec: purloom_engine::WorkerPluginSpec) {
+pub(super) fn hosted_print(
+    studio: &mut Studio,
+    track: TrackId,
+    spec: purloom_engine::WorkerPluginSpec,
+) {
     let key = "test.print.fx";
     let descriptor =
         purloom_engine::make_mock_descriptor(71, key, purloom_engine::PluginFormat::Clap, 0);

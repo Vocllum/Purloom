@@ -202,7 +202,9 @@ pub(super) fn place_track(
 ) -> Placed {
     let mut take_owned_clips: BTreeSet<ClipId> = BTreeSet::new();
     let mut raw_take_ranges: Vec<(Tick, Tick, ClipId)> = Vec::new();
-    for lane in project
+    for lane in sources
+        .take_context
+        .map_or(project, |window| window.timing)
         .take_lanes()
         .values()
         .filter(|lane| lane.track == track.id)
@@ -325,19 +327,24 @@ pub(super) fn place_track(
 
     let mut slices: Vec<CompSlice> = Vec::with_capacity(comp_ranges.len());
     for &(r_start, r_end, r_clip) in &comp_ranges {
-        let Some(PlannedTake { audio, .. }) = planned_takes.get(&r_clip) else {
-            continue;
-        };
-        let max_pcm_frames = audio.pcm.available_frames().saturating_sub(audio.pcm_start);
-        let audio_end = audio
-            .end()
-            .min(
-                audio
-                    .start
-                    .saturating_add(i64::try_from(max_pcm_frames).unwrap_or(i64::MAX)),
-            )
-            .min(MAX_PLAN_FRAMES);
-        let f_start = view.frame_at(r_start).max(audio.start);
+        let (audio_start, audio_end) =
+            if let Some(PlannedTake { audio, .. }) = planned_takes.get(&r_clip) {
+                let max_pcm_frames = audio.pcm.available_frames().saturating_sub(audio.pcm_start);
+                let end = audio
+                    .end()
+                    .min(
+                        audio
+                            .start
+                            .saturating_add(i64::try_from(max_pcm_frames).unwrap_or(i64::MAX)),
+                    )
+                    .min(MAX_PLAN_FRAMES);
+                (audio.start, end)
+            } else if let Some(span) = sources.omitted_take(view, track.id, r_clip) {
+                (span.start, span.start + span.frames as i64)
+            } else {
+                continue;
+            };
+        let f_start = view.frame_at(r_start).max(audio_start);
         let f_end = view.frame_at(r_end).min(audio_end);
         if f_end <= f_start {
             continue;
@@ -348,7 +355,7 @@ pub(super) fn place_track(
             orig_end: f_end,
             f_start,
             f_end,
-            audio_start: audio.start,
+            audio_start,
             audio_end,
             fade_in: None,
             fade_out: None,
@@ -359,6 +366,12 @@ pub(super) fn place_track(
     apply_comp_seam_crossfades(&mut slices, comp_xfade_frames, comp_curve);
 
     for comp in slices {
+        if sources
+            .take_context
+            .is_some_and(|window| comp.f_start >= window.frame)
+        {
+            continue;
+        }
         let Some(take) = planned_takes.get(&comp.clip_id) else {
             continue;
         };

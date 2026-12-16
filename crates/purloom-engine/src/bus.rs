@@ -30,14 +30,22 @@ pub struct ClipMap {
 
 impl ClipMap {
     pub fn build(clips: &[PlanClip]) -> Result<Self, PlanError> {
-        clip_map_alloc::build(clips, &[])
+        clip_map_alloc::build(clips, &[], None)
     }
 
     pub(crate) fn build_with_warps(
         clips: &[PlanClip],
         warps: &[BusWarpClip],
     ) -> Result<Self, PlanError> {
-        clip_map_alloc::build(clips, warps)
+        clip_map_alloc::build(clips, warps, None)
+    }
+
+    /// Build an offline input map, retaining each clip's original phase and fade lengths.
+    pub(crate) fn build_with_ends(bus: &PlanBus, ends: &[i64]) -> Result<Self, PlanError> {
+        if ends.len() != bus.clips.len() {
+            return Err(PlanError::ClipRange);
+        }
+        clip_map_alloc::build(&bus.clips, &bus.warps, Some(ends))
     }
 
     /// Indices into the bus's clips, in summation order, of the clips sounding at `frame`.
@@ -81,7 +89,11 @@ impl ClipMap {
 mod clip_map_alloc {
     use super::*;
 
-    pub(super) fn build(clips: &[PlanClip], warps: &[BusWarpClip]) -> Result<ClipMap, PlanError> {
+    pub(super) fn build(
+        clips: &[PlanClip],
+        warps: &[BusWarpClip],
+        ends: Option<&[i64]>,
+    ) -> Result<ClipMap, PlanError> {
         for (idx, clip) in clips.iter().enumerate() {
             let warped = warps
                 .binary_search_by_key(&(idx as u32), |w| w.clip_index)
@@ -89,20 +101,26 @@ mod clip_map_alloc {
             check_clip(clip, warped)?;
         }
         let count = u32::try_from(clips.len()).map_err(|_| PlanError::ClipRange)?;
-        let mut bounds: Vec<i64> = clips
+        let end = |i: u32| {
+            let full = clips[i as usize].end();
+            ends.map_or(full, |stops| full.min(stops[i as usize]))
+        };
+        let mut by_start: Vec<u32> = (0..count)
+            .filter(|&i| clips[i as usize].start < end(i))
+            .collect();
+        let mut bounds: Vec<i64> = by_start
             .iter()
-            .flat_map(|clip| [clip.start, clip.end()])
+            .flat_map(|&i| [clips[i as usize].start, end(i)])
             .collect();
         bounds.sort_unstable();
         bounds.dedup();
-        let mut by_start: Vec<u32> = (0..count).collect();
         by_start.sort_unstable_by_key(|&index| (clips[index as usize].start, index));
         let mut upcoming = by_start.into_iter().peekable();
         let mut live: Vec<u32> = Vec::new();
         let mut offsets: Vec<u32> = vec![0, 0];
         let mut active: Vec<u32> = Vec::new();
         for &bound in &bounds {
-            live.retain(|&index| clips[index as usize].end() > bound);
+            live.retain(|&index| end(index) > bound);
             while let Some(index) = upcoming.next_if(|&index| clips[index as usize].start == bound)
             {
                 live.push(index);

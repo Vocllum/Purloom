@@ -18,8 +18,8 @@ use purloom_core::{
 };
 use purloom_devices::ModuleRegistry;
 use purloom_engine::{
-    compile_offline_mix_with_loop_end, prepare_assets, render_blocks, EngineConfig,
-    HostedPluginSlot, OfflineLoopEnd, RenderError,
+    compile_offline_mix_with_take_context, prepare_assets, render_blocks, EngineConfig,
+    HostedPluginSlot, OfflineLoopEnd, OfflineTakeEnd, RenderError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1138,13 +1138,14 @@ fn keep_selected_clips(
     Ok(())
 }
 
-fn loop_inputs_to_stop(
+fn print_inputs_to_stop(
     isolated: &Project,
     track: TrackId,
     start: Tick,
     end: Tick,
     explicit_range: bool,
-) -> BTreeSet<ClipId> {
+    view: &purloom_core::RateMap,
+) -> (BTreeSet<ClipId>, BTreeSet<ClipId>) {
     let mut ids: BTreeSet<_> = isolated
         .clips_on_track(track)
         .filter(|clip| {
@@ -1159,15 +1160,39 @@ fn loop_inputs_to_stop(
         })
         .map(|clip| clip.id)
         .collect();
+    let mut takes = BTreeSet::new();
     for lane in isolated.take_lanes().values().filter(|l| l.track == track) {
-        if let Some(id) = lane.source_clip {
+        for id in lane
+            .source_clip
+            .into_iter()
+            .chain(lane.active_ranges.iter().map(|&(_, _, id)| id))
+        {
             ids.remove(&id);
-        }
-        for (_, _, id) in &lane.active_ranges {
-            ids.remove(id);
+            if isolated.audio_clip(id).is_some_and(|c| {
+                c.stretch_length.is_none()
+                    && c.start < end
+                    && (isolated.clip_end(id).is_some_and(|at| at > start) || {
+                        let Some(asset) = isolated.assets().get(&c.asset) else {
+                            return false;
+                        };
+                        let available = purloom_audio_io::resampled_frames(
+                            asset.frames as u64,
+                            asset.sample_rate,
+                            view.rate(),
+                        );
+                        purloom_engine::place_clip(view, c, asset.sample_rate, available).is_ok_and(
+                            |span| span.start + span.frames as i64 > view.frame_at(start),
+                        )
+                    })
+            }) && isolated
+                .clip_warp_spec(id)
+                .is_none_or(|w| w.mode == WarpStretchMode::Off)
+            {
+                takes.insert(id);
+            }
         }
     }
-    ids
+    (ids, takes)
 }
 
 fn mask_isolated_track_to_range(
@@ -1176,6 +1201,7 @@ fn mask_isolated_track_to_range(
     start_tick: Tick,
     end_tick: Tick,
     loop_inputs: &BTreeSet<ClipId>,
+    take_inputs: &BTreeSet<ClipId>,
 ) -> Result<bool, FreezeError> {
     let mut has_audible = false;
 
@@ -1184,11 +1210,12 @@ fn mask_isolated_track_to_range(
         let Some(clip_end) = isolated.clip_end(clip.id) else {
             continue;
         };
-        if clip_end <= start_tick || clip.start >= end_tick {
+        if (clip_end <= start_tick && !take_inputs.contains(&clip.id)) || clip.start >= end_tick {
             let _ = isolated.apply(Command::RemoveClip { id: clip.id });
             continue;
         }
-        if clip_end > end_tick && !loop_inputs.contains(&clip.id) {
+        if clip_end > end_tick && !loop_inputs.contains(&clip.id) && !take_inputs.contains(&clip.id)
+        {
             if isolated.clip_links().contains_key(&clip.id) {
                 isolated
                     .apply(Command::MakeClipUnique { id: clip.id })
@@ -1522,6 +1549,7 @@ fn render_isolated_to_wav(
     inserts: Vec<HostedPluginSlot>,
     replacing_notes: Option<TrackId>,
     loop_end: Option<OfflineLoopEnd>,
+    take_end: Option<OfflineTakeEnd<'_>>,
 ) -> Result<RenderedWav, FreezeError> {
     if total_frames == 0 || total_frames > MAX_RENDER_FRAMES {
         return Err(FreezeError::Render(format!(
@@ -1535,9 +1563,10 @@ fn render_isolated_to_wav(
     let registry = ModuleRegistry::builtin();
     prepare_assets(isolated, &mut store, rate)
         .map_err(|err| FreezeError::Render(err.to_string()))?;
-    let (compiled, guard) =
-        compile_offline_mix_with_loop_end(isolated, &store, &registry, rate, inserts, loop_end)
-            .map_err(|err| FreezeError::Render(err.to_string()))?;
+    let (compiled, guard) = compile_offline_mix_with_take_context(
+        isolated, &store, &registry, rate, inserts, loop_end, take_end,
+    )
+    .map_err(|err| FreezeError::Render(err.to_string()))?;
     if let Some(track_id) = replacing_notes {
         if !notes_reach_audio(isolated, track_id, &compiled, &registry) {
             return Err(FreezeError::InvalidOptions(
@@ -1841,6 +1870,7 @@ impl Studio {
             options.asset_budget_bytes,
             0,
             Vec::new(),
+            None,
             None,
             None,
         )?;
@@ -2382,14 +2412,23 @@ impl Studio {
         if !selected.is_empty() {
             keep_selected_clips(&mut isolated, &selected)?;
         }
-        let loop_inputs =
-            loop_inputs_to_stop(&isolated, track_id, start_tick, end_tick, explicit_range);
+        let (loop_inputs, take_inputs) = print_inputs_to_stop(
+            &isolated,
+            track_id,
+            start_tick,
+            end_tick,
+            explicit_range,
+            &view,
+        );
+        let selection =
+            (!selected.is_empty() && !take_inputs.is_empty()).then(|| isolated.snapshot());
         let has_audible = mask_isolated_track_to_range(
             &mut isolated,
             track_id,
             start_tick,
             end_tick,
             &loop_inputs,
+            &take_inputs,
         )?;
         if !has_audible {
             return Err(FreezeError::EmptyTrack(track_id));
@@ -2448,6 +2487,10 @@ impl Studio {
             (!loop_inputs.is_empty()).then_some(OfflineLoopEnd {
                 frame: end_frame,
                 clips: loop_inputs,
+            }),
+            (!take_inputs.is_empty()).then_some(OfflineTakeEnd {
+                timing: selection.as_ref().unwrap_or(&self.project),
+                frame: end_frame,
             }),
         )?;
 
@@ -2764,6 +2807,7 @@ impl Studio {
             start_tick,
             end_tick,
             &BTreeSet::new(),
+            &BTreeSet::new(),
         ) {
             return Applied::failed(&err);
         }
@@ -2801,6 +2845,7 @@ impl Studio {
             0,
             Vec::new(),
             replacing_notes,
+            None,
             None,
         ) {
             Ok(r) => r,

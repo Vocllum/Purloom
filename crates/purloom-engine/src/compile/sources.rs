@@ -67,8 +67,16 @@ impl OfflineLoopEnd {
     }
 }
 
+/// Take lanes as selected before range masking, and their exclusive output-frame stop.
+#[derive(Clone, Copy)]
+pub struct OfflineTakeEnd<'a> {
+    pub timing: &'a Project,
+    pub frame: i64,
+}
+
 pub(super) struct Sources<'a> {
     pub(super) loop_end: Option<OfflineLoopEnd>,
+    pub(super) take_context: Option<OfflineTakeEnd<'a>>,
     pub(super) project: &'a Project,
     pub(super) store: &'a AssetStore,
     pub(super) rate: u32,
@@ -84,10 +92,35 @@ impl<'a> Sources<'a> {
             store,
             rate,
             loop_end: None,
+            take_context: None,
             resolved: BTreeMap::new(),
             stretches: StretchPass::default(),
             pool_cache: BTreeMap::new(),
         }
+    }
+
+    pub(super) fn omitted_take(
+        &self,
+        view: &RateMap,
+        track: purloom_core::TrackId,
+        id: ClipId,
+    ) -> Option<Placement> {
+        let context = self.take_context?.timing;
+        if self.project.clips().contains_key(&id) || clip_muted(context, id) {
+            return None;
+        }
+        let clip = context.clips().get(&id)?;
+        if clip.track != track
+            || clip.stretch_length.is_some()
+            || context
+                .clip_warp_spec(id)
+                .is_some_and(|w| w.mode != WarpStretchMode::Off)
+        {
+            return None;
+        }
+        let asset = context.assets().get(&clip.asset)?;
+        let available = resampled_frames(asset.frames as u64, asset.sample_rate, view.rate());
+        place_clip(view, clip, asset.sample_rate, available).ok()
     }
 
     fn resolve(&mut self, id: AssetId, diagnostics: &mut Vec<Diagnostic>) -> Option<&Source<'a>> {

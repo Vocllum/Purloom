@@ -50,8 +50,8 @@ pub use pass::{
 pub use pass::{compile_with_edge_fade, compile_with_event_limit};
 use pdc::GraphCompileSummary;
 pub use prepare::prepare_assets;
-pub use sources::OfflineLoopEnd;
 pub(in crate::compile) use sources::Sources;
+pub use sources::{OfflineLoopEnd, OfflineTakeEnd};
 pub use time::{place_clip, Placement};
 pub use upgrade::{
     drum_kit, factory_def, factory_definitions, plan_expand, plan_expand_report, plan_upgrade,

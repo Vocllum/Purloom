@@ -229,6 +229,13 @@ impl ClipSwitches {
         self.has_muted
     }
 
+    pub(crate) fn take_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.rows
+            .takes
+            .iter()
+            .flat_map(|t| t.cuts.iter().map(|&(i, _)| i as usize))
+    }
+
     pub(super) fn discontinuous(&self, at: i64) -> bool {
         self.next.is_some_and(|next| next != at)
     }
