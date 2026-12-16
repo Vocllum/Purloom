@@ -44,10 +44,15 @@ impl RangePlan {
             .ok_or_else(|| "未生成区间片段".to_owned())
     }
 
-    fn split(&mut self, id: ClipId, at: Tick) -> Result<ClipId, String> {
+    fn split(
+        &mut self,
+        id: ClipId,
+        at: Tick,
+        copy_source: Option<ClipId>,
+    ) -> Result<ClipId, String> {
         let command = if let Some(clip) = self.preview.clips().get(&id) {
             Command::Batch(
-                split_commands(&self.preview, clip, at, self.split_rate)?
+                split_commands(&self.preview, clip, at, self.split_rate, copy_source)?
                     .ok_or("区间边界无法映射到有效的音频帧")?,
             )
         } else {
@@ -87,6 +92,7 @@ impl RangePlan {
             return Ok(());
         }
         let copy = edit == RangeEdit::Duplicate;
+        let copy_source = copy.then_some(id);
         if (copy || start < lo || hi < end) && self.preview.clip_referenced_by_take_lane(id) {
             return Err(TAKE_SPLIT_HINT.to_owned());
         }
@@ -98,14 +104,14 @@ impl RangePlan {
             })?;
         }
         if end > hi {
-            let right = self.split(id, hi)?;
+            let right = self.split(id, hi, copy_source)?;
             if copy {
                 self.remove(right)?;
             }
         }
         if start < lo {
             let left = id;
-            id = self.split(left, lo)?;
+            id = self.split(left, lo, copy_source)?;
             if copy {
                 self.remove(left)?;
             }

@@ -364,3 +364,447 @@ fn split_checks_the_negotiated_output_rate_even_when_the_project_rate_did_not_ch
         }
     }
 }
+
+fn aligned_pins(origin: u64, mode: purloom_core::WarpStretchMode) -> purloom_core::ClipWarpSpec {
+    purloom_core::ClipWarpSpec {
+        mode,
+        pins: [
+            (0, 0, true),
+            (1_400, 48, false),
+            (2_400, 96, true),
+            (3_500, 170, true),
+            (4_800, 192, false),
+            (7_200, 288, true),
+        ]
+        .into_iter()
+        .map(|(frame, tick, locked)| purloom_core::WarpPin {
+            source_frame: origin + frame,
+            song_tick: Tick(tick),
+            locked,
+        })
+        .collect(),
+    }
+}
+
+fn recorded_anchors(
+    dir: &TempDir,
+    origin: u64,
+    start: i64,
+    inactive: bool,
+    other: bool,
+) -> (SilentE2eApp, ClipId) {
+    use purloom_core::WarpStretchMode;
+    let (mut app, id) = fixture(dir, 48000, false, other);
+    let clip = app.studio().project().clips()[&id];
+    assert!(app.studio_mut().set_clip_mix_props(id, None).changed);
+    assert!(
+        app.studio_mut()
+            .set_clip_warp_spec(id, Some(aligned_pins(origin, WarpStretchMode::RePitch)))
+            .changed
+    );
+    if inactive {
+        app.dispatch(&[V2Action::SetClipWarpMode {
+            clip_id: id.0,
+            mode: "关闭".into(),
+        }]);
+        assert_eq!(
+            app.studio().clip_warp_spec(id),
+            aligned_pins(origin, WarpStretchMode::Off)
+        );
+    }
+    if start > 0 {
+        assert!(
+            app.studio_mut()
+                .commit(Command::MoveClip {
+                    id,
+                    track: clip.track,
+                    start: Tick(start)
+                })
+                .changed
+        );
+    }
+    app.dispatch(&[V2Action::SelectClip(id.0)]);
+    (app, id)
+}
+
+#[test]
+fn dormant_split_reopens_with_the_same_mapping_as_a_cut_on_the_active_anchor() {
+    use purloom_core::WarpStretchMode;
+    for (origin, start) in [(0, 0), (137, 1)] {
+        let dir = TempDir::new("dormant-split");
+        let (mut app, id) = recorded_anchors(&dir, origin, start, true, false);
+        let original = app.studio().clip_warp_spec(id);
+        let before = app.studio().history().undo_len();
+        let export = |a: &SilentE2eApp, r: u32| {
+            render_project_at_rate(a.app().controller(), u64::from(r) * 3 / 8, r)
+        };
+        let dry = EXPORT_RATES.map(|r| export(&app, r));
+        let at = V2Action::SplitSelectedAt(start + 96);
+        let right = ClipId(app.studio().project().next_id());
+        app.dispatch(std::slice::from_ref(&at));
+        let assert_sides = |a: &SilentE2eApp| {
+            assert_eq!(a.studio().project().clips().len(), 2);
+            let mut canonical = aligned_pins(137, WarpStretchMode::Off);
+            for pin in &mut canonical.pins {
+                pin.song_tick.0 += start;
+            }
+            for (cid, expected) in [(id, &canonical.pins[..=2]), (right, &canonical.pins[2..])] {
+                let spec = a.studio().clip_warp_spec(cid);
+                assert_eq!(spec.mode, WarpStretchMode::Off);
+                assert_eq!(spec.pins, expected);
+                assert!(a.studio().project().clips()[&cid].stretch_length.is_none());
+            }
+        };
+        assert_sides(&app);
+        assert_eq!(app.studio().history().undo_len(), before + 1);
+        app.dispatch(&[V2Action::Undo]);
+        assert_eq!(app.studio().project().clips().len(), 1);
+        assert_eq!(app.studio().clip_warp_spec(id), original);
+        app.dispatch(&[V2Action::Redo]);
+        assert_sides(&app);
+        save_atomic(app.studio().project(), dir.child("project.purloom")).unwrap();
+        drop(app);
+        let mut reopened = SilentE2eApp::open_folder(dir.path()).unwrap();
+        assert_sides(&reopened);
+        for (r, reference) in EXPORT_RATES.into_iter().zip(dry) {
+            assert!(export(&reopened, r) == reference, "dry {r} Hz");
+        }
+        let live = TempDir::new("active-split");
+        let (mut control, control_id) = recorded_anchors(&live, origin, start, false, false);
+        assert_eq!(id, control_id);
+        control.dispatch(&[at]);
+        assert_eq!(control.studio().project().clips().len(), 2);
+        for cid in [id, right] {
+            reopened.dispatch(&[V2Action::SetClipWarpMode {
+                clip_id: cid.0,
+                mode: "重采样".into(),
+            }]);
+            assert_eq!(
+                reopened.studio().clip_warp_spec(cid),
+                control.studio().clip_warp_spec(cid)
+            );
+        }
+        for r in EXPORT_RATES {
+            let expected = export(&control, r);
+            assert!(expected.iter().any(|v| v.abs() > 0.1));
+            assert!(export(&reopened, r) == expected, "re-enabled {r} Hz");
+        }
+    }
+}
+
+#[test]
+fn dormant_split_guard_covers_a_missing_and_an_out_of_phase_anchor_before_any_edit() {
+    let dir = TempDir::new("dormant-multiple");
+    let (mut app, id) = recorded_anchors(&dir, 137, 0, true, true);
+    let members: Vec<_> = app.studio().project().clips().keys().map(|c| c.0).collect();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[1], id.0);
+    assert!(app.studio_mut().set_clip_warp_spec(id, None).changed);
+    assert!(app.studio_mut().undo().changed);
+    assert_eq!(app.studio().history().redo_len(), 1);
+    app.dispatch(&[V2Action::SetPlayheadTick(72.)]);
+    let before = app.studio().project().snapshot();
+    for action in [
+        V2Action::SplitSelectedAt(170),
+        V2Action::SplitSelectedAt(72),
+        V2Action::SplitSelectedClip,
+    ] {
+        let vm = &mut app.workbench_mut().vm;
+        vm.selected_clip_id = members[0];
+        vm.selected_clip_ids = members.clone();
+        assert_eq!(vm.effective_selected_clip_ids(), members);
+        assert_refusal(&mut app, action, "Warp");
+        assert_eq!(app.studio().project(), &before);
+    }
+}
+
+#[test]
+fn dormant_split_range_cannot_leave_a_single_good_cut_behind() {
+    let dir = TempDir::new("dormant-range");
+    let (mut app, id) = recorded_anchors(&dir, 0, 0, true, false);
+    let track = app.studio().project().clips()[&id].track;
+    let before = app.studio().project().snapshot();
+    app.workbench_mut().arranger_range = Some((track.0, 72., 192.));
+    assert_refusal(&mut app, V2Action::SplitSelectedClip, "Warp");
+    assert_eq!(app.studio().project(), &before);
+    assert_eq!(app.workbench().arranger_range, Some((track.0, 72., 192.)));
+    let depth = app.studio().history().undo_len();
+    app.workbench_mut().arranger_range = Some((track.0, 96., 192.));
+    app.dispatch(&[V2Action::SplitSelectedClip]);
+    let clips = app.studio().project().clips();
+    assert_eq!(clips.len(), 3);
+    for (&id, c) in clips {
+        let spec = app.studio().clip_warp_spec(id);
+        assert_eq!(spec.pins.first().unwrap().song_tick, c.start);
+        assert_eq!(spec.pins.last().unwrap().song_tick, Tick(c.start.0 + 96));
+        assert_eq!(spec.pins.first().unwrap().locked, c.start.0 != 192);
+        assert_eq!(spec.pins.last().unwrap().locked, c.start.0 != 96);
+    }
+    assert_eq!(app.studio().history().undo_len(), depth + 1);
+    let after = app.studio().project().snapshot();
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().project().clips(), before.clips());
+    assert_eq!(
+        app.studio().project().clip_warp_spec(id),
+        before.clip_warp_spec(id)
+    );
+    app.dispatch(&[V2Action::Redo]);
+    assert_eq!(app.studio().project().clips(), after.clips());
+    for cid in after.clips().keys() {
+        assert_eq!(
+            app.studio().project().clip_warp_spec(*cid),
+            after.clip_warp_spec(*cid)
+        );
+    }
+}
+
+#[test]
+fn dormant_split_checks_the_other_members_before_trimming_a_linked_source() {
+    use purloom_core::{ClipCopyMode, LauncherSlot, WarpStretchMode};
+    for launcher in [true, false] {
+        let dir = TempDir::new("sibling-warp");
+        let (mut app, id) = fixture(&dir, 48000, false, false);
+        assert!(app.studio_mut().set_clip_mix_props(id, None).changed);
+        let track = app.studio().project().clips()[&id].track;
+        let linked = if launcher {
+            app.studio_mut().copy_to_launcher_mode(
+                id,
+                LauncherSlot { track, scene: 0 },
+                ClipCopyMode::Link,
+            )
+        } else {
+            app.studio_mut().commit(Command::DuplicateClipLinked {
+                id,
+                track,
+                start: Tick(400),
+            })
+        };
+        assert!(linked.changed);
+        let sibling = ClipId(linked.changes.created[0]);
+        assert!(
+            app.studio_mut()
+                .set_clip_warp_spec(sibling, Some(aligned_pins(0, WarpStretchMode::Off)))
+                .changed
+        );
+        assert!(app.studio().clip_warp_spec(id).pins.is_empty());
+        let before = app.studio().project().snapshot();
+        app.dispatch(&[V2Action::SelectClip(id.0), V2Action::SetPlayheadTick(96.)]);
+        assert_refusal(&mut app, V2Action::SplitSelectedClip, "Warp");
+        assert_eq!(app.studio().project(), &before);
+        assert!(app.studio_mut().set_clip_warp_spec(sibling, None).changed);
+        app.dispatch(&[V2Action::SelectClip(id.0), V2Action::SplitSelectedAt(96)]);
+        assert_eq!(
+            app.studio().project().clips().len(),
+            before.clips().len() + 1
+        );
+    }
+}
+
+#[test]
+fn dormant_split_rejects_a_cut_that_rounds_to_a_different_warp_speed() {
+    use purloom_core::{ClipWarpSpec, WarpPin};
+    for (start, cut, extra) in [(0, 48, false), (1, 32, true)] {
+        let dir = TempDir::new("dormant-clock");
+        let (mut app, id) = recorded_anchors(&dir, 0, start, true, false);
+        let warp = ClipWarpSpec {
+            pins: [(0, 0), (25 * cut, cut), (3500, 170), (7200, 288)]
+                .into_iter()
+                .map(|(f, t)| WarpPin {
+                    source_frame: f as u64,
+                    song_tick: Tick(t),
+                    locked: true,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(app.studio_mut().set_clip_warp_spec(id, Some(warp)).changed);
+        let before = app.studio().project().snapshot();
+        let mut report = app.studio().audio().unwrap().clone();
+        if extra {
+            report.rate = Some(32000);
+            app.studio_mut()
+                .attach_playback(Box::new(SimulatedOutput(report.clone())));
+            app.tick();
+        }
+        let cut = V2Action::SplitSelectedAt(start + cut);
+        assert_refusal(&mut app, cut.clone(), "Warp");
+        assert_eq!(app.studio().project(), &before);
+        if extra {
+            report.rate = Some(48000);
+            app.studio_mut()
+                .attach_playback(Box::new(SimulatedOutput(report)));
+            app.tick();
+            app.dispatch(&[V2Action::SelectClip(id.0), cut]);
+            assert_eq!(app.studio().project().clips().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn dormant_split_cannot_introduce_a_fade_or_join_another_copy_at_the_cut() {
+    for case in ["fade", "curve", "loop-length", "other-copy", "gain"] {
+        let dir = TempDir::new("dormant-seam");
+        let (mut app, id) = recorded_anchors(&dir, 0, 0, true, false);
+        let c = app.studio().project().clips()[&id];
+        assert!(
+            app.studio_mut()
+                .commit(Command::SetEdgeFades(EdgeFades::LEGACY))
+                .changed
+        );
+        let mut mix = ClipMixProps::default();
+        match case {
+            "fade" => mix.fade_in_ticks = Tick(16),
+            "curve" => mix.fade_in_curve = 0.8,
+            "loop-length" => mix.loop_length_ticks = Some(Tick(96)),
+            "other-copy" => {
+                app.studio_mut()
+                    .create_audio_clip(c.track, c.asset, Tick(96), c.source_offset + 2400, 100)
+                    .unwrap();
+            }
+            _ => mix.gain_db = -6.,
+        }
+        if !mix.is_default() {
+            assert!(app.studio_mut().set_clip_mix_props(id, Some(mix)).changed);
+        }
+        app.dispatch(&[V2Action::SelectClip(id.0)]);
+        let cut = V2Action::SplitSelectedAt(96);
+        if case == "gain" {
+            let dry = pcm(&app);
+            app.dispatch(&[cut]);
+            assert_eq!(app.studio().project().clips().len(), 2);
+            assert!(pcm(&app) == dry);
+        } else {
+            let before = app.studio().project().snapshot();
+            assert_refusal(&mut app, cut, "Warp");
+            assert_eq!(app.studio().project(), &before);
+        }
+    }
+}
+
+#[test]
+fn dormant_split_range_copy_excludes_its_origin_but_not_a_neighbor_at_the_cut() {
+    for competing in [false, true] {
+        let dir = TempDir::new("dormant-copy");
+        let (mut app, id) = recorded_anchors(&dir, 137, 0, true, false);
+        let c = app.studio().project().clips()[&id];
+        if competing {
+            app.studio_mut()
+                .create_audio_clip(c.track, c.asset, Tick(96), c.source_offset + 2400, 100)
+                .unwrap();
+        }
+        let before = app.studio().project().snapshot();
+        let depth = app.studio().history().undo_len();
+        app.dispatch(&[V2Action::SelectClip(id.0)]);
+        app.workbench_mut().arranger_range = Some((c.track.0, 96., 192.));
+        if competing {
+            assert_refusal(&mut app, V2Action::DuplicateSelectedClip, "Warp");
+            assert_eq!(app.studio().project(), &before);
+            continue;
+        }
+        app.dispatch(&[V2Action::DuplicateSelectedClip]);
+        assert_eq!(
+            app.studio().project().clips().len(),
+            2,
+            "{:?}",
+            app.app().last_error()
+        );
+        assert_eq!(app.studio().project().clips()[&id], c);
+        assert_eq!(
+            app.studio().project().clip_warp_spec(id),
+            before.clip_warp_spec(id)
+        );
+        let copy = *app
+            .studio()
+            .project()
+            .clips()
+            .values()
+            .find(|v| v.id != id)
+            .unwrap();
+        assert_eq!(
+            (copy.start, copy.source_offset, copy.source_frames),
+            (Tick(192), 2537, 2400)
+        );
+        let spec = app.studio().clip_warp_spec(copy.id);
+        assert_eq!(spec.mode, purloom_core::WarpStretchMode::Off);
+        let pins: Vec<_> = spec
+            .pins
+            .iter()
+            .map(|p| (p.song_tick.0, p.source_frame, p.locked))
+            .collect();
+        assert_eq!(
+            pins,
+            [(192, 2537, true), (266, 3637, true), (288, 4937, false)]
+        );
+        assert_eq!(app.studio().history().undo_len(), depth + 1);
+        app.dispatch(&[V2Action::Undo]);
+        assert_eq!(app.studio().project().clips(), before.clips());
+    }
+}
+
+#[test]
+fn dormant_split_cannot_discard_a_partial_pin_span_or_retime_a_transformed_take() {
+    use purloom_core::{Tempo, TempoMap};
+    for case in [
+        "first",
+        "last",
+        "reverse",
+        "pitch",
+        "loop",
+        "warp-length",
+        "tempo",
+        "pool",
+        "container",
+    ] {
+        let dir = TempDir::new("dormant-protection");
+        let (mut app, id) = recorded_anchors(&dir, 0, 0, true, false);
+        let c = app.studio().project().clips()[&id];
+        let mut warp = app.studio().clip_warp_spec(id);
+        let command = match case {
+            "first" | "last" => {
+                if case == "first" {
+                    warp.pins.remove(0);
+                } else {
+                    warp.pins.pop();
+                }
+                Command::SetClipWarpSpec {
+                    clip: id,
+                    warp: Some(warp),
+                }
+            }
+            "pool" => Command::DuplicateClipLinked {
+                id,
+                track: c.track,
+                start: Tick(400),
+            },
+            "container" => Command::NestClipsToContainer {
+                track: c.track,
+                children: vec![id],
+            },
+            "warp-length" => Command::SetClipStretch {
+                id,
+                length: Some(Tick(288)),
+            },
+            "tempo" => Command::SetTempoMap {
+                tempo_map: TempoMap::new(
+                    Tempo::from_bpm(120).unwrap(),
+                    &[(Tick(128), Tempo::from_bpm(90).unwrap())],
+                )
+                .unwrap(),
+            },
+            _ => Command::SetClipMixProps {
+                clip: id,
+                props: Some(ClipMixProps {
+                    reverse: case == "reverse",
+                    loop_enabled: case == "loop",
+                    pitch_semitones: if case == "pitch" { 7. } else { 0. },
+                    ..Default::default()
+                }),
+            },
+        };
+        assert!(app.studio_mut().commit(command).changed, "{case}");
+        app.dispatch(&[V2Action::SelectClip(id.0)]);
+        let before = app.studio().project().snapshot();
+        assert_refusal(&mut app, V2Action::SplitSelectedAt(96), "Warp");
+        assert_eq!(app.studio().project(), &before);
+    }
+}
