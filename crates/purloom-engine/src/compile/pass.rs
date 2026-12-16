@@ -12,7 +12,7 @@ use super::graph::{self, Budget};
 use super::lanes;
 use super::pdc::{self, BusCompileSummary, BypassPolicy, GraphCompileSummary};
 use super::prepare::prepare;
-use super::sources::{clip_muted, Sources};
+use super::sources::{clip_muted, OfflineLoopEnd, Sources};
 use super::{
     check_rate, routed_audible, solo_safe, ClipFades, CompileError, Compiled, Diagnostic,
     DiagnosticKind, Subject, TrackBuild,
@@ -154,7 +154,7 @@ pub fn compile_with_policy(
         rate,
         ClipFades::Project(project.edge_fades()),
         MAX_TABLE_EVENTS,
-        false,
+        Timeline::Arrangement(None),
         bypass_policy,
         &BTreeMap::new(),
         &BTreeSet::new(),
@@ -171,11 +171,14 @@ pub fn compile_with_plugin_latencies(
     bypass_policy: BypassPolicy,
     plugin_latencies: &BTreeMap<u64, u32>,
 ) -> Result<Compiled, CompileError> {
-    compile_with_insert_layout(
+    compile_limited(
         project,
         store,
         registry,
         rate,
+        ClipFades::Project(project.edge_fades()),
+        MAX_TABLE_EVENTS,
+        Timeline::Arrangement(None),
         bypass_policy,
         plugin_latencies,
         &BTreeSet::new(),
@@ -187,7 +190,7 @@ pub(crate) fn compile_with_insert_layout(
     store: &AssetStore,
     registry: &ModuleRegistry,
     rate: u32,
-    bypass_policy: BypassPolicy,
+    loop_end: Option<OfflineLoopEnd>,
     plugin_latencies: &BTreeMap<u64, u32>,
     note_inputs: &BTreeSet<u64>,
 ) -> Result<Compiled, CompileError> {
@@ -198,8 +201,8 @@ pub(crate) fn compile_with_insert_layout(
         rate,
         ClipFades::Project(project.edge_fades()),
         MAX_TABLE_EVENTS,
-        false,
-        bypass_policy,
+        Timeline::Arrangement(loop_end),
+        BypassPolicy::LatencyPreservingBypass,
         plugin_latencies,
         note_inputs,
     )
@@ -250,7 +253,7 @@ pub fn compile_live_with_insert_layout(
         rate,
         ClipFades::Project(project.edge_fades()),
         MAX_TABLE_EVENTS,
-        true,
+        Timeline::Live,
         BypassPolicy::LatencyPreservingBypass,
         plugin_latencies,
         note_inputs,
@@ -272,7 +275,7 @@ pub fn compile_with_edge_fade(
         rate,
         ClipFades::OverrideMs(edge_fade_ms),
         MAX_TABLE_EVENTS,
-        false,
+        Timeline::Arrangement(None),
         BypassPolicy::LatencyPreservingBypass,
         &BTreeMap::new(),
         &BTreeSet::new(),
@@ -294,11 +297,16 @@ pub fn compile_with_event_limit(
         rate,
         ClipFades::Project(project.edge_fades()),
         event_limit,
-        false,
+        Timeline::Arrangement(None),
         BypassPolicy::LatencyPreservingBypass,
         &BTreeMap::new(),
         &BTreeSet::new(),
     )
+}
+
+enum Timeline {
+    Arrangement(Option<OfflineLoopEnd>),
+    Live,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -309,7 +317,7 @@ fn compile_limited(
     rate: u32,
     edge_fades: ClipFades,
     event_limit: usize,
-    launcher: bool,
+    timeline: Timeline,
     bypass_policy: BypassPolicy,
     plugin_latencies: &BTreeMap<u64, u32>,
     note_inputs: &BTreeSet<u64>,
@@ -323,6 +331,10 @@ fn compile_limited(
         event_limit,
         bypass_policy,
     )?;
+    let launcher = matches!(&timeline, Timeline::Live);
+    if let Timeline::Arrangement(end) = timeline {
+        pass.sources.loop_end = end;
+    }
     let mut diagnostics = Vec::new();
     let mut buses = Vec::with_capacity(project.tracks().len());
     let mut bypass_latencies = Vec::with_capacity(project.tracks().len());
@@ -389,6 +401,13 @@ fn compile_limited(
             chain_latency_frames: built.bypass_chain_latency,
         });
         buses.push(built.bus);
+    }
+    if let Some(end) = pass.sources.loop_end.take() {
+        diagnostics.extend(
+            end.clips
+                .into_iter()
+                .map(|id| Diagnostic::new(Subject::Clip(id), DiagnosticKind::ClipOutOfRange)),
+        );
     }
     if launcher {
         for (track, bus) in project.tracks().iter().zip(&mut buses) {

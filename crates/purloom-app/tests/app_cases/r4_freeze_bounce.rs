@@ -19,6 +19,8 @@ use purloom_engine::{
 
 #[path = "frozen_print_edges.rs"]
 mod frozen_print_edges;
+#[path = "loop_print.rs"]
+mod loop_print;
 
 struct TempDir(PathBuf);
 

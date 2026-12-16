@@ -18,7 +18,8 @@ use purloom_core::{
 };
 use purloom_devices::ModuleRegistry;
 use purloom_engine::{
-    compile_offline_mix, prepare_assets, render_blocks, EngineConfig, HostedPluginSlot, RenderError,
+    compile_offline_mix_with_loop_end, prepare_assets, render_blocks, EngineConfig,
+    HostedPluginSlot, OfflineLoopEnd, RenderError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -909,6 +910,7 @@ fn build_snapshot_suite(
 
 struct BounceRequest {
     track_id: TrackId,
+    explicit_range: bool,
     start_tick: Tick,
     end_tick: Tick,
     target: BounceTarget,
@@ -1136,11 +1138,44 @@ fn keep_selected_clips(
     Ok(())
 }
 
+fn loop_inputs_to_stop(
+    isolated: &Project,
+    track: TrackId,
+    start: Tick,
+    end: Tick,
+    explicit_range: bool,
+) -> BTreeSet<ClipId> {
+    let mut ids: BTreeSet<_> = isolated
+        .clips_on_track(track)
+        .filter(|clip| {
+            clip.start < end
+                && isolated
+                    .clip_end(clip.id)
+                    .is_some_and(|at| at > start && (at > end || (explicit_range && at == end)))
+                && crate::editor::is_plain_loop(isolated, clip)
+                && !isolated
+                    .clip_mix_props(clip.id)
+                    .is_some_and(|mix| mix.muted)
+        })
+        .map(|clip| clip.id)
+        .collect();
+    for lane in isolated.take_lanes().values().filter(|l| l.track == track) {
+        if let Some(id) = lane.source_clip {
+            ids.remove(&id);
+        }
+        for (_, _, id) in &lane.active_ranges {
+            ids.remove(id);
+        }
+    }
+    ids
+}
+
 fn mask_isolated_track_to_range(
     isolated: &mut Project,
     track_id: TrackId,
     start_tick: Tick,
     end_tick: Tick,
+    loop_inputs: &BTreeSet<ClipId>,
 ) -> Result<bool, FreezeError> {
     let mut has_audible = false;
 
@@ -1153,7 +1188,12 @@ fn mask_isolated_track_to_range(
             let _ = isolated.apply(Command::RemoveClip { id: clip.id });
             continue;
         }
-        if clip_end > end_tick {
+        if clip_end > end_tick && !loop_inputs.contains(&clip.id) {
+            if isolated.clip_links().contains_key(&clip.id) {
+                isolated
+                    .apply(Command::MakeClipUnique { id: clip.id })
+                    .map_err(|err| FreezeError::Edit(err.to_string()))?;
+            }
             let commands =
                 crate::editor::trim_warped_clip_commands(isolated, &clip, clip.start, end_tick)
                     .ok_or_else(|| FreezeError::Render("无法裁剪并轨区间".into()))?;
@@ -1481,6 +1521,7 @@ fn render_isolated_to_wav(
     preroll: u64,
     inserts: Vec<HostedPluginSlot>,
     replacing_notes: Option<TrackId>,
+    loop_end: Option<OfflineLoopEnd>,
 ) -> Result<RenderedWav, FreezeError> {
     if total_frames == 0 || total_frames > MAX_RENDER_FRAMES {
         return Err(FreezeError::Render(format!(
@@ -1494,8 +1535,9 @@ fn render_isolated_to_wav(
     let registry = ModuleRegistry::builtin();
     prepare_assets(isolated, &mut store, rate)
         .map_err(|err| FreezeError::Render(err.to_string()))?;
-    let (compiled, guard) = compile_offline_mix(isolated, &store, &registry, rate, inserts)
-        .map_err(|err| FreezeError::Render(err.to_string()))?;
+    let (compiled, guard) =
+        compile_offline_mix_with_loop_end(isolated, &store, &registry, rate, inserts, loop_end)
+            .map_err(|err| FreezeError::Render(err.to_string()))?;
     if let Some(track_id) = replacing_notes {
         if !notes_reach_audio(isolated, track_id, &compiled, &registry) {
             return Err(FreezeError::InvalidOptions(
@@ -1799,6 +1841,7 @@ impl Studio {
             options.asset_budget_bytes,
             0,
             Vec::new(),
+            None,
             None,
         )?;
 
@@ -2151,8 +2194,21 @@ impl Studio {
         target: BounceTarget,
         options: FreezeOptions,
     ) -> Result<BounceReport, FreezeError> {
+        self.bounce_span(track_id, start_tick, end_tick, target, options, true)
+    }
+
+    pub(crate) fn bounce_span(
+        &mut self,
+        track_id: TrackId,
+        start_tick: Tick,
+        end_tick: Tick,
+        target: BounceTarget,
+        options: FreezeOptions,
+        explicit_range: bool,
+    ) -> Result<BounceReport, FreezeError> {
         let request = BounceRequest {
             track_id,
+            explicit_range,
             start_tick,
             end_tick,
             target,
@@ -2184,6 +2240,7 @@ impl Studio {
             };
             let request = tracks.entry(track_id).or_insert_with(|| BounceRequest {
                 track_id,
+                explicit_range: range.is_some(),
                 start_tick,
                 end_tick,
                 target: BounceTarget::NewAudioTrack { name: None },
@@ -2262,6 +2319,7 @@ impl Studio {
     ) -> Result<(BounceReport, Vec<Command>, RenderedWav), FreezeError> {
         let BounceRequest {
             track_id,
+            explicit_range,
             start_tick,
             end_tick,
             target,
@@ -2324,8 +2382,15 @@ impl Studio {
         if !selected.is_empty() {
             keep_selected_clips(&mut isolated, &selected)?;
         }
-        let has_audible =
-            mask_isolated_track_to_range(&mut isolated, track_id, start_tick, end_tick)?;
+        let loop_inputs =
+            loop_inputs_to_stop(&isolated, track_id, start_tick, end_tick, explicit_range);
+        let has_audible = mask_isolated_track_to_range(
+            &mut isolated,
+            track_id,
+            start_tick,
+            end_tick,
+            &loop_inputs,
+        )?;
         if !has_audible {
             return Err(FreezeError::EmptyTrack(track_id));
         }
@@ -2380,6 +2445,10 @@ impl Studio {
             preroll,
             inserts,
             replacing_notes,
+            (!loop_inputs.is_empty()).then_some(OfflineLoopEnd {
+                frame: end_frame,
+                clips: loop_inputs,
+            }),
         )?;
 
         let mut commands = Vec::new();
@@ -2689,9 +2758,13 @@ impl Studio {
         if let Err(err) = keep_selected_clips(&mut isolated, &selected_set) {
             return Applied::failed(&err);
         }
-        if let Err(err) =
-            mask_isolated_track_to_range(&mut isolated, track_id, start_tick, end_tick)
-        {
+        if let Err(err) = mask_isolated_track_to_range(
+            &mut isolated,
+            track_id,
+            start_tick,
+            end_tick,
+            &BTreeSet::new(),
+        ) {
             return Applied::failed(&err);
         }
         let replacing_notes = match isolate_pre_fx_audio(self, &mut isolated, track_id) {
@@ -2728,6 +2801,7 @@ impl Studio {
             0,
             Vec::new(),
             replacing_notes,
+            None,
         ) {
             Ok(r) => r,
             Err(err) => return Applied::failed(&err),
@@ -2858,12 +2932,13 @@ impl Studio {
         } else {
             false
         };
-        let result = self.bounce_range_in_place(
+        let result = self.bounce_span(
             track,
             start_tick,
             end_tick,
             BounceTarget::NewAudioTrack { name: None },
             FreezeOptions::default(),
+            false,
         );
         if restore_folder {
             self.folder = None;

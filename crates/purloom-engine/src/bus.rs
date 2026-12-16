@@ -1211,6 +1211,12 @@ fn read_pcm_frame(pcm: &Pcm, frame: u64) -> (f32, f32) {
     }
 }
 
+pub(crate) fn loop_edge_peak(clip: &PlanClip, offset: u64) -> f32 {
+    let (mut left, mut right) = ([0.0], [0.0]);
+    add_clip_mixed(clip, clip.start + offset as i64, &mut left, &mut right);
+    left[0].abs().max(right[0].abs())
+}
+
 fn add_clip_mixed(clip: &PlanClip, at: i64, left: &mut [f32], right: &mut [f32]) {
     let offset = (at - clip.start) as u64;
     let block = left.len();

@@ -11,6 +11,10 @@ use super::{Applied, Editor, Scene, ViewContext};
 
 mod loop_split;
 
+pub(crate) fn is_plain_loop(project: &Project, clip: &Clip) -> bool {
+    loop_split::plain_loop(project, clip).is_some()
+}
+
 pub(super) const TAKE_SPLIT_HINT: &str = "所选片段属于录音分轨，请先合成分轨或并轨到新音轨。";
 
 fn selected_clips(editor: &Editor, project: &Project) -> Vec<Clip> {
@@ -659,7 +663,7 @@ impl Editor {
             .iter()
             .filter_map(|id| project.clips().get(id))
         {
-            if loop_split::plain_loop(project, clip).is_some() {
+            if is_plain_loop(project, clip) {
                 audio |= clip.start < self.play_start
                     && warped_clip_end(project, clip).is_some_and(|end| self.play_start < end);
                 continue;

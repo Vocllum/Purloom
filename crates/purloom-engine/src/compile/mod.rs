@@ -50,6 +50,7 @@ pub use pass::{
 pub use pass::{compile_with_edge_fade, compile_with_event_limit};
 use pdc::GraphCompileSummary;
 pub use prepare::prepare_assets;
+pub use sources::OfflineLoopEnd;
 pub(in crate::compile) use sources::Sources;
 pub use time::{place_clip, Placement};
 pub use upgrade::{
@@ -83,29 +84,32 @@ enum ClipFades {
 
 impl ClipFades {
     fn for_slice(self, rate: u32, pcm: &Pcm, slice: Placement) -> (u32, u32) {
+        self.for_edges(rate, slice.frames, |at| {
+            needs_edge_fade(pcm, slice.pcm_start + at)
+        })
+    }
+
+    fn for_edges(self, rate: u32, len: u64, needs: impl Fn(u64) -> bool) -> (u32, u32) {
         let (frames, mode) = match self {
             Self::Project(fades) => (
-                time::edge_fade_frames(rate, fades.length_us, slice.frames),
+                time::edge_fade_frames(rate, fades.length_us, len),
                 fades.mode,
             ),
             Self::OverrideMs(ms) => (
-                time::edge_fade_override_frames(rate, ms, slice.frames),
+                time::edge_fade_override_frames(rate, ms, len),
                 EdgeFadeMode::Always,
             ),
         };
         match mode {
             EdgeFadeMode::OnDemand if frames > 0 => {
                 let fade = |frame| {
-                    if needs_edge_fade(pcm, frame) {
+                    if needs(frame) {
                         frames
                     } else {
                         0
                     }
                 };
-                (
-                    fade(slice.pcm_start),
-                    fade(slice.pcm_start + slice.frames - 1),
-                )
+                (fade(0), fade(len - 1))
             }
             EdgeFadeMode::Always | EdgeFadeMode::OnDemand => (frames, frames),
         }

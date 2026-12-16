@@ -1645,40 +1645,46 @@ impl V2Controller {
             }
         }
         let cid = ClipId(self.workbench.vm.selected_clip_id);
-        let (tid, start, end) = if let Some(&ac) = self.studio.project().clips().get(&cid) {
-            let end = self
-                .studio
-                .project()
-                .clip_end(cid)
-                .unwrap_or_else(|| Tick(ac.start.0 + self.studio.bar_ticks().max(960)));
-            (ac.track, ac.start, end)
-        } else if let Some(nc) = self.studio.project().note_clip(cid) {
-            (
-                nc.track,
-                nc.start,
-                Tick(nc.start.0.saturating_add(nc.length.0)),
-            )
-        } else {
-            let selected = self.workbench.vm.selected_track_id;
-            let Some(tid) = self
-                .resolve_target_audio_or_inst_track()
-                .filter(|id| selected == 0 || id.0 == selected)
-            else {
-                self.record_error("请选择要并轨的音频轨或乐器轨");
-                return false;
+        let (tid, start, end, explicit_range) =
+            if let Some(&ac) = self.studio.project().clips().get(&cid) {
+                let end = self
+                    .studio
+                    .project()
+                    .clip_end(cid)
+                    .unwrap_or_else(|| Tick(ac.start.0 + self.studio.bar_ticks().max(960)));
+                (ac.track, ac.start, end, false)
+            } else if let Some(nc) = self.studio.project().note_clip(cid) {
+                (
+                    nc.track,
+                    nc.start,
+                    Tick(nc.start.0.saturating_add(nc.length.0)),
+                    false,
+                )
+            } else {
+                let selected = self.workbench.vm.selected_track_id;
+                let Some(tid) = self
+                    .resolve_target_audio_or_inst_track()
+                    .filter(|id| selected == 0 || id.0 == selected)
+                else {
+                    self.record_error("请选择要并轨的音频轨或乐器轨");
+                    return false;
+                };
+                let (start, end) = comp_or_track_range(&self.studio, tid);
+                (tid, start, end, true)
             };
-            let (start, end) = comp_or_track_range(&self.studio, tid);
-            (tid, start, end)
-        };
         let target = if replace_on_track {
             BounceTarget::ReplaceOnTrack
         } else {
             BounceTarget::NewAudioTrack { name: None }
         };
-        match self
-            .studio
-            .bounce_range_in_place(tid, start, end, target, FreezeOptions::default())
-        {
+        match self.studio.bounce_span(
+            tid,
+            start,
+            end,
+            target,
+            FreezeOptions::default(),
+            explicit_range,
+        ) {
             Ok(report) => {
                 self.select_clip_in_app(report.clip_id.0);
                 self.record_notice(format!("Bounced to {}", report.rel_path));

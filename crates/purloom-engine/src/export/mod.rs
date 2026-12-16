@@ -13,8 +13,8 @@ use purloom_devices::ModuleRegistry;
 use crate::plan::MAX_PLAN_FRAMES;
 use crate::{
     compile_with_edge_fade, compile_with_insert_layout, compile_with_project_fades, prepare_assets,
-    render_blocks, BypassPolicy, CompileError, Compiled, Diagnostic, DiagnosticKind, EngineConfig,
-    GraphDiag, HostedPluginSlot, PluginStatus, RenderError,
+    render_blocks, CompileError, Compiled, Diagnostic, DiagnosticKind, EngineConfig, GraphDiag,
+    HostedPluginSlot, OfflineLoopEnd, PluginStatus, RenderError,
 };
 
 mod heard;
@@ -281,6 +281,21 @@ pub fn compile_offline_mix(
     rate: u32,
     inserts: Vec<HostedPluginSlot>,
 ) -> Result<(Compiled, OfflineInsertGuard), ExportError> {
+    compile_offline_mix_with_loop_end(project, store, registry, rate, inserts, None)
+}
+
+/// Compile an isolated range print. Stop the designated inputs before effects, not the rendered tail.
+pub fn compile_offline_mix_with_loop_end(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    inserts: Vec<HostedPluginSlot>,
+    loop_end: Option<OfflineLoopEnd>,
+) -> Result<(Compiled, OfflineInsertGuard), ExportError> {
+    if loop_end.as_ref().is_some_and(|end| !end.valid_for(project)) {
+        return Err(io::Error::other("只能在未变形的普通循环片段上设置并轨输入范围。").into());
+    }
     let mut latencies = BTreeMap::new();
     let mut note_inputs = BTreeSet::new();
     let mut monitors = Vec::with_capacity(inserts.len());
@@ -294,7 +309,7 @@ pub fn compile_offline_mix(
         }
         monitors.push((slot.descriptor().stable_id.clone(), latency, slot.monitor()));
     }
-    let mut compiled = if latencies.is_empty() {
+    let mut compiled = if latencies.is_empty() && loop_end.is_none() {
         compile_with_project_fades(project, store, registry, rate)
     } else {
         compile_with_insert_layout(
@@ -302,7 +317,7 @@ pub fn compile_offline_mix(
             store,
             registry,
             rate,
-            BypassPolicy::LatencyPreservingBypass,
+            loop_end,
             &latencies,
             &note_inputs,
         )

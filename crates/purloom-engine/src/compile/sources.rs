@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use purloom_audio_io::{
@@ -38,7 +38,37 @@ pub(super) fn clip_muted(project: &Project, id: ClipId) -> bool {
     project.clip_mix_props(id).is_some_and(|mix| mix.muted)
 }
 
+/// Exclusive boundary for ordinary, active arrangement loops before inserts and PDC.
+pub struct OfflineLoopEnd {
+    pub frame: i64,
+    pub clips: BTreeSet<ClipId>,
+}
+
+impl OfflineLoopEnd {
+    pub(crate) fn valid_for(&self, project: &Project) -> bool {
+        self.clips.iter().all(|&id| {
+            project
+                .clips()
+                .get(&id)
+                .is_some_and(|c| c.stretch_length.is_none())
+                && project
+                    .clip_mix_props(id)
+                    .is_some_and(|mix| mix.loop_enabled && !mix.muted)
+                && project
+                    .clip_warp_spec(id)
+                    .is_none_or(|w| w.mode == WarpStretchMode::Off)
+        }) && !project.take_lanes().values().any(|lane| {
+            lane.source_clip.is_some_and(|id| self.clips.contains(&id))
+                || lane
+                    .active_ranges
+                    .iter()
+                    .any(|(_, _, id)| self.clips.contains(id))
+        })
+    }
+}
+
 pub(super) struct Sources<'a> {
+    pub(super) loop_end: Option<OfflineLoopEnd>,
     pub(super) project: &'a Project,
     pub(super) store: &'a AssetStore,
     pub(super) rate: u32,
@@ -53,6 +83,7 @@ impl<'a> Sources<'a> {
             project,
             store,
             rate,
+            loop_end: None,
             resolved: BTreeMap::new(),
             stretches: StretchPass::default(),
             pool_cache: BTreeMap::new(),
@@ -76,6 +107,11 @@ impl<'a> Sources<'a> {
     ) -> Option<(PlanClip, Option<WarpedAudioPlayer<ClipWarpSource>>)> {
         if clip_muted(self.project, clip.id) {
             return None;
+        }
+        if let Some(end) = &mut self.loop_end {
+            if end.frame == view.frame_at(clip.start) && end.clips.remove(&clip.id) {
+                return None;
+            }
         }
         match self.clip_audio(view, clip, diagnostics) {
             Ok(audio) => audio.map(|(pcm, slice)| {
@@ -141,7 +177,38 @@ impl<'a> Sources<'a> {
                     player.set_loop_frames(0, loop_len.clamp(1, timeline_frames.max(1)));
                 }
 
-                let (legacy_in, legacy_out) = edge_fades.for_slice(view.rate(), &pcm, slice);
+                let full_frames = timeline_frames;
+                if let Some(end) = &mut self.loop_end {
+                    if end.frame > slice.start && end.clips.remove(&clip.id) {
+                        timeline_frames =
+                            timeline_frames.min(end.frame.saturating_sub(slice.start) as u64);
+                    }
+                }
+                let mut plan = PlanClip {
+                    pcm,
+                    start: slice.start,
+                    pcm_start: slice.pcm_start,
+                    frames: timeline_frames,
+                    fade_in: 0,
+                    fade_out: 0,
+                    gain: 1.0,
+                    fade_in_curve,
+                    fade_out_curve,
+                    reverse: mix.reverse,
+                    loop_frames,
+                    pitch_semitones: mix.pitch_semitones,
+                };
+                let (legacy_in, legacy_out) = if timeline_frames < full_frames {
+                    edge_fades.for_edges(view.rate(), timeline_frames, |at| {
+                        if at == 0 {
+                            super::needs_edge_fade(&plan.pcm, slice.pcm_start)
+                        } else {
+                            crate::bus::loop_edge_peak(&plan, at) > super::EDGE_FADE_PEAK
+                        }
+                    })
+                } else {
+                    edge_fades.for_slice(view.rate(), &plan.pcm, slice)
+                };
                 let raw_in = if mix.fade_in_ticks.0 > 0 {
                     let f_end =
                         view.frame_at(Tick(clip.start.0.saturating_add(mix.fade_in_ticks.0)));
@@ -168,23 +235,10 @@ impl<'a> Sources<'a> {
                     .min(timeline_frames.saturating_sub(u64::from(fade_in)))
                     .min(u64::from(u32::MAX)) as u32;
 
-                (
-                    PlanClip {
-                        pcm,
-                        start: slice.start,
-                        pcm_start: slice.pcm_start,
-                        frames: timeline_frames,
-                        fade_in,
-                        fade_out,
-                        gain,
-                        fade_in_curve,
-                        fade_out_curve,
-                        reverse: mix.reverse,
-                        loop_frames,
-                        pitch_semitones: mix.pitch_semitones,
-                    },
-                    warped_player,
-                )
+                plan.gain = gain;
+                plan.fade_in = fade_in;
+                plan.fade_out = fade_out;
+                (plan, warped_player)
             }),
             Err(kind) => {
                 diagnostics.push(Diagnostic::new(Subject::Clip(clip.id), kind));
