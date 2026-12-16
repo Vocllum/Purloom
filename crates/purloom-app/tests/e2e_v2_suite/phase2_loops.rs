@@ -86,19 +86,23 @@ fn pump_ctrl_until(
 }
 
 pub(super) fn render_project_offline(ctrl: &V2Controller, frames: u64) -> Vec<f32> {
+    render_project_at_rate(ctrl, frames, SAMPLE_RATE)
+}
+
+pub(super) fn render_project_at_rate(ctrl: &V2Controller, frames: u64, rate: u32) -> Vec<f32> {
     let project = ctrl.studio().project();
     let folder = ctrl
         .studio()
         .folder()
         .expect("project folder must exist for offline render");
     let mut store = AssetStore::new(folder.to_path_buf(), DEFAULT_BUDGET_BYTES);
-    prepare_assets(project, &mut store, SAMPLE_RATE).expect("prepare_assets");
+    prepare_assets(project, &mut store, rate).expect("prepare_assets");
     let registry = ModuleRegistry::builtin();
-    let compiled = compile_with_project_fades(project, &store, &registry, SAMPLE_RATE)
+    let compiled = compile_with_project_fades(project, &store, &registry, rate)
         .expect("compile_with_project_fades");
     let mut out = Vec::with_capacity((frames as usize) * 2);
     render_blocks(
-        EngineConfig::new(SAMPLE_RATE),
+        EngineConfig::new(rate),
         compiled.plan,
         0,
         frames,

@@ -1695,6 +1695,7 @@ fn build_replace_range_commands(
     start_tick: Tick,
     end_tick: Tick,
     sim: &mut Project,
+    split_rate: Option<u32>,
 ) -> Result<(Vec<Command>, usize), FreezeError> {
     let ids = project
         .clips_on_track(track_id)
@@ -1710,8 +1711,16 @@ fn build_replace_range_commands(
         )
         .collect::<Vec<_>>();
     let replaced = ids.len();
-    let plan = RangePlan::build(ids, sim, track_id, start_tick, end_tick, RangeEdit::Delete)
-        .map_err(FreezeError::Edit)?;
+    let plan = RangePlan::build(
+        ids,
+        sim,
+        track_id,
+        start_tick,
+        end_tick,
+        RangeEdit::Delete,
+        split_rate,
+    )
+    .map_err(FreezeError::Edit)?;
     *sim = plan.preview;
     let commands = plan.commands;
     Ok((commands, replaced))
@@ -2467,6 +2476,7 @@ impl Studio {
                     start_tick,
                     end_tick,
                     sim,
+                    self.audio().and_then(|status| status.rate),
                 ) {
                     Ok(res) => res,
                     Err(err) => {
@@ -2519,6 +2529,7 @@ impl Studio {
                 lo,
                 hi,
                 RangeEdit::Split,
+                self.audio().and_then(|status| status.rate),
             ) {
                 Ok(plan) => plan,
                 Err(err) => return Applied::failed(&err),

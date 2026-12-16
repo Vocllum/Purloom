@@ -2138,6 +2138,7 @@ impl V2Controller {
                 lo,
                 hi,
                 crate::editor::RangeEdit::Split,
+                self.studio.audio().and_then(|status| status.rate),
             ) {
                 Ok(plan) => plan,
                 Err(err) => {

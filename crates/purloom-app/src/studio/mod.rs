@@ -691,7 +691,9 @@ impl Studio {
         if !self.is_open() {
             return refused();
         }
+        self.editor.split_rate = self.audio().and_then(|status| status.rate);
         let applied = run(&mut self.editor, &mut self.project, &mut self.history);
+        self.editor.split_rate = None;
         self.settle(applied)
     }
 

@@ -1,0 +1,365 @@
+use std::collections::BTreeMap;
+use std::fs;
+
+use crate::harness::{SilentE2eApp, TempDir};
+use crate::phase2_loops::{render_project_at_rate, render_project_offline};
+use purloom_app::studio::{Services, Studio};
+use purloom_audio_io::{encode_wav, import_wav_into, Dither, OutputFormat};
+use purloom_core::{
+    save_atomic, ClipId, ClipMixProps, Command, EdgeFadeMode, EdgeFades, Project, Tick, TrackId,
+};
+use purloom_engine::EXPORT_RATES;
+use purloom_features::{V2Action, ViewMode};
+
+fn fixture(dir: &TempDir, rate: u32, reverse: bool, other: bool) -> (SilentE2eApp, ClipId) {
+    let mut studio = Studio::from_project(
+        Project::new(),
+        BTreeMap::new(),
+        dir.path().into(),
+        Services::headless(),
+    );
+    let _ = studio.commit(Command::SetEdgeFades(EdgeFades {
+        length_us: 0,
+        mode: EdgeFadeMode::Always,
+    }));
+    let offset = if rate == 48000 { 137 } else { 0 };
+    let period = (rate / 20) as usize;
+    let src = dir.child("phrase.wav");
+    let mut samples = vec![0.75; offset * 2];
+    for n in 0..3 * period {
+        let x = [0.5, -0.5, 0.25][n / period];
+        samples.extend_from_slice(&[x, (n as f32 - period as f32) / 8192.]);
+    }
+    fs::write(
+        &src,
+        encode_wav(&samples, 2, rate, OutputFormat::Float32, Dither::None).unwrap(),
+    )
+    .unwrap();
+    let imported = import_wav_into(dir.path(), &src, studio.project()).unwrap();
+    assert!(studio.commit(imported.add_asset()).changed);
+    let asset = *studio.project().assets().keys().next().unwrap();
+    let mut add = |name: &str| {
+        let track = TrackId(
+            studio
+                .commit(Command::AddTrack { name: name.into() })
+                .changes
+                .created[0],
+        );
+        studio
+            .create_audio_clip(
+                track,
+                asset,
+                if rate == 48000 { Tick(0) } else { Tick(1) },
+                offset as i64,
+                (3 * period) as i64,
+            )
+            .unwrap()
+    };
+    if other {
+        add("First");
+    }
+    let id = add("Loop");
+    assert!(
+        studio
+            .set_clip_mix_props(
+                id,
+                Some(ClipMixProps {
+                    reverse,
+                    loop_enabled: true,
+                    loop_length_ticks: Some(Tick(96)),
+                    ..Default::default()
+                })
+            )
+            .changed
+    );
+    save_atomic(studio.project(), dir.child("project.purloom")).unwrap();
+    drop(studio);
+    let mut app = SilentE2eApp::open_folder(dir.path()).unwrap();
+    app.set_viewport(960, 600, 1.);
+    app.workbench_mut().vm.view_mode = ViewMode::Arrange;
+    app.dispatch(&[V2Action::SelectClip(id.0)]);
+    (app, id)
+}
+
+fn pcm(app: &SilentE2eApp) -> Vec<f32> {
+    render_project_offline(app.app().controller(), 18000)
+}
+
+#[test]
+fn split_keeps_loop_phase_on_both_sides_after_move_reopen_and_undo() {
+    for reverse in [false, true] {
+        for cut in [96, 192, 216, 224] {
+            let dir = TempDir::new("loop-split");
+            let (mut app, id) = fixture(&dir, 48000, reverse, false);
+            let orig = pcm(&app);
+            let export = |a: &SilentE2eApp, r: u32| {
+                render_project_at_rate(a.app().controller(), u64::from(r) * 3 / 8, r)
+            };
+            let exports = EXPORT_RATES.map(|r| export(&app, r));
+            if reverse && cut == 216 {
+                let p = app.studio().project();
+                let clip = p.clips()[&id];
+                let view = p.tempo_map().at_rate(88_200).unwrap();
+                let tail = purloom_core::Clip {
+                    start: Tick(cut),
+                    source_frames: 1800,
+                    ..clip
+                };
+                let span = purloom_engine::place_clip(&view, &tail, 48_000, 14_000).unwrap();
+                assert_eq!(span.start + span.frames as i64, 13_229);
+                assert_eq!(view.frame_at(Tick(288)), 13_230);
+                assert_refusal(&mut app, V2Action::SplitSelectedAt(cut), "并轨");
+                for (r, expected) in EXPORT_RATES.into_iter().zip(exports) {
+                    assert!(export(&app, r) == expected);
+                }
+                continue;
+            }
+            assert_eq!(orig[0], 0.5);
+            assert_eq!(&orig[..4800], &orig[4800..9600]);
+            app.dispatch(&[V2Action::SplitSelectedAt(cut)]);
+            assert_eq!(
+                app.studio().project().clips().len(),
+                2,
+                "{cut} {:?}",
+                app.app().last_error()
+            );
+            assert!(
+                pcm(&app) == orig,
+                "loop phase changed: {cut}, reverse={reverse}"
+            );
+            for (r, expected) in EXPORT_RATES.into_iter().zip(&exports) {
+                assert!(
+                    export(&app, r) == *expected,
+                    "{cut}, reverse={reverse} changed the {r} Hz export"
+                );
+            }
+            let right = *app
+                .studio()
+                .project()
+                .clips()
+                .values()
+                .find(|c| c.id != id)
+                .unwrap();
+            assert_eq!(right.start, Tick(cut));
+            assert!(
+                app.studio_mut()
+                    .commit(Command::MoveClip {
+                        id: right.id,
+                        track: right.track,
+                        start: Tick(400)
+                    })
+                    .changed
+            );
+            let moved = pcm(&app);
+            for (r, expected) in EXPORT_RATES.into_iter().zip(&exports) {
+                let view = app.studio().project().tempo_map().at_rate(r).unwrap();
+                let pos = |tick| 2 * view.frame_at(Tick(tick)) as usize;
+                let after = export(&app, r);
+                let part = &expected[pos(cut)..pos(288)];
+                assert!(
+                    after[pos(400)..pos(400) + part.len()] == *part,
+                    "{cut}, reverse={reverse} moved at {r} Hz"
+                );
+            }
+            let expect = &orig[50 * cut as usize..14400];
+            assert!(
+                moved[20000..20000 + expect.len()] == *expect,
+                "wrong moved phase: {cut}, reverse={reverse}"
+            );
+            save_atomic(app.studio().project(), dir.child("project.purloom")).unwrap();
+            let reopened = SilentE2eApp::open_folder(dir.path()).unwrap();
+            assert!(pcm(&reopened) == moved);
+            for action in [V2Action::Undo, V2Action::Undo, V2Action::Redo] {
+                app.dispatch(&[action]);
+                assert!(pcm(&app) == orig);
+            }
+            app.dispatch(&[V2Action::Redo]);
+            assert!(pcm(&app) == moved);
+        }
+    }
+}
+
+fn assert_refusal(app: &mut SilentE2eApp, action: V2Action, reason: &str) {
+    let orig = pcm(app);
+    let p = app.studio().project().snapshot();
+    let revision = app.studio().revision();
+    let history = |a: &SilentE2eApp| {
+        (
+            a.studio().history().undo_len(),
+            a.studio().history().redo_len(),
+        )
+    };
+    let depth = history(app);
+    app.dispatch(&[action]);
+    assert_eq!(app.studio().project().clips(), p.clips());
+    assert_eq!(app.studio().project().next_id(), p.next_id());
+    assert_eq!(app.studio().revision(), revision);
+    assert_eq!(history(app), depth);
+    assert!(pcm(app) == orig);
+    let toast = app
+        .workbench()
+        .active_toast()
+        .expect("show why no clip was cut");
+    assert!(
+        toast.is_error && toast.message.contains(reason),
+        "{toast:?}"
+    );
+    assert_eq!(app.app().last_error(), Some(toast.message.as_str()));
+    let dismiss = purloom_ui_core::WidgetId::named("shell.toast.dismiss");
+    let bounds = app.require_hit(dismiss);
+    assert!(
+        bounds.x >= 0.0 && bounds.y >= 0.0 && bounds.right() <= 960. && bounds.bottom() <= 600.,
+        "{bounds:?}"
+    );
+    app.click_widget(dismiss);
+    assert!(app.workbench().active_toast().is_none());
+    assert_eq!(history(app), depth);
+}
+
+#[test]
+fn crossing_the_loop_origin_refuses_the_entire_selection_before_mutation() {
+    let dir = TempDir::new("loop-multi");
+    let (mut app, id) = fixture(&dir, 48000, true, true);
+    let members: Vec<_> = app.studio().project().clips().keys().map(|c| c.0).collect();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[1], id.0);
+    assert!(
+        app.studio_mut()
+            .commit(Command::SetClipMixProps {
+                clip: id,
+                props: None
+            })
+            .changed
+    );
+    assert!(app.studio_mut().undo().changed);
+    assert_eq!(app.studio().history().redo_len(), 1);
+    app.dispatch(&[V2Action::SetPlayheadTick(24.)]);
+    for action in [V2Action::SplitSelectedClip, V2Action::SplitSelectedAt(120)] {
+        let vm = &mut app.workbench_mut().vm;
+        vm.selected_clip_id = members[0];
+        vm.selected_clip_ids = members.clone();
+        assert_eq!(vm.effective_selected_clip_ids(), members);
+        assert_refusal(&mut app, action, "循环边界");
+    }
+    app.dispatch(&[V2Action::SplitSelectedAt(96)]);
+    assert_eq!(app.studio().project().clips().len(), 4);
+    assert_eq!(app.studio().history().undo_len(), 1);
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(app.studio().project().clips().len(), 2);
+}
+
+#[test]
+fn a_resampled_loop_must_not_borrow_a_sample_at_the_cut() {
+    let dir = TempDir::new("loop-rate");
+    let (mut app, _) = fixture(&dir, 44100, false, false);
+    assert_refusal(&mut app, V2Action::SplitSelectedAt(217), "并轨");
+}
+#[test]
+fn linked_nested_and_pitched_loops_do_not_split_other_material() {
+    for reason in ["链接", "容器", "并轨"] {
+        let dir = TempDir::new("loop-boundary");
+        let (mut app, id) = fixture(&dir, 48000, false, false);
+        let track = app.studio().project().clips()[&id].track;
+        let op = match reason {
+            "链接" => Command::DuplicateClipLinked {
+                id,
+                track,
+                start: Tick(400),
+            },
+            "容器" => Command::NestClipsToContainer {
+                track,
+                children: vec![id],
+            },
+            _ => Command::SetClipMixProps {
+                clip: id,
+                props: Some(ClipMixProps {
+                    pitch_semitones: 7.,
+                    ..*app.studio().project().clip_mix_props(id).unwrap()
+                }),
+            },
+        };
+        assert!(app.studio_mut().commit(op).changed, "{reason}");
+        app.dispatch(&[V2Action::SelectClip(id.0)]);
+        assert_refusal(&mut app, V2Action::SplitSelectedAt(96), reason);
+    }
+}
+
+#[test]
+fn an_implicit_full_length_loop_still_splits_like_a_reversed_take() {
+    let dir = TempDir::new("loop-implicit");
+    let (mut app, id) = fixture(&dir, 48000, true, false);
+    let props = ClipMixProps {
+        loop_enabled: true,
+        reverse: true,
+        ..Default::default()
+    };
+    assert!(app.studio_mut().set_clip_mix_props(id, Some(props)).changed);
+    let original = pcm(&app);
+    app.dispatch(&[V2Action::SelectClip(id.0), V2Action::SplitSelectedAt(96)]);
+    assert_eq!(app.studio().project().clips().len(), 2);
+    assert!(pcm(&app) == original);
+}
+
+#[test]
+fn split_checks_the_negotiated_output_rate_even_when_the_project_rate_did_not_change() {
+    use purloom_app::{PlaybackPort, PlaybackStatus};
+    struct SimulatedOutput(PlaybackStatus);
+    impl PlaybackPort for SimulatedOutput {
+        fn play_from(&mut self, tick: Tick) {
+            self.0.position = tick;
+            self.0.playing = true;
+        }
+        fn stop(&mut self) -> Tick {
+            self.0.playing = false;
+            self.0.position
+        }
+        fn seek(&mut self, at: Tick) {
+            self.0.position = at;
+        }
+        fn set_loop(&mut self, _: Option<purloom_core::LoopRange>) {}
+        fn project_changed(&mut self, _: &Project, _: &purloom_core::ChangeSet) {}
+        fn poll(&mut self) {}
+        fn status(&mut self) -> PlaybackStatus {
+            self.0.clone()
+        }
+        fn take_peaks(&mut self) -> [f32; 2] {
+            [0.; 2]
+        }
+    }
+    for reverse in [false, true] {
+        for (action, range) in [
+            (V2Action::SplitSelectedAt(224), false),
+            (V2Action::SplitSelectedClip, false),
+            (V2Action::SplitSelectedClip, true),
+        ] {
+            let dir = TempDir::new("loop-output");
+            let (mut app, id) = fixture(&dir, 48000, reverse, false);
+            let mut report = app.studio().audio().unwrap().clone();
+            report.rate = Some(32000);
+            app.studio_mut()
+                .attach_playback(Box::new(SimulatedOutput(report.clone())));
+            app.tick();
+            assert_eq!(app.studio().audio().unwrap().rate, Some(32000));
+            assert_eq!(app.studio().project().preferred_sample_rate(), 48000);
+            let output =
+                |a: &SilentE2eApp| render_project_at_rate(a.app().controller(), 5000, 32000);
+            let orig = output(&app);
+            app.dispatch(&[V2Action::SetPlayheadTick(224.)]);
+            if range {
+                let track = app.studio().project().clips()[&id].track;
+                app.workbench_mut().arranger_range = Some((track.0, 96., 224.));
+            }
+            assert_refusal(&mut app, action, "并轨");
+            assert!(orig == output(&app));
+            app.workbench_mut().arranger_range = None;
+            report.rate = Some(48000);
+            app.studio_mut()
+                .attach_playback(Box::new(SimulatedOutput(report)));
+            app.tick();
+            let full = pcm(&app);
+            app.dispatch(&[V2Action::SelectClip(id.0), V2Action::SplitSelectedAt(224)]);
+            assert_eq!(app.studio().project().clips().len(), 2);
+            assert!(pcm(&app) == full);
+        }
+    }
+}

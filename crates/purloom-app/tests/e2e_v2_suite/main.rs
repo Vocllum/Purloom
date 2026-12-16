@@ -15,6 +15,7 @@ mod clip_edges;
 mod dock_scroll;
 mod dock_value;
 mod harness;
+mod loop_split;
 mod mpe_render;
 mod multi_clip;
 mod phase2_loops;

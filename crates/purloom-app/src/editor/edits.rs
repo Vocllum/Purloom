@@ -9,6 +9,8 @@ use super::drag::Drag;
 use super::geometry::step_at;
 use super::{Applied, Editor, Scene, ViewContext};
 
+mod loop_split;
+
 pub(super) const TAKE_SPLIT_HINT: &str = "所选片段属于录音分轨，请先合成分轨或并轨到新音轨。";
 
 fn selected_clips(editor: &Editor, project: &Project) -> Vec<Clip> {
@@ -471,9 +473,10 @@ pub(super) fn split_commands(
     project: &Project,
     clip: &Clip,
     at: Tick,
+    rate: Option<u32>,
 ) -> Result<Option<Vec<Command>>, &'static str> {
     let mut next_id = project.next_id();
-    split_commands_with_next_id(project, clip, at, &mut next_id)
+    split_commands_with_next_id(project, clip, at, &mut next_id, rate)
 }
 
 fn split_commands_with_next_id(
@@ -481,6 +484,7 @@ fn split_commands_with_next_id(
     clip: &Clip,
     at: Tick,
     next_id: &mut u64,
+    rate: Option<u32>,
 ) -> Result<Option<Vec<Command>>, &'static str> {
     let Some(end) = warped_clip_end(project, clip) else {
         return Ok(None);
@@ -493,7 +497,8 @@ fn split_commands_with_next_id(
     {
         return Err("变速锚点跨过了速度变化，分割会导致声音错位。此次未分割。");
     }
-    Ok(build_split(project, clip, at, end, next_id))
+    let loop_offsets = loop_split::source_offsets(project, clip, at, rate)?;
+    Ok(build_split(project, clip, at, end, next_id, loop_offsets))
 }
 
 fn build_split(
@@ -502,6 +507,7 @@ fn build_split(
     at: Tick,
     end: Tick,
     next_id: &mut u64,
+    loop_offsets: Option<(i64, i64)>,
 ) -> Option<Vec<Command>> {
     let active_warp = project
         .clip_warp_spec(clip.id)
@@ -514,8 +520,12 @@ fn build_split(
     }
     let first = split_frame - clip.source_offset;
     let rest = source_end - split_frame;
-    let left_offset = source_window_start(project, clip, clip.source_offset, first);
-    let right_offset = source_window_start(project, clip, split_frame, rest);
+    let (left_offset, right_offset) = loop_offsets.unwrap_or_else(|| {
+        (
+            source_window_start(project, clip, clip.source_offset, first),
+            source_window_start(project, clip, split_frame, rest),
+        )
+    });
     let right_id = ClipId(*next_id);
     *next_id = next_id.checked_add(1)?;
 
@@ -649,7 +659,12 @@ impl Editor {
             .iter()
             .filter_map(|id| project.clips().get(id))
         {
-            let Ok(plan) = split_commands(project, clip, self.play_start) else {
+            if loop_split::plain_loop(project, clip).is_some() {
+                audio |= clip.start < self.play_start
+                    && warped_clip_end(project, clip).is_some_and(|end| self.play_start < end);
+                continue;
+            }
+            let Ok(plan) = split_commands(project, clip, self.play_start, self.split_rate) else {
                 return false;
             };
             audio |= plan.is_some();
@@ -772,10 +787,12 @@ impl Editor {
         let mut next_id = project.next_id();
         let mut commands = Vec::new();
         for clip in &clips {
-            let plan = match split_commands_with_next_id(project, clip, at, &mut next_id) {
-                Ok(plan) => plan,
-                Err(reason) => return Applied::failed(&reason),
-            };
+            let plan =
+                match split_commands_with_next_id(project, clip, at, &mut next_id, self.split_rate)
+                {
+                    Ok(plan) => plan,
+                    Err(reason) => return Applied::failed(&reason),
+                };
             if let Some(split) = plan {
                 if project.clip_referenced_by_take_lane(clip.id) {
                     return Applied::failed(&TAKE_SPLIT_HINT);

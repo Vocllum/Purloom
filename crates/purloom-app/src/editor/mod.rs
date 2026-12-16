@@ -185,6 +185,7 @@ pub struct Editor {
     context_menu: Option<(ContextTarget, Point)>,
     reveal: Option<TrackId>,
     loop_enabled: bool,
+    pub(crate) split_rate: Option<u32>,
 }
 
 impl Default for Editor {
@@ -206,6 +207,7 @@ impl Default for Editor {
             context_menu: None,
             reveal: None,
             loop_enabled: false,
+            split_rate: None,
         }
     }
 }

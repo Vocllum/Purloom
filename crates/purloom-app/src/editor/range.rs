@@ -14,6 +14,7 @@ pub(crate) struct RangePlan {
     pub preview: Project,
     pub commands: Vec<Command>,
     pub selected: Vec<ClipId>,
+    split_rate: Option<u32>,
 }
 
 impl RangePlan {
@@ -46,7 +47,8 @@ impl RangePlan {
     fn split(&mut self, id: ClipId, at: Tick) -> Result<ClipId, String> {
         let command = if let Some(clip) = self.preview.clips().get(&id) {
             Command::Batch(
-                split_commands(&self.preview, clip, at)?.ok_or("区间边界无法映射到有效的音频帧")?,
+                split_commands(&self.preview, clip, at, self.split_rate)?
+                    .ok_or("区间边界无法映射到有效的音频帧")?,
             )
         } else {
             Command::SplitNoteClip { id, at }
@@ -145,6 +147,7 @@ impl Editor {
             lo,
             hi,
             edit,
+            self.split_rate,
         ) {
             Ok(plan) => plan,
             Err(err) => return Applied::failed(&err),
@@ -165,6 +168,7 @@ impl RangePlan {
         lo: Tick,
         hi: Tick,
         edit: RangeEdit,
+        split_rate: Option<u32>,
     ) -> Result<RangePlan, String> {
         if lo.0 < 0 || hi <= lo || hi.0 > purloom_core::MAX_TIME {
             return Err("所选区间超出工程时间范围".into());
@@ -173,6 +177,7 @@ impl RangePlan {
             preview: project.snapshot(),
             commands: Vec::new(),
             selected: Vec::new(),
+            split_rate,
         };
         for id in ids {
             plan.edit(id, track, lo, hi, edit)?;
