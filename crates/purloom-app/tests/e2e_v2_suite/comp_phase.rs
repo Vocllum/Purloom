@@ -115,6 +115,10 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn assert_refused(app: &mut SilentE2eApp, dir: &TempDir, rate: u32) {
+    refusal_reason(app, dir, rate, &["手动「拼接为新片段」", "可能叠播"]);
+}
+
+fn refusal_reason(app: &mut SilentE2eApp, dir: &TempDir, rate: u32, words: &[&str]) {
     let p = app.studio().project().snapshot();
     let before = files(dir.path());
     let history = |app: &SilentE2eApp| {
@@ -141,8 +145,7 @@ fn assert_refused(app: &mut SilentE2eApp, dir: &TempDir, rate: u32) {
     assert!(
         toast.is_error
             && toast.message.contains("分轨未改")
-            && toast.message.contains("手动「拼接为新片段」")
-            && toast.message.contains("可能叠播"),
+            && words.iter().all(|&word| toast.message.contains(word)),
         "{toast:?}"
     );
     assert_eq!(app.app().last_error(), Some(toast.message.as_str()));
@@ -260,4 +263,24 @@ fn disabling_auto_crossfades_keeps_the_last_duration_but_does_not_apply_it() {
             );
         }
     }
+}
+
+#[test]
+fn partial_dormant_warp_shows_a_safe_alternative_before_removing_lanes() {
+    let dir = TempDir::new("comp-dormant-pins");
+    let (mut app, track) = fixture(&dir, false);
+    let studio = app.studio_mut();
+    let id = studio.take_lanes(track)[0].source_clip.unwrap();
+    let warp = purloom_core::ClipWarpSpec {
+        pins: vec![purloom_core::WarpPin {
+            source_frame: 2_400,
+            song_tick: Tick(96),
+            locked: true,
+        }],
+        ..Default::default()
+    };
+    assert!(studio.set_clip_warp_spec(id, Some(warp.clone())).changed);
+    app.tick();
+    refusal_reason(&mut app, &dir, 48_000, &["Warp", "整段"]);
+    assert_eq!(app.studio().clip_warp_spec(id), warp);
 }

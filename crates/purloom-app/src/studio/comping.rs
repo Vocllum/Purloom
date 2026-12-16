@@ -953,6 +953,15 @@ impl Studio {
             return Err(CompingError::NoActiveCompSegments(track_id));
         }
         let repartition = phase::requires_repartition(&self.project, &raw_segments, overlap)?;
+        let mut anchored = raw_segments
+            .iter()
+            .map(|seg| seg.clip_id)
+            .filter(|&id| {
+                self.project
+                    .clip_warp_spec(id)
+                    .is_some_and(|warp| !warp.pins.is_empty())
+            })
+            .collect::<BTreeSet<_>>();
         let segments = normalize_comp_segments(raw_segments);
         if segments.is_empty() {
             return Err(CompingError::NoActiveCompSegments(track_id));
@@ -1035,6 +1044,7 @@ impl Studio {
             mix_props.fade_out_ticks = Tick::ZERO;
 
             planned.push(PlannedClip {
+                source: seg.clip_id,
                 source_lane_index: seg.lane_index,
                 asset_id: source_clip.asset,
                 sample_rate: asset.sample_rate,
@@ -1210,6 +1220,8 @@ impl Studio {
             commands.push(Command::RemoveClip { id: clip_id });
         }
 
+        let pin_loss =
+            || CompingError::CommitFailed("分轨未改。请整段保留带 Warp 锚点的录音。".into());
         let mut clips = Vec::with_capacity(planned.len());
         for item in planned {
             let new_clip_id = ClipId(predicted_id);
@@ -1229,6 +1241,29 @@ impl Studio {
                     props: Some(item.mix_props),
                 });
             }
+            if let Some(color) = self.project.clip_color(item.source) {
+                commands.push(Command::SetClipColor {
+                    clip: new_clip_id,
+                    color: Some(color),
+                });
+            }
+            if let Some(warp) = self
+                .project
+                .clip_warp_spec(item.source)
+                .filter(|w| !w.pins.is_empty())
+            {
+                if !anchored.remove(&item.source)
+                    || item.start != item.clip_start
+                    || item.source_offset != item.clip_source_offset
+                    || item.source_frames != item.clip_source_end - item.clip_source_offset
+                {
+                    return Err(pin_loss());
+                }
+                commands.push(Command::SetClipWarpSpec {
+                    clip: new_clip_id,
+                    warp: Some(warp.clone()),
+                });
+            }
             clips.push(FlattenedCompClip {
                 clip_id: new_clip_id,
                 source_lane_index: item.source_lane_index,
@@ -1242,6 +1277,9 @@ impl Studio {
             });
         }
 
+        if !anchored.is_empty() {
+            return Err(pin_loss());
+        }
         let batch = Command::Batch(commands);
         if check_joins {
             phase::check_joins(&self.project, track_id, &batch, &clips)?;
@@ -1533,6 +1571,7 @@ fn resolve_take_lane_clip(project: &Project, lane: &TakeLane) -> Option<ClipId> 
 }
 
 struct PlannedClip {
+    source: ClipId,
     source_lane_index: usize,
     asset_id: AssetId,
     sample_rate: u32,

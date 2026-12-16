@@ -543,3 +543,167 @@ fn explicit_seams_change_only_the_two_edges_they_connect() {
         SAMPLE_RATE,
     );
 }
+
+fn dormant(origin: u64) -> ClipWarpSpec {
+    ClipWarpSpec {
+        mode: WarpStretchMode::Off,
+        pins: [(0, 0, false), (2_400, 135, true), (7_200, 288, false)]
+            .map(|(frame, tick, locked)| purloom_core::WarpPin {
+                source_frame: origin + frame,
+                song_tick: Tick(tick),
+                locked,
+            })
+            .into(),
+    }
+}
+
+#[test]
+fn flatten_color_follows_the_active_clip_not_the_owner_lane() {
+    let temp = TempDir::new("take-colors");
+    let (mut s, track, _, _) = takes(&temp.0, 0, ClipMixProps::default(), false);
+    let lanes = s.take_lanes(track);
+    let a = lanes[0].source_clip.unwrap();
+    let b = lanes[1].source_clip.unwrap();
+    let red = Some([176, 57, 72, 255]);
+    let blue = Some([31, 84, 202, 137]);
+    assert!(s.set_clip_color(a, red).changed);
+    assert!(s.set_clip_color(b, blue).changed);
+    assert!(
+        s.commit(Command::SetCompRegion {
+            take_lane: lanes[1].id,
+            active_ranges: vec![
+                (Tick(0), Tick(96), b),
+                (Tick(96), Tick(192), a),
+                (Tick(192), Tick(288), b),
+            ]
+        })
+        .changed
+    );
+    let before = s.project().snapshot();
+    let depth = s.history().undo_len();
+    let report = s.flatten_comp_to_clips(track, 0).unwrap();
+    assert_eq!(report.clips.len(), 3);
+    let check = |s: &Studio| {
+        assert!(report.clips.iter().all(|c| c.source_lane_index == 1));
+        for (clip, expected) in report.clips.iter().zip([blue, red, blue]) {
+            assert_eq!(s.clip_color(clip.clip_id), expected);
+        }
+        assert_eq!((s.clip_color(a), s.clip_color(b)), (None, None));
+    };
+    check(&s);
+    assert_eq!(s.history().undo_len(), depth + 1);
+    assert!(s.undo().changed);
+    assert_eq!((s.clip_color(a), s.clip_color(b)), (red, blue));
+    assert_eq!(s.project().take_lanes(), before.take_lanes());
+    assert!(s.redo().changed);
+    check(&s);
+    save_atomic(s.project(), temp.0.join("project.purloom")).unwrap();
+    drop(s);
+    let reopened = Studio::open_folder(&temp.0, Services::headless()).unwrap();
+    check(&reopened);
+    for rate in EXPORT_RATES {
+        let frames = u64::from(rate) * 3 / 20;
+        same(
+            &hear(&before, &temp.0, rate, 0, frames),
+            &hear(reopened.project(), &temp.0, rate, 0, frames),
+            rate,
+        );
+    }
+}
+
+#[test]
+fn flatten_preserves_dormant_relative_and_absolute_anchors() {
+    for origin in [0, 7_200] {
+        let temp = TempDir::new("take-pins");
+        let (mut s, track, _, _) = takes(&temp.0, 0, ClipMixProps::default(), false);
+        let id = s.take_lanes(track)[1].source_clip.unwrap();
+        let lane = s.take_lanes(track)[0].id;
+        let other = s.take_lanes(track)[1].id;
+        assert!(
+            s.commit(Command::SetCompRegion {
+                take_lane: other,
+                active_ranges: vec![]
+            })
+            .changed
+        );
+        assert!(
+            s.commit(Command::SetCompRegion {
+                take_lane: lane,
+                active_ranges: vec![(Tick(0), Tick(288), id)]
+            })
+            .changed
+        );
+        let warp = dormant(origin);
+        let color = Some([130, 84, 43, 215]);
+        assert!(s.set_clip_warp_spec(id, Some(warp.clone())).changed);
+        assert!(s.set_clip_color(id, color).changed);
+        let mut before = s.project().snapshot();
+        let report = s.flatten_comp_to_clips(track, 0).unwrap();
+        assert_eq!(report.clips.len(), 1);
+        assert_eq!(report.clips[0].source_lane_index, 0);
+        let target = report.clips[0].clip_id;
+        assert_eq!(s.clip_warp_spec(target), warp);
+        assert_eq!(s.clip_color(target), color);
+        assert_eq!(s.project().clip_warp_spec(id), None);
+        assert!(s.undo().changed);
+        assert_eq!(s.clip_warp_spec(id), warp);
+        assert_eq!(s.project().clip_warp_spec(target), None);
+        assert!(s.redo().changed);
+        save_atomic(s.project(), temp.0.join("project.purloom")).unwrap();
+        drop(s);
+        let mut reopened = Studio::open_folder(&temp.0, Services::headless()).unwrap();
+        assert_eq!(reopened.clip_warp_spec(target), warp);
+        assert_eq!(reopened.clip_color(target), color);
+        let enabled = ClipWarpSpec {
+            mode: WarpStretchMode::RePitch,
+            ..warp
+        };
+        before
+            .set_clip_warp_spec(id, Some(enabled.clone()))
+            .unwrap();
+        assert!(reopened.set_clip_warp_spec(target, Some(enabled)).changed);
+        assert_eq!(before.complete_warp_clip_end(id, None), Some(Tick(288)));
+        assert_eq!(
+            reopened.project().complete_warp_clip_end(target, None),
+            Some(Tick(288))
+        );
+    }
+}
+
+#[test]
+fn flatten_does_not_discard_dormant_anchors_inside_a_swipe() {
+    let temp = TempDir::new("take-pins-cut");
+    let (mut s, track, _, _) = takes(&temp.0, 0, ClipMixProps::default(), false);
+    let id = s.take_lanes(track)[0].source_clip.unwrap();
+    assert!(s.set_clip_warp_spec(id, Some(dormant(0))).changed);
+    assert!(
+        s.swipe_comp_range(track, 0, Tick(96), Tick(192))
+            .unwrap()
+            .changed
+    );
+    unchanged(&mut s, track, 0, "Warp");
+}
+
+#[test]
+fn explicit_overlap_cannot_hide_an_active_anchored_recording() {
+    let temp = TempDir::new("take-pins-cover");
+    let (mut s, track, _, _) = takes(&temp.0, 0, ClipMixProps::default(), false);
+    let lane = s.take_lanes(track)[0].clone();
+    let a = lane.source_clip.unwrap();
+    assert!(s.set_clip_warp_spec(a, Some(dormant(0))).changed);
+    assert!(
+        s.commit(Command::SetCompRegion {
+            take_lane: lane.id,
+            active_ranges: vec![(Tick(0), Tick(288), a)]
+        })
+        .changed
+    );
+    let before = s.project().snapshot();
+    let revision = s.revision();
+    let depth = s.history().undo_len();
+    let reason = s.flatten_comp_with_curve(track, 0, 0.0).unwrap_err();
+    assert!(reason.to_string().contains("Warp"), "{reason}");
+    assert_eq!(s.project(), &before);
+    assert_eq!(s.project().next_id(), before.next_id());
+    assert_eq!((s.revision(), s.history().undo_len()), (revision, depth));
+}
