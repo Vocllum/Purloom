@@ -13,6 +13,9 @@ pub const WAVETABLE_FRAMES_PER_BANK: usize = 4;
 pub const WAVETABLE_MIP_LEVELS: usize = 11;
 pub const WAVETABLE_MAX_UNISON: usize = 7;
 
+const _: () = assert!(WAVETABLE_SIZE <= u16::MAX as usize);
+const _: () = assert!(WAVETABLE_FRAMES_PER_BANK <= u8::MAX as usize);
+
 const TABLE_MASK: usize = WAVETABLE_SIZE - 1;
 const MAX_HARMONIC: usize = WAVETABLE_SIZE / 2;
 const NYQUIST_SAFE_RATIO: f32 = 0.24;
@@ -305,10 +308,15 @@ fn catmull_four(taps: [[f32; 4]; 4], frac: f32) -> [f32; 4] {
     debug_assert!((0.0..=1.0).contains(&frac));
     const MIN: u32 = 1.0e-30_f32.to_bits();
     const MAX: u32 = f32::MAX.to_bits();
-    let [a, b, c, d] = taps.map(|values| values.map(f64::from));
+    let [a, b, c, d] = taps;
     let t = f64::from(frac);
     std::array::from_fn(|i| {
-        let (y0, y1, y2, y3) = (a[i], b[i], c[i], d[i]);
+        let (y0, y1, y2, y3) = (
+            f64::from(a[i]),
+            f64::from(b[i]),
+            f64::from(c[i]),
+            f64::from(d[i]),
+        );
         let c1 = 0.5 * (y2 - y0);
         let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
         let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
@@ -538,9 +546,10 @@ impl WavetableOsc {
         let bank = self.tables.bank(self.bank.index());
 
         let morph_pos = self.morph * (WAVETABLE_FRAMES_PER_BANK - 1) as f32;
-        let frame_lo = morph_pos as usize;
+        let frame = morph_pos as u8;
+        let frame_frac = morph_pos - f32::from(frame);
+        let frame_lo = usize::from(frame);
         let frame_hi = frame_lo + 1;
-        let frame_frac = morph_pos - frame_lo as f32;
 
         let mut left = 0.0f32;
         let mut right = 0.0f32;
@@ -552,8 +561,9 @@ impl WavetableOsc {
             let sample = if lane.step > 0.0 {
                 // Phase stays in [0, 1); every mip and morph tap shares this cubic position.
                 let pos = *phase * WAVETABLE_SIZE as f64;
-                let index = pos as usize;
-                let frac = (pos - index as f64) as f32;
+                let column = pos as u16;
+                let frac = (pos - f64::from(column)) as f32;
+                let index = usize::from(column);
                 let indices = [
                     index.wrapping_sub(1) & TABLE_MASK,
                     index & TABLE_MASK,
@@ -563,16 +573,26 @@ impl WavetableOsc {
                 let low = &bank[usize::from(lane.mip_lo)];
                 let high = &bank[usize::from(lane.mip_hi)];
                 let value = if frame_hi == WAVETABLE_FRAMES_PER_BANK {
-                    let [a, b] = [low, high].map(|mip| {
-                        let [a, b, c, d] = indices.map(|i| mip[i][frame_lo]);
-                        catmull_finite(a, b, c, d, frac)
-                    });
+                    let read = |mip: &Mip| {
+                        let [a, b, c, d] = indices;
+                        catmull_finite(
+                            mip[a][frame_lo],
+                            mip[b][frame_lo],
+                            mip[c][frame_lo],
+                            mip[d][frame_lo],
+                            frac,
+                        )
+                    };
+                    let (a, b) = (read(low), read(high));
                     a + (b - a) * lane.mip_fraction
                 } else {
-                    let taps = indices.map(|i| {
-                        let (l, h) = (&low[i], &high[i]);
-                        [l[frame_lo], l[frame_hi], h[frame_lo], h[frame_hi]]
-                    });
+                    let read = |i: usize| {
+                        let l = &low[i][frame_lo..=frame_hi];
+                        let h = &high[i][frame_lo..=frame_hi];
+                        [l[0], l[1], h[0], h[1]]
+                    };
+                    let [a, b, c, d] = indices;
+                    let taps = [read(a), read(b), read(c), read(d)];
                     let [lo_a, hi_a, lo_b, hi_b] = catmull_four(taps, frac);
                     let lo = lo_a + (lo_b - lo_a) * lane.mip_fraction;
                     let hi = hi_a + (hi_b - hi_a) * lane.mip_fraction;
@@ -810,6 +830,49 @@ mod tests {
                             expected.map(f32::to_bits)
                         );
                         assert_eq!(osc.phases.map(f64::to_bits), phases.map(f64::to_bits));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cubic_pairs_match_scalar_on_both_sides_of_every_table_and_morph_boundary() {
+        let mut osc = WavetableOsc::new(48_000.0);
+        osc.set_unison(3, 14.0, 0.65);
+        for guarded in [false, true] {
+            let _guard = guarded.then(crate::DenormalGuard::enter);
+            for bank in 0..WavetableBank::COUNT {
+                osc.set_bank(WavetableBank::from_index(bank));
+                for i in 0..WAVETABLE_SIZE {
+                    let phase = i as f64 / WAVETABLE_SIZE as f64;
+                    osc.set_frequency([1.0, 440.0, 999.25, 23_520.0][i % 4]);
+                    for f in 0..WAVETABLE_FRAMES_PER_BANK {
+                        let morph = f as f32 / (WAVETABLE_FRAMES_PER_BANK - 1) as f32;
+                        for bits in [
+                            morph.to_bits().saturating_sub(1),
+                            morph.to_bits(),
+                            morph.to_bits() + 1,
+                        ] {
+                            osc.set_morph(f32::from_bits(bits));
+                            osc.phases[..3].copy_from_slice(&[
+                                if i == 0 {
+                                    f64::from_bits(1.0_f64.to_bits() - 1)
+                                } else {
+                                    f64::from_bits(phase.to_bits() - 1)
+                                },
+                                phase,
+                                f64::from_bits(phase.to_bits() + 1),
+                            ]);
+                            let mut phases = osc.phases;
+                            let expected = scalar(&osc, &mut phases);
+                            assert_eq!(
+                                osc.next_frame().map(f32::to_bits),
+                                expected.map(f32::to_bits),
+                                "bank {bank}, index {i}, morph {bits}, guard {guarded}"
+                            );
+                            assert_eq!(osc.phases.map(f64::to_bits), phases.map(f64::to_bits));
+                        }
                     }
                 }
             }
