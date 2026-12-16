@@ -36,7 +36,7 @@ const KEYFILTER_KIND: &str = "purloom.keyfilter";
 const MACRO_KIND: &str = "purloom.macro";
 const GAIN_KIND: &str = "purloom.gain";
 const FOLLOWER_KIND: &str = "purloom.follower";
-const COMPRESSOR_KIND: &str = "purloom.compressor";
+pub(super) const COMPRESSOR_KIND: &str = "purloom.compressor";
 const NOTE_OUT_KEY: &str = "notes_out";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

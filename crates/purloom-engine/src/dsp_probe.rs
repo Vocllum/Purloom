@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -58,6 +59,13 @@ impl DspProbePacket {
     }
 }
 
+#[derive(Debug)]
+struct QueuedProbe {
+    packet: DspProbePacket,
+    /// Project IDs are strictly below next_id, but zero is valid.
+    device_id_plus_one: Option<NonZeroU64>,
+}
+
 #[derive(Debug, Default)]
 struct DspProbeMetrics {
     pushed: AtomicU64,
@@ -91,7 +99,7 @@ impl DspProbeRing {
 /// Strict RT-safety invariant: zero heap allocations, zero locks, and zero syscalls on every push method.
 #[derive(Debug)]
 pub struct DspProbeProducer {
-    queue: Producer<DspProbePacket>,
+    queue: Producer<QueuedProbe>,
     metrics: Arc<DspProbeMetrics>,
 }
 
@@ -101,14 +109,29 @@ impl DspProbeProducer {
     /// On ring overflow, increments `dropped()` and returns `Err(packet)`.
     #[allow(clippy::result_large_err)]
     pub fn try_push(&mut self, packet: DspProbePacket) -> Result<(), DspProbePacket> {
-        match self.queue.push(packet) {
+        self.try_push_with_device(packet, None)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn try_push_with_device(
+        &mut self,
+        packet: DspProbePacket,
+        device_id: Option<u64>,
+    ) -> Result<(), DspProbePacket> {
+        let device_id_plus_one = device_id
+            .and_then(|id| id.checked_add(1))
+            .and_then(NonZeroU64::new);
+        match self.queue.push(QueuedProbe {
+            packet,
+            device_id_plus_one,
+        }) {
             Ok(()) => {
                 self.metrics.pushed.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
             Err(PushError::Full(returned)) => {
                 self.metrics.dropped.fetch_add(1, Ordering::Relaxed);
-                Err(returned)
+                Err(returned.packet)
             }
         }
     }
@@ -147,12 +170,24 @@ impl DspProbeProducer {
         gr_db: f32,
         input_db: f32,
     ) -> bool {
-        self.push_drop_oldest(DspProbePacket::CompressorGrSample {
+        self.push_compressor_gr_for(track_id, device_idx, None, gr_db, input_db)
+    }
+
+    pub(crate) fn push_compressor_gr_for(
+        &mut self,
+        track_id: u64,
+        device_idx: u16,
+        device_id: Option<u64>,
+        gr_db: f32,
+        input_db: f32,
+    ) -> bool {
+        let packet = DspProbePacket::CompressorGrSample {
             track_id,
             device_idx,
             gr_db,
             input_db,
-        })
+        };
+        self.try_push_with_device(packet, device_id).is_ok()
     }
 
     /// Pushes a 32-band EQ spectrum frame without allocating or blocking.
@@ -197,13 +232,13 @@ impl DspProbeProducer {
 /// UI/control-thread consumer half of [`DspProbeRing`].
 #[derive(Debug)]
 pub struct DspProbeConsumer {
-    queue: Consumer<DspProbePacket>,
+    queue: Consumer<QueuedProbe>,
     metrics: Arc<DspProbeMetrics>,
 }
 
 impl DspProbeConsumer {
     pub fn try_pop(&mut self) -> Option<DspProbePacket> {
-        self.queue.pop().ok()
+        self.queue.pop().ok().map(|item| item.packet)
     }
 
     pub fn pop(&mut self) -> Option<DspProbePacket> {
@@ -216,12 +251,21 @@ impl DspProbeConsumer {
         max_packets: usize,
         mut visit: impl FnMut(DspProbePacket),
     ) -> usize {
+        self.drain_with_device(max_packets, |packet, _| visit(packet))
+    }
+
+    /// Provides the compiled top-level device ID for GR; other and manually pushed packets have no ID.
+    pub fn drain_with_device(
+        &mut self,
+        max_packets: usize,
+        mut visit: impl FnMut(DspProbePacket, Option<u64>),
+    ) -> usize {
         let mut drained = 0;
         while drained < max_packets {
-            let Ok(packet) = self.queue.pop() else {
+            let Ok(item) = self.queue.pop() else {
                 break;
             };
-            visit(packet);
+            visit(item.packet, item.device_id_plus_one.map(|id| id.get() - 1));
             drained += 1;
         }
         drained
@@ -231,6 +275,15 @@ impl DspProbeConsumer {
     pub fn drain_all(&mut self, visit: impl FnMut(DspProbePacket)) -> usize {
         let count = self.queue.slots();
         self.drain_with(count, visit)
+    }
+
+    /// Like [`Self::drain_with_device`], limited to the number of packets buffered on entry.
+    pub fn drain_all_with_device(
+        &mut self,
+        visit: impl FnMut(DspProbePacket, Option<u64>),
+    ) -> usize {
+        let count = self.queue.slots();
+        self.drain_with_device(count, visit)
     }
 
     pub fn len(&self) -> usize {
@@ -258,6 +311,21 @@ impl DspProbeConsumer {
 mod tests {
     use super::*;
     use crate::{DeviceFormat, Engine, EngineConfig, ManualClock, Pump, PumpConfig, RenderPlan};
+
+    #[test]
+    fn bound_devices_include_zero_and_the_highest_valid_project_id() {
+        assert_eq!(
+            std::mem::size_of::<QueuedProbe>(),
+            std::mem::size_of::<DspProbePacket>() + std::mem::size_of::<u64>()
+        );
+        let (mut tx, mut rx) = DspProbeRing::new(2);
+        for id in [0, u64::MAX - 1] {
+            assert!(tx.push_compressor_gr_for(1, 0, Some(id), 2.0, 0.0));
+        }
+        let mut ids = Vec::new();
+        rx.drain_all_with_device(|_, id| ids.push(id));
+        assert_eq!(ids, [Some(0), Some(u64::MAX - 1)]);
+    }
 
     #[test]
     fn dsp_probe_ring_bounded_push_and_pop_preserves_fifo_order() {

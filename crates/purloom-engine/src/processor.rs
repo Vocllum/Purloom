@@ -435,10 +435,14 @@ impl Processor {
                 probe.push_master_pcm(stereo, self.sample_rate);
                 self.spectrum_probe.process_interleaved(stereo, probe);
                 for bus in self.plan.buses.iter() {
-                    if let (Some(dev_idx), Some(gr_db)) =
-                        (bus.compressor_device_idx, bus.last_gr_db)
-                    {
-                        probe.push_compressor_gr(bus.id, dev_idx, gr_db, 0.0);
+                    for (tap, gr_db) in bus.compressor_samples() {
+                        probe.push_compressor_gr_for(
+                            bus.id,
+                            tap.device_idx,
+                            Some(tap.device_id),
+                            gr_db,
+                            0.0,
+                        );
                     }
                 }
             }

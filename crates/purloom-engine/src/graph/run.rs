@@ -641,11 +641,8 @@ impl GraphPlan {
         self.cursor = frame;
     }
 
-    pub(crate) fn last_compressor_gr_db(&self) -> Option<(u64, f32)> {
-        self.nodes.iter().find_map(|node| {
-            let gr = node.module.as_ref()?.gain_reduction_db()?;
-            Some((node.id, gr))
-        })
+    pub(crate) fn node_gr_db(&self, index: usize) -> Option<f32> {
+        self.nodes.get(index)?.module.as_ref()?.gain_reduction_db()
     }
 
     pub fn release_all(&mut self) {

@@ -153,6 +153,12 @@ pub(crate) struct Carried {
     pub(crate) staged_lost: u64,
 }
 
+pub(crate) struct CompressorTap {
+    pub(crate) device_id: u64,
+    pub(crate) device_idx: u16,
+    pub(crate) source_idx: u16,
+}
+
 /// One track's audio: clips summed, device chain or graph, then the L/R `target` multipliers.
 pub struct PlanBus {
     pub id: u64,
@@ -175,8 +181,7 @@ pub struct PlanBus {
     pub(crate) plugin_slots: Vec<HostedPluginSlot>,
     pub(crate) upstream_latency_frames: u32,
     pub(crate) native_insert_latency_frames: u32,
-    pub(crate) compressor_device_idx: Option<u16>,
-    pub(crate) last_gr_db: Option<f32>,
+    pub(crate) compressor_taps: Box<[CompressorTap]>,
 }
 
 mod bus_alloc {
@@ -239,8 +244,7 @@ mod bus_alloc {
             plugin_slots: Vec::new(),
             upstream_latency_frames: 0,
             native_insert_latency_frames,
-            compressor_device_idx: None,
-            last_gr_db: None,
+            compressor_taps: Box::default(),
         })
     }
 }
@@ -299,6 +303,17 @@ impl PlanBus {
     pub(crate) fn with_lanes(mut self, lanes: BusLanes) -> Self {
         self.lanes = Some(lanes);
         self
+    }
+
+    pub(crate) fn compressor_samples(&self) -> impl Iterator<Item = (&CompressorTap, f32)> + '_ {
+        self.compressor_taps.iter().filter_map(|tap| {
+            let source = usize::from(tap.source_idx);
+            let gr_db = match self.graph.as_deref() {
+                Some(graph) => graph.node_gr_db(source),
+                None => self.chain.get(source)?.gain_reduction_db(),
+            }?;
+            Some((tap, gr_db))
+        })
     }
 
     pub(crate) fn sanitized(&self) -> u64 {

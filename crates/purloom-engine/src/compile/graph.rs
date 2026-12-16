@@ -1,23 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 
 use purloom_audio_io::{channels_dropped, AssetFailure};
-use purloom_core::{DeviceId, Project, RateMap, Track, TrackId, PPQ};
+use purloom_core::{Device, DeviceId, Project, RateMap, Track, TrackId, PPQ};
 use purloom_devices::{Event, ModuleRegistry, StereoEffect};
 
-use super::flatten::flatten_with_policy;
+use super::flatten::{flatten_with_policy, COMPRESSOR_KIND};
 use super::pdc::{BypassPolicy, GraphCompileSummary};
 use super::{chain, Diagnostic, DiagnosticKind, Sources, Subject};
 use crate::graph::{
     AssetBindings, BeatMap, BeatSegment, FlatGraph, GraphDiag, GraphPlan, LiveHandle,
-    EVENT_CAP_GLOBAL, MAX_PLAN_BYTES, ROOT_AUDIO_IN, ROOT_AUDIO_OUT,
+    PreparedGraph, EVENT_CAP_GLOBAL, MAX_PLAN_BYTES, ROOT_AUDIO_IN, ROOT_AUDIO_OUT,
 };
+use crate::plan::CompressorTap;
 
 const ROOT_NODE: u64 = u64::MAX;
 const BUS_EVENT_BYTES: u64 = (2 * EVENT_CAP_GLOBAL * size_of::<Event>()) as u64;
 
 pub(super) struct Effects {
     pub chain: Vec<Box<dyn StereoEffect>>,
+    pub compressor_taps: Box<[CompressorTap]>,
     pub graph: Option<(Box<GraphPlan>, LiveHandle)>,
     pub chain_tail: u64,
     pub cost: u64,
@@ -29,6 +31,7 @@ impl Effects {
     fn bypass(bypass_policy: BypassPolicy) -> Self {
         Self {
             chain: Vec::new(),
+            compressor_taps: Box::default(),
             graph: None,
             chain_tail: 0,
             cost: 0,
@@ -84,6 +87,7 @@ pub(super) fn effects(
         let built = chain::build(track, registry, rate, bypass_policy, diagnostics);
         return Effects {
             chain: built.effects,
+            compressor_taps: built.compressor_taps.into_boxed_slice(),
             graph: None,
             chain_tail: built.tail,
             cost: 0,
@@ -102,11 +106,25 @@ pub(super) fn effects(
     let admitted =
         GraphPlan::prepare_build_with_policy(&flat, registry, &bypass_latencies, bypass_policy)
             .and_then(|prepared| {
-                let cost = prepared.estimated_runtime_bytes() + BUS_EVENT_BYTES;
+                let compressor_taps: Box<[_]> = track
+                    .devices
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(device_idx, device)| {
+                        Some(CompressorTap {
+                            device_idx: device_idx as u16,
+                            device_id: device.id.0,
+                            source_idx: compressor_source(device, &prepared)?,
+                        })
+                    })
+                    .collect();
+                let cost = prepared.estimated_runtime_bytes()
+                    + BUS_EVENT_BYTES
+                    + size_of_val(compressor_taps.as_ref()) as u64;
                 budget.admit(cost)?;
-                Ok((prepared, cost))
+                Ok((prepared, cost, compressor_taps))
             });
-    let (prepared, cost) = match admitted {
+    let (prepared, cost, compressor_taps) = match admitted {
         Ok(admitted) => admitted,
         Err(reason) => {
             diagnostics.push(report(track.id, GraphDiag::TooLarge(reason)));
@@ -124,11 +142,26 @@ pub(super) fn effects(
     let summary = built.plan.summary().clone();
     Effects {
         chain: Vec::new(),
+        compressor_taps,
         graph: Some((Box::new(built.plan), built.live)),
         chain_tail: 0,
         cost,
         bypass_chain_latency: 0,
         summary,
+    }
+}
+
+fn compressor_source(device: &Device, plan: &PreparedGraph<'_>) -> Option<u16> {
+    if !device.enabled {
+        return None;
+    }
+    match device.inner.as_deref() {
+        Some(suite) => suite
+            .nodes
+            .iter()
+            .find_map(|node| compressor_source(node, plan)),
+        None if device.kind.as_str() == COMPRESSOR_KIND => plan.global_node_index(device.id.0),
+        None => None,
     }
 }
 

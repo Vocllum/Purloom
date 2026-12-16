@@ -1211,6 +1211,14 @@ impl PreparedGraph<'_> {
         self.build_with_assets(rate, &AssetBindings::new())
     }
 
+    pub(crate) fn global_node_index(&self, id: u64) -> Option<u16> {
+        let &proto = self.resolver.index.get(&id)?;
+        if !self.alive[proto] || self.layout.region_of(proto).is_some() {
+            return None;
+        }
+        u16::try_from(self.pos[proto]).ok()
+    }
+
     pub(crate) fn asset_slots(&self) -> impl Iterator<Item = (u64, &'static str)> + '_ {
         self.order.iter().flat_map(|&index| {
             let proto = &self.resolver.protos[index];

@@ -8,7 +8,7 @@ mod scc;
 mod voices;
 
 pub use beats::{BeatMap, BeatSegment};
-pub(crate) use build::{reaches, AssetBindings};
+pub(crate) use build::{reaches, AssetBindings, PreparedGraph};
 pub use build::{Built, GraphDiag, GraphPlan, GraphStats};
 pub use flat::{
     FlatEnd, FlatGraph, FlatKey, FlatNode, FlatWire, ROOT_AUDIO_IN, ROOT_AUDIO_OUT, ROOT_NOTES,

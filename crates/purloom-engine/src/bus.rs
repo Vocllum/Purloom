@@ -586,15 +586,10 @@ pub(crate) fn render<const METER: bool>(
         Some(graph) => {
             graph.count_dropped(dropped);
             graph.run_with_restart(at, restart_kind, &bus.feed, left, right);
-            bus.last_gr_db = graph.last_compressor_gr_db().map(|(_, gr)| gr);
         }
         None => {
-            bus.last_gr_db = None;
             for effect in &mut bus.chain {
                 effect.process(left, right);
-                if let Some(gr) = effect.gain_reduction_db() {
-                    bus.last_gr_db = Some(gr);
-                }
                 flush(left);
                 flush(right);
             }
@@ -696,15 +691,10 @@ pub(crate) fn render_pre_fader_with_sidechain(
         Some(graph) => {
             graph.count_dropped(dropped);
             graph.run_with_restart_and_sidechain(at, restart_kind, &bus.feed, left, right, sc_in);
-            bus.last_gr_db = graph.last_compressor_gr_db().map(|(_, gr)| gr);
         }
         None => {
-            bus.last_gr_db = None;
             for effect in &mut bus.chain {
                 effect.process_with_sidechain(left, right, sc_in);
-                if let Some(gr) = effect.gain_reduction_db() {
-                    bus.last_gr_db = Some(gr);
-                }
                 flush(left);
                 flush(right);
             }

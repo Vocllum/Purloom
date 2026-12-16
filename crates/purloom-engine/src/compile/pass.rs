@@ -433,23 +433,6 @@ fn compile_limited(
         delay_budget_exceeded: false,
     });
 
-    for (bus, track) in buses.iter_mut().zip(project.tracks().iter()) {
-        bus.compressor_device_idx = track
-            .devices
-            .iter()
-            .enumerate()
-            .find(|(_, d)| {
-                d.enabled
-                    && (d.kind.as_str() == "purloom.compressor"
-                        || d.inner.as_deref().is_some_and(|s| {
-                            s.nodes
-                                .iter()
-                                .any(|n| n.enabled && n.kind.as_str() == "purloom.compressor")
-                        }))
-            })
-            .and_then(|(idx, _)| u16::try_from(idx).ok());
-    }
-
     let has_sidechains = project.tracks().iter().any(|t| {
         project
             .track_io_route(t.id)
@@ -850,6 +833,7 @@ impl<'a> Pass<'a> {
             bus.hosted_notes = Some(crate::hosted_notes::HostedNotes::new(&events));
         }
         bus.switches = super::origins::prepare(self.project, track.id, placed.identities);
+        bus.compressor_taps = effects.compressor_taps;
         bus.events = events;
         if bus_lanes.iter().any(Option::is_some) {
             bus = bus.with_lanes(BusLanes {
