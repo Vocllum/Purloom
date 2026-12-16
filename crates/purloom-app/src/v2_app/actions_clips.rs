@@ -281,14 +281,18 @@ impl V2Controller {
                     self.record_error(problem);
                     return;
                 }
-                let Some(commands) = crate::editor::audio_edge_commands(
+                let commands = match crate::editor::audio_edge_commands(
                     self.studio.project(),
                     *source,
                     *left,
                     Tick(*at_tick),
-                ) else {
-                    self.record_error("裁剪范围无效，请重新拖动边缘");
-                    return;
+                    self.studio.audio().and_then(|a| a.rate),
+                ) {
+                    Ok(commands) => commands,
+                    Err(message) => {
+                        self.record_error(message);
+                        return;
+                    }
                 };
                 if !commands.is_empty() {
                     self.finish_active_gesture();

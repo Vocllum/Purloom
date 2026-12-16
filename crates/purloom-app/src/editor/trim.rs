@@ -28,7 +28,14 @@ pub(crate) fn audio_edge_commands(
     source: Clip,
     left: bool,
     at: Tick,
-) -> Option<Vec<Command>> {
+    rate: Option<u32>,
+) -> Result<Vec<Command>, &'static str> {
+    let mut plan = plan_edge(project, source, left, at).ok_or("裁剪范围无效，请重新拖动边缘")?;
+    super::edits::dormant_split::preserve_edge(project, &source, &mut plan, rate)?;
+    Ok(plan)
+}
+
+fn plan_edge(project: &Project, source: Clip, left: bool, at: Tick) -> Option<Vec<Command>> {
     if project.audio_clip(source.id) != Some(&source) {
         return None;
     }

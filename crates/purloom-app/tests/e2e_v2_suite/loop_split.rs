@@ -808,3 +808,223 @@ fn dormant_split_cannot_discard_a_partial_pin_span_or_retime_a_transformed_take(
         assert_eq!(app.studio().project(), &before);
     }
 }
+
+fn edge_copy(app: &mut SilentE2eApp, id: ClipId, left: bool, at: i64) -> V2Action {
+    app.tick();
+    V2Action::TrimAudioEdge {
+        source: app.studio().project().clips()[&id],
+        scope: app.vm().audio_edge_scope,
+        left,
+        at_tick: at,
+    }
+}
+
+fn crop_aligned(app: &mut SilentE2eApp, id: ClipId, left: bool, at: i64) {
+    let action = edge_copy(app, id, left, at);
+    let n = app.studio().history().undo_len();
+    app.dispatch(&[action]);
+    assert!(
+        app.workbench().active_toast().is_none_or(|t| !t.is_error),
+        "{:?}",
+        app.app().last_error()
+    );
+    assert_eq!(app.studio().history().undo_len(), n + 1);
+}
+
+#[test]
+fn dormant_crop_keeps_source_pins_outside_the_window_through_reopen_and_restore() {
+    use purloom_core::WarpStretchMode;
+    let render = |a: &SilentE2eApp, r: u32| {
+        render_project_at_rate(a.app().controller(), u64::from(r) * 3 / 8, r)
+    };
+    let assert_pcm = |a: &SilentE2eApp, r: u32, b: &[f32]| {
+        let x = render(a, r);
+        assert_eq!(x.len(), b.len());
+        assert!(b.iter().any(|x| x.abs() > 0.1));
+        assert!(
+            x.iter().zip(b).all(|(s, t)| s.to_bits() == t.to_bits()),
+            "rate {r}"
+        );
+    };
+    for (origin, start) in [(0, 0), (137, 1), (0, 47)] {
+        let dir = TempDir::new("trim-off");
+        let (mut a, id) = recorded_anchors(&dir, origin, start, true, false);
+        let source = a.studio().project().clips()[&id];
+        let old = a.studio().clip_warp_spec(id);
+        let full = EXPORT_RATES.map(|r| render(&a, r));
+        let mut canonical = aligned_pins(137, WarpStretchMode::Off);
+        for p in &mut canonical.pins {
+            p.song_tick.0 += start;
+        }
+        crop_aligned(&mut a, id, true, start + 96);
+        assert_eq!(a.studio().clip_warp_spec(id), canonical);
+        a.dispatch(&[V2Action::Undo]);
+        assert_eq!(a.studio().project().clips()[&id], source);
+        assert_eq!(a.studio().clip_warp_spec(id), old);
+        a.dispatch(&[V2Action::Redo]);
+        assert_eq!(a.studio().clip_warp_spec(id), canonical);
+        crop_aligned(&mut a, id, false, start + 192);
+        assert_eq!(a.studio().clip_warp_spec(id), canonical);
+        let clipped = a.studio().project().clips()[&id];
+        assert_eq!((clipped.source_offset, clipped.source_frames), (2537, 2400));
+        assert_eq!(clipped.stretch_length, None);
+        save_atomic(a.studio().project(), dir.child("project.purloom")).unwrap();
+        drop(a);
+        let mut reopened = SilentE2eApp::open_folder(dir.path()).unwrap();
+        assert_eq!(reopened.studio().clip_warp_spec(id), canonical);
+        let dry = TempDir::new("trim-plain");
+        let (mut plain, j) = recorded_anchors(&dry, origin, start, true, false);
+        assert!(plain.studio_mut().set_clip_warp_spec(j, None).changed);
+        let v = TempDir::new("trim-on");
+        let (mut control, k) = recorded_anchors(&v, origin, start, false, false);
+        for (app, clip) in [(&mut plain, j), (&mut control, k)] {
+            crop_aligned(app, clip, true, start + 96);
+            crop_aligned(app, clip, false, start + 192);
+        }
+        for r in EXPORT_RATES {
+            assert_pcm(&reopened, r, &render(&plain, r));
+        }
+        reopened.dispatch(&[V2Action::SetClipWarpMode {
+            clip_id: id.0,
+            mode: "重采样".into(),
+        }]);
+        for r in EXPORT_RATES {
+            assert_pcm(&reopened, r, &render(&control, r));
+        }
+        reopened.dispatch(&[V2Action::Undo]);
+        assert_eq!(reopened.studio().clip_warp_spec(id), canonical);
+        crop_aligned(&mut reopened, id, false, start + 288);
+        crop_aligned(&mut reopened, id, true, start);
+        assert_eq!(reopened.studio().project().clips()[&id], source);
+        assert_eq!(reopened.studio().clip_warp_spec(id), canonical);
+        for (r, expected) in EXPORT_RATES.into_iter().zip(full) {
+            assert_pcm(&reopened, r, &expected);
+        }
+        let reference = TempDir::new("trim-initial");
+        let (live, _) = recorded_anchors(&reference, origin, start, false, false);
+        reopened.dispatch(&[V2Action::SetClipWarpMode {
+            clip_id: id.0,
+            mode: "重采样".into(),
+        }]);
+        for r in EXPORT_RATES {
+            assert_pcm(&reopened, r, &render(&live, r));
+        }
+    }
+}
+
+#[test]
+fn dormant_crop_cannot_retarget_a_pin_or_erase_the_last_edge() {
+    for (left, tick) in [
+        (true, 48),
+        (true, 170),
+        (false, 56),
+        (false, 170),
+        (true, -4),
+    ] {
+        let d = TempDir::new("trim-unrepresentable");
+        let (mut a, id) = recorded_anchors(&d, 0, 47, true, false);
+        let e = edge_copy(&mut a, id, left, 47 + tick);
+        let before = a.studio().project().snapshot();
+        assert_refusal(&mut a, e, "Warp");
+        assert_eq!(a.studio().project(), &before);
+    }
+}
+
+#[test]
+fn dormant_crop_protects_a_sibling_in_the_launcher() {
+    use purloom_core::{ClipCopyMode, LauncherSlot, WarpStretchMode};
+    let dir = TempDir::new("trim-brother");
+    let (mut a, id) = fixture(&dir, 48000, false, false);
+    assert!(a.studio_mut().set_clip_mix_props(id, None).changed);
+    let track = a.studio().project().clips()[&id].track;
+    let linked = a.studio_mut().copy_to_launcher_mode(
+        id,
+        LauncherSlot { track, scene: 0 },
+        ClipCopyMode::Link,
+    );
+    assert!(linked.changed);
+    let brother = ClipId(linked.changes.created[0]);
+    assert!(
+        a.studio_mut()
+            .set_clip_warp_spec(brother, Some(aligned_pins(0, WarpStretchMode::Off)))
+            .changed
+    );
+    let e = edge_copy(&mut a, id, true, 96);
+    let before = a.studio().project().snapshot();
+    assert_refusal(&mut a, e, "关联");
+    assert_eq!(a.studio().project(), &before);
+    assert!(a.studio_mut().set_clip_warp_spec(brother, None).changed);
+    crop_aligned(&mut a, id, true, 96);
+    assert_eq!(a.studio().project().clips()[&id].source_offset, 2537);
+}
+
+#[test]
+fn dormant_crop_handles_the_active_unpinned_and_stretched_senders_in_a_link_pool() {
+    use purloom_core::{ClipWarpSpec, WarpStretchMode};
+    for kind in ["stretch", "active", "independent-after-detach"] {
+        let dir = TempDir::new("linked-edge");
+        let (mut a, id) = fixture(&dir, 48000, false, false);
+        assert!(a.studio_mut().set_clip_mix_props(id, None).changed);
+        let track = a.studio().project().clips()[&id].track;
+        let linked = a.studio_mut().commit(Command::DuplicateClipLinked {
+            id,
+            track,
+            start: Tick(400),
+        });
+        assert!(linked.changed);
+        let peer = ClipId(linked.changes.created[0]);
+        assert!(
+            a.studio_mut()
+                .set_clip_warp_spec(peer, Some(aligned_pins(0, WarpStretchMode::Off)))
+                .changed
+        );
+        let set = match kind {
+            "stretch" => Command::SetClipStretch {
+                id,
+                length: Some(Tick(576)),
+            },
+            "active" => Command::SetClipWarpSpec {
+                clip: id,
+                warp: Some(ClipWarpSpec {
+                    mode: WarpStretchMode::RePitch,
+                    pins: vec![],
+                }),
+            },
+            _ => Command::SetClipWarpSpec {
+                clip: id,
+                warp: Some(aligned_pins(0, WarpStretchMode::RePitch)),
+            },
+        };
+        assert!(a.studio_mut().commit(set).changed);
+        let e = edge_copy(&mut a, id, true, 96);
+        let p = a.studio().project().snapshot();
+        if kind == "independent-after-detach" {
+            a.dispatch(&[e]);
+            assert_eq!(a.studio().project().clips()[&id].source_offset, 2537);
+            assert_eq!(a.studio().project().clips()[&peer], p.clips()[&peer]);
+            assert_eq!(
+                a.studio().project().clip_warp_spec(peer),
+                p.clip_warp_spec(peer)
+            );
+        } else {
+            assert_refusal(&mut a, e, "关联");
+            assert_eq!(a.studio().project(), &p);
+        }
+    }
+}
+
+#[test]
+fn dormant_crop_rejects_a_stored_song_origin_that_is_not_the_visible_edge() {
+    use purloom_core::WarpStretchMode;
+    let d = TempDir::new("trim-unrelated-song-tick");
+    let (mut a, id) = recorded_anchors(&d, 0, 0, true, false);
+    let mut w = aligned_pins(0, WarpStretchMode::Off);
+    for pin in &mut w.pins {
+        pin.song_tick.0 += 12;
+    }
+    assert!(a.studio_mut().set_clip_warp_spec(id, Some(w)).changed);
+    let e = edge_copy(&mut a, id, false, 96);
+    let before = a.studio().project().snapshot();
+    assert_refusal(&mut a, e, "Warp");
+    assert_eq!(a.studio().project(), &before);
+}

@@ -9,7 +9,7 @@ use super::drag::Drag;
 use super::geometry::step_at;
 use super::{Applied, Editor, Scene, ViewContext};
 
-mod dormant_split;
+pub(super) mod dormant_split;
 mod loop_split;
 
 pub(crate) fn is_plain_loop(project: &Project, clip: &Clip) -> bool {

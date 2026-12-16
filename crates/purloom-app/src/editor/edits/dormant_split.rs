@@ -16,28 +16,30 @@ fn dormant(project: &Project, id: ClipId) -> bool {
         .is_some_and(|w| w.mode == WarpStretchMode::Off && !w.pins.is_empty())
 }
 
-pub(super) fn guarded(project: &Project, clip: &Clip) -> bool {
-    if dormant(project, clip.id) {
-        return true;
-    }
-    let ShareMode::Linked(pool) = project.share_mode(clip.id) else {
+fn linked_dormant(project: &Project, id: ClipId) -> bool {
+    let ShareMode::Linked(pool) = project.share_mode(id) else {
         return false;
     };
-    clip.stretch_length.is_none()
-        && !project
-            .clip_warp_spec(clip.id)
-            .is_some_and(|w| w.mode != WarpStretchMode::Off)
-        && project
-            .clip_links()
-            .iter()
-            .any(|(&id, &p)| p == pool && dormant(project, id))
+    project
+        .clip_links()
+        .iter()
+        .any(|(&peer, &p)| p == pool && dormant(project, peer))
 }
 
-/// Active splits derive BPM from integer spans; re-enabling dormant pins uses the project BPM.
+pub(super) fn guarded(project: &Project, clip: &Clip) -> bool {
+    dormant(project, clip.id)
+        || (clip.stretch_length.is_none()
+            && !project
+                .clip_warp_spec(clip.id)
+                .is_some_and(|w| w.mode != WarpStretchMode::Off)
+            && linked_dormant(project, clip.id))
+}
+
+/// Active edits derive BPM from integer spans; re-enabling dormant pins uses the project BPM.
 fn aligned(
     project: &Project,
     clip: &Clip,
-    sides: &[ClipWarpSpec; 2],
+    sides: [&[WarpPin]; 2],
     output: Option<u32>,
 ) -> Option<()> {
     let asset = project.assets().get(&clip.asset)?;
@@ -51,8 +53,8 @@ fn aligned(
         let view = project.tempo_map().at_rate(rate).ok()?;
         let available = resampled_frames(asset.frames as u64, asset.sample_rate, rate);
         for side in sides {
-            let first = side.pins.first()?;
-            let last = side.pins.last()?;
+            let first = side.first()?;
+            let last = side.last()?;
             let part = Clip {
                 start: first.song_tick,
                 source_offset: first.source_frame as i64,
@@ -70,7 +72,7 @@ fn aligned(
                 return None;
             }
             let mut previous = 0;
-            for pin in &side.pins[1..side.pins.len() - 1] {
+            for pin in &side[1..side.len() - 1] {
                 let local = u128::from(pin.source_frame - first.source_frame);
                 let frame = (local * u128::from(rate) + u128::from(asset.sample_rate / 2))
                     / u128::from(asset.sample_rate);
@@ -84,6 +86,19 @@ fn aligned(
     Some(())
 }
 
+fn plain(project: &Project, clip: &Clip) -> bool {
+    clip.stretch_length.is_none()
+        && project.container_of_clip(clip.id).is_none()
+        && project.clip_mix_props(clip.id).is_none_or(|&m| {
+            ClipMixProps {
+                gain_db: 0.,
+                muted: false,
+                ..m
+            }
+            .is_default()
+        })
+}
+
 fn split_pins(
     project: &Project,
     clip: &Clip,
@@ -92,18 +107,7 @@ fn split_pins(
     rate: Option<u32>,
     copy_source: Option<ClipId>,
 ) -> Option<[ClipWarpSpec; 2]> {
-    if clip.stretch_length.is_some()
-        || project.container_of_clip(clip.id).is_some()
-        || !project.tempo_map().is_constant_between(clip.start, end)
-        || project.clip_mix_props(clip.id).is_some_and(|&m| {
-            !ClipMixProps {
-                gain_db: 0.,
-                muted: false,
-                ..m
-            }
-            .is_default()
-        })
-    {
+    if !plain(project, clip) || !project.tempo_map().is_constant_between(clip.start, end) {
         return None;
     }
     let pins = &project.clip_warp_spec(clip.id)?.pins;
@@ -154,7 +158,7 @@ fn split_pins(
             .collect(),
     };
     let pair = [side(&pins[..=i]), side(&pins[i..])];
-    aligned(project, clip, &pair, rate)?;
+    aligned(project, clip, [&pair[0].pins, &pair[1].pins], rate)?;
     Some(pair)
 }
 
@@ -182,4 +186,106 @@ pub(super) fn preserve(
         warp: Some(right),
     });
     Ok(plan)
+}
+
+const EDGE: &str = "裁剪会改变 Warp 锚点。请对齐已有锚点或先手动并轨。";
+const POOLED: &str = "关联片段有 Warp 锚点。请普通复制后再裁剪。";
+
+/// Restrict the proof to visible pins, not the stored map: dragging the edge back must restore the outer pins too.
+fn visible<'a>(clip: &Clip, spec: &'a ClipWarpSpec) -> Option<&'a [WarpPin]> {
+    let locate = |s| spec.pins.binary_search_by_key(&s, |p| p.source_frame).ok();
+    let from = locate(u64::try_from(clip.source_offset).ok()?)?;
+    let to = locate(u64::try_from(clip.source_offset.checked_add(clip.source_frames)?).ok()?)?;
+    if from >= to {
+        return None;
+    }
+    let pins = &spec.pins[from..=to];
+    (pins[0].song_tick == clip.start).then_some(pins)
+}
+
+fn retained(
+    project: &Project,
+    clip: &Clip,
+    next: &Clip,
+    rate: Option<u32>,
+) -> Option<ClipWarpSpec> {
+    let asset = project.assets().get(&clip.asset)?;
+    let map = project.tempo_map().at_rate(asset.sample_rate).ok()?;
+    let end = |c: &Clip| map.ceil_tick_at(map.frame_at(c.start).saturating_add(c.source_frames));
+    let old_end = end(clip);
+    let next_end = end(next);
+    if !plain(project, clip)
+        || !project
+            .tempo_map()
+            .is_constant_between(clip.start.min(next.start), old_end.max(next_end))
+        || map.frame_at(next.start) - map.frame_at(clip.start)
+            != next.source_offset - clip.source_offset
+    {
+        return None;
+    }
+    let mut full = project.clip_warp_spec(clip.id)?.clone();
+    let base = u64::try_from(clip.source_offset).ok()?;
+    let length = u64::try_from(clip.source_frames).ok()?;
+    if base > 0
+        && full.pins.first()?.source_frame < base
+        && full.pins.last()?.source_frame <= length
+    {
+        for pin in &mut full.pins {
+            pin.source_frame = pin.source_frame.checked_add(base)?;
+        }
+        full.validate().ok()?;
+    }
+    if full.pins.last()?.source_frame > asset.frames as u64 {
+        return None;
+    }
+    let current = visible(clip, &full)?;
+    let after = visible(next, &full)?;
+    if current.last()?.song_tick != old_end || after.last()?.song_tick != next_end {
+        return None;
+    }
+    aligned(project, clip, [current, after], rate)?;
+    Some(full)
+}
+
+pub(in crate::editor) fn preserve_edge(
+    project: &Project,
+    clip: &Clip,
+    plan: &mut Vec<Command>,
+    rate: Option<u32>,
+) -> Result<(), &'static str> {
+    if plan.is_empty() || matches!(plan.first(),Some(Command::MakeClipUnique{id}) if *id==clip.id) {
+        return Ok(());
+    }
+    if linked_dormant(project, clip.id) {
+        return Err(POOLED);
+    }
+    if !dormant(project, clip.id) {
+        return Ok(());
+    }
+    let [Command::TrimClip {
+        id,
+        start,
+        source_offset,
+        source_frames,
+    }] = plan.as_slice()
+    else {
+        return Err(EDGE);
+    };
+    if *id != clip.id {
+        return Err(EDGE);
+    }
+    let next = Clip {
+        start: *start,
+        source_offset: *source_offset,
+        source_frames: *source_frames,
+        ..*clip
+    };
+    let full = retained(project, clip, &next, rate).ok_or(EDGE)?;
+    if project.clip_warp_spec(clip.id) != Some(&full) {
+        plan.push(Command::SetClipWarpSpec {
+            clip: clip.id,
+            warp: Some(full),
+        });
+    }
+    Ok(())
 }
