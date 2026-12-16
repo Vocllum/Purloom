@@ -216,22 +216,28 @@ fn extra_asset(s: &mut Studio, rate: u32, frames: usize, level: f32) -> super::A
 
 #[test]
 fn adjacent_plain_material_must_not_roll_one_frame_into_the_next_take() {
+    adjacent_takes(true);
+}
+
+fn adjacent_takes(reverse: bool) {
     let temp = TempDir::new("take-adjacent");
     let (mut s, track, _, _) = takes(&temp.0, 0, ClipMixProps::default(), false);
     let a = extra_asset(&mut s, 44_100, 6615, 0.25);
     let b = extra_asset(&mut s, 48_000, 2400, -0.5);
     let left = s.create_audio_clip(track, a, Tick(1), 0, 6615).unwrap();
     let right = s.create_audio_clip(track, b, Tick(217), 0, 2400).unwrap();
-    assert!(
-        s.set_clip_mix_props(
-            right,
-            Some(ClipMixProps {
-                reverse: true,
-                ..Default::default()
-            })
-        )
-        .changed
-    );
+    if reverse {
+        assert!(
+            s.set_clip_mix_props(
+                right,
+                Some(ClipMixProps {
+                    reverse,
+                    ..Default::default()
+                })
+            )
+            .changed
+        );
+    }
     for (index, start, end, clip) in [(0, 1, 217, left), (1, 217, 313, right)] {
         let take_lane = s.take_lanes(track)[index].id;
         assert!(
@@ -261,16 +267,25 @@ fn transformed_layers_cannot_be_silently_resolved_by_flatten_order() {
         .changed
     );
     unchanged(&mut s, track, 0, "拼接为新片段");
+    let before = s.project().snapshot();
+    let depth = s.history().undo_len();
+    assert!(s.flatten_comp_with_curve(track, 48, 0.0).is_err());
+    assert_eq!(s.project(), &before);
+    assert_eq!(s.history().undo_len(), depth);
 }
 
 #[test]
 fn a_curved_full_take_keeps_the_same_edge_envelopes_while_flattening() {
+    preserve_curves(true);
+}
+
+fn preserve_curves(reverse: bool) {
     let temp = TempDir::new("take-curves");
     let (mut s, track, _, _) = takes(
         &temp.0,
         0,
         ClipMixProps {
-            reverse: true,
+            reverse,
             fade_in_curve: 0.65,
             fade_out_curve: -0.75,
             gain_db: -3.0,
@@ -294,6 +309,10 @@ fn a_curved_full_take_keeps_the_same_edge_envelopes_while_flattening() {
 
 #[test]
 fn separate_ticks_can_still_join_at_the_project_sample_rate() {
+    quantized_gap(true);
+}
+
+fn quantized_gap(reverse: bool) {
     use purloom_core::{LaneId, Project, Tempo, TempoMap};
     let temp = TempDir::new("take-quantized");
     let mut s = Studio::from_project(
@@ -329,16 +348,18 @@ fn separate_ticks_can_still_join_at_the_project_sample_rate() {
         let clip = s
             .create_audio_clip(track, asset, Tick(lo), 0, frames as i64)
             .unwrap();
-        assert!(
-            s.set_clip_mix_props(
-                clip,
-                Some(ClipMixProps {
-                    reverse: true,
-                    ..Default::default()
-                })
-            )
-            .changed
-        );
+        if reverse {
+            assert!(
+                s.set_clip_mix_props(
+                    clip,
+                    Some(ClipMixProps {
+                        reverse,
+                        ..Default::default()
+                    })
+                )
+                .changed
+            );
+        }
         let id = LaneId(
             s.commit(Command::AddTakeLane {
                 track,
@@ -369,6 +390,10 @@ fn separate_ticks_can_still_join_at_the_project_sample_rate() {
 
 #[test]
 fn a_plain_take_cannot_merge_into_adjacent_arrangement_audio() {
+    arrangement_boundary(true);
+}
+
+fn arrangement_boundary(reverse: bool) {
     let temp = TempDir::new("take-merge");
     let (mut s, track, _, _) = takes(&temp.0, 0, ClipMixProps::default(), false);
     let asset = extra_asset(&mut s, 48_000, 7200, 0.25);
@@ -378,16 +403,18 @@ fn a_plain_take_cannot_merge_into_adjacent_arrangement_audio() {
     let b = s
         .create_audio_clip(track, asset, Tick(192), 4800, 2400)
         .unwrap();
-    assert!(
-        s.set_clip_mix_props(
-            b,
-            Some(ClipMixProps {
-                reverse: true,
-                ..Default::default()
-            })
-        )
-        .changed
-    );
+    if reverse {
+        assert!(
+            s.set_clip_mix_props(
+                b,
+                Some(ClipMixProps {
+                    reverse,
+                    ..Default::default()
+                })
+            )
+            .changed
+        );
+    }
     for (index, start, end, clip) in [(0, 0, 96, a), (1, 192, 288, b)] {
         let take_lane = s.take_lanes(track)[index].id;
         assert!(
@@ -423,4 +450,96 @@ fn an_overlapping_take_cannot_hide_stretch_from_preflight() {
         });
     }
     unchanged(&mut s, track, 0, "stretched take");
+}
+
+#[test]
+fn ordinary_rate_conversion_cannot_bleed_into_the_next_take() {
+    adjacent_takes(false);
+}
+
+#[test]
+fn ordinary_edge_curves_survive_removing_the_take_lanes() {
+    preserve_curves(false);
+}
+
+#[test]
+fn ordinary_crossfades_must_not_disappear_at_an_invisible_frame_join() {
+    quantized_gap(false);
+}
+
+#[test]
+fn ordinary_takes_cannot_erase_an_unselected_arrangement_seam() {
+    arrangement_boundary(false);
+}
+
+#[test]
+fn stacked_ordinary_passes_are_not_a_last_writer_wins_selection() {
+    let temp = TempDir::new("plain-overlap");
+    let (mut s, track, _, _) = takes(&temp.0, 0, ClipMixProps::default(), false);
+    let lane = s.take_lanes(track)[0].clone();
+    assert!(
+        s.commit(Command::SetCompRegion {
+            take_lane: lane.id,
+            active_ranges: vec![(Tick(0), Tick(192), lane.source_clip.unwrap())]
+        })
+        .changed
+    );
+    unchanged(&mut s, track, 0, "拼接为新片段");
+    unchanged(&mut s, track, 48, "拼接为新片段");
+    let before = s.project().snapshot();
+    let depth = s.history().undo_len();
+    let authored = s.flatten_comp_with_curve(track, 48, 0.0).unwrap();
+    assert_eq!(authored.clips.len(), 1);
+    assert_eq!(authored.clips[0].source_lane_index, 1);
+    assert_eq!(s.history().undo_len(), depth + 1);
+    assert!(s.undo().changed);
+    assert_eq!(s.project().clips(), before.clips());
+    assert_eq!(s.project().take_lanes(), before.take_lanes());
+}
+
+#[test]
+fn explicit_seams_change_only_the_two_edges_they_connect() {
+    let temp = TempDir::new("plain-explicit");
+    let mix = ClipMixProps {
+        fade_in_curve: 0.65,
+        fade_out_curve: -0.75,
+        ..Default::default()
+    };
+    let (mut s, track, _, _) = takes(&temp.0, 1, mix, false);
+    s.swipe_comp_range(track, 0, Tick(96), Tick(192)).unwrap();
+    s.swipe_comp_range(track, 1, Tick(0), Tick(96)).unwrap();
+    s.swipe_comp_range(track, 1, Tick(192), Tick(288)).unwrap();
+    let original = s.project().snapshot();
+    let placed = s.flatten_comp_with_curve(track, 32, 0.4).unwrap();
+    let [a, b, c] = placed.clips.as_slice() else {
+        panic!("expected three slices")
+    };
+    let mix = |id| s.clip_mix_props(id);
+    assert_eq!(
+        (mix(a.clip_id).fade_in_curve, mix(a.clip_id).fade_out_curve),
+        (0.65, 0.4)
+    );
+    assert_eq!(
+        (mix(b.clip_id).fade_in_curve, mix(b.clip_id).fade_out_curve),
+        (0.4, 0.4)
+    );
+    assert_eq!(
+        (mix(c.clip_id).fade_in_curve, mix(c.clip_id).fade_out_curve),
+        (0.4, -0.75)
+    );
+    assert_eq!(
+        (
+            a.fade_out_ticks,
+            b.fade_in_ticks,
+            b.fade_out_ticks,
+            c.fade_in_ticks
+        ),
+        (Tick(32), Tick(32), Tick(32), Tick(32))
+    );
+    assert!(s.undo().changed);
+    same(
+        &hear(&original, &temp.0, SAMPLE_RATE, 0, 7200),
+        &hear(s.project(), &temp.0, SAMPLE_RATE, 0, 7200),
+        SAMPLE_RATE,
+    );
 }

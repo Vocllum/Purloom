@@ -12,6 +12,12 @@ use crate::lifecycle::Generation;
 
 mod phase;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompOverlap {
+    PreserveLayers,
+    Repartition,
+}
+
 /// Named crossfade curve presets preserved when flattening comp seams into arranged clips.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompCrossfadeCurve {
@@ -794,10 +800,15 @@ impl Studio {
         crossfade_ticks: i64,
     ) -> Result<FlattenCompReport, CompingError> {
         let curve = self.comp_settings().curve;
-        self.flatten_comp_with_curve(track_id, crossfade_ticks, curve)
+        self.flatten_selected(
+            track_id,
+            crossfade_ticks,
+            curve,
+            CompOverlap::PreserveLayers,
+        )
     }
 
-    /// Flattens the track's active comp partition using a named crossfade curve shape
+    /// Repartitions overlapping plain takes using a named crossfade curve shape
     /// (`EqualPower`, `Linear`, or `SCurve`).
     pub fn flatten_comp_with_shape(
         &mut self,
@@ -817,7 +828,12 @@ impl Studio {
         if !self.is_open() {
             return refused();
         }
-        match self.flatten_comp_with_curve(track_id, crossfade_ticks, curve) {
+        match self.flatten_selected(
+            track_id,
+            crossfade_ticks,
+            curve,
+            CompOverlap::PreserveLayers,
+        ) {
             Ok(report) => Applied {
                 changed: true,
                 changes: ChangeSet {
@@ -894,12 +910,27 @@ impl Studio {
         })
     }
 
-    /// Flattens the track's active comp partition using an explicit numeric fade curvature `[-1.0, 1.0]`.
+    /// Repartitions overlapping plain takes using a numeric fade curvature `[-1.0, 1.0]`.
     pub fn flatten_comp_with_curve(
         &mut self,
         track_id: TrackId,
         crossfade_ticks: i64,
         crossfade_curve: f32,
+    ) -> Result<FlattenCompReport, CompingError> {
+        self.flatten_selected(
+            track_id,
+            crossfade_ticks,
+            crossfade_curve,
+            CompOverlap::Repartition,
+        )
+    }
+
+    fn flatten_selected(
+        &mut self,
+        track_id: TrackId,
+        crossfade_ticks: i64,
+        crossfade_curve: f32,
+        overlap: CompOverlap,
     ) -> Result<FlattenCompReport, CompingError> {
         let crossfade_curve = clamp_fade_curve(crossfade_curve);
         if !self.is_open() {
@@ -921,7 +952,7 @@ impl Studio {
         if raw_segments.is_empty() {
             return Err(CompingError::NoActiveCompSegments(track_id));
         }
-        phase::preflight(&self.project, &raw_segments)?;
+        let repartition = phase::requires_repartition(&self.project, &raw_segments, overlap)?;
         let segments = normalize_comp_segments(raw_segments);
         if segments.is_empty() {
             return Err(CompingError::NoActiveCompSegments(track_id));
@@ -1002,8 +1033,6 @@ impl Studio {
                 .unwrap_or_default();
             mix_props.fade_in_ticks = Tick::ZERO;
             mix_props.fade_out_ticks = Tick::ZERO;
-            mix_props.fade_in_curve = 0.0;
-            mix_props.fade_out_curve = 0.0;
 
             planned.push(PlannedClip {
                 source_lane_index: seg.lane_index,
@@ -1022,6 +1051,15 @@ impl Studio {
                 mix_props,
             });
         }
+
+        let check_joins = repartition
+            || phase::align(
+                &self.project,
+                self.audio().and_then(|status| status.rate),
+                crossfade_ticks,
+                &segments,
+                &mut planned,
+            )?;
 
         // Extend abutting internal seams by half the crossfade duration (clamped to available
         // source audio handles and interior fade budgets) so adjacent flattened clips overlap and
@@ -1152,13 +1190,6 @@ impl Studio {
             }
         }
 
-        let check_joins = phase::align(
-            &self.project,
-            self.audio().and_then(|status| status.rate),
-            crossfade_ticks,
-            &segments,
-            &mut planned,
-        )?;
         let removed_lanes: Vec<LaneId> = lanes.iter().map(|lane| lane.id).collect();
         let take_clip_set: BTreeSet<_> = lanes
             .iter()

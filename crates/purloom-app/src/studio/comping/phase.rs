@@ -1,4 +1,4 @@
-use super::{CompSegment, CompingError, FlattenedCompClip, PlannedClip};
+use super::{CompOverlap, CompSegment, CompingError, FlattenedCompClip, PlannedClip};
 use purloom_audio_io::resampled_frames;
 use purloom_core::{
     Clip, ClipMixProps, Command, EdgeFadeMode, Project, RateMap, ShareMode, Tick, TrackId,
@@ -17,7 +17,12 @@ fn transformed(mix: &ClipMixProps) -> bool {
     mix.reverse || mix.loop_enabled || mix.pitch_semitones != 0.0
 }
 
-pub(super) fn preflight(project: &Project, raw: &[CompSegment]) -> Result<(), CompingError> {
+/// Only an expressly re-partitioned stack has no single auditioned slice to match.
+pub(super) fn requires_repartition(
+    project: &Project,
+    raw: &[CompSegment],
+    overlap: CompOverlap,
+) -> Result<bool, CompingError> {
     if let Some(seg) = raw.iter().find(|s| {
         project
             .audio_clip(s.clip_id)
@@ -34,14 +39,22 @@ pub(super) fn preflight(project: &Project, raw: &[CompSegment]) -> Result<(), Co
             "含 Warp 的录音不能直接固化，分轨未改。请先关闭 Warp。".into(),
         ));
     }
-    if raw.windows(2).any(|pair| pair[0].end > pair[1].start)
-        && raw
-            .iter()
-            .any(|s| project.clip_mix_props(s.clip_id).is_some_and(transformed))
+    if raw.iter().any(|seg| {
+        project.share_mode(seg.clip_id) != ShareMode::Independent
+            || project.container_of_clip(seg.clip_id).is_some()
+    }) {
+        return Err(refusal());
+    }
+    let stacked = raw.windows(2).any(|pair| pair[0].end > pair[1].start);
+    if stacked
+        && (overlap == CompOverlap::PreserveLayers
+            || raw
+                .iter()
+                .any(|s| project.clip_mix_props(s.clip_id).is_some_and(transformed)))
     {
         return Err(refusal());
     }
-    Ok(())
+    Ok(stacked)
 }
 
 fn period(view: &RateMap, span: Placement, tick: Tick, mix: ClipMixProps) -> u64 {
@@ -96,12 +109,11 @@ pub(super) fn align(
     segments: &[CompSegment],
     planned: &mut [PlannedClip],
 ) -> Result<bool, CompingError> {
-    if !planned.iter().any(|p| transformed(&p.mix_props)) {
-        return Ok(false);
-    }
+    let has_transforms = planned.iter().any(|p| transformed(&p.mix_props));
     let settings = project.studio_flags().comp_settings.sanitized();
     let check_seams = requested_fade > 0 || (settings.auto_xfade && settings.crossfade_ms > 0.0);
-    if check_seams
+    if has_transforms
+        && check_seams
         && planned
             .windows(2)
             .any(|pair| pair[0].orig_end == pair[1].orig_start)
@@ -118,13 +130,9 @@ pub(super) fn align(
         .map(view)
         .collect::<Result<Vec<_>, _>>()?;
     let mut last_ends = vec![None; views.len()];
-    let mixed = planned.iter().any(|p| !transformed(&p.mix_props));
+    let has_plain = planned.iter().any(|p| !transformed(&p.mix_props));
+    let mut previous_tick = None;
     for (seg, item) in segments.iter().zip(planned) {
-        if project.share_mode(seg.clip_id) != ShareMode::Independent
-            || project.container_of_clip(seg.clip_id).is_some()
-        {
-            return Err(refusal());
-        }
         let source = project.audio_clip(seg.clip_id).ok_or_else(refusal)?;
         let asset = project.assets().get(&source.asset).ok_or_else(refusal)?;
         let place = |v: &RateMap, c: &Clip| {
@@ -149,23 +157,22 @@ pub(super) fn align(
         for (rate, last) in views.iter().zip(&mut last_ends) {
             let full = place(rate, source)?;
             let wanted = projected(rate, source, full, item).ok_or_else(refusal)?;
-            if (check_seams && *last == Some(wanted.start))
+            let unexpected_seam = has_transforms || previous_tick != Some(item.orig_start);
+            if (check_seams && unexpected_seam && *last == Some(wanted.start))
                 || place(rate, &target)? != wanted
-                || (edges.mode == EdgeFadeMode::OnDemand && edges.length_us > 0 && wanted != full)
+                || (has_transforms
+                    && edges.mode == EdgeFadeMode::OnDemand
+                    && edges.length_us > 0
+                    && wanted != full)
             {
                 return Err(refusal());
             }
             *last = Some(wanted.start + wanted.frames as i64);
         }
         item.source_offset = target.source_offset;
-        let mix = project
-            .clip_mix_props(seg.clip_id)
-            .copied()
-            .unwrap_or_default();
-        item.mix_props.fade_in_curve = mix.fade_in_curve;
-        item.mix_props.fade_out_curve = mix.fade_out_curve;
+        previous_tick = Some(item.orig_end);
     }
-    Ok(mixed)
+    Ok(has_plain)
 }
 
 pub(super) fn check_joins(

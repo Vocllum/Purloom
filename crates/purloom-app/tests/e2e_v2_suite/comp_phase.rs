@@ -213,3 +213,51 @@ fn a_reverse_cycle_can_fit_at_project_rate_but_not_the_negotiated_clock() {
     assert_eq!((clip.source_offset, clip.source_frames), (800, 800));
     assert!(render_project_at_rate(app.app().controller(), 8_000, 48_000) == pcm);
 }
+
+#[test]
+fn disabling_auto_crossfades_keeps_the_last_duration_but_does_not_apply_it() {
+    let dir = TempDir::new("comp-dry");
+    let (mut app, track) = fixture(&dir, true);
+    let studio = app.studio_mut();
+    let id = studio.take_lanes(track)[0].source_clip.unwrap();
+    assert!(studio.set_clip_mix_props(id, None).changed);
+    let mut settings = studio.comp_settings();
+    settings.auto_xfade = false;
+    settings.crossfade_ms = 12.;
+    assert!(studio.set_comp_settings(settings).changed);
+    studio
+        .swipe_comp_range(track, 1, Tick(0), Tick(288))
+        .unwrap();
+    studio
+        .swipe_comp_range(track, 0, Tick(64), Tick(128))
+        .unwrap();
+    app.tick();
+    let renders = |a: &SilentE2eApp| {
+        [48000, 44100].map(|rate| render_project_at_rate(a.app().controller(), 8_000, rate))
+    };
+    let pcm = renders(&app);
+    let media = files(dir.path());
+    let history = app.studio().history().undo_len();
+    app.click_widget(comping::ID_COMP_FLATTEN);
+    app.tick();
+    assert!(app.studio().take_lanes(track).is_empty());
+    assert_eq!(app.studio().history().undo_len(), history + 1);
+    assert_eq!(app.studio().comp_settings().crossfade_ms, 12.);
+    assert_eq!(files(dir.path()), media);
+    let after = renders(&app);
+    for (expected, actual) in pcm.iter().zip(&after) {
+        assert_eq!(expected.len(), actual.len());
+        let changes = expected
+            .iter()
+            .zip(actual)
+            .enumerate()
+            .filter(|(_, (a, b))| a.to_bits() != b.to_bits())
+            .collect::<Vec<_>>();
+        if let Some((i, (a, b))) = changes.first() {
+            panic!(
+                "{} changed interleaved samples, first {i}: {a} -> {b}",
+                changes.len()
+            );
+        }
+    }
+}

@@ -537,7 +537,12 @@ impl V2Controller {
             V2Action::FlattenComp => {
                 self.finish_active_gesture();
                 let tid = TrackId(self.workbench.vm.selected_track_id);
-                let xfade_ms = self.studio.comp_settings().crossfade_ms;
+                let settings = self.studio.comp_settings();
+                let xfade_ms = if settings.auto_xfade {
+                    settings.crossfade_ms
+                } else {
+                    0.0
+                };
                 let crossfade_ticks = ((f64::from(xfade_ms) / 1000.0)
                     * (self.workbench.vm.bpm.max(20.0) / 60.0)
                     * PPQ)
