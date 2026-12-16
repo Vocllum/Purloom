@@ -146,6 +146,23 @@ impl AudioRateSmoother {
         flush_tiny(finite(self.state as f32, 0.0))
     }
 
+    #[inline]
+    pub(crate) fn holds(&self, target: f32) -> bool {
+        let mut probe = *self;
+        let sample = probe.process_sample(target);
+        probe.state.to_bits() == self.state.to_bits() && sample.to_bits() == target.to_bits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_bits(&self) -> [u64; 4] {
+        [
+            self.state.to_bits(),
+            self.coeff.to_bits(),
+            u64::from(self.time_seconds.to_bits()),
+            u64::from(self.sample_rate.to_bits()),
+        ]
+    }
+
     pub fn process_sample(&mut self, target: f32) -> f32 {
         let x = f64::from(finite(target, 0.0));
         self.state = x + (self.state - x) * self.coeff;

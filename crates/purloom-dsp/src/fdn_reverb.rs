@@ -216,6 +216,16 @@ impl FdnReverb {
     }
 
     pub fn process_frame(&mut self, left: f32, right: f32) -> (f32, f32) {
+        self.process_frame_with::<false>(left, right, &[0; LINES])
+    }
+
+    #[inline]
+    fn process_frame_with<const FIXED: bool>(
+        &mut self,
+        left: f32,
+        right: f32,
+        offsets: &[usize; LINES],
+    ) -> (f32, f32) {
         let dry_l = flush_tiny(finite(left, 0.0));
         let dry_r = flush_tiny(finite(right, 0.0));
 
@@ -239,11 +249,15 @@ impl FdnReverb {
 
         let mut tapped = [0.0_f64; LINES];
         for (i, tap) in tapped.iter_mut().enumerate() {
-            let target = self.delay_lengths[i] as f32;
-            let delay = f64::from(self.delay_smoothers[i].process_sample(target))
-                .clamp(1.0, self.max_line_delay_samples as f64);
-            let [raw] = read_linear([&self.lines[i]], self.writes[i], (delay - 1.0).max(0.0))
-                .map(f64::from);
+            let [raw] = if FIXED {
+                read_linear_at([&self.lines[i]], self.writes[i], offsets[i], 0.0)
+            } else {
+                let target = self.delay_lengths[i] as f32;
+                let delay = f64::from(self.delay_smoothers[i].process_sample(target))
+                    .clamp(1.0, self.max_line_delay_samples as f64);
+                read_linear([&self.lines[i]], self.writes[i], (delay - 1.0).max(0.0))
+            };
+            let raw = f64::from(raw);
             let filtered = raw * (1.0 - self.damp_coeff) + self.damp_state[i] * self.damp_coeff;
             let clean = flush_tiny_f64(filtered);
             self.damp_state[i] = clean;
@@ -287,11 +301,32 @@ impl FdnReverb {
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         let frames = left.len().min(right.len());
-        for (l, r) in left[..frames].iter_mut().zip(right[..frames].iter_mut()) {
-            let (out_l, out_r) = self.process_frame(*l, *r);
-            *l = out_l;
-            *r = out_r;
+        let samples = left[..frames].iter_mut().zip(&mut right[..frames]);
+        if frames > 1 {
+            if let Some(offsets) = self.settled_line_offsets() {
+                for (l, r) in samples {
+                    (*l, *r) = self.process_frame_with::<true>(*l, *r, &offsets);
+                }
+                return;
+            }
         }
+        for (l, r) in samples {
+            (*l, *r) = self.process_frame(*l, *r);
+        }
+    }
+
+    fn settled_line_offsets(&self) -> Option<[usize; LINES]> {
+        let mut offsets = [0; LINES];
+        for (i, offset) in offsets.iter_mut().enumerate() {
+            let target = self.delay_lengths[i] as f32;
+            let len = self.lines[i].len();
+            if len <= 2 || target < 1.0 || !self.delay_smoothers[i].holds(target) {
+                return None;
+            }
+            let delay = f64::from(target).clamp(1.0, self.max_line_delay_samples as f64) - 1.0;
+            *offset = delay.clamp(0.0, (len - 2) as f64) as usize;
+        }
+        Some(offsets)
     }
 
     fn update_coefficients(&mut self) {
@@ -390,7 +425,17 @@ fn read_linear<const N: usize>(channels: [&[f32]; N], write: usize, delay: f64) 
     };
     let whole = delay.floor();
     let frac = (delay - whole) as f32;
-    let offset = whole as usize;
+    read_linear_at(channels, write, whole as usize, frac)
+}
+
+#[inline]
+fn read_linear_at<const N: usize>(
+    channels: [&[f32]; N],
+    write: usize,
+    offset: usize,
+    frac: f32,
+) -> [f32; N] {
+    let len = channels[0].len();
     let newer = if write >= offset {
         write - offset
     } else {
@@ -475,5 +520,194 @@ mod tests {
             assert_eq!(fx.pre_write, (pre - 2 + n) % pre);
             assert_eq!(fx.writes, [(line - 2 + n) % line; LINES]);
         }
+    }
+
+    fn samples_match(left: &[f32], right: &[f32]) -> bool {
+        left.iter()
+            .map(|x| x.to_bits())
+            .eq(right.iter().map(|x| x.to_bits()))
+    }
+
+    fn assert_reverb_state(a: &FdnReverb, b: &FdnReverb) {
+        assert_eq!(
+            (a.pre_write, a.writes, a.delay_lengths),
+            (b.pre_write, b.writes, b.delay_lengths)
+        );
+        assert_eq!(
+            (a.max_pre_delay_samples, a.max_line_delay_samples),
+            (b.max_pre_delay_samples, b.max_line_delay_samples)
+        );
+        for (i, (left, right)) in a
+            .lines
+            .iter()
+            .zip(&b.lines)
+            .chain([
+                (&a.pre_delay_l, &b.pre_delay_l),
+                (&a.pre_delay_r, &b.pre_delay_r),
+            ])
+            .enumerate()
+        {
+            assert!(samples_match(left, right), "delay buffer {i}");
+        }
+        assert_eq!(
+            a.damp_state.map(f64::to_bits),
+            b.damp_state.map(f64::to_bits)
+        );
+        assert_eq!(
+            a.feedback_gains.map(f64::to_bits),
+            b.feedback_gains.map(f64::to_bits)
+        );
+        assert_eq!(a.damp_coeff.to_bits(), b.damp_coeff.to_bits());
+        let params = |fx: &FdnReverb| {
+            [
+                fx.sample_rate,
+                fx.pre_delay_ms,
+                fx.size,
+                fx.decay_s,
+                fx.damp,
+                fx.width,
+                fx.mix,
+            ]
+            .map(f32::to_bits)
+        };
+        assert_eq!(params(a), params(b));
+        let states = |fx: &FdnReverb| fx.delay_smoothers.map(|s| s.state_bits());
+        assert_eq!(states(a), states(b));
+        for (left, right) in [
+            (&a.pre_delay_smoother, &b.pre_delay_smoother),
+            (&a.width_smoother, &b.width_smoother),
+            (&a.mix_smoother, &b.mix_smoother),
+        ] {
+            assert_eq!(left.state_bits(), right.state_bits());
+        }
+    }
+
+    fn compare_scalar(block: &mut FdnReverb, scalar: &mut FdnReverb, frames: usize) {
+        let sample = |i: usize| match i % 41 {
+            0 => f32::MAX,
+            1 => -f32::MAX,
+            2 => -0.0,
+            3 => f32::NAN,
+            4 => f32::INFINITY,
+            5 => f32::NEG_INFINITY,
+            6 => f32::from_bits(1),
+            _ => ((i % 117) as f32 - 58.0) * 0.013,
+        };
+        let mut left: Vec<_> = (0..frames + 1).map(sample).collect();
+        let mut right: Vec<_> = (0..frames).map(|i| sample(i + 30)).collect();
+        let mut scalar_l = left.clone();
+        let mut scalar_r = right.clone();
+        for (l, r) in scalar_l.iter_mut().zip(&mut scalar_r) {
+            (*l, *r) = scalar.process_frame(*l, *r);
+        }
+        block.process(&mut left, &mut right);
+        assert!(left[..frames].iter().chain(&right).all(|s| s.is_finite()));
+        assert!(
+            samples_match(&left, &scalar_l),
+            "left channel or untouched suffix"
+        );
+        assert!(samples_match(&right, &scalar_r), "right channel");
+        assert_reverb_state(block, scalar);
+    }
+
+    #[test]
+    fn fdn_block_matches_scalar_after_automation_rate_reset_and_clone_from() {
+        for rate in [1.0, 44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+            let mut block = FdnReverb::new(rate);
+            block.pre_write = block.pre_delay_l.len() - 2;
+            block.writes.fill(block.lines[0].len() - 2);
+            let mut scalar = block.clone();
+            for frames in [0, 1, 31, 128, 7000] {
+                compare_scalar(&mut block, &mut scalar, frames);
+            }
+            for fx in [&mut block, &mut scalar] {
+                fx.set(11.37, 0.91, f32::INFINITY, -0.0, 0.5, 1.0);
+            }
+            compare_scalar(&mut block, &mut scalar, 1027);
+            let mut copy = FdnReverb::new(240_000.0);
+            copy.clone_from(&block);
+            compare_scalar(&mut copy, &mut scalar, 65);
+            for fx in [&mut copy, &mut scalar] {
+                fx.set_sample_rate(88_200.0);
+            }
+            compare_scalar(&mut copy, &mut scalar, 4100);
+            for fx in [&mut copy, &mut scalar] {
+                fx.set(f32::NAN, 0.28, 0.31, 0.47, -0.0, -0.0);
+                fx.reset();
+            }
+            compare_scalar(&mut copy, &mut scalar, 97);
+            for fx in [&mut copy, &mut scalar] {
+                fx.set(2.15, 0.28, 0.31, 0.47, 0.77, 1.0);
+                fx.snap_smoothers();
+            }
+            compare_scalar(&mut copy, &mut scalar, 8193);
+        }
+    }
+
+    #[test]
+    fn fdn_block_keeps_unrounded_smoother_state() {
+        let mut block = FdnReverb::new(48_000.0);
+        let target = block.delay_lengths[0] as f32;
+        let smoother = &mut block.delay_smoothers[0];
+        smoother.reset(f32::from_bits(target.to_bits() + 1));
+        for _ in 0..512 {
+            smoother.process_sample(target);
+        }
+        assert_eq!(smoother.value().to_bits(), target.to_bits());
+        assert_ne!(smoother.state_bits()[0], f64::from(target).to_bits());
+        let mut scalar = block.clone();
+        assert!(block.settled_line_offsets().is_none());
+        compare_scalar(&mut block, &mut scalar, 37);
+    }
+
+    #[test]
+    fn fdn_block_resumes_fixed_taps_after_room_size_automation_settles() {
+        let mut block = FdnReverb::new(48_000.0);
+        block.set(3.0, 0.92, 1.0, 0.3, 0.7, 0.45);
+        assert!(block.settled_line_offsets().is_none());
+        let mut scalar = block.clone();
+        compare_scalar(&mut block, &mut scalar, 32_768);
+        assert!(block
+            .delay_smoothers
+            .iter()
+            .zip(block.delay_lengths)
+            .any(|(s, d)| s.state_bits()[0] != (d as f64).to_bits()));
+        assert_eq!(
+            block.settled_line_offsets(),
+            Some(block.delay_lengths.map(|d| d - 1))
+        );
+        compare_scalar(&mut block, &mut scalar, 512);
+        for fx in [&mut block, &mut scalar] {
+            fx.set(3.0, 0.26, 1.0, 0.3, 0.7, 0.45);
+        }
+        assert!(block.settled_line_offsets().is_none());
+        compare_scalar(&mut block, &mut scalar, 95);
+    }
+
+    #[test]
+    fn fdn_block_preserves_the_two_sample_interpolation_and_short_ring_fallback() {
+        check_extreme_and_short_lines();
+        let _guard = crate::DenormalGuard::enter();
+        check_extreme_and_short_lines();
+    }
+
+    fn check_extreme_and_short_lines() {
+        let mut block = FdnReverb::new(48_000.0);
+        let len = block.lines[0].len();
+        let newer = len - (block.delay_lengths[0] - 1);
+        block.lines[0][newer] = f32::MAX;
+        block.lines[0][newer - 1] = -f32::MAX;
+        let mut scalar = block.clone();
+        assert_eq!(
+            block.settled_line_offsets(),
+            Some(block.delay_lengths.map(|d| d - 1))
+        );
+        compare_scalar(&mut block, &mut scalar, 32);
+        for fx in [&mut block, &mut scalar] {
+            fx.lines[0].truncate(2);
+            fx.writes[0] = 1;
+        }
+        assert!(block.settled_line_offsets().is_none());
+        compare_scalar(&mut block, &mut scalar, 32);
     }
 }
