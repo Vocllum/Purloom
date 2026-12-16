@@ -111,6 +111,16 @@ impl ClipFades {
         }
     }
 
+    fn for_print(self) -> Self {
+        match self {
+            Self::Project(fades) => Self::Project(EdgeFades {
+                mode: EdgeFadeMode::OnDemand,
+                ..fades
+            }),
+            Self::OverrideMs(_) => self,
+        }
+    }
+
     fn for_launcher(self) -> Self {
         match self {
             Self::Project(fades) => Self::Project(EdgeFades {

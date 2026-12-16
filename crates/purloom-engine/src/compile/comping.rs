@@ -170,9 +170,18 @@ pub(super) fn place_track(
     };
 
     let runs = seam::merged_runs(project, track.id, &take_owned_clips);
+    let print = track.intact_freeze_print(project);
+    let run_fades = |id| {
+        if Some(id) == print {
+            edge_fades.for_print()
+        } else {
+            edge_fades
+        }
+    };
     if take_owned_clips.is_empty() {
         for run in runs {
             let clip = &run.clip;
+            let edge_fades = run_fades(clip.id);
             let subject = Subject::Clip(clip.id);
             if clip.stretch_length.is_some() && !layers.has_room(view.frame_at(clip.start)) {
                 diagnostics.push(Diagnostic::new(
@@ -208,6 +217,7 @@ pub(super) fn place_track(
     for run in &runs {
         let clip = &run.clip;
         let subject = Subject::Clip(clip.id);
+        let edge_fades = run_fades(clip.id);
         let Some((audio, warp_player)) = sources.plan_clip(view, clip, diagnostics, edge_fades)
         else {
             continue;

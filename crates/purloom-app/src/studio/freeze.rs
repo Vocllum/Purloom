@@ -12,9 +12,9 @@ use purloom_audio_io::{
 use purloom_core::{
     path_key, validate_track_name, AssetId, ChangeSet, Clip, ClipId, ClipMixProps, ClipWarpSpec,
     Command, CueRouting, Device, DeviceId, ExprBreakpoint, LaneId, LauncherClip, ModuleKind,
-    NewNote, NoteClip, NoteExpression, NoteId, Panel, PanelId, Project, SegmentCurve, Suite,
-    SuiteInit, Target, Tick, TrackId, TrackKind, TrackMix, WarpPin, WarpStretchMode,
-    MAX_NAME_BYTES, MAX_TIME, SUITE_KIND,
+    NewNote, NoteClip, NoteExpression, NoteId, Panel, Project, SegmentCurve, Suite, SuiteInit,
+    Target, Tick, TrackId, TrackKind, TrackMix, WarpPin, WarpStretchMode, MAX_NAME_BYTES, MAX_TIME,
+    SUITE_KIND,
 };
 use purloom_devices::ModuleRegistry;
 use purloom_engine::{
@@ -25,10 +25,7 @@ use serde::{Deserialize, Serialize};
 use super::{refused, Studio, NO_PROJECT};
 use crate::editor::{Applied, RangeEdit, RangePlan};
 
-pub const FREEZE_SNAPSHOT_PANEL_NAME: &str = "purloom.track_freeze_snapshot";
-const FREEZE_SNAPSHOT_SCHEMA: u32 = 1;
-const MUTED_SNAPSHOT_PANEL: &str = "purloom.track_freeze_snapshot.v2";
-const MUTED_SNAPSHOT_SCHEMA: u32 = 2;
+pub const FREEZE_SNAPSHOT_PANEL_NAME: &str = Panel::FREEZE_SNAPSHOT_NAME;
 const FREEZE_SNAPSHOT_SUITE_NAME: &str = "Frozen Track State";
 const MEDIA_DIR: &str = "media";
 const RENDER_BLOCK_FRAMES: usize = 4_096;
@@ -777,20 +774,12 @@ fn record_to_blob(record: &FrozenTrackRecord) -> FreezeSnapshotBlob {
     }
 }
 
-fn is_snapshot_panel(panel: &Panel) -> bool {
-    matches!(
-        (panel.name.as_str(), panel.schema),
-        (FREEZE_SNAPSHOT_PANEL_NAME, FREEZE_SNAPSHOT_SCHEMA)
-            | (MUTED_SNAPSHOT_PANEL, MUTED_SNAPSHOT_SCHEMA)
-    )
-}
-
 fn is_freeze_snapshot_device(device: &Device) -> bool {
     device.kind.as_str() == SUITE_KIND
         && device
             .inner
             .as_deref()
-            .is_some_and(|suite| suite.panels.iter().any(is_snapshot_panel))
+            .is_some_and(|suite| suite.panels.iter().any(Panel::is_freeze_snapshot))
 }
 
 fn decode_frozen_track_record(track_id: TrackId, device: &Device) -> Option<FrozenTrackRecord> {
@@ -798,7 +787,7 @@ fn decode_frozen_track_record(track_id: TrackId, device: &Device) -> Option<Froz
         return None;
     }
     let suite = device.inner.as_deref()?;
-    let panel = suite.panels.iter().find(|p| is_snapshot_panel(p))?;
+    let panel = suite.panels.iter().find(|p| p.is_freeze_snapshot())?;
     let blob: FreezeSnapshotBlob = serde_json::from_value(panel.blob.clone()).ok()?;
     Some(FrozenTrackRecord {
         track_id,
@@ -887,18 +876,22 @@ pub(super) fn collect_frozen_tracks(project: &Project) -> BTreeMap<TrackId, Froz
     records
 }
 
-fn build_snapshot_suite(record: &FrozenTrackRecord) -> Result<Suite, FreezeError> {
-    let (name, schema) = if record
+fn build_snapshot_suite(
+    record: &FrozenTrackRecord,
+    content_hash: &str,
+) -> Result<Suite, FreezeError> {
+    let muted = record
         .original_audio_clips
         .iter()
-        .any(|clip| clip.mix_props.is_some_and(|props| props.muted))
-    {
-        (MUTED_SNAPSHOT_PANEL, MUTED_SNAPSHOT_SCHEMA)
-    } else {
-        (FREEZE_SNAPSHOT_PANEL_NAME, FREEZE_SNAPSHOT_SCHEMA)
-    };
-    let blob = serde_json::to_value(record_to_blob(record))
-        .map_err(|err| FreezeError::Edit(format!("failed to serialize freeze snapshot: {err}")))?;
+        .any(|clip| clip.mix_props.is_some_and(|props| props.muted));
+    let panel = Panel::freeze_snapshot(
+        record_to_blob(record),
+        muted,
+        record.track_id,
+        record.snapshot_device_id,
+        content_hash,
+    )
+    .map_err(|err| FreezeError::Edit(format!("failed to serialize freeze snapshot: {err}")))?;
     Ok(Suite {
         name: FREEZE_SNAPSHOT_SUITE_NAME.to_owned(),
         nodes: Vec::new(),
@@ -906,13 +899,7 @@ fn build_snapshot_suite(record: &FrozenTrackRecord) -> Result<Suite, FreezeError
         wires: Vec::new(),
         ports: Vec::new(),
         exposed: Vec::new(),
-        panels: vec![Panel {
-            id: PanelId(1),
-            name: name.to_owned(),
-            schema,
-            bindings: Vec::new(),
-            blob,
-        }],
+        panels: vec![panel],
         presets: Vec::new(),
         origin: None,
     })
@@ -1903,7 +1890,7 @@ impl Studio {
                 .collect(),
         };
 
-        let suite = match build_snapshot_suite(&record) {
+        let suite = match build_snapshot_suite(&record, &rendered.content_hash) {
             Ok(suite) => suite,
             Err(err) => {
                 let _ = fs::remove_file(&rendered.abs_path);

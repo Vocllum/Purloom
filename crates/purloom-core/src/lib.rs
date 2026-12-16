@@ -7,6 +7,7 @@ mod diagnostics;
 mod dto;
 mod duplicate;
 mod error;
+mod freeze;
 mod history;
 mod ids;
 mod index;

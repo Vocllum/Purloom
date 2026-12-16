@@ -17,6 +17,9 @@ use purloom_engine::{
     compile_with_project_fades, factory_def, prepare_assets, render_blocks, EngineConfig,
 };
 
+#[path = "frozen_print_edges.rs"]
+mod frozen_print_edges;
+
 struct TempDir(PathBuf);
 
 impl TempDir {
