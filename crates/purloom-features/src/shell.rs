@@ -1465,7 +1465,7 @@ impl V2Workbench {
                 }
                 if key == Key::Tab {
                     if let Some(edit) = self.inline_edit.take() {
-                        self.restore_layer_focus(&edit);
+                        self.restore_numeric_focus(&edit);
                     }
                 }
                 if self.handle_layer_effect_key(key, mods, &mut actions) {
@@ -1527,6 +1527,7 @@ impl V2Workbench {
                     .is_some_and(|edit| !edit.rect.contains(pos))
                 {
                     self.inline_edit = None;
+                    self.workspace.hover_hint = None;
                 }
                 let dismissed = self.overlays.click_outside(pos);
                 let dismiss_only =
@@ -2202,7 +2203,7 @@ impl V2Workbench {
         if !overlay.telemetry.is_empty() {
             frame.overlay_warmup = Some(
                 self.text
-                    .overlay_masks("0123456789%.ms…", &type_scale::MONO_10_5),
+                    .overlay_masks("0123456789%.ms…GR- dB—", &type_scale::MONO_10_5),
             );
         }
         frame.overlay = overlay;

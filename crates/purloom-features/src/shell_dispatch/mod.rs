@@ -297,7 +297,7 @@ impl V2Workbench {
                 }
                 UiEvent::Escape => {
                     if let Some(edit) = self.inline_edit.take() {
-                        self.restore_layer_focus(&edit);
+                        self.restore_numeric_focus(&edit);
                     } else if self.context_menu.is_some() {
                         self.context_menu = None;
                     } else if self.popover != ActivePopover::None {

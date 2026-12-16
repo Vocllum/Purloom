@@ -386,6 +386,16 @@ impl Session {
         Ok(())
     }
 
+    pub(crate) fn applied_dsp_probe_graph(&self) -> Option<(u64, u64)> {
+        let host = self.host.as_ref()?;
+        (self.state() == SessionState::Running
+            && self.version == self.plan_version
+            && self.pending_retry().is_none()
+            && host.control.plans_in_flight() == 0
+            && host.telemetry.fault_time_ns().is_none())
+        .then_some((self.output_epoch, self.plan_version))
+    }
+
     pub(crate) fn can_count_in(&self) -> bool {
         !self.intent.playing
             && self.intent.looping.is_none()

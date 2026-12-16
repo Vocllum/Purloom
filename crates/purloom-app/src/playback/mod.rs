@@ -1,3 +1,4 @@
+mod gr_slots;
 mod live;
 mod null;
 mod real;
@@ -107,6 +108,18 @@ pub struct PlaybackClock {
     pub anchor: Option<purloom_engine::OutputAnchor>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DspProbeGraph {
+    #[default]
+    Untracked,
+    Pending,
+    Applied {
+        session: u64,
+        stream: u64,
+        plan: u64,
+    },
+}
+
 pub trait PlaybackPort {
     fn play_from(&mut self, tick: Tick);
 
@@ -140,6 +153,15 @@ pub trait PlaybackPort {
     }
     fn take_dsp_probe_consumer(&mut self) -> Option<purloom_engine::DspProbeConsumer> {
         None
+    }
+
+    /// Only `Applied` confirms the current graph with the output callback, not its compile request.
+    fn dsp_probe_graph(&self) -> DspProbeGraph {
+        DspProbeGraph::Untracked
+    }
+
+    fn dsp_probe_slot_revision(&self, _track: u64, _slot: u16) -> u64 {
+        0
     }
     fn launcher(&mut self, _action: LauncherAction, _timing: LaunchTiming) -> Result<(), String> {
         Err("the playback port does not support the launcher".to_owned())

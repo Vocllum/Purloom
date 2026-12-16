@@ -485,7 +485,7 @@ impl V2Workbench {
                     {
                         if let Some(def) = knob_double_click_reset(click_count, p.default) {
                             p.value = def;
-                            p.readout = format_param_readout(p, def);
+                            p.readout = format_param_readout(&self.vm.device_units, did, p, def);
                             actions.push(V2Action::SetDeviceParam {
                                 device_id: did,
                                 param_id: p.id,

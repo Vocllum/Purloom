@@ -420,6 +420,20 @@ impl Studio {
         peaks
     }
 
+    pub(crate) fn dsp_probe_graph(&self) -> crate::DspProbeGraph {
+        self.audio
+            .port
+            .as_ref()
+            .map_or(crate::DspProbeGraph::Pending, |port| port.dsp_probe_graph())
+    }
+
+    pub(crate) fn dsp_probe_slot_revision(&self, track: u64, slot: u16) -> u64 {
+        self.audio
+            .port
+            .as_ref()
+            .map_or(0, |port| port.dsp_probe_slot_revision(track, slot))
+    }
+
     pub(crate) fn dsp_probe_attached(&self) -> bool {
         self.meter_bank.rt_probe_attached
     }

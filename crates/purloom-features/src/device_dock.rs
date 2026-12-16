@@ -2812,24 +2812,6 @@ pub fn paint_dock_full(
                     input,
                     ov_ref,
                 );
-                if let Some(ov) = overlay.as_deref_mut().filter(|_| exposed) {
-                    let telem = vm.device_telemetry.iter().find(|t| t.device_id == dev.id);
-                    let spec = telem
-                        .filter(|t| !t.spectrum_db.is_empty())
-                        .map(|t| t.spectrum_db.as_slice());
-                    let gr = telem.and_then(|t| t.gr_db);
-                    let mod_vals = telem.map_or(&[][..], |t| t.mod_live_values.as_slice());
-                    cards::emit_device_card_live_overlay(
-                        card,
-                        dev,
-                        spec,
-                        gr,
-                        mod_vals,
-                        track_color,
-                        pal,
-                        ov,
-                    );
-                }
                 if !card.all_params_rect.is_empty() {
                     let lbl = if dev.show_all_params {
                         "精选"

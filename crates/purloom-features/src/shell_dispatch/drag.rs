@@ -364,7 +364,15 @@ fn infer_param_unit(p: &DeviceParamVm) -> &'static str {
 
 /// Formats a normalized parameter value `[0.0, 1.0]` while preserving its musical unit
 /// (`kHz`/`Hz`, `dB`, `ms`, `s`, `ct`, `st`, `:1`, `%`).
-pub(crate) fn format_param_readout(p: &DeviceParamVm, norm: f32) -> String {
+pub(crate) fn format_param_readout(
+    units: &crate::snapshot::DeviceUnits,
+    device_id: u64,
+    p: &DeviceParamVm,
+    norm: f32,
+) -> String {
+    if let Some(unit) = units.get(&(device_id, p.id)) {
+        return unit.reading(norm);
+    }
     let t = norm.clamp(0.0, 1.0);
     let unit = infer_param_unit(p);
     let has_real_range =
@@ -1720,7 +1728,7 @@ impl V2Workbench {
                 if let Some(dev) = self.vm.devices.iter_mut().find(|d| d.id == device_id) {
                     if let Some(p) = dev.params.iter_mut().find(|p| p.id == param_id) {
                         p.value = next;
-                        p.readout = format_param_readout(p, next);
+                        p.readout = format_param_readout(&self.vm.device_units, dev.id, p, next);
                         self.workspace.hover_hint = Some(format!(
                             "{} › {}  {} · Shift 精调 / Esc 取消",
                             dev.name, p.label, p.readout
@@ -2334,7 +2342,10 @@ mod tests {
         p.bipolar = true;
         for db in [-119.0, -90.0, -60.0, -24.0, -3.0, 3.0] {
             p.value = (db - p.min) / (p.max - p.min);
-            assert_eq!(format_param_readout(&p, p.value), format!("{db:+.1} dB"));
+            assert_eq!(
+                format_param_readout(&Default::default(), 0, &p, p.value),
+                format!("{db:+.1} dB")
+            );
         }
     }
 

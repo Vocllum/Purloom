@@ -111,6 +111,7 @@ pub struct LivePlayback {
     published_dirty: bool,
     pending_live: Arc<Mutex<PendingLive>>,
     publish_count: u64,
+    gr_slots: super::gr_slots::GrSlots,
     reported: Reported,
     session: Option<Session>,
     midi_arm: Option<TrackId>,
@@ -167,6 +168,7 @@ impl LivePlayback {
             published_dirty: false,
             pending_live: Arc::default(),
             publish_count: 0,
+            gr_slots: Default::default(),
             reported: Reported::default(),
             session: None,
             midi_arm: None,
@@ -212,11 +214,14 @@ impl LivePlayback {
         self.published_dirty
     }
 
-    fn publish_snapshot(&mut self, project: &Project) -> Arc<Project> {
+    fn publish_snapshot(&mut self, project: &Project, changes: &ChangeSet) -> Arc<Project> {
         self.publish_count += 1;
         self.published_dirty = false;
-        lock(&self.pending_live).clear();
-        publish(&self.published, project)
+        let pending = std::mem::take(&mut *lock(&self.pending_live));
+        let previous = publish(&self.published, project);
+        self.gr_slots
+            .publish(&previous, project, changes, self.publish_count, &pending);
+        previous
     }
 
     fn begin(&mut self) {
@@ -588,17 +593,17 @@ impl PlaybackPort for LivePlayback {
                 drop(pending);
                 if routed.escalated > 0 {
                     session.discard_tables();
-                    let _ = self.publish_snapshot(project);
+                    let _ = self.publish_snapshot(project, changes);
                 } else {
                     self.published_dirty = true;
                 }
                 routed
             } else {
-                let _ = self.publish_snapshot(project);
+                let _ = self.publish_snapshot(project, changes);
                 Routed::unrouted(changes)
             }
         } else {
-            let previous = self.publish_snapshot(project);
+            let previous = self.publish_snapshot(project, changes);
             let before = self.time.frame_at(self.position);
             if self.time.set_tempo(project.tempo_map()) {
                 self.wanted.resend_loop();
@@ -720,6 +725,29 @@ impl PlaybackPort for LivePlayback {
             .into_iter()
             .map(|(bus, peaks)| (TrackId(bus), peaks))
             .collect()
+    }
+
+    fn dsp_probe_graph(&self) -> super::DspProbeGraph {
+        use super::DspProbeGraph;
+        if self.edit_pending || self.restart_pending() {
+            return DspProbeGraph::Pending;
+        }
+        match self
+            .session
+            .as_ref()
+            .and_then(Session::applied_dsp_probe_graph)
+        {
+            Some((stream, plan)) => DspProbeGraph::Applied {
+                session: self.stats.restarts,
+                stream,
+                plan,
+            },
+            None => DspProbeGraph::Pending,
+        }
+    }
+
+    fn dsp_probe_slot_revision(&self, track: u64, slot: u16) -> u64 {
+        self.gr_slots.revision(track, slot)
     }
 
     fn take_dsp_probe_consumer(&mut self) -> Option<purloom_engine::DspProbeConsumer> {

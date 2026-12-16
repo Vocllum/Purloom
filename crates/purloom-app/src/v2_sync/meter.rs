@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use purloom_core::{Device, Project};
 use purloom_engine::{
     DspProbeConsumer, DspProbePacket, DEFAULT_DSP_PROBE_CAPACITY, DSP_PROBE_SPECTRUM_BANDS,
 };
@@ -79,6 +80,39 @@ pub(crate) fn resample_spectrum_32_to_n(
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GrSource {
+    device_id: u64,
+    leaf_id: u64,
+    rack_revision: u64,
+    skip_through: u64,
+    awaiting_graph: bool,
+}
+
+impl GrSource {
+    fn accepts(&self, sequence: u64, device_id: Option<u64>) -> bool {
+        !self.awaiting_graph && sequence > self.skip_through && device_id == Some(self.device_id)
+    }
+}
+
+fn compressor_leaf(device: &Device) -> Option<u64> {
+    fn unique(device: &Device, found: &mut Option<u64>) -> bool {
+        if !device.enabled {
+            return true;
+        }
+        if let Some(inner) = device.inner.as_deref() {
+            return inner.nodes.iter().all(|node| unique(node, found));
+        }
+        device.kind.as_str() != "purloom.compressor" || found.replace(device.id.0).is_none()
+    }
+    let mut found = None;
+    if unique(device, &mut found) {
+        found
+    } else {
+        None
+    }
+}
+
 /// Real-time UI-side accumulator drained from [`DspProbeConsumer`] on the 60 Hz sync tick.
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
@@ -88,6 +122,9 @@ pub(crate) struct DspProbeTelemetry {
     pub master_rms_db: [f32; 2],
     pub master_spectrum_db: [f32; DSP_PROBE_SPECTRUM_BANDS],
     pub track_spectrum_db: BTreeMap<u64, [f32; DSP_PROBE_SPECTRUM_BANDS]>,
+    gr_sources: BTreeMap<(u64, u16), GrSource>,
+    gr_output: Option<(u64, u64)>,
+    gr_awaiting: bool,
     pub compressor_gr: BTreeMap<(u64, u16), (f32, f32)>,
     pub modulator_values: BTreeMap<(u64, u16), f32>,
     pub has_rt_pcm: bool,
@@ -108,6 +145,9 @@ impl Default for DspProbeTelemetry {
             master_rms_db: [METER_FLOOR_DB; 2],
             master_spectrum_db: [SPECTRUM_FLOOR_DB; DSP_PROBE_SPECTRUM_BANDS],
             track_spectrum_db: BTreeMap::new(),
+            gr_sources: BTreeMap::new(),
+            gr_output: None,
+            gr_awaiting: false,
             compressor_gr: BTreeMap::new(),
             modulator_values: BTreeMap::new(),
             has_rt_pcm: false,
@@ -143,6 +183,92 @@ impl DspProbeTelemetry {
             .get(&track_id)
             .unwrap_or(&self.master_spectrum_db);
         resample_spectrum_32_to_n(bins, out_bins)
+    }
+
+    /// A changed slot can have old samples queued across several UI ticks.
+    /// Preserve each unchanged source's own FIFO boundary, not a frame timeout.
+    pub(super) fn sync_gr_sources(
+        &mut self,
+        project: &Project,
+        queued: usize,
+        graph: crate::DspProbeGraph,
+        slot_revision: impl Fn(u64, u16) -> u64,
+    ) {
+        let mut sources = BTreeMap::new();
+        let boundary = self.packets_drained.saturating_add(queued as u64);
+        for track in project.tracks() {
+            for (i, device) in track.devices.iter().enumerate() {
+                let (Ok(slot), Some(leaf_id)) = (u16::try_from(i), compressor_leaf(device)) else {
+                    continue;
+                };
+                let key = (track.id.0, slot);
+                let device_id = device.id.0;
+                let rack_revision = slot_revision(key.0, key.1);
+                let carried = self.gr_sources.get(&key).filter(|src| {
+                    src.device_id == device_id
+                        && src.leaf_id == leaf_id
+                        && src.rack_revision == rack_revision
+                });
+                let source = carried.copied().unwrap_or(GrSource {
+                    device_id,
+                    leaf_id,
+                    rack_revision,
+                    skip_through: boundary,
+                    awaiting_graph: graph != crate::DspProbeGraph::Untracked,
+                });
+                sources.insert(key, source);
+            }
+        }
+        self.compressor_gr.retain(|key, _| {
+            sources
+                .get(key)
+                .is_some_and(|src| self.gr_sources.get(key) == Some(src))
+        });
+        self.gr_awaiting = sources.values().any(|source| source.awaiting_graph);
+        self.gr_sources = sources;
+    }
+
+    pub(super) fn other_gr_output(&self, graph: crate::DspProbeGraph) -> bool {
+        matches!(graph, crate::DspProbeGraph::Applied { session, stream, .. }
+            if self.gr_output != Some((session, stream)))
+    }
+
+    pub(super) fn sync_gr_graph(
+        &mut self,
+        graph: crate::DspProbeGraph,
+        consumer: &DspProbeConsumer,
+    ) {
+        let crate::DspProbeGraph::Applied {
+            session, stream, ..
+        } = graph
+        else {
+            return;
+        };
+        let new_output = self.gr_output.replace((session, stream)) != Some((session, stream));
+        if new_output {
+            self.compressor_gr.clear();
+        }
+        if self.gr_awaiting || new_output {
+            // The callback publishes its old samples before returning the retired graph.
+            // Only the FIFO prefix observed after that return can include all of them.
+            let through = self.packets_drained.saturating_add(consumer.len() as u64);
+            for source in self.gr_sources.values_mut() {
+                if source.awaiting_graph || new_output {
+                    source.skip_through = source.skip_through.max(through);
+                    source.awaiting_graph = false;
+                }
+            }
+            self.gr_awaiting = false;
+        }
+    }
+
+    pub(super) fn gr_for_device(&self, track_id: u64, index: usize, device_id: u64) -> Option<f32> {
+        let slot = u16::try_from(index).ok()?;
+        let source = self.gr_sources.get(&(track_id, slot))?;
+        if source.device_id != device_id {
+            return None;
+        }
+        self.device_gr_db(track_id, slot)
     }
 
     pub fn device_gr_db(&self, track_id: u64, device_idx: u16) -> Option<f32> {
@@ -222,7 +348,8 @@ pub(crate) fn drain_dsp_probe_consumer(
     let mut batch_frames = 0_usize;
     let mut batch_clip = [false; 2];
 
-    let drained = consumer.drain_with(MAX_PROBE_PACKETS_PER_SYNC, |packet| match packet {
+    let mut ordinal = probe.packets_drained;
+    let mut visit = |packet, sequence: u64, device_id: Option<u64>| match packet {
         DspProbePacket::MasterPcmChunk {
             frames,
             len,
@@ -288,11 +415,13 @@ pub(crate) fn drain_dsp_probe_consumer(
             gr_db,
             input_db,
         } => {
-            let clean_gr = if gr_db.is_finite() {
-                (-gr_db.abs()).clamp(-48.0, 0.0)
-            } else {
-                0.0
+            let Some(source) = probe.gr_sources.get(&(track_id, device_idx)) else {
+                return;
             };
+            if !source.accepts(sequence, device_id) || !gr_db.is_finite() {
+                return;
+            }
+            let clean_gr = (-gr_db.abs()).clamp(-48.0, 0.0);
             let clean_in = if input_db.is_finite() {
                 input_db.clamp(-120.0, METER_MAX_DB)
             } else {
@@ -316,6 +445,10 @@ pub(crate) fn drain_dsp_probe_consumer(
                     .insert((track_id, slot_idx), value.clamp(-1.0, 1.0));
             }
         }
+    };
+    let drained = consumer.drain_with_device(MAX_PROBE_PACKETS_PER_SYNC, |packet, device_id| {
+        ordinal = ordinal.saturating_add(1);
+        visit(packet, ordinal, device_id);
     });
 
     if !pcm_interleaved.is_empty() {
@@ -806,6 +939,65 @@ mod tests {
     use crate::studio::Services;
 
     #[test]
+    fn gr_source_matches_zero_id_and_never_accepts_prior_queued_packets() {
+        let src = GrSource {
+            device_id: 0,
+            leaf_id: 4,
+            rack_revision: 0,
+            skip_through: 17,
+            awaiting_graph: false,
+        };
+        assert!(!src.accepts(17, Some(0)));
+        assert!(!src.accepts(16, None));
+        assert!(!src.accepts(19, Some(4)));
+        assert!(src.accepts(18, Some(0)));
+        assert!(!src.accepts(18, None));
+    }
+
+    #[test]
+    fn ambiguous_nested_compressor_is_not_an_individual_meter() {
+        use purloom_core::{Command, DeviceId, TrackId};
+        let mut studio = Studio::from_project(
+            Project::new(),
+            BTreeMap::new(),
+            PathBuf::from("gr-source-ut"),
+            Services::headless(),
+        );
+        let track = TrackId(
+            studio
+                .commit(Command::AddTrack {
+                    name: "Rack".to_owned(),
+                })
+                .changes
+                .created[0],
+        );
+        assert!(
+            studio
+                .insert_factory_device("purloom.compressor", track, None)
+                .changed
+        );
+        let mut rack = studio.project().track(track).unwrap().devices[0].clone();
+        let leaf = compressor_leaf(&rack).unwrap();
+        let mut nested = rack.clone();
+        nested.id = DeviceId(100);
+        for n in &mut nested.inner.as_mut().unwrap().nodes {
+            n.id.0 += 100;
+        }
+        rack.inner.as_mut().unwrap().nodes.push(nested);
+        assert_eq!(compressor_leaf(&rack), None);
+        rack.inner
+            .as_mut()
+            .unwrap()
+            .nodes
+            .last_mut()
+            .unwrap()
+            .enabled = false;
+        assert_eq!(compressor_leaf(&rack), Some(leaf));
+        rack.enabled = false;
+        assert_eq!(compressor_leaf(&rack), None);
+    }
+
+    #[test]
     fn dsp_probe_consumer_drain_drives_real_lufs_true_peak_spectrum_gr_and_modulators() {
         let track = PlanTrack {
             instrument: Instrument::Bell,
@@ -822,7 +1014,7 @@ mod tests {
         let (mut engine, mut processor) = Engine::new(EngineConfig::new(48_000), plan).unwrap();
         let (mut probe_tx, mut probe_rx) = DspProbeRing::new(256);
         // Push GR & modulator samples alongside RT audio stream
-        assert!(probe_tx.push_compressor_gr(10, 1, -6.25, -8.5));
+        assert!(probe_tx.push_compressor_gr_for(10, 1, Some(2), -6.25, -8.5));
         assert!(probe_tx.push_modulator(10, 0, 0.73));
         processor = processor.with_dsp_probe(probe_tx);
 
@@ -841,6 +1033,16 @@ mod tests {
         let mut vm = StudioViewModel::empty(None);
         let mut sync = V2SyncState::default();
         let mut probe_state = DspProbeTelemetry::default();
+        probe_state.gr_sources.insert(
+            (10, 1),
+            GrSource {
+                device_id: 2,
+                leaf_id: 3,
+                rack_revision: 0,
+                skip_through: 0,
+                awaiting_graph: false,
+            },
+        );
 
         let drained = drain_dsp_probe_consumer(
             &mut probe_state,

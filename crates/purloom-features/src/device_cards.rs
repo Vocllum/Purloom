@@ -1242,51 +1242,9 @@ pub(crate) fn parallel_echo_subtext(dev: &DeviceVm) -> String {
     format!("Time {time} · Fdbk {fdbk} · Wet {wet}")
 }
 
-/// Shared well, transfer-curve plot, and vertical GR meter rectangles for `DeviceKindVm::Compressor`.
-pub fn compressor_well_rects(card_r: Rect) -> Option<(Rect, Rect, Rect)> {
-    let well_r = device_viewport_rect(card_r, &DeviceKindVm::Compressor)?;
-    if well_r.width < 16.0 {
-        return None;
-    }
-    let gr_w = (well_r.width * 0.14).clamp(6.0, 11.0);
-    let gap = 5.0;
-    let plot_w = (well_r.width - 8.0 - gr_w - gap).max(8.0);
-    let plot_r = Rect::new(well_r.x + 4.0, well_r.y + 3.0, plot_w, well_r.height - 6.0);
-    let gr_r = Rect::new(
-        plot_r.right() + gap,
-        well_r.y + 3.0,
-        gr_w,
-        well_r.height - 6.0,
-    );
-    Some((well_r, plot_r, gr_r))
-}
-
-fn compressor_transfer_out_db(in_db: f32, threshold_db: f32, ratio: f32, knee_db: f32) -> f32 {
-    let slope = 1.0 - (1.0 / ratio.max(1.0));
-    let half_knee = (knee_db.max(0.0)) * 0.5;
-    let delta = in_db - threshold_db;
-    if half_knee <= 0.01 {
-        if delta <= 0.0 {
-            in_db
-        } else {
-            threshold_db + delta / ratio.max(1.0)
-        }
-    } else if delta <= -half_knee {
-        in_db
-    } else if delta >= half_knee {
-        threshold_db + delta / ratio.max(1.0)
-    } else {
-        let t = delta + half_knee;
-        in_db - slope * (t * t) / (2.0 * knee_db)
-    }
-}
-
-fn parse_comp_gr_db(subtitle: &str) -> Option<f32> {
-    let clean = split_pdc_subtitle(subtitle).0;
-    let rest = clean.strip_prefix("GR ")?;
-    let num = rest.strip_suffix(" dB")?.trim();
-    num.parse::<f32>().ok().filter(|v| v.is_finite())
-}
+#[path = "compressor_graph.rs"]
+mod compressor_graph;
+use compressor_graph::{emit_compressor_signal, paint_compressor_body};
 
 fn card_knob_style(card: &DeviceCardLayout, dev: &DeviceVm) -> KnobStyle {
     let any_cramped = card
@@ -1355,7 +1313,7 @@ fn knob_angle_rad(norm: f32) -> f32 {
 
 /// Emits 60 Hz high-frequency live DSP telemetry for a single device card onto [`HighFreqOverlay`]:
 /// - Live log-spaced FFT spectrum curve inside EQ / Filter display wells
-/// - Real Compressor Gain Reduction (`gr_db`) bar + operating-point marker
+/// - Measured compressor gain reduction (`gr_db`) bar
 /// - Live modulator ring arcs & indicator dots on modulated knobs
 #[allow(clippy::too_many_arguments, dead_code)]
 pub fn emit_device_card_live_overlay(
@@ -1426,50 +1384,9 @@ pub fn emit_device_card_live_overlay(
         }
     }
 
-    // 2. Live Compressor GR bar + transfer-curve operating dot
     if dev.kind == DeviceKindVm::Compressor {
-        if let Some(gr) = gr_db.filter(|v| v.is_finite() && *v < -0.05) {
-            if let Some((_, plot_r, gr_r)) = compressor_well_rects(card.rect) {
-                let frac = ((-gr) / 24.0).clamp(0.0, 1.0);
-                let bar_h = (frac * gr_r.height).clamp(2.0, gr_r.height);
-                overlay.push_meter_bar(
-                    Rect::new(
-                        gr_r.x + 1.0,
-                        gr_r.y + 1.0,
-                        (gr_r.width - 2.0).max(2.0),
-                        bar_h,
-                    ),
-                    pal.playhead,
-                );
-                // Live operating-point marker on transfer curve
-                let thr = dev
-                    .params
-                    .iter()
-                    .find(|p| p.key.contains("threshold"))
-                    .map_or(-18.0, |p| p.min + (p.max - p.min) * p.value);
-                let ratio = dev
-                    .params
-                    .iter()
-                    .find(|p| p.key.contains("ratio"))
-                    .map_or(4.0, |p| (p.min + (p.max - p.min) * p.value).max(1.0));
-                let knee = dev
-                    .params
-                    .iter()
-                    .find(|p| p.key.contains("knee"))
-                    .map_or(6.0, |p| p.min + (p.max - p.min) * p.value);
-                let est_in = (thr - gr * (ratio / (ratio - 1.0).max(0.1))).clamp(-48.0, 0.0);
-                let out_db = compressor_transfer_out_db(est_in, thr, ratio, knee).clamp(-48.0, 0.0);
-                let tx = ((est_in + 48.0) / 48.0).clamp(0.0, 1.0);
-                let ty = ((out_db + 48.0) / 48.0).clamp(0.0, 1.0);
-                overlay.push_ghost(Command::Circle {
-                    center: Point::new(
-                        plot_r.x + tx * plot_r.width,
-                        plot_r.bottom() - ty * plot_r.height,
-                    ),
-                    radius: 2.5,
-                    color: pal.playhead,
-                });
-            }
+        if let Some(gr) = gr_db {
+            emit_compressor_signal(card.rect, gr, pal, overlay);
         }
     }
 
@@ -1543,6 +1460,12 @@ pub(crate) fn paint_device_card_with_overlay(
     let pal = ctx.palette;
     let r = card.rect;
     let selected = vm.selected_device_id == dev.id;
+    let telem = vm.device_telemetry.iter().find(|t| t.device_id == dev.id);
+    let gr_db = if dev.kind == DeviceKindVm::Compressor && dev.enabled {
+        telem.and_then(|t| t.gr_db)
+    } else {
+        None
+    };
     let is_light = !pal.is_dark();
     if r.width >= 32.0 && r.height >= 40.0 {
         ctx.cmds.push(Command::Shadow {
@@ -1736,7 +1659,7 @@ pub(crate) fn paint_device_card_with_overlay(
                 paint_factory_eq_body(ctx, r, dev, accent, input);
             }
             DeviceKindVm::Compressor => {
-                paint_compressor_body(ctx, r, dev, accent, overlay.as_deref_mut());
+                paint_compressor_body(ctx, r, dev, accent, gr_db, overlay.as_deref_mut());
             }
             DeviceKindVm::Gain => {
                 paint_gain_meter_viewport(ctx, r, dev, accent);
@@ -1763,158 +1686,12 @@ pub(crate) fn paint_device_card_with_overlay(
     }
 
     if let Some(ov) = overlay {
-        let gr_db = if dev.kind == DeviceKindVm::Compressor {
-            parse_comp_gr_db(&dev.subtitle)
-        } else {
-            None
-        };
-        emit_device_card_live_overlay(card, dev, None, gr_db, &[], track_color, pal, ov);
+        let spec = telem
+            .filter(|t| !t.spectrum_db.is_empty())
+            .map(|t| t.spectrum_db.as_slice());
+        let mods = telem.map_or(&[][..], |t| t.mod_live_values.as_slice());
+        emit_device_card_live_overlay(card, dev, spec, gr_db, mods, track_color, pal, ov);
     }
-}
-
-fn paint_compressor_body(
-    ctx: &mut PaintCtx<'_>,
-    r: Rect,
-    dev: &DeviceVm,
-    accent: Color,
-    overlay: Option<&mut HighFreqOverlay>,
-) {
-    let Some((well_r, plot_r, gr_r)) = compressor_well_rects(r) else {
-        return;
-    };
-    let pal = ctx.palette;
-    draw_well_crafted(well_r, radius::CONTROL, None, pal, ctx.craft, ctx.cmds);
-    if well_r.width < 28.0 {
-        return;
-    }
-
-    let find_param = |key_hint: &str, default_val: f32| -> f32 {
-        dev.params
-            .iter()
-            .find(|p| p.key.to_ascii_lowercase().contains(key_hint))
-            .map(|p| {
-                if has_real_range(p) {
-                    p.min + (p.max - p.min) * p.value.clamp(0.0, 1.0)
-                } else {
-                    default_val
-                }
-            })
-            .unwrap_or(default_val)
-    };
-    let thr_db = find_param("threshold", -18.0).clamp(-48.0, 0.0);
-    let ratio = find_param("ratio", 4.0).clamp(1.0, 20.0);
-    let knee_db = find_param("knee", 6.0).clamp(0.0, 24.0);
-    let gr_db = parse_comp_gr_db(&dev.subtitle).unwrap_or(0.0);
-
-    ctx.cmds.push(Command::PushRoundedClip {
-        rect: well_r,
-        radius: radius::CONTROL,
-    });
-
-    // Subtle 1:1 unity diagonal and -24 dB crosshairs
-    ctx.cmds.push(Command::Line {
-        from: Point::new(plot_r.x, plot_r.bottom()),
-        to: Point::new(plot_r.right(), plot_r.y),
-        width: 0.75,
-        color: pal.line.with_alpha(0.5),
-    });
-    let mid_x = plot_r.center().x;
-    let mid_y = plot_r.center().y;
-    ctx.cmds.push(Command::Line {
-        from: Point::new(mid_x, plot_r.y),
-        to: Point::new(mid_x, plot_r.bottom()),
-        width: 0.65,
-        color: pal.line.with_alpha(0.35),
-    });
-    ctx.cmds.push(Command::Line {
-        from: Point::new(plot_r.x, mid_y),
-        to: Point::new(plot_r.right(), mid_y),
-        width: 0.65,
-        color: pal.line.with_alpha(0.35),
-    });
-
-    const SAMPLES: usize = 32;
-    let mut stroke = PathData::new();
-    let mut fill = PathData::new();
-    for i in 0..=SAMPLES {
-        let tx = i as f32 / SAMPLES as f32;
-        let in_db = -48.0 + tx * 48.0;
-        let out_db = compressor_transfer_out_db(in_db, thr_db, ratio, knee_db).clamp(-48.0, 0.0);
-        let ty = (out_db + 48.0) / 48.0;
-        let pt = Point::new(
-            plot_r.x + tx * plot_r.width,
-            plot_r.bottom() - ty * plot_r.height,
-        );
-        if i == 0 {
-            stroke.move_to(pt);
-            fill.move_to(Point::new(pt.x, plot_r.bottom()));
-            fill.line_to(pt);
-        } else {
-            stroke.line_to(pt);
-            fill.line_to(pt);
-        }
-    }
-    fill.line_to(Point::new(plot_r.right(), plot_r.bottom()));
-    fill.close();
-    ctx.cmds.push(Command::Path {
-        path: Arc::new(fill),
-        fill: Some(accent.with_alpha(0.15)),
-        stroke: None,
-    });
-    let mut st = StrokeStyle::new(1.5, accent);
-    st.cap = LineCapStyle::Round;
-    st.join = LineJoinStyle::Round;
-    ctx.cmds.push(Command::Path {
-        path: Arc::new(stroke),
-        fill: None,
-        stroke: Some(st),
-    });
-
-    if plot_r.width >= 56.0 {
-        let gr_txt = format!("GR {gr_db:.1}");
-        ctx.text.draw_label(
-            &gr_txt,
-            &type_scale::CAPTION_10,
-            Rect::new(
-                plot_r.x + 2.0,
-                plot_r.y,
-                (plot_r.width - 4.0).max(0.0),
-                12.0,
-            ),
-            TextAlign::Start,
-            if gr_db < -0.1 {
-                pal.playhead
-            } else {
-                pal.muted
-            },
-            ctx.cmds,
-        );
-    }
-
-    // GR vertical trough (always static; live bar pushed via HighFreqOverlay when available)
-    ctx.cmds.push(Command::RoundedRect {
-        rect: gr_r,
-        radii: [2.0; 4],
-        fill: pal.sheet_2,
-        border_width: 0.75,
-        border_color: pal.line,
-    });
-    if overlay.is_none() && gr_db < -0.05 {
-        let frac = ((-gr_db) / 24.0).clamp(0.0, 1.0);
-        let bar_h = (frac * gr_r.height).clamp(2.0, gr_r.height);
-        ctx.cmds.push(Command::Rect {
-            rect: Rect::new(
-                gr_r.x + 1.0,
-                gr_r.y + 1.0,
-                (gr_r.width - 2.0).max(2.0),
-                bar_h,
-            ),
-            radius: 1.0,
-            color: pal.playhead,
-        });
-    }
-
-    ctx.cmds.push(Command::PopClip);
 }
 
 fn find_param_norm(dev: &DeviceVm, needles: &[&str], default_val: f32) -> f32 {
@@ -1957,8 +1734,8 @@ fn paint_generic_body(
             paint_osc_adsr_viewport(ctx, r, dev, accent);
             return;
         }
-        DeviceViewportKind::CompressorDynamics => {
-            paint_compressor_body(ctx, r, dev, accent, None);
+        DeviceViewportKind::CompressorDynamics if suite_id == "purloom.compressor" => {
+            paint_compressor_body(ctx, r, dev, accent, None, None);
             return;
         }
         DeviceViewportKind::TimeScope => {
@@ -3390,6 +3167,12 @@ mod tests {
 
         let mut vm = StudioViewModel::empty(Some("Comp + EQ"));
         vm.devices = vec![dev.clone(), eq_dev.clone()];
+        vm.device_telemetry
+            .push(crate::snapshot::DeviceTelemetryVm {
+                device_id: dev.id,
+                gr_db: Some(-5.4),
+                ..Default::default()
+            });
         let ws = Workspace::default();
         let dock_r = Rect::new(0.0, 0.0, 680.0, 260.0);
         let dock_l = layout_dock(dock_r, &vm, &ws);

@@ -352,3 +352,130 @@ fn live_graph_budget_includes_only_bound_compressor_taps() {
     assert_eq!(build(measured, &mut exact).cost, with_tap);
     assert_eq!(exact, Budget::remaining(MAX_PLAN_BYTES));
 }
+
+fn acknowledged_gr_for_same_id(bypass_pulse: bool) {
+    let mut studio = Studio::new();
+    let track = studio.track();
+    let asset = studio.float("old-graph.wav", &[0.5; 8192], 2, RATE);
+    studio.clip(track, asset, 0, 0, 4096);
+    let id = studio.device(track, KIND, 1, true, &settings(0.5));
+    let registry = ModuleRegistry::builtin();
+    let mut store = studio.store(BUDGET);
+    let mut plan = |studio: &Studio| {
+        compile_live(&studio.project, &mut store, &registry, RATE)
+            .unwrap()
+            .plan
+    };
+    let (mut host, mut pump) = host_pair(
+        EngineConfig::new(RATE),
+        PumpConfig::new(DeviceFormat::F32, 2),
+        plan(&studio),
+        Arc::new(ManualClock::new(0)),
+    )
+    .unwrap();
+    let mut rx = host.take_dsp_probe_consumer().unwrap();
+    host.play().unwrap();
+    pump.render(&mut [0.0; 2048]);
+    rx.drain_all(|_| {});
+    let edit_watermark = rx.len();
+    assert_eq!(edit_watermark, 0);
+
+    let target = if bypass_pulse {
+        studio.run(Command::SetDeviceEnabled { id, enabled: false });
+        id
+    } else {
+        studio.run(purloom_engine::plan_expand(&studio.project, id, &registry).unwrap());
+        studio
+            .project
+            .device(id)
+            .unwrap()
+            .inner
+            .as_ref()
+            .unwrap()
+            .nodes[0]
+            .id
+    };
+    assert_eq!(target == id, bypass_pulse);
+    let mut out = [0.0; 512];
+    assert_eq!(heap_events_during(|| pump.render(&mut out)), 0);
+
+    if bypass_pulse {
+        host.swap_plan(plan(&studio)).unwrap();
+        studio.run(Command::SetDeviceEnabled { id, enabled: true });
+    }
+    studio.run(Command::SetDeviceParam {
+        id: target,
+        key: ParamKey::new("ratio").unwrap(),
+        value: 0.0,
+    });
+    host.swap_plan(plan(&studio)).unwrap();
+    assert_eq!(host.poll().collected, 0);
+    assert_eq!(host.plans_in_flight(), if bypass_pulse { 2 } else { 1 });
+    assert!(rx.len() > edit_watermark);
+    if bypass_pulse {
+        assert_eq!(heap_events_during(|| pump.render(&mut out)), 0);
+        assert_eq!(host.poll().collected, 1);
+        assert_eq!(host.plans_in_flight(), 1);
+    }
+    assert_eq!(heap_events_during(|| pump.render(&mut out)), 0);
+    assert_eq!(host.poll().collected, 1);
+    assert_eq!(host.plans_in_flight(), 0);
+
+    let acknowledged_watermark = rx.len();
+    let mut before_ack = [(0u64, 0u16, None, 0i32); 8];
+    let mut count = 0;
+    let drains = heap_events_during(|| {
+        assert_eq!(
+            rx.drain_with_device(acknowledged_watermark, |packet, did| {
+                if let DspProbePacket::CompressorGrSample {
+                    track_id,
+                    device_idx,
+                    gr_db,
+                    ..
+                } = packet
+                {
+                    before_ack[count] = (track_id, device_idx, did, (gr_db * 100.).round() as i32);
+                    count += 1;
+                }
+            }),
+            acknowledged_watermark
+        );
+    });
+    assert_eq!(drains, 0);
+    assert_eq!(
+        &before_ack[..count],
+        &[(track.0, 0, Some(id.0), 2278), (track.0, 0, Some(id.0), 0)]
+    );
+    eprintln!("same outer ID {:?}, edit watermark {edit_watermark}, applied watermark {acknowledged_watermark}, queued GR {:?}",id,&before_ack[..count]);
+    assert_eq!(heap_events_during(|| pump.render(&mut out)), 0);
+    let mut observed = None;
+    assert_eq!(
+        heap_events_during(|| {
+            rx.drain_all_with_device(|packet, did| {
+                if let DspProbePacket::CompressorGrSample {
+                    track_id,
+                    device_idx,
+                    gr_db,
+                    ..
+                } = packet
+                {
+                    assert_eq!((track_id, device_idx, did), (track.0, 0, Some(id.0)));
+                    assert!(observed.replace(gr_db).is_none());
+                }
+            });
+        }),
+        0
+    );
+    assert_eq!(observed, Some(0.));
+    assert_eq!(rx.dropped(), 0);
+}
+
+#[test]
+fn fifo_boundary_follows_actual_ack_of_same_id_leaf_replacement() {
+    acknowledged_gr_for_same_id(false);
+}
+
+#[test]
+fn fifo_boundary_waits_for_both_callbacks_when_same_id_is_bypassed_then_reenabled() {
+    acknowledged_gr_for_same_id(true);
+}

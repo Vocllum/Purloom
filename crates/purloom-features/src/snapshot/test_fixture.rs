@@ -554,6 +554,7 @@ pub(crate) fn test_fixture_vm() -> StudioViewModel {
         master_rms_db: [-15.4, -15.6],
         master_spectrum_bins: Vec::new(),
         device_telemetry: Vec::new(),
+        device_units: Default::default(),
         device_graphs: Vec::new(),
         open_device_graph_id: None,
         clip_warps: Vec::new(),

@@ -1143,7 +1143,7 @@ pub(crate) fn resolve_context_hint(
                 let mut hint =
                     ContextHint::new(format!("{sel_tr_name} / {}", dev.name), p.label.clone())
                         .value(p.readout.clone())
-                        .modifiers("Shift Fine · Alt Mod · DblClick Type/Reset · RClick Menu");
+                        .modifiers(crate::footer::DEVICE_KNOB_HINT);
                 if let Some(mr) = p.mod_range {
                     hint = hint.mod_summary(format!("Mod {:+.0}%", mr * 100.0));
                 }
@@ -1732,6 +1732,14 @@ impl V2Workbench {
         layout: Option<&mut arranger::ArrangerLayout>,
     ) -> Option<CursorIcon> {
         let previous = self.clip_hover.take();
+        if let Some(hint) = self
+            .inline_edit
+            .as_ref()
+            .and_then(|edit| edit.knob_hint(&self.vm))
+        {
+            self.workspace.hover_hint = Some(hint);
+            return None;
+        }
         if !self.drag_active {
             if let Some(id @ (topbar::ID_LOOP | topbar::ID_POS_FIELD | topbar::ID_BPM_FIELD)) =
                 self.input.hovered()
@@ -1983,6 +1991,8 @@ mod tests {
         assert_eq!(dev_hint.control_name, "Cutoff");
         assert!(dev_hint.modifier_keys.contains("Shift"));
         assert!(dev_hint.modifier_keys.contains("Alt"));
+        assert!(dev_hint.modifier_keys.contains("+单击输入"));
+        assert!(dev_hint.modifier_keys.contains("双击重置"));
         let parsed = parse_hint_line(&dev_hint.format_display());
         assert_eq!(parsed.control_name, "Cutoff");
         assert!(!parsed.value_mod.is_empty());

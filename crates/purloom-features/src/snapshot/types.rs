@@ -491,6 +491,24 @@ pub struct TrackVm {
     pub child_count: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceParamAddress {
+    pub generation: u64,
+    pub leaf: u64,
+    pub kind: &'static str,
+    pub version: u32,
+    pub key: &'static str,
+}
+
+pub trait DeviceUnit: std::fmt::Debug + Send + Sync {
+    fn reading(&self, normalized: f32) -> String;
+    fn address(&self) -> DeviceParamAddress;
+    fn entry(&self, normalized: f32) -> (purloom_widgets::field::NumericDomain, f32);
+    fn normalize(&self, displayed: f32) -> Option<f32>;
+}
+
+pub type DeviceUnits = std::collections::BTreeMap<(u64, u64), std::sync::Arc<dyn DeviceUnit>>;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeviceParamVm {
     pub id: u64,
@@ -1181,6 +1199,7 @@ pub struct StudioViewModel {
     pub tracks: Vec<TrackVm>,
     pub clips: Vec<ClipVm>,
     pub devices: Vec<DeviceVm>,
+    pub device_units: DeviceUnits,
     pub sends: Vec<SendVm>,
     pub midi_notes: Vec<MidiNoteVm>,
     pub chords: Vec<ChordVm>,

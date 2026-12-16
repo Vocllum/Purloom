@@ -173,7 +173,9 @@ impl DspProbeProducer {
         self.push_compressor_gr_for(track_id, device_idx, None, gr_db, input_db)
     }
 
-    pub(crate) fn push_compressor_gr_for(
+    /// Queues a measurement with the top-level project device ID, if known.
+    /// Consumers displaying per-device telemetry must ignore unbound packets.
+    pub fn push_compressor_gr_for(
         &mut self,
         track_id: u64,
         device_idx: u16,

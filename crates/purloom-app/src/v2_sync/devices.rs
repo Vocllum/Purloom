@@ -3,13 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use purloom_core::{Addr, Device, DeviceId, ParamKey, TrackId};
 use purloom_engine::DSP_PROBE_SPECTRUM_BANDS;
 use purloom_features::snapshot::{
-    infer_viewport_kind, project_surface_def, DeviceSurfaceVm, SurfaceControlVm,
-    SurfaceWidgetKindVm,
+    infer_viewport_kind, project_surface_def, DeviceParamAddress, DeviceSurfaceVm, DeviceUnit,
+    SurfaceControlVm, SurfaceWidgetKindVm,
 };
 use purloom_features::{
     device_kind_from_id, DeviceKindVm, DeviceParamVm, DevicePresetVm, DeviceVm, StudioViewModel,
 };
-use purloom_widgets::{FilterMode, OscWave};
+use purloom_widgets::{field::NumericDomain, FilterMode, OscWave};
 
 use crate::device_params;
 use crate::studio::{
@@ -30,6 +30,84 @@ pub(crate) struct DeviceLiveTelemetry {
     pub gr_db: Option<f32>,
     pub spectrum_db: Option<[f32; DSP_PROBE_SPECTRUM_BANDS]>,
     pub mod_live_params: Vec<(u64, f32)>,
+}
+
+#[derive(Debug)]
+struct ParameterUnit {
+    definition: &'static purloom_devices::ParameterDefinition,
+    address: DeviceParamAddress,
+}
+
+impl ParameterUnit {
+    fn bind(generation: u64, param: &RichParamSpec) -> Self {
+        Self {
+            definition: param.definition,
+            address: DeviceParamAddress {
+                generation,
+                leaf: param.target_device.0,
+                kind: param.target_kind,
+                version: param.target_version,
+                key: param.definition.id().as_str(),
+            },
+        }
+    }
+
+    fn numeric_domain(&self) -> (NumericDomain, f32) {
+        let spec = self.definition.spec();
+        let (min, max) = (spec.min(), spec.max());
+        let domain = match self.definition.display_unit_symbol() {
+            "Hz" => NumericDomain::FrequencyHz { min, max },
+            "dB" => NumericDomain::Decibels { min, max },
+            ":1" => NumericDomain::Ratio { min, max },
+            "ms" => NumericDomain::Milliseconds { min, max },
+            "s" => NumericDomain::Seconds { min, max },
+            "st" => NumericDomain::Semitones { min, max },
+            "BPM" => NumericDomain::Bpm { min, max },
+            "%" if max <= 1.0
+                && (min >= -1.0 || self.definition.unit() == purloom_devices::Unit::Percent) =>
+            {
+                return (
+                    NumericDomain::Percent {
+                        min: min * 100.,
+                        max: max * 100.,
+                    },
+                    100.,
+                );
+            }
+            "%" if self.definition.unit() == purloom_devices::Unit::Percent => {
+                NumericDomain::Percent { min, max }
+            }
+            _ => NumericDomain::Unitless { min, max },
+        };
+        (domain, 1.)
+    }
+}
+
+impl DeviceUnit for ParameterUnit {
+    fn address(&self) -> DeviceParamAddress {
+        self.address
+    }
+
+    fn entry(&self, normalized: f32) -> (NumericDomain, f32) {
+        let (domain, scale) = self.numeric_domain();
+        let spec = self.definition.spec();
+        let norm = purloom_devices::Normalized::new(normalized)
+            .unwrap_or_else(|_| spec.default_normalized());
+        (domain, spec.denormalize(norm) * scale)
+    }
+
+    fn normalize(&self, displayed: f32) -> Option<f32> {
+        let (_, scale) = self.numeric_domain();
+        self.definition
+            .spec()
+            .normalize(displayed / scale)
+            .ok()
+            .map(|n| n.value())
+    }
+
+    fn reading(&self, value: f32) -> String {
+        self.definition.format_normalized(value)
+    }
 }
 
 fn resolve_device_kind(kind_id: &str, category: &str) -> DeviceKindVm {
@@ -134,6 +212,7 @@ pub(crate) fn enrich_devices_with_telemetry(
     sync: &mut V2SyncState,
     probe: Option<&DspProbeTelemetry>,
 ) {
+    vm.device_units.clear();
     sync.param_keys.clear();
     sync.param_addrs.clear();
     sync.device_param_pages.clear();
@@ -262,6 +341,9 @@ pub(crate) fn enrich_devices_with_telemetry(
             } else {
                 rp.default_value.clamp(0.0, 1.0)
             };
+            let unit = ParameterUnit::bind(studio.generation().0, rp);
+            vm.device_units
+                .insert((dev_id, pid), std::sync::Arc::new(unit));
             params.push(DeviceParamVm {
                 id: pid,
                 key: rp.key.clone(),
@@ -385,8 +467,8 @@ pub(crate) fn enrich_devices_with_telemetry(
         });
 
         let mut subtitle = spec.subtitle;
-        if kind == DeviceKindVm::Compressor {
-            if let Some(gr_db) = probe.and_then(|p| p.device_gr_db(track_id.0, dev_idx as u16)) {
+        if kind == DeviceKindVm::Compressor && spec.enabled {
+            if let Some(gr_db) = probe.and_then(|p| p.gr_for_device(track_id.0, dev_idx, dev_id)) {
                 subtitle = format!("GR {gr_db:.1} dB");
             }
         }
@@ -550,13 +632,13 @@ pub(crate) fn sync_device_live_telemetry(
     let mod_bank = studio.mod_telemetry_bank();
 
     for (dev_idx, dev) in vm.devices.iter_mut().enumerate() {
-        let base_sub = strip_pdc_suffix(&dev.subtitle).to_owned();
-        let mut next_base = base_sub;
-        if dev.kind == DeviceKindVm::Compressor {
-            if let Some(gr_db) = probe.and_then(|p| p.device_gr_db(track_id, dev_idx as u16)) {
-                next_base = format!("GR {gr_db:.1} dB");
-            }
+        let mut base = strip_pdc_suffix(&dev.subtitle);
+        let gr = device_gr(probe, track_id, dev_idx, dev);
+        if dev.kind == DeviceKindVm::Compressor && gr.is_none() && base.starts_with("GR ") {
+            base = purloom_devices::factory_device_meta("purloom.compressor")
+                .map_or("", |meta| meta.subtitle);
         }
+        let next_base = gr.map_or_else(|| base.to_owned(), |gr_db| format!("GR {gr_db:.1} dB"));
         let pdc_frames = sync.device_pdc_frames(dev.id);
         dev.subtitle = if pdc_frames > 0 {
             let pdc_tag = format_pdc_suffix(pdc_frames, sync.pdc_sample_rate);
@@ -571,6 +653,18 @@ pub(crate) fn sync_device_live_telemetry(
 
         apply_mod_bank_to_device_params(dev, &mod_bank);
     }
+}
+
+fn device_gr(
+    probe: Option<&DspProbeTelemetry>,
+    track_id: u64,
+    index: usize,
+    dev: &DeviceVm,
+) -> Option<f32> {
+    if !dev.enabled || dev.kind != DeviceKindVm::Compressor {
+        return None;
+    }
+    probe?.gr_for_device(track_id, index, dev.id)
 }
 
 fn apply_mod_bank_to_device_params(dev: &mut DeviceVm, mod_bank: &ModTelemetryBank) {
@@ -625,11 +719,7 @@ pub(crate) fn collect_device_live_telemetry(
         .map(|(dev_idx, dev)| {
             let pdc_frames = sync.device_pdc_frames(dev.id);
             let pdc_ms = frames_to_ms(pdc_frames, sync.pdc_sample_rate);
-            let gr_db = if dev.kind == DeviceKindVm::Compressor {
-                probe.and_then(|p| p.device_gr_db(track_id, dev_idx as u16))
-            } else {
-                None
-            };
+            let gr_db = device_gr(probe, track_id, dev_idx, dev);
             let spectrum_db = if matches!(
                 dev.kind,
                 DeviceKindVm::Ladder24 | DeviceKindVm::PeakEq | DeviceKindVm::TiltEq
@@ -847,6 +937,12 @@ mod tests {
         vm.reproject_selection(studio.project());
 
         let mut probe = DspProbeTelemetry::default();
+        probe.sync_gr_sources(
+            studio.project(),
+            0,
+            crate::DspProbeGraph::Untracked,
+            |_, _| 0,
+        );
         probe.compressor_gr.insert((tid.0, 0), (-4.3, -10.0));
         probe.has_rt_spectrum = true;
         probe.master_spectrum_db = [SPECTRUM_FLOOR_DB; DSP_PROBE_SPECTRUM_BANDS];

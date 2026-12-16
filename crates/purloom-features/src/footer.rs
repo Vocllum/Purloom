@@ -913,8 +913,9 @@ fn is_modifier_segment(seg: &str) -> bool {
         return false;
     }
     const KEYS: &[&str] = &[
-        "Shift", "Alt", "Ctrl", "DblClick", "RClick", "Click", "Drag", "Esc", "Scroll", "Arrow",
-        "Space", "Del", "精调", "取消", "拖拽", "拖动", "双击", "单击", "右键", "滚轮", "释放",
+        "Shift", "Alt", "Ctrl", "Cmd", "DblClick", "RClick", "Click", "Drag", "Enter", "Esc",
+        "Scroll", "Arrow", "Space", "Del", "精调", "取消", "拖拽", "拖动", "双击", "单击", "右键",
+        "滚轮", "释放",
     ];
     KEYS.iter().any(|k| s.contains(k))
 }
@@ -1033,6 +1034,12 @@ fn workspace_hint(vm: &StudioViewModel, ws: &Workspace) -> HintSegments {
     }
 }
 
+pub(crate) const DEVICE_KNOB_HINT: &str = if cfg!(target_os = "macos") {
+    "Cmd+单击输入 · 双击重置 · Shift 精调 · Alt 调制 · 右键菜单"
+} else {
+    "Ctrl+单击输入 · 双击重置 · Shift 精调 · Alt 调制 · 右键菜单"
+};
+
 /// Builds a fallback contextual hint from the current `StudioViewModel` selection/view state.
 pub fn default_hint_for_vm(vm: &StudioViewModel) -> HintSegments {
     match vm.view_mode {
@@ -1062,7 +1069,7 @@ pub fn default_hint_for_vm(vm: &StudioViewModel) -> HintSegments {
                         control_name: p.label.clone(),
                         value_mod: format!("{}{mod_str}", p.readout),
                         is_modulated: p.mod_range.is_some(),
-                        modifiers: "Shift 精调 · Alt 调制 · 双击输入 · Space 播放".to_owned(),
+                        modifiers: DEVICE_KNOB_HINT.to_owned(),
                     };
                 }
                 return HintSegments {

@@ -1,5 +1,7 @@
 mod browser;
 mod devices;
+#[cfg(test)]
+mod gr_lifecycle;
 mod meter;
 mod peaks;
 
@@ -326,11 +328,24 @@ pub fn sync_from_studio(
     if !studio.dsp_probe_attached() && sync.dsp_probe_consumer.take().is_some() {
         sync.dsp_probe_state = meter::DspProbeTelemetry::default();
     }
-    if sync.dsp_probe_consumer.is_none() && studio.is_open() {
-        sync.dsp_probe_consumer = studio.take_dsp_probe_consumer();
+    let graph = studio.dsp_probe_graph();
+    let mut attaching = sync.dsp_probe_consumer.is_none();
+    if (attaching || sync.dsp_probe_state.other_gr_output(graph)) && studio.is_open() {
+        if let Some(consumer) = studio.take_dsp_probe_consumer() {
+            sync.dsp_probe_consumer = Some(consumer);
+            sync.dsp_probe_state = meter::DspProbeTelemetry::default();
+            attaching = true;
+        }
     }
     if let Some(mut consumer) = sync.dsp_probe_consumer.take() {
         let mut probe_state = std::mem::take(&mut sync.dsp_probe_state);
+        if attaching || gen_changed || rev_changed {
+            let queued = if attaching { 0 } else { consumer.len() };
+            probe_state.sync_gr_sources(studio.project(), queued, graph, |track, slot| {
+                studio.dsp_probe_slot_revision(track, slot)
+            });
+        }
+        probe_state.sync_gr_graph(graph, &consumer);
         meter::drain_dsp_probe_consumer(&mut probe_state, &mut consumer, studio, vm, sync, now_s);
         vm.master_rms_db = probe_state.master_rms_db;
         if probe_state.has_rt_spectrum {
@@ -555,10 +570,10 @@ mod tests {
     use super::*;
     use crate::studio::{CompSettings, Services};
 
-    struct TestDir(PathBuf);
+    pub(super) struct TestDir(pub(super) PathBuf);
 
     impl TestDir {
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "purloom-v2-sync-{label}-{}-{}",

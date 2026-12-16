@@ -87,9 +87,35 @@ pub(crate) struct PendingLive {
 }
 
 impl PendingLive {
-    pub(crate) fn clear(&mut self) {
-        self.params.clear();
-        self.mixes.clear();
+    /// The published snapshot lags ParamBank during a live gesture. Match only
+    /// values actually routed there; a same-ID preset replacement is not a gesture.
+    pub(super) fn matches_params(&self, track: TrackId, old: &Device, new: &Device) -> bool {
+        if self.params.is_empty() {
+            return old.params == new.params;
+        }
+
+        let first = (track.0, old.id.0, String::new());
+        let mut expected = None;
+        for ((bus, device, key), applied) in self.params.range(first..) {
+            if (*bus, *device) != (track.0, old.id.0) {
+                break;
+            }
+            let Ok(key) = ParamKey::new(key.as_str()) else {
+                return false;
+            };
+            let current = new.params.get(&key).copied();
+            let effective = current.or_else(|| device_params::default_value(new, &key));
+            if effective.map(|v| v as f32) != Some(*applied) {
+                return false;
+            }
+            let values = expected.get_or_insert_with(|| old.params.clone());
+            if let Some(value) = current {
+                values.insert(key, value);
+            } else {
+                values.remove(&key);
+            }
+        }
+        expected.as_ref().unwrap_or(&old.params) == &new.params
     }
 }
 

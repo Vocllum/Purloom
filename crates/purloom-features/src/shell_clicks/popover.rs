@@ -192,8 +192,10 @@ pub(crate) enum NumericEditTarget {
         device_id: u64,
         param_id: u64,
         param_key: String,
-        is_log_hz: bool,
-        domain: NumericDomain,
+        initial_norm: f32,
+        address: Option<crate::snapshot::DeviceParamAddress>,
+        initial_text: String,
+        field: WidgetId,
     },
     Bpm,
     Groove,
@@ -229,6 +231,35 @@ pub(crate) struct InlineNumericSession {
     pub target: NumericEditTarget,
     pub rect: Rect,
     pub edit: InlineNumericEdit,
+}
+
+impl InlineNumericSession {
+    pub(crate) fn knob_hint(&self, vm: &crate::StudioViewModel) -> Option<String> {
+        let NumericEditTarget::DeviceParam {
+            device_id,
+            param_id,
+            address,
+            initial_norm,
+            initial_text,
+            ..
+        } = &self.target
+        else {
+            return None;
+        };
+        let unit = vm.device_units.get(&(*device_id, *param_id))?;
+        let dev = vm.devices.iter().find(|d| d.id == *device_id)?;
+        let p = dev.params.iter().find(|p| p.id == *param_id)?;
+        let preview = if *address != Some(unit.address()) || *initial_norm != p.value {
+            "参数已变更 · Esc 取消".to_owned()
+        } else if self.edit.buffer.trim() == initial_text.trim() {
+            format!("{} · Esc 取消", p.readout)
+        } else if let Some(n) = self.edit.parsed().and_then(|v| unit.normalize(v)) {
+            format!("{} · Enter 确认 · Esc 取消", unit.reading(n))
+        } else {
+            "检查数值或单位 · Esc 取消".to_owned()
+        };
+        Some(format!("{} › {} · {preview}", dev.name, p.label))
+    }
 }
 
 fn color_to_rgba_u8(c: purloom_gfx::Color) -> [u8; 4] {
@@ -329,6 +360,23 @@ fn param_unit_tag(p: &DeviceParamVm) -> &'static str {
     } else {
         "%"
     }
+}
+
+fn device_entry_text(domain: NumericDomain, value: f32) -> String {
+    let number = format!("{value:.4}");
+    let n = number.trim_end_matches('0').trim_end_matches('.');
+    let suffix = match domain {
+        NumericDomain::FrequencyHz { .. } => " Hz",
+        NumericDomain::Decibels { .. } => " dB",
+        NumericDomain::Milliseconds { .. } => " ms",
+        NumericDomain::Seconds { .. } => " s",
+        NumericDomain::Percent { .. } => "%",
+        NumericDomain::Ratio { .. } => ":1",
+        NumericDomain::Semitones { .. } => " st",
+        NumericDomain::Bpm { .. } => " BPM",
+        _ => "",
+    };
+    format!("{n}{suffix}")
 }
 
 fn layer_param_domain(p: &DeviceParamVm, key: &str) -> (NumericDomain, f32, bool) {
@@ -1627,7 +1675,7 @@ impl V2Workbench {
                         if let Some(p) = dev.params.iter_mut().find(|p| p.id == *param_id) {
                             let def = p.default.clamp(0.0, 1.0);
                             p.value = def;
-                            p.readout = format_param_readout(p, def);
+                            p.readout = format_param_readout(&self.vm.device_units, dev.id, p, def);
                             actions.push(V2Action::SetDeviceParam {
                                 device_id: *device_id,
                                 param_id: *param_id,
@@ -1841,7 +1889,8 @@ impl V2Workbench {
                         if let Some(dev) = self.vm.devices.iter_mut().find(|d| d.id == *device_id) {
                             if let Some(p) = dev.params.iter_mut().find(|p| p.id == *param_id) {
                                 p.value = norm;
-                                p.readout = format_param_readout(p, norm);
+                                p.readout =
+                                    format_param_readout(&self.vm.device_units, dev.id, p, norm);
                                 actions.push(V2Action::SetDeviceParam {
                                     device_id: *device_id,
                                     param_id: *param_id,
@@ -2154,20 +2203,24 @@ impl V2Workbench {
         false
     }
 
-    pub(crate) fn restore_layer_focus(&mut self, session: &InlineNumericSession) {
+    pub(crate) fn restore_numeric_focus(&mut self, session: &InlineNumericSession) {
         let id = match session.target {
             NumericEditTarget::LayerGain {
                 owner_id,
                 gain_node_id,
             } => device_dock::ID_CONTAINER_LAYER_GAIN_BASE.child((owner_id << 24) ^ gain_node_id),
             NumericEditTarget::LayerParam { cell, .. } => cell.id(),
+            NumericEditTarget::DeviceParam { field, .. } => {
+                self.workspace.hover_hint = None;
+                field
+            }
             _ => return,
         };
         self.input
             .set_focus(self.hits.get(id).map(|_| id), &mut Vec::new());
     }
 
-    /// Starts inline direct keyboard numeric entry (`[B4]`) on double-click of a numeric control.
+    /// Knobs use Ctrl/Cmd-click; numeric fields also accept double-click.
     #[allow(dead_code)]
     pub(crate) fn begin_inline_numeric_edit(
         &self,
@@ -2179,9 +2232,18 @@ impl V2Workbench {
                 if id == device_dock::ID_DEV_PARAM_BASE.child(p.id)
                     || id == peek::ID_PEEK_KNOB_BASE.child(p.id)
                 {
-                    let (domain, orig_val, is_log_hz) = device_param_domain_and_value(p);
-                    let initial = if p.readout.trim().is_empty() {
-                        format_param_readout(p, p.value)
+                    let unit = self.vm.device_units.get(&(dev.id, p.id));
+                    let (domain, orig_val) = unit.map_or_else(
+                        || {
+                            let (domain, value, _) = device_param_domain_and_value(p);
+                            (domain, value)
+                        },
+                        |unit| unit.entry(p.value),
+                    );
+                    let initial = if unit.is_some() {
+                        device_entry_text(domain, orig_val)
+                    } else if p.readout.trim().is_empty() {
+                        format_param_readout(&self.vm.device_units, dev.id, p, p.value)
                     } else {
                         p.readout.clone()
                     };
@@ -2190,10 +2252,16 @@ impl V2Workbench {
                             device_id: dev.id,
                             param_id: p.id,
                             param_key: p.key.clone(),
-                            is_log_hz,
-                            domain,
+                            initial_norm: p.value,
+                            address: unit.map(|u| u.address()),
+                            initial_text: initial.clone(),
+                            field: id,
                         },
-                        rect,
+                        rect: if rect.height >= 42.0 {
+                            Rect::new(rect.x, rect.y + 15., rect.width, rect.height - 15.)
+                        } else {
+                            rect
+                        },
                         edit: InlineNumericEdit::new(initial, orig_val, domain),
                     });
                 }
@@ -2428,6 +2496,11 @@ impl V2Workbench {
         session: &InlineNumericSession,
         actions: &mut Vec<V2Action>,
     ) -> bool {
+        if let NumericEditTarget::DeviceParam { initial_text, .. } = &session.target {
+            if session.edit.buffer.trim() == initial_text.trim() {
+                return true;
+            }
+        }
         let Some(parsed) = parse_numeric_entry(&session.edit.buffer, session.edit.domain) else {
             return false;
         };
@@ -2501,30 +2574,51 @@ impl V2Workbench {
                 device_id,
                 param_id,
                 param_key,
-                is_log_hz,
-                domain,
+                initial_norm,
+                address,
                 ..
             } => {
-                if let Some(dev) = self.vm.devices.iter_mut().find(|d| d.id == *device_id) {
-                    if let Some(p) = dev
-                        .params
-                        .iter_mut()
-                        .find(|p| p.id == *param_id && p.key == *param_key)
-                    {
-                        let norm = device_param_value_to_norm(p, parsed, *is_log_hz, *domain);
-                        p.value = norm;
-                        p.readout = format_param_readout(p, norm);
-                        actions.push(V2Action::SetDeviceParam {
-                            device_id: *device_id,
-                            param_id: *param_id,
-                            param_key: param_key.clone(),
-                            value: norm,
-                            phase: ControlPhase::End,
-                        });
+                let unit = self.vm.device_units.get(&(*device_id, *param_id));
+                let Some(p) = self
+                    .vm
+                    .devices
+                    .iter_mut()
+                    .find(|d| d.id == *device_id)
+                    .and_then(|d| {
+                        d.params
+                            .iter_mut()
+                            .find(|p| p.id == *param_id && p.key == *param_key)
+                    })
+                else {
+                    return true;
+                };
+                if p.value != *initial_norm || unit.map(|u| u.address()) != *address {
+                    return true;
+                }
+                let norm = if let Some(unit) = unit {
+                    let Some(n) = unit.normalize(parsed) else {
+                        return false;
+                    };
+                    n
+                } else {
+                    let (domain, _, log) = device_param_domain_and_value(p);
+                    if domain != session.edit.domain {
                         return true;
                     }
+                    device_param_value_to_norm(p, parsed, log, domain)
+                };
+                if (norm - p.value).abs() > f32::EPSILON {
+                    p.value = norm;
+                    p.readout = format_param_readout(&self.vm.device_units, *device_id, p, norm);
+                    actions.push(V2Action::SetDeviceParam {
+                        device_id: *device_id,
+                        param_id: *param_id,
+                        param_key: param_key.clone(),
+                        value: norm,
+                        phase: ControlPhase::End,
+                    });
                 }
-                false
+                true
             }
             NumericEditTarget::Bpm => {
                 let bpm = f64::from(parsed).clamp(40.0, 260.0);
@@ -2709,14 +2803,14 @@ impl V2Workbench {
             Key::Enter => {
                 let snapshot = active.clone();
                 if self.commit_inline_numeric_edit(&snapshot, actions) {
-                    self.restore_layer_focus(&snapshot);
+                    self.restore_numeric_focus(&snapshot);
                     *session = None;
                 }
                 true
             }
             Key::Escape => {
                 let _ = active.edit.cancel();
-                self.restore_layer_focus(active);
+                self.restore_numeric_focus(active);
                 *session = None;
                 true
             }

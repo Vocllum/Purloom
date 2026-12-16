@@ -40,6 +40,9 @@ impl From<FactoryCategory> for DeviceCategory {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RichParamSpec {
+    pub(crate) definition: &'static ParameterDefinition,
+    pub(crate) target_kind: &'static str,
+    pub(crate) target_version: u32,
     pub key: String,
     pub name: String,
     pub target_device: DeviceId,
@@ -104,29 +107,34 @@ pub struct DeviceRichSpec {
     pub mod_routes: Vec<ModRouteSummary>,
 }
 
-fn find_param_def(device: &Device, key: &str) -> Option<&'static ParameterDefinition> {
+type RegisteredParam = (&'static str, &'static ParameterDefinition);
+
+fn find_param_def(device: &Device, key: &str) -> Option<RegisteredParam> {
     let registry = device_params::registry();
     let (kind, version) = (device.kind.as_str(), device.module_version);
     if let Some(module) = registry.module(kind, version) {
         if let Some(def) = module.description.params.get(key) {
-            return Some(def);
+            return Some((module.description.kind, def));
         }
     }
-    registry
-        .get(kind, version)
-        .and_then(|entry| entry.parameters.get(key))
+    let entry = registry.get(kind, version)?;
+    Some((entry.kind, entry.parameters.get(key)?))
 }
 
-fn param_defs_for_leaf(device: &Device) -> &'static [ParameterDefinition] {
+fn param_defs_for_leaf(device: &Device) -> impl Iterator<Item = RegisteredParam> {
     let registry = device_params::registry();
     let (kind, version) = (device.kind.as_str(), device.module_version);
-    if let Some(module) = registry.module(kind, version) {
-        return module.description.params.definitions();
-    }
-    if let Some(entry) = registry.get(kind, version) {
-        return entry.parameters.definitions();
-    }
-    &[]
+    let (name, params) = if let Some(module) = registry.module(kind, version) {
+        (
+            module.description.kind,
+            module.description.params.definitions(),
+        )
+    } else if let Some(entry) = registry.get(kind, version) {
+        (entry.kind, entry.parameters.definitions())
+    } else {
+        ("", &[][..])
+    };
+    params.iter().map(move |definition| (name, definition))
 }
 
 fn infer_category(device: &Device, effective_kind: &str) -> DeviceCategory {
@@ -245,13 +253,13 @@ fn collect_mod_routes(suite: &Suite) -> Vec<ModRouteSummary> {
 fn build_rich_param(
     key: String,
     name: String,
-    target: (DeviceId, String),
+    target: (&Device, &'static str, String),
     value: f32,
-    def: &ParameterDefinition,
+    def: &'static ParameterDefinition,
     mod_range: f32,
     panel_name: Option<String>,
 ) -> RichParamSpec {
-    let (target_device, target_key) = target;
+    let (leaf, target_kind, target_key) = target;
     let spec = def.spec();
     let default_value = spec.default_normalized().value();
     let stepped_levels = match spec.curve() {
@@ -259,9 +267,12 @@ fn build_rich_param(
         _ => None,
     };
     RichParamSpec {
+        definition: def,
         key,
         name: display_text(&name),
-        target_device,
+        target_device: leaf.id,
+        target_kind,
+        target_version: leaf.module_version,
         target_key,
         value,
         default_value,
@@ -345,7 +356,7 @@ fn build_device_rich_spec(
             let Some(leaf_dev) = project.device(leaf.device) else {
                 continue;
             };
-            let Some(def) = find_param_def(leaf_dev, leaf.key.as_str()) else {
+            let Some((kind, def)) = find_param_def(leaf_dev, leaf.key.as_str()) else {
                 continue;
             };
             let val = device_params::resolve(project, &addr)
@@ -363,7 +374,7 @@ fn build_device_rich_spec(
             params.push(build_rich_param(
                 exposed.key.as_str().to_owned(),
                 exposed.name.clone(),
-                (leaf.device, leaf.key.as_str().to_owned()),
+                (leaf_dev, kind, leaf.key.as_str().to_owned()),
                 val,
                 def,
                 mod_range,
@@ -379,7 +390,7 @@ fn build_device_rich_spec(
             let node_label = factory_device_meta(node.kind.as_str())
                 .map(|m| m.name.to_owned())
                 .unwrap_or_else(|| display_text(node.kind.as_str()));
-            for def in param_defs_for_leaf(node) {
+            for (kind, def) in param_defs_for_leaf(node) {
                 let pkey_str = def.id().as_str();
                 if covered_leaf_keys.contains(&(node.id, pkey_str.to_owned())) {
                     continue;
@@ -398,7 +409,7 @@ fn build_device_rich_spec(
                 params.push(build_rich_param(
                     qualified_key,
                     format!("{} {}", node_label, def.name()),
-                    (node.id, pkey_str.to_owned()),
+                    (node, kind, pkey_str.to_owned()),
                     val,
                     def,
                     mod_range,
@@ -416,7 +427,7 @@ fn build_device_rich_spec(
         }
     } else {
         let mut pkeys = Vec::new();
-        for def in param_defs_for_leaf(device) {
+        for (kind, def) in param_defs_for_leaf(device) {
             let pkey_str = def.id().as_str().to_owned();
             let val = ParamKey::new(&pkey_str)
                 .ok()
@@ -427,7 +438,7 @@ fn build_device_rich_spec(
             params.push(build_rich_param(
                 pkey_str.clone(),
                 def.name().to_owned(),
-                (device.id, pkey_str),
+                (device, kind, pkey_str),
                 val,
                 def,
                 0.0,

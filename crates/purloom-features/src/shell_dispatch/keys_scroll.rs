@@ -478,7 +478,7 @@ impl V2Workbench {
                 {
                     let next = knob_apply_wheel(p.value, wheel_y, fine);
                     p.value = next;
-                    p.readout = format_param_readout(p, next);
+                    p.readout = format_param_readout(&self.vm.device_units, dev.id, p, next);
                     actions.push(V2Action::SetDeviceParam {
                         device_id: dev.id,
                         param_id: p.id,

@@ -120,6 +120,7 @@ impl StudioViewModel {
             master_rms_db: [-60.0; 2],
             master_spectrum_bins: Vec::new(),
             device_telemetry: Vec::new(),
+            device_units: Default::default(),
             device_graphs: Vec::new(),
             open_device_graph_id: None,
             clip_warps: Vec::new(),
@@ -146,6 +147,7 @@ impl StudioViewModel {
     }
 
     pub fn reproject_selection(&mut self, project: &Project) {
+        self.device_units.clear();
         self.devices = project_devices_for_track(project, self.selected_track_id);
         self.device_graphs = project_device_graphs_for_track(project, self.selected_track_id);
         if let Some(open_id) = self.open_device_graph_id {
