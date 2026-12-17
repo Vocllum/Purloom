@@ -161,6 +161,56 @@ impl WarpTiming {
     }
 }
 
+pub(super) fn take_placement(
+    project: &Project,
+    view: &RateMap,
+    clip: &Clip,
+) -> Result<Placement, DiagnosticKind> {
+    let asset = project
+        .assets()
+        .get(&clip.asset)
+        .ok_or(DiagnosticKind::ClipOutOfRange)?;
+    let warp = project
+        .clip_warp_spec(clip.id)
+        .is_some_and(|w| w.mode != WarpStretchMode::Off);
+    if !warp {
+        if let Some(len) = clip.stretch_length {
+            return Stretch::plan(project.tempo_map(), view, clip, asset, len)
+                .map(|plan| plan.slice);
+        }
+    }
+    let available = resampled_frames(asset.frames as u64, asset.sample_rate, view.rate());
+    let mut slice = place_clip(view, clip, asset.sample_rate, available)?;
+    if warp {
+        let timing =
+            WarpTiming::new(project, view, clip, slice).ok_or(DiagnosticKind::ClipOutOfRange)?;
+        slice.frames = timing.frames(slice);
+    }
+    Ok(slice)
+}
+
+pub(super) fn take_extent(
+    project: &Project,
+    view: &RateMap,
+    clip: &Clip,
+    ranges: &[(Tick, Tick)],
+) -> Result<u64, DiagnosticKind> {
+    if ranges.is_empty() {
+        return Ok(0);
+    }
+    let slice = take_placement(project, view, clip)?;
+    let end = slice.start + slice.frames as i64;
+    Ok(ranges
+        .iter()
+        .filter_map(|&(lo, hi)| {
+            let a = view.frame_at(lo).max(slice.start);
+            let b = view.frame_at(hi).min(end);
+            (b > a).then_some((b - slice.start) as u64)
+        })
+        .max()
+        .unwrap_or(0))
+}
+
 pub(super) fn clip_muted(project: &Project, id: ClipId) -> bool {
     project.clip_mix_props(id).is_some_and(|mix| mix.muted)
 }

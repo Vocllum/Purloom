@@ -1,14 +1,11 @@
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use purloom_audio_io::{
-    resampled_frames, AssetStore, ContentDigest, Pcm, StretchFailure, WarpAlgorithm, WarpSource,
-};
+use purloom_audio_io::{AssetStore, ContentDigest, Pcm, StretchFailure, WarpAlgorithm, WarpSource};
 use purloom_core::{Clip, LauncherClip, Project, RateMap, TrackId, WarpStretchMode};
 
 use super::sources::{Sources, WarpTiming};
-use super::stretch::{MAX_PCM_BYTES, MAX_SAMPLE_COMPARISONS};
+use super::stretch::{StretchPass, MAX_PCM_BYTES, MAX_SAMPLE_COMPARISONS};
 use super::{place_clip, Budget, ClipFades, Diagnostic, DiagnosticKind, Subject};
 use crate::graph::GraphDiag;
 use crate::launcher::{Content, Launcher};
@@ -23,113 +20,112 @@ pub(super) fn rejection(
     if project.clip_warp_spec(clip.id)?.mode == WarpStretchMode::Off {
         return None;
     }
-    let asset = project.assets().get(&clip.asset)?;
-    let available = resampled_frames(asset.frames as u64, asset.sample_rate, view.rate());
-    let slice = match place_clip(view, clip, asset.sample_rate, available) {
-        Ok(slice) => slice,
+    let slice = match super::sources::take_placement(project, view, clip) {
+        Ok(v) => v,
         Err(kind) => return Some((1, kind)),
     };
-    let Some(timing) = WarpTiming::new(project, view, clip, slice) else {
-        return Some((slice.frames as i64, DiagnosticKind::ClipOutOfRange));
-    };
-    let frames = timing.frames(slice);
+    pcm_failure(slice.frames).map(|kind| (slice.frames as i64, kind))
+}
+
+pub(super) fn pcm_failure(frames: u64) -> Option<DiagnosticKind> {
     let needed = frames.saturating_mul(8);
     (needed > MAX_PCM_BYTES).then(|| {
-        (
-            frames as i64,
-            StretchFailure::PcmBudget {
-                needed,
-                limit: MAX_PCM_BYTES,
-            }
-            .into(),
-        )
+        StretchFailure::PcmBudget {
+            needed,
+            limit: MAX_PCM_BYTES,
+        }
+        .into()
     })
 }
 
-pub(super) struct LauncherWarps {
-    budget: Budget,
-    bytes: u64,
-    work: u64,
+/// Reserve mixer, click and cue delays with all sources present before spending PCM bytes.
+pub(super) fn finish_track(
+    sources: &mut Sources<'_>,
+    budget: &mut Budget,
     edges: ClipFades,
-    prepared: BTreeMap<(usize, ContentDigest), Arc<Pcm>>,
+    view: &RateMap,
+    track: TrackId,
+    launcher: &mut Launcher,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for ((_, source), slot) in sources
+        .project
+        .launcher_on_track(track)
+        .zip(launcher.slots_mut())
+    {
+        let (LauncherClip::Audio(clip), Content::Audio(audio)) = (source, &mut slot.content) else {
+            continue;
+        };
+        if sources
+            .project
+            .clip_warp_spec(clip.id)
+            .is_none_or(|spec| spec.mode == WarpStretchMode::Off)
+        {
+            continue;
+        }
+        let result = sources
+            .project
+            .assets()
+            .get(&clip.asset)
+            .ok_or(DiagnosticKind::ClipOutOfRange)
+            .and_then(|asset| {
+                place_clip(view, clip, asset.sample_rate, audio.pcm.available_frames())
+            })
+            .and_then(|slice| {
+                WarpTiming::new(sources.project, view, clip, slice)
+                    .ok_or(DiagnosticKind::ClipOutOfRange)
+            })
+            .and_then(|timing| {
+                sources
+                    .stretches
+                    .prepare_warp(Some(budget), sources.store, audio, timing)
+            });
+        if let Err(kind) = result {
+            slot.content = Content::Silent;
+            diagnostics.push(Diagnostic::new(Subject::Clip(clip.id), kind));
+        } else {
+            let fallback = edges.for_edges(view.rate(), audio.frames, |at| {
+                super::needs_edge_fade(&audio.pcm, at)
+            });
+            let mix = sources
+                .project
+                .clip_mix_props(clip.id)
+                .copied()
+                .unwrap_or_default()
+                .sanitized();
+            super::sources::apply_fades(view, clip, audio, mix, fallback);
+        }
+    }
 }
 
-impl LauncherWarps {
-    pub(super) fn new(budget: Budget, sources: &Sources<'_>, edges: ClipFades) -> Self {
-        Self {
-            budget,
-            bytes: sources.stretches.bytes,
-            work: sources.stretches.work,
-            edges,
-            prepared: BTreeMap::new(),
+impl StretchPass<'_> {
+    pub(super) fn fit_handles(
+        &self,
+        clip: &mut PlanClip,
+        timing: &WarpTiming,
+        minimum: u64,
+    ) -> bool {
+        let available = MAX_PCM_BYTES.saturating_sub(self.bytes) / 8;
+        if minimum >= clip.frames || clip.frames <= available {
+            return false;
         }
-    }
-
-    /// Reserve mixer, click and cue delays with all sources present before spending PCM bytes.
-    pub(super) fn finish_track(
-        &mut self,
-        sources: &Sources<'_>,
-        view: &RateMap,
-        track: TrackId,
-        launcher: &mut Launcher,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        for ((_, source), slot) in sources
-            .project
-            .launcher_on_track(track)
-            .zip(launcher.slots_mut())
-        {
-            let (LauncherClip::Audio(clip), Content::Audio(audio)) = (source, &mut slot.content)
-            else {
-                continue;
-            };
-            if sources
-                .project
-                .clip_warp_spec(clip.id)
-                .is_none_or(|spec| spec.mode == WarpStretchMode::Off)
-            {
-                continue;
-            }
-            let result = sources
-                .project
-                .assets()
-                .get(&clip.asset)
-                .ok_or(DiagnosticKind::ClipOutOfRange)
-                .and_then(|asset| {
-                    place_clip(view, clip, asset.sample_rate, audio.pcm.available_frames())
-                })
-                .and_then(|slice| {
-                    WarpTiming::new(sources.project, view, clip, slice)
-                        .ok_or(DiagnosticKind::ClipOutOfRange)
-                })
-                .and_then(|timing| self.prepare(sources.store, audio, timing));
-            if let Err(kind) = result {
-                slot.content = Content::Silent;
-                diagnostics.push(Diagnostic::new(Subject::Clip(clip.id), kind));
-            } else {
-                let fallback = self.edges.for_edges(view.rate(), audio.frames, |at| {
-                    super::needs_edge_fade(&audio.pcm, at)
-                });
-                let mix = sources
-                    .project
-                    .clip_mix_props(clip.id)
-                    .copied()
-                    .unwrap_or_default()
-                    .sanitized();
-                super::sources::apply_fades(view, clip, audio, mix, fallback);
-            }
+        let key = (Arc::as_ptr(&clip.pcm) as usize, render_key(clip, timing));
+        if self.warps.contains_key(&key) {
+            return false;
         }
+        clip.frames = available.max(minimum);
+        true
     }
-
-    fn prepare(
+    pub(super) fn prepare_warp(
         &mut self,
+        graph: Option<&mut Budget>,
         store: &AssetStore,
         clip: &mut PlanClip,
         timing: WarpTiming,
     ) -> Result<(), DiagnosticKind> {
         let signature = render_key(clip, &timing);
         let key = (Arc::as_ptr(&clip.pcm) as usize, signature);
-        let pcm = if let Some(pcm) = self.prepared.get(&key) {
+        let pcm = if let Some(pcm) = self.warps.get(&key) {
             Arc::clone(pcm)
         } else {
             let bytes = clip.frames.saturating_mul(8);
@@ -141,10 +137,12 @@ impl LauncherWarps {
                 }
                 .into());
             }
-            let mut budget = self.budget.clone();
-            budget
-                .admit_bytes(bytes)
-                .map_err(|_| DiagnosticKind::Graph(GraphDiag::TooLarge("launcher warp")))?;
+            let mut reserved = graph.as_deref().cloned();
+            if let Some(budget) = reserved.as_mut() {
+                budget
+                    .admit_bytes(bytes)
+                    .map_err(|_| DiagnosticKind::Graph(GraphDiag::TooLarge("launcher warp")))?;
+            }
             if self.work >= MAX_SAMPLE_COMPARISONS
                 && matches!(
                     timing.algorithm,
@@ -171,9 +169,11 @@ impl LauncherWarps {
             let total = self.work.saturating_add(cost);
             self.work = total.min(MAX_SAMPLE_COMPARISONS);
             admit_work(total)?;
-            self.prepared.insert(key, Arc::clone(&pcm));
+            self.warps.insert(key, Arc::clone(&pcm));
             self.bytes = needed;
-            self.budget = budget;
+            if let (Some(graph), Some(available)) = (graph, reserved) {
+                *graph = available;
+            }
             pcm
         };
         clip.pcm = pcm;
@@ -320,14 +320,6 @@ mod tests {
         }
     }
 
-    fn warps(project: &Project, store: &AssetStore, remaining: u64) -> LauncherWarps {
-        LauncherWarps::new(
-            Budget::remaining(MAX_PLAN_BYTES - remaining),
-            &Sources::new(project, store, 48_000),
-            ClipFades::Project(project.edge_fades()),
-        )
-    }
-
     #[test]
     fn repeated_warp_reuses_only_a_fully_warmed_period() {
         use WarpAlgorithm::*;
@@ -359,7 +351,6 @@ mod tests {
 
     #[test]
     fn duplicate_live_warps_charge_the_graph_once_and_cannot_bypass_it_on_a_warm_hit() {
-        let project = Project::new();
         let store = AssetStore::new(Default::default(), 1024);
         let origin = small();
         let clone_source = || {
@@ -368,34 +359,55 @@ mod tests {
             clip
         };
         let cost = origin.frames * 8;
-        let mut first = warps(&project, &store, cost);
+        let mut first = StretchPass::default();
+        let mut budget = Budget::remaining(MAX_PLAN_BYTES - cost);
         let mut a = clone_source();
         first
-            .prepare(&store, &mut a, timing(WarpAlgorithm::RePitch))
+            .prepare_warp(
+                Some(&mut budget),
+                &store,
+                &mut a,
+                timing(WarpAlgorithm::RePitch),
+            )
             .unwrap();
         let mut b = clone_source();
         first
-            .prepare(&store, &mut b, timing(WarpAlgorithm::RePitch))
+            .prepare_warp(
+                Some(&mut budget),
+                &store,
+                &mut b,
+                timing(WarpAlgorithm::RePitch),
+            )
             .unwrap();
         assert_eq!(first.bytes, cost);
         assert!(Arc::ptr_eq(&a.pcm, &b.pcm));
         let mut third = clone_source();
         third.reverse = true;
         assert!(matches!(
-            first.prepare(&store, &mut third, timing(WarpAlgorithm::RePitch)),
+            first.prepare_warp(
+                Some(&mut budget),
+                &store,
+                &mut third,
+                timing(WarpAlgorithm::RePitch)
+            ),
             Err(DiagnosticKind::Graph(_))
         ));
         assert!(Arc::ptr_eq(&third.pcm, &origin.pcm));
-        let mut clipped = warps(&project, &store, cost - 1);
+        let mut clipped = StretchPass::default();
+        let mut budget = Budget::remaining(MAX_PLAN_BYTES - cost + 1);
         assert!(matches!(
-            clipped.prepare(&store, &mut clone_source(), timing(WarpAlgorithm::RePitch)),
+            clipped.prepare_warp(
+                Some(&mut budget),
+                &store,
+                &mut clone_source(),
+                timing(WarpAlgorithm::RePitch)
+            ),
             Err(DiagnosticKind::Graph(_))
         ));
     }
 
     #[test]
     fn shared_pcm_and_analysis_ceilings_apply_to_warm_and_cold_variants() {
-        let project = Project::new();
         let store = AssetStore::new(Default::default(), 1024);
         let origin = small();
         let copy = || {
@@ -403,25 +415,32 @@ mod tests {
             clip.pcm = Arc::clone(&origin.pcm);
             clip
         };
-        let mut sources = Sources::new(&project, &store, 48_000);
-        sources.stretches.bytes = MAX_PCM_BYTES - origin.frames * 8 + 1;
-        let start = |sources: &Sources<'_>| {
-            LauncherWarps::new(
-                Budget::new(),
-                sources,
-                ClipFades::Project(project.edge_fades()),
-            )
+        let mut budget = Budget::new();
+        let start = |bytes, work| {
+            let mut state = StretchPass::default();
+            state.bytes = bytes;
+            state.work = work;
+            state
         };
+        let bytes = MAX_PCM_BYTES - origin.frames * 8 + 1;
         assert!(matches!(
-            start(&sources).prepare(&store, &mut copy(), timing(WarpAlgorithm::Beats)),
+            start(bytes, 0).prepare_warp(
+                Some(&mut budget),
+                &store,
+                &mut copy(),
+                timing(WarpAlgorithm::Beats)
+            ),
             Err(DiagnosticKind::Stretch(StretchFailure::PcmBudget { .. }))
         ));
-        sources.stretches.bytes = 0;
-        sources.stretches.work = MAX_SAMPLE_COMPARISONS - 1;
-        let mut pass = start(&sources);
+        let mut pass = start(0, MAX_SAMPLE_COMPARISONS - 1);
         let mut silent = copy();
         assert!(matches!(
-            pass.prepare(&store, &mut silent, timing(WarpAlgorithm::Beats)),
+            pass.prepare_warp(
+                Some(&mut budget),
+                &store,
+                &mut silent,
+                timing(WarpAlgorithm::Beats)
+            ),
             Err(DiagnosticKind::Stretch(StretchFailure::WorkBudget { .. }))
         ));
         assert!(Arc::ptr_eq(&silent.pcm, &origin.pcm));
@@ -433,30 +452,43 @@ mod tests {
             WarpAlgorithm::Polyphonic,
         ] {
             assert_eq!(
-                pass.prepare(&store, &mut copy(), timing(algo)),
+                pass.prepare_warp(Some(&mut budget), &store, &mut copy(), timing(algo)),
                 Err(DiagnosticKind::Stretch(StretchFailure::WorkBudget {
                     needed: MAX_SAMPLE_COMPARISONS + 1,
                     limit: MAX_SAMPLE_COMPARISONS
                 }))
             );
         }
-        sources.stretches.work = 0;
         let mut good = copy();
-        let mut pass = start(&sources);
-        pass.prepare(&store, &mut good, timing(WarpAlgorithm::Beats))
-            .unwrap();
+        let mut pass = start(0, 0);
+        pass.prepare_warp(
+            Some(&mut budget),
+            &store,
+            &mut good,
+            timing(WarpAlgorithm::Beats),
+        )
+        .unwrap();
         assert!(pass.work > 0);
-        sources.stretches.work = MAX_SAMPLE_COMPARISONS - pass.work;
-        let mut exact = start(&sources);
+        let used = MAX_SAMPLE_COMPARISONS - pass.work;
+        let mut exact = start(0, used);
         let mut same = copy();
         exact
-            .prepare(&store, &mut same, timing(WarpAlgorithm::Beats))
+            .prepare_warp(
+                Some(&mut budget),
+                &store,
+                &mut same,
+                timing(WarpAlgorithm::Beats),
+            )
             .unwrap();
         assert!(Arc::ptr_eq(&good.pcm, &same.pcm));
         assert_eq!(exact.work, MAX_SAMPLE_COMPARISONS);
-        sources.stretches.work += 1;
         assert!(matches!(
-            start(&sources).prepare(&store, &mut copy(), timing(WarpAlgorithm::Beats)),
+            start(0, used + 1).prepare_warp(
+                Some(&mut budget),
+                &store,
+                &mut copy(),
+                timing(WarpAlgorithm::Beats)
+            ),
             Err(DiagnosticKind::Stretch(StretchFailure::WorkBudget { .. }))
         ));
     }

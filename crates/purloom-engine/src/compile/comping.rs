@@ -5,7 +5,7 @@ use purloom_core::{ClipId, Project, RateMap, Tick, Track};
 
 use super::overlap;
 use super::seam;
-use super::sources::Sources;
+use super::sources::{Sources, WarpTiming};
 use super::{ClipFades, ClipOrigins, Diagnostic, DiagnosticKind, Subject};
 use crate::bus::clip_switch::TakeRead;
 use crate::plan::{BusWarpClip, PlanClip, MAX_PLAN_FRAMES};
@@ -33,6 +33,7 @@ struct CompSlice {
 struct PlannedTake {
     audio: PlanClip,
     transformed: bool,
+    warp: Option<WarpTiming>,
 }
 
 impl PlannedTake {
@@ -192,6 +193,164 @@ fn apply_comp_seam_crossfades(slices: &mut [CompSlice], comp_xfade_frames: u64, 
     }
 }
 
+fn take_slices(
+    sources: &Sources<'_>,
+    track: &Track,
+    view: &RateMap,
+    comp_ranges: &[(Tick, Tick, ClipId)],
+    planned_takes: &BTreeMap<ClipId, PlannedTake>,
+) -> Vec<CompSlice> {
+    let mut slices: Vec<CompSlice> = Vec::with_capacity(comp_ranges.len());
+    for &(r_start, r_end, r_clip) in comp_ranges {
+        let (audio_start, audio_end) =
+            if let Some(PlannedTake { audio, warp, .. }) = planned_takes.get(&r_clip) {
+                let end = if warp.is_some() {
+                    audio.end()
+                } else {
+                    let available = audio.pcm.available_frames().saturating_sub(audio.pcm_start);
+                    audio.start + audio.frames.min(available) as i64
+                }
+                .min(MAX_PLAN_FRAMES);
+                (audio.start, end)
+            } else if let Some(span) = sources.omitted_take(view, track.id, r_clip) {
+                (span.start, span.start + span.frames as i64)
+            } else {
+                continue;
+            };
+        let f_start = view.frame_at(r_start).max(audio_start);
+        let f_end = view.frame_at(r_end).min(audio_end);
+        if f_end <= f_start {
+            continue;
+        }
+        slices.push(CompSlice {
+            clip_id: r_clip,
+            orig_start: f_start,
+            orig_end: f_end,
+            f_start,
+            f_end,
+            audio_start,
+            audio_end,
+            fade_in: None,
+            fade_out: None,
+        });
+    }
+
+    let (comp_xfade_frames, comp_curve) = comp_crossfade_frames(sources.project, view.rate());
+    apply_comp_seam_crossfades(&mut slices, comp_xfade_frames, comp_curve);
+
+    slices
+}
+
+/// Refusal can remove a seam, letting an adjacent slice use the whole opposite handle.
+fn prepare_selected_warps(
+    sources: &mut Sources<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    slices: &mut Vec<CompSlice>,
+    takes: &mut BTreeMap<ClipId, PlannedTake>,
+    fades: ClipFades,
+) {
+    if !takes.values().any(|t| t.warp.is_some()) {
+        return;
+    }
+    let (width, curve) = comp_crossfade_frames(sources.project, sources.rate);
+    let half_right = (width / 2) as i64;
+    let half_left = (width - width / 2) as i64;
+    let stop = sources.take_context.map_or(MAX_PLAN_FRAMES, |c| c.frame);
+    let edge = fades
+        .for_edges(sources.rate, MAX_PLAN_FRAMES as u64, |_| true)
+        .0;
+    let mut after = BTreeMap::new();
+    let mut before = BTreeMap::new();
+    for comp in slices.iter() {
+        let len = comp.orig_end - comp.orig_start;
+        let right = after.entry(comp.orig_start).or_insert(0);
+        *right = (*right).max(len.min(half_right));
+        let left = before.entry(comp.orig_end).or_insert(0);
+        *left = (*left).max(len.min(half_left));
+    }
+    let boundary = |comp: &CompSlice| {
+        let pad = |seam: bool| {
+            if seam {
+                i64::from(edge).max(width as i64)
+            } else {
+                i64::from(edge)
+            }
+        };
+        let padding =
+            pad(before.contains_key(&comp.orig_start)) + pad(after.contains_key(&comp.orig_end));
+        stop.saturating_add(padding).min(MAX_PLAN_FRAMES)
+    };
+    let mut last = BTreeMap::new();
+    for comp in slices.iter() {
+        if takes.get(&comp.clip_id).is_none_or(|t| t.warp.is_none()) {
+            continue;
+        }
+        let earliest = comp.orig_start - before.get(&comp.orig_start).copied().unwrap_or(0);
+        if earliest.max(comp.audio_start) >= stop {
+            continue;
+        }
+        let end = (comp.orig_end + after.get(&comp.orig_end).copied().unwrap_or(0))
+            .min(comp.audio_end)
+            .min(boundary(comp));
+        let required = comp.orig_end.min(boundary(comp));
+        let last = last.entry(comp.clip_id).or_insert((end, required));
+        last.0 = last.0.max(end);
+        last.1 = last.1.max(required);
+    }
+    let mut rejected = BTreeSet::new();
+    let mut capped = BTreeMap::new();
+    for comp in slices.iter() {
+        let id = comp.clip_id;
+        let Some((end, required)) = last.remove(&id) else {
+            continue;
+        };
+        let Some(take) = takes.get_mut(&id) else {
+            continue;
+        };
+        let Some(timing) = take.warp.take() else {
+            continue;
+        };
+        take.audio.frames = (end - take.audio.start) as u64;
+        let minimum = (required - take.audio.start) as u64;
+        let store = sources.store;
+        let prepared = sources.stretches.with_headroom(|pass| {
+            if pass.fit_handles(&mut take.audio, &timing, minimum) {
+                capped.insert(id, take.audio.end());
+            }
+            pass.prepare_warp(None, store, &mut take.audio, timing)
+        });
+        if let Err(kind) = prepared {
+            takes.remove(&id);
+            diagnostics.push(Diagnostic::new(Subject::Clip(id), kind));
+            rejected.insert(id);
+        }
+    }
+    if !rejected.is_empty() || !capped.is_empty() {
+        slices.retain(|s| !rejected.contains(&s.clip_id));
+        for comp in slices.iter_mut() {
+            if let Some(&end) = capped.get(&comp.clip_id) {
+                comp.audio_end = comp.audio_end.min(end.max(comp.orig_end));
+            }
+            comp.f_start = comp.orig_start;
+            comp.f_end = comp.orig_end;
+            comp.fade_in = None;
+            comp.fade_out = None;
+        }
+        apply_comp_seam_crossfades(slices, width, curve);
+    }
+    if sources.take_context.is_some() {
+        for comp in slices {
+            if sources
+                .project
+                .clip_warp_spec(comp.clip_id)
+                .is_some_and(|w| w.mode != purloom_core::WarpStretchMode::Off)
+            {
+                comp.f_end = comp.f_end.min(boundary(comp));
+            }
+        }
+    }
+}
+
 pub(super) fn place_track(
     project: &Project,
     track: &Track,
@@ -269,6 +428,7 @@ pub(super) fn place_track(
                 placed.warps.push(BusWarpClip::new(clip_index, player));
             }
         }
+        sources.stretches.finish_track(track.id);
         return placed;
     }
 
@@ -301,11 +461,15 @@ pub(super) fn place_track(
         comp_ranges.push((start, end, clip_id));
     }
 
-    let mut planned_takes: BTreeMap<ClipId, PlannedTake> = BTreeMap::new();
+    let mut planned_takes = BTreeMap::new();
+    let mut picks = BTreeMap::<_, Vec<_>>::new();
+    for &(start, end, id) in &comp_ranges {
+        picks.entry(id).or_default().push((start, end));
+    }
     for &(_, _, clip_id) in &comp_ranges {
-        if planned_takes.contains_key(&clip_id) {
+        let Some(ranges) = picks.remove(&clip_id) else {
             continue;
-        }
+        };
         let Some(clip) = project
             .clips()
             .get(&clip_id)
@@ -313,58 +477,55 @@ pub(super) fn place_track(
         else {
             continue;
         };
-        if let Some((audio, _warp_player)) = sources.plan_clip(view, clip, diagnostics, edge_fades)
+        if super::sources::clip_muted(project, clip_id)
+            || ranges.iter().all(|&(_, hi)| hi <= clip.start)
         {
-            let transformed =
-                (audio.reverse || audio.loop_frames.is_some() || audio.pitch_semitones != 0.0)
-                    && clip.stretch_length.is_none()
-                    && project
-                        .clip_warp_spec(clip_id)
-                        .is_none_or(|w| w.mode == purloom_core::WarpStretchMode::Off);
-            planned_takes.insert(clip_id, PlannedTake { audio, transformed });
-        }
-    }
-
-    let mut slices: Vec<CompSlice> = Vec::with_capacity(comp_ranges.len());
-    for &(r_start, r_end, r_clip) in &comp_ranges {
-        let (audio_start, audio_end) =
-            if let Some(PlannedTake { audio, .. }) = planned_takes.get(&r_clip) {
-                let max_pcm_frames = audio.pcm.available_frames().saturating_sub(audio.pcm_start);
-                let end = audio
-                    .end()
-                    .min(
-                        audio
-                            .start
-                            .saturating_add(i64::try_from(max_pcm_frames).unwrap_or(i64::MAX)),
-                    )
-                    .min(MAX_PLAN_FRAMES);
-                (audio.start, end)
-            } else if let Some(span) = sources.omitted_take(view, track.id, r_clip) {
-                (span.start, span.start + span.frames as i64)
-            } else {
-                continue;
-            };
-        let f_start = view.frame_at(r_start).max(audio_start);
-        let f_end = view.frame_at(r_end).min(audio_end);
-        if f_end <= f_start {
             continue;
         }
-        slices.push(CompSlice {
-            clip_id: r_clip,
-            orig_start: f_start,
-            orig_end: f_end,
-            f_start,
-            f_end,
-            audio_start,
-            audio_end,
-            fade_in: None,
-            fade_out: None,
+        let active_warp = project
+            .clip_warp_spec(clip_id)
+            .is_some_and(|w| w.mode != purloom_core::WarpStretchMode::Off);
+        let prefix = super::sources::take_extent(project, view, clip, &ranges).and_then(|n| {
+            if active_warp && sources.take_context.is_none() {
+                if let Some(kind) = super::launcher_warp::pcm_failure(n) {
+                    return Err(kind);
+                }
+            }
+            Ok(n)
         });
+        match prefix {
+            Ok(0) => continue,
+            Ok(_) => (),
+            Err(kind) => {
+                diagnostics.push(Diagnostic::new(Subject::Clip(clip_id), kind));
+                continue;
+            }
+        }
+        let Some((audio, warp)) = sources.plan_audio(view, clip, diagnostics, edge_fades) else {
+            continue;
+        };
+        let transformed = warp.is_none()
+            && clip.stretch_length.is_none()
+            && (audio.reverse || audio.loop_frames.is_some() || audio.pitch_semitones != 0.0);
+        planned_takes.insert(
+            clip_id,
+            PlannedTake {
+                audio,
+                transformed,
+                warp,
+            },
+        );
     }
 
-    let (comp_xfade_frames, comp_curve) = comp_crossfade_frames(project, view.rate());
-    apply_comp_seam_crossfades(&mut slices, comp_xfade_frames, comp_curve);
-
+    sources.stretches.finish_track(track.id);
+    let mut slices = take_slices(sources, track, view, &comp_ranges, &planned_takes);
+    prepare_selected_warps(
+        sources,
+        diagnostics,
+        &mut slices,
+        &mut planned_takes,
+        edge_fades,
+    );
     for comp in slices {
         if sources
             .take_context
@@ -375,6 +536,13 @@ pub(super) fn place_track(
         let Some(take) = planned_takes.get(&comp.clip_id) else {
             continue;
         };
+        if take.warp.is_some() {
+            diagnostics.push(Diagnostic::new(
+                Subject::Clip(comp.clip_id),
+                DiagnosticKind::ClipOutOfRange,
+            ));
+            continue;
+        }
         let (comp_clip, read) = take.place(&comp, view.rate(), edge_fades);
         candidates.push(PlacedCandidate {
             subject: Subject::Clip(comp.clip_id),

@@ -203,3 +203,56 @@ fn reversed_warp_evaluates_edge_fades_at_the_audible_ends() {
         assert_eq!((audio.fade_in, audio.fade_out), (expected, 0));
     }
 }
+
+#[test]
+fn a_warped_take_and_its_disjoint_picks_share_the_live_slot_render() {
+    use purloom_core::LaneId;
+
+    let (mut p, mut store, slot_clip) = fixture(1);
+    let (&slot, _) = p.launcher_slots().first_key_value().unwrap();
+    let track = slot.track;
+    let source = ClipId(p.next_id());
+    p.apply(Command::CopyToArrangerMode {
+        slot,
+        track,
+        start: Tick(96),
+        mode: ClipCopyMode::Link,
+    })
+    .unwrap();
+    assert_ne!(source, slot_clip);
+    let lane = LaneId(p.next_id());
+    p.apply(Command::AddTakeLane {
+        track,
+        name: "Lane".into(),
+    })
+    .unwrap();
+    p.apply(Command::SetCompRegion {
+        take_lane: lane,
+        active_ranges: vec![
+            (Tick(96), Tick(144), source),
+            (Tick(176), Tick(288), source),
+        ],
+    })
+    .unwrap();
+    let c = compile(&p, &mut store, RATE);
+    let clips = &c.plan.buses()[0].clips;
+    assert_eq!(clips.len(), 2);
+    assert_eq!((clips[0].pcm_start, clips[1].pcm_start), (0, 2000));
+    assert!(clips.iter().all(|clip| Arc::ptr_eq(&clip.pcm, pcm(&c, 0))));
+    assert!(c.plan.buses()[0].warps.is_empty());
+
+    p.set_clip_mix_props(
+        source,
+        Some(ClipMixProps {
+            reverse: true,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let changed = compile(&p, &mut store, RATE);
+    assert!(Arc::ptr_eq(pcm(&c, 0), pcm(&changed, 0)));
+    assert!(!Arc::ptr_eq(
+        pcm(&c, 0),
+        &changed.plan.buses()[0].clips[0].pcm
+    ));
+}

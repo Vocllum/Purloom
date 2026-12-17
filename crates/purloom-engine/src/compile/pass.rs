@@ -10,7 +10,6 @@ use super::events::{self, MAX_TABLE_EVENTS};
 use super::flatten::{compile_sidechain_plan, BypassLatency, SidechainTap};
 use super::graph::{self, Budget};
 use super::lanes;
-use super::launcher_warp::LauncherWarps;
 use super::pdc::{self, BusCompileSummary, BypassPolicy, GraphCompileSummary};
 use super::prepare::prepare;
 use super::sources::{clip_muted, OfflineLoopEnd, OfflineTakeEnd, Sources};
@@ -337,6 +336,7 @@ fn compile_limited(
         pass.sources.loop_end = end;
         pass.sources.take_context = context;
     }
+    super::prepare::reserve_stretches(&mut pass.sources, &pass.view, launcher);
     let mut diagnostics = Vec::new();
     let mut buses = Vec::with_capacity(project.tracks().len());
     let mut bypass_latencies = Vec::with_capacity(project.tracks().len());
@@ -697,10 +697,11 @@ fn compile_limited(
     }
     reserve_cue_delays(&mut plan, &mixer_pdc.cue_delays, &mut budget);
     if launcher {
-        let mut warps = LauncherWarps::new(budget, &pass.sources, pass.edge_fades.for_launcher());
         for (track, bus) in project.tracks().iter().zip(&mut plan.buses) {
-            warps.finish_track(
-                &pass.sources,
+            super::launcher_warp::finish_track(
+                &mut pass.sources,
+                &mut budget,
+                pass.edge_fades.for_launcher(),
                 &pass.view,
                 track.id,
                 &mut bus.launcher,
