@@ -1420,9 +1420,37 @@ mod document_and_view {
         retire_audition(false);
     }
 
+    fn fill_untriggered_warp_cache(
+        folder: &Path,
+        p: &mut Project,
+        h: &mut History,
+        count: u32,
+    ) -> TrackId {
+        use purloom_core::LauncherSlot;
+        let fillers = track(p, h, "Other track with untriggered short launcher warps");
+        let seed = cache_busy_source(folder, p, h, fillers, "seed", &[0.0; 2048]);
+        for n in 0..count {
+            let slot = LauncherSlot {
+                track: fillers,
+                scene: n,
+            };
+            run(p, h, Command::CopyToLauncher { clip: seed, slot });
+            let clip = p.launcher_slots()[&slot].id();
+            run(
+                p,
+                h,
+                Command::SetClipWarpSpec {
+                    clip,
+                    warp: Some(cache_busy_warp([(0, 0), (u64::from(n) + 1, 1), (2048, 2)])),
+                },
+            );
+        }
+        run(p, h, Command::RemoveClip { id: seed });
+        fillers
+    }
+
     fn retire_audition(reject: bool) {
         use purloom_audio_io::StretchFailure;
-        use purloom_core::LauncherSlot;
         use purloom_engine::{DiagnosticKind, Subject};
 
         let home = Temp::new("take-audition-cache-busy-authored-restore");
@@ -1448,29 +1476,7 @@ mod document_and_view {
             Some(c_clip),
             vec![],
         );
-        let fillers = track(
-            &mut p,
-            &mut h,
-            "Other track with untriggered short launcher warps",
-        );
-        let seed = cache_busy_source(home.path(), &mut p, &mut h, fillers, "seed", &[0.0; 2048]);
-        for n in 0..1023 {
-            let slot = LauncherSlot {
-                track: fillers,
-                scene: n,
-            };
-            run(&mut p, &mut h, Command::CopyToLauncher { clip: seed, slot });
-            let clip = p.launcher_slots()[&slot].id();
-            run(
-                &mut p,
-                &mut h,
-                Command::SetClipWarpSpec {
-                    clip,
-                    warp: Some(cache_busy_warp([(0, 0), (u64::from(n) + 1, 1), (2048, 2)])),
-                },
-            );
-        }
-        run(&mut p, &mut h, Command::RemoveClip { id: seed });
+        fill_untriggered_warp_cache(home.path(), &mut p, &mut h, 1023);
         for (clip, warp) in [
             (b_clip, cache_busy_warp([(0, 0), (FRAMES as u64, 960)])),
             (c_clip, cache_busy_warp([(0, 0), (4000, 300_000)])),
@@ -1765,5 +1771,223 @@ mod document_and_view {
             );
             assert_eq!(purloom_core::save_to_string(app.studio().project()), before);
         }
+    }
+    #[test]
+    fn one_cache_retry_waits_for_the_swapped_out_pcm_still_fading_in_the_current_plan() {
+        use purloom_app::{live_compile, DeviceSelector, Published, Reported};
+        use purloom_core::LauncherSlot;
+        use std::sync::{mpsc, Mutex};
+        let home = Temp::new("take-73-release-tail");
+        let (t, b) = song(home.path(), 0.125, -0.25);
+        let mut p = purloom_core::open_project(&home.join("project.purloom"))
+            .unwrap()
+            .project;
+        let mut h = History::new();
+        let a = p
+            .take_lanes()
+            .values()
+            .find(|l| l.track == t && !l.active_ranges.is_empty())
+            .unwrap()
+            .id;
+        let a_clip = p.take_lanes()[&a].source_clip.unwrap();
+        let b_clip = p.take_lanes()[&b].source_clip.unwrap();
+        fill_untriggered_warp_cache(home.path(), &mut p, &mut h, 1023);
+        let warp = cache_busy_warp([(0, 0), (FRAMES as u64, 960)]);
+        run(
+            &mut p,
+            &mut h,
+            Command::SetClipWarpSpec {
+                clip: b_clip,
+                warp: Some(warp.clone()),
+            },
+        );
+        let mut preview = p.snapshot();
+        preview
+            .apply(Command::Batch(vec![
+                Command::SetCompRegion {
+                    take_lane: a,
+                    active_ranges: vec![],
+                },
+                Command::SetCompRegion {
+                    take_lane: b,
+                    active_ranges: vec![(Tick(0), Tick(960), b_clip)],
+                },
+            ]))
+            .unwrap();
+        let published: Published = Arc::new(Mutex::new(Arc::new(preview)));
+        let reported = Reported::default();
+        let mut compile = live_compile(published.clone(), reported.clone(), home.path().to_owned());
+        let (tx, rx) = mpsc::channel();
+        let mut parts = sim::parts(RATE, false);
+        parts.compile = Box::new(move |rate| {
+            let result = compile(rate);
+            tx.send(()).unwrap();
+            result
+        });
+        let mut rig = parts.start(DeviceSelector::Default);
+        let start = rig.running();
+        assert_eq!(start.counters.swaps, 0);
+        rx.try_recv().unwrap();
+        assert!(reported.lock().unwrap().is_empty());
+        rig.session.seek(2700).unwrap();
+        rig.session.play().unwrap();
+        for _ in 0..20 {
+            rig.sim.render(64).unwrap();
+        }
+        let rendered = rig.sim.render(64).unwrap();
+        assert!(rendered.iter().all(|x| (*x + 0.25).abs() < 0.0001));
+        p.apply(Command::Batch(vec![
+            Command::SetClipWarpSpec {
+                clip: a_clip,
+                warp: Some(warp),
+            },
+            Command::SetClipMixProps {
+                clip: b_clip,
+                props: Some(purloom_core::ClipMixProps {
+                    muted: true,
+                    ..Default::default()
+                }),
+            },
+        ]))
+        .unwrap();
+        *published.lock().unwrap() = Arc::new(p.snapshot());
+        rig.session.edited();
+        rig.until("an authored swap", |s| s.counters.swaps == 1);
+        rx.try_recv().unwrap();
+        let errors = reported.lock().unwrap().clone();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("holding the stretch cache")),
+            "{:?}",
+            errors
+        );
+        let release = rig.sim.render(64).unwrap();
+        assert!(
+            release[0] < -0.2 && release[126] > release[0] && release[126] < -0.1,
+            "not a release: {} -> {}",
+            release[0],
+            release[126]
+        );
+        rig.session.tick();
+        let early = rx.recv_timeout(Duration::from_millis(200)).is_ok();
+        if early {
+            rig.until("an early retry", |s| s.counters.swaps == 2);
+        }
+        for _ in 0..32 {
+            rig.sim.render(64).unwrap();
+            rig.session.tick();
+        }
+        let status = rig.idle();
+        assert_eq!(status.counters.swaps, 2);
+        for _ in 0..20 {
+            rig.sim.render(64).unwrap();
+        }
+        let final_pcm = rig.sim.render(64).unwrap();
+        let errors = reported.lock().unwrap().clone();
+
+        assert!(
+            final_pcm.iter().all(|x| (*x - 0.125).abs() < 0.0001),
+            "A remained silent after B released: {errors:?}"
+        );
+        assert!(!early && errors.is_empty());
+    }
+
+    #[test]
+    fn cache_retry_is_bounded_even_when_the_new_plan_would_need_1025_entries() {
+        use purloom_app::{live_compile, DeviceSelector, Published, Reported, SessionState};
+        use purloom_core::LauncherSlot;
+        use std::sync::Mutex;
+        let home = Temp::new("take-audition-1025-no-spin");
+        let (track_id, _) = song(home.path(), 0.125, -0.25);
+        let mut p = purloom_core::open_project(&home.join("project.purloom"))
+            .unwrap()
+            .project;
+        let mut h = History::new();
+        let a = p
+            .take_lanes()
+            .values()
+            .find(|lane| lane.track == track_id && !lane.active_ranges.is_empty())
+            .unwrap()
+            .source_clip
+            .unwrap();
+        let slots = fill_untriggered_warp_cache(home.path(), &mut p, &mut h, 1024);
+        let published: Published = Arc::new(Mutex::new(Arc::new(p.snapshot())));
+        let reported = Reported::default();
+        let mut parts = sim::parts(RATE, false);
+        parts.compile = live_compile(published.clone(), reported.clone(), home.path().to_owned());
+        let mut rig = parts.start(DeviceSelector::Default);
+        let start = rig.running();
+        assert_eq!(start.counters.swaps, 0);
+        assert!(reported.lock().unwrap().is_empty());
+        let settle = |rig: &mut sim::Rig, expected: u64| {
+            let end = Instant::now() + Duration::from_secs(12);
+            let mut idle = 0;
+            while idle < 12 {
+                rig.clock.advance(6_000_000);
+                rig.sim.render(256).unwrap();
+                rig.session.tick();
+                let status = rig.session.status();
+                assert_eq!(status.state, SessionState::Running);
+                assert_eq!(status.counters.compile_errors, 0);
+                assert!(
+                    status.counters.swaps <= expected,
+                    "repeated retry: {:?}",
+                    status
+                );
+                if status.compiling {
+                    idle = 0;
+                } else {
+                    idle += 1;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "cache retry never settled: {:?}",
+                    status
+                );
+                std::thread::yield_now();
+            }
+            assert_eq!(rig.session.status().counters.swaps, expected);
+        };
+        run(
+            &mut p,
+            &mut h,
+            Command::SetClipWarpSpec {
+                clip: a,
+                warp: Some(cache_busy_warp([(0, 0), (FRAMES as u64, 960)])),
+            },
+        );
+        *published.lock().unwrap() = Arc::new(p.snapshot());
+        rig.session.edited();
+        settle(&mut rig, 2);
+        let errors = reported.lock().unwrap().clone();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("holding the stretch cache")),
+            "{:?}",
+            errors
+        );
+        run(
+            &mut p,
+            &mut h,
+            Command::ClearLauncherSlot {
+                slot: LauncherSlot {
+                    track: slots,
+                    scene: 1023,
+                },
+            },
+        );
+        *published.lock().unwrap() = Arc::new(p.snapshot());
+        rig.session.edited();
+        settle(&mut rig, 4);
+        assert!(reported.lock().unwrap().is_empty());
+        rig.session.seek(2700).unwrap();
+        rig.session.play().unwrap();
+        for _ in 0..6 {
+            rig.sim.render(256).unwrap();
+        }
+        let output = rig.sim.render(256).unwrap();
+        assert!(output.iter().all(|v| (*v - 0.125).abs() < 0.0001));
     }
 }

@@ -1,5 +1,7 @@
 use std::fmt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -86,6 +88,7 @@ pub struct Engine {
     commands: Producer<Command>,
     retired: Consumer<Retired>,
     retired_audio: Consumer<crate::bus::clip_switch::RetiredAudio>,
+    fading_audio: Arc<AtomicBool>,
     sample_rate: u32,
     in_flight: usize,
     max_in_flight: usize,
@@ -106,17 +109,20 @@ impl Engine {
         let (commands, command_queue) = RingBuffer::new(config.commands);
         let (retire_queue, retired) = RingBuffer::new(config.plans_in_flight);
         let (return_audio, retired_audio) = RingBuffer::new(256);
+        let fading_audio = Arc::new(AtomicBool::new(false));
         let processor = Processor::new(
             config,
             Box::new(plan),
             command_queue,
             retire_queue,
             return_audio,
+            Arc::clone(&fading_audio),
         );
         let engine = Self {
             commands,
             retired,
             retired_audio,
+            fading_audio,
             sample_rate: config.sample_rate,
             in_flight: 0,
             max_in_flight: config.plans_in_flight,
@@ -239,6 +245,11 @@ impl Engine {
         }
         self.in_flight -= collected;
         collected
+    }
+
+    /// Old clip or launcher audio may outlive its plan, first in a fade and then in the return queue.
+    pub fn audio_releases_pending(&self) -> bool {
+        self.fading_audio.load(Ordering::Acquire) || !self.retired_audio.is_empty()
     }
 
     /// Swaps of plans, buses and tables sent whose replaced item `collect_retired` has not freed yet.

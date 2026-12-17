@@ -271,6 +271,11 @@ impl HostControl {
         self.dsp_probe.take()
     }
 
+    /// Whether an outgoing clip or launcher voice is still fading or awaiting collection.
+    pub fn audio_releases_pending(&self) -> bool {
+        self.engine.audio_releases_pending()
+    }
+
     /// Plan, bus and table swaps sent whose replaced item `poll` has not freed yet.
     pub fn plans_in_flight(&self) -> usize {
         self.engine.plans_in_flight()

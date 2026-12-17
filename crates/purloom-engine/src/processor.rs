@@ -1,4 +1,6 @@
 use std::f32::consts::FRAC_PI_4;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use rtrb::{Consumer, Producer, PushError};
 
@@ -88,6 +90,7 @@ pub struct Processor {
     retired: Producer<Retired>,
     retired_audio: Producer<bus::clip_switch::RetiredAudio>,
     audio_tails: bool,
+    fading_audio: Arc<AtomicBool>,
     voices: Vec<Voice>,
     live: LiveState,
     midi_fallback: bool,
@@ -122,6 +125,7 @@ impl Processor {
         commands: Consumer<Command>,
         retired: Producer<Retired>,
         retired_audio: Producer<bus::clip_switch::RetiredAudio>,
+        fading_audio: Arc<AtomicBool>,
     ) -> Self {
         let parallel = (config.dag_workers > 1).then(|| {
             ParallelMixWorkspace::new(config.dag_workers, plan.buses.len(), config.scratch_frames)
@@ -132,6 +136,7 @@ impl Processor {
             retired,
             retired_audio,
             audio_tails: false,
+            fading_audio,
             voices: (0..config.voices)
                 .map(|_| Voice::new(config.sample_rate))
                 .collect(),
@@ -451,6 +456,9 @@ impl Processor {
             self.audio_tails = false;
             for bus in self.plan.buses.iter_mut() {
                 self.audio_tails |= bus::clip_switch::retire_finished(bus, &mut self.retired_audio);
+            }
+            if !self.audio_tails {
+                self.fading_audio.store(false, Ordering::Release);
             }
         }
     }
@@ -876,7 +884,7 @@ impl Processor {
                     let lost = healed(&replaced).saturating_sub(carried.healed);
                     self.count_lost(lost, carried.staged_lost);
                     self.rewind_cursors();
-                    self.audio_tails = true;
+                    self.track_audio_releases();
                     self.retire(Retired::Plan(replaced));
                 }
                 Command::Bus(mut bus) => {
@@ -893,7 +901,7 @@ impl Processor {
                         }
                         None => self.count_stale(),
                     }
-                    self.audio_tails = true;
+                    self.track_audio_releases();
                     self.retire(Retired::Bus(bus));
                 }
                 Command::BusTarget { id, target } => {
@@ -939,6 +947,12 @@ impl Processor {
                 }
             }
         }
+    }
+
+    fn track_audio_releases(&mut self) {
+        // RT: publish before returning the old plan, clear only after all carried PCM has been queued.
+        self.fading_audio.store(true, Ordering::Release);
+        self.audio_tails = true;
     }
 
     fn retire(&mut self, item: Retired) {

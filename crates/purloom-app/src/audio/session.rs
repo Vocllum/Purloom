@@ -999,7 +999,9 @@ impl Session {
             return;
         };
         let caught_up = self.host.as_ref().is_some_and(|host| {
-            host.control.plans_in_flight() == 0 && host.telemetry.callbacks() > refused_at
+            host.control.plans_in_flight() == 0
+                && host.telemetry.callbacks() > refused_at
+                && (!self.cache_retried || !host.control.audio_releases_pending())
         });
         if caught_up {
             self.refused_swap = None;

@@ -119,13 +119,27 @@ fn verify_retirement(source: Source, chunk: usize) {
     assert!(muted.buses()[0].clips.is_empty());
     engine.swap_plan(muted).unwrap();
     let mut tail = [0.0; 2 * (FADE + 769)];
-    process(&mut processor, &mut tail, chunk);
+    assert!(!engine.audio_releases_pending());
+    let (first, rest) = tail.split_at_mut(2 * chunk);
+    process(&mut processor, first, chunk);
+    assert_eq!(engine.collect_retired(), 1);
+    assert_eq!(engine.plans_in_flight(), 0);
+    assert!(
+        engine.audio_releases_pending(),
+        "{source:?} should still be fading"
+    );
+    process(&mut processor, rest, chunk);
+    assert!(
+        engine.audio_releases_pending(),
+        "{source:?} has not been collected yet"
+    );
     assert!(tail[0] > 0.2, "{source:?} did not fade out");
     assert!(tail[2 * FADE..].iter().all(|&sample| sample == 0.0));
     assert!(processor.is_playing());
     assert_eq!(processor.position(), position + (tail.len() / 2) as i64);
 
     engine.collect_retired();
+    assert!(!engine.audio_releases_pending());
     assert_eq!(
         store.evict_unused(),
         resident,
