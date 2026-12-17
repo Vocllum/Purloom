@@ -151,6 +151,8 @@ mod table_route_alloc;
 mod table_route_edges;
 #[path = "app_cases/table_route_gaps.rs"]
 mod table_route_gaps;
+#[path = "app_cases/take_audition_live.rs"]
+mod take_audition_live;
 #[path = "app_cases/ui_snapshot.rs"]
 mod ui_snapshot;
 #[path = "app_cases/waveform_wake.rs"]

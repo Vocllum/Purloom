@@ -11,6 +11,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct PlanDiagnostics {
     reported: Reported,
     lines: Vec<String>,
+    pub(crate) retry_after_retirement: bool,
 }
 
 impl PlanDiagnostics {
@@ -22,7 +23,11 @@ impl PlanDiagnostics {
             lines.truncate(LISTED);
             lines.push(format!("{more} more problems are not listed"));
         }
-        Self { reported, lines }
+        Self {
+            reported,
+            lines,
+            retry_after_retirement: false,
+        }
     }
 
     pub(super) fn publish(self) {

@@ -224,6 +224,7 @@ pub struct Session {
     answered: u64,
     plan_version: u64,
     refused_swap: Option<u64>,
+    cache_retried: bool,
     output_epoch: u64,
     tables: Tables,
     intent: Intent,
@@ -277,6 +278,7 @@ impl Session {
             answered: 0,
             plan_version: 0,
             refused_swap: None,
+            cache_retried: false,
             output_epoch: 0,
             tables: Tables::new(tables.as_ref()),
             intent: Intent {
@@ -627,6 +629,7 @@ impl Session {
 
     /// The project changed: compile it again at the current rate and swap the result in.
     pub fn edited(&mut self) {
+        self.cache_retried = false;
         if let Some(rate) = self.target_rate() {
             self.request(rate);
         }
@@ -947,6 +950,9 @@ impl Session {
                 if let Some(diagnostics) =
                     diagnostics.filter(|_| self.state() == SessionState::Running)
                 {
+                    if diagnostics.retry_after_retirement {
+                        self.retry_after_plan_retirement();
+                    }
                     diagnostics.publish();
                 }
             }
@@ -971,6 +977,18 @@ impl Session {
         }
     }
 
+    /// Let the audio thread retire a previous plan before retrying a cache-bound restore.
+    pub(crate) fn retry_after_plan_retirement(&mut self) {
+        if self.cache_retried {
+            return;
+        }
+        if let Some(host) = self.host.as_ref() {
+            self.cache_retried = true;
+            self.refused_swap
+                .get_or_insert_with(|| host.telemetry.callbacks());
+        }
+    }
+
     fn pending_retry(&self) -> Option<u64> {
         self.refused_swap
             .filter(|_| self.state() != SessionState::Faulted)
@@ -985,7 +1003,9 @@ impl Session {
         });
         if caught_up {
             self.refused_swap = None;
-            self.edited();
+            if let Some(rate) = self.target_rate() {
+                self.request(rate);
+            }
         }
     }
 
@@ -1113,6 +1133,7 @@ impl Session {
 
     fn close_host(&mut self) {
         self.refused_swap = None;
+        self.cache_retried = false;
         self.tables.reset();
         if let Some(midi) = self.midi.as_mut() {
             midi.close_all();

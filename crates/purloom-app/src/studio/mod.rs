@@ -721,7 +721,7 @@ impl Studio {
             self.publish_preview_gain();
             self.master_peak_cache = None;
             self.meter_bank.invalidate_mirror();
-            self.audio.project_changed(&self.project, &applied.changes);
+            self.publish_playback_project(&applied.changes);
             if applied.changes.global || !applied.changes.tracks.is_empty() {
                 self.prune_track_plugins();
                 self.sync_waveforms_incremental();

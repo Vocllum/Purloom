@@ -139,6 +139,19 @@ pub trait PlaybackPort {
     fn seek(&mut self, tick: Tick);
     fn set_loop(&mut self, range: Option<LoopRange>);
     fn project_changed(&mut self, project: &Project, changes: &ChangeSet);
+    fn preview_project_changed(
+        &mut self,
+        preview: &Project,
+        _committed: &Project,
+        changes: &ChangeSet,
+        _token: u64,
+    ) {
+        self.project_changed(preview, changes);
+    }
+    /// The rejected preview is no longer the playback source.
+    fn try_take_rejection(&mut self, _status: &PlaybackStatus) -> Option<(u64, String)> {
+        None
+    }
     fn poll(&mut self);
     fn status(&mut self) -> PlaybackStatus;
     fn take_peaks(&mut self) -> [f32; 2];

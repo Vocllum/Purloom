@@ -55,6 +55,7 @@ impl Studio {
         let dirty = self.history.is_dirty() || self.file_ahead.is_some();
         let discarded = self.folder.clone().filter(|_| !reopening && dirty);
         self.set_midi_arm(None);
+        self.comp_audition.clear();
         self.project = project;
         self.disconnected_plugins.clear();
         self.revision = self.revision.saturating_add(1);
@@ -179,6 +180,8 @@ impl Studio {
         self.file_ahead = None;
         self.history.mark_saved();
         self.lifecycle.replace_open();
+        let had_take_audition = !self.comp_audition.is_empty();
+        self.comp_audition.clear();
         self.retire_previous_recovery(left.filter(|left| !same_folder(left, &folder)));
         self.revision = self.revision.saturating_add(1);
         self.seed_library_roots();
@@ -187,6 +190,12 @@ impl Studio {
             self.bind_audio();
         } else {
             self.refresh_frozen_tracks();
+            if had_take_audition {
+                self.publish_playback_project(&purloom_core::ChangeSet {
+                    global: true,
+                    ..purloom_core::ChangeSet::default()
+                });
+            }
             if let Some(port) = self.audio.port() {
                 port.rebase_media_root(&folder);
             }

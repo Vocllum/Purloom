@@ -114,6 +114,7 @@ pub(super) struct Audio {
     status: Option<PlaybackStatus>,
     loop_sent: Option<Option<LoopRange>>,
     last_poll: Option<f64>,
+    audition_token: Option<u64>,
     restart_polls: u8,
     play_requested: bool,
     midi_changed: bool,
@@ -161,10 +162,35 @@ impl Audio {
     }
 
     pub(super) fn project_changed(&mut self, project: &Project, changes: &ChangeSet) {
-        let Some(port) = self.port.as_mut() else {
+        if self.audition_token.take().is_some() {
+            self.last_poll = None;
+        }
+        self.update_playback(|port| port.project_changed(project, changes));
+    }
+
+    pub(super) fn preview_project_changed(
+        &mut self,
+        preview: &Project,
+        committed: &Project,
+        changes: &ChangeSet,
+        token: u64,
+    ) {
+        if self.audition_token.replace(token) != Some(token)
+            || changes.global
+            || !changes.tracks.is_empty()
+        {
+            self.last_poll = None;
+        }
+        self.update_playback(|port| {
+            port.preview_project_changed(preview, committed, changes, token)
+        });
+    }
+
+    fn update_playback(&mut self, update: impl FnOnce(&mut dyn PlaybackPort)) {
+        let Some(port) = self.port.as_deref_mut() else {
             return;
         };
-        port.project_changed(project, changes);
+        update(port);
         if self
             .status
             .as_ref()
@@ -233,7 +259,7 @@ impl Studio {
             global: true,
             ..ChangeSet::default()
         };
-        self.audio.project_changed(&self.project, &whole);
+        self.publish_playback_project(&whole);
         self.audio.arm_midi(self.armed_midi);
         self.sync_loop();
     }
@@ -648,6 +674,19 @@ impl Studio {
         for text in notices.into_iter().skip(skipped) {
             let kind = NoticeKind::Warning;
             self.events.push(StudioEvent::Notice { kind, text });
+        }
+        if let Some((token, reason)) = self
+            .audio
+            .port
+            .as_mut()
+            .and_then(|p| p.try_take_rejection(&status))
+        {
+            if token == self.comp_audition.token {
+                self.comp_audition.clear();
+                self.audio.audition_token = None;
+                self.audio.restart_polls = self.audio.restart_polls.max(2);
+                self.warn(reason);
+            }
         }
         self.audio.restart_polls = self.audio.restart_polls.saturating_sub(1);
         let flush_pos = status.position;

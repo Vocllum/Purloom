@@ -10,6 +10,7 @@ use super::{refused, Studio};
 use crate::editor::Applied;
 use crate::lifecycle::Generation;
 
+mod audition;
 mod phase;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -254,7 +255,8 @@ pub struct FlattenCompReport {
 /// Non-destructive solo audition state for take lanes, keyed by track and project generation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompAuditionState {
-    solo_lanes: BTreeMap<TrackId, (Generation, usize)>,
+    solo_lanes: BTreeMap<TrackId, (Generation, LaneId)>,
+    pub(super) token: u64,
 }
 
 impl CompAuditionState {
@@ -267,22 +269,25 @@ impl CompAuditionState {
     }
 
     pub fn clear(&mut self) {
-        self.solo_lanes.clear();
+        if !self.solo_lanes.is_empty() {
+            self.solo_lanes.clear();
+            self.token = self.token.wrapping_add(1);
+        }
     }
 
     pub fn clear_track(&mut self, track_id: TrackId) -> bool {
-        self.solo_lanes.remove(&track_id).is_some()
+        let removed = self.solo_lanes.remove(&track_id).is_some();
+        if removed {
+            self.token = self.token.wrapping_add(1);
+        }
+        removed
     }
 
-    pub(crate) fn set(
-        &mut self,
-        track_id: TrackId,
-        generation: Generation,
-        lane_index: Option<usize>,
-    ) {
-        match lane_index {
-            Some(index) => {
-                self.solo_lanes.insert(track_id, (generation, index));
+    pub(crate) fn set(&mut self, track_id: TrackId, generation: Generation, lane: Option<LaneId>) {
+        self.token = self.token.wrapping_add(1);
+        match lane {
+            Some(lane) => {
+                self.solo_lanes.insert(track_id, (generation, lane));
             }
             None => {
                 self.solo_lanes.remove(&track_id);
@@ -290,7 +295,7 @@ impl CompAuditionState {
         }
     }
 
-    pub(crate) fn get(&self, track_id: TrackId, generation: Generation) -> Option<usize> {
+    pub(crate) fn get(&self, track_id: TrackId, generation: Generation) -> Option<LaneId> {
         self.solo_lanes
             .get(&track_id)
             .filter(|(entry_gen, _)| *entry_gen == generation)
@@ -664,26 +669,29 @@ impl Studio {
             self.comp_audition.clear_track(track_id);
             return;
         }
-        let prev = self.audition_take_lane(track_id);
         let generation = self.generation();
-        match lane_index {
-            Some(index) => {
-                let lanes = self.take_lanes(track_id);
-                if index < lanes.len() {
-                    self.comp_audition.set(track_id, generation, Some(index));
-                } else {
-                    self.comp_audition.clear_track(track_id);
-                }
-            }
-            None => {
-                self.comp_audition.clear_track(track_id);
+        let prev = self.comp_audition.get(track_id, generation);
+        let requested = lane_index.and_then(|index| {
+            self.project
+                .take_lanes()
+                .values()
+                .filter(|lane| lane.track == track_id)
+                .nth(index)
+                .map(|lane| lane.id)
+        });
+        if requested == prev {
+            return;
+        }
+        if let Some(lane) = requested {
+            if let Err(reason) = self.comp_audition_edits(track_id, lane) {
+                self.warn(reason.to_owned());
+                return;
             }
         }
-        if self.audition_take_lane(track_id) != prev {
-            let mut changes = ChangeSet::default();
-            changes.tracks.insert(track_id);
-            self.audio.project_changed(&self.project, &changes);
-        }
+        self.comp_audition.set(track_id, generation, requested);
+        let mut changes = ChangeSet::default();
+        changes.tracks.insert(track_id);
+        self.publish_playback_project(&changes);
     }
 
     /// Returns the currently solo-auditioned take lane index for `track_id`, if any.
@@ -691,8 +699,12 @@ impl Studio {
         if !self.is_open() {
             return None;
         }
-        let index = self.comp_audition.get(track_id, self.generation())?;
-        (index < self.take_lanes(track_id).len()).then_some(index)
+        let id = self.comp_audition.get(track_id, self.generation())?;
+        self.project
+            .take_lanes()
+            .values()
+            .filter(|lane| lane.track == track_id)
+            .position(|lane| lane.id == id)
     }
 
     pub fn take_lane_span(&self, track_id: TrackId, lane_index: usize) -> Option<(Tick, Tick)> {
@@ -882,11 +894,7 @@ impl Studio {
         if commands.is_empty() {
             return Applied::default();
         }
-        let applied = self.commit(Command::Batch(commands));
-        if applied.changed {
-            self.comp_audition.clear_track(track_id);
-        }
-        applied
+        self.commit_without_take_audition(track_id, Command::Batch(commands))
     }
 
     pub fn trim_comp_range(&mut self, lane_id: LaneId, start: Tick, end: Tick) -> Applied {
@@ -1283,15 +1291,13 @@ impl Studio {
         if check_joins {
             phase::check_joins(&self.project, track_id, &batch, &clips)?;
         }
-        let applied = self.commit(batch);
+        let applied = self.commit_without_take_audition(track_id, batch);
         if !applied.changed {
             let reason = applied
                 .message
                 .unwrap_or_else(|| "failed to commit flatten comp batch".to_owned());
             return Err(CompingError::CommitFailed(reason));
         }
-
-        self.comp_audition.clear_track(track_id);
 
         Ok(FlattenCompReport {
             track_id,

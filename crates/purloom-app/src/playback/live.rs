@@ -11,7 +11,8 @@ use purloom_engine::{
 
 use super::route::{apply_pending_live, route, route_params, settle, PendingLive, Routed};
 use super::source::{
-    live_compile_with_insert_layout, live_position, publish, InsertLayout, Published,
+    live_compile_with_insert_layout, live_position, publish, take_refusal, AuditionGuard,
+    InsertLayout, Preview, Published,
 };
 use super::tables::{table_builder, EVENT_LIMIT};
 use super::time_map::TimeMap;
@@ -108,6 +109,8 @@ pub struct LivePlayback {
     throttle_ns: u64,
     event_limit: usize,
     published: Published,
+    auditions: AuditionGuard,
+    unsupported_audition: Option<(u64, String)>,
     published_dirty: bool,
     pending_live: Arc<Mutex<PendingLive>>,
     publish_count: u64,
@@ -165,6 +168,8 @@ impl LivePlayback {
             throttle_ns,
             event_limit,
             published: Arc::new(Mutex::new(Arc::new(project.snapshot()))),
+            auditions: Arc::default(),
+            unsupported_audition: None,
             published_dirty: false,
             pending_live: Arc::default(),
             publish_count: 0,
@@ -214,11 +219,16 @@ impl LivePlayback {
         self.published_dirty
     }
 
-    fn publish_snapshot(&mut self, project: &Project, changes: &ChangeSet) -> Arc<Project> {
+    fn publish_snapshot(
+        &mut self,
+        project: &Project,
+        changes: &ChangeSet,
+        preview: Option<Preview<'_>>,
+    ) -> Arc<Project> {
         self.publish_count += 1;
         self.published_dirty = false;
         let pending = std::mem::take(&mut *lock(&self.pending_live));
-        let previous = publish(&self.published, project);
+        let previous = publish(&self.published, &self.auditions, project, preview);
         self.gr_slots
             .publish(&previous, project, changes, self.publish_count, &pending);
         previous
@@ -241,12 +251,14 @@ impl LivePlayback {
                     None => {
                         let media_root = Arc::clone(&self.media_root);
                         let layout = Arc::clone(&self.insert_layout);
+                        let auditions = Arc::clone(&self.auditions);
                         let build = move |folder| {
                             live_compile_with_insert_layout(
                                 Arc::clone(&published),
                                 Arc::clone(&reported),
                                 folder,
                                 Arc::clone(&layout),
+                                Arc::clone(&auditions),
                             )
                         };
                         let mut root = lock(&media_root).clone();
@@ -486,6 +498,92 @@ impl LivePlayback {
     }
 }
 
+impl LivePlayback {
+    fn update_project(
+        &mut self,
+        project: &Project,
+        changes: &ChangeSet,
+        preview: Option<Preview<'_>>,
+    ) {
+        let metronome_enabled = project.studio_flags().metronome_enabled;
+        if metronome_enabled != self.metronome_enabled {
+            self.metronome_enabled = metronome_enabled;
+            if let Some(session) = self.session.as_mut() {
+                session.set_metronome_enabled(metronome_enabled);
+            }
+        }
+        if changes.presentation
+            && !changes.global
+            && !changes.transport
+            && changes.params.is_empty()
+            && changes.lanes.is_empty()
+            && changes.notes.is_empty()
+            && changes.tracks.is_empty()
+        {
+            return;
+        }
+        let status = self.refresh();
+        let compiling = status.as_ref().is_some_and(|status| status.compiling);
+        let audition_changed =
+            lock(&self.auditions).as_ref().map(|a| a.token) != preview.map(|(_, token)| token);
+        let refresh_preview = audition_changed || (preview.is_some() && compiling);
+        if audition_changed {
+            self.last_request = None;
+        }
+        let pure_param_drag = !audition_changed
+            && !changes.global
+            && !changes.transport
+            && changes.tracks.is_empty()
+            && changes.notes.is_empty()
+            && changes.lanes.is_empty()
+            && !changes.params.is_empty()
+            && !self.edit_pending
+            && !compiling
+            && !self.restart_wanted
+            && self.state == PlaybackState::Running;
+        let routed = if pure_param_drag {
+            if let Some(session) = self.session.as_mut() {
+                let mut pending = lock(&self.pending_live);
+                let routed = route_params(project, changes, session, Some(&mut *pending));
+                drop(pending);
+                if routed.escalated > 0 {
+                    session.discard_tables();
+                    let _ = self.publish_snapshot(project, changes, preview);
+                } else {
+                    self.published_dirty = true;
+                }
+                routed
+            } else {
+                let _ = self.publish_snapshot(project, changes, preview);
+                Routed::unrouted(changes)
+            }
+        } else {
+            let previous = self.publish_snapshot(project, changes, preview);
+            let before = self.time.frame_at(self.position);
+            if self.time.set_tempo(project.tempo_map()) {
+                self.wanted.resend_loop();
+                if before.is_none() || self.time.frame_at(self.position) != before {
+                    self.wanted.seek(self.position);
+                }
+            }
+            self.restart_wanted |= self.state == PlaybackState::Failed;
+            self.start_wanted_session();
+            match self.session.as_mut() {
+                Some(session) => route((project, &previous), changes, session, self.edit_pending),
+                None => Routed::unrouted(changes),
+            }
+        };
+        self.stats.bank_writes += routed.bank_writes;
+        self.stats.bus_targets += routed.bus_targets;
+        self.stats.escalated += routed.escalated;
+        self.stats.table_edits += routed.table_edits;
+        self.stats.table_fallbacks += routed.table_fallbacks;
+        self.edit_pending |= routed.compile || refresh_preview;
+        self.send_pending_request();
+        self.flush();
+    }
+}
+
 impl PlaybackPort for LivePlayback {
     fn play_from(&mut self, tick: Tick) {
         self.wanted.play_from(tick);
@@ -557,75 +655,41 @@ impl PlaybackPort for LivePlayback {
     }
 
     fn project_changed(&mut self, project: &Project, changes: &ChangeSet) {
-        let metronome_enabled = project.studio_flags().metronome_enabled;
-        if metronome_enabled != self.metronome_enabled {
-            self.metronome_enabled = metronome_enabled;
-            if let Some(session) = self.session.as_mut() {
-                session.set_metronome_enabled(metronome_enabled);
-            }
-        }
-        if changes.presentation
-            && !changes.global
-            && !changes.transport
-            && changes.params.is_empty()
-            && changes.lanes.is_empty()
-            && changes.notes.is_empty()
-            && changes.tracks.is_empty()
-        {
+        self.unsupported_audition = None;
+        self.update_project(project, changes, None);
+    }
+
+    fn preview_project_changed(
+        &mut self,
+        preview: &Project,
+        committed: &Project,
+        changes: &ChangeSet,
+        token: u64,
+    ) {
+        if self.source.is_some() {
+            self.update_project(committed, changes, None);
+            self.unsupported_audition =
+                Some((token, "当前音频输出不支持安全的 take 试听。".to_owned()));
             return;
         }
-        let status = self.refresh();
-        let compiling = status.as_ref().is_some_and(|status| status.compiling);
-        let pure_param_drag = !changes.global
-            && !changes.transport
-            && changes.tracks.is_empty()
-            && changes.notes.is_empty()
-            && changes.lanes.is_empty()
-            && !changes.params.is_empty()
-            && !self.edit_pending
-            && !compiling
-            && !self.restart_wanted
-            && self.state == PlaybackState::Running;
-        let routed = if pure_param_drag {
-            if let Some(session) = self.session.as_mut() {
-                let mut pending = lock(&self.pending_live);
-                let routed = route_params(project, changes, session, Some(&mut *pending));
-                drop(pending);
-                if routed.escalated > 0 {
-                    session.discard_tables();
-                    let _ = self.publish_snapshot(project, changes);
-                } else {
-                    self.published_dirty = true;
-                }
-                routed
-            } else {
-                let _ = self.publish_snapshot(project, changes);
-                Routed::unrouted(changes)
-            }
-        } else {
-            let previous = self.publish_snapshot(project, changes);
-            let before = self.time.frame_at(self.position);
-            if self.time.set_tempo(project.tempo_map()) {
-                self.wanted.resend_loop();
-                if before.is_none() || self.time.frame_at(self.position) != before {
-                    self.wanted.seek(self.position);
+        self.update_project(preview, changes, Some((committed, token)));
+    }
+
+    fn try_take_rejection(&mut self, status: &PlaybackStatus) -> Option<(u64, String)> {
+        self.unsupported_audition.take().or_else(|| {
+            let (token, reason, retry) = take_refusal(
+                &self.published,
+                &self.auditions,
+                status.rate,
+                status.compiling,
+            )?;
+            if retry {
+                if let Some(session) = self.session.as_mut() {
+                    session.retry_after_plan_retirement();
                 }
             }
-            self.restart_wanted |= self.state == PlaybackState::Failed;
-            self.start_wanted_session();
-            match self.session.as_mut() {
-                Some(session) => route((project, &previous), changes, session, self.edit_pending),
-                None => Routed::unrouted(changes),
-            }
-        };
-        self.stats.bank_writes += routed.bank_writes;
-        self.stats.bus_targets += routed.bus_targets;
-        self.stats.escalated += routed.escalated;
-        self.stats.table_edits += routed.table_edits;
-        self.stats.table_fallbacks += routed.table_fallbacks;
-        self.edit_pending |= routed.compile;
-        self.send_pending_request();
-        self.flush();
+            Some((token, reason))
+        })
     }
 
     fn poll(&mut self) {
