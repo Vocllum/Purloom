@@ -349,3 +349,146 @@ fn returning_a_linked_slot_with_expressions_reports_id_exhaustion_atomically() {
     assert_eq!(p, before);
     assert_eq!((h.undo_len(), h.redo_len()), history);
 }
+
+fn linked_duplicate(p: &mut Project, id: ClipId, track: TrackId, start: Tick) -> ClipId {
+    let mut h = History::new();
+    let before = p.snapshot();
+    let changes = h
+        .do_changes(p, Command::DuplicateClipLinked { id, track, start })
+        .unwrap();
+    assert_eq!(changes.created.len(), 1);
+    let dst = ClipId(changes.created[0]);
+    let saved = save_to_string(p);
+    assert!(h.undo(p).unwrap());
+    assert_eq!(p.production(), before.production());
+    assert_eq!(p.clip_links(), before.clip_links());
+    assert_eq!(p.clip_pools(), before.clip_pools());
+    assert!(p.audio_clip(dst).is_none() && p.note_clip(dst).is_none());
+    validate_project(p).unwrap();
+    assert!(h.redo(p).unwrap());
+    assert_eq!(save_to_string(p), saved);
+    *p = reopen(p);
+    assert_eq!(save_to_string(p), saved);
+    dst
+}
+
+#[test]
+fn linked_duplicate_audio_preserves_active_and_dormant_pins_from_either_origin() {
+    for mode in [WarpStretchMode::RePitch, WarpStretchMode::Off] {
+        for from_slot in [false, true] {
+            let (mut p, arranged, slot) = audio(mode);
+            let track = p.add_track("print").unwrap();
+            let (src, origin, start) = if from_slot {
+                p.apply(outward(arranged, slot, true)).unwrap();
+                (p.launcher_slots()[&slot].id(), 0, DEST)
+            } else {
+                (arranged, START, 120)
+            };
+            let dst = linked_duplicate(&mut p, src, track, Tick(start));
+            assert_eq!(p.audio_clip(dst).unwrap().start, Tick(start));
+            assert_eq!(p.clip_warp_spec(src), Some(&pins(origin, mode)));
+            assert_eq!(p.clip_warp_spec(dst), Some(&pins(start, mode)));
+            same_metadata(&p, src, dst, true);
+            p.set_clip_mix_props(dst, None).unwrap();
+            assert!(p.clip_mix_props(src).unwrap().muted);
+            p.apply(Command::SetClipStretch {
+                id: dst,
+                length: Some(Tick(1_920)),
+            })
+            .unwrap();
+            assert_eq!(
+                p.audio_clip(arranged).unwrap().stretch_length,
+                Some(Tick(1_920))
+            );
+        }
+    }
+}
+
+#[test]
+fn linked_duplicate_notes_keep_each_voices_expression_from_either_origin() {
+    for from_slot in [false, true] {
+        let mut p = Project::new();
+        let track = p.add_track("keys").unwrap();
+        let arranged = add_notes(&mut p, track);
+        let src = if from_slot {
+            let slot = LauncherSlot { track, scene: 5 };
+            p.apply(outward(arranged, slot, true)).unwrap();
+            p.launcher_slots()[&slot].id()
+        } else {
+            arranged
+        };
+        let target = p.add_track("double").unwrap();
+        let dst = linked_duplicate(&mut p, src, target, Tick(DEST));
+        let copy = p.note_clip(dst).unwrap();
+        assert_eq!((copy.track, copy.start), (target, Tick(DEST)));
+        let ids = note_ids(&p, src);
+        for (&before, after) in ids.iter().zip(copy.notes()) {
+            assert_ne!(before, after.id);
+            assert_eq!(p.note_expression(after.id), p.note_expression(before));
+        }
+        same_metadata(&p, src, dst, true);
+        let mut first = copy.notes()[0];
+        p.set_note_expression(first.id, None).unwrap();
+        assert_eq!(p.note_expression(ids[0]), Some(&expression(0)));
+        first.velocity = 111;
+        p.apply(Command::EditNotes {
+            clip: dst,
+            notes: vec![first],
+        })
+        .unwrap();
+        assert_eq!(p.note_clip(arranged).unwrap().notes()[0].velocity, 111);
+    }
+}
+
+#[test]
+fn linked_duplicate_rolls_back_new_and_existing_pools_on_invalid_warp_shift() {
+    for from_slot in [false, true] {
+        let (mut p, src, slot) = audio(WarpStretchMode::Off);
+        let mut h = History::new();
+        let id = if from_slot {
+            h.do_(&mut p, outward(src, slot, true)).unwrap();
+            p.launcher_slots()[&slot].id()
+        } else {
+            src
+        };
+        let mut spec = p.clip_warp_spec(id).unwrap().clone();
+        spec.pins.last_mut().unwrap().song_tick = Tick(crate::MAX_TIME);
+        p.set_clip_warp_spec(id, Some(spec)).unwrap();
+        let before = p.snapshot();
+        let history = (h.undo_len(), h.redo_len());
+        let result = h.do_(
+            &mut p,
+            Command::DuplicateClipLinked {
+                id,
+                track: slot.track,
+                start: Tick(DEST),
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(crate::Error::InvariantViolation(
+                crate::InvariantViolation::WarpPinOrder
+            ))
+        ));
+        assert_eq!(p, before);
+        assert_eq!((h.undo_len(), h.redo_len()), history);
+        validate_project(&p).unwrap();
+    }
+}
+
+#[test]
+fn linked_duplicate_note_id_exhaustion_leaves_no_half_created_pool() {
+    let mut p = Project::new();
+    let track = p.add_track("keys").unwrap();
+    let id = add_notes(&mut p, track);
+    p.next_id = u64::MAX - 3;
+    let before = p.snapshot();
+    let result = p.apply(Command::DuplicateClipLinked {
+        id,
+        track,
+        start: Tick(DEST),
+    });
+    assert!(matches!(result, Err(crate::Error::IdExhausted)));
+    assert_eq!(p, before);
+    validate_project(&p).unwrap();
+}

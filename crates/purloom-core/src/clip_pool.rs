@@ -583,16 +583,6 @@ impl Project {
         Ok(())
     }
 
-    fn copy_audio_mix_into(
-        &mut self,
-        source: ClipId,
-        target: ClipId,
-        track: TrackId,
-        steps: &mut Vec<Step>,
-    ) -> Result<()> {
-        self.update_audio_mix_into(target, track, self.clip_mix_props(source).copied(), steps)
-    }
-
     fn clear_slot_metadata_and_links(
         &mut self,
         slot: LauncherSlot,
@@ -620,14 +610,14 @@ impl Project {
         self.unlink_clip_into(id, steps)
     }
 
-    fn copy_slot_metadata(
+    fn copy_new_clip_metadata(
         &mut self,
         source: ClipId,
-        slot: LauncherSlot,
+        clip: ClipId,
+        track: TrackId,
         steps: &mut Vec<Step>,
     ) -> Result<()> {
-        let clip = self.launcher_slots[&slot].id();
-        let owner = Some(slot.track);
+        let owner = Some(track);
         if let Some(&props) = self.clip_mix_props(source) {
             steps.push(self.apply_step_checked(
                 Edit::SetClipMixProps {
@@ -651,11 +641,13 @@ impl Project {
                 .audio_clip(source)
                 .ok_or(Error::MissingClip(source))?
                 .start;
+            let target = self.audio_clip(clip).ok_or(Error::MissingClip(clip))?.start;
             for pin in &mut warp.pins {
                 pin.song_tick.0 = pin
                     .song_tick
                     .0
                     .checked_sub(start.0)
+                    .and_then(|local| local.checked_add(target.0))
                     .ok_or(Error::LimitExceeded("warp pin time"))?;
             }
             steps.push(self.apply_step_checked(
@@ -666,11 +658,14 @@ impl Project {
                 owner,
             )?);
         }
-        if let Some(notes) = self.note_clip(source) {
+        if let Some(notes) = self.any_note_clip(source) {
+            let target = self
+                .any_note_clip(clip)
+                .ok_or(Error::MissingNoteClip(clip))?;
             let marked: Vec<_> = notes
                 .notes()
                 .iter()
-                .zip(self.launcher_slots[&slot].notes())
+                .zip(target.notes())
                 .filter_map(|(from, to)| self.note_expression(from.id).map(|_| (from.id, to.id)))
                 .collect();
             for (from, note) in marked {
@@ -717,7 +712,7 @@ impl Project {
         start: Tick,
         steps: &mut Vec<Step>,
     ) -> Result<()> {
-        match self.any_clip(id) {
+        let (pool_id, dup_id) = match self.any_clip(id) {
             Some(AnyClip::Audio(clip, _)) => {
                 let original = *clip;
                 let pool_id = self.ensure_pool_for_source(id, ClipPoolKind::Audio, steps)?;
@@ -731,15 +726,7 @@ impl Project {
                     _ => unreachable!(),
                 };
                 steps.push(dup_step);
-                self.copy_audio_mix_into(id, dup_id, track, steps)?;
-                steps.push(self.apply_step_checked(
-                    Edit::SetClipPoolLink {
-                        clip: dup_id,
-                        pool: Some(pool_id),
-                    },
-                    None,
-                )?);
-                Ok(())
+                (pool_id, dup_id)
             }
             Some(AnyClip::Notes(nc, _)) => {
                 let source = nc.clone();
@@ -762,17 +749,19 @@ impl Project {
                     inverse,
                     track: None,
                 });
-                steps.push(self.apply_step_checked(
-                    Edit::SetClipPoolLink {
-                        clip: dup_id,
-                        pool: Some(pool_id),
-                    },
-                    None,
-                )?);
-                Ok(())
+                (pool_id, dup_id)
             }
-            None => Err(Error::MissingClip(id)),
-        }
+            None => return Err(Error::MissingClip(id)),
+        };
+        self.copy_new_clip_metadata(id, dup_id, track, steps)?;
+        steps.push(self.apply_step_checked(
+            Edit::SetClipPoolLink {
+                clip: dup_id,
+                pool: Some(pool_id),
+            },
+            None,
+        )?);
+        Ok(())
     }
 
     pub(crate) fn apply_link_clips(&mut self, source: ClipId, target: ClipId) -> Result<Vec<Step>> {
@@ -955,7 +944,7 @@ impl Project {
         self.clear_slot_metadata_and_links(slot, steps)?;
         steps.push(self.copy_to_launcher(clip, slot)?);
         let new_id = self.launcher_slots[&slot].id();
-        self.copy_slot_metadata(clip, slot, steps)?;
+        self.copy_new_clip_metadata(clip, new_id, slot.track, steps)?;
         if mode == ClipCopyMode::Link {
             let kind = match self.any_clip(clip) {
                 Some(AnyClip::Audio(..)) => ClipPoolKind::Audio,
