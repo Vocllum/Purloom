@@ -4,7 +4,7 @@ use std::sync::Arc;
 use purloom_audio_io::{
     resampled_frames, AssetStore, ContentDigest, Pcm, StretchFailure, StretchMap,
 };
-use purloom_core::{Asset, Clip, RateMap, Tempo, TempoMap, Tick, TrackId, PPQ};
+use purloom_core::{Asset, Clip, RateMap, Tempo, TempoMap, Tick, PPQ};
 
 use super::time::source_slice;
 use super::{DiagnosticKind, Placement};
@@ -121,27 +121,6 @@ fn check_ratio(
 
 type Key<'a> = (&'a str, StretchMap);
 
-type Reservation = (Option<TrackId>, (u64, u64));
-
-#[derive(Default)]
-struct Pending<'a> {
-    owners: BTreeMap<Key<'a>, Reservation>,
-    groups: BTreeMap<Option<TrackId>, (u64, u64)>,
-    bytes: u64,
-    work: u64,
-}
-
-impl Pending<'_> {
-    fn release(&mut self, group: Option<TrackId>, (bytes, work): (u64, u64)) {
-        if let Some(cost) = self.groups.get_mut(&group) {
-            cost.0 -= bytes;
-            cost.1 -= work;
-            self.bytes -= bytes;
-            self.work -= work;
-        }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct StretchPass<'a> {
     pub(super) bytes: u64,
@@ -149,56 +128,10 @@ pub(super) struct StretchPass<'a> {
     pub(super) warps: BTreeMap<(usize, ContentDigest), Arc<Pcm>>,
     pub(super) prefixes:
         Option<BTreeMap<(usize, ContentDigest), super::launcher_warp::SharedPrefix>>,
-    pending: Pending<'a>,
     ready: BTreeMap<Key<'a>, Result<Arc<Pcm>, StretchFailure>>,
 }
 
 impl<'a> StretchPass<'a> {
-    pub(super) fn reserve(
-        &mut self,
-        group: Option<TrackId>,
-        asset: &'a Asset,
-        channels: u8,
-        map: StretchMap,
-    ) {
-        let cost = map.cost(channels);
-        let pending = &mut self.pending;
-        if let Some((old, held)) = pending
-            .owners
-            .insert((asset.content_hash.as_str(), map), (group, cost))
-        {
-            pending.release(old, held);
-        }
-        let total = pending.groups.entry(group).or_default();
-        total.0 += cost.0;
-        total.1 += cost.1;
-        pending.bytes += cost.0;
-        pending.work += cost.1;
-    }
-    pub(super) fn finish_track(&mut self, id: TrackId) {
-        if let Some((bytes, work)) = self.pending.groups.remove(&Some(id)) {
-            self.pending.bytes -= bytes;
-            self.pending.work -= work;
-        }
-    }
-    /// Only take rendering sees the forecast; ordinary clips retain their original admission order.
-    pub(super) fn with_headroom<T>(&mut self, prepare: impl FnOnce(&mut Self) -> T) -> T {
-        let bytes = self
-            .pending
-            .bytes
-            .min(MAX_PCM_BYTES.saturating_sub(self.bytes));
-        let work = self
-            .pending
-            .work
-            .min(MAX_SAMPLE_COMPARISONS.saturating_sub(self.work));
-        self.bytes += bytes;
-        self.work += work;
-        let result = prepare(self);
-        self.bytes -= bytes;
-        self.work -= work;
-        result
-    }
-
     fn charge(&mut self, (bytes, work): (u64, u64)) -> Result<(), StretchFailure> {
         let needed = self.bytes.saturating_add(bytes);
         let comparisons = self.work.saturating_add(work);
@@ -220,9 +153,6 @@ impl<'a> StretchPass<'a> {
             return result.clone();
         }
         let cost = key.1.cost(source.channels);
-        if let Some((group, held)) = self.pending.owners.remove(&key) {
-            self.pending.release(group, held);
-        }
         self.charge(cost)?;
         let result = store.stretched_pcm(source, &key.1);
         self.ready.insert(key, result.clone());

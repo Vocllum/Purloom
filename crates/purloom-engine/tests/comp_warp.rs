@@ -733,3 +733,6 @@ fn reserving_for_takes_does_not_reorder_ordinary_clips_before_a_swipe() {
         baseline.plan.buses()[0].clips[0].start
     );
 }
+
+#[path = "comp_warp/admission.rs"]
+mod admission;

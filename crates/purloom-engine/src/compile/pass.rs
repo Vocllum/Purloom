@@ -4,7 +4,7 @@ use purloom_audio_io::AssetStore;
 use purloom_core::{DeviceId, LauncherClip, Project, RateMap, Target, Track, TrackId, TrackKind};
 use purloom_devices::ModuleRegistry;
 
-use super::comping::place_track;
+use super::comping::{prepare_track, TrackPreparation};
 use super::diagnostics;
 use super::events::{self, MAX_TABLE_EVENTS};
 use super::flatten::{compile_sidechain_plan, BypassLatency, SidechainTap};
@@ -338,7 +338,21 @@ fn compile_limited(
     } else {
         pass.sources.stretches.prefixes = Some(BTreeMap::new());
     }
-    super::prepare::reserve_stretches(&mut pass.sources, &pass.view, launcher);
+    let mut staged = Vec::new();
+    let mut staged_slots = Vec::new();
+    let mut slot_diagnostics = Vec::new();
+    if super::prepare::needs_stretch_priority(&pass.sources, launcher) {
+        staged.extend(project.tracks().iter().map(|track| pass.inputs(track)));
+        if launcher {
+            staged_slots.extend(
+                project
+                    .tracks()
+                    .iter()
+                    .map(|track| pass.build_launcher(track.id, &mut slot_diagnostics)),
+            );
+        }
+    }
+    let mut inputs = staged.into_iter();
     let mut diagnostics = Vec::new();
     let mut buses = Vec::with_capacity(project.tracks().len());
     let mut bypass_latencies = Vec::with_capacity(project.tracks().len());
@@ -354,7 +368,12 @@ fn compile_limited(
         ..GraphCompileSummary::default()
     };
     for track in project.tracks() {
-        let built = pass.build(track, &mut budget, note_inputs.contains(&track.id.0));
+        let built = pass.build(
+            track,
+            &mut budget,
+            note_inputs.contains(&track.id.0),
+            inputs.next(),
+        );
         if let Some(timing) = timing.as_mut() {
             timing.push((built.end, built.tail));
         }
@@ -414,8 +433,12 @@ fn compile_limited(
         );
     }
     if launcher {
+        let mut slots = staged_slots.into_iter();
+        diagnostics.extend(slot_diagnostics);
         for (track, bus) in project.tracks().iter().zip(&mut buses) {
-            bus.launcher = pass.build_launcher(track.id, &mut diagnostics);
+            bus.launcher = slots
+                .next()
+                .unwrap_or_else(|| pass.build_launcher(track.id, &mut diagnostics));
         }
     }
 
@@ -769,7 +792,7 @@ pub fn compile_track(
         .iter()
         .find(|candidate| candidate.id == track)
         .ok_or(CompileError::UnknownTrack(track))?;
-    Ok(pass.build(track, budget, false))
+    Ok(pass.build(track, budget, false, None))
 }
 
 struct Pass<'a> {
@@ -814,10 +837,27 @@ impl<'a> Pass<'a> {
         })
     }
 
-    fn build(&mut self, track: &Track, budget: &mut Budget, hosted_notes: bool) -> TrackBuild {
+    fn inputs(&mut self, track: &Track) -> (TrackPreparation, Vec<Diagnostic>) {
         let mut diagnostics = Vec::new();
-        let placed = place_track(
-            self.project,
+        let inputs = prepare_track(
+            track,
+            &self.view,
+            &mut self.sources,
+            &mut diagnostics,
+            self.edge_fades,
+        );
+        (inputs, diagnostics)
+    }
+
+    fn build(
+        &mut self,
+        track: &Track,
+        budget: &mut Budget,
+        hosted_notes: bool,
+        prepared: Option<(TrackPreparation, Vec<Diagnostic>)>,
+    ) -> TrackBuild {
+        let (inputs, mut diagnostics) = prepared.unwrap_or_else(|| self.inputs(track));
+        let placed = inputs.place(
             track,
             &self.view,
             &mut self.sources,

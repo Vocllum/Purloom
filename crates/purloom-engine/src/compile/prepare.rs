@@ -1,9 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use purloom_audio_io::AssetStore;
-use purloom_core::{
-    AssetId, Clip, ClipId, Device, LauncherClip, Project, RateMap, Tick, WarpStretchMode,
-};
+use purloom_core::{AssetId, Clip, ClipId, Device, LauncherClip, Project, Tick, WarpStretchMode};
 
 use super::sources::clip_muted;
 use super::stretch::Stretch;
@@ -160,12 +158,10 @@ fn take_picks(project: &Project) -> BTreeMap<ClipId, Vec<(Tick, Tick)>> {
     picks
 }
 
-/// Keep pre-existing stretches ahead of optional take analysis regardless of track order.
-pub(super) fn reserve_stretches(
-    sources: &mut super::sources::Sources<'_>,
-    view: &RateMap,
+pub(super) fn needs_stretch_priority(
+    sources: &super::sources::Sources<'_>,
     launcher: bool,
-) {
+) -> bool {
     let project = sources.project;
     let timing = sources.take_context.map_or(project, |c| c.timing);
     let warped = |id| {
@@ -173,58 +169,19 @@ pub(super) fn reserve_stretches(
             .clip_warp_spec(id)
             .is_some_and(|spec| spec.mode != WarpStretchMode::Off)
     };
-    if !timing.take_lanes().values().any(|lane| {
+    let ordinary = |clip: &Clip| {
+        clip.stretch_length.is_some() && !warped(clip.id) && !clip_muted(project, clip.id)
+    };
+    timing.take_lanes().values().any(|lane| {
         lane.active_ranges
             .iter()
             .any(|&(_, _, id)| warped(id) && !clip_muted(project, id))
-    }) {
-        return;
-    }
-    let picks = take_picks(timing);
-    let mut reserve = |group, clip: &Clip| {
-        let Some(length) = clip.stretch_length else {
-            return;
-        };
-        if warped(clip.id) || clip_muted(project, clip.id) {
-            return;
-        }
-        let Some(asset) = project.assets().get(&clip.asset) else {
-            return;
-        };
-        let Ok(stretch) = Stretch::plan(project.tempo_map(), view, clip, asset, length) else {
-            return;
-        };
-        if stretch.map.is_identity() {
-            return;
-        }
-        if let Some(ranges) = picks.get(&clip.id) {
-            let a = stretch.slice.start;
-            let b = a + stretch.slice.frames as i64;
-            if !ranges
-                .iter()
-                .any(|&(start, end)| view.frame_at(start).max(a) < view.frame_at(end).min(b))
-            {
-                return;
-            }
-        }
-        if let Ok(pcm) = sources.store.get(asset, view.rate()) {
-            sources
-                .stretches
-                .reserve(group, asset, pcm.channels, stretch.map);
-        }
-    };
-    for track in project.tracks() {
-        for clip in project.clips_on_track(track.id) {
-            reserve(Some(track.id), clip);
-        }
-    }
-    if launcher {
-        for clip in project.launcher_slots().values() {
-            if let LauncherClip::Audio(clip) = clip {
-                reserve(None, clip);
-            }
-        }
-    }
+    }) && (project.clips().values().any(ordinary)
+        || (launcher
+            && project
+                .launcher_slots()
+                .values()
+                .any(|source| matches!(source,LauncherClip::Audio(clip) if ordinary(clip)))))
 }
 
 fn collect_device_assets(devices: &[Device], assets: &mut BTreeSet<AssetId>) {

@@ -9,8 +9,8 @@ use super::sources::{Sources, WarpTiming};
 use super::{ClipFades, ClipOrigins, Diagnostic, DiagnosticKind, Subject};
 use crate::bus::clip_switch::TakeRead;
 use crate::plan::{BusWarpClip, PlanClip, MAX_PLAN_FRAMES};
-use crate::warp_player::{ClipWarpSource, WarpedAudioPlayer};
 
+#[derive(Default)]
 pub(super) struct Placed {
     pub(super) clips: Vec<PlanClip>,
     pub(super) identities: ClipOrigins,
@@ -84,8 +84,8 @@ impl PlannedTake {
     }
 }
 
-enum CandidateOrigin<'a> {
-    Run(&'a seam::SeamRun),
+enum CandidateOrigin {
+    Run(usize),
     Take {
         id: ClipId,
         release_end: i64,
@@ -93,11 +93,11 @@ enum CandidateOrigin<'a> {
     },
 }
 
-struct PlacedCandidate<'a> {
+struct PlacedCandidate {
     subject: Subject,
     clip: PlanClip,
-    origin: CandidateOrigin<'a>,
-    warp: Option<WarpedAudioPlayer<ClipWarpSource>>,
+    origin: CandidateOrigin,
+    warp: Option<WarpTiming>,
 }
 
 fn comp_crossfade_frames(project: &Project, rate: u32) -> (u64, f32) {
@@ -313,12 +313,15 @@ fn prepare_selected_warps(
         take.audio.frames = (end - take.audio.start) as u64;
         let minimum = (required - take.audio.start) as u64;
         let store = sources.store;
-        let prepared = sources.stretches.with_headroom(|pass| {
-            if pass.fit_handles(&mut take.audio, &timing, minimum) {
-                capped.insert(id, take.audio.end());
-            }
-            pass.prepare_warp(None, store, &mut take.audio, timing)
-        });
+        if sources
+            .stretches
+            .fit_handles(&mut take.audio, &timing, minimum)
+        {
+            capped.insert(id, take.audio.end());
+        }
+        let prepared = sources
+            .stretches
+            .prepare_warp(None, store, &mut take.audio, timing);
         if let Err(kind) = prepared {
             takes.remove(&id);
             diagnostics.push(Diagnostic::new(Subject::Clip(id), kind));
@@ -351,14 +354,26 @@ fn prepare_selected_warps(
     }
 }
 
-pub(super) fn place_track(
-    project: &Project,
+pub(super) enum TrackPreparation {
+    Ready(Placed),
+    Comp(CompInputs),
+}
+
+pub(super) struct CompInputs {
+    runs: Vec<seam::SeamRun>,
+    candidates: Vec<PlacedCandidate>,
+    comp_ranges: Vec<(Tick, Tick, ClipId)>,
+    planned_takes: BTreeMap<ClipId, PlannedTake>,
+}
+
+pub(super) fn prepare_track(
     track: &Track,
     view: &RateMap,
     sources: &mut Sources<'_>,
     diagnostics: &mut Vec<Diagnostic>,
     edge_fades: ClipFades,
-) -> Placed {
+) -> TrackPreparation {
+    let project = sources.project;
     let mut take_owned_clips: BTreeSet<ClipId> = BTreeSet::new();
     let mut raw_take_ranges: Vec<(Tick, Tick, ClipId)> = Vec::new();
     for lane in sources
@@ -379,14 +394,6 @@ pub(super) fn place_track(
         }
     }
 
-    let mut layers = overlap::Layers::new();
-    let mut placed = Placed {
-        clips: Vec::new(),
-        identities: ClipOrigins::default(),
-        warps: Vec::new(),
-        end: 0,
-    };
-
     let runs = seam::merged_runs(project, track.id, &take_owned_clips);
     let print = track.intact_freeze_print(project);
     let run_fades = |id| {
@@ -397,6 +404,8 @@ pub(super) fn place_track(
         }
     };
     if take_owned_clips.is_empty() {
+        let mut layers = overlap::Layers::new();
+        let mut placed = Placed::default();
         for run in runs {
             let clip = &run.clip;
             let edge_fades = run_fades(clip.id);
@@ -428,24 +437,22 @@ pub(super) fn place_track(
                 placed.warps.push(BusWarpClip::new(clip_index, player));
             }
         }
-        sources.stretches.finish_track(track.id);
-        return placed;
+        return TrackPreparation::Ready(placed);
     }
 
     let mut candidates = Vec::new();
-    for run in &runs {
+    for (index, run) in runs.iter().enumerate() {
         let clip = &run.clip;
         let subject = Subject::Clip(clip.id);
         let edge_fades = run_fades(clip.id);
-        let Some((audio, warp_player)) = sources.plan_clip(view, clip, diagnostics, edge_fades)
-        else {
+        let Some((audio, warp)) = sources.plan_audio(view, clip, diagnostics, edge_fades) else {
             continue;
         };
         candidates.push(PlacedCandidate {
             subject,
-            origin: CandidateOrigin::Run(run),
+            origin: CandidateOrigin::Run(index),
             clip: audio,
-            warp: warp_player,
+            warp,
         });
     }
 
@@ -517,80 +524,111 @@ pub(super) fn place_track(
         );
     }
 
-    sources.stretches.finish_track(track.id);
-    let mut slices = take_slices(sources, track, view, &comp_ranges, &planned_takes);
-    prepare_selected_warps(
-        sources,
-        diagnostics,
-        &mut slices,
-        &mut planned_takes,
-        edge_fades,
-    );
-    for comp in slices {
-        if sources
-            .take_context
-            .is_some_and(|window| comp.f_start >= window.frame)
-        {
-            continue;
-        }
-        let Some(take) = planned_takes.get(&comp.clip_id) else {
-            continue;
-        };
-        if take.warp.is_some() {
-            diagnostics.push(Diagnostic::new(
-                Subject::Clip(comp.clip_id),
-                DiagnosticKind::ClipOutOfRange,
-            ));
-            continue;
-        }
-        let (comp_clip, read) = take.place(&comp, view.rate(), edge_fades);
-        candidates.push(PlacedCandidate {
-            subject: Subject::Clip(comp.clip_id),
-            origin: CandidateOrigin::Take {
-                id: comp.clip_id,
-                release_end: comp.orig_end,
-                read,
-            },
-            clip: comp_clip,
-            warp: None,
-        });
-    }
+    TrackPreparation::Comp(CompInputs {
+        runs,
+        candidates,
+        comp_ranges,
+        planned_takes,
+    })
+}
 
-    candidates.sort_by_key(|candidate| candidate.clip.start);
-    for candidate in candidates {
-        let end = candidate.clip.end();
-        if !layers.admit(candidate.clip.start, end) {
-            diagnostics.push(Diagnostic::new(
-                candidate.subject,
-                DiagnosticKind::OverlapDepthExceeded,
-            ));
-            continue;
-        }
-        placed.end = placed.end.max(end);
-        let clip_index = placed.clips.len() as u32;
-        match candidate.origin {
-            CandidateOrigin::Run(run) => run.write_origins(
-                project,
-                view.rate(),
-                &candidate.clip,
-                &mut placed.identities,
-            ),
-            CandidateOrigin::Take {
-                id,
-                release_end,
-                read,
-            } => {
-                placed
-                    .identities
-                    .push_comp((candidate.clip.start, id.0), release_end, read);
+impl TrackPreparation {
+    pub(super) fn place(
+        self,
+        track: &Track,
+        view: &RateMap,
+        sources: &mut Sources<'_>,
+        diagnostics: &mut Vec<Diagnostic>,
+        edge_fades: ClipFades,
+    ) -> Placed {
+        let CompInputs {
+            runs,
+            mut candidates,
+            comp_ranges,
+            mut planned_takes,
+        } = match self {
+            Self::Ready(placed) => return placed,
+            Self::Comp(inputs) => inputs,
+        };
+        let project = sources.project;
+        let mut layers = overlap::Layers::new();
+        let mut placed = Placed::default();
+        let mut slices = take_slices(sources, track, view, &comp_ranges, &planned_takes);
+        prepare_selected_warps(
+            sources,
+            diagnostics,
+            &mut slices,
+            &mut planned_takes,
+            edge_fades,
+        );
+        for comp in slices {
+            if sources
+                .take_context
+                .is_some_and(|window| comp.f_start >= window.frame)
+            {
+                continue;
             }
+            let Some(take) = planned_takes.get(&comp.clip_id) else {
+                continue;
+            };
+            if take.warp.is_some() {
+                diagnostics.push(Diagnostic::new(
+                    Subject::Clip(comp.clip_id),
+                    DiagnosticKind::ClipOutOfRange,
+                ));
+                continue;
+            }
+            let (comp_clip, read) = take.place(&comp, view.rate(), edge_fades);
+            candidates.push(PlacedCandidate {
+                subject: Subject::Clip(comp.clip_id),
+                origin: CandidateOrigin::Take {
+                    id: comp.clip_id,
+                    release_end: comp.orig_end,
+                    read,
+                },
+                clip: comp_clip,
+                warp: None,
+            });
         }
-        placed.clips.push(candidate.clip);
-        if let Some(player) = candidate.warp {
-            placed.warps.push(BusWarpClip::new(clip_index, player));
+
+        candidates.sort_by_key(|candidate| candidate.clip.start);
+        for candidate in candidates {
+            let end = candidate.clip.end();
+            if !layers.admit(candidate.clip.start, end) {
+                diagnostics.push(Diagnostic::new(
+                    candidate.subject,
+                    DiagnosticKind::OverlapDepthExceeded,
+                ));
+                continue;
+            }
+            placed.end = placed.end.max(end);
+            let clip_index = placed.clips.len() as u32;
+            match candidate.origin {
+                CandidateOrigin::Run(index) => runs[index].write_origins(
+                    project,
+                    view.rate(),
+                    &candidate.clip,
+                    &mut placed.identities,
+                ),
+                CandidateOrigin::Take {
+                    id,
+                    release_end,
+                    read,
+                } => {
+                    placed
+                        .identities
+                        .push_comp((candidate.clip.start, id.0), release_end, read);
+                }
+            }
+            if let Some(timing) = candidate.warp {
+                placed
+                    .warps
+                    .push(BusWarpClip::new(clip_index, timing.player(&candidate.clip)));
+            }
+            placed.clips.push(candidate.clip);
         }
+        placed
     }
-    placed
 }
 
 #[cfg(test)]
@@ -637,13 +675,15 @@ mod provenance_tests {
     ) -> (Placed, Vec<Diagnostic>) {
         let view = project.tempo_map().at_rate(rate).unwrap();
         let mut diagnostics = Vec::new();
-        let placed = place_track(
-            project,
-            project.track(track).unwrap(),
+        let mut sources = Sources::new(project, store, rate);
+        let track = project.track(track).unwrap();
+        let edge_fades = ClipFades::OverrideMs(0.0);
+        let placed = prepare_track(track, &view, &mut sources, &mut diagnostics, edge_fades).place(
+            track,
             &view,
-            &mut Sources::new(project, store, rate),
+            &mut sources,
             &mut diagnostics,
-            ClipFades::OverrideMs(0.0),
+            edge_fades,
         );
         assert_eq!(placed.identities.len(), placed.clips.len());
         (placed, diagnostics)

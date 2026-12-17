@@ -24,6 +24,8 @@ mod overlap;
 mod pass;
 pub(crate) mod pdc;
 mod prepare;
+#[cfg(test)]
+mod prepared_warp;
 mod seam;
 mod sources;
 mod stretch;

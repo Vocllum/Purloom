@@ -6,7 +6,7 @@ use purloom_core::{
     WarpPin, WarpStretchMode,
 };
 
-use super::Content;
+use crate::launcher::Content;
 use crate::{compile_live, Compiled, DiagnosticKind, ModuleRegistry, Severity, Subject};
 
 const RATE: u32 = 48_000;
@@ -69,7 +69,7 @@ fn compile(project: &Project, store: &mut AssetStore, rate: u32) -> Compiled {
 }
 
 fn pcm(plan: &Compiled, index: usize) -> &Arc<Pcm> {
-    let Content::Audio(clip) = &plan.plan.buses()[0].launcher.slots[index].content else {
+    let Content::Audio(clip) = &plan.plan.buses()[0].launcher.slots()[index].content else {
         panic!("expected playable audio");
     };
     &clip.clip.pcm
@@ -161,7 +161,7 @@ fn oversized_warp_is_diagnosed_at_the_slot_and_never_plays_dry() {
         note.kind,
         DiagnosticKind::Stretch(StretchFailure::PcmBudget { .. })
     ));
-    let slots = &compiled.plan.buses()[0].launcher.slots;
+    let slots = compiled.plan.buses()[0].launcher.slots();
     assert_eq!(slots[0].length, 7_500_000);
     assert!(matches!(slots[0].content, Content::Silent));
     assert!(matches!(slots[1].content, Content::Audio(_)));
@@ -195,7 +195,7 @@ fn reversed_warp_evaluates_edge_fades_at_the_audible_ends() {
             )
             .unwrap();
         let plan = compile(&project, &mut store, RATE);
-        let Content::Audio(audio) = &plan.plan.buses()[0].launcher.slots[0].content else {
+        let Content::Audio(audio) = &plan.plan.buses()[0].launcher.slots()[0].content else {
             panic!("missing warp");
         };
         let audio = &audio.clip;
