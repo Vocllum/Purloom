@@ -593,16 +593,102 @@ impl Project {
         self.update_audio_mix_into(target, track, self.clip_mix_props(source).copied(), steps)
     }
 
+    fn clear_slot_metadata_and_links(
+        &mut self,
+        slot: LauncherSlot,
+        steps: &mut Vec<Step>,
+    ) -> Result<()> {
+        let Some(old) = self.launcher_slots.get(&slot) else {
+            return Ok(());
+        };
+        let id = old.id();
+        let marked: Vec<_> = old
+            .notes()
+            .iter()
+            .filter_map(|n| self.note_expression(n.id).map(|_| n.id))
+            .collect();
+        for note in marked {
+            steps.push(self.apply_step_checked(
+                Edit::SetNoteExpression {
+                    note,
+                    expression: None,
+                },
+                None,
+            )?);
+        }
+        steps.extend(self.clear_clip_production_steps(id));
+        self.unlink_clip_into(id, steps)
+    }
+
+    fn copy_slot_metadata(
+        &mut self,
+        source: ClipId,
+        slot: LauncherSlot,
+        steps: &mut Vec<Step>,
+    ) -> Result<()> {
+        let clip = self.launcher_slots[&slot].id();
+        let owner = Some(slot.track);
+        if let Some(&props) = self.clip_mix_props(source) {
+            steps.push(self.apply_step_checked(
+                Edit::SetClipMixProps {
+                    clip,
+                    props: Some(props),
+                },
+                owner,
+            )?);
+        }
+        if let Some(color) = self.clip_color(source) {
+            steps.push(self.apply_step_checked(
+                Edit::SetClipColor {
+                    clip,
+                    color: Some(color),
+                },
+                owner,
+            )?);
+        }
+        if let Some(mut warp) = self.clip_warp_spec(source).cloned() {
+            let start = self
+                .audio_clip(source)
+                .ok_or(Error::MissingClip(source))?
+                .start;
+            for pin in &mut warp.pins {
+                pin.song_tick.0 = pin
+                    .song_tick
+                    .0
+                    .checked_sub(start.0)
+                    .ok_or(Error::LimitExceeded("warp pin time"))?;
+            }
+            steps.push(self.apply_step_checked(
+                Edit::SetClipWarpSpec {
+                    clip,
+                    warp: Some(warp),
+                },
+                owner,
+            )?);
+        }
+        if let Some(notes) = self.note_clip(source) {
+            let marked: Vec<_> = notes
+                .notes()
+                .iter()
+                .zip(self.launcher_slots[&slot].notes())
+                .filter_map(|(from, to)| self.note_expression(from.id).map(|_| (from.id, to.id)))
+                .collect();
+            for (from, note) in marked {
+                let expression = self.note_expression(from).cloned();
+                steps.push(
+                    self.apply_step_checked(Edit::SetNoteExpression { note, expression }, None)?,
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply_clear_launcher_slot_with_pool(
         &mut self,
         slot: LauncherSlot,
     ) -> Result<Vec<Step>> {
         self.run_atomic_steps(|this, steps| {
-            if let Some(existing) = this.launcher_slots.get(&slot) {
-                let cid = existing.id();
-                steps.extend(this.clear_clip_production_steps(cid));
-                this.unlink_clip_into(cid, steps)?;
-            }
+            this.clear_slot_metadata_and_links(slot, steps)?;
             let inverse = this.apply_launcher_edit(slot, None)?;
             steps.push(owned_step(
                 slot.track,
@@ -866,22 +952,10 @@ impl Project {
         mode: ClipCopyMode,
         steps: &mut Vec<Step>,
     ) -> Result<()> {
-        if let Some(existing) = self.launcher_slots.get(&slot) {
-            let old_id = existing.id();
-            steps.extend(self.clear_clip_production_steps(old_id));
-            self.unlink_clip_into(old_id, steps)?;
-        }
-        let step = self.copy_to_launcher(clip, slot)?;
-        let (new_id, audio) = match &step.forward {
-            Edit::LauncherSlot { clip: Some(lc), .. } => {
-                (lc.id(), matches!(lc, LauncherClip::Audio(_)))
-            }
-            _ => unreachable!(),
-        };
-        steps.push(step);
-        if audio {
-            self.copy_audio_mix_into(clip, new_id, slot.track, steps)?;
-        }
+        self.clear_slot_metadata_and_links(slot, steps)?;
+        steps.push(self.copy_to_launcher(clip, slot)?);
+        let new_id = self.launcher_slots[&slot].id();
+        self.copy_slot_metadata(clip, slot, steps)?;
         if mode == ClipCopyMode::Link {
             let kind = match self.any_clip(clip) {
                 Some(AnyClip::Audio(..)) => ClipPoolKind::Audio,

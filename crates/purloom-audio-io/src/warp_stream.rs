@@ -42,6 +42,9 @@ pub trait WarpSource {
     /// non-finite samples return `0.0`.
     fn frame_stereo(&self, frame: u64) -> (f32, f32);
 
+    /// Optional control-side accounting for a bounded offline render. Live sources have no meter.
+    fn account_analysis(&self, _sample_comparisons: u64) {}
+
     /// Bulk-reads `len = out_l.len().min(out_r.len())` frames starting at `start_frame`.
     fn read_stereo_range(&self, start_frame: u64, out_l: &mut [f32], out_r: &mut [f32]) {
         let len = out_l.len().min(out_r.len());
@@ -789,6 +792,7 @@ impl<S: WarpSource> WarpStreamer<S> {
         let len = chunk_end.saturating_sub(chunk_start) as usize;
 
         // OLA is inactive in Beats; every mode change resets the rings.
+        self.source.account_analysis((len * 2) as u64);
         let mut loaded = 0..0;
         let markers = self.beats_detector.detect_chunk(
             len,
@@ -1012,6 +1016,7 @@ impl<S: WarpSource> WarpStreamer<S> {
             if lo + 2 <= hi {
                 let mut track_errs = [1.0_f64; 25];
                 let count = (hi - lo + 1).min(track_errs.len());
+                self.source.account_analysis((count * eval_len) as u64);
                 let mut best_idx = 0;
                 let mut best_val = f64::INFINITY;
                 for (k, slot) in track_errs.iter_mut().enumerate().take(count) {
@@ -1072,6 +1077,7 @@ impl<S: WarpSource> WarpStreamer<S> {
             return (default_period, false);
         }
 
+        self.source.account_analysis((ds_max * ds_eval) as u64);
         self.mono_yin_diff[0] = 1.0;
         let mut running_sum = 0.0_f64;
         for lag in 1..=ds_max {
@@ -1133,6 +1139,7 @@ impl<S: WarpSource> WarpStreamer<S> {
 
         let mut errs = [0.0_f64; 11];
         let count = (r_hi - r_lo + 1).min(errs.len());
+        self.source.account_analysis((count * eval_len) as u64);
         let mut best_idx = 0;
         let mut best_val = f64::INFINITY;
         for (k, slot) in errs.iter_mut().enumerate().take(count) {
@@ -1285,6 +1292,8 @@ impl<S: WarpSource> WarpStreamer<S> {
         let search_denom = (self.poly_search.max(1)) as f64;
 
         let score = |off: usize| -> f64 {
+            self.source
+                .account_analysis((2 * hop.div_ceil(stride)) as u64);
             let mut dot = 0.0_f64;
             let mut cand_power = 0.0_f64;
             for i in (0..hop).step_by(stride) {

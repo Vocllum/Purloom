@@ -698,6 +698,10 @@ impl Launcher {
         }
     }
 
+    pub(crate) fn slots_mut(&mut self) -> &mut [CompiledSlot] {
+        &mut self.slots
+    }
+
     pub(crate) fn report(&self) -> Option<&Arc<LauncherReport>> {
         self.report.as_ref()
     }
@@ -1437,3 +1441,6 @@ mod tests {
         assert!(v0 < v3 && (v3 - 1.0).abs() < 1e-6);
     }
 }
+
+#[cfg(test)]
+mod prepared;

@@ -1028,3 +1028,55 @@ fn dormant_crop_rejects_a_stored_song_origin_that_is_not_the_visible_edge() {
     assert_refusal(&mut a, e, "Warp");
     assert_eq!(a.studio().project(), &before);
 }
+
+#[test]
+fn live_launcher_actions_move_local_warp_time_and_sounding_audio_through_history() {
+    use purloom_core::{LauncherSlot, WarpStretchMode};
+    let dir = TempDir::new("warp-via-launcher");
+    let (mut app, id) = recorded_anchors(&dir, 137, 480, false, false);
+    let track = app.studio().project().clips()[&id].track;
+    let slot = LauncherSlot { scene: 2, track };
+    let original =
+        render_project_at_rate(app.app().controller(), 20_000, 48_000)[24_000..38_400].to_vec();
+    let before = app.studio().history().undo_len();
+    app.dispatch(&[V2Action::CopyClipToLauncher {
+        clip_id: id.0,
+        track_id: track.0,
+        scene: slot.scene,
+    }]);
+    let staged = app.studio().project().launcher_slots()[&slot].id();
+    let local = aligned_pins(137, WarpStretchMode::RePitch);
+    assert_eq!(app.studio().project().clip_warp_spec(staged), Some(&local));
+    let back = ClipId(app.studio().project().next_id());
+    app.dispatch(&[V2Action::CopyLauncherSlotToArranger {
+        slot_track_id: track.0,
+        scene: slot.scene,
+        dest_track_id: track.0,
+        start_tick: 960.,
+    }]);
+    assert_eq!(app.studio().history().undo_len(), before + 2);
+    let mut target = local.clone();
+    for pin in &mut target.pins {
+        pin.song_tick.0 += 960;
+    }
+    let verify = |app: &SilentE2eApp| {
+        let project = app.studio().project();
+        assert_eq!(project.clip_warp_spec(staged), Some(&local));
+        assert_eq!(project.clip_warp_spec(back), Some(&target));
+        let out = render_project_at_rate(app.app().controller(), 32_000, 48_000);
+        assert_eq!(&out[48_000..48_000 + original.len()], &original);
+        assert!(original.iter().any(|x| x.abs() > 0.1));
+    };
+    verify(&app);
+    app.dispatch(&[V2Action::Undo]);
+    assert!(app.studio().project().clip_warp_spec(back).is_none());
+    app.dispatch(&[V2Action::Undo]);
+    assert!(app.studio().project().launcher_slots().is_empty());
+    assert!(app.studio().project().clip_warp_spec(staged).is_none());
+    app.dispatch(&[V2Action::Redo]);
+    app.dispatch(&[V2Action::Redo]);
+    verify(&app);
+    save_atomic(app.studio().project(), dir.child("project.purloom")).unwrap();
+    drop(app);
+    verify(&SilentE2eApp::open_folder(dir.path()).unwrap());
+}

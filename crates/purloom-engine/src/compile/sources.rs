@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use purloom_audio_io::{
     channels_dropped, resampled_frames, AssetFailure, AssetStore, Pcm, WarpAlgorithm, WarpAnchor,
-    WarpBoundary, WarpConfig, WarpMap,
+    WarpBoundary, WarpConfig, WarpMap, WarpSource,
 };
 use purloom_core::{
     clamp_fade_curve, Asset, AssetId, Clip, ClipId, ClipPoolId, Project, RateMap, Tick, WarpPin,
@@ -27,11 +27,138 @@ struct CachedPoolClip {
     frames: u64,
 }
 
-struct WarpTiming {
-    map: WarpMap,
-    algorithm: WarpAlgorithm,
-    playback_bpm: f64,
-    resize: bool,
+pub(super) struct WarpTiming {
+    pub(super) map: WarpMap,
+    pub(super) algorithm: WarpAlgorithm,
+    pub(super) playback_bpm: f64,
+    pub(super) resize: bool,
+}
+
+impl WarpTiming {
+    pub(super) fn new(
+        project: &Project,
+        view: &RateMap,
+        clip: &Clip,
+        slice: Placement,
+    ) -> Option<WarpTiming> {
+        let warp_spec = project
+            .clip_warp_spec(clip.id)
+            .filter(|spec| spec.mode != WarpStretchMode::Off)?;
+        let algo = match warp_spec.mode {
+            WarpStretchMode::Off => unreachable!(),
+            WarpStretchMode::Uniform | WarpStretchMode::Polyphonic => WarpAlgorithm::Polyphonic,
+            WarpStretchMode::RePitch => WarpAlgorithm::RePitch,
+            WarpStretchMode::Beats => WarpAlgorithm::Beats,
+            WarpStretchMode::Monophonic => WarpAlgorithm::Monophonic,
+            WarpStretchMode::Texture => WarpAlgorithm::Texture,
+        };
+        let nominal_bpm = project.tempo_map().tempo_at(clip.start).bpm();
+        let asset_rate = project
+            .assets()
+            .get(&clip.asset)
+            .map_or(view.rate(), |asset| asset.sample_rate);
+        let has_tempo_changes = clip.stretch_length.is_some_and(|length| {
+            project
+                .tempo_map()
+                .changes_between(clip.start, Tick(clip.start.0.saturating_add(length.0)))
+                .next()
+                .is_some()
+        });
+        let target_frames = clip.stretch_length.map(|length| {
+            let end_frame = view.frame_at(Tick(clip.start.0.saturating_add(length.0)));
+            let max_frames = (MAX_PLAN_FRAMES - slice.start).max(1) as u64;
+            u64::try_from(end_frame.saturating_sub(slice.start))
+                .unwrap_or(0)
+                .clamp(1, max_frames)
+        });
+        let anchors = build_warp_anchors(
+            &warp_spec.pins,
+            clip,
+            asset_rate,
+            view,
+            slice.start,
+            slice.frames,
+            nominal_bpm,
+            has_tempo_changes,
+        );
+        let warp_map = if anchors.is_empty() {
+            WarpMap::new(view.rate(), slice.frames, nominal_bpm)
+        } else {
+            WarpMap::from_anchors(view.rate(), slice.frames, nominal_bpm, anchors)
+                .or_else(|_| WarpMap::new(view.rate(), slice.frames, nominal_bpm))
+        };
+        let warp_map = warp_map.ok()?;
+        let playback_bpm = match target_frames {
+            Some(target) if !has_tempo_changes && target > 0 => {
+                let origin_beat = warp_map.beat_at_frame(0.0, WarpBoundary::Extrapolate);
+                let end_beat =
+                    warp_map.beat_at_frame(slice.frames as f64, WarpBoundary::Extrapolate);
+                let total_beats = end_beat - origin_beat;
+                let bpm = (total_beats * 60.0 * f64::from(view.rate())) / (target as f64);
+                if total_beats > 0.0 && bpm.is_finite() && bpm > 0.0 {
+                    bpm
+                } else {
+                    nominal_bpm
+                }
+            }
+            _ => nominal_bpm,
+        };
+        Some(WarpTiming {
+            map: warp_map,
+            algorithm: algo,
+            playback_bpm,
+            resize: clip.stretch_length.is_some() || !warp_spec.pins.is_empty(),
+        })
+    }
+
+    pub(super) fn frames(&self, slice: Placement) -> u64 {
+        if !self.resize {
+            return slice.frames;
+        }
+        let origin = self.map.beat_at_frame(0.0, WarpBoundary::Extrapolate);
+        let end = self
+            .map
+            .beat_at_frame(slice.frames as f64, WarpBoundary::Extrapolate);
+        let frames_per_beat =
+            (60.0 / self.playback_bpm.clamp(1.0, 9_999.0)) * f64::from(self.map.sample_rate());
+        let frames = ((end - origin).max(0.0) * frames_per_beat).round() as u64;
+        frames.clamp(1, (MAX_PLAN_FRAMES - slice.start).max(1) as u64)
+    }
+
+    pub(super) fn player(self, clip: &PlanClip) -> WarpedAudioPlayer<ClipWarpSource> {
+        self.player_with(clip, |source| source)
+    }
+
+    pub(super) fn player_with<S: WarpSource>(
+        self,
+        clip: &PlanClip,
+        wrap: impl FnOnce(ClipWarpSource) -> S,
+    ) -> WarpedAudioPlayer<S> {
+        let source = ClipWarpSource {
+            pcm: Arc::clone(&clip.pcm),
+            start: clip.pcm_start,
+            frames: self.map.source_frames(),
+            reverse: clip.reverse,
+        };
+        let mut player = WarpedAudioPlayer::new(
+            wrap(source),
+            self.map,
+            self.algorithm,
+            WarpedPlayerConfig {
+                warp: WarpConfig {
+                    playback_bpm: Some(self.playback_bpm),
+                    pitch_semitones: clip.pitch_semitones,
+                    max_block_size: MIX_BLOCK_FRAMES,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        if let Some(loop_frames) = clip.loop_frames {
+            player.set_loop_frames(0, loop_frames);
+        }
+        player
+    }
 }
 
 pub(super) fn clip_muted(project: &Project, id: ClipId) -> bool {
@@ -81,7 +208,7 @@ pub(super) struct Sources<'a> {
     pub(super) store: &'a AssetStore,
     pub(super) rate: u32,
     resolved: BTreeMap<AssetId, Option<Source<'a>>>,
-    stretches: StretchPass<'a>,
+    pub(super) stretches: StretchPass<'a>,
     pool_cache: BTreeMap<(ClipPoolId, u64, i64, i64), CachedPoolClip>,
 }
 
@@ -138,6 +265,18 @@ impl<'a> Sources<'a> {
         diagnostics: &mut Vec<Diagnostic>,
         edge_fades: ClipFades,
     ) -> Option<(PlanClip, Option<WarpedAudioPlayer<ClipWarpSource>>)> {
+        let (audio, timing) = self.plan_audio(view, clip, diagnostics, edge_fades)?;
+        let player = timing.map(|spec| spec.player(&audio));
+        Some((audio, player))
+    }
+
+    pub(super) fn plan_audio(
+        &mut self,
+        view: &RateMap,
+        clip: &Clip,
+        diagnostics: &mut Vec<Diagnostic>,
+        edge_fades: ClipFades,
+    ) -> Option<(PlanClip, Option<WarpTiming>)> {
         if clip_muted(self.project, clip.id) {
             return None;
         }
@@ -162,37 +301,10 @@ impl<'a> Sources<'a> {
                 let fade_in_curve = clamp_fade_curve(mix.fade_in_curve);
                 let fade_out_curve = clamp_fade_curve(mix.fade_out_curve);
 
-                let mut warped_player = None;
-                let mut timeline_frames = slice.frames;
-                if let Some(warp) = self.warp_timing(view, clip, slice) {
-                    let source = ClipWarpSource {
-                        pcm: Arc::clone(&pcm),
-                        start: slice.pcm_start,
-                        frames: slice.frames,
-                        reverse: mix.reverse,
-                    };
-                    let player = WarpedAudioPlayer::new(
-                        source,
-                        warp.map,
-                        warp.algorithm,
-                        WarpedPlayerConfig {
-                            warp: WarpConfig {
-                                playback_bpm: Some(warp.playback_bpm),
-                                pitch_semitones: mix.pitch_semitones,
-                                max_block_size: MIX_BLOCK_FRAMES,
-                                ..Default::default()
-                            },
-                            auto_play: true,
-                            ..Default::default()
-                        },
-                    );
-                    if warp.resize {
-                        let max_frames = (MAX_PLAN_FRAMES - slice.start).max(1) as u64;
-                        timeline_frames = player.total_timeline_frames().clamp(1, max_frames);
-                    }
-                    warped_player = Some(player);
-                }
-
+                let warp = WarpTiming::new(self.project, view, clip, slice);
+                let mut timeline_frames = warp
+                    .as_ref()
+                    .map_or(slice.frames, |warp| warp.frames(slice));
                 let loop_frames = if mix.loop_enabled {
                     if let Some(len_ticks) = mix.loop_length_ticks {
                         let loop_end =
@@ -206,10 +318,6 @@ impl<'a> Sources<'a> {
                 } else {
                     None
                 };
-                if let (Some(player), Some(loop_len)) = (&mut warped_player, loop_frames) {
-                    player.set_loop_frames(0, loop_len.clamp(1, timeline_frames.max(1)));
-                }
-
                 let full_frames = timeline_frames;
                 if let Some(end) = &mut self.loop_end {
                     if end.frame > slice.start && end.clips.remove(&clip.id) {
@@ -242,36 +350,9 @@ impl<'a> Sources<'a> {
                 } else {
                     edge_fades.for_slice(view.rate(), &plan.pcm, slice)
                 };
-                let raw_in = if mix.fade_in_ticks.0 > 0 {
-                    let f_end =
-                        view.frame_at(Tick(clip.start.0.saturating_add(mix.fade_in_ticks.0)));
-                    u64::try_from(f_end.saturating_sub(slice.start)).unwrap_or(0)
-                } else {
-                    u64::from(legacy_in)
-                };
-                let raw_out = if mix.fade_out_ticks.0 > 0 {
-                    let clip_end_frame = slice.start.saturating_add(timeline_frames as i64);
-                    let end_tick = view.tick_at(clip_end_frame);
-                    let start_tick = Tick(
-                        end_tick
-                            .0
-                            .saturating_sub(mix.fade_out_ticks.0)
-                            .max(clip.start.0),
-                    );
-                    u64::try_from(clip_end_frame.saturating_sub(view.frame_at(start_tick)))
-                        .unwrap_or(0)
-                } else {
-                    u64::from(legacy_out)
-                };
-                let fade_in = raw_in.min(timeline_frames).min(u64::from(u32::MAX)) as u32;
-                let fade_out = raw_out
-                    .min(timeline_frames.saturating_sub(u64::from(fade_in)))
-                    .min(u64::from(u32::MAX)) as u32;
-
                 plan.gain = gain;
-                plan.fade_in = fade_in;
-                plan.fade_out = fade_out;
-                (plan, warped_player)
+                apply_fades(view, clip, &mut plan, mix, (legacy_in, legacy_out));
+                (plan, warp)
             }),
             Err(kind) => {
                 diagnostics.push(Diagnostic::new(Subject::Clip(clip.id), kind));
@@ -303,93 +384,8 @@ impl<'a> Sources<'a> {
         let Ok(slice) = place_clip(view, clip, asset.sample_rate, available) else {
             return stretched_length.unwrap_or(1);
         };
-        let Some(warp) = self
-            .warp_timing(view, clip, slice)
-            .filter(|warp| warp.resize)
-        else {
-            return slice.frames as i64;
-        };
-        let origin = warp.map.beat_at_frame(0.0, WarpBoundary::Extrapolate);
-        let end = warp
-            .map
-            .beat_at_frame(slice.frames as f64, WarpBoundary::Extrapolate);
-        let frames_per_beat =
-            (60.0 / warp.playback_bpm.clamp(1.0, 9_999.0)) * f64::from(view.rate());
-        let frames = ((end - origin).max(0.0) * frames_per_beat).round() as i64;
-        frames.clamp(1, (MAX_PLAN_FRAMES - slice.start).max(1))
-    }
-
-    fn warp_timing(&self, view: &RateMap, clip: &Clip, slice: Placement) -> Option<WarpTiming> {
-        let warp_spec = self
-            .project
-            .clip_warp_spec(clip.id)
-            .filter(|spec| spec.mode != WarpStretchMode::Off)?;
-        let algo = match warp_spec.mode {
-            WarpStretchMode::Off => unreachable!(),
-            WarpStretchMode::Uniform | WarpStretchMode::Polyphonic => WarpAlgorithm::Polyphonic,
-            WarpStretchMode::RePitch => WarpAlgorithm::RePitch,
-            WarpStretchMode::Beats => WarpAlgorithm::Beats,
-            WarpStretchMode::Monophonic => WarpAlgorithm::Monophonic,
-            WarpStretchMode::Texture => WarpAlgorithm::Texture,
-        };
-        let nominal_bpm = self.project.tempo_map().tempo_at(clip.start).bpm();
-        let asset_rate = self
-            .project
-            .assets()
-            .get(&clip.asset)
-            .map_or(view.rate(), |asset| asset.sample_rate);
-        let has_tempo_changes = clip.stretch_length.is_some_and(|length| {
-            self.project
-                .tempo_map()
-                .changes_between(clip.start, Tick(clip.start.0.saturating_add(length.0)))
-                .next()
-                .is_some()
-        });
-        let target_frames = clip.stretch_length.map(|length| {
-            let end_frame = view.frame_at(Tick(clip.start.0.saturating_add(length.0)));
-            let max_frames = (MAX_PLAN_FRAMES - slice.start).max(1) as u64;
-            u64::try_from(end_frame.saturating_sub(slice.start))
-                .unwrap_or(0)
-                .clamp(1, max_frames)
-        });
-        let anchors = build_warp_anchors(
-            &warp_spec.pins,
-            clip,
-            asset_rate,
-            view,
-            slice.start,
-            slice.frames,
-            nominal_bpm,
-            has_tempo_changes,
-        );
-        let warp_map = if anchors.is_empty() {
-            WarpMap::new(view.rate(), slice.frames, nominal_bpm)
-        } else {
-            WarpMap::from_anchors(view.rate(), slice.frames, nominal_bpm, anchors)
-                .or_else(|_| WarpMap::new(view.rate(), slice.frames, nominal_bpm))
-        };
-        let warp_map = warp_map.ok()?;
-        let playback_bpm = match target_frames {
-            Some(target) if !has_tempo_changes && target > 0 => {
-                let origin_beat = warp_map.beat_at_frame(0.0, WarpBoundary::Extrapolate);
-                let end_beat =
-                    warp_map.beat_at_frame(slice.frames as f64, WarpBoundary::Extrapolate);
-                let total_beats = end_beat - origin_beat;
-                let bpm = (total_beats * 60.0 * f64::from(view.rate())) / (target as f64);
-                if total_beats > 0.0 && bpm.is_finite() && bpm > 0.0 {
-                    bpm
-                } else {
-                    nominal_bpm
-                }
-            }
-            _ => nominal_bpm,
-        };
-        Some(WarpTiming {
-            map: warp_map,
-            algorithm: algo,
-            playback_bpm,
-            resize: clip.stretch_length.is_some() || !warp_spec.pins.is_empty(),
-        })
+        WarpTiming::new(self.project, view, clip, slice)
+            .map_or(slice.frames as i64, |timing| timing.frames(slice) as i64)
     }
 
     fn clip_audio(
@@ -484,6 +480,42 @@ impl<'a> Sources<'a> {
         slice.pcm_start = 0;
         Ok(Some((pcm, slice)))
     }
+}
+
+pub(super) fn apply_fades(
+    view: &RateMap,
+    clip: &Clip,
+    plan: &mut PlanClip,
+    mix: purloom_core::ClipMixProps,
+    (legacy_in, legacy_out): (u32, u32),
+) {
+    let timeline_frames = plan.frames;
+    let raw_in = if mix.fade_in_ticks.0 > 0 {
+        let f_end = view.frame_at(Tick(clip.start.0.saturating_add(mix.fade_in_ticks.0)));
+        u64::try_from(f_end.saturating_sub(plan.start)).unwrap_or(0)
+    } else {
+        u64::from(legacy_in)
+    };
+    let raw_out = if mix.fade_out_ticks.0 > 0 {
+        let clip_end_frame = plan.start.saturating_add(timeline_frames as i64);
+        let end_tick = view.tick_at(clip_end_frame);
+        let start_tick = Tick(
+            end_tick
+                .0
+                .saturating_sub(mix.fade_out_ticks.0)
+                .max(clip.start.0),
+        );
+        u64::try_from(clip_end_frame.saturating_sub(view.frame_at(start_tick))).unwrap_or(0)
+    } else {
+        u64::from(legacy_out)
+    };
+    let fade_in = raw_in.min(timeline_frames).min(u64::from(u32::MAX)) as u32;
+    let fade_out = raw_out
+        .min(timeline_frames.saturating_sub(u64::from(fade_in)))
+        .min(u64::from(u32::MAX)) as u32;
+
+    plan.fade_in = fade_in;
+    plan.fade_out = fade_out;
 }
 
 fn load<'a>(

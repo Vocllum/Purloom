@@ -1,4 +1,6 @@
-use std::collections::VecDeque;
+mod launcher;
+
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Weak};
 
@@ -844,6 +846,7 @@ fn taps(samples: &[f32], channels: usize, stride: usize) -> impl Iterator<Item =
 #[derive(Default)]
 pub(crate) struct StretchCache {
     entries: VecDeque<Entry>,
+    launcher: BTreeMap<(usize, crate::ContentDigest), launcher::Entry>,
     bytes: u64,
 }
 
@@ -868,17 +871,7 @@ impl StretchCache {
             return Ok(audio);
         }
         let (bytes, _) = map.cost(source.channels);
-        while self.bytes.saturating_add(bytes) > CACHE_BYTES || self.entries.len() >= CACHE_ENTRIES
-        {
-            let unused = self
-                .entries
-                .iter()
-                .position(|entry| Arc::strong_count(&entry.output) == 1);
-            let Some(entry) = unused.and_then(|index| self.entries.remove(index)) else {
-                return Err(StretchFailure::CacheBusy);
-            };
-            self.bytes -= entry.output.samples.len() as u64 * 4;
-        }
+        self.make_room(bytes)?;
         let output = Arc::new(map.render(source)?);
         self.bytes += bytes;
         self.entries.push_back(Entry {

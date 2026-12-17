@@ -11,8 +11,8 @@ use crate::plan::MAX_PLAN_FRAMES;
 const MAX_SECONDS: u32 = 60;
 const MIN_MILLISECONDS: u32 = 20;
 const MAX_CHANGES: usize = 64;
-const MAX_PCM_BYTES: u64 = 48 << 20;
-const MAX_SAMPLE_COMPARISONS: u64 = 56_000_000;
+pub(super) const MAX_PCM_BYTES: u64 = 48 << 20;
+pub(super) const MAX_SAMPLE_COMPARISONS: u64 = 56_000_000;
 
 pub(super) struct Stretch {
     pub(super) slice: Placement,
@@ -121,8 +121,8 @@ type Key<'a> = (&'a str, StretchMap);
 
 #[derive(Default)]
 pub(super) struct StretchPass<'a> {
-    bytes: u64,
-    work: u64,
+    pub(super) bytes: u64,
+    pub(super) work: u64,
     ready: BTreeMap<Key<'a>, Result<Arc<Pcm>, StretchFailure>>,
 }
 

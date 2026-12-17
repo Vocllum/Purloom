@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::command::{owned_step, step, Edit, Step};
+use crate::command::{owned_step, Edit, Step};
 use crate::lanes::LanePoint;
 use crate::model::{validate_source_range, RateViews};
 use crate::notes::{check_clip_span, check_note_counts, check_rows};
@@ -807,78 +807,6 @@ impl Project {
         result
     }
 
-    /// Copies a clip to a launcher slot while preserving mix props, warp spec, color, and note expressions.
-    #[allow(dead_code)]
-    pub(crate) fn copy_to_launcher_with_metadata(
-        &mut self,
-        source: ClipId,
-        slot: LauncherSlot,
-    ) -> Result<Vec<Step>> {
-        let next = self.next_id;
-        let orig_note_ids: Vec<NoteId> = self
-            .note_clip(source)
-            .map(|clip| clip.notes().iter().map(|note| note.id).collect())
-            .unwrap_or_default();
-        let main_step = self.copy_to_launcher(source, slot)?;
-        let (new_id, new_note_ids): (ClipId, Vec<NoteId>) = match &main_step.forward {
-            Edit::LauncherSlot {
-                clip: Some(LauncherClip::Audio(clip)),
-                ..
-            } => (clip.id, Vec::new()),
-            Edit::LauncherSlot {
-                clip: Some(LauncherClip::Notes(clip)),
-                ..
-            } => (clip.id, clip.notes().iter().map(|note| note.id).collect()),
-            _ => unreachable!("copy_to_launcher produces LauncherSlot(Some(_))"),
-        };
-        let mut steps = vec![main_step];
-        let apply_meta = |project: &mut Project, steps: &mut Vec<Step>| -> Result<()> {
-            if let Some(&props) = project.clip_mix_props(source) {
-                let forward = Edit::SetClipMixProps {
-                    clip: new_id,
-                    props: Some(props),
-                };
-                let inverse = forward.apply(project)?;
-                steps.push(owned_step(slot.track, forward, inverse));
-            }
-            if let Some(warp) = project.clip_warp_spec(source).cloned() {
-                let forward = Edit::SetClipWarpSpec {
-                    clip: new_id,
-                    warp: Some(warp),
-                };
-                let inverse = forward.apply(project)?;
-                steps.push(owned_step(slot.track, forward, inverse));
-            }
-            if let Some(color) = project.clip_color(source) {
-                let forward = Edit::SetClipColor {
-                    clip: new_id,
-                    color: Some(color),
-                };
-                let inverse = forward.apply(project)?;
-                steps.push(owned_step(slot.track, forward, inverse));
-            }
-            for (orig_nid, new_nid) in orig_note_ids.into_iter().zip(new_note_ids) {
-                if let Some(expr) = project.note_expression(orig_nid).cloned() {
-                    let forward = Edit::SetNoteExpression {
-                        note: new_nid,
-                        expression: Some(expr),
-                    };
-                    let inverse = forward.apply(project)?;
-                    steps.push(step(forward, inverse));
-                }
-            }
-            Ok(())
-        };
-        if let Err(err) = apply_meta(self, &mut steps) {
-            for done in steps.iter().rev() {
-                let _ = done.inverse.apply(self);
-            }
-            self.next_id = next;
-            return Err(err);
-        }
-        Ok(steps)
-    }
-
     fn copy_launcher_clip(&mut self, source: ClipId, track: TrackId) -> Result<LauncherClip> {
         if let Some(clip) = self.clips.get(&source).copied() {
             let id = ClipId(self.allocate_id()?);
@@ -909,36 +837,11 @@ impl Project {
             .ok_or(Error::MissingLauncherSlot(slot))?;
         let new_clip_id = ClipId(self.next_id);
         match clip {
-            LauncherClip::Audio(clip) => {
-                let mut commands = vec![Command::DuplicateAudioClip {
-                    id: clip.id,
-                    track,
-                    start,
-                }];
-                if let Some(&props) = self.clip_mix_props(clip.id) {
-                    commands.push(Command::SetClipMixProps {
-                        clip: new_clip_id,
-                        props: Some(props),
-                    });
-                }
-                if let Some(warp) = self.clip_warp_spec(clip.id) {
-                    commands.push(Command::SetClipWarpSpec {
-                        clip: new_clip_id,
-                        warp: Some(warp.clone()),
-                    });
-                }
-                if let Some(color) = self.clip_color(clip.id) {
-                    commands.push(Command::SetClipColor {
-                        clip: new_clip_id,
-                        color: Some(color),
-                    });
-                }
-                if commands.len() == 1 {
-                    Ok(commands.pop().expect("single command"))
-                } else {
-                    Ok(Command::Batch(commands))
-                }
-            }
+            LauncherClip::Audio(clip) => Ok(Command::DuplicateAudioClip {
+                id: clip.id,
+                track,
+                start,
+            }),
             LauncherClip::Notes(clip) => {
                 let mut commands = vec![
                     Command::AddNoteClip {
@@ -974,8 +877,13 @@ impl Project {
                 }
                 for (index, note) in clip.notes().iter().enumerate() {
                     if let Some(expr) = self.note_expression(note.id) {
+                        let note_id = new_clip_id
+                            .0
+                            .checked_add(1)
+                            .and_then(|first| first.checked_add(index as u64))
+                            .ok_or(Error::IdExhausted)?;
                         commands.push(Command::SetNoteExpression {
-                            note: NoteId(new_clip_id.0 + 1 + index as u64),
+                            note: NoteId(note_id),
                             expression: Some(expr.clone()),
                         });
                     }
@@ -1294,10 +1202,15 @@ mod tests {
             track: t1,
             scene: 0,
         };
-        let steps = project
-            .copy_to_launcher_with_metadata(audio_clip, audio_slot)
+        history
+            .do_(
+                &mut project,
+                Command::CopyToLauncher {
+                    clip: audio_clip,
+                    slot: audio_slot,
+                },
+            )
             .unwrap();
-        assert!(!steps.is_empty());
 
         let linked_env = ClipEnvelope {
             target: Target::Gain(t1),
@@ -1344,7 +1257,15 @@ mod tests {
         let changes = history.do_changes(&mut project, copy_cmd).unwrap();
         let copied_audio_id = ClipId(changes.created[0]);
         assert_eq!(project.clip_mix_props(copied_audio_id), Some(&mix_props));
-        assert_eq!(project.clip_warp_spec(copied_audio_id), Some(&warp_spec));
+        let mut moved = warp_spec.clone();
+        for pin in &mut moved.pins {
+            pin.song_tick.0 += 3_840;
+        }
+        assert_eq!(project.clip_warp_spec(copied_audio_id), Some(&moved));
+        assert_eq!(
+            project.clip_warp_spec(project.launcher_slots()[&audio_slot].id()),
+            Some(&warp_spec)
+        );
         assert_eq!(project.clip_color(copied_audio_id), Some(color));
 
         // Linked envelope retargeted to t2 & shifted to start=3840
@@ -1412,8 +1333,14 @@ mod tests {
             .set_clip_mix_props(midi_clip, Some(mix_props))
             .unwrap();
         project.set_clip_color(midi_clip, Some(color)).unwrap();
-        project
-            .copy_to_launcher_with_metadata(midi_clip, note_slot)
+        history
+            .do_(
+                &mut project,
+                Command::CopyToLauncher {
+                    clip: midi_clip,
+                    slot: note_slot,
+                },
+            )
             .unwrap();
 
         let copy_notes_changes = history
@@ -1437,3 +1364,6 @@ mod tests {
         validate_project(&project).unwrap();
     }
 }
+
+#[cfg(test)]
+mod transfer;

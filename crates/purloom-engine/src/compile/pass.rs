@@ -10,6 +10,7 @@ use super::events::{self, MAX_TABLE_EVENTS};
 use super::flatten::{compile_sidechain_plan, BypassLatency, SidechainTap};
 use super::graph::{self, Budget};
 use super::lanes;
+use super::launcher_warp::LauncherWarps;
 use super::pdc::{self, BusCompileSummary, BypassPolicy, GraphCompileSummary};
 use super::prepare::prepare;
 use super::sources::{clip_muted, OfflineLoopEnd, OfflineTakeEnd, Sources};
@@ -693,12 +694,24 @@ fn compile_limited(
     }
     if launcher {
         plan.click_delay = reserve_click_delay(plan.delay_plan.total_latency_frames, &mut budget);
+    }
+    reserve_cue_delays(&mut plan, &mixer_pdc.cue_delays, &mut budget);
+    if launcher {
+        let mut warps = LauncherWarps::new(budget, &pass.sources, pass.edge_fades.for_launcher());
+        for (track, bus) in project.tracks().iter().zip(&mut plan.buses) {
+            warps.finish_track(
+                &pass.sources,
+                &pass.view,
+                track.id,
+                &mut bus.launcher,
+                &mut diagnostics,
+            );
+        }
         plan.launcher_grid = Some(LaunchGrid {
             rate: pass.view,
             meter: project.meter_map().clone(),
         });
     }
-    reserve_cue_delays(&mut plan, &mixer_pdc.cue_delays, &mut budget);
     report_dangling_lanes(project, &mut diagnostics);
     diagnostics::sort(&mut diagnostics);
     let tail_frames = tail
@@ -908,13 +921,19 @@ impl<'a> Pass<'a> {
                         Content::Silent,
                     ),
                     LauncherClip::Audio(clip) => {
-                        let audio = self
-                            .sources
-                            .plan_clip(&self.view, clip, diagnostics, edge_fades)
-                            .map(|(plan_clip, _)| plan_clip);
-                        audio.map_or((1, Content::Silent), |audio| {
-                            (audio.frames as i64, Content::Audio(Box::new(audio)))
-                        })
+                        if let Some((length, kind)) =
+                            super::launcher_warp::rejection(self.project, &self.view, clip)
+                        {
+                            diagnostics.push(Diagnostic::new(Subject::Clip(clip.id), kind));
+                            (length, Content::Silent)
+                        } else {
+                            let audio =
+                                self.sources
+                                    .plan_audio(&self.view, clip, diagnostics, edge_fades);
+                            audio.map_or((1, Content::Silent), |(audio, _)| {
+                                (audio.frames as i64, Content::Audio(Box::new(audio)))
+                            })
+                        }
                     }
                     LauncherClip::Notes(clip) => {
                         let length = self.view.frame_at(clip.length).clamp(1, MAX_PLAN_FRAMES);

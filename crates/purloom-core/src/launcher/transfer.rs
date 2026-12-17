@@ -1,0 +1,351 @@
+use crate::{
+    load_from_str, save_to_string, validate_project, ClipCopyMode, ClipId, ClipMixProps,
+    ClipWarpSpec, Command, ExprBreakpoint, History, LauncherClip, LauncherSlot, NewNote,
+    NoteExpression, NoteId, Project, ShareMode, Tick, TrackId, WarpPin, WarpStretchMode,
+};
+
+const COLOR: [u8; 4] = [95, 87, 22, 242];
+const START: i64 = 480;
+const DEST: i64 = 3840;
+
+fn pins(start: i64, mode: WarpStretchMode) -> ClipWarpSpec {
+    ClipWarpSpec {
+        mode,
+        pins: [(137, 0, true), (10337, 700, false), (24137, 960, true)]
+            .map(|(source_frame, t, locked)| WarpPin {
+                source_frame,
+                song_tick: Tick(start + t),
+                locked,
+            })
+            .to_vec(),
+    }
+}
+
+fn audio(mode: WarpStretchMode) -> (Project, ClipId, LauncherSlot) {
+    let mut p = Project::new();
+    let track = p.add_track("voice").unwrap();
+    let slot = LauncherSlot { track, scene: 1 };
+    let asset = p
+        .add_asset("audio/song.wav", "d".repeat(64), 2, 48000, 48000)
+        .unwrap();
+    let clip = p.add_clip(track, asset, Tick(START), 137, 24000).unwrap();
+    p.set_clip_warp_spec(clip, Some(pins(START, mode))).unwrap();
+    p.set_clip_mix_props(
+        clip,
+        Some(ClipMixProps {
+            gain_db: -4.5,
+            muted: true,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    p.set_clip_color(clip, Some(COLOR)).unwrap();
+    (p, clip, slot)
+}
+
+fn add_notes(p: &mut Project, track: TrackId) -> ClipId {
+    let mut h = History::new();
+    let clip = ClipId(
+        h.do_changes(
+            p,
+            Command::AddNoteClip {
+                track,
+                start: Tick(START),
+                length: Tick(960),
+            },
+        )
+        .unwrap()
+        .created[0],
+    );
+    h.do_(
+        p,
+        Command::AddNotes {
+            clip,
+            notes: [(480, 69), (0, 65), (0, 61)]
+                .map(|(t, key)| NewNote {
+                    start: Tick(t),
+                    length: Tick(320),
+                    key,
+                    velocity: 83,
+                })
+                .to_vec(),
+        },
+    )
+    .unwrap();
+    p.set_clip_mix_props(
+        clip,
+        Some(ClipMixProps {
+            gain_db: -5.5,
+            pitch_semitones: 3.,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    p.set_clip_color(clip, Some(COLOR)).unwrap();
+    let ids = note_ids(p, clip);
+    p.set_note_expression(ids[0], Some(expression(0))).unwrap();
+    p.set_note_expression(ids[2], Some(expression(1))).unwrap();
+    clip
+}
+
+fn note_ids(p: &Project, id: ClipId) -> Vec<NoteId> {
+    let clip = p
+        .note_clip(id)
+        .or_else(|| {
+            p.launcher_slots().values().find_map(|l| match l {
+                LauncherClip::Notes(n) if n.id == id => Some(n),
+                _ => None,
+            })
+        })
+        .unwrap();
+    clip.notes().iter().map(|n| n.id).collect()
+}
+
+fn expression(i: u8) -> NoteExpression {
+    let v = 0.25 + f32::from(i) * 0.5;
+    NoteExpression {
+        pitch_bend_cents: 75. + v,
+        timbre: v,
+        pressure: 1. - v,
+        release_velocity: 77 + i,
+        gain_db: -v,
+        pan: v,
+        chance: 1.,
+        pitch_envelope: vec![ExprBreakpoint::new(Tick(24), -55.0 - v)],
+        timbre_envelope: vec![ExprBreakpoint::new(Tick(63), 1. - v)],
+        pressure_envelope: vec![ExprBreakpoint::new(Tick(71), v)],
+    }
+}
+
+fn outward(clip: ClipId, slot: LauncherSlot, linked: bool) -> Command {
+    if linked {
+        Command::CopyToLauncherMode {
+            clip,
+            slot,
+            mode: ClipCopyMode::Link,
+        }
+    } else {
+        Command::CopyToLauncher { clip, slot }
+    }
+}
+fn back(slot: LauncherSlot, track: TrackId, linked: bool) -> Command {
+    let start = Tick(DEST);
+    if linked {
+        Command::CopyToArrangerMode {
+            slot,
+            track,
+            start,
+            mode: ClipCopyMode::Link,
+        }
+    } else {
+        Command::CopyToArranger { slot, track, start }
+    }
+}
+fn reopen(p: &Project) -> Project {
+    validate_project(p).unwrap();
+    let next = load_from_str(&save_to_string(p)).unwrap();
+    validate_project(&next).unwrap();
+    next
+}
+fn same_metadata(p: &Project, src: ClipId, dst: ClipId, linked: bool) {
+    assert_ne!(src, dst);
+    assert_eq!(p.clip_mix_props(src), p.clip_mix_props(dst));
+    assert_eq!(p.clip_color(dst), Some(COLOR));
+    assert_eq!(p.share_mode(src), p.share_mode(dst));
+    assert_eq!(matches!(p.share_mode(dst), ShareMode::Linked(_)), linked);
+}
+
+#[test]
+fn live_and_dormant_audio_follow_the_slot_and_arranger_origins() {
+    for mode in [WarpStretchMode::RePitch, WarpStretchMode::Off] {
+        for linked in [false, true] {
+            let (mut p, src, slot) = audio(mode);
+            let track = p.add_track("printed").unwrap();
+            let mut h = History::new();
+            h.do_(&mut p, outward(src, slot, linked)).unwrap();
+            let local = p.launcher_slots()[&slot].id();
+            assert_eq!(p.clip_warp_spec(local), Some(&pins(0, mode)));
+            same_metadata(&p, src, local, linked);
+            p = reopen(&p);
+            let mut h = History::new();
+            let dst = ClipId(
+                h.do_changes(&mut p, back(slot, track, linked))
+                    .unwrap()
+                    .created[0],
+            );
+            let saved = save_to_string(&p);
+            assert_eq!(p.clip_warp_spec(dst), Some(&pins(DEST, mode)));
+            assert_eq!(p.clip_warp_spec(src), Some(&pins(START, mode)));
+            assert_eq!(p.clips()[&dst].source_offset, 137);
+            assert_eq!(p.clips()[&dst].source_frames, 24000);
+            same_metadata(&reopen(&p), src, dst, linked);
+            assert!(h.undo(&mut p).unwrap());
+            assert!(p.clip_warp_spec(dst).is_none());
+            assert_eq!(p.clip_warp_spec(local), Some(&pins(0, mode)));
+            assert!(h.redo(&mut p).unwrap());
+            assert_eq!(save_to_string(&p), saved);
+        }
+    }
+}
+
+#[test]
+fn returning_an_already_populated_slot_does_not_reapply_local_song_ticks() {
+    let mode = WarpStretchMode::RePitch;
+    let (mut p, src, slot) = audio(mode);
+    let mut h = History::new();
+    h.do_(&mut p, outward(src, slot, false)).unwrap();
+    let local = p.launcher_slots()[&slot].id();
+    p.set_clip_warp_spec(local, Some(pins(0, mode))).unwrap();
+    let copy = ClipId(
+        h.do_changes(&mut p, back(slot, slot.track, false))
+            .unwrap()
+            .created[0],
+    );
+    assert_eq!(p.clip_warp_spec(copy), Some(&pins(DEST, mode)));
+    assert_eq!(p.clip_warp_spec(local), Some(&pins(0, mode)));
+}
+
+#[test]
+fn linked_and_independent_note_copies_keep_expression_by_voice_after_reopen() {
+    for linked in [false, true] {
+        let mut p = Project::new();
+        let track = p.add_track("keys").unwrap();
+        let slot = LauncherSlot { track, scene: 5 };
+        let src = add_notes(&mut p, track);
+        let mut h = History::new();
+        h.do_(&mut p, outward(src, slot, linked)).unwrap();
+        p = reopen(&p);
+        let local = p.launcher_slots()[&slot].id();
+        let dst = ClipId(
+            h.do_changes(&mut p, back(slot, track, linked))
+                .unwrap()
+                .created[0],
+        );
+        p = reopen(&p);
+        for copy in [local, dst] {
+            let want = note_ids(&p, src);
+            let got = note_ids(&p, copy);
+            assert_eq!(got.len(), 3);
+            for (before, after) in want.into_iter().zip(got) {
+                assert_ne!(before, after);
+                assert_eq!(p.note_expression(after), p.note_expression(before));
+            }
+            same_metadata(&p, src, copy, linked);
+        }
+    }
+}
+
+#[test]
+fn clearing_or_replacing_a_linked_slot_removes_expression_reversibly() {
+    for replace in [false, true] {
+        let (mut p, audio, slot) = audio(WarpStretchMode::Off);
+        let src = add_notes(&mut p, slot.track);
+        let mut h = History::new();
+        h.do_(&mut p, outward(src, slot, true)).unwrap();
+        let local = p.launcher_slots()[&slot].id();
+        let notes = note_ids(&p, local);
+        p.set_note_expression(notes[1], Some(expression(1)))
+            .unwrap();
+        let before = p.share_mode(local);
+        h.do_(
+            &mut p,
+            if replace {
+                outward(audio, slot, false)
+            } else {
+                Command::ClearLauncherSlot { slot }
+            },
+        )
+        .unwrap();
+        assert!(p.note_expression(notes[1]).is_none());
+        let saved = save_to_string(&p);
+        for id in &notes {
+            assert!(reopen(&p).note_expression(*id).is_none());
+        }
+        assert!(h.undo(&mut p).unwrap());
+        assert_eq!(p.launcher_slots()[&slot].id(), local);
+        assert_eq!(p.note_expression(notes[1]), Some(&expression(1)));
+        assert_eq!(p.share_mode(local), before);
+        validate_project(&p).unwrap();
+        assert!(h.redo(&mut p).unwrap());
+        assert_eq!(save_to_string(&p), saved);
+    }
+}
+
+#[test]
+fn an_unrepresentable_anchor_cannot_replace_the_current_slot_or_spend_an_id() {
+    let (mut p, clip, slot) = audio(WarpStretchMode::Off);
+    let midi = add_notes(&mut p, slot.track);
+    let mut h = History::new();
+    h.do_(&mut p, outward(midi, slot, true)).unwrap();
+    let mut pre = pins(START, WarpStretchMode::Off);
+    pre.pins.insert(
+        0,
+        WarpPin {
+            source_frame: 0,
+            song_tick: Tick(START - 5),
+            locked: true,
+        },
+    );
+    p.set_clip_warp_spec(clip, Some(pre)).unwrap();
+    let before = p.snapshot();
+    let undo = h.undo_len();
+    assert!(h.do_(&mut p, outward(clip, slot, false)).is_err());
+    assert_eq!(p, before);
+    assert_eq!(h.undo_len(), undo);
+    validate_project(&p).unwrap();
+}
+
+#[test]
+fn returning_a_linked_slot_with_expressions_reports_id_exhaustion_atomically() {
+    let mut p = Project::new();
+    let track = p.add_track("keys").unwrap();
+    let slot = LauncherSlot { track, scene: 5 };
+    let mut h = History::new();
+    let source = ClipId(
+        h.do_changes(
+            &mut p,
+            Command::AddNoteClip {
+                track,
+                start: Tick(START),
+                length: Tick(960),
+            },
+        )
+        .unwrap()
+        .created[0],
+    );
+    h.do_(
+        &mut p,
+        Command::AddNotes {
+            clip: source,
+            notes: [60, 64]
+                .map(|key| NewNote {
+                    start: Tick(0),
+                    length: Tick(240),
+                    key,
+                    velocity: 83,
+                })
+                .to_vec(),
+        },
+    )
+    .unwrap();
+    p.set_note_expression(note_ids(&p, source)[1], Some(expression(1)))
+        .unwrap();
+    h.do_(&mut p, outward(source, slot, true)).unwrap();
+    let local = p.launcher_slots()[&slot].id();
+    assert!(matches!(p.share_mode(local), ShareMode::Linked(_)));
+    assert_eq!(
+        p.note_expression(note_ids(&p, local)[1]),
+        Some(&expression(1))
+    );
+
+    p.next_id = u64::MAX - 1;
+    let mut p = reopen(&p);
+    let before = p.snapshot();
+    let history = (h.undo_len(), h.redo_len());
+    assert!(matches!(
+        h.do_(&mut p, back(slot, track, true)),
+        Err(crate::Error::IdExhausted)
+    ));
+    assert_eq!(p, before);
+    assert_eq!((h.undo_len(), h.redo_len()), history);
+}

@@ -129,6 +129,22 @@ impl AssetStore {
             .get_or_build(source, map)
     }
 
+    /// Control thread only. Prepared launcher audio shares the ordinary stretch cache budget.
+    pub fn launcher_warp_pcm(
+        &self,
+        source: &Arc<Pcm>,
+        key: crate::ContentDigest,
+        frames: u64,
+        render: impl FnOnce() -> Result<(Pcm, u64), StretchFailure>,
+    ) -> Result<(Arc<Pcm>, u64), StretchFailure> {
+        let mut cache = match self.stretches.try_lock() {
+            Ok(cache) => cache,
+            Err(std::sync::TryLockError::WouldBlock) => return Err(StretchFailure::CacheBusy),
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        cache.launcher_warp_pcm(source, key, frames, render)
+    }
+
     pub fn ensure(&mut self, asset: &Asset, rate: u32) -> Result<Arc<Pcm>, AssetFailure> {
         let key = pcm_key(asset, rate);
         if let Some(pcm) = self.lookup(&key) {
