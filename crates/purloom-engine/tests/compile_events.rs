@@ -1019,3 +1019,76 @@ fn midi_take_ranges_on_multiple_lanes_can_bridge_without_merging_other_sources()
     assert_eq!(table.events.to_vec(), expected);
     assert_eq!(table.offs.as_ref(), &[(first.0, 18000), (second.0, 24000)]);
 }
+
+#[test]
+fn picked_note_spans_follow_the_same_windows_and_chance_as_the_event_table() {
+    let mut studio = Studio::new();
+    let track = studio.track();
+    let lead = note_clip(&mut studio, track, 120, 1440);
+    let notes = add_notes(
+        &mut studio,
+        lead,
+        &[(0, 60, 48, 100), (240, 480, 60, 110), (960, 100, 64, 116)],
+    );
+    studio.run(Command::SetNoteExpression {
+        note: notes[2],
+        expression: Some(purloom_core::NoteExpression {
+            chance: 0.,
+            ..Default::default()
+        }),
+    });
+    let dormant = note_clip(&mut studio, track, 0, 1440);
+    let a = midi_take_lane(&mut studio, track, lead);
+    let b = midi_take_lane(&mut studio, track, dormant);
+    studio.run(Command::SetCompRegion {
+        take_lane: a,
+        active_ranges: vec![
+            (Tick(180), Tick(220), lead),
+            (Tick(300), Tick(400), lead),
+            (Tick(600), Tick(700), lead),
+            (Tick(1080), Tick(1280), lead),
+        ],
+    });
+    studio.run(Command::SetCompRegion {
+        take_lane: b,
+        active_ranges: vec![(Tick(400), Tick(600), lead), (Tick(840), Tick(960), lead)],
+    });
+    let ordinary = note_clip(&mut studio, track, 0, 120);
+    let rates = studio.project.tempo_map().at_rate(RATE).unwrap();
+    let spans = purloom_engine::note_take_spans(&studio.project, &rates, track);
+    assert_eq!(spans[&lead], Some((Tick(300), Tick(700))));
+    assert_eq!(spans[&dormant], None);
+    assert!(!spans.contains_key(&ordinary));
+    let live = compile_events(&studio.project, &rates, track);
+    assert_eq!(
+        live.events.as_ref(),
+        &gate_events(notes[1], (60, 110), 9000, 17500)
+    );
+}
+
+#[test]
+fn one_note_can_match_later_disjoint_windows_even_when_a_shorter_note_ends_first() {
+    let mut studio = Studio::new();
+    let track = studio.track();
+    let clip = note_clip(&mut studio, track, 240, 960);
+    add_notes(
+        &mut studio,
+        clip,
+        &[(0, 1440, 64, 110), (120, 120, 67, 115)],
+    );
+    let lane = midi_take_lane(&mut studio, track, clip);
+    studio.run(Command::SetCompRegion {
+        take_lane: lane,
+        active_ranges: vec![
+            (Tick(0), Tick(480), clip),
+            (Tick(720), Tick(780), clip),
+            (Tick(1080), Tick(1920), clip),
+        ],
+    });
+    let rates = studio.project.tempo_map().at_rate(RATE).unwrap();
+    let spans = purloom_engine::note_take_spans(&studio.project, &rates, track);
+    assert_eq!(spans[&clip], Some((Tick(240), Tick(1200))));
+    let live = compile_events(&studio.project, &rates, track);
+    assert_eq!(live.events.first().unwrap().frame, 6000);
+    assert_eq!(live.events.last().unwrap().frame, 30000);
+}

@@ -950,15 +950,24 @@ fn next_media_rel_path(
     unreachable!("u64 revision counter exhausted")
 }
 
+struct TrackSpan {
+    start: Tick,
+    end: Tick,
+    warmup: Tick,
+}
+
 fn track_audible_span(
     project: &Project,
     track_id: TrackId,
     view: &purloom_core::RateMap,
-) -> Option<(Tick, Tick)> {
+    tail_frames: u64,
+) -> Option<TrackSpan> {
     let mut min_start: Option<Tick> = None;
     let mut max_end: Option<Tick> = None;
-    let mut bump = |start: Tick, end: Tick| {
+    let mut first_attack = Tick(i64::MAX);
+    let mut bump = |start: Tick, end: Tick, attack: Tick| {
         if end > start {
+            first_attack = first_attack.min(attack);
             min_start = Some(min_start.map_or(start, |cur| cur.min(start)));
             max_end = Some(max_end.map_or(end, |cur| cur.max(end)));
         }
@@ -987,7 +996,8 @@ fn track_audible_span(
                     .entry(id)
                     .or_insert_with(|| purloom_engine::playback_clip_end(project, id, Some(view)))
                 {
-                    bump(start.max(clip.start), end.min(stop));
+                    let onset = start.max(clip.start);
+                    bump(onset, end.min(stop), onset);
                 }
             }
         }
@@ -995,32 +1005,52 @@ fn track_audible_span(
     for clip in project.clips_on_track(track_id) {
         if !take_sources.contains(&clip.id) && !muted(clip.id) {
             if let Some(end) = purloom_engine::playback_clip_end(project, clip.id, Some(view)) {
-                bump(clip.start, end);
+                bump(clip.start, end, clip.start);
             }
         }
     }
 
-    for nc in project.track_note_clips(track_id) {
-        let clip_end = nc.start.0.saturating_add(nc.length.0);
-        let mut clip_has_audible_note = false;
-        let mut clip_note_end = nc.start.0;
-        for note in nc.notes() {
-            if note.start.0 < nc.length.0 && note.length.0 > 0 {
-                let n_start = nc.start.0.saturating_add(note.start.0);
-                let n_end = n_start.saturating_add(note.length.0).min(clip_end);
-                if n_end > n_start {
-                    clip_has_audible_note = true;
-                    clip_note_end = clip_note_end.max(n_end);
+    let note_takes = purloom_engine::note_take_spans(project, view, track_id);
+    let mut warmup = None;
+    let mut earliest_unused = Tick(i64::MAX);
+    for clip in project.track_note_clips(track_id) {
+        match note_takes.get(&clip.id).copied() {
+            Some(Some((start, end))) => {
+                bump(start, end, start);
+
+                warmup = Some(warmup.map_or(clip.start, |old: Tick| old.min(clip.start)));
+            }
+            Some(None) => earliest_unused = earliest_unused.min(clip.start),
+            None => {
+                if let Some(note) = clip.notes().first().filter(|note| note.start < clip.length) {
+                    bump(
+                        clip.start,
+                        clip.start + clip.length,
+                        clip.start + note.start,
+                    );
                 }
             }
-        }
-        if clip_has_audible_note {
-            bump(nc.start, Tick(clip_note_end.max(clip_end)));
         }
     }
 
     match (min_start, max_end) {
-        (Some(start), Some(end)) if end > start => Some((start, end)),
+        (Some(mut start), Some(end)) if end > start => {
+            if start > Tick(0) && (warmup.is_some() || earliest_unused < start) {
+                let guard = (i64::from(view.rate()) * i64::from(project.edge_fades().length_us)
+                    + 500_000)
+                    / 1_000_000;
+                if guard > 0 && (tail_frames > 0 || view.frame_at(end) - view.frame_at(start) > 1) {
+                    start = view
+                        .tick_at(view.frame_at(first_attack) - guard)
+                        .clamp(Tick(0), start);
+                }
+            }
+            Some(TrackSpan {
+                start,
+                end,
+                warmup: warmup.unwrap_or(start).min(start),
+            })
+        }
         _ => None,
     }
 }
@@ -1219,8 +1249,10 @@ fn mask_isolated_track_to_range(
     loop_inputs: &BTreeSet<ClipId>,
     take_inputs: &BTreeSet<ClipId>,
     view: &purloom_core::RateMap,
-) -> Result<bool, FreezeError> {
-    let mut has_audible = false;
+) -> Result<Option<Tick>, FreezeError> {
+    let mut earliest = None;
+    let mut include =
+        |tick: Tick| earliest = Some(earliest.map_or(tick, |old: Tick| old.min(tick)));
 
     let audio_clips: Vec<Clip> = isolated.clips_on_track(track_id).copied().collect();
     for clip in audio_clips {
@@ -1260,11 +1292,20 @@ fn mask_isolated_track_to_range(
                 .apply(Command::Batch(commands))
                 .map_err(|e| FreezeError::Render(e.to_string()))?;
         }
-        has_audible = true;
+        include(clip.start);
     }
 
+    let note_takes = purloom_engine::note_take_spans(isolated, view, track_id);
     let note_clips: Vec<NoteClip> = isolated.track_note_clips(track_id).cloned().collect();
     for nc in note_clips {
+        match note_takes.get(&nc.id).copied() {
+            Some(None) => continue,
+            Some(Some((start, end))) if start >= start_tick && end <= end_tick => {
+                include(nc.start);
+                continue;
+            }
+            _ => {}
+        }
         let mut removed = Vec::new();
         let mut shortened = Vec::new();
         let limit = nc.length.0.min(end_tick.0 - nc.start.0);
@@ -1274,7 +1315,7 @@ fn mask_isolated_track_to_range(
                 removed.push(note.id);
                 continue;
             }
-            has_audible = true;
+            include(nc.start + note.start);
             if end < note.start.0 + note.length.0 {
                 shortened.push(purloom_core::Note {
                     length: Tick(end - note.start.0),
@@ -1300,7 +1341,7 @@ fn mask_isolated_track_to_range(
         }
     }
 
-    Ok(has_audible)
+    Ok(earliest)
 }
 
 fn replay_fx(studio: &Studio, track: &purloom_core::Track) -> Result<Vec<DeviceId>, FreezeError> {
@@ -1937,7 +1978,11 @@ impl Studio {
             .tempo_map()
             .at_rate(rate)
             .map_err(|err| FreezeError::Render(err.to_string()))?;
-        let (start_tick, content_end_tick) = track_audible_span(&self.project, track_id, &view)
+        let TrackSpan {
+            start: start_tick,
+            end: content_end_tick,
+            warmup,
+        } = track_audible_span(&self.project, track_id, &view, tail_frames)
             .ok_or(FreezeError::EmptyTrack(track_id))?;
         let start_frame = view.frame_at(start_tick).max(0);
         let content_end_frame = view.frame_at(content_end_tick);
@@ -1967,7 +2012,7 @@ impl Studio {
             start_frame,
             total_frames,
             options.asset_budget_bytes,
-            0,
+            (start_frame - view.frame_at(warmup).max(0)) as u64,
             Vec::new(),
             None,
             OfflineInputStops::default(),
@@ -2536,7 +2581,7 @@ impl Studio {
         );
         let selection =
             (!selected.is_empty() && !take_inputs.is_empty()).then(|| isolated.snapshot());
-        let has_audible = mask_isolated_track_to_range(
+        let earliest = mask_isolated_track_to_range(
             &mut isolated,
             track_id,
             start_tick,
@@ -2544,23 +2589,15 @@ impl Studio {
             &loop_inputs,
             &take_inputs,
             &view,
-        )?;
-        if !has_audible {
-            return Err(FreezeError::EmptyTrack(track_id));
-        }
+        )?
+        .ok_or(FreezeError::EmptyTrack(track_id))?
+        .min(start_tick);
         let replacing_notes = if matches!(&target, BounceTarget::ReplaceOnTrack) {
             isolate_pre_fx_audio(self, &mut isolated, track_id)?
         } else {
             None
         };
 
-        let earliest = isolated
-            .track_note_clips(track_id)
-            .flat_map(|nc| nc.notes().iter().map(move |n| Tick(nc.start.0 + n.start.0)))
-            .chain(isolated.clips_on_track(track_id).map(|c| c.start))
-            .min()
-            .unwrap_or(start_tick)
-            .min(start_tick);
         let preroll = (start_frame - view.frame_at(earliest).max(0)) as u64;
         let content_frames = (end_frame - start_frame) as u64;
         let total_frames = content_frames.saturating_add(tail_frames);
@@ -3060,7 +3097,10 @@ impl Studio {
             .tempo_map()
             .at_rate(self.project.preferred_sample_rate())
             .map_err(|err| FreezeError::Render(err.to_string()))?;
-        track_audible_span(&self.project, track, &view).ok_or(FreezeError::EmptyTrack(track))
+        let (_, tail_frames) = FreezeOptions::default().validate(view.rate())?;
+        let span = track_audible_span(&self.project, track, &view, tail_frames)
+            .ok_or(FreezeError::EmptyTrack(track))?;
+        Ok((span.start, span.end))
     }
 
     pub fn bounce_selection_or_track(

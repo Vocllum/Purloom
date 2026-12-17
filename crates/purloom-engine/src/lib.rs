@@ -35,12 +35,12 @@ pub use compile::{
     compile_live_with_insert_layout, compile_live_with_plugin_latencies, compile_sidechain_plan,
     compile_sidechain_plan_with_taps, compile_track, compile_with_edge_fade,
     compile_with_event_limit, compile_with_plugin_latencies, compile_with_policy, compute_flat_pdc,
-    flatten, flatten_with_cross_mod, keeps_arrangement_edges, place_clip, playback_clip_end,
-    prepare_assets, Budget, CompileError, Compiled, CompiledMixerMod, CompiledSidechainPlan,
-    CompiledSidechainRoute, CrossDeviceModRoute, CrossModFlattenResult, Diagnostic, DiagnosticKind,
-    FlatPdcPlan, LanePlan, MixerModTarget, OfflineLoopEnd, OfflineTakeEnd, Placement, Severity,
-    SidechainTap, SidechainTapOverride, SidechainTargetKind, Subject, TrackBuild,
-    TrackPdcBreakdown, EDGE_FADE_MS,
+    flatten, flatten_with_cross_mod, keeps_arrangement_edges, note_take_spans, place_clip,
+    playback_clip_end, prepare_assets, Budget, CompileError, Compiled, CompiledMixerMod,
+    CompiledSidechainPlan, CompiledSidechainRoute, CrossDeviceModRoute, CrossModFlattenResult,
+    Diagnostic, DiagnosticKind, FlatPdcPlan, LanePlan, MixerModTarget, OfflineLoopEnd,
+    OfflineTakeEnd, Placement, Severity, SidechainTap, SidechainTapOverride, SidechainTargetKind,
+    Subject, TrackBuild, TrackPdcBreakdown, EDGE_FADE_MS,
 };
 pub(crate) use compile::{compile_with_insert_layout, routed_audible};
 pub use compile::{

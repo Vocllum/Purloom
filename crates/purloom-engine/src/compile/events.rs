@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
+
 use purloom_core::{
-    eval_curve_segment, ClipId, ExprBreakpoint, NoteClip, Project, RateMap, SegmentCurve, Tick,
-    TrackId,
+    eval_curve_segment, ClipId, ExprBreakpoint, NoteClip, NoteExpression, Project, RateMap,
+    SegmentCurve, Tick, TrackId,
 };
 use purloom_devices::modulator::CONTROL_FRAMES;
 use purloom_devices::EventKind;
@@ -27,6 +29,92 @@ fn deterministic_chance(note_id: u64, clip_id: u64) -> f32 {
     ((x >> 40) as f32) / ((1u64 << 24) as f32)
 }
 
+fn selected_by_chance(note: u64, clip: ClipId, expression: Option<&NoteExpression>) -> bool {
+    !expression.is_some_and(|expr| {
+        expr.chance <= 0.0
+            || (expr.chance < 1.0 && deterministic_chance(note, clip.0) >= expr.chance)
+    })
+}
+
+fn note_take_windows(project: &Project, track: TrackId) -> BTreeMap<ClipId, Vec<(Tick, Tick)>> {
+    let mut windows = BTreeMap::<ClipId, Vec<(Tick, Tick)>>::new();
+    for lane in project
+        .take_lanes()
+        .values()
+        .filter(|lane| lane.track == track)
+    {
+        if let Some(source) = lane
+            .source_clip
+            .filter(|&id| project.note_clip(id).is_some())
+        {
+            windows.entry(source).or_default();
+        }
+        for &(start, end, source) in &lane.active_ranges {
+            if start < end && project.note_clip(source).is_some() {
+                windows.entry(source).or_default().push((start, end));
+            }
+        }
+    }
+    for ranges in windows.values_mut() {
+        ranges.sort_unstable();
+        ranges.dedup_by(|next, previous| {
+            if next.0 > previous.1 {
+                return false;
+            }
+            previous.1 = previous.1.max(next.1);
+            true
+        });
+    }
+    windows
+}
+
+/// Omitted clips are ordinary; a present clip with no span is an unused take.
+pub fn note_take_spans(
+    project: &Project,
+    rates: &RateMap,
+    track: TrackId,
+) -> BTreeMap<ClipId, Option<(Tick, Tick)>> {
+    let windows = note_take_windows(project, track);
+    if windows.is_empty() {
+        return BTreeMap::new();
+    }
+    let limit = rates.ceil_tick_at(MAX_PLAN_FRAMES);
+    let mut spans = BTreeMap::new();
+    for (id, ranges) in windows {
+        let Some(clip) = project.note_clip(id) else {
+            continue;
+        };
+        let clip_end = (clip.start + clip.length).min(limit);
+        let mut start = clip_end;
+        let mut end = clip.start;
+        let mut last_on = clip.start;
+        for note in clip.notes() {
+            let on = clip.start + note.start;
+            if on >= clip_end || ranges.is_empty() {
+                break;
+            }
+            let off = (on + note.length).min(clip_end);
+            let first = ranges.partition_point(|&(_, stop)| stop <= on);
+            let after = ranges.partition_point(|&(at, _)| at < off);
+            if first >= after
+                || note.id.0 & LIVE_NOTE_BIT != 0
+                || !selected_by_chance(note.id.0, id, project.note_expression(note.id))
+            {
+                continue;
+            }
+            let (from, to) = ranges[after - 1];
+            start = start.min(ranges[first].0.max(clip.start));
+            end = end.max(to.min(clip_end));
+            last_on = last_on.max(from.max(on));
+        }
+        if end > start && rates.frame_at(last_on) == rates.frame_at(end) {
+            end = rates.ceil_tick_at(rates.frame_at(last_on) + 1);
+        }
+        spans.insert(id, (end > start).then_some((start, end)));
+    }
+    spans
+}
+
 pub fn compile_events(project: &Project, rates: &RateMap, track: TrackId) -> EventTable {
     compile_events_within(project, rates, track, MAX_TABLE_EVENTS).0
 }
@@ -39,40 +127,17 @@ pub fn compile_events_within(
     track: TrackId,
     limit: usize,
 ) -> (EventTable, bool) {
-    let mut take_windows = std::collections::BTreeMap::<ClipId, Vec<(Tick, Tick)>>::new();
-    for lane in project
-        .take_lanes()
-        .values()
-        .filter(|lane| lane.track == track)
-    {
-        if let Some(source) = lane.source_clip {
-            take_windows.entry(source).or_default();
-        }
-        for &(start, end, source) in &lane.active_ranges {
-            if start < end {
-                take_windows.entry(source).or_default().push((start, end));
-            }
-        }
-    }
+    let take_windows = note_take_windows(project, track);
     let mut gates = Vec::new();
     let mut mpe = Vec::new();
     for clip in project.track_note_clips(track) {
-        let Some(windows) = take_windows.get_mut(&clip.id) else {
-            extend_gates(project, &mut gates, &mut mpe, rates, clip);
-            continue;
-        };
-        windows.sort_unstable();
-        let Some((&(mut start, mut end), rest)) = windows.split_first() else {
-            continue;
-        };
-        for &(next_start, next_end) in rest {
-            if next_start > end {
+        if let Some(windows) = take_windows.get(&clip.id) {
+            for &(start, end) in windows {
                 extend_gates_range(project, &mut gates, &mut mpe, rates, clip, start, end);
-                start = next_start;
             }
-            end = end.max(next_end);
+        } else {
+            extend_gates(project, &mut gates, &mut mpe, rates, clip);
         }
-        extend_gates_range(project, &mut gates, &mut mpe, rates, clip, start, end);
     }
     event_table(gates, mpe, limit)
 }
@@ -265,12 +330,8 @@ fn extend_gates_range(
             continue;
         }
         let expr = project.note_expression(note.id);
-        if let Some(expr) = expr {
-            if expr.chance <= 0.0
-                || (expr.chance < 1.0 && deterministic_chance(note.id.0, clip.id.0) >= expr.chance)
-            {
-                continue;
-            }
+        if !selected_by_chance(note.id.0, clip.id, expr) {
+            continue;
         }
         let on = rates.frame_at(Tick(start));
         if on >= MAX_PLAN_FRAMES {

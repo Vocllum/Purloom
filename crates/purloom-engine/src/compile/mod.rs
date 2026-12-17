@@ -35,7 +35,7 @@ mod upgrade;
 use crate::bus::clip_switch::ClipOrigins;
 pub use connection::check_connection;
 pub use diagnostics::{Diagnostic, DiagnosticKind, Severity, Subject};
-pub use events::{compile_events, compile_events_within};
+pub use events::{compile_events, compile_events_within, note_take_spans};
 pub use flatten::{
     compile_sidechain_plan, compile_sidechain_plan_with_taps, compute_flat_pdc, flatten,
     flatten_with_cross_mod, CompiledMixerMod, CompiledSidechainPlan, CompiledSidechainRoute,

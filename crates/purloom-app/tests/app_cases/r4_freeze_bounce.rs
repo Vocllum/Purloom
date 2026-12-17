@@ -21,6 +21,8 @@ use purloom_engine::{
 mod frozen_print_edges;
 #[path = "loop_print.rs"]
 mod loop_print;
+#[path = "note_take_print.rs"]
+mod note_take_print;
 
 struct TempDir(PathBuf);
 
