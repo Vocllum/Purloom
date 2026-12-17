@@ -1,9 +1,8 @@
 use crate::legacy_domain::views::ArrangementAction;
 use purloom_core::{
     ClipId, Command as CoreCommand, KeySignatureSpec, LauncherSlot, LoopRange, Meter, MeterMap,
-    NewNote, Tempo, TempoMap, Tick, TrackId, TrackKind, MAX_TIME, PPQ,
+    Tempo, TempoMap, Tick, TrackId, TrackKind, MAX_TIME,
 };
-use purloom_engine::{CapturedMidiEvent, MidiParse};
 use purloom_features::V2Action;
 
 use crate::studio::{
@@ -12,6 +11,8 @@ use crate::studio::{
 use crate::AppAction;
 
 use super::{default_view_ctx, ActiveGesture, V2Controller};
+
+mod captured_notes;
 
 fn default_recording_route(choices: RecordingInputChoices) -> Result<InputRoute, String> {
     let devices = match choices {
@@ -396,10 +397,7 @@ impl V2Controller {
             V2Action::TriggerCountInRecord { bars } => {
                 self.trigger_count_in_record(*bars);
             }
-            V2Action::CaptureMidi => {
-                let sr = self.workbench.vm.audio_summary.sample_rate.max(8_000);
-                self.capture_retrospective_midi(&[], sr);
-            }
+            V2Action::CaptureMidi => self.capture_retrospective_midi(),
             V2Action::LoopSelectedRange {
                 start_tick,
                 end_tick,
@@ -695,158 +693,109 @@ impl V2Controller {
         }
     }
 
-    #[allow(dead_code)]
-    pub(super) fn capture_retrospective_midi(
-        &mut self,
-        events: &[CapturedMidiEvent],
-        sample_rate: u32,
-    ) {
+    fn capture_retrospective_midi(&mut self) {
+        use purloom_engine::MidiCaptureError;
         self.finish_active_gesture();
         if !self.studio.is_open() {
-            self.record_error("no project is open");
+            self.record_error("请先打开工程。");
             return;
         }
-        let target_track = self
-            .studio
-            .armed_midi_track()
-            .filter(|&id| {
-                self.studio
-                    .project()
-                    .track(id)
-                    .is_some_and(|t| t.kind == TrackKind::AudioOrInstrument)
-            })
-            .or_else(|| {
-                let sel = TrackId(self.workbench.vm.selected_track_id);
-                self.studio
-                    .project()
-                    .track(sel)
-                    .filter(|t| t.kind == TrackKind::AudioOrInstrument)
-                    .map(|t| t.id)
-            })
-            .or_else(|| {
-                self.studio
-                    .project()
-                    .tracks()
-                    .iter()
-                    .find(|t| t.kind == TrackKind::AudioOrInstrument)
-                    .map(|t| t.id)
-            });
-        let Some(track) = target_track else {
-            self.record_error("no audio/instrument track available for Capture MIDI");
+        let Some(track) = self.studio.armed_midi_track() else {
+            self.record_error("请先在乐器轨开启 MIDI 输入，再演奏要捕获的内容。");
             return;
         };
-
-        let mut note_events: Vec<(u64, u8, u8, u8, bool)> = Vec::new();
-        for ev in events {
-            if let MidiParse::Event { status, data } = ev.msg {
-                let kind = status & 0xF0;
-                let ch = status & 0x0F;
-                let pitch = data[0].min(127);
-                let vel = data[1].min(127);
-                if kind == 0x90 && vel > 0 {
-                    note_events.push((ev.sample_pos, ch, pitch, vel, true));
-                } else if kind == 0x80 || (kind == 0x90 && vel == 0) {
-                    note_events.push((ev.sample_pos, ch, pitch, 0, false));
+        let recent = match self.studio.recent_midi(track) {
+            Ok(Some(recent)) => recent,
+            Ok(None) => {
+                self.record_notice("还没有可捕获的 MIDI 演奏。");
+                return;
+            }
+            Err(MidiCaptureError::Unavailable) => {
+                self.record_error("MIDI 输入尚未连接到可用的乐器轨。");
+                return;
+            }
+            Err(MidiCaptureError::Overflow) => {
+                self.record_error("MIDI 输入有丢失，未创建片段。请重新演奏后再试。");
+                return;
+            }
+        };
+        match self.insert_captured_midi(track, &recent.events, recent.rate) {
+            Ok(0) => self.record_notice("最近的 MIDI 输入中没有音符。"),
+            Ok(count) => {
+                self.studio.consume_midi(&recent);
+                if recent.truncated {
+                    self.record_notice(format!(
+                        "演奏超过回溯容量，仅从最近的 {} 条消息中捕获了 {count} 个音符。",
+                        recent.events.len()
+                    ));
+                } else {
+                    self.record_notice(format!("已捕获 {count} 个 MIDI 音符。"));
                 }
             }
+            Err(message) => self.record_error(message),
         }
-        if !note_events.iter().any(|(_, _, _, _, is_on)| *is_on) {
-            self.record_notice("No recent MIDI performance to capture");
-            return;
-        }
-        note_events.sort_by_key(|e| e.0);
+    }
 
-        let sr = f64::from(sample_rate.max(8_000));
-        let bpm = self.workbench.vm.bpm.clamp(20.0, 400.0);
-        let ticks_per_sample = (bpm / 60.0) * (PPQ as f64) / sr;
-        let base_sample = note_events[0].0;
-        let last_sample = note_events.last().map_or(base_sample, |e| e.0);
-        let default_note_len = (PPQ / 2).max(120);
-
-        let mut active: [Option<(i64, u8)>; 16 * 128] = [None; 16 * 128];
-        let mut built_notes: Vec<NewNote> = Vec::new();
-        for (sample_pos, ch, pitch, vel, is_on) in note_events {
-            let rel_ticks = (((sample_pos.saturating_sub(base_sample)) as f64) * ticks_per_sample)
-                .round() as i64;
-            let idx = usize::from(ch) * 128 + usize::from(pitch);
-            if is_on {
-                if let Some((start_t, prev_vel)) = active[idx].take() {
-                    let len = (rel_ticks - start_t).max(30);
-                    built_notes.push(NewNote {
-                        start: Tick(start_t.max(0)),
-                        length: Tick(len),
-                        key: pitch,
-                        velocity: prev_vel,
-                    });
-                }
-                active[idx] = Some((rel_ticks.max(0), vel.clamp(1, 127)));
-            } else if let Some((start_t, prev_vel)) = active[idx].take() {
-                let len = (rel_ticks - start_t).max(30);
-                built_notes.push(NewNote {
-                    start: Tick(start_t.max(0)),
-                    length: Tick(len),
-                    key: pitch,
-                    velocity: prev_vel,
-                });
-            }
+    fn insert_captured_midi(
+        &mut self,
+        track: TrackId,
+        events: &[purloom_engine::CapturedMidiEvent],
+        sample_rate: u32,
+    ) -> Result<usize, String> {
+        let project = self.studio.project();
+        if project
+            .track(track)
+            .is_none_or(|t| t.kind != TrackKind::AudioOrInstrument)
+        {
+            return Err("找不到原来接收 MIDI 的乐器轨。".into());
         }
-        let end_rel_ticks =
-            (((last_sample.saturating_sub(base_sample)) as f64) * ticks_per_sample).round() as i64;
-        for (idx, held) in active.iter().enumerate() {
-            if let Some((start_t, vel)) = *held {
-                let pitch = (idx % 128) as u8;
-                let len = (end_rel_ticks - start_t).max(default_note_len);
-                built_notes.push(NewNote {
-                    start: Tick(start_t.max(0)),
-                    length: Tick(len),
-                    key: pitch,
-                    velocity: vel,
-                });
-            }
-        }
-        if built_notes.is_empty() {
-            self.record_notice("No recent MIDI performance to capture");
-            return;
-        }
-        built_notes.sort_by_key(|n| (n.start.0, n.key));
-
-        let bar = self.studio.bar_ticks().max(PPQ);
-        let max_end = built_notes
+        let map = project
+            .tempo_map()
+            .at_rate(sample_rate)
+            .map_err(|err| err.to_string())?;
+        let start = self.studio.playhead_tick();
+        let rows = captured_notes::captured_notes(events, &map, start)?;
+        let Some(end) = rows
             .iter()
-            .map(|n| n.start.0.saturating_add(n.length.0))
+            .map(|(note, _)| note.start.0 + note.length.0)
             .max()
-            .unwrap_or(bar);
-        let clip_len_ticks = ((max_end + bar - 1) / bar).max(1) * bar;
-        let clip_start = Tick(self.studio.playhead_tick().0.clamp(0, MAX_TIME - 1));
-
-        let grouped = self.studio.begin_edit_group().is_ok();
-        let created = self
-            .studio
-            .create_note_clip(track, clip_start, Tick(clip_len_ticks));
-        match created {
-            Ok(clip_id) => {
-                let note_count = built_notes.len();
-                let add_applied = self.studio.commit(CoreCommand::AddNotes {
-                    clip: clip_id,
-                    notes: built_notes,
+        else {
+            return Ok(0);
+        };
+        let bar = self.studio.bar_ticks().max(1);
+        let length = Tick(((end + bar - 1) / bar * bar).min(MAX_TIME - start.0));
+        let clip = ClipId(project.next_id());
+        let count = rows.len();
+        let (notes, expression): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        let mut batch = vec![
+            CoreCommand::AddNoteClip {
+                track,
+                start,
+                length,
+            },
+            CoreCommand::AddNotes { clip, notes },
+        ];
+        for (index, expression) in expression.into_iter().enumerate() {
+            if expression.is_some() {
+                let id = clip
+                    .0
+                    .checked_add(index as u64 + 1)
+                    .ok_or("工程的音符编号已用尽。")?;
+                batch.push(CoreCommand::SetNoteExpression {
+                    note: purloom_core::NoteId(id),
+                    expression,
                 });
-                if grouped {
-                    let _ = self.studio.end_edit_group();
-                }
-                self.record_applied_message(add_applied.message);
-                self.workbench.vm.selected_track_id = track.0;
-                self.workbench.vm.selected_clip_id = clip_id.0;
-                self.studio.select_v2_track(track);
-                self.studio.select_v2_clip(clip_id);
-                self.record_notice(format!("Captured {note_count} MIDI note(s)"));
-            }
-            Err(applied) => {
-                if grouped {
-                    let _ = self.studio.end_edit_group();
-                }
-                self.record_applied_message(applied.message);
             }
         }
+        let applied = self.studio.commit(CoreCommand::Batch(batch));
+        if !applied.changed {
+            return Err(applied
+                .message
+                .unwrap_or_else(|| "未能创建 MIDI 片段，原演奏已保留。".to_owned()));
+        }
+        self.studio.select_v2_track(track);
+        self.select_clip_in_app(clip.0);
+        Ok(count)
     }
 }
 
@@ -954,6 +903,7 @@ mod tests {
     use super::*;
     use crate::studio::Services;
     use crate::v2_app::V2HeadlessApp;
+    use purloom_engine::{CapturedMidiEvent, MidiParse};
 
     #[test]
     fn launcher_slot_copy_clear_quantize_and_follow_action_handlers_validate_and_mutate() {
@@ -1049,8 +999,20 @@ mod tests {
             },
         ];
 
-        app.controller_mut()
-            .capture_retrospective_midi(&events, 48_000);
+        let track = app
+            .studio()
+            .project()
+            .tracks()
+            .iter()
+            .find(|t| t.kind == TrackKind::AudioOrInstrument)
+            .unwrap()
+            .id;
+        assert_eq!(
+            app.controller_mut()
+                .insert_captured_midi(track, &events, 48_000)
+                .unwrap(),
+            2
+        );
         let new_cid = ClipId(app.vm().selected_clip_id);
         let nc = app
             .studio()

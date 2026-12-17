@@ -931,6 +931,33 @@ impl PlaybackPort for LivePlayback {
         Ok(())
     }
 
+    fn drain_midi_capture(&mut self) -> bool {
+        !self.restart_pending()
+            && self
+                .session
+                .as_mut()
+                .is_some_and(|s| s.drain_midi_capture())
+    }
+
+    fn recent_midi(
+        &mut self,
+        track: TrackId,
+    ) -> Result<Option<purloom_engine::RecentMidi>, purloom_engine::MidiCaptureError> {
+        if self.restart_pending() {
+            return Err(purloom_engine::MidiCaptureError::Unavailable);
+        }
+        self.session
+            .as_mut()
+            .ok_or(purloom_engine::MidiCaptureError::Unavailable)?
+            .recent_midi(track.0)
+    }
+
+    fn consume_midi(&mut self, recent: &purloom_engine::RecentMidi) {
+        if let Some(session) = self.session.as_mut() {
+            session.consume_midi(recent);
+        }
+    }
+
     fn midi_routing(&self) -> MidiRouting {
         let routing = match self.session.as_ref() {
             Some(session) => session.midi_routing(),

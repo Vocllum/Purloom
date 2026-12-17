@@ -1,3 +1,5 @@
+use purloom_engine::{ArmedMidiCapture, MidiCaptureError, RecentMidi};
+
 use super::{Host, Session, SessionState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +45,65 @@ impl Session {
             if let Some(host) = self.host.as_mut() {
                 host.flush_arm(self.midi_arm);
             }
+        }
+        let _ = self.midi_history();
+    }
+
+    fn capture_track(&self) -> Option<u64> {
+        let track = self.midi_arm?;
+        let host = self.host.as_ref()?;
+        (self.midi_routing() == MidiRouting::Routed
+            && !host.stream.released()
+            && host.telemetry.recording_cutoff_ns().is_none())
+        .then_some(track)
+    }
+
+    pub(super) fn midi_history(&mut self) -> Option<&mut ArmedMidiCapture> {
+        let track = self.capture_track();
+        let history = self.host.as_mut()?.history.as_mut()?;
+        history.arm(track);
+        Some(history)
+    }
+
+    pub(super) fn poll_midi_inputs(&mut self) {
+        let track = self.capture_track();
+        if let Some(inputs) = self.midi.as_mut() {
+            let history = self.host.as_mut().and_then(|host| host.history.as_mut());
+            inputs.poll_connections(|| {
+                if let Some(history) = history {
+                    history.arm(None);
+                    history.arm(track);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn drain_midi_capture(&mut self) -> bool {
+        if !self.midi.as_ref().is_some_and(|m| m.has_connections())
+            || self.capture_track().is_none()
+        {
+            return false;
+        }
+        if let Some(history) = self.host.as_mut().and_then(|host| host.history.as_mut()) {
+            history.poll();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn recent_midi(
+        &mut self,
+        track: u64,
+    ) -> Result<Option<RecentMidi>, MidiCaptureError> {
+        self.poll_midi_inputs();
+        self.midi_history()
+            .ok_or(MidiCaptureError::Unavailable)?
+            .snapshot(track)
+    }
+
+    pub(crate) fn consume_midi(&mut self, recent: &RecentMidi) {
+        if let Some(history) = self.midi_history() {
+            history.consume(recent);
         }
     }
 

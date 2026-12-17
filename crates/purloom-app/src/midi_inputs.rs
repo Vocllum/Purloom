@@ -79,13 +79,21 @@ impl MidiInputs {
         self.ports = Some(ports);
         self.refused.clear();
         self.over_capacity.clear();
-        self.scan();
+        self.scan(|| {});
     }
 
     /// Scans for new and vanished ports when the scan interval has passed.
     pub fn poll(&mut self) {
+        self.poll_connections(|| {});
+    }
+
+    pub(crate) fn has_connections(&self) -> bool {
+        !self.connected.is_empty()
+    }
+
+    pub(crate) fn poll_connections(&mut self, disconnected: impl FnOnce()) {
         if self.clock.now_ns() >= self.next_scan_ns {
-            self.scan();
+            self.scan(disconnected);
         }
     }
 
@@ -210,7 +218,7 @@ impl MidiInputs {
         std::mem::take(&mut self.notices)
     }
 
-    fn scan(&mut self) {
+    fn scan(&mut self, disconnected: impl FnOnce()) {
         self.next_scan_ns = self.clock.now_ns().saturating_add(SCAN_INTERVAL_NS);
         let Self {
             backend,
@@ -249,9 +257,14 @@ impl MidiInputs {
             }
         }
         *connected = kept;
+        let removed = !vanished.is_empty();
         for connected in vanished {
             notices.push(format!("MIDI input {} disconnected", connected.name));
             release(ports, connected);
+        }
+        // A newly connected driver may deliver its first callback inside connect().
+        if removed {
+            disconnected();
         }
         refused.retain(|id| listed.iter().any(|port| port.id == *id));
         over_capacity.retain(|id| listed.iter().any(|port| port.id == *id));
@@ -270,11 +283,13 @@ impl MidiInputs {
             };
             over_capacity.remove(&port.id);
             match backend.connect(&port.id, sender) {
-                Ok(connection) => connected.push(Connected {
-                    id: port.id.clone(),
-                    name: port.name.clone(),
-                    connection,
-                }),
+                Ok(connection) => {
+                    connected.push(Connected {
+                        id: port.id.clone(),
+                        name: port.name.clone(),
+                        connection,
+                    });
+                }
                 Err((error, sender)) => {
                     drop(ports.return_sender(sender.slot(), sender));
                     notices.push(format!("cannot open MIDI input {}: {error}", port.name));

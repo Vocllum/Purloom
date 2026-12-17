@@ -89,6 +89,7 @@ const RESTART_DURING_TAKE: &str =
     "audio output was not restarted: a recording take is not finished";
 const POLL_INTERVAL: f64 = 0.1;
 const MIDI_POLL_INTERVAL: f64 = 1.0;
+const MIDI_CAPTURE_INTERVAL: f64 = 1.0 / 30.0;
 const POLL_SLACK: f64 = 1e-9;
 const NOTICES_PER_POLL: usize = 8;
 const RESTART_POLLS: u8 = 12;
@@ -406,6 +407,29 @@ impl Studio {
         self.armed_midi
     }
 
+    pub(crate) fn recent_midi(
+        &mut self,
+        track: TrackId,
+    ) -> Result<Option<purloom_engine::RecentMidi>, purloom_engine::MidiCaptureError> {
+        if !self.is_open()
+            || self.lifecycle.replacing_or_closing()
+            || self.armed_midi != Some(track)
+            || self.midi_routing() != MidiRouting::Routed
+        {
+            return Err(purloom_engine::MidiCaptureError::Unavailable);
+        }
+        self.audio
+            .port()
+            .ok_or(purloom_engine::MidiCaptureError::Unavailable)?
+            .recent_midi(track)
+    }
+
+    pub(crate) fn consume_midi(&mut self, recent: &purloom_engine::RecentMidi) {
+        if let Some(port) = self.audio.port() {
+            port.consume_midi(recent);
+        }
+    }
+
     pub fn midi_routing(&self) -> MidiRouting {
         let routing = self
             .audio
@@ -575,7 +599,18 @@ impl Studio {
             self.poll_meters(now);
             self.audio.last_poll = Some(now);
         }
-        self.polled()
+        let mut result = self.polled();
+        if now.is_finite()
+            && self
+                .audio
+                .port
+                .as_mut()
+                .is_some_and(|p| p.drain_midi_capture())
+        {
+            let drain = now + MIDI_CAPTURE_INTERVAL;
+            result.wake_at = Some(result.wake_at.map_or(drain, |next| next.min(drain)));
+        }
+        result
     }
 
     fn polled(&self) -> Polled {

@@ -172,6 +172,7 @@ struct Host {
     swap_limit: usize,
     armed: Option<u64>,
     arm_refused_at: Option<u64>,
+    history: Option<purloom_engine::ArmedMidiCapture>,
     prev_deadline_misses: u64,
     prev_late_callbacks: u64,
     prev_panics: u64,
@@ -761,8 +762,9 @@ impl Session {
             self.begin_attempt();
         }
         if self.host.is_some() {
-            if let Some(midi) = self.midi.as_mut() {
-                midi.poll();
+            self.poll_midi_inputs();
+            if let Some(history) = self.midi_history() {
+                history.poll();
             }
             self.collect_midi_notices();
         }
@@ -1023,16 +1025,20 @@ impl Session {
         let engine = EngineConfig::new(choice.rate).with_dag_workers(self.dag_workers);
         let swap_limit = engine.plans_in_flight;
         let pump_config = PumpConfig::new(choice.format, choice.channels);
-        let (mut control, pump, ports) =
+        let (mut control, pump, mut ports) =
             match host_with_midi(engine, pump_config, plan, Arc::clone(&self.clock)) {
                 Ok(parts) => parts,
                 Err(error) => return self.fail(error.to_string()),
             };
-        let pump = if self.midi_fallback {
+        let mut pump = if self.midi_fallback {
             pump
         } else {
             pump.without_midi_fallback()
         };
+        let history = self
+            .midi
+            .as_ref()
+            .and_then(|_| pump.capture_midi(&mut ports));
         let telemetry = control.telemetry();
         self.restore_intent(&mut control, choice.rate);
         let reported = Arc::clone(&telemetry);
@@ -1067,6 +1073,7 @@ impl Session {
                     swap_limit,
                     armed: None,
                     arm_refused_at: None,
+                    history,
                     prev_deadline_misses: 0,
                     prev_late_callbacks: 0,
                     prev_panics: 0,

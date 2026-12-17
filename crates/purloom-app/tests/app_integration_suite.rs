@@ -28,6 +28,8 @@ mod audio_cpal;
 mod audio_selector;
 #[path = "app_cases/audio_stream.rs"]
 mod audio_stream;
+#[path = "app_cases/capture_midi_live.rs"]
+mod capture_midi_live;
 #[path = "app_cases/crash_recovery_live.rs"]
 mod crash_recovery_live;
 #[path = "app_cases/demo.rs"]

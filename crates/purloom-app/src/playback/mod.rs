@@ -191,6 +191,17 @@ pub trait PlaybackPort {
         false
     }
     fn arm_midi(&mut self, _track: Option<TrackId>) {}
+    /// True when an armed, connected input needs another drain before the ordinary poll.
+    fn drain_midi_capture(&mut self) -> bool {
+        false
+    }
+    fn recent_midi(
+        &mut self,
+        _track: TrackId,
+    ) -> Result<Option<purloom_engine::RecentMidi>, purloom_engine::MidiCaptureError> {
+        Err(purloom_engine::MidiCaptureError::Unavailable)
+    }
+    fn consume_midi(&mut self, _recent: &purloom_engine::RecentMidi) {}
     fn set_dag_workers(&mut self, _workers: usize) {}
     fn rebase_media_root(&mut self, _folder: &std::path::Path) {}
     fn set_bus_plugins(&mut self, _bus: u64, _slots: Vec<HostedPluginSlot>) -> Result<(), String> {
