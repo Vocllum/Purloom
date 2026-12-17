@@ -436,11 +436,10 @@ impl MidiIntake {
     }
 
     pub(crate) fn collect(&mut self, window: &Window, telemetry: &Telemetry) {
-        // Real-time: audio thread. No allocation or locks; at most MAX_MIDI_EVENTS_PER_CALLBACK events,
-        // each found with one peek per port.
+        // Real-time: one peek per port per iteration, even when a message isn't staged.
         self.count = 0;
         let (origin, origin_frames) = window.previous.unwrap_or((window.now_ns, 0));
-        while self.count < MAX_MIDI_EVENTS_PER_CALLBACK {
+        for _ in 0..MAX_MIDI_EVENTS_PER_CALLBACK {
             let requested = self.sound_off.load(Ordering::Acquire);
             let queued = self.earliest(window.now_ns);
             if let Some(time_ns) = due_request(requested, queued, window.now_ns) {

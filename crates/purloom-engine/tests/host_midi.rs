@@ -823,6 +823,99 @@ fn the_cap_counts_events_over_all_ports_after_merging() {
     }
 }
 
+const NON_LIVE_MIDI_MESSAGES: [&[u8]; 4] = [
+    &[0xE0, 0, 64],
+    &[0xD0, 75],
+    &[0xA0, 60, 81],
+    &[0xB0, 74, 90],
+];
+
+#[test]
+fn non_live_messages_count_towards_the_midi_callback_limit() {
+    let limit = MAX_MIDI_EVENTS_PER_CALLBACK;
+    let config = pluck_config(4);
+    let s0 = NANOS;
+    let callback_ns = 64 * NANOS / u64::from(common::RATE);
+    for count in [limit - 1, limit, 2 * limit] {
+        let mut rig = stereo_rig(config);
+        let mut sender = rig.sender(0);
+        for i in 0..count {
+            let message = NON_LIVE_MIDI_MESSAGES[i % NON_LIVE_MIDI_MESSAGES.len()];
+            send_at(&rig.clock, &mut sender, s0 - 1_000, message);
+        }
+        send_at(&rig.clock, &mut sender, s0 - 1_000, &bytes_on(0, 60, 100));
+        assert_eq!(rig.telemetry.midi_accepted(), (count + 1) as u64);
+
+        let (_engine, mut processor) = live_processor(config);
+        let note_callback = count / limit;
+        let note = [(0, on(0, 60, 100))];
+        for callback in 0..4 {
+            let out = rig.render(s0 + callback as u64 * callback_ns, 64);
+            match callback.cmp(&note_callback) {
+                std::cmp::Ordering::Less => assert!(
+                    is_silent(&out),
+                    "note escaped the raw MIDI cap in callback {callback} after {count} expression messages (peak={})",
+                    peak(&out)
+                ),
+                std::cmp::Ordering::Equal => {
+                    assert!(peak(&out) > 0.0, "deferred note was not played");
+                }
+                std::cmp::Ordering::Greater => {}
+            }
+            let mut expected = [0.0; 128];
+            processor.process_with(
+                &mut expected,
+                if callback == note_callback {
+                    &note
+                } else {
+                    &[]
+                },
+            );
+            assert_bits(
+                &format!("{count} expression messages, callback {callback}"),
+                &expected,
+                &out,
+            );
+        }
+        assert_eq!(rig.telemetry.midi_dropped(), 0);
+    }
+}
+
+#[test]
+fn the_raw_midi_cap_spans_ports_and_retains_the_next_note_in_merge_order() {
+    let config = pluck_config(4);
+    let mut rig = stereo_rig(config);
+    let mut low = rig.sender(2);
+    let mut high = rig.sender(5);
+    let half = MAX_MIDI_EVENTS_PER_CALLBACK / 2;
+    let s0 = NANOS;
+    for i in 0..half {
+        let t = s0 - 100_000 + i as u64 * 200;
+        send_at(&rig.clock, &mut low, t + 100, NON_LIVE_MIDI_MESSAGES[0]);
+        if i + 1 < half {
+            send_at(&rig.clock, &mut high, t, NON_LIVE_MIDI_MESSAGES[3]);
+        }
+    }
+    send_at(&rig.clock, &mut high, s0 - 11, &bytes_on(0, 60, 100));
+    send_at(&rig.clock, &mut low, s0 - 10, &bytes_on(0, 64, 80));
+    assert_eq!(rig.telemetry.midi_accepted(), (2 * half + 1) as u64);
+
+    let (_engine, mut processor) = live_processor(config);
+    for (callback, event) in [on(0, 60, 100), on(0, 64, 80)].into_iter().enumerate() {
+        let now = s0 + callback as u64 * 64 * NANOS / u64::from(common::RATE);
+        let mut expected = [0.0; 128];
+        processor.process_with(&mut expected, &[(0, event)]);
+        let out = rig.render(now, 64);
+        assert!(peak(&out) > 0.0, "callback {callback} lost its note");
+        assert_bits(
+            &format!("cross-port raw MIDI cap, callback {callback}"),
+            &expected,
+            &out,
+        );
+    }
+    assert_eq!(rig.telemetry.midi_dropped(), 0);
+}
+
 #[test]
 fn a_full_queue_drops_the_newest_events_counts_them_and_keeps_the_oldest() {
     let config = pad_config(4);
