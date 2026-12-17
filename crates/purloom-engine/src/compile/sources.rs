@@ -7,7 +7,7 @@ use purloom_audio_io::{
 };
 use purloom_core::{
     clamp_fade_curve, Asset, AssetId, Clip, ClipId, ClipPoolId, Project, RateMap, Tick, WarpPin,
-    WarpStretchMode, PPQ,
+    WarpStretchMode, MAX_TIME, PPQ,
 };
 
 use super::stretch::{Stretch, StretchPass};
@@ -189,6 +189,33 @@ pub(super) fn take_placement(
     Ok(slice)
 }
 
+/// End of the half-open audio span on the engine clock, including extrapolated Warp pins.
+pub fn playback_clip_end(project: &Project, id: ClipId, clock: Option<&RateMap>) -> Option<Tick> {
+    if project
+        .clip_warp_spec(id)
+        .is_none_or(|spec| spec.mode == WarpStretchMode::Off)
+    {
+        return project.clip_end(id);
+    }
+    let clip = project.clips().get(&id)?;
+    let owned;
+    let view = match clock {
+        Some(view) => view,
+        None => {
+            owned = project
+                .tempo_map()
+                .at_rate(project.preferred_sample_rate())
+                .ok()?;
+            &owned
+        }
+    };
+    let slice = take_placement(project, view, clip).ok()?;
+    let end = view.ceil_tick_at(slice.start + slice.frames as i64);
+    Some(Tick(
+        end.0.max(clip.start.0.saturating_add(1)).min(MAX_TIME),
+    ))
+}
+
 pub(super) fn take_extent(
     project: &Project,
     view: &RateMap,
@@ -199,8 +226,12 @@ pub(super) fn take_extent(
         return Ok(0);
     }
     let slice = take_placement(project, view, clip)?;
+    Ok(referenced_prefix(view, slice, ranges))
+}
+
+fn referenced_prefix(view: &RateMap, slice: Placement, ranges: &[(Tick, Tick)]) -> u64 {
     let end = slice.start + slice.frames as i64;
-    Ok(ranges
+    ranges
         .iter()
         .filter_map(|&(lo, hi)| {
             let a = view.frame_at(lo).max(slice.start);
@@ -208,7 +239,7 @@ pub(super) fn take_extent(
             (b > a).then_some((b - slice.start) as u64)
         })
         .max()
-        .unwrap_or(0))
+        .unwrap_or(0)
 }
 
 pub(super) fn clip_muted(project: &Project, id: ClipId) -> bool {
@@ -281,21 +312,26 @@ impl<'a> Sources<'a> {
         view: &RateMap,
         track: purloom_core::TrackId,
         id: ClipId,
+        ranges: &[(Tick, Tick)],
     ) -> Option<Placement> {
         let context = self.take_context?.timing;
         if self.project.clips().contains_key(&id) || clip_muted(context, id) {
             return None;
         }
         let clip = context.clips().get(&id)?;
-        if clip.track != track
-            || (clip.stretch_length.is_some()
-                && context
-                    .clip_warp_spec(id)
-                    .is_none_or(|w| w.mode == WarpStretchMode::Off))
+        let warp = context
+            .clip_warp_spec(id)
+            .is_some_and(|w| w.mode != WarpStretchMode::Off);
+        if clip.track != track || (clip.stretch_length.is_some() && !warp) {
+            return None;
+        }
+        let slice = take_placement(context, view, clip).ok()?;
+        if warp
+            && super::launcher_warp::pcm_failure(referenced_prefix(view, slice, ranges)).is_some()
         {
             return None;
         }
-        take_placement(context, view, clip).ok()
+        Some(slice)
     }
 
     fn resolve(&mut self, id: AssetId, diagnostics: &mut Vec<Diagnostic>) -> Option<&Source<'a>> {

@@ -596,7 +596,7 @@ impl Studio {
             .get(&target_clip_id)
             .copied()
             .ok_or(CompingError::MissingTakeClip(target_clip_id))?;
-        let clip_end = crate::editor::warped_clip_end(&self.project, &target_clip)
+        let clip_end = purloom_engine::playback_clip_end(&self.project, target_clip_id, None)
             .ok_or(CompingError::MissingTakeClip(target_clip_id))?;
         let clamped_start = start_tick.max(target_clip.start);
         let clamped_end = end_tick.min(clip_end);
@@ -702,7 +702,7 @@ impl Studio {
         let lanes = self.take_lanes(track_id);
         let clip_id = resolve_take_lane_clip(&self.project, lanes.get(lane_index)?)?;
         let clip = self.project.clips().get(&clip_id)?;
-        let end = crate::editor::warped_clip_end(&self.project, clip)?;
+        let end = purloom_engine::playback_clip_end(&self.project, clip_id, None)?;
         Some((clip.start, end))
     }
 
@@ -727,7 +727,7 @@ impl Studio {
                     let clip = self.project.clips().get(&clip_id);
                     if let (Some(clip), Some(end)) = (
                         clip,
-                        clip.and_then(|c| crate::editor::warped_clip_end(&self.project, c)),
+                        purloom_engine::playback_clip_end(&self.project, clip_id, None),
                     ) {
                         return vec![CompSegment {
                             lane_index,

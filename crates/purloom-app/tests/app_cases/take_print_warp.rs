@@ -190,3 +190,334 @@ fn a_warped_neighbor_outside_the_print_keeps_both_sides_of_the_seam() {
         assert!(actual[b - a..].iter().all(|&x| x == 0.));
     }
 }
+
+fn choose_warp_clock_take(s: &mut Studio, track: TrackId, clip: ClipId) {
+    let lane = s.take_lanes(track)[0].id;
+    assert!(
+        s.commit(Command::SetCompRegion {
+            take_lane: lane,
+            active_ranges: vec![(Tick(0), Tick(600), clip)],
+        })
+        .changed
+    );
+}
+
+fn editor_after_removing_warp_head(dir: &Path) -> (purloom_app::V2HeadlessApp, TrackId, ClipId) {
+    use purloom_features::V2Action;
+
+    let (mut s, track, clip) = warped(dir, 144, true);
+    choose_warp_clock_take(&mut s, track, clip);
+    purloom_core::save_atomic(s.project(), dir.join("project.purloom")).unwrap();
+    let mut app = purloom_app::V2HeadlessApp::open_folder(dir, Services::headless()).unwrap();
+    app.dispatch_actions(&[
+        V2Action::RemoveWarpMarker {
+            clip_id: clip.0,
+            index: 0,
+        },
+        V2Action::RemoveWarpMarker {
+            clip_id: clip.0,
+            index: 0,
+        },
+    ]);
+    let warp = app.studio().project().clip_warp_spec(clip).unwrap();
+    assert_eq!(warp.mode, WarpStretchMode::RePitch);
+    assert_eq!(
+        warp.pins,
+        [WarpPin {
+            source_frame: 7200,
+            song_tick: Tick(144),
+            locked: true,
+        }]
+    );
+    (app, track, clip)
+}
+
+fn use_partial_take_warp(dir: &Path, pins: &[(u64, i64)]) -> (Studio, TrackId, ClipId) {
+    let (mut s, track, clip) = warped(dir, 600, true);
+    assert!(
+        s.commit(Command::SetClipWarpSpec {
+            clip,
+            warp: Some(ClipWarpSpec {
+                mode: WarpStretchMode::RePitch,
+                pins: pins
+                    .iter()
+                    .map(|&(source_frame, tick)| WarpPin {
+                        source_frame,
+                        song_tick: Tick(tick),
+                        locked: true,
+                    })
+                    .collect(),
+            }),
+        })
+        .changed
+    );
+    (s, track, clip)
+}
+
+fn complete_warp_take_samples(s: &Studio, end_tick: i64) -> Vec<f32> {
+    let rate = SAMPLE_RATE;
+    let view = s.project().tempo_map().at_rate(rate).unwrap();
+    let frames = view.frame_at(Tick(end_tick)) as usize;
+    let mut exact = hear(
+        s.project(),
+        s.folder().unwrap(),
+        rate,
+        0,
+        frames as u64 + 96,
+    );
+    assert!(exact[2 * (frames - 96)..2 * frames]
+        .iter()
+        .any(|sample| sample.abs() > 0.1));
+    assert!(exact[2 * frames..].iter().all(|&sample| sample == 0.));
+    exact.truncate(2 * frames);
+    exact
+}
+
+#[test]
+fn v2_removing_the_head_pin_preserves_the_take_swipe_and_audition_extent() {
+    let temp = TempDir::new("one-warp-pin-swipe");
+    let (mut app, track, clip) = editor_after_removing_warp_head(&temp.0);
+    complete_warp_take_samples(app.studio(), 288);
+    let s = app.studio_mut();
+    assert_eq!(s.take_lane_span(track, 0), Some((Tick(0), Tick(288))));
+    s.set_audition_take_lane(track, Some(0));
+    let audition = s.effective_comp_segments(track);
+    assert_eq!(audition.len(), 1);
+    assert_eq!(
+        (audition[0].clip_id, audition[0].start, audition[0].end),
+        (clip, Tick(0), Tick(288))
+    );
+    s.set_audition_take_lane(track, None);
+    let picked = s.swipe_comp_range(track, 0, Tick(168), Tick(216)).unwrap();
+    assert_eq!((picked.start, picked.end), (Tick(168), Tick(216)));
+}
+
+#[test]
+fn one_warp_endpoint_freezes_all_audible_frames_and_restores_the_same_take() {
+    let temp = TempDir::new("one-warp-pin-freeze");
+    let (mut app, track, clip) = editor_after_removing_warp_head(&temp.0);
+    let s = app.studio_mut();
+    let warp = s.project().clip_warp_spec(clip).unwrap().clone();
+    let expected = complete_warp_take_samples(s, 288);
+    let report = s
+        .freeze_track(
+            track,
+            FreezeOptions::default()
+                .with_sample_rate(SAMPLE_RATE)
+                .with_tail_seconds(0.),
+        )
+        .unwrap();
+    assert_eq!((report.content_end_tick, report.frames), (Tick(288), 7200));
+    let (_, actual) = read_wav_f32(&temp.0.join(report.rel_path));
+    same(&expected, &actual, SAMPLE_RATE);
+    s.unfreeze_track(track).unwrap();
+    let lanes = s.take_lanes(track);
+    let restored = lanes[0].source_clip.unwrap();
+    assert_eq!(s.project().clip_warp_spec(restored), Some(&warp));
+    assert_eq!(lanes[0].active_ranges, [(Tick(0), Tick(600), restored)]);
+    same(&expected, &complete_warp_take_samples(s, 288), SAMPLE_RATE);
+}
+
+#[test]
+fn an_interior_range_after_the_only_warp_pin_prints_the_audible_take() {
+    let temp = TempDir::new("one-warp-pin-range");
+    let (mut app, track, _) = editor_after_removing_warp_head(&temp.0);
+    let reference = complete_warp_take_samples(app.studio(), 288);
+    let (lo, hi) = (168, 216);
+    let actual = print(app.studio_mut(), track, lo, hi, SAMPLE_RATE);
+    let (a, b) = (lo as usize * 50, hi as usize * 50);
+    same(&reference[a..b], &actual[..b - a], SAMPLE_RATE);
+    assert!(actual[b - a..].iter().all(|&sample| sample == 0.));
+}
+
+#[test]
+fn selected_take_bounce_after_removing_the_head_pin_keeps_the_audible_tail() {
+    use purloom_features::{V2Action, ViewMode};
+
+    let temp = TempDir::new("one-warp-pin-bounce");
+    let (mut app, track, clip) = editor_after_removing_warp_head(&temp.0);
+    let expected = complete_warp_take_samples(app.studio(), 288);
+    app.workbench_mut().set_view_mode(ViewMode::Arrange);
+    app.dispatch_actions(&[V2Action::SelectTrack(track.0), V2Action::SelectClip(clip.0)]);
+    app.dispatch_actions(&[V2Action::BounceTrackInPlace {
+        replace_on_track: false,
+    }]);
+    let project = app.studio().project();
+    let printed = project.clips().values().find(|c| c.track != track).unwrap();
+    let (_, actual) = read_wav_f32(&temp.0.join(&project.assets()[&printed.asset].rel_path));
+    assert!(actual.len() >= expected.len());
+    same(&expected, &actual[..expected.len()], SAMPLE_RATE);
+    assert!(actual[expected.len()..].iter().all(|&sample| sample == 0.));
+}
+
+#[test]
+fn a_missing_tail_pin_extrapolates_the_selectable_take_past_its_dry_end() {
+    let temp = TempDir::new("missing-warp-tail-pin");
+    let (mut s, track, _) = use_partial_take_warp(&temp.0, &[(0, 0), (3600, 216)]);
+    let expected = complete_warp_take_samples(&s, 432);
+    assert_eq!(s.take_lane_span(track, 0), Some((Tick(0), Tick(432))));
+    let picked = s.swipe_comp_range(track, 0, Tick(300), Tick(520)).unwrap();
+    assert_eq!((picked.start, picked.end), (Tick(300), Tick(432)));
+    let (lo, hi) = (340, 408);
+    let actual = print(&mut s, track, lo, hi, SAMPLE_RATE);
+    let (a, b) = (lo as usize * 50, hi as usize * 50);
+    same(&expected[a..b], &actual[..b - a], SAMPLE_RATE);
+    assert!(actual[b - a..].iter().all(|&sample| sample == 0.));
+}
+
+#[test]
+fn internal_warp_pins_use_the_extrapolated_origin_and_end_for_audition() {
+    let temp = TempDir::new("interior-warp-pins");
+    let (mut s, track, clip) = use_partial_take_warp(&temp.0, &[(1800, 120), (5400, 336)]);
+    complete_warp_take_samples(&s, 432);
+    s.set_audition_take_lane(track, Some(0));
+    let audition = s.effective_comp_segments(track);
+    assert_eq!(audition.len(), 1);
+    assert_eq!(
+        (audition[0].clip_id, audition[0].start, audition[0].end),
+        (clip, Tick(0), Tick(432))
+    );
+}
+
+#[test]
+fn a_single_far_offset_interior_pin_does_not_create_a_silent_selectable_tail() {
+    let temp = TempDir::new("offset-warp-pin");
+    let (mut s, track, _) = use_partial_take_warp(&temp.0, &[(3600, 480)]);
+    complete_warp_take_samples(&s, 288);
+    assert!(s.swipe_comp_range(track, 0, Tick(300), Tick(360)).is_err());
+    assert_eq!(s.take_lane_span(track, 0), Some((Tick(0), Tick(288))));
+}
+
+fn adjacent_long_warp_take(dir: &Path, pick_end: i64) -> (Studio, TrackId, ClipId) {
+    let (mut s, track, _, _) = takes(dir, 0, ClipMixProps::default(), true);
+    super::adjacent_sources(
+        &mut s,
+        track,
+        &[(0, 144, 144, false), (144, 288, pick_end, false)],
+    );
+    let right = s.active_comp_segments(track)[1].clip_id;
+    assert!(
+        s.commit(Command::SetClipWarpSpec {
+            clip: right,
+            warp: Some(ClipWarpSpec {
+                mode: WarpStretchMode::RePitch,
+                pins: [
+                    WarpPin {
+                        source_frame: 0,
+                        song_tick: Tick(144),
+                        locked: true,
+                    },
+                    WarpPin {
+                        source_frame: 3600,
+                        song_tick: Tick(300_144),
+                        locked: true,
+                    },
+                ]
+                .to_vec(),
+            }),
+        })
+        .changed
+    );
+    (s, track, right)
+}
+
+#[test]
+fn printing_before_a_rejected_warp_take_does_not_invent_a_butt_seam() {
+    use purloom_audio_io::{AssetStore, StretchFailure, DEFAULT_BUDGET_BYTES};
+    use purloom_engine::{
+        compile_with_project_fades, prepare_assets, render_blocks, DiagnosticKind, EngineConfig,
+        ModuleRegistry, Subject,
+    };
+
+    let temp = TempDir::new("omitted-overbudget-warp");
+    let (mut s, track, right) = adjacent_long_warp_take(&temp.0, 300_144);
+    let mut store = AssetStore::new(temp.0.clone(), DEFAULT_BUDGET_BYTES);
+    prepare_assets(s.project(), &mut store, SAMPLE_RATE).unwrap();
+    let full =
+        compile_with_project_fades(s.project(), &store, &ModuleRegistry::builtin(), SAMPLE_RATE)
+            .unwrap();
+    assert!(full.diagnostics.iter().any(|d| {
+        d.subject == Subject::Clip(right)
+            && d.kind
+                == DiagnosticKind::Stretch(StretchFailure::PcmBudget {
+                    needed: 60_000_000,
+                    limit: 48 << 20,
+                })
+    }));
+
+    let mut reference = Vec::new();
+    render_blocks(
+        EngineConfig::new(SAMPLE_RATE),
+        full.plan,
+        0,
+        3600,
+        257,
+        |block| {
+            reference.extend_from_slice(block);
+            Ok::<(), std::convert::Infallible>(())
+        },
+    )
+    .unwrap();
+    assert!(reference[7198].abs() > 0.1);
+
+    let actual = print(&mut s, track, 60, 144, SAMPLE_RATE);
+    let expected = &reference[60 * 50..144 * 50];
+    same(expected, &actual[..expected.len()], SAMPLE_RATE);
+    assert!(actual[expected.len()..].iter().all(|&v| v == 0.));
+}
+
+#[test]
+fn a_short_pick_from_the_same_long_warp_still_shapes_the_butt_seam() {
+    let temp = TempDir::new("omitted-long-warp-short-pick");
+    let (mut s, track, _) = adjacent_long_warp_take(&temp.0, 288);
+    let reference = hear(s.project(), &temp.0, SAMPLE_RATE, 0, 7200);
+    assert!(reference[7198].abs() < 0.002);
+    assert!(reference[7200].abs() < 0.002);
+    assert!(reference[7200 - 960].abs() > 0.1);
+    let actual = print(&mut s, track, 60, 144, SAMPLE_RATE);
+    let expected = &reference[60 * 50..144 * 50];
+    same(expected, &actual[..expected.len()], SAMPLE_RATE);
+    assert!(actual[expected.len()..].iter().all(|&v| v == 0.));
+}
+
+#[test]
+fn a_long_warp_pick_can_still_print_its_small_intersecting_window() {
+    let temp = TempDir::new("inside-long-warp-short-print");
+    let (mut s, track, right) = adjacent_long_warp_take(&temp.0, 288);
+    let (lo, hi) = (168, 210);
+    let reference = hear(s.project(), &temp.0, SAMPLE_RATE, 0, (hi * 25) as u64);
+    let right_lane = s.take_lanes(track)[1].id;
+    assert!(
+        s.commit(Command::SetCompRegion {
+            take_lane: right_lane,
+            active_ranges: vec![(Tick(144), Tick(300_144), right)],
+        })
+        .changed
+    );
+
+    let expected = &reference[lo as usize * 50..hi as usize * 50];
+    assert!(expected.iter().any(|v| v.abs() > 0.1));
+    let actual = print(&mut s, track, lo, hi, SAMPLE_RATE);
+    same(expected, &actual[..expected.len()], SAMPLE_RATE);
+    assert!(actual[expected.len()..].iter().all(|&v| v == 0.));
+}
+
+#[test]
+fn replacing_the_extrapolated_warp_tail_refuses_before_touching_the_take() {
+    let temp = TempDir::new("replace-extrapolated-tail");
+    let (mut s, track, _) = use_partial_take_warp(&temp.0, &[(0, 0), (3600, 216)]);
+    complete_warp_take_samples(&s, 432);
+    let before = purloom_core::save_to_string(s.project());
+    let result = s.bounce_range_in_place(
+        track,
+        Tick(340),
+        Tick(408),
+        BounceTarget::ReplaceOnTrack,
+        FreezeOptions::default(),
+    );
+    assert!(
+        matches!(result, Err(purloom_app::studio::FreezeError::InvalidOptions(ref reason)) if reason.contains("录音分轨")),
+        "{result:?}"
+    );
+    assert_eq!(purloom_core::save_to_string(s.project()), before);
+}

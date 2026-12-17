@@ -6,7 +6,7 @@ use purloom_core::{ClipId, Project, RateMap, Tick, Track};
 use super::overlap;
 use super::seam;
 use super::sources::{Sources, WarpTiming};
-use super::{ClipFades, ClipOrigins, Diagnostic, DiagnosticKind, Subject};
+use super::{ClipFades, ClipOrigins, Diagnostic, DiagnosticKind, Placement, Subject};
 use crate::bus::clip_switch::TakeRead;
 use crate::plan::{BusWarpClip, PlanClip, MAX_PLAN_FRAMES};
 
@@ -195,10 +195,10 @@ fn apply_comp_seam_crossfades(slices: &mut [CompSlice], comp_xfade_frames: u64, 
 
 fn take_slices(
     sources: &Sources<'_>,
-    track: &Track,
     view: &RateMap,
     comp_ranges: &[(Tick, Tick, ClipId)],
     planned_takes: &BTreeMap<ClipId, PlannedTake>,
+    omitted: &BTreeMap<ClipId, Placement>,
 ) -> Vec<CompSlice> {
     let mut slices: Vec<CompSlice> = Vec::with_capacity(comp_ranges.len());
     for &(r_start, r_end, r_clip) in comp_ranges {
@@ -212,7 +212,7 @@ fn take_slices(
                 }
                 .min(MAX_PLAN_FRAMES);
                 (audio.start, end)
-            } else if let Some(span) = sources.omitted_take(view, track.id, r_clip) {
+            } else if let Some(span) = omitted.get(&r_clip) {
                 (span.start, span.start + span.frames as i64)
             } else {
                 continue;
@@ -364,6 +364,7 @@ pub(super) struct CompInputs {
     candidates: Vec<PlacedCandidate>,
     comp_ranges: Vec<(Tick, Tick, ClipId)>,
     planned_takes: BTreeMap<ClipId, PlannedTake>,
+    omitted: BTreeMap<ClipId, Placement>,
 }
 
 pub(super) fn prepare_track(
@@ -469,6 +470,7 @@ pub(super) fn prepare_track(
     }
 
     let mut planned_takes = BTreeMap::new();
+    let mut omitted = BTreeMap::new();
     let mut picks = BTreeMap::<_, Vec<_>>::new();
     for &(start, end, id) in &comp_ranges {
         picks.entry(id).or_default().push((start, end));
@@ -482,6 +484,9 @@ pub(super) fn prepare_track(
             .get(&clip_id)
             .filter(|clip| clip.track == track.id)
         else {
+            if let Some(span) = sources.omitted_take(view, track.id, clip_id, &ranges) {
+                omitted.insert(clip_id, span);
+            }
             continue;
         };
         if super::sources::clip_muted(project, clip_id)
@@ -529,13 +534,13 @@ pub(super) fn prepare_track(
         candidates,
         comp_ranges,
         planned_takes,
+        omitted,
     })
 }
 
 impl TrackPreparation {
     pub(super) fn place(
         self,
-        track: &Track,
         view: &RateMap,
         sources: &mut Sources<'_>,
         diagnostics: &mut Vec<Diagnostic>,
@@ -546,6 +551,7 @@ impl TrackPreparation {
             mut candidates,
             comp_ranges,
             mut planned_takes,
+            omitted,
         } = match self {
             Self::Ready(placed) => return placed,
             Self::Comp(inputs) => inputs,
@@ -553,7 +559,7 @@ impl TrackPreparation {
         let project = sources.project;
         let mut layers = overlap::Layers::new();
         let mut placed = Placed::default();
-        let mut slices = take_slices(sources, track, view, &comp_ranges, &planned_takes);
+        let mut slices = take_slices(sources, view, &comp_ranges, &planned_takes, &omitted);
         prepare_selected_warps(
             sources,
             diagnostics,
@@ -679,7 +685,6 @@ mod provenance_tests {
         let track = project.track(track).unwrap();
         let edge_fades = ClipFades::OverrideMs(0.0);
         let placed = prepare_track(track, &view, &mut sources, &mut diagnostics, edge_fades).place(
-            track,
             &view,
             &mut sources,
             &mut diagnostics,

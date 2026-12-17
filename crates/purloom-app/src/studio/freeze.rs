@@ -950,7 +950,11 @@ fn next_media_rel_path(
     unreachable!("u64 revision counter exhausted")
 }
 
-fn track_audible_span(project: &Project, track_id: TrackId) -> Option<(Tick, Tick)> {
+fn track_audible_span(
+    project: &Project,
+    track_id: TrackId,
+    view: &purloom_core::RateMap,
+) -> Option<(Tick, Tick)> {
     let mut min_start: Option<Tick> = None;
     let mut max_end: Option<Tick> = None;
     let mut bump = |start: Tick, end: Tick| {
@@ -962,6 +966,7 @@ fn track_audible_span(project: &Project, track_id: TrackId) -> Option<(Tick, Tic
 
     let muted = |id| project.clip_mix_props(id).is_some_and(|mix| mix.muted);
     let mut take_sources = BTreeSet::new();
+    let mut take_ends = BTreeMap::new();
     for lane in project
         .take_lanes()
         .values()
@@ -978,7 +983,10 @@ fn track_audible_span(project: &Project, track_id: TrackId) -> Option<(Tick, Tic
                 .get(&id)
                 .filter(|clip| clip.track == track_id)
             {
-                if let Some(stop) = crate::editor::warped_clip_end(project, clip) {
+                if let Some(stop) = *take_ends
+                    .entry(id)
+                    .or_insert_with(|| purloom_engine::playback_clip_end(project, id, Some(view)))
+                {
                     bump(start.max(clip.start), end.min(stop));
                 }
             }
@@ -986,7 +994,7 @@ fn track_audible_span(project: &Project, track_id: TrackId) -> Option<(Tick, Tic
     }
     for clip in project.clips_on_track(track_id) {
         if !take_sources.contains(&clip.id) && !muted(clip.id) {
-            if let Some(end) = crate::editor::warped_clip_end(project, clip) {
+            if let Some(end) = purloom_engine::playback_clip_end(project, clip.id, Some(view)) {
                 bump(clip.start, end);
             }
         }
@@ -1161,40 +1169,43 @@ fn print_inputs_to_stop(
         .map(|clip| clip.id)
         .collect();
     let mut takes = BTreeSet::new();
-    for lane in isolated.take_lanes().values().filter(|l| l.track == track) {
-        for id in lane
-            .source_clip
-            .into_iter()
-            .chain(lane.active_ranges.iter().map(|&(_, _, id)| id))
-        {
-            ids.remove(&id);
-            if isolated.audio_clip(id).is_some_and(|c| {
-                if isolated
-                    .clip_warp_spec(id)
-                    .is_some_and(|w| w.mode != WarpStretchMode::Off)
-                {
-                    return c.start < end
-                        && crate::editor::warped_clip_end(isolated, c)
-                            .is_some_and(|at| at > start);
-                }
-                c.stretch_length.is_none()
-                    && c.start < end
-                    && (isolated.clip_end(id).is_some_and(|at| at > start) || {
-                        let Some(asset) = isolated.assets().get(&c.asset) else {
-                            return false;
-                        };
-                        let available = purloom_audio_io::resampled_frames(
-                            asset.frames as u64,
-                            asset.sample_rate,
-                            view.rate(),
-                        );
-                        purloom_engine::place_clip(view, c, asset.sample_rate, available).is_ok_and(
-                            |span| span.start + span.frames as i64 > view.frame_at(start),
-                        )
-                    })
-            }) {
-                takes.insert(id);
+    let take_ids: BTreeSet<_> = isolated
+        .take_lanes()
+        .values()
+        .filter(|l| l.track == track)
+        .flat_map(|lane| {
+            lane.source_clip
+                .into_iter()
+                .chain(lane.active_ranges.iter().map(|&(_, _, id)| id))
+        })
+        .collect();
+    for id in take_ids {
+        ids.remove(&id);
+        if isolated.audio_clip(id).is_some_and(|c| {
+            if isolated
+                .clip_warp_spec(id)
+                .is_some_and(|w| w.mode != WarpStretchMode::Off)
+            {
+                return c.start < end
+                    && purloom_engine::playback_clip_end(isolated, id, Some(view))
+                        .is_some_and(|at| at > start);
             }
+            c.stretch_length.is_none()
+                && c.start < end
+                && (isolated.clip_end(id).is_some_and(|at| at > start) || {
+                    let Some(asset) = isolated.assets().get(&c.asset) else {
+                        return false;
+                    };
+                    let available = purloom_audio_io::resampled_frames(
+                        asset.frames as u64,
+                        asset.sample_rate,
+                        view.rate(),
+                    );
+                    purloom_engine::place_clip(view, c, asset.sample_rate, available)
+                        .is_ok_and(|span| span.start + span.frames as i64 > view.frame_at(start))
+                })
+        }) {
+            takes.insert(id);
         }
     }
     (ids, takes)
@@ -1736,7 +1747,9 @@ fn touches_take(
         };
         if let Some(clip) = project.audio_clip(id) {
             return clip.start < hi
-                && crate::editor::warped_clip_end(project, clip).is_none_or(|end| end > lo);
+                && (project.clip_end(id).is_none_or(|end| end > lo)
+                    || purloom_engine::playback_clip_end(project, id, None)
+                        .is_none_or(|end| end > lo));
         }
         project
             .note_clip(id)
@@ -1837,14 +1850,13 @@ impl Studio {
             ));
         }
         let (rate, tail_frames) = options.validate(self.project.preferred_sample_rate())?;
-        let (start_tick, content_end_tick) =
-            track_audible_span(&self.project, track_id).ok_or(FreezeError::EmptyTrack(track_id))?;
-
         let view = self
             .project
             .tempo_map()
             .at_rate(rate)
             .map_err(|err| FreezeError::Render(err.to_string()))?;
+        let (start_tick, content_end_tick) = track_audible_span(&self.project, track_id, &view)
+            .ok_or(FreezeError::EmptyTrack(track_id))?;
         let start_frame = view.frame_at(start_tick).max(0);
         let content_end_frame = view.frame_at(content_end_tick);
         if content_end_frame <= start_frame {
@@ -2264,7 +2276,7 @@ impl Studio {
                 (
                     clip.track,
                     clip.start,
-                    crate::editor::warped_clip_end(&self.project, clip)
+                    purloom_engine::playback_clip_end(&self.project, clip.id, None)
                         .ok_or(FreezeError::EmptyTrack(clip.track))?,
                 )
             } else if let Some(clip) = self.project.note_clip(id) {
@@ -2930,7 +2942,8 @@ impl Studio {
         let mut max_end = 0_i64;
         if clips.is_empty() {
             for clip in self.project.clips_on_track(track) {
-                let end = crate::editor::warped_clip_end(&self.project, clip).unwrap_or(clip.start);
+                let end = purloom_engine::playback_clip_end(&self.project, clip.id, None)
+                    .unwrap_or(clip.start);
                 min_start = min_start.min(clip.start.0);
                 max_end = max_end.max(end.0);
             }
@@ -2949,7 +2962,8 @@ impl Studio {
                     if ac.track != track {
                         return Applied::failed(&"clip does not belong to target track");
                     }
-                    let end = crate::editor::warped_clip_end(&self.project, ac).unwrap_or(ac.start);
+                    let end = purloom_engine::playback_clip_end(&self.project, id, None)
+                        .unwrap_or(ac.start);
                     min_start = min_start.min(ac.start.0);
                     max_end = max_end.max(end.0);
                 } else if let Some(nc) = self.project.note_clip(id) {

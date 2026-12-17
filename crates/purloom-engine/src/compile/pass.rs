@@ -858,7 +858,6 @@ impl<'a> Pass<'a> {
     ) -> TrackBuild {
         let (inputs, mut diagnostics) = prepared.unwrap_or_else(|| self.inputs(track));
         let placed = inputs.place(
-            track,
             &self.view,
             &mut self.sources,
             &mut diagnostics,
