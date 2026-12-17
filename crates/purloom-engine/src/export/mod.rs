@@ -7,7 +7,7 @@ use purloom_audio_io::{
     AssetStore, Dither, Error as WavError, OutputFormat, WavWriter, MAX_SAMPLE_RATE,
     MIN_SAMPLE_RATE,
 };
-use purloom_core::{Project, Tick};
+use purloom_core::{Project, Tick, TrackId};
 use purloom_devices::ModuleRegistry;
 
 use crate::plan::{PlanBus, PlanClip, PlanError, MAX_PLAN_FRAMES};
@@ -296,14 +296,37 @@ pub fn compile_offline_mix_with_loop_end(
     compile_offline_mix_with_take_context(project, store, registry, rate, inserts, loop_end, None)
 }
 
-fn stop_take_inputs(bus: &mut PlanBus, end: i64) -> Result<(), PlanError> {
+/// Exclusive input cutoffs for offline printing, before insert tails and delay compensation.
+#[derive(Default)]
+pub struct OfflineInputStops<'a> {
+    pub loops: Option<OfflineLoopEnd>,
+    pub takes: Option<OfflineTakeEnd<'a>>,
+    pub warp: Option<(TrackId, i64)>,
+}
+
+fn stop_range_inputs(
+    bus: &mut PlanBus,
+    take_end: Option<i64>,
+    warp_end: Option<i64>,
+) -> Result<(), PlanError> {
     let mut stops = None;
-    for index in bus.switches.take_indices() {
+    let mut cut = |index: usize, end: i64| -> Result<(), PlanError> {
         let clip = bus.clips.get(index).ok_or(PlanError::ClipRange)?;
         if clip.end() > end {
             let ends = stops
                 .get_or_insert_with(|| bus.clips.iter().map(PlanClip::end).collect::<Vec<_>>());
-            ends[index] = end;
+            ends[index] = ends[index].min(end);
+        }
+        Ok(())
+    };
+    if let Some(end) = take_end {
+        for index in bus.switches.take_indices() {
+            cut(index, end)?;
+        }
+    }
+    if let Some(end) = warp_end {
+        for warp in &bus.warps {
+            cut(warp.clip_index as usize, end)?;
         }
     }
     if let Some(ends) = stops {
@@ -322,6 +345,39 @@ pub fn compile_offline_mix_with_take_context(
     loop_end: Option<OfflineLoopEnd>,
     take_context: Option<OfflineTakeEnd<'_>>,
 ) -> Result<(Compiled, OfflineInsertGuard), ExportError> {
+    compile_offline_mix_with_stops(
+        project,
+        store,
+        registry,
+        rate,
+        inserts,
+        OfflineInputStops {
+            loops: loop_end,
+            takes: take_context,
+            warp: None,
+        },
+    )
+}
+
+/// Preserve the original source clocks and gate only the requested inputs.
+pub fn compile_offline_mix_with_stops(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    inserts: Vec<HostedPluginSlot>,
+    stops: OfflineInputStops<'_>,
+) -> Result<(Compiled, OfflineInsertGuard), ExportError> {
+    let OfflineInputStops {
+        loops: loop_end,
+        takes: take_context,
+        warp,
+    } = stops;
+    if warp.is_some_and(|(id, frame)| {
+        project.track(id).is_none() || !(0..=MAX_PLAN_FRAMES).contains(&frame)
+    }) {
+        return Err(io::Error::other("变速并轨音轨或输入帧数无效。").into());
+    }
     if take_context.is_some_and(|end| !(0..=crate::plan::MAX_PLAN_FRAMES).contains(&end.frame)) {
         return Err(io::Error::other("录音并轨范围超出可用帧数。").into());
     }
@@ -354,10 +410,13 @@ pub fn compile_offline_mix_with_take_context(
             &note_inputs,
         )
     }?;
-    if let Some(window) = take_context {
+    if take_context.is_some() || warp.is_some() {
         for bus in &mut compiled.plan.buses {
-            stop_take_inputs(bus, window.frame)
-                .map_err(|_| io::Error::other("无法按指定范围截取录音输入。"))?;
+            let warp_end = warp
+                .filter(|(track, _)| track.0 == bus.id)
+                .map(|(_, end)| end);
+            stop_range_inputs(bus, take_context.map(|window| window.frame), warp_end)
+                .map_err(|_| io::Error::other("无法按指定范围截取并轨输入。"))?;
         }
     }
     if !inserts.is_empty()

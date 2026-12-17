@@ -18,8 +18,8 @@ use purloom_core::{
 };
 use purloom_devices::ModuleRegistry;
 use purloom_engine::{
-    compile_offline_mix_with_take_context, prepare_assets, render_blocks, EngineConfig,
-    HostedPluginSlot, OfflineLoopEnd, OfflineTakeEnd, RenderError,
+    compile_offline_mix_with_stops, prepare_assets, render_blocks, EngineConfig, HostedPluginSlot,
+    OfflineInputStops, OfflineLoopEnd, OfflineTakeEnd, RenderError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1218,19 +1218,35 @@ fn mask_isolated_track_to_range(
     end_tick: Tick,
     loop_inputs: &BTreeSet<ClipId>,
     take_inputs: &BTreeSet<ClipId>,
+    view: &purloom_core::RateMap,
 ) -> Result<bool, FreezeError> {
     let mut has_audible = false;
 
     let audio_clips: Vec<Clip> = isolated.clips_on_track(track_id).copied().collect();
     for clip in audio_clips {
-        let Some(clip_end) = isolated.clip_end(clip.id) else {
+        let warp = isolated
+            .clip_warp_spec(clip.id)
+            .is_some_and(|w| w.mode != WarpStretchMode::Off);
+        let clip_end = if clip.start >= end_tick {
+            None
+        } else {
+            Some(
+                purloom_engine::playback_clip_end(isolated, clip.id, Some(view))
+                    .ok_or_else(|| FreezeError::Render("无法确定并轨片段的播放范围。".into()))?,
+            )
+        };
+        let Some(clip_end) =
+            clip_end.filter(|&at| at > start_tick || take_inputs.contains(&clip.id))
+        else {
+            isolated
+                .apply(Command::RemoveClip { id: clip.id })
+                .map_err(|e| FreezeError::Edit(e.to_string()))?;
             continue;
         };
-        if (clip_end <= start_tick && !take_inputs.contains(&clip.id)) || clip.start >= end_tick {
-            let _ = isolated.apply(Command::RemoveClip { id: clip.id });
-            continue;
-        }
-        if clip_end > end_tick && !loop_inputs.contains(&clip.id) && !take_inputs.contains(&clip.id)
+        if !warp
+            && clip_end > end_tick
+            && !loop_inputs.contains(&clip.id)
+            && !take_inputs.contains(&clip.id)
         {
             if isolated.clip_links().contains_key(&clip.id) {
                 isolated
@@ -1564,8 +1580,7 @@ fn render_isolated_to_wav(
     preroll: u64,
     inserts: Vec<HostedPluginSlot>,
     replacing_notes: Option<TrackId>,
-    loop_end: Option<OfflineLoopEnd>,
-    take_end: Option<OfflineTakeEnd<'_>>,
+    stops: OfflineInputStops<'_>,
 ) -> Result<RenderedWav, FreezeError> {
     if total_frames == 0 || total_frames > MAX_RENDER_FRAMES {
         return Err(FreezeError::Render(format!(
@@ -1579,10 +1594,9 @@ fn render_isolated_to_wav(
     let registry = ModuleRegistry::builtin();
     prepare_assets(isolated, &mut store, rate)
         .map_err(|err| FreezeError::Render(err.to_string()))?;
-    let (compiled, guard) = compile_offline_mix_with_take_context(
-        isolated, &store, &registry, rate, inserts, loop_end, take_end,
-    )
-    .map_err(|err| FreezeError::Render(err.to_string()))?;
+    let (compiled, guard) =
+        compile_offline_mix_with_stops(isolated, &store, &registry, rate, inserts, stops)
+            .map_err(|err| FreezeError::Render(err.to_string()))?;
     if let Some(track_id) = replacing_notes {
         if !notes_reach_audio(isolated, track_id, &compiled, &registry) {
             return Err(FreezeError::InvalidOptions(
@@ -1765,41 +1779,109 @@ fn touches_take(
         })
 }
 
-fn build_replace_range_commands(
-    project: &Project,
-    track_id: TrackId,
-    start_tick: Tick,
-    end_tick: Tick,
-    sim: &mut Project,
-    split_rate: Option<u32>,
-) -> Result<(Vec<Command>, usize), FreezeError> {
-    let ids = project
-        .clips_on_track(track_id)
-        .filter(|c| {
-            c.start < end_tick && project.clip_end(c.id).is_some_and(|end| end > start_tick)
-        })
-        .map(|c| c.id)
-        .chain(
-            project
-                .track_note_clips(track_id)
-                .filter(|c| c.start < end_tick && c.start.0 + c.length.0 > start_tick.0)
-                .map(|c| c.id),
+#[derive(Default)]
+struct PrintSelection {
+    ordinary: Vec<ClipId>,
+    whole_warps: Vec<ClipId>,
+}
+
+impl PrintSelection {
+    fn within(
+        project: &Project,
+        candidates: impl Iterator<Item = ClipId>,
+        track: TrackId,
+        lo: Tick,
+        hi: Tick,
+        view: &purloom_core::RateMap,
+    ) -> Result<Self, FreezeError> {
+        let mut selection = Self::default();
+        for id in candidates {
+            let Some(clip) = project.audio_clip(id) else {
+                let Some(note) = project.note_clip(id) else {
+                    return Err(FreezeError::Edit("片段已不存在".into()));
+                };
+                if note.track == track && note.start < hi && note.start.0 + note.length.0 > lo.0 {
+                    selection.ordinary.push(id);
+                }
+                continue;
+            };
+            if clip.track != track || clip.start >= hi {
+                continue;
+            }
+            let Some(spec) = project
+                .clip_warp_spec(id)
+                .filter(|w| w.mode != WarpStretchMode::Off)
+            else {
+                if project.clip_end(id).is_some_and(|end| end > lo) {
+                    selection.ordinary.push(id);
+                }
+                continue;
+            };
+            let playback_end = |clock| {
+                purloom_engine::playback_clip_end(project, id, clock)
+                    .ok_or_else(|| FreezeError::Edit("无法确定变速片段的播放范围。".into()))
+            };
+            let mut end = playback_end(Some(view))?;
+            if view.rate() != project.preferred_sample_rate() {
+                end = end.max(playback_end(None)?);
+            }
+            if end <= lo {
+                continue;
+            }
+            if clip.start >= lo && end <= hi {
+                selection.whole_warps.push(id);
+                continue;
+            }
+            let mix = project.clip_mix_props(id).copied().unwrap_or_default();
+            let plain = spec.mode == WarpStretchMode::RePitch
+                && spec.pins.is_empty()
+                && clip.stretch_length.is_none()
+                && !mix.reverse
+                && !mix.loop_enabled
+                && mix.pitch_semitones == 0.
+                && mix.fade_in_ticks.0 == 0
+                && mix.fade_out_ticks.0 == 0
+                && project.clip_end(id) == Some(end);
+            if !plain {
+                return Err(FreezeError::InvalidOptions(
+                    "只替换变速片段的一部分会改变选区外的声音。请选中完整片段或并轨到新音轨。"
+                        .into(),
+                ));
+            }
+            selection.ordinary.push(id);
+        }
+        Ok(selection)
+    }
+
+    fn delete(
+        self,
+        track_id: TrackId,
+        start_tick: Tick,
+        end_tick: Tick,
+        sim: &mut Project,
+        split_rate: Option<u32>,
+    ) -> Result<(Vec<Command>, usize), FreezeError> {
+        let replaced = self.ordinary.len() + self.whole_warps.len();
+        let mut plan = RangePlan::build(
+            self.ordinary,
+            sim,
+            track_id,
+            start_tick,
+            end_tick,
+            RangeEdit::Delete,
+            split_rate,
         )
-        .collect::<Vec<_>>();
-    let replaced = ids.len();
-    let plan = RangePlan::build(
-        ids,
-        sim,
-        track_id,
-        start_tick,
-        end_tick,
-        RangeEdit::Delete,
-        split_rate,
-    )
-    .map_err(FreezeError::Edit)?;
-    *sim = plan.preview;
-    let commands = plan.commands;
-    Ok((commands, replaced))
+        .map_err(FreezeError::Edit)?;
+        for id in self.whole_warps {
+            let remove = Command::RemoveClip { id };
+            plan.preview
+                .apply(remove.clone())
+                .map_err(|e| FreezeError::Edit(e.to_string()))?;
+            plan.commands.push(remove);
+        }
+        *sim = plan.preview;
+        Ok((plan.commands, replaced))
+    }
 }
 
 impl Studio {
@@ -1888,8 +1970,7 @@ impl Studio {
             0,
             Vec::new(),
             None,
-            None,
-            None,
+            OfflineInputStops::default(),
         )?;
 
         let original_audio_clips: Vec<FrozenAudioClip> = self
@@ -2424,6 +2505,23 @@ impl Studio {
             });
         }
 
+        let replace = if matches!(target, BounceTarget::ReplaceOnTrack) {
+            let ids = self
+                .project
+                .clips_on_track(track_id)
+                .map(|clip| clip.id)
+                .chain(self.project.track_note_clips(track_id).map(|clip| clip.id));
+            Some(PrintSelection::within(
+                &self.project,
+                ids,
+                track_id,
+                start_tick,
+                end_tick,
+                &view,
+            )?)
+        } else {
+            None
+        };
         let mut isolated = isolated_track_project(&self.project, track_id)?;
         if !selected.is_empty() {
             keep_selected_clips(&mut isolated, &selected)?;
@@ -2445,6 +2543,7 @@ impl Studio {
             end_tick,
             &loop_inputs,
             &take_inputs,
+            &view,
         )?;
         if !has_audible {
             return Err(FreezeError::EmptyTrack(track_id));
@@ -2500,14 +2599,17 @@ impl Studio {
             preroll,
             inserts,
             replacing_notes,
-            (!loop_inputs.is_empty()).then_some(OfflineLoopEnd {
-                frame: end_frame,
-                clips: loop_inputs,
-            }),
-            (!take_inputs.is_empty()).then_some(OfflineTakeEnd {
-                timing: selection.as_ref().unwrap_or(&self.project),
-                frame: end_frame,
-            }),
+            OfflineInputStops {
+                loops: (!loop_inputs.is_empty()).then_some(OfflineLoopEnd {
+                    frame: end_frame,
+                    clips: loop_inputs,
+                }),
+                takes: (!take_inputs.is_empty()).then_some(OfflineTakeEnd {
+                    timing: selection.as_ref().unwrap_or(&self.project),
+                    frame: end_frame,
+                }),
+                warp: Some((track_id, end_frame)),
+            },
         )?;
 
         let mut commands = Vec::new();
@@ -2585,20 +2687,20 @@ impl Studio {
                 }
                 commands.push(add_clip);
 
-                let (replace_cmds, replaced) = match build_replace_range_commands(
-                    &self.project,
-                    track_id,
-                    start_tick,
-                    end_tick,
-                    sim,
-                    self.audio().and_then(|status| status.rate),
-                ) {
-                    Ok(res) => res,
-                    Err(err) => {
-                        let _ = fs::remove_file(&rendered.abs_path);
-                        return Err(err);
-                    }
-                };
+                let (replace_cmds, replaced) =
+                    match replace.expect("validated replace range").delete(
+                        track_id,
+                        start_tick,
+                        end_tick,
+                        sim,
+                        self.audio().and_then(|status| status.rate),
+                    ) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            let _ = fs::remove_file(&rendered.abs_path);
+                            return Err(err);
+                        }
+                    };
                 commands.extend(replace_cmds);
 
                 (track_id, asset_id, clip_id, replaced)
@@ -2637,8 +2739,26 @@ impl Studio {
         }
         let plan;
         let (project, clips, mut commands) = if let Some((track, lo, hi)) = range {
-            plan = match RangePlan::build(
+            let Ok(view) = self
+                .project
+                .tempo_map()
+                .at_rate(self.project.preferred_sample_rate())
+            else {
+                return Applied::failed(&"invalid project sample rate");
+            };
+            let selected = match PrintSelection::within(
+                &self.project,
                 clips.iter().copied(),
+                track,
+                lo,
+                hi,
+                &view,
+            ) {
+                Ok(selection) => selection,
+                Err(err) => return Applied::failed(&err),
+            };
+            plan = match RangePlan::build(
+                selected.ordinary,
                 &self.project,
                 track,
                 lo,
@@ -2646,7 +2766,10 @@ impl Studio {
                 RangeEdit::Split,
                 self.audio().and_then(|status| status.rate),
             ) {
-                Ok(plan) => plan,
+                Ok(mut plan) => {
+                    plan.selected.extend(selected.whole_warps);
+                    plan
+                }
                 Err(err) => return Applied::failed(&err),
             };
             (&plan.preview, plan.selected.as_slice(), plan.commands)
@@ -2761,6 +2884,10 @@ impl Studio {
             Some(f) => f,
             None => return Applied::failed(&FreezeError::MissingProjectFolder),
         };
+        let rate = project.preferred_sample_rate();
+        let Ok(view) = project.tempo_map().at_rate(rate) else {
+            return Applied::failed(&"invalid project sample rate");
+        };
         let mut target_track: Option<TrackId> = None;
         let mut min_start = i64::MAX;
         let mut max_end = 0_i64;
@@ -2775,7 +2902,9 @@ impl Studio {
                 } else {
                     target_track = Some(ac.track);
                 }
-                let end = project.clip_end(id).unwrap_or(ac.start);
+                let Some(end) = purloom_engine::playback_clip_end(project, id, Some(&view)) else {
+                    return Applied::failed(&"无法确定合并片段的播放范围。");
+                };
                 min_start = min_start.min(ac.start.0);
                 max_end = max_end.max(end.0);
             } else if let Some(nc) = project.note_clip(id) {
@@ -2821,6 +2950,7 @@ impl Studio {
             end_tick,
             &BTreeSet::new(),
             &BTreeSet::new(),
+            &view,
         ) {
             return Applied::failed(&err);
         }
@@ -2829,10 +2959,6 @@ impl Studio {
             Err(err) => return Applied::failed(&err),
         };
 
-        let rate = project.preferred_sample_rate();
-        let Ok(view) = project.tempo_map().at_rate(rate) else {
-            return Applied::failed(&"invalid project sample rate");
-        };
         let start_frame = view.frame_at(start_tick).max(0);
         let end_frame = view.frame_at(end_tick);
         if end_frame <= start_frame {
@@ -2858,8 +2984,7 @@ impl Studio {
             0,
             Vec::new(),
             replacing_notes,
-            None,
-            None,
+            OfflineInputStops::default(),
         ) {
             Ok(r) => r,
             Err(err) => return Applied::failed(&err),

@@ -521,3 +521,59 @@ fn replacing_the_extrapolated_warp_tail_refuses_before_touching_the_take() {
     );
     assert_eq!(purloom_core::save_to_string(s.project()), before);
 }
+
+#[test]
+fn printing_beyond_a_compressed_take_does_not_stretch_it_over_real_audio() {
+    let temp = TempDir::new("short-warp-tail-print");
+    let (mut s, track, compressed) = use_partial_take_warp(&temp.0, &[(0, 0), (3600, 72)]);
+    assert_eq!(s.project().clip_end(compressed), Some(Tick(288)));
+    let asset = s.project().clips()[&compressed].asset;
+    s.create_audio_clip(track, asset, Tick(192), 9000, 600)
+        .unwrap();
+
+    let reference = hear(s.project(), &temp.0, SAMPLE_RATE, 0, 216 * 25);
+    assert!(reference[130 * 50..144 * 50].iter().any(|v| v.abs() > 0.1));
+    assert!(reference[168 * 50..192 * 50].iter().all(|&v| v == 0.));
+    assert!(reference[192 * 50..216 * 50].iter().any(|v| v.abs() > 0.1));
+    let expected = &reference[168 * 50..216 * 50];
+    let printed = print(&mut s, track, 168, 216, SAMPLE_RATE);
+    same(expected, &printed[..expected.len()], SAMPLE_RATE);
+    assert!(printed[expected.len()..].iter().all(|&v| v == 0.));
+}
+
+#[test]
+fn printing_each_side_of_a_compressed_take_end_keeps_the_real_butt_seam() {
+    let temp = TempDir::new("short-warp-butt-seam");
+    let (mut s, track, left) = use_partial_take_warp(&temp.0, &[(0, 0), (3600, 72)]);
+    let mut comp = s.comp_settings();
+    comp.auto_xfade = true;
+    s.set_comp_settings(comp);
+    let asset = s.project().clips()[&left].asset;
+    let right = s
+        .create_audio_clip(track, asset, Tick(144), 9000, 3600)
+        .unwrap();
+    let lanes = s.take_lanes(track);
+    for (lane, start, end, clip) in [(lanes[0].id, 0, 144, left), (lanes[1].id, 144, 288, right)] {
+        assert!(
+            s.commit(Command::SetCompRegion {
+                take_lane: lane,
+                active_ranges: vec![(Tick(start), Tick(end), clip)],
+            })
+            .changed
+        );
+    }
+
+    let reference = hear(s.project(), &temp.0, SAMPLE_RATE, 0, 210 * 25);
+    let cut = 144 * 50;
+    assert!(reference[cut - 960].abs() > 0.1);
+    assert!(reference[cut - 2].abs() < 0.002);
+    assert!(reference[cut].abs() < 0.002);
+    assert!(reference[cut + 960].abs() > 0.1);
+
+    for (lo, hi) in [(60, 144), (144, 210), (130, 164)] {
+        let expected = &reference[lo as usize * 50..hi as usize * 50];
+        let printed = print(&mut s, track, lo, hi, SAMPLE_RATE);
+        same(expected, &printed[..expected.len()], SAMPLE_RATE);
+        assert!(printed[expected.len()..].iter().all(|&v| v == 0.));
+    }
+}

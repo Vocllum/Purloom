@@ -619,3 +619,6 @@ fn printing_only_the_selected_take_excludes_unselected_handles() {
 
 #[path = "take_print_warp.rs"]
 mod warp_print;
+
+#[path = "take_print_ordinary_warp.rs"]
+mod ordinary_warp;
