@@ -1507,7 +1507,13 @@ impl Project {
                         left_note.length = Tick(rel - note.start.0);
                         left_updates.push(left_note);
                         let new_right_id = NoteId(self.allocate_id()?);
-                        split_expr_pairs.push((note.id, new_right_id));
+                        let audible_end = Tick(note_end.min(original.length.0) - note.start.0);
+                        split_expr_pairs.push((
+                            note.id,
+                            new_right_id,
+                            left_note.length,
+                            audible_end,
+                        ));
                         right_notes.push(Note {
                             id: new_right_id,
                             start: Tick(0),
@@ -1606,12 +1612,24 @@ impl Project {
                         Some(original.track),
                     )?);
                 }
-                for (orig_nid, new_nid) in split_expr_pairs {
-                    if let Some(expr) = self.note_expression(orig_nid).cloned() {
+                for (source, continuation, cut, audible_end) in split_expr_pairs {
+                    if let Some(expression) = self.note_expression(source) {
+                        let (left, right) = expression
+                            .split_at_exact(cut, audible_end)
+                            .unwrap_or_else(|| (None, expression.clone()));
+                        if let Some(left) = left {
+                            steps.push(self.apply_step_checked(
+                                Edit::SetNoteExpression {
+                                    note: source,
+                                    expression: Some(left),
+                                },
+                                Some(original.track),
+                            )?);
+                        }
                         steps.push(self.apply_step_checked(
                             Edit::SetNoteExpression {
-                                note: new_nid,
-                                expression: Some(expr),
+                                note: continuation,
+                                expression: Some(right),
                             },
                             Some(original.track),
                         )?);

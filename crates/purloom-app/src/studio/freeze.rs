@@ -2677,10 +2677,7 @@ impl Studio {
                 for note in nc.notes() {
                     let rel_start = note.start.0.saturating_add(offset).clamp(0, length.0 - 1);
                     let max_len = (length.0 - rel_start).max(1);
-                    let expr = project
-                        .note_expression(note.id)
-                        .filter(|e| !e.is_default())
-                        .cloned();
+                    let expr = project.note_expression(note.id).cloned();
                     merged_notes.push((
                         NewNote {
                             start: Tick(rel_start),

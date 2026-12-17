@@ -407,6 +407,60 @@ fn validate_envelope(points: &[ExprBreakpoint], min: f32, max: f32) -> Result<()
     Ok(())
 }
 
+type EnvelopeContinuation = (Vec<ExprBreakpoint>, bool);
+
+const MIN_EXPR_SPLIT_TICK_GAP: i64 = {
+    let ticks_per_minute = PPQ * crate::Tempo::MAX_MILLI_BPM as i64;
+    let frames_per_minute = 60_000 * crate::MIN_SAMPLE_RATE as i64;
+    (ticks_per_minute + frames_per_minute - 1) / frames_per_minute
+};
+
+fn split_envelope_exact(
+    points: &[ExprBreakpoint],
+    base: f32,
+    cut: Tick,
+    end: Tick,
+) -> Option<EnvelopeContinuation> {
+    let gap = MIN_EXPR_SPLIT_TICK_GAP;
+    let first = points.partition_point(|point| point.offset_ticks < cut);
+    if points
+        .windows(2)
+        .any(|pair| pair[1].offset_ticks.0 - pair[0].offset_ticks.0 < gap)
+        || points.iter().any(|point| {
+            let distance = (point.offset_ticks.0 - cut.0).abs();
+            distance != 0 && distance < gap
+        })
+    {
+        return None;
+    }
+
+    let clear_left = first == 0 && points.len() == 1;
+    if clear_left && (base != 0.0 || end.0 - points[0].offset_ticks.0 < gap) {
+        return None;
+    }
+    let next = points.get(first);
+    let seed = if first > 0 && next.is_none_or(|point| point.offset_ticks != cut) {
+        let previous = points[first - 1];
+        if next.is_some() && previous.curve != SegmentCurve::Hold {
+            return None;
+        }
+        Some(ExprBreakpoint {
+            offset_ticks: Tick::ZERO,
+            ..previous
+        })
+    } else {
+        None
+    };
+    let right = seed
+        .into_iter()
+        .chain(points[first..].iter().map(|point| ExprBreakpoint {
+            offset_ticks: point.offset_ticks - cut,
+            ..*point
+        }))
+        .collect();
+    Some((right, clear_left))
+}
+
 /// G11: Per-note MPE & expression metadata keyed by `NoteId`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NoteExpression {
@@ -440,6 +494,37 @@ impl Default for NoteExpression {
 }
 
 impl NoteExpression {
+    /// Keeps the original curves when a continuation cannot be represented without changing them.
+    pub(crate) fn split_at_exact(&self, cut: Tick, end: Tick) -> Option<(Option<Self>, Self)> {
+        if cut.0 < MIN_EXPR_SPLIT_TICK_GAP || end.0 - cut.0 < MIN_EXPR_SPLIT_TICK_GAP {
+            return None;
+        }
+        let (pitch_envelope, clear_pitch) =
+            split_envelope_exact(&self.pitch_envelope, self.pitch_bend_cents, cut, end)?;
+        let (pressure_envelope, clear_pressure) =
+            split_envelope_exact(&self.pressure_envelope, self.pressure, cut, end)?;
+        let (timbre_envelope, clear_timbre) =
+            split_envelope_exact(&self.timbre_envelope, self.timbre, cut, end)?;
+        let left = (clear_pitch || clear_pressure || clear_timbre).then(|| {
+            let mut left = self.clone();
+            if clear_pitch {
+                left.pitch_envelope.clear();
+            }
+            if clear_pressure {
+                left.pressure_envelope.clear();
+            }
+            if clear_timbre {
+                left.timbre_envelope.clear();
+            }
+            left
+        });
+        let mut right = self.clone();
+        right.pitch_envelope = pitch_envelope;
+        right.pressure_envelope = pressure_envelope;
+        right.timbre_envelope = timbre_envelope;
+        Some((left, right))
+    }
+
     pub fn is_default(&self) -> bool {
         self.release_velocity == 64
             && self.pitch_bend_cents == 0.0

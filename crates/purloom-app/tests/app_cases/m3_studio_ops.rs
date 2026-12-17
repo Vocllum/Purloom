@@ -1087,3 +1087,135 @@ mod metronome_live {
         }
     }
 }
+
+#[test]
+fn midi_consolidation_preserves_split_release_velocity_and_absent_expression() {
+    use purloom_core::{save_to_string, NoteExpression};
+    use purloom_devices::EventKind;
+    use purloom_engine::compile_events;
+
+    let temp = TestDir::new("merge-split-release");
+    let mut studio = Studio::from_project(
+        Project::new(),
+        BTreeMap::new(),
+        temp.0.clone(),
+        Services::headless(),
+    );
+    let track = TrackId(
+        studio
+            .commit(Command::AddTrack {
+                name: "Keys".into(),
+            })
+            .changes
+            .created[0],
+    );
+    let clip = studio
+        .create_note_clip(track, Tick(120), Tick(960))
+        .unwrap();
+    assert!(
+        studio
+            .commit(Command::AddNotes {
+                clip,
+                notes: vec![
+                    NewNote {
+                        start: Tick(0),
+                        length: Tick(960),
+                        key: 60,
+                        velocity: 88
+                    },
+                    NewNote {
+                        start: Tick(720),
+                        length: Tick(96),
+                        key: 67,
+                        velocity: 100
+                    },
+                ],
+            })
+            .changed
+    );
+    let note = studio.project().note_clip(clip).unwrap().notes()[0].id;
+    assert!(
+        studio
+            .commit(Command::SetNoteExpression {
+                note,
+                expression: Some(NoteExpression {
+                    pressure_envelope: vec![ExprBreakpoint::new(Tick(600), 0.625)],
+                    ..Default::default()
+                }),
+            })
+            .changed
+    );
+    let split = studio.commit(Command::SplitNoteClip {
+        id: clip,
+        at: Tick(480),
+    });
+    assert!(split.changed, "{:?}", split.message);
+    let right = ClipId(split.changes.created[0]);
+    assert_eq!(
+        studio.project().note_expression(note),
+        Some(&NoteExpression::default())
+    );
+
+    let project = studio.project();
+    let clock = project.tempo_map().at_rate(48_000).unwrap();
+    let heard = |project: &Project| {
+        compile_events(project, &clock, track)
+            .events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::NoteOff | EventKind::Pressure))
+            .map(|e| (e.frame, e.key, e.kind, e.velocity))
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        (
+            clock.frame_at(Tick(480)),
+            60,
+            EventKind::NoteOff,
+            64.0 / 127.0,
+        ),
+        (clock.frame_at(Tick(720)), 60, EventKind::Pressure, 0.625),
+        (clock.frame_at(Tick(936)), 67, EventKind::NoteOff, 0.0),
+        (
+            clock.frame_at(Tick(1080)),
+            60,
+            EventKind::NoteOff,
+            64.0 / 127.0,
+        ),
+    ];
+    assert_eq!(heard(project), expected);
+    let before = project.snapshot();
+
+    let merged = studio.consolidate_clips(&[clip, right], None);
+    assert!(merged.changed, "{:?}", merged.message);
+    assert_eq!(heard(studio.project()), expected);
+    let merged_clip = ClipId(merged.changes.created[0]);
+    let check_expressions = |project: &Project| {
+        let notes = project.note_clip(merged_clip).unwrap().notes();
+        assert_eq!(notes.len(), 3);
+        assert_ne!(notes[0].id, note);
+        assert_eq!(
+            project.note_expression(notes[0].id),
+            Some(&NoteExpression::default())
+        );
+        assert_eq!(
+            project
+                .note_expression(notes[1].id)
+                .unwrap()
+                .pressure_envelope,
+            [ExprBreakpoint::new(Tick(240), 0.625)]
+        );
+        assert!(project.note_expression(notes[2].id).is_none());
+    };
+    check_expressions(studio.project());
+    let saved = save_to_string(studio.project());
+    assert!(studio.undo().changed);
+    assert_eq!(studio.project().production(), before.production());
+    assert_eq!(studio.project().note_clips(), before.note_clips());
+    assert!(studio.redo().changed);
+    assert_eq!(save_to_string(studio.project()), saved);
+    let path = temp.0.join("merged.purloom");
+    save_atomic(studio.project(), &path).unwrap();
+    let reopened = open_project(&path).unwrap().project;
+    check_expressions(&reopened);
+    assert_eq!(heard(&reopened), expected);
+}

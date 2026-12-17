@@ -372,3 +372,84 @@ fn splitting_linked_and_contained_note_clip_unlinks_and_updates_container() {
     validate_project(&w.project).unwrap();
     assert_eq!(save_to_string(&w.project), saved);
 }
+
+#[test]
+fn split_expression_rebases_held_and_future_points_across_two_cuts() {
+    let mut w = World::new(1);
+    let clip = w.clip(1, 120, 1_080);
+    let note = w.add(clip, &[(120, 960, 64, 96)])[0];
+    let held = |offset, value| ExprBreakpoint {
+        curve: SegmentCurve::Hold,
+        ..ExprBreakpoint::new(Tick(offset), value)
+    };
+    let expression = NoteExpression {
+        pitch_envelope: vec![held(0, -30.0), held(120, 120.0), held(480, 240.0)],
+        pressure_envelope: vec![ExprBreakpoint::new(Tick(600), 0.625)],
+        timbre: 0.375,
+        ..Default::default()
+    };
+    w.run(Command::SetNoteExpression {
+        note,
+        expression: Some(expression.clone()),
+    });
+    let reader = required_reader(&w.project);
+    let cut = |id, at| Command::SplitNoteClip { id, at: Tick(at) };
+    let right = ClipId(w.run(cut(clip, 480)).created[0]);
+    let middle = w.project.note_clip(right).unwrap().notes()[0].id;
+    let mut left = expression.clone();
+    left.pressure_envelope.clear();
+    assert_eq!(w.project.note_expression(note), Some(&left));
+    let mut expected = expression.clone();
+    expected.pitch_envelope = vec![held(0, 120.0), held(240, 240.0)];
+    expected.pressure_envelope = vec![ExprBreakpoint::new(Tick(360), 0.625)];
+    assert_eq!(w.project.note_expression(middle), Some(&expected));
+
+    let tail = ClipId(w.run(cut(right, 960)).created[0]);
+    let end = w.project.note_clip(tail).unwrap().notes()[0].id;
+    let mut right_after = expected;
+    right_after.pitch_envelope = vec![held(0, 240.0)];
+    right_after.pressure_envelope = vec![ExprBreakpoint::new(Tick(0), 0.625)];
+    assert_eq!(w.project.note_expression(end), Some(&right_after));
+    assert_eq!(required_reader(&w.project), reader);
+    let saved = save_to_string(&w.project);
+    assert!(w.history.undo(&mut w.project).unwrap());
+    assert!(w.history.undo(&mut w.project).unwrap());
+    assert_eq!(w.project.note_expression(note), Some(&expression));
+    assert!(w.project.note_expression(middle).is_none());
+    assert!(w.project.note_expression(end).is_none());
+    assert!(w.history.redo(&mut w.project).unwrap());
+    assert!(w.history.redo(&mut w.project).unwrap());
+    assert_eq!(save_to_string(&w.project), saved);
+}
+
+#[test]
+fn split_expression_does_not_rewrite_one_axis_when_another_is_not_representable() {
+    let mut w = World::new(1);
+    let clip = w.clip(1, 120, 1080);
+    let note = w.add(clip, &[(120, 960, 64, 96)])[0];
+    let expression = NoteExpression {
+        pitch_envelope: vec![
+            ExprBreakpoint {
+                curve: SegmentCurve::SCurve { tension: 0.8 },
+                ..ExprBreakpoint::new(Tick(0), 0.0)
+            },
+            ExprBreakpoint::new(Tick(480), 123.0),
+        ],
+        timbre_envelope: vec![ExprBreakpoint::new(Tick(720), 0.75)],
+        ..Default::default()
+    };
+    w.run(Command::SetNoteExpression {
+        note,
+        expression: Some(expression.clone()),
+    });
+    let right = ClipId(
+        w.run(Command::SplitNoteClip {
+            id: clip,
+            at: Tick(480),
+        })
+        .created[0],
+    );
+    let new = w.project.note_clip(right).unwrap().notes()[0].id;
+    assert_eq!(w.project.note_expression(note), Some(&expression));
+    assert_eq!(w.project.note_expression(new), Some(&expression));
+}
