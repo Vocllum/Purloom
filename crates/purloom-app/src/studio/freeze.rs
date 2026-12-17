@@ -978,7 +978,7 @@ fn track_audible_span(project: &Project, track_id: TrackId) -> Option<(Tick, Tic
                 .get(&id)
                 .filter(|clip| clip.track == track_id)
             {
-                if let Some(stop) = project.clip_end(id) {
+                if let Some(stop) = crate::editor::warped_clip_end(project, clip) {
                     bump(start.max(clip.start), end.min(stop));
                 }
             }
@@ -986,7 +986,7 @@ fn track_audible_span(project: &Project, track_id: TrackId) -> Option<(Tick, Tic
     }
     for clip in project.clips_on_track(track_id) {
         if !take_sources.contains(&clip.id) && !muted(clip.id) {
-            if let Some(end) = project.clip_end(clip.id) {
+            if let Some(end) = crate::editor::warped_clip_end(project, clip) {
                 bump(clip.start, end);
             }
         }
@@ -1169,6 +1169,14 @@ fn print_inputs_to_stop(
         {
             ids.remove(&id);
             if isolated.audio_clip(id).is_some_and(|c| {
+                if isolated
+                    .clip_warp_spec(id)
+                    .is_some_and(|w| w.mode != WarpStretchMode::Off)
+                {
+                    return c.start < end
+                        && crate::editor::warped_clip_end(isolated, c)
+                            .is_some_and(|at| at > start);
+                }
                 c.stretch_length.is_none()
                     && c.start < end
                     && (isolated.clip_end(id).is_some_and(|at| at > start) || {
@@ -1184,10 +1192,7 @@ fn print_inputs_to_stop(
                             |span| span.start + span.frames as i64 > view.frame_at(start),
                         )
                     })
-            }) && isolated
-                .clip_warp_spec(id)
-                .is_none_or(|w| w.mode == WarpStretchMode::Off)
-            {
+            }) {
                 takes.insert(id);
             }
         }
@@ -2259,8 +2264,7 @@ impl Studio {
                 (
                     clip.track,
                     clip.start,
-                    self.project
-                        .clip_end(id)
+                    crate::editor::warped_clip_end(&self.project, clip)
                         .ok_or(FreezeError::EmptyTrack(clip.track))?,
                 )
             } else if let Some(clip) = self.project.note_clip(id) {
@@ -2926,7 +2930,7 @@ impl Studio {
         let mut max_end = 0_i64;
         if clips.is_empty() {
             for clip in self.project.clips_on_track(track) {
-                let end = self.project.clip_end(clip.id).unwrap_or(clip.start);
+                let end = crate::editor::warped_clip_end(&self.project, clip).unwrap_or(clip.start);
                 min_start = min_start.min(clip.start.0);
                 max_end = max_end.max(end.0);
             }
@@ -2945,7 +2949,7 @@ impl Studio {
                     if ac.track != track {
                         return Applied::failed(&"clip does not belong to target track");
                     }
-                    let end = self.project.clip_end(id).unwrap_or(ac.start);
+                    let end = crate::editor::warped_clip_end(&self.project, ac).unwrap_or(ac.start);
                     min_start = min_start.min(ac.start.0);
                     max_end = max_end.max(end.0);
                 } else if let Some(nc) = self.project.note_clip(id) {

@@ -288,16 +288,14 @@ impl<'a> Sources<'a> {
         }
         let clip = context.clips().get(&id)?;
         if clip.track != track
-            || clip.stretch_length.is_some()
-            || context
-                .clip_warp_spec(id)
-                .is_some_and(|w| w.mode != WarpStretchMode::Off)
+            || (clip.stretch_length.is_some()
+                && context
+                    .clip_warp_spec(id)
+                    .is_none_or(|w| w.mode == WarpStretchMode::Off))
         {
             return None;
         }
-        let asset = context.assets().get(&clip.asset)?;
-        let available = resampled_frames(asset.frames as u64, asset.sample_rate, view.rate());
-        place_clip(view, clip, asset.sample_rate, available).ok()
+        take_placement(context, view, clip).ok()
     }
 
     fn resolve(&mut self, id: AssetId, diagnostics: &mut Vec<Diagnostic>) -> Option<&Source<'a>> {

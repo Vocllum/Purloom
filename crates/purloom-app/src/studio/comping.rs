@@ -596,9 +596,7 @@ impl Studio {
             .get(&target_clip_id)
             .copied()
             .ok_or(CompingError::MissingTakeClip(target_clip_id))?;
-        let clip_end = self
-            .project
-            .clip_end(target_clip_id)
+        let clip_end = crate::editor::warped_clip_end(&self.project, &target_clip)
             .ok_or(CompingError::MissingTakeClip(target_clip_id))?;
         let clamped_start = start_tick.max(target_clip.start);
         let clamped_end = end_tick.min(clip_end);
@@ -704,7 +702,7 @@ impl Studio {
         let lanes = self.take_lanes(track_id);
         let clip_id = resolve_take_lane_clip(&self.project, lanes.get(lane_index)?)?;
         let clip = self.project.clips().get(&clip_id)?;
-        let end = self.project.clip_end(clip_id)?;
+        let end = crate::editor::warped_clip_end(&self.project, clip)?;
         Some((clip.start, end))
     }
 
@@ -726,9 +724,10 @@ impl Studio {
             let lanes = self.take_lanes(track_id);
             if let Some(lane) = lanes.get(lane_index) {
                 if let Some(clip_id) = resolve_take_lane_clip(&self.project, lane) {
+                    let clip = self.project.clips().get(&clip_id);
                     if let (Some(clip), Some(end)) = (
-                        self.project.clips().get(&clip_id),
-                        self.project.clip_end(clip_id),
+                        clip,
+                        clip.and_then(|c| crate::editor::warped_clip_end(&self.project, c)),
                     ) {
                         return vec![CompSegment {
                             lane_index,

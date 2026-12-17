@@ -616,3 +616,6 @@ fn printing_only_the_selected_take_excludes_unselected_handles() {
     assert!(want[..7200].iter().all(|&v| v == 0.) && want[7200].abs() > 0.1);
     same(&want, &actual[..want.len()], SAMPLE_RATE);
 }
+
+#[path = "take_print_warp.rs"]
+mod warp_print;
