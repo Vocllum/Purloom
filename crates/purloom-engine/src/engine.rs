@@ -154,7 +154,11 @@ impl Engine {
     }
 
     pub fn arm(&mut self, bus: Option<u64>) -> Result<(), EngineError> {
-        self.send(Command::Arm(bus))
+        self.arm_routed(bus, 0)
+    }
+
+    pub(crate) fn arm_routed(&mut self, bus: Option<u64>, route: u64) -> Result<(), EngineError> {
+        self.send(Command::Arm(bus, route))
     }
 
     pub fn set_loop(&mut self, range: Option<Range<i64>>) -> Result<(), EngineError> {

@@ -12,13 +12,15 @@ pub(super) struct QueuedMidi {
     epoch: u32,
     status: u8,
     data: [u8; 2],
+    pub(super) disconnect: bool,
 }
 
 const _: () = assert!(std::mem::size_of::<QueuedMidi>() == 16);
 
 impl QueuedMidi {
-    pub(super) fn new(event: MidiEvent, epoch: u32) -> Self {
+    pub(super) fn new(event: MidiEvent, epoch: u32, disconnect: bool) -> Self {
         Self {
+            disconnect,
             time_ns: event.time_ns,
             epoch,
             status: event.status,

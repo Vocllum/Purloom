@@ -1,14 +1,15 @@
 use purloom_devices::{Event, EventKind};
 
-use crate::live::{LiveEvent, MIDI_CHANNELS};
+mod keys;
+
+use crate::live::LiveEvent;
 use crate::plan::PlanBus;
 
 pub const LIVE_NOTE_BIT: u64 = 1 << 63;
-const PITCHES: usize = 128;
 
 pub(crate) struct Arm {
     bus: Option<u64>,
-    held: Box<[u64]>,
+    pub(super) keys: keys::Keys,
     serial: u64,
     wait: bool,
 }
@@ -17,7 +18,7 @@ impl Arm {
     pub(crate) fn new() -> Self {
         Self {
             bus: None,
-            held: vec![0; MIDI_CHANNELS * PITCHES].into_boxed_slice(),
+            keys: keys::Keys::new(),
             serial: 0,
             wait: false,
         }
@@ -29,7 +30,8 @@ impl Arm {
 
     pub(crate) fn set(&mut self, bus: Option<u64>) {
         self.bus = bus;
-        self.held.fill(0);
+        self.keys.sustain(false);
+        self.keys.reset();
     }
 
     pub(crate) fn take_wait(&mut self) -> bool {
@@ -45,10 +47,9 @@ impl Arm {
                 velocity,
             } => {
                 let next = LIVE_NOTE_BIT | ((self.serial + 1) & !LIVE_NOTE_BIT);
-                let Some(held) = self.slot(channel, pitch) else {
+                let Some(previous) = self.keys.open(channel, pitch, next) else {
                     return;
                 };
-                let previous = std::mem::replace(held, next);
                 self.serial = next & !LIVE_NOTE_BIT;
                 if previous != 0 {
                     end(&mut self.wait, bus, previous, pitch);
@@ -57,14 +58,12 @@ impl Arm {
                 push(bus, EventKind::NoteOn, next, pitch, value, 0);
             }
             LiveEvent::NoteOff { channel, pitch } => {
-                if let Some(held) = self.slot(channel, pitch) {
-                    let id = std::mem::take(held);
-                    if id != 0 {
-                        end(&mut self.wait, bus, id, pitch);
-                    }
+                if let Some(id) = self.keys.close(channel, pitch) {
+                    end(&mut self.wait, bus, id, pitch);
                 }
             }
             LiveEvent::Sustain { down, .. } => {
+                self.keys.sustain(down);
                 let value = if down { 1.0 } else { 0.0 };
                 push(bus, EventKind::Sustain, 0, 0, value, 0);
             }
@@ -73,29 +72,29 @@ impl Arm {
         }
     }
 
-    // Real-time: audio thread. Walks the 2,048 held slots once; no allocation.
+    // Real-time: visit at most one pressed bit per input key, with no allocation.
     pub(crate) fn release(&mut self, bus: &mut PlanBus) {
         push(bus, EventKind::Sustain, 0, 0, 0.0, 0);
-        let Self { held, wait, .. } = self;
-        for (slot, id) in held.iter_mut().enumerate() {
-            let id = std::mem::take(id);
-            if id != 0 {
-                end(wait, bus, id, (slot % PITCHES) as u8);
-            }
-        }
+        self.keys
+            .release(|id, pitch| end(&mut self.wait, bus, id, pitch));
     }
 
     fn all_off(&mut self, bus: &mut PlanBus, kind: EventKind) {
-        self.held.fill(0);
+        // The graph ranks panic/release before attacks at a coincident frame.
+        // Suppress earlier live attacks so a panic cannot resurrect them; attacks
+        // played *after* the panic will be staged normally. Do not touch arranger notes.
+        bus.staged.retain(|e| {
+            !(e.note & LIVE_NOTE_BIT != 0
+                && matches!(
+                    e.kind,
+                    EventKind::NoteOn
+                        | EventKind::PitchBend
+                        | EventKind::Pressure
+                        | EventKind::Timbre
+                ))
+        });
+        self.keys.clear_notes();
         push(bus, kind, 0, 0, 0.0, 0);
-    }
-
-    fn slot(&mut self, channel: u8, pitch: u8) -> Option<&mut u64> {
-        let (channel, pitch) = (usize::from(channel), usize::from(pitch));
-        if channel >= MIDI_CHANNELS || pitch >= PITCHES {
-            return None;
-        }
-        self.held.get_mut(channel * PITCHES + pitch)
     }
 }
 
@@ -147,4 +146,29 @@ pub(crate) fn stage(staged: &mut Vec<Event>, event: Event) -> bool {
         staged.push(event);
     }
     fits
+}
+
+// Reserve both the arrangement and live gates before emitting controller fanout.
+pub(crate) fn expression_room(staged: &[Event], capacity: usize, arranged: usize) -> usize {
+    let due = staged.iter().filter(|event| event.frame == 0).count();
+    capacity.saturating_sub(arranged).saturating_sub(due)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn crowded_arrangement_has_priority_over_live_control_fanout() {
+        let gate = |frame| Event {
+            frame,
+            kind: EventKind::NoteOff,
+            note: 42,
+            key: 69,
+            value: 0.,
+        };
+        let staged = [gate(0), gate(1), gate(0)];
+        assert_eq!(expression_room(&staged, 512, 507), 3);
+        assert_eq!(expression_room(&staged, 512, 509), 1);
+        assert_eq!(expression_room(&staged, 512, 8192), 0);
+    }
 }

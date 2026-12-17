@@ -13,6 +13,7 @@ use crate::dsp_probe::{
 use crate::graph::{GraphPlan, GraphStats, LaneTable, RestartKind, RunAt};
 use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::live::{LiveEvent, LiveState};
+use crate::midi::MonitorEvent;
 use crate::monitor_click::MonitorClick;
 use crate::plan::{
     BusMixRoute, CompiledSend, LaneSlot, MixDest, MixPlan, MixSendTap, PlanBus, MAX_PLAN_FRAMES,
@@ -44,7 +45,7 @@ pub(crate) enum Command {
     Stop,
     Seek(i64),
     Loop(Option<LoopRange>),
-    Arm(Option<u64>),
+    Arm(Option<u64>, u64),
     Launcher(LauncherAction, LaunchTiming),
     Swap(Box<RenderPlan>),
     Bus(Box<PlanBus>),
@@ -99,6 +100,7 @@ pub struct Processor {
     click_gain: f32,
     metronome_enabled: bool,
     arm: Arm,
+    arm_route: u64,
     scratch_left: Vec<f32>,
     scratch_right: Vec<f32>,
     fade_frames: u32,
@@ -147,6 +149,7 @@ impl Processor {
             click_gain: 0.0,
             metronome_enabled: false,
             arm: Arm::new(),
+            arm_route: 0,
             scratch_left: vec![0.0; config.scratch_frames],
             scratch_right: vec![0.0; config.scratch_frames],
             fade_frames: config.sample_rate.saturating_add(50) / 100,
@@ -367,7 +370,7 @@ impl Processor {
         &mut self,
         out: &mut [f32],
         mut monitors: Option<MonitorBuffers<'_>>,
-        events: &[(usize, LiveEvent)],
+        events: &[(usize, impl Copy + Into<MonitorEvent>)],
     ) {
         // Real-time: no allocation, locks or frees. Each span consumes frames and each event is applied once.
         let _denormal = purloom_dsp::DenormalGuard::enter();
@@ -387,7 +390,7 @@ impl Processor {
                 if offset > done {
                     break;
                 }
-                self.apply_live(event);
+                self.apply_input(event.into());
                 pending = rest;
             }
             let mut limit = (frames - done).min(self.scratch_left.len());
@@ -407,6 +410,9 @@ impl Processor {
             } else {
                 limit
             };
+            if self.arm.keys.pending() {
+                self.stage_live_expression(span);
+            }
             let block = &mut out[done * 2..(done + span) * 2];
             for voice in self.voices.iter_mut().filter(|voice| voice.is_active()) {
                 voice.render(block);
@@ -432,7 +438,7 @@ impl Processor {
             }
         }
         for &(_, event) in pending {
-            self.apply_live(event);
+            self.apply_input(event.into());
         }
         if frames > 0 {
             if let Some(probe) = self.dsp_probe.as_mut() {
@@ -860,7 +866,10 @@ impl Processor {
                         bus::sync_warps_seek(bus, self.position);
                     }
                 }
-                Command::Arm(bus) => self.arm_bus(bus),
+                Command::Arm(bus, route) => {
+                    self.arm_bus(bus);
+                    self.arm_route = route;
+                }
                 Command::Launcher(action, timing) => self.schedule_launcher(action, timing),
                 Command::Swap(mut plan) => {
                     swapped = true;
@@ -1111,6 +1120,63 @@ impl Processor {
     pub(crate) fn routed_midi_bus(&mut self) -> Option<u64> {
         let id = self.arm.bus()?;
         armed_bus(&mut self.plan, Some(id)).map(|_| id)
+    }
+
+    pub(crate) fn monitors_expression(&mut self) -> bool {
+        armed_bus(&mut self.plan, self.arm.bus()).is_some_and(|bus| bus.graph.is_some())
+    }
+
+    fn arm_route_is_live(&self, route: u64) -> bool {
+        // A second plan swap can postpone an arm command by one callback. Play new
+        // arrivals on the actually audible graph, but never revive an already retired route.
+        route.wrapping_sub(self.arm_route) < (1_u64 << 63)
+    }
+
+    fn apply_input(&mut self, event: MonitorEvent) {
+        match event {
+            MonitorEvent::Gate(event) => self.apply_live(event),
+            MonitorEvent::RoutedGate {
+                gate,
+                route,
+                disconnect,
+            } if self.arm_route_is_live(route) => {
+                if disconnect {
+                    self.arm.keys.clear_expression();
+                }
+                self.apply_live(gate);
+            }
+            MonitorEvent::EmergencyOff => {
+                self.arm.keys.clear_expression();
+                self.apply_live(LiveEvent::AllSoundOff);
+            }
+            MonitorEvent::Shape {
+                channel,
+                change,
+                route,
+            } if self.arm_route_is_live(route) => self.arm.keys.change(channel, change),
+            MonitorEvent::Shape { .. } | MonitorEvent::RoutedGate { .. } => {}
+        }
+    }
+
+    fn stage_live_expression(&mut self, frames: usize) {
+        let Some(bus) = armed_bus(&mut self.plan, self.arm.bus()) else {
+            self.arm.keys.reset();
+            return;
+        };
+        let room = bus::expression_room(
+            bus,
+            self.playing,
+            self.position,
+            self.launcher_frame,
+            frames,
+        );
+        if let Some(graph) = bus.graph.as_deref_mut() {
+            let lost = self.arm.keys.flush(&mut bus.staged, room);
+            self.stats.feed_dropped = self.stats.feed_dropped.saturating_add(lost);
+            graph.count_dropped(lost);
+        } else {
+            self.arm.keys.clear_expression();
+        }
     }
 
     fn apply_live(&mut self, event: LiveEvent) {

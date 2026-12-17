@@ -491,6 +491,41 @@ pub(crate) struct BusAt<'a> {
     pub(crate) rendered: i64,
 }
 
+fn note_source<'a>(
+    arranger: &'a EventTable,
+    launcher: &'a Launcher,
+    timeline: i64,
+    launcher_frame: i64,
+) -> (Option<&'a EventTable>, i64) {
+    if launcher.is_arranger() {
+        return (Some(arranger), timeline);
+    }
+    if let Some(clip) = launcher.current() {
+        if let Content::Notes(notes) = &clip.content {
+            return (Some(notes), launcher.position(launcher_frame, clip));
+        }
+    }
+    (None, timeline)
+}
+
+pub(crate) fn expression_room(
+    bus: &PlanBus,
+    playing: bool,
+    timeline: i64,
+    launcher_frame: i64,
+    frames: usize,
+) -> usize {
+    let (events, at) = note_source(&bus.events, &bus.launcher, timeline, launcher_frame);
+    let arranged = events
+        .filter(|_| playing)
+        .map_or(0, |table| window(table, at, frames).len());
+    crate::arm::expression_room(
+        &bus.staged,
+        bus.feed.capacity().min(EVENT_CAP_GLOBAL),
+        arranged,
+    )
+}
+
 // Real-time: use the same sorted, bounded event feed for the built-in graph and hosted instruments.
 fn prepare_notes(
     bus: &mut PlanBus,
@@ -503,22 +538,8 @@ fn prepare_notes(
         return 0;
     }
     let in_arranger = bus.launcher.is_arranger();
-    let current = bus.launcher.current();
-    let local = current.map_or(0, |clip| bus.launcher.position(launcher_frame, clip));
-    let content = current.map(|clip| &clip.content);
-    let (events, time) = if in_arranger {
-        (Some(&bus.events), at)
-    } else if let Some(Content::Notes(events)) = content {
-        (
-            Some(events),
-            RunAt {
-                timeline: local,
-                ..at
-            },
-        )
-    } else {
-        (None, at)
-    };
+    let (events, timeline) = note_source(&bus.events, &bus.launcher, at.timeline, launcher_frame);
+    let time = RunAt { timeline, ..at };
     let dropped = fill_feed_from(
         events,
         &mut bus.feed,

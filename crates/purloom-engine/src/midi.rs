@@ -32,7 +32,7 @@ pub struct MidiEvent {
 }
 
 impl MidiEvent {
-    /// The live event this message plays; a note-on with velocity 0 is a note-off.
+    /// Keyboard gate event. Armed instrument graphs also accept expression separately.
     pub fn live(&self) -> Option<LiveEvent> {
         let channel = self.status & 0x0F;
         let [first, second] = self.data;
@@ -98,6 +98,14 @@ pub enum MidiParse {
 }
 
 impl MidiParse {
+    /// Two-semitone pitch-wheel range shared by armed monitoring and retrospective capture.
+    pub fn default_bend_cents(self) -> Option<f32> {
+        match self {
+            Self::PitchBend { raw, .. } => Some(normalized_bend(raw) * 200.0),
+            _ => None,
+        }
+    }
+
     /// Reconstructs raw `(status, [data0, data1])` bytes for accepted channel voice messages.
     pub fn raw_bytes(&self) -> Option<(u8, [u8; 2])> {
         match *self {
@@ -188,12 +196,15 @@ impl MidiParse {
 fn decode_pitch_bend(lsb: u8, msb: u8) -> (i16, f32) {
     let raw_u14 = u16::from(lsb) | (u16::from(msb) << 7);
     let raw = raw_u14 as i16 - PITCH_BEND_CENTER;
-    let normalized = if raw < 0 {
-        f32::from(raw) / 8192.0
+    (raw, normalized_bend(raw))
+}
+
+fn normalized_bend(raw: i16) -> f32 {
+    if raw < 0 {
+        f32::from(raw.max(-8192)) / 8192.0
     } else {
-        f32::from(raw) / 8191.0
-    };
-    (raw, normalized.clamp(-1.0, 1.0))
+        f32::from(raw.min(8191)) / 8191.0
+    }
 }
 
 /// Classifies one raw message: kept channel/expression event, well formed but not played (including every system message), or malformed.
@@ -270,8 +281,15 @@ fn is_late(time_ns: u64, previous_start_ns: u64, previous_frames: u64, sample_ra
         > u128::from(previous_frames) * 2 * NANOS_PER_SECOND
 }
 
+// Keep the retrospective record compact: only the input queue needs the monitor
+// route token. MIDI ports share timestamps, not queue ordering or capture epochs.
+struct Ingress {
+    message: QueuedMidi,
+    route: u64,
+}
+
 pub struct MidiSender {
-    producer: Producer<QueuedMidi>,
+    producer: Producer<Ingress>,
     capture: Option<Arc<Gate>>,
     clock: Arc<dyn Clock>,
     telemetry: Arc<Telemetry>,
@@ -297,6 +315,7 @@ impl MidiSender {
                     data,
                 },
                 epoch,
+                false,
             );
         } else {
             match parsed {
@@ -325,6 +344,7 @@ impl MidiSender {
                     data: [CONTROL_ALL_NOTES_OFF, 0],
                 },
                 0,
+                true,
             );
         }
         if !all_queued {
@@ -334,8 +354,12 @@ impl MidiSender {
         all_queued
     }
 
-    fn enqueue(&mut self, event: MidiEvent, epoch: u32) -> bool {
-        match self.producer.push(QueuedMidi::new(event, epoch)) {
+    fn enqueue(&mut self, event: MidiEvent, epoch: u32, disconnect: bool) -> bool {
+        let route = self.telemetry.monitor_route.load(Ordering::Acquire);
+        match self.producer.push(Ingress {
+            message: QueuedMidi::new(event, epoch, disconnect),
+            route,
+        }) {
             Ok(()) => {
                 self.telemetry.midi_accepted.fetch_add(1, Ordering::Relaxed);
                 true
@@ -360,7 +384,7 @@ impl fmt::Debug for MidiSender {
 }
 
 pub struct MidiConsumers {
-    queues: Box<[Consumer<QueuedMidi>]>,
+    queues: Box<[Consumer<Ingress>]>,
     sound_off: Arc<AtomicU64>,
 }
 
@@ -428,10 +452,77 @@ pub(crate) struct Window {
     pub(crate) sample_rate: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Expression {
+    Pitch(f32),
+    Timbre(u8),
+    Pressure(u8),
+    PolyPressure { pitch: u8, value: u8 },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MonitorEvent {
+    Gate(LiveEvent),
+    RoutedGate {
+        gate: LiveEvent,
+        route: u64,
+        disconnect: bool,
+    },
+    Shape {
+        channel: u8,
+        change: Expression,
+        route: u64,
+    },
+    EmergencyOff,
+}
+
+impl From<LiveEvent> for MonitorEvent {
+    fn from(gate: LiveEvent) -> Self {
+        Self::Gate(gate)
+    }
+}
+
+impl MonitorEvent {
+    fn expression(event: MidiEvent, route: u64) -> Option<Self> {
+        let msg = event.parse();
+        let (channel, change) = match msg {
+            MidiParse::PitchBend { channel, .. } => {
+                (channel, Expression::Pitch(msg.default_bend_cents()?))
+            }
+            MidiParse::ChannelAftertouch { channel, pressure } => {
+                (channel, Expression::Pressure(pressure))
+            }
+            MidiParse::PolyAftertouch {
+                channel,
+                pitch,
+                pressure,
+            } => (
+                channel,
+                Expression::PolyPressure {
+                    pitch,
+                    value: pressure,
+                },
+            ),
+            MidiParse::ControlChange {
+                channel,
+                control: CONTROL_SLIDE,
+                value,
+            } => (channel, Expression::Timbre(value)),
+            _ => return None,
+        };
+        Some(Self::Shape {
+            channel,
+            change,
+            route,
+        })
+    }
+}
+
 pub(crate) struct MidiIntake {
-    queues: Box<[Consumer<QueuedMidi>]>,
+    expression: bool,
+    queues: Box<[Consumer<Ingress>]>,
     sound_off: Arc<AtomicU64>,
-    staged: Box<[(usize, LiveEvent)]>,
+    staged: Box<[(usize, MonitorEvent)]>,
     capture: Option<CaptureWriter>,
     count: usize,
 }
@@ -442,19 +533,40 @@ impl MidiIntake {
             queues: consumers.queues,
             sound_off: consumers.sound_off,
             capture: None,
-            staged: vec![(0, LiveEvent::AllSoundOff); MAX_MIDI_EVENTS_PER_CALLBACK]
-                .into_boxed_slice(),
+            expression: false,
+            staged: vec![
+                (0, MonitorEvent::Gate(LiveEvent::AllSoundOff));
+                MAX_MIDI_EVENTS_PER_CALLBACK
+            ]
+            .into_boxed_slice(),
             count: 0,
         }
     }
 
-    pub(crate) fn staged(&mut self) -> &mut [(usize, LiveEvent)] {
+    pub(crate) fn staged(&mut self) -> &mut [(usize, MonitorEvent)] {
         &mut self.staged[..self.count]
+    }
+
+    pub(crate) fn has_expression(&self) -> bool {
+        self.expression
+    }
+
+    pub(crate) fn retain_gates(&mut self) {
+        let mut n = 0;
+        for i in 0..self.count {
+            if !matches!(self.staged[i].1, MonitorEvent::Shape { .. }) {
+                self.staged[n] = self.staged[i];
+                n += 1;
+            }
+        }
+        self.count = n;
+        self.expression = false;
     }
 
     pub(crate) fn collect(&mut self, window: &Window, telemetry: &Telemetry) {
         // Real-time: one peek per port per iteration, even when a message isn't staged.
         self.count = 0;
+        self.expression = false;
         let (origin, origin_frames) = window.previous.unwrap_or((window.now_ns, 0));
         for _ in 0..MAX_MIDI_EVENTS_PER_CALLBACK {
             let requested = self.sound_off.load(Ordering::Acquire);
@@ -467,7 +579,9 @@ impl MidiIntake {
                     Ordering::Acquire,
                 );
                 let offset = offset_in_block(time_ns, origin, window.frames, window.sample_rate);
-                self.staged[self.count] = (offset, LiveEvent::AllSoundOff);
+                // Queue overflow lost individual route tags: preserve the global
+                // emergency silence rather than leaving an unknown voice stuck.
+                self.staged[self.count] = (offset, MonitorEvent::EmergencyOff);
                 self.count += 1;
                 continue;
             }
@@ -477,20 +591,34 @@ impl MidiIntake {
             let Ok(event) = self.queues[port].pop() else {
                 break;
             };
+            let Ingress {
+                message: event,
+                route,
+            } = event;
             if let Some(capture) = self.capture.as_mut() {
                 capture.stage(event);
             }
+            let disconnect = event.disconnect;
             let event = event.event();
-            let Some(live) = event.live() else {
+            let input = if let Some(gate) = event.live() {
+                if window.previous.is_some()
+                    && is_late(event.time_ns, origin, origin_frames, window.sample_rate)
+                {
+                    telemetry.midi_late.fetch_add(1, Ordering::Relaxed);
+                }
+                MonitorEvent::RoutedGate {
+                    gate,
+                    route,
+                    disconnect,
+                }
+            } else if let Some(expression) = MonitorEvent::expression(event, route) {
+                self.expression = true;
+                expression
+            } else {
                 continue;
             };
-            if window.previous.is_some()
-                && is_late(event.time_ns, origin, origin_frames, window.sample_rate)
-            {
-                telemetry.midi_late.fetch_add(1, Ordering::Relaxed);
-            }
             let offset = offset_in_block(event.time_ns, origin, window.frames, window.sample_rate);
-            self.staged[self.count] = (offset, live);
+            self.staged[self.count] = (offset, input);
             self.count += 1;
         }
     }
@@ -501,8 +629,10 @@ impl MidiIntake {
             let Ok(event) = queue.peek() else {
                 continue;
             };
-            if event.time_ns <= now_ns && best.is_none_or(|(_, time)| event.time_ns < time) {
-                best = Some((port, event.time_ns));
+            if event.message.time_ns <= now_ns
+                && best.is_none_or(|(_, time)| event.message.time_ns < time)
+            {
+                best = Some((port, event.message.time_ns));
             }
         }
         best
@@ -517,11 +647,11 @@ fn due_request(requested: u64, queued: Option<(usize, u64)>, now_ns: u64) -> Opt
 // Real-time: audio thread. Only slices and rewrites offsets in place; no allocation.
 /// Cuts the next events of `events` whose offset lies before `done + piece`, advances `taken` past them and rebases their offsets to start at `done`.
 pub(crate) fn take_events<'a>(
-    events: &'a mut [(usize, LiveEvent)],
+    events: &'a mut [(usize, MonitorEvent)],
     taken: &mut usize,
     done: usize,
     piece: usize,
-) -> &'a mut [(usize, LiveEvent)] {
+) -> &'a mut [(usize, MonitorEvent)] {
     let ready = events[*taken..]
         .iter()
         .take_while(|(offset, _)| *offset < done + piece)
@@ -740,7 +870,7 @@ mod tests {
         assert_eq!(telemetry.midi_unsupported(), 1);
         assert_eq!(telemetry.midi_invalid(), 1);
 
-        let e0 = consumers.queues[0].pop().unwrap().event();
+        let e0 = consumers.queues[0].pop().unwrap().message.event();
         assert_eq!(
             e0.parse(),
             MidiParse::PitchBend {
@@ -751,7 +881,7 @@ mod tests {
         );
         assert_eq!(e0.live(), None);
 
-        let e1 = consumers.queues[0].pop().unwrap().event();
+        let e1 = consumers.queues[0].pop().unwrap().message.event();
         assert_eq!(
             e1.parse(),
             MidiParse::ChannelAftertouch {
@@ -760,7 +890,7 @@ mod tests {
             }
         );
 
-        let e2 = consumers.queues[0].pop().unwrap().event();
+        let e2 = consumers.queues[0].pop().unwrap().message.event();
         assert_eq!(
             e2.parse(),
             MidiParse::PolyAftertouch {
@@ -770,7 +900,7 @@ mod tests {
             }
         );
 
-        let e3 = consumers.queues[0].pop().unwrap().event();
+        let e3 = consumers.queues[0].pop().unwrap().message.event();
         assert_eq!(
             e3.parse(),
             MidiParse::ControlChange {
@@ -780,7 +910,7 @@ mod tests {
             }
         );
 
-        let e4 = consumers.queues[0].pop().unwrap().event();
+        let e4 = consumers.queues[0].pop().unwrap().message.event();
         assert_eq!(
             e4.parse(),
             MidiParse::ControlChange {

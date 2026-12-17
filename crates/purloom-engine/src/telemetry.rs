@@ -110,6 +110,7 @@ pub struct Telemetry {
     pub(crate) max_callback_ns: AtomicU64,
     pub(crate) peak_callback_pct: AtomicU32,
     pub(crate) midi_accepted: AtomicU64,
+    pub(crate) monitor_route: AtomicU64,
     pub(crate) midi_dropped: AtomicU64,
     pub(crate) midi_late: AtomicU64,
     pub(crate) midi_unsupported: AtomicU64,

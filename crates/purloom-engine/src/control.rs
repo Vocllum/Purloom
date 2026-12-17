@@ -24,6 +24,7 @@ pub struct PollReport {
 /// Control-thread half of the host: transport and plan edits go in, retired plans and driver events come out.
 pub struct HostControl {
     stream: Option<Box<dyn Send>>,
+    requested_arm: Option<u64>,
     transport: TransportSender,
     engine: Engine,
     telemetry: Arc<Telemetry>,
@@ -186,7 +187,15 @@ impl HostControl {
     }
 
     pub fn arm(&mut self, bus: Option<u64>) -> Result<(), EngineError> {
-        self.engine.arm(bus)
+        use std::sync::atomic::Ordering;
+        let current = self.telemetry.monitor_route.load(Ordering::Relaxed);
+        let route = current.wrapping_add(u64::from(self.requested_arm != bus));
+        self.engine.arm_routed(bus, route)?;
+        // Publish only after acceptance. The pump independently checks the command it
+        // has actually applied, including when a second plan swap delays the route.
+        self.telemetry.monitor_route.store(route, Ordering::Release);
+        self.requested_arm = bus;
+        Ok(())
     }
 
     pub fn swap_plan(&mut self, plan: RenderPlan) -> Result<(), EngineError> {
@@ -341,6 +350,7 @@ fn assemble(
         .with_cue_shared(Arc::clone(&cue_shared));
     let control = HostControl {
         stream: None,
+        requested_arm: None,
         transport: sender,
         engine: handle,
         telemetry: pump.telemetry(),

@@ -9,7 +9,6 @@ use purloom_engine::{
 
 const CHANNELS: usize = 16;
 const KEYS: usize = 128;
-const BEND_RANGE_CENTS: f32 = 200.0;
 const TIME_LIMIT: &str = "这段演奏超出了工程时间线，请将播放头移到更早的位置。";
 const POINT_LIMIT: &str = "单个音符的表情曲线超过 256 点，未写入不完整的演奏。";
 
@@ -111,16 +110,11 @@ impl Message {
                     LiveEvent::AllSoundOff => Self::Gate(GateControl::Panic),
                 }
             }
-            MidiParse::PitchBend { channel, raw, .. } if usize::from(channel) < CHANNELS => {
-                let value = if raw < 0 {
-                    f32::from(raw.max(-8192)) / 8192.0
-                } else {
-                    f32::from(raw.min(8191)) / 8191.0
-                } * BEND_RANGE_CENTS;
+            MidiParse::PitchBend { channel, .. } if usize::from(channel) < CHANNELS => {
                 Self::Expression(Change {
                     target: Target::Channel(usize::from(channel)),
                     lane: Lane::Bend,
-                    value,
+                    value: msg.default_bend_cents()?,
                 })
             }
             MidiParse::ChannelAftertouch { channel, pressure }

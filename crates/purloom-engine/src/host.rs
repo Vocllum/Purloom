@@ -390,6 +390,11 @@ impl Pump {
             self.declick.abort_count_in(&mut self.processor);
         }
         self.processor.apply_commands();
+        if let Some(midi) = self.midi.as_mut().filter(|m| m.has_expression()) {
+            if !self.processor.monitors_expression() {
+                midi.retain_gates();
+            }
+        }
         let mix = self.cue_bus.click_mix();
         let regular = self.cue_bus.metronome_enabled() && mix.gain > 0.0;
         if let Some(count) = self.declick.count_in.as_mut() {

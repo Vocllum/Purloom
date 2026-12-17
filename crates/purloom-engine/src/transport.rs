@@ -5,8 +5,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use crate::count_in::{CountIn, CountInSpec};
 use crate::cue::MonitorBuffers;
 use crate::launcher::LauncherAction;
-use crate::live::LiveEvent;
-use crate::midi::take_events;
+use crate::midi::{take_events, MonitorEvent};
 use crate::plan::MAX_PLAN_FRAMES;
 use crate::{EngineError, Processor, Telemetry};
 
@@ -313,7 +312,7 @@ impl Declick {
         &mut self,
         processor: &mut Processor,
         block: &mut [f32],
-        events: &mut [(usize, LiveEvent)],
+        events: &mut [(usize, MonitorEvent)],
         telemetry: &Telemetry,
     ) {
         self.process_with_cue(processor, block, None, events, telemetry);
@@ -324,7 +323,7 @@ impl Declick {
         processor: &mut Processor,
         block: &mut [f32],
         mut monitors: Option<MonitorBuffers<'_>>,
-        events: &mut [(usize, LiveEvent)],
+        events: &mut [(usize, MonitorEvent)],
         telemetry: &Telemetry,
     ) {
         let frames = block.len() / 2;

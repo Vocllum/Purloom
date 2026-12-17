@@ -119,7 +119,7 @@ fn live_graph_and_cross_port_midi_through_the_full_raw_callback_budget() {
 
     let mut low = vec![
         [0x90, 60, 100],
-        [0xe0, 0x2a, 0x55],
+        [0xe0, 0x7f, 0x7f],
         [0xd0, 51, 0],
         [0xa0, 60, 93],
     ];
@@ -147,7 +147,7 @@ fn live_graph_and_cross_port_midi_through_the_full_raw_callback_budget() {
     );
     reference.process_with(
         &mut expected_pcm,
-        &[(103, on(0, 60, 100)), (103, on(1, 67, 80))],
+        &[(103, on(0, 62, 100)), (103, on(1, 67, 80))],
     );
     assert_eq!(
         bits(&first_pcm),
