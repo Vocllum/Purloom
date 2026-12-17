@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use purloom_audio_io::Pcm;
 use purloom_core::{ClipId, LauncherSlot, Meter, MeterMap, RateMap, Tick, TrackId, PPQ};
 use purloom_dsp::Ramp;
 
@@ -587,8 +588,13 @@ pub fn repeat_sub_step(
     (on, off, vel_scale)
 }
 
+pub(crate) struct SlotAudio {
+    pub(crate) clip: PlanClip,
+    pub(crate) tail: Option<Arc<Pcm>>,
+}
+
 pub(crate) enum Content {
-    Audio(Box<PlanClip>),
+    Audio(Box<SlotAudio>),
     Notes(EventTable),
     Silent,
 }
@@ -651,7 +657,7 @@ pub(crate) struct Launcher {
     prng: CyclePrng,
     cycle: u64,
     clip_gain: Option<Ramp>,
-    pub(crate) outgoing: Option<Box<PlanClip>>,
+    pub(crate) outgoing: Option<Box<SlotAudio>>,
     audio_rendered: bool,
 }
 
@@ -995,7 +1001,7 @@ impl Launcher {
         slot.muted && self.fading_out()
     }
 
-    pub(crate) fn audio_at(&mut self, frame: i64) -> Option<(&PlanClip, i64, Option<&mut Ramp>)> {
+    pub(crate) fn audio_at(&mut self, frame: i64) -> Option<(&SlotAudio, i64, Option<&mut Ramp>)> {
         let slot = self.slots.get(self.active?)?;
         self.audio_rendered = slot.audio_origin.is_some();
         let clip = match &slot.content {

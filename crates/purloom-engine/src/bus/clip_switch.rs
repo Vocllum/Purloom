@@ -444,7 +444,7 @@ pub(crate) fn adopt(new: &mut PlanBus, old: &mut PlanBus, at: i64, frames: u32) 
 
 pub(crate) struct RetiredAudio {
     releases: Box<[Release]>,
-    slot: Option<Box<PlanClip>>,
+    slot: Option<Box<crate::launcher::SlotAudio>>,
 }
 
 // RT: transfer a whole bus at once. If control is late, keep ownership and retry next callback.
@@ -480,6 +480,22 @@ pub(super) fn mix_transition(
     right: &mut [f32],
     ramp: &mut Ramp,
 ) {
+    mix_ramped(at, left, right, ramp, |frame, l, r| {
+        if let Some(player) = warp.as_deref_mut() {
+            add_warped_clip(clip, player, scratch.0, scratch.1, frame, l, r);
+        } else {
+            add_clip(clip, read, frame, l, r);
+        }
+    });
+}
+
+pub(super) fn mix_ramped(
+    at: i64,
+    left: &mut [f32],
+    right: &mut [f32],
+    ramp: &mut Ramp,
+    mut add: impl FnMut(i64, &mut [f32], &mut [f32]),
+) {
     let mut l = [0.0; MIX_BLOCK_FRAMES];
     let mut r = [0.0; MIX_BLOCK_FRAMES];
     let mut done = 0;
@@ -488,12 +504,7 @@ pub(super) fn mix_transition(
         let (sl, sr) = (&mut l[..n], &mut r[..n]);
         sl.fill(0.0);
         sr.fill(0.0);
-        let frame = at + done as i64;
-        if let Some(player) = warp.as_deref_mut() {
-            add_warped_clip(clip, player, scratch.0, scratch.1, frame, sl, sr);
-        } else {
-            add_clip(clip, read, frame, sl, sr);
-        }
+        add(at + done as i64, sl, sr);
         for i in 0..n {
             let level = ramp.next_value();
             left[done + i] += sl[i] * level;

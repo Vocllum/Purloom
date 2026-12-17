@@ -553,9 +553,16 @@ fn prepare_notes(
 }
 
 fn mix_launcher_audio(launcher: &mut Launcher, frame: i64, left: &mut [f32], right: &mut [f32]) {
-    if let Some((clip, position, gain)) = launcher.audio_at(frame) {
-        if let Some(gain) = gain {
-            clip_switch::mix_transition(
+    if let Some((audio, position, gain)) = launcher.audio_at(frame) {
+        let clip = &audio.clip;
+        match (audio.tail.as_deref(), gain) {
+            (Some(tail), Some(gain)) => {
+                clip_switch::mix_ramped(position, left, right, gain, |at, l, r| {
+                    add_split_slot(clip, tail, at, l, r);
+                });
+            }
+            (Some(tail), None) => add_split_slot(clip, tail, position, left, right),
+            (None, Some(gain)) => clip_switch::mix_transition(
                 (clip, None),
                 None,
                 (&mut [], &mut []),
@@ -563,9 +570,57 @@ fn mix_launcher_audio(launcher: &mut Launcher, frame: i64, left: &mut [f32], rig
                 left,
                 right,
                 gain,
-            );
-        } else {
-            add_clip(clip, None, position, left, right);
+            ),
+            (None, None) => add_clip(clip, None, position, left, right),
+        }
+    }
+}
+
+fn add_split_slot(clip: &PlanClip, tail: &Pcm, at: i64, left: &mut [f32], right: &mut [f32]) {
+    let offset = (at - clip.start) as u64;
+    let split = clip.pcm.available_frames();
+    let head = split.saturating_sub(offset).min(left.len() as u64) as usize;
+    if head != 0 {
+        add_slot_segment(
+            clip,
+            &clip.pcm,
+            offset as usize,
+            offset,
+            &mut left[..head],
+            &mut right[..head],
+        );
+    }
+    if head < left.len() {
+        let relative = offset + head as u64;
+        add_slot_segment(
+            clip,
+            tail,
+            (relative - split) as usize,
+            relative,
+            &mut left[head..],
+            &mut right[head..],
+        );
+    }
+}
+
+fn add_slot_segment(
+    clip: &PlanClip,
+    pcm: &Pcm,
+    first: usize,
+    offset: u64,
+    left: &mut [f32],
+    right: &mut [f32],
+) {
+    if is_plain_mix(clip) {
+        add_linear_clip(clip, pcm, first, offset, left, right);
+    } else {
+        for i in 0..left.len() {
+            let env = clip_envelope_gain(clip, offset + i as u64);
+            if env != 0.0 {
+                let (l, r) = read_pcm_frame(pcm, (first + i) as u64);
+                left[i] += l * env;
+                right[i] += r * env;
+            }
         }
     }
 }
@@ -1181,6 +1236,18 @@ fn add_clip(clip: &PlanClip, read: Option<TakeRead>, at: i64, left: &mut [f32], 
         return;
     }
     let offset = (at - clip.start) as u64;
+    let first = clip.pcm_start as usize + offset as usize;
+    add_linear_clip(clip, &clip.pcm, first, offset, left, right);
+}
+
+fn add_linear_clip(
+    clip: &PlanClip,
+    pcm: &Pcm,
+    first: usize,
+    offset: u64,
+    left: &mut [f32],
+    right: &mut [f32],
+) {
     let block = left.len();
     let rise = u64::from(clip.fade_in)
         .saturating_sub(offset)
@@ -1188,8 +1255,6 @@ fn add_clip(clip: &PlanClip, read: Option<TakeRead>, at: i64, left: &mut [f32], 
     let fall = (clip.frames - u64::from(clip.fade_out))
         .saturating_sub(offset)
         .min(block as u64) as usize;
-    let first = clip.pcm_start as usize + offset as usize;
-    let pcm = &clip.pcm;
     if rise > 0 {
         let ramp = Ramp {
             numerator: offset,

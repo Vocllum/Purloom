@@ -72,7 +72,7 @@ fn pcm(plan: &Compiled, index: usize) -> &Arc<Pcm> {
     let Content::Audio(clip) = &plan.plan.buses()[0].launcher.slots[index].content else {
         panic!("expected playable audio");
     };
-    &clip.pcm
+    &clip.clip.pcm
 }
 
 #[test]
@@ -198,6 +198,7 @@ fn reversed_warp_evaluates_edge_fades_at_the_audible_ends() {
         let Content::Audio(audio) = &plan.plan.buses()[0].launcher.slots[0].content else {
             panic!("missing warp");
         };
+        let audio = &audio.clip;
         assert!(audio.pcm.samples[0] > 0.7);
         assert!(audio.pcm.samples.last().unwrap().abs() < 1. / 4096.);
         assert_eq!((audio.fade_in, audio.fade_out), (expected, 0));

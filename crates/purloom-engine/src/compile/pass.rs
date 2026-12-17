@@ -20,7 +20,7 @@ use super::{
 use crate::bus::BusState;
 use crate::cue::CuePlan;
 use crate::graph::{GraphDiag, LaneTable, LiveHandle};
-use crate::launcher::{AudioOrigin, CompiledSlot, Content, LaunchGrid, Launcher};
+use crate::launcher::{AudioOrigin, CompiledSlot, Content, LaunchGrid, Launcher, SlotAudio};
 use crate::mix::{audible, bus_target};
 use crate::pdc_delay::PdcDelay;
 use crate::plan::{
@@ -335,6 +335,8 @@ fn compile_limited(
     if let Timeline::Arrangement(end, context) = timeline {
         pass.sources.loop_end = end;
         pass.sources.take_context = context;
+    } else {
+        pass.sources.stretches.prefixes = Some(BTreeMap::new());
     }
     super::prepare::reserve_stretches(&mut pass.sources, &pass.view, launcher);
     let mut diagnostics = Vec::new();
@@ -697,14 +699,29 @@ fn compile_limited(
     }
     reserve_cue_delays(&mut plan, &mixer_pdc.cue_delays, &mut budget);
     if launcher {
-        for (track, bus) in project.tracks().iter().zip(&mut plan.buses) {
-            super::launcher_warp::finish_track(
+        let edges = pass.edge_fades.for_launcher();
+        let mut deferred = Vec::new();
+        for (bus_index, (track, bus)) in project.tracks().iter().zip(&mut plan.buses).enumerate() {
+            for (index, clip) in super::launcher_warp::finish_track(
                 &mut pass.sources,
                 &mut budget,
-                pass.edge_fades.for_launcher(),
+                edges,
                 &pass.view,
                 track.id,
                 &mut bus.launcher,
+                &mut diagnostics,
+            ) {
+                deferred.push((bus_index, index, clip));
+            }
+        }
+        for (bus, index, clip) in deferred {
+            super::launcher_warp::finish_tail(
+                &mut pass.sources,
+                &mut budget,
+                edges,
+                &pass.view,
+                clip,
+                &mut plan.buses[bus].launcher.slots_mut()[index],
                 &mut diagnostics,
             );
         }
@@ -932,7 +949,13 @@ impl<'a> Pass<'a> {
                                 self.sources
                                     .plan_audio(&self.view, clip, diagnostics, edge_fades);
                             audio.map_or((1, Content::Silent), |(audio, _)| {
-                                (audio.frames as i64, Content::Audio(Box::new(audio)))
+                                (
+                                    audio.frames as i64,
+                                    Content::Audio(Box::new(SlotAudio {
+                                        clip: audio,
+                                        tail: None,
+                                    })),
+                                )
                             })
                         }
                     }

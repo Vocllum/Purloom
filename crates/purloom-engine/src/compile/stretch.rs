@@ -147,6 +147,8 @@ pub(super) struct StretchPass<'a> {
     pub(super) bytes: u64,
     pub(super) work: u64,
     pub(super) warps: BTreeMap<(usize, ContentDigest), Arc<Pcm>>,
+    pub(super) prefixes:
+        Option<BTreeMap<(usize, ContentDigest), super::launcher_warp::SharedPrefix>>,
     pending: Pending<'a>,
     ready: BTreeMap<Key<'a>, Result<Arc<Pcm>, StretchFailure>>,
 }
