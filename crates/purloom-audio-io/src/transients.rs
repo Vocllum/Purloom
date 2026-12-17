@@ -122,45 +122,102 @@ pub fn detect_transients_multiband(
         return Vec::new();
     }
     let channels = usize::from(pcm.channels);
+    let mut scratch = MultiBandScratch::new(frames, config);
     detect_multiband_impl(
         frames,
         channels,
         |frame, ch| pcm.samples[frame * channels + ch],
         config,
         0,
-    )
+        &mut scratch,
+    );
+    scratch.markers
 }
 
-/// Chunk-friendly planar helper used internally by streaming warp engines.
-pub(crate) fn detect_transients_multiband_planar(
-    left: &[f32],
-    right: &[f32],
-    config: &MultiBandTransientConfig,
-    base_frame: u64,
-) -> Vec<TransientMarker> {
-    let frames = left.len().min(right.len());
-    if frames == 0 || config.sample_rate == 0 {
-        return Vec::new();
+#[derive(Default)]
+pub(crate) struct MultiBandScratch {
+    sums: [Vec<f64>; 3],
+    band_rms: [Vec<f64>; 3],
+    best_frames: Vec<u64>,
+    energy: Vec<f64>,
+    flux: Vec<f64>,
+    median: Vec<f64>,
+    markers: Vec<TransientMarker>,
+}
+
+impl MultiBandScratch {
+    fn new(frames: usize, cfg: &MultiBandTransientConfig) -> Self {
+        let hops = frames.div_ceil(cfg.hop_frames.max(1));
+        Self {
+            sums: std::array::from_fn(|_| vec![0.0; hops + 1]),
+            band_rms: std::array::from_fn(|_| vec![0.0; hops]),
+            best_frames: vec![0; hops],
+            energy: vec![0.0; hops],
+            flux: vec![0.0; hops],
+            median: Vec::with_capacity(2 * cfg.window_hops.clamp(4, 256) + 1),
+            markers: Vec::new(),
+        }
     }
-    detect_multiband_impl(
-        frames,
-        2,
-        |frame, ch| if ch == 0 { left[frame] } else { right[frame] },
-        config,
-        base_frame,
-    )
+
+    pub(crate) fn streaming(frames: usize, rate: u32) -> Self {
+        if frames == 0 {
+            return Self::default();
+        }
+        let mut scratch = Self::new(frames, &MultiBandTransientConfig::with_sample_rate(rate));
+        // Peak picking emits at most one marker per hop, even without debounce.
+        scratch.markers = Vec::with_capacity(scratch.best_frames.len());
+        scratch
+    }
+
+    pub(crate) fn marker_limit(&self) -> usize {
+        self.best_frames.len()
+    }
+
+    pub(crate) fn memory_bytes(&self) -> usize {
+        let doubles = self
+            .sums
+            .iter()
+            .chain(&self.band_rms)
+            .map(Vec::capacity)
+            .sum::<usize>()
+            + self.energy.capacity()
+            + self.flux.capacity()
+            + self.median.capacity();
+        doubles * std::mem::size_of::<f64>()
+            + self.best_frames.capacity() * std::mem::size_of::<u64>()
+            + self.markers.capacity() * std::mem::size_of::<TransientMarker>()
+    }
+
+    pub(crate) fn detect_chunk(
+        &mut self,
+        frames: usize,
+        sample_at: impl FnMut(usize, usize) -> f32,
+        rate: u32,
+        base_frame: u64,
+    ) -> &[TransientMarker] {
+        self.markers.clear();
+        if frames > 0 {
+            detect_multiband_impl(
+                frames,
+                2,
+                sample_at,
+                &MultiBandTransientConfig::with_sample_rate(rate),
+                base_frame,
+                self,
+            );
+        }
+        &self.markers
+    }
 }
 
-fn detect_multiband_impl<F>(
+fn detect_multiband_impl(
     frames: usize,
     channels: usize,
-    sample_at: F,
+    mut sample_at: impl FnMut(usize, usize) -> f32,
     config: &MultiBandTransientConfig,
     base_frame: u64,
-) -> Vec<TransientMarker>
-where
-    F: Fn(usize, usize) -> f32,
-{
+    scratch: &mut MultiBandScratch,
+) {
     let sr = f64::from(config.sample_rate);
     let nyquist = 0.5 * sr;
     let sensitivity = clamp_finite(config.sensitivity, 0.0, 1.0, 0.5);
@@ -200,13 +257,9 @@ where
     let inv_weight_sum = 1.0 / weights.iter().sum::<f64>();
 
     let num_hops = frames.div_ceil(hop);
-    let mut hop_sq = [
-        vec![0.0_f64; num_hops],
-        vec![0.0_f64; num_hops],
-        vec![0.0_f64; num_hops],
-    ];
-    let mut best_frames = vec![0_u64; num_hops];
-
+    let hop_sq = &mut scratch.sums;
+    let best_frames = &mut scratch.best_frames[..num_hops];
+    let mut first_abs = 0.0_f64;
     let mut svf_low = [TptSvf::butterworth(low_hz, sr); 2];
     let mut svf_high = [TptSvf::butterworth(high_hz, sr); 2];
     let mut prev_sample = [0.0_f64; 2];
@@ -225,6 +278,9 @@ where
             for c in 0..channels {
                 let raw = sample_at(f, c);
                 let x = if raw.is_finite() { f64::from(raw) } else { 0.0 };
+                if f == 0 {
+                    first_abs = first_abs.max(x.abs());
+                }
                 let (lo, above_lo) = svf_low[c].step_lp_hp(x);
                 let (mid, hi) = svf_high[c].step_lp_hp(above_lo);
 
@@ -260,11 +316,7 @@ where
         1_usize,
     ];
 
-    let mut band_rms = [
-        vec![0.0_f64; num_hops],
-        vec![0.0_f64; num_hops],
-        vec![0.0_f64; num_hops],
-    ];
+    let band_rms = &mut scratch.band_rms;
     for b in 0..3 {
         let w = band_win_hops[b];
         for h in 0..num_hops {
@@ -275,8 +327,9 @@ where
         }
     }
 
-    let mut energy = vec![0.0_f64; num_hops];
-    let mut flux = vec![0.0_f64; num_hops];
+    let energy = &mut scratch.energy[..num_hops];
+    let flux = &mut scratch.flux[..num_hops];
+    flux[0] = 0.0;
     for (h, energy_slot) in energy.iter_mut().enumerate().take(num_hops) {
         *energy_slot = (weights[0] * band_rms[0][h]
             + weights[1] * band_rms[1][h]
@@ -286,17 +339,6 @@ where
 
     let noise_floor_f64 = f64::from(noise_floor);
     let warmup_hops = ((sr * 0.008) / hop as f64).ceil().clamp(1.0, 16.0) as usize;
-    let first_abs = (0..channels)
-        .map(|c| {
-            let raw = sample_at(0, c);
-            if raw.is_finite() {
-                f64::from(raw).abs()
-            } else {
-                0.0
-            }
-        })
-        .fold(0.0_f64, f64::max);
-
     if num_hops == 1 {
         if energy[0] > noise_floor_f64 && (frames <= 3 || first_abs > noise_floor_f64) {
             flux[0] = energy[0];
@@ -331,9 +373,8 @@ where
     }
 
     pick_multiband_peaks(
-        &flux,
-        &energy,
-        &best_frames,
+        scratch,
+        num_hops,
         sensitivity,
         noise_floor,
         window,
@@ -342,35 +383,30 @@ where
 }
 
 fn pick_multiband_peaks(
-    flux: &[f64],
-    energy: &[f64],
-    frames: &[u64],
+    workspace: &mut MultiBandScratch,
+    n: usize,
     sensitivity: f32,
     noise_floor: f32,
     window: usize,
     min_gap_frames: u64,
-) -> Vec<TransientMarker> {
-    let n = flux.len();
-    if n == 0 {
-        return Vec::new();
-    }
-
+) {
+    let flux = &workspace.flux[..n];
+    let energy = &workspace.energy[..n];
+    let frames = &workspace.best_frames[..n];
     let max_flux = flux
         .iter()
         .copied()
         .filter(|v| v.is_finite())
         .fold(0.0_f64, f64::max);
     if !max_flux.is_finite() || max_flux <= f64::from(noise_floor) {
-        return Vec::new();
+        return;
     }
 
-    let mut prefix_flux = Vec::with_capacity(n + 1);
-    let mut prefix_flux_sq = Vec::with_capacity(n + 1);
-    let mut prefix_energy = Vec::with_capacity(n + 1);
-    prefix_flux.push(0.0_f64);
-    prefix_flux_sq.push(0.0_f64);
-    prefix_energy.push(0.0_f64);
-
+    // Per-band squared energies are dead after RMS; reuse the storage for peak prefix sums.
+    let [prefix_flux, prefix_flux_sq, prefix_energy] = &mut workspace.sums;
+    prefix_flux[0] = 0.0;
+    prefix_flux_sq[0] = 0.0;
+    prefix_energy[0] = 0.0;
     for i in 0..n {
         let f_val = if flux[i].is_finite() { flux[i] } else { 0.0 };
         let e_val = if energy[i].is_finite() {
@@ -378,9 +414,9 @@ fn pick_multiband_peaks(
         } else {
             0.0
         };
-        prefix_flux.push(prefix_flux[i] + f_val);
-        prefix_flux_sq.push(prefix_flux_sq[i] + f_val * f_val);
-        prefix_energy.push(prefix_energy[i] + e_val);
+        prefix_flux[i + 1] = prefix_flux[i] + f_val;
+        prefix_flux_sq[i + 1] = prefix_flux_sq[i] + f_val * f_val;
+        prefix_energy[i + 1] = prefix_energy[i] + e_val;
     }
 
     let sens = f64::from(sensitivity);
@@ -388,8 +424,8 @@ fn pick_multiband_peaks(
     let k_std = 3.2 + (1.0 - sens) * 2.4;
     let energy_floor_scale = 0.14 + (1.0 - sens) * 0.12;
 
-    let mut scratch = Vec::with_capacity(2 * window + 1);
-    let mut markers: Vec<TransientMarker> = Vec::new();
+    let scratch = &mut workspace.median;
+    let markers = &mut workspace.markers;
 
     for i in 0..n {
         let fi = if flux[i].is_finite() { flux[i] } else { 0.0 };
@@ -453,8 +489,6 @@ fn pick_multiband_peaks(
         }
         markers.push(TransientMarker { frame, strength });
     }
-
-    markers
 }
 
 fn clamp_finite(value: f32, min: f32, max: f32, default: f32) -> f32 {

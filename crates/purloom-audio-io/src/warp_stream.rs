@@ -1,7 +1,7 @@
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
-use crate::transients::{detect_transients_multiband_planar, MultiBandTransientConfig};
+use crate::transients::MultiBandScratch;
 use crate::{Pcm, TransientMarker, WarpBoundary, WarpMap};
 
 const OLA_RING_CAP: usize = 16_384;
@@ -279,9 +279,8 @@ pub struct WarpStreamer<S: WarpSource = Arc<Pcm>> {
     beats_explicit_slices: Option<Vec<u64>>,
     beats_chunk_start: u64,
     beats_chunk_end: u64,
-    beats_chunk_slices: Vec<u64>,
-    beats_chunk_l: Vec<f32>,
-    beats_chunk_r: Vec<f32>,
+    beats_chunk_slices: Vec<u32>,
+    beats_detector: MultiBandScratch,
 }
 
 impl<S: WarpSource> WarpStreamer<S> {
@@ -333,6 +332,20 @@ impl<S: WarpSource> WarpStreamer<S> {
             .transients
             .map(|markers| build_slice_boundaries(&markers, &warp_map, effective_source_frames));
 
+        // A live mode switch can enter Beats on the audio thread.
+        let chunk = if beats_explicit_slices.is_none() {
+            effective_source_frames.min(BEATS_CHUNK_FRAMES as u64) as usize
+        } else {
+            0
+        };
+        let beats_detector = MultiBandScratch::streaming(chunk, sample_rate);
+        // Strictly ordered whole-frame anchors, one marker per hop, and endpoint room.
+        let slice_capacity = if chunk == 0 {
+            0
+        } else {
+            (beats_detector.marker_limit() + warp_map.len().min(chunk) + 2)
+                .max(chunk.div_ceil(256) + 1)
+        };
         let mut streamer = Self {
             source,
             warp_map,
@@ -393,9 +406,8 @@ impl<S: WarpSource> WarpStreamer<S> {
             beats_explicit_slices,
             beats_chunk_start: u64::MAX,
             beats_chunk_end: 0,
-            beats_chunk_slices: Vec::new(),
-            beats_chunk_l: Vec::new(),
-            beats_chunk_r: Vec::new(),
+            beats_chunk_slices: Vec::with_capacity(slice_capacity),
+            beats_detector,
         };
         streamer.reset_streaming_state(0);
         streamer
@@ -493,15 +505,14 @@ impl<S: WarpSource> WarpStreamer<S> {
             + self.poly_nat_r.capacity()
             + self.poly_cand_l.capacity()
             + self.poly_cand_r.capacity()
-            + self.tex_hann.capacity()
-            + self.beats_chunk_l.capacity()
-            + self.beats_chunk_r.capacity();
+            + self.tex_hann.capacity();
         let f64_elems = self.mono_yin_diff.capacity();
-        let u64_elems = self.beats_chunk_slices.capacity()
-            + self.beats_explicit_slices.as_ref().map_or(0, Vec::capacity);
+        let u64_elems = self.beats_explicit_slices.as_ref().map_or(0, Vec::capacity);
         f32_elems * std::mem::size_of::<f32>()
             + f64_elems * std::mem::size_of::<f64>()
             + u64_elems * std::mem::size_of::<u64>()
+            + self.beats_chunk_slices.capacity() * std::mem::size_of::<u32>()
+            + self.beats_detector.memory_bytes()
     }
 
     /// Renders up to `out_l.len().min(out_r.len())` stereo timeline frames into `out_l` and `out_r`.
@@ -761,11 +772,13 @@ impl<S: WarpSource> WarpStreamer<S> {
         if needs_chunk {
             self.populate_beats_chunk(src_u64);
         }
-        lookup_slice(
+        let start = self.beats_chunk_start;
+        let (lo, hi) = lookup_slice(
             &self.beats_chunk_slices,
-            src_u64,
-            self.effective_source_frames,
-        )
+            (src_u64 - start) as u32,
+            (self.beats_chunk_end - start) as u32,
+        );
+        (start + u64::from(lo), start + u64::from(hi))
     }
 
     fn populate_beats_chunk(&mut self, anchor_src: u64) {
@@ -775,72 +788,71 @@ impl<S: WarpSource> WarpStreamer<S> {
             .min(self.effective_source_frames);
         let len = chunk_end.saturating_sub(chunk_start) as usize;
 
-        if self.beats_chunk_l.len() < len {
-            self.beats_chunk_l.resize(len, 0.0);
-            self.beats_chunk_r.resize(len, 0.0);
-        }
-        self.source.read_stereo_range(
+        // OLA is inactive in Beats; every mode change resets the rings.
+        let mut loaded = 0..0;
+        let markers = self.beats_detector.detect_chunk(
+            len,
+            |frame, ch| {
+                if !loaded.contains(&frame) {
+                    loaded = frame..(frame + OLA_RING_CAP).min(len);
+                    self.source.read_stereo_range(
+                        chunk_start + frame as u64,
+                        &mut self.ring_l[..loaded.len()],
+                        &mut self.ring_r[..loaded.len()],
+                    );
+                }
+                let i = frame - loaded.start;
+                if ch == 0 {
+                    self.ring_l[i]
+                } else {
+                    self.ring_r[i]
+                }
+            },
+            self.sample_rate,
             chunk_start,
-            &mut self.beats_chunk_l[..len],
-            &mut self.beats_chunk_r[..len],
         );
-
-        let cfg = MultiBandTransientConfig::with_sample_rate(self.sample_rate);
-        let markers = detect_transients_multiband_planar(
-            &self.beats_chunk_l[..len],
-            &self.beats_chunk_r[..len],
-            &cfg,
-            chunk_start,
-        );
-
-        let mut real_points = Vec::with_capacity(markers.len() + 4);
+        let slices = &mut self.beats_chunk_slices;
+        slices.clear();
         for m in markers {
             if m.frame >= chunk_start && m.frame < chunk_end {
-                real_points.push(m.frame);
+                slices.push((m.frame - chunk_start) as u32);
             }
         }
-        for anchor in self.warp_map.anchors() {
-            if anchor.source_frame >= chunk_start && anchor.source_frame < chunk_end {
-                real_points.push(anchor.source_frame);
+        let anchors = self.warp_map.anchors();
+        let from = anchors.partition_point(|a| a.source_frame < chunk_start);
+        for anchor in &anchors[from..] {
+            if anchor.source_frame >= chunk_end {
+                break;
             }
+            slices.push((anchor.source_frame - chunk_start) as u32);
         }
-        real_points.sort_unstable();
-        real_points.dedup();
 
         // Reload right at the last real transient inside this chunk (when strictly past `anchor_src`
         // and not yet at end-of-clip) so real slices never get split by arbitrary chunk edges.
         let valid_end = if chunk_end < self.effective_source_frames {
-            match real_points.last().copied() {
-                Some(last_real) if last_real > anchor_src => last_real,
+            match slices.iter().copied().max() {
+                Some(last) if chunk_start + u64::from(last) > anchor_src => {
+                    chunk_start + u64::from(last)
+                }
                 _ => chunk_end,
             }
         } else {
             chunk_end
         };
-
-        self.beats_chunk_slices.clear();
-        self.beats_chunk_slices.push(chunk_start);
-        for p in real_points {
-            if p > chunk_start && p < valid_end {
-                self.beats_chunk_slices.push(p);
-            }
-        }
-        self.beats_chunk_slices.push(valid_end);
-        self.beats_chunk_slices.sort_unstable();
-        self.beats_chunk_slices.dedup();
+        let end = (valid_end - chunk_start) as u32;
+        slices.push(0);
+        slices.push(end);
+        slices.sort_unstable();
+        slices.dedup();
 
         // Fallback periodic micro-slices when a long chunk has zero transients (e.g. steady drone).
-        if self.beats_chunk_slices.len() == 2
-            && valid_end.saturating_sub(chunk_start) > u64::from(self.sample_rate) / 4
-        {
-            let step = (u64::from(self.sample_rate) / 8).max(256);
-            self.beats_chunk_slices.clear();
-            let mut f = chunk_start;
-            while f < valid_end {
-                self.beats_chunk_slices.push(f);
-                f = f.saturating_add(step);
+        if slices.len() == 2 && end > self.sample_rate / 4 {
+            let step = (self.sample_rate / 8).max(256) as usize;
+            slices.clear();
+            for f in (0..end).step_by(step) {
+                slices.push(f);
             }
-            self.beats_chunk_slices.push(valid_end);
+            slices.push(end);
         }
 
         self.beats_chunk_start = chunk_start;
@@ -1384,9 +1396,9 @@ fn build_slice_boundaries(
     slices
 }
 
-fn lookup_slice(slices: &[u64], src_frame: u64, source_frames: u64) -> (u64, u64) {
+fn lookup_slice<T: Copy + Ord + Default>(slices: &[T], src_frame: T, source_frames: T) -> (T, T) {
     if slices.len() < 2 {
-        return (0, source_frames);
+        return (T::default(), source_frames);
     }
     let right = slices.partition_point(|&s| s <= src_frame);
     if right == 0 {

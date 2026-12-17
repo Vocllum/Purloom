@@ -303,3 +303,71 @@ fn a_replaced_source_is_not_reused_under_the_same_clip_id_and_warp_parameters() 
     );
     assert_eq!(engine.collect_retired(), 1);
 }
+
+#[test]
+fn beats_arranger_never_touches_the_heap_on_first_play_refill_or_rewind() {
+    let mut studio = Studio::new();
+    let track = studio.track();
+    let frames = 4 * RATE as usize;
+    let samples: Vec<_> = (0..frames)
+        .map(|i| if i % 3_071 < 32 { 0.75 } else { 0.125 })
+        .collect();
+    let asset = studio.float("beats.wav", &samples, 1, RATE);
+    let clip = studio.clip(track, asset, 0, 0, frames as i64);
+    studio.run(Command::SetClipWarpSpec {
+        clip,
+        warp: Some(ClipWarpSpec {
+            mode: WarpStretchMode::Beats,
+            pins: [(0, 0), (38_400, 2 * PPQ), (frames as u64, 8 * PPQ)]
+                .map(|(source_frame, tick)| WarpPin {
+                    source_frame,
+                    song_tick: Tick(tick),
+                    locked: true,
+                })
+                .to_vec(),
+        }),
+    });
+    let mut store = studio.store(BUDGET);
+    let built = build_faded(&studio.project, &mut store, RATE);
+    assert!(built.diagnostics.is_empty(), "{:?}", built.diagnostics);
+    let (mut engine, mut processor) = started(built.plan, 0);
+    let mut out = [f32::NAN; 2 * BLOCK];
+    for (start, blocks) in [(0, 1), (177_000, 2), (0, 700)] {
+        if start != processor.position() {
+            engine.seek(start).unwrap();
+        }
+        let mut audible = false;
+        for i in 0..blocks {
+            let heap = alloc_common::heap_events_during(|| processor.process(&mut out));
+            assert_eq!(heap, 0, "Beats at {start}, block {i}");
+            assert!(out.iter().all(|s| s.is_finite()));
+            audible |= out.iter().any(|s| s.abs() > 0.01);
+        }
+        assert!(audible);
+    }
+}
+
+#[test]
+fn switching_into_beats_uses_bounded_scratch_even_after_a_short_final_chunk() {
+    use purloom_audio_io::{Pcm, WarpAlgorithm, WarpConfig, WarpMap, WarpStreamer};
+    let samples = vec![0.25; 151_101];
+    let map = WarpMap::new(RATE, samples.len() as u64, 120.0).unwrap();
+    let pcm = Pcm::new(1, samples.into_boxed_slice()).unwrap();
+    let mut stream = WarpStreamer::new(pcm, map, WarpAlgorithm::RePitch, WarpConfig::default());
+    let bytes = stream.scratch_memory_bytes();
+    assert!(bytes < 512 * 1024);
+    let mut l = [0.0; BLOCK];
+    let mut r = [0.0; BLOCK];
+    for at in [150_000, 0, 72_000, 0] {
+        let events = alloc_common::heap_events_during(|| {
+            stream.set_algorithm(WarpAlgorithm::Polyphonic);
+            stream.seek(at);
+            stream.set_algorithm(WarpAlgorithm::Beats);
+            assert_eq!(stream.read_block(&mut l, &mut r), BLOCK);
+        });
+        assert_eq!(events, 0, "Beats at {at}");
+        assert_eq!(stream.scratch_memory_bytes(), bytes);
+        assert!(l.iter().all(|&v| v == 0.25));
+        assert_eq!(l, r);
+    }
+}
