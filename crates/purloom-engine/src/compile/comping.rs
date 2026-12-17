@@ -354,6 +354,80 @@ fn prepare_selected_warps(
     }
 }
 
+fn prune_warp_picks(
+    sources: &Sources<'_>,
+    candidates: &[PlacedCandidate],
+    takes: &BTreeMap<ClipId, PlannedTake>,
+    slices: &mut Vec<CompSlice>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if candidates.len() < crate::plan::MAX_OVERLAP
+        || !takes.values().any(|take| take.warp.is_some())
+    {
+        return;
+    }
+    let (width, curve) = comp_crossfade_frames(sources.project, sources.rate);
+    let stop = sources
+        .take_context
+        .map_or(MAX_PLAN_FRAMES, |window| window.frame);
+    let possible_span = |slice: &CompSlice| {
+        (
+            (slice.orig_start - width.div_ceil(2) as i64).max(slice.audio_start),
+            (slice.orig_end + (width / 2) as i64).min(slice.audio_end),
+        )
+    };
+    let full = overlap::certain_saturation(
+        candidates
+            .iter()
+            .map(|entry| (entry.clip.start, entry.clip.end()))
+            .collect(),
+        slices
+            .iter()
+            .filter(|slice| takes.contains_key(&slice.clip_id))
+            .map(possible_span)
+            .filter(|&(start, _)| start < stop)
+            .collect(),
+    );
+    if full.is_empty() {
+        return;
+    }
+    let original_len = slices.len();
+    slices.retain(|slice| {
+        if slice.orig_start >= stop {
+            return true;
+        }
+        if takes
+            .get(&slice.clip_id)
+            .is_none_or(|take| take.warp.is_none())
+        {
+            return true;
+        }
+        let (earliest, _) = possible_span(slice);
+        let latest = slice.orig_start;
+        let reject = earliest <= latest
+            && full
+                .partition_point(|&(start, _)| start <= earliest)
+                .checked_sub(1)
+                .is_some_and(|at| full[at].1 > latest);
+        if reject {
+            diagnostics.push(Diagnostic::new(
+                Subject::Clip(slice.clip_id),
+                DiagnosticKind::OverlapDepthExceeded,
+            ));
+        }
+        !reject
+    });
+    if slices.len() != original_len {
+        for slice in slices.iter_mut() {
+            slice.f_start = slice.orig_start;
+            slice.f_end = slice.orig_end;
+            slice.fade_in = None;
+            slice.fade_out = None;
+        }
+        apply_comp_seam_crossfades(slices, width, curve);
+    }
+}
+
 pub(super) enum TrackPreparation {
     Ready(Placed),
     Comp(CompInputs),
@@ -560,6 +634,13 @@ impl TrackPreparation {
         let mut layers = overlap::Layers::new();
         let mut placed = Placed::default();
         let mut slices = take_slices(sources, view, &comp_ranges, &planned_takes, &omitted);
+        prune_warp_picks(
+            sources,
+            &candidates,
+            &planned_takes,
+            &mut slices,
+            diagnostics,
+        );
         prepare_selected_warps(
             sources,
             diagnostics,

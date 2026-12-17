@@ -736,3 +736,6 @@ fn reserving_for_takes_does_not_reorder_ordinary_clips_before_a_swipe() {
 
 #[path = "comp_warp/admission.rs"]
 mod admission;
+
+#[path = "comp_warp/admission60.rs"]
+mod admission60;
