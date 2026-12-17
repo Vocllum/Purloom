@@ -1108,6 +1108,11 @@ impl Processor {
         }
     }
 
+    pub(crate) fn routed_midi_bus(&mut self) -> Option<u64> {
+        let id = self.arm.bus()?;
+        armed_bus(&mut self.plan, Some(id)).map(|_| id)
+    }
+
     fn apply_live(&mut self, event: LiveEvent) {
         if let Some(bus) = armed_bus(&mut self.plan, self.arm.bus()) {
             self.arm.stage(bus, event);

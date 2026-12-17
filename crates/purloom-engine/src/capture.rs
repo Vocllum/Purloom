@@ -304,6 +304,10 @@ impl MidiCaptureRing {
         self.len == 0
     }
 
+    pub(crate) fn discard(&mut self, count: usize) {
+        self.len = self.len.saturating_sub(count);
+    }
+
     pub fn overwritten(&self) -> u64 {
         self.overwritten
     }

@@ -7,6 +7,9 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use crate::live::{LiveEvent, MIDI_CHANNELS};
 use crate::{Clock, Telemetry};
 
+pub(crate) mod retrospective;
+use retrospective::{CaptureWriter, Gate, QueuedMidi};
+
 pub const MAX_MIDI_PORTS: usize = 8;
 pub const MIDI_QUEUE_EVENTS: usize = 1024;
 pub const MAX_MIDI_EVENTS_PER_CALLBACK: usize = 256;
@@ -268,7 +271,8 @@ fn is_late(time_ns: u64, previous_start_ns: u64, previous_frames: u64, sample_ra
 }
 
 pub struct MidiSender {
-    producer: Producer<MidiEvent>,
+    producer: Producer<QueuedMidi>,
+    capture: Option<Arc<Gate>>,
     clock: Arc<dyn Clock>,
     telemetry: Arc<Telemetry>,
     sound_off: Arc<AtomicU64>,
@@ -284,12 +288,16 @@ impl MidiSender {
         // Real-time: MIDI thread. No allocation, locks or waiting; a full queue drops the new event.
         let parsed = parse_midi(bytes);
         if let Some((status, data)) = parsed.raw_bytes() {
+            let epoch = self.capture.as_ref().map_or(0, |gate| gate.epoch());
             let time_ns = self.clock.now_ns();
-            self.enqueue(MidiEvent {
-                time_ns,
-                status,
-                data,
-            });
+            self.enqueue(
+                MidiEvent {
+                    time_ns,
+                    status,
+                    data,
+                },
+                epoch,
+            );
         } else {
             match parsed {
                 MidiParse::Unsupported => {
@@ -310,11 +318,14 @@ impl MidiSender {
         let time_ns = self.clock.now_ns();
         let mut all_queued = true;
         for channel in 0..MIDI_CHANNELS as u8 {
-            all_queued &= self.enqueue(MidiEvent {
-                time_ns,
-                status: 0xB0 | channel,
-                data: [CONTROL_ALL_NOTES_OFF, 0],
-            });
+            all_queued &= self.enqueue(
+                MidiEvent {
+                    time_ns,
+                    status: 0xB0 | channel,
+                    data: [CONTROL_ALL_NOTES_OFF, 0],
+                },
+                0,
+            );
         }
         if !all_queued {
             self.sound_off
@@ -323,13 +334,16 @@ impl MidiSender {
         all_queued
     }
 
-    fn enqueue(&mut self, event: MidiEvent) -> bool {
-        match self.producer.push(event) {
+    fn enqueue(&mut self, event: MidiEvent, epoch: u32) -> bool {
+        match self.producer.push(QueuedMidi::new(event, epoch)) {
             Ok(()) => {
                 self.telemetry.midi_accepted.fetch_add(1, Ordering::Relaxed);
                 true
             }
             Err(PushError::Full(_)) => {
+                if let Some(gate) = &self.capture {
+                    gate.overflow(epoch);
+                }
                 self.telemetry.midi_dropped.fetch_add(1, Ordering::Relaxed);
                 false
             }
@@ -346,7 +360,7 @@ impl fmt::Debug for MidiSender {
 }
 
 pub struct MidiConsumers {
-    queues: Box<[Consumer<MidiEvent>]>,
+    queues: Box<[Consumer<QueuedMidi>]>,
     sound_off: Arc<AtomicU64>,
 }
 
@@ -364,6 +378,7 @@ impl MidiPorts {
             let (producer, consumer) = RingBuffer::new(MIDI_QUEUE_EVENTS);
             senders.push(Some(MidiSender {
                 producer,
+                capture: None,
                 clock: Arc::clone(&clock),
                 telemetry: Arc::clone(&telemetry),
                 sound_off: Arc::clone(&sound_off),
@@ -414,9 +429,10 @@ pub(crate) struct Window {
 }
 
 pub(crate) struct MidiIntake {
-    queues: Box<[Consumer<MidiEvent>]>,
+    queues: Box<[Consumer<QueuedMidi>]>,
     sound_off: Arc<AtomicU64>,
     staged: Box<[(usize, LiveEvent)]>,
+    capture: Option<CaptureWriter>,
     count: usize,
 }
 
@@ -425,6 +441,7 @@ impl MidiIntake {
         Self {
             queues: consumers.queues,
             sound_off: consumers.sound_off,
+            capture: None,
             staged: vec![(0, LiveEvent::AllSoundOff); MAX_MIDI_EVENTS_PER_CALLBACK]
                 .into_boxed_slice(),
             count: 0,
@@ -460,6 +477,10 @@ impl MidiIntake {
             let Ok(event) = self.queues[port].pop() else {
                 break;
             };
+            if let Some(capture) = self.capture.as_mut() {
+                capture.stage(event);
+            }
+            let event = event.event();
             let Some(live) = event.live() else {
                 continue;
             };
@@ -719,7 +740,7 @@ mod tests {
         assert_eq!(telemetry.midi_unsupported(), 1);
         assert_eq!(telemetry.midi_invalid(), 1);
 
-        let e0 = consumers.queues[0].pop().unwrap();
+        let e0 = consumers.queues[0].pop().unwrap().event();
         assert_eq!(
             e0.parse(),
             MidiParse::PitchBend {
@@ -730,7 +751,7 @@ mod tests {
         );
         assert_eq!(e0.live(), None);
 
-        let e1 = consumers.queues[0].pop().unwrap();
+        let e1 = consumers.queues[0].pop().unwrap().event();
         assert_eq!(
             e1.parse(),
             MidiParse::ChannelAftertouch {
@@ -739,7 +760,7 @@ mod tests {
             }
         );
 
-        let e2 = consumers.queues[0].pop().unwrap();
+        let e2 = consumers.queues[0].pop().unwrap().event();
         assert_eq!(
             e2.parse(),
             MidiParse::PolyAftertouch {
@@ -749,7 +770,7 @@ mod tests {
             }
         );
 
-        let e3 = consumers.queues[0].pop().unwrap();
+        let e3 = consumers.queues[0].pop().unwrap().event();
         assert_eq!(
             e3.parse(),
             MidiParse::ControlChange {
@@ -759,7 +780,7 @@ mod tests {
             }
         );
 
-        let e4 = consumers.queues[0].pop().unwrap();
+        let e4 = consumers.queues[0].pop().unwrap().event();
         assert_eq!(
             e4.parse(),
             MidiParse::ControlChange {

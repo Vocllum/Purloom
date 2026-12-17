@@ -72,6 +72,7 @@ pub use launcher::{
     RepeatsSpec, TrackArbitrationOwner,
 };
 pub use live::{LiveConfig, LiveEvent};
+pub use midi::retrospective::{ArmedMidiCapture, MidiCaptureError, RecentMidi};
 pub use midi::{
     offset_in_block, parse_midi, MidiConsumers, MidiEvent, MidiParse, MidiPorts, MidiSender,
     CONTROL_ALL_NOTES_OFF, CONTROL_ALL_SOUND_OFF, CONTROL_MOD_WHEEL, CONTROL_SLIDE,

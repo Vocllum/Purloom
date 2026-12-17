@@ -234,6 +234,16 @@ impl Pump {
         self
     }
 
+    /// Attach a bounded retrospective buffer before handing the senders to MIDI devices.
+    pub fn capture_midi(
+        &mut self,
+        ports: &mut crate::MidiPorts,
+    ) -> Option<crate::ArmedMidiCapture> {
+        self.midi
+            .as_mut()?
+            .enable_capture(ports, self.sample_rate, Arc::clone(&self.telemetry))
+    }
+
     pub fn without_midi_fallback(mut self) -> Self {
         self.processor.disable_midi_fallback();
         self
@@ -267,6 +277,11 @@ impl Pump {
         let dac_ns = started.saturating_add(delay_ns);
         let mut handoff_ns = None;
         let result = self.guarded(out, dac_ns, &mut handoff_ns);
+        if matches!(result, Ok(Some(_))) {
+            if let Some(midi) = self.midi.as_mut().filter(|input| input.has_performance()) {
+                midi.publish_performance(self.processor.routed_midi_bus());
+            }
+        }
         let ended = handoff_ns.unwrap_or_else(|| self.clock.now_ns());
         let rendered = match result {
             Ok(block) => block,
