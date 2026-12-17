@@ -577,3 +577,112 @@ fn printing_each_side_of_a_compressed_take_end_keeps_the_real_butt_seam() {
         assert!(printed[expected.len()..].iter().all(|&v| v == 0.));
     }
 }
+
+fn assert_budgeted_neighbor(seam: i64, right_end: i64, same_source: bool) {
+    use purloom_audio_io::{AssetStore, StretchFailure, DEFAULT_BUDGET_BYTES};
+    use purloom_engine::{
+        compile_with_project_fades, prepare_assets, render_blocks, DiagnosticKind, EngineConfig,
+        ModuleRegistry, Subject,
+    };
+
+    let temp = TempDir::new("omitted-cumulative-warp-pcm");
+    let (mut s, track, _, _) = takes(&temp.0, 0, ClipMixProps::default(), true);
+    let right_len = if same_source { 144 } else { 160 };
+    super::adjacent_sources(
+        &mut s,
+        track,
+        &[
+            (0, 144, seam, false),
+            (seam, seam + right_len, right_end, false),
+        ],
+    );
+    let rows = s.active_comp_segments(track);
+    let (left, right) = (rows[0].clip_id, rows[1].clip_id);
+    for (clip, start, end, frames) in [
+        (left, 0, seam, 3600),
+        (right, seam, right_end, right_len as u64 * 25),
+    ] {
+        let spec = ClipWarpSpec {
+            mode: WarpStretchMode::RePitch,
+            pins: [(0, start), (frames, end)]
+                .map(|(source_frame, tick)| WarpPin {
+                    source_frame,
+                    song_tick: Tick(tick),
+                    locked: true,
+                })
+                .to_vec(),
+        };
+        assert!(
+            s.commit(Command::SetClipWarpSpec {
+                clip,
+                warp: Some(spec)
+            })
+            .changed
+        );
+    }
+    assert_eq!(
+        purloom_engine::playback_clip_end(s.project(), right, None),
+        Some(Tick(right_end))
+    );
+
+    let mut store = AssetStore::new(temp.0.clone(), DEFAULT_BUDGET_BYTES);
+    prepare_assets(s.project(), &mut store, SAMPLE_RATE).unwrap();
+    let full =
+        compile_with_project_fades(s.project(), &store, &ModuleRegistry::builtin(), SAMPLE_RATE)
+            .unwrap();
+    let limit = 48_u64 << 20;
+    let left_bytes = seam as u64 * 25 * 8;
+    let right_bytes = (right_end - seam) as u64 * 25 * 8;
+    assert!(left_bytes < limit && right_bytes < limit && left_bytes + right_bytes > limit);
+    assert_eq!(
+        full.diagnostics.iter().any(|d| {
+            d.subject == Subject::Clip(right)
+                && d.kind
+                    == DiagnosticKind::Stretch(StretchFailure::PcmBudget {
+                        needed: left_bytes + right_bytes,
+                        limit,
+                    })
+        }),
+        !same_source
+    );
+    assert!(!full
+        .diagnostics
+        .iter()
+        .any(|d| d.subject == Subject::Clip(left)));
+
+    let lo = seam - 40;
+    let mut reference = Vec::new();
+    render_blocks(
+        EngineConfig::new(SAMPLE_RATE),
+        full.plan,
+        lo * 25,
+        ((seam - lo) * 25) as u64,
+        257,
+        |block| {
+            reference.extend_from_slice(block);
+            Ok::<(), std::convert::Infallible>(())
+        },
+    )
+    .unwrap();
+    let edge = reference[reference.len() - 2].abs();
+    if same_source {
+        assert!(edge < 0.002, "shared neighbor still needs its seam: {edge}");
+    } else {
+        assert!(edge > 0.1, "refused neighbor cannot create a seam: {edge}");
+    }
+    let printed = print(&mut s, track, lo, seam, SAMPLE_RATE);
+    same(&reference, &printed[..reference.len()], SAMPLE_RATE);
+    assert!(printed[reference.len()..].iter().all(|&v| v == 0.));
+}
+
+#[test]
+fn printing_before_a_warp_rejected_by_the_shared_pcm_budget_keeps_the_unfaded_tail() {
+    assert_budgeted_neighbor(2_000, 252_000, false);
+    assert_budgeted_neighbor(200_000, 252_000, false);
+}
+
+#[test]
+fn two_equal_length_warps_only_reuse_the_same_render() {
+    assert_budgeted_neighbor(126_000, 252_000, true);
+    assert_budgeted_neighbor(126_000, 252_000, false);
+}

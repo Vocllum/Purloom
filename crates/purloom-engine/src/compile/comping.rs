@@ -244,12 +244,15 @@ fn take_slices(
 /// Refusal can remove a seam, letting an adjacent slice use the whole opposite handle.
 fn prepare_selected_warps(
     sources: &mut Sources<'_>,
+    view: &RateMap,
     diagnostics: &mut Vec<Diagnostic>,
     slices: &mut Vec<CompSlice>,
     takes: &mut BTreeMap<ClipId, PlannedTake>,
     fades: ClipFades,
 ) {
-    if !takes.values().any(|t| t.warp.is_some()) {
+    if !takes.values().any(|t| t.warp.is_some())
+        && (sources.take_context.is_none() || sources.stretches.bytes == 0)
+    {
         return;
     }
     let (width, curve) = comp_crossfade_frames(sources.project, sources.rate);
@@ -282,17 +285,29 @@ fn prepare_selected_warps(
     };
     let mut last = BTreeMap::new();
     for comp in slices.iter() {
-        if takes.get(&comp.clip_id).is_none_or(|t| t.warp.is_none()) {
-            continue;
-        }
-        let earliest = comp.orig_start - before.get(&comp.orig_start).copied().unwrap_or(0);
-        if earliest.max(comp.audio_start) >= stop {
-            continue;
-        }
+        let limit = match takes.get(&comp.clip_id) {
+            Some(take) if take.warp.is_some() => {
+                let earliest = comp.orig_start - before.get(&comp.orig_start).copied().unwrap_or(0);
+                if earliest.max(comp.audio_start) >= stop {
+                    continue;
+                }
+                boundary(comp)
+            }
+            None if sources.take_context.is_some_and(|window| {
+                window
+                    .timing
+                    .clip_warp_spec(comp.clip_id)
+                    .is_some_and(|w| w.mode != purloom_core::WarpStretchMode::Off)
+            }) =>
+            {
+                MAX_PLAN_FRAMES
+            }
+            _ => continue,
+        };
         let end = (comp.orig_end + after.get(&comp.orig_end).copied().unwrap_or(0))
             .min(comp.audio_end)
-            .min(boundary(comp));
-        let required = comp.orig_end.min(boundary(comp));
+            .min(limit);
+        let required = comp.orig_end.min(limit);
         let last = last.entry(comp.clip_id).or_insert((end, required));
         last.0 = last.0.max(end);
         last.1 = last.1.max(required);
@@ -305,6 +320,16 @@ fn prepare_selected_warps(
             continue;
         };
         let Some(take) = takes.get_mut(&id) else {
+            if !super::launcher_warp::admits_omitted(
+                sources,
+                view,
+                id,
+                (end - comp.audio_start) as u64,
+                (required - comp.audio_start) as u64,
+                fades,
+            ) {
+                rejected.insert(id);
+            }
             continue;
         };
         let Some(timing) = take.warp.take() else {
@@ -643,6 +668,7 @@ impl TrackPreparation {
         );
         prepare_selected_warps(
             sources,
+            view,
             diagnostics,
             &mut slices,
             &mut planned_takes,

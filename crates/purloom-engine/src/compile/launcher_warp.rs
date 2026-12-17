@@ -180,6 +180,36 @@ fn source_key(clip: &PlanClip, timing: &WarpTiming, frames: u64) -> (usize, Cont
     )
 }
 
+/// Decide whether an excluded Warp neighbor could keep a seam without opening its media.
+pub(super) fn admits_omitted(
+    sources: &Sources<'_>,
+    view: &RateMap,
+    id: purloom_core::ClipId,
+    frames: u64,
+    minimum: u64,
+    fades: ClipFades,
+) -> bool {
+    let pass = &sources.stretches;
+    if pass.bytes.saturating_add(minimum.saturating_mul(8)) <= MAX_PCM_BYTES {
+        return true;
+    }
+    if pass.warps.is_empty() {
+        return false;
+    }
+    let Some(window) = sources.take_context else {
+        return false;
+    };
+    let Some(clip) = window.timing.clips().get(&id) else {
+        return false;
+    };
+    let mut context = Sources::new(window.timing, sources.store, view.rate());
+    let Some((audio, Some(timing))) = context.plan_audio(view, clip, &mut Vec::new(), fades) else {
+        return false;
+    };
+    let shared = |n| pass.warps.contains_key(&source_key(&audio, &timing, n));
+    shared(frames) || (minimum != frames && shared(minimum))
+}
+
 impl StretchPass<'_> {
     fn defer_for_prefix(&self, clip: &PlanClip, timing: &WarpTiming) -> bool {
         independent_suffix(clip, timing)
