@@ -1224,27 +1224,10 @@ impl Project {
             | Command::AddNotes { .. }
             | Command::RemoveNotes { .. }
             | Command::SetNotes { .. }
-            | Command::EditNotes { .. }) => {
-                let key = MergeKey::of(&command);
-                let mut pre_steps = self.clear_note_production_steps(&command);
-                match self.apply_note_command_with_pool(command) {
-                    Ok(mut steps) => {
-                        pre_steps.append(&mut steps);
-                        Ok(Applied {
-                            steps: pre_steps,
-                            key,
-                        })
-                    }
-                    Err(error) => {
-                        Applied {
-                            steps: pre_steps,
-                            key: None,
-                        }
-                        .undo(self)?;
-                        Err(error)
-                    }
-                }
-            }
+            | Command::EditNotes { .. }) => Ok(Applied {
+                key: MergeKey::of(&command),
+                steps: self.apply_note_command_with_pool(command)?,
+            }),
             command @ (Command::NestClipsToContainer { .. }
             | Command::AddContainerChild { .. }
             | Command::RemoveContainerChild { .. }
@@ -1972,71 +1955,6 @@ impl Project {
                 },
                 track,
             });
-        }
-        steps
-    }
-
-    fn clear_note_production_steps(&mut self, command: &Command) -> Vec<Step> {
-        let mut steps = Vec::new();
-        match command {
-            Command::RemoveNoteClip { id } => {
-                let note_ids: Vec<NoteId> = self
-                    .note_clip(*id)
-                    .map(|clip| clip.notes().iter().map(|note| note.id).collect())
-                    .unwrap_or_default();
-                for note in note_ids {
-                    if let Some(old) = self.production.note_expressions.remove(&note) {
-                        steps.push(step(
-                            Edit::SetNoteExpression {
-                                note,
-                                expression: None,
-                            },
-                            Edit::SetNoteExpression {
-                                note,
-                                expression: Some(old),
-                            },
-                        ));
-                    }
-                }
-                steps.extend(self.clear_clip_production_steps(*id));
-            }
-            Command::RemoveNotes { ids, .. } => {
-                for &note in ids {
-                    if let Some(old) = self.production.note_expressions.remove(&note) {
-                        steps.push(step(
-                            Edit::SetNoteExpression {
-                                note,
-                                expression: None,
-                            },
-                            Edit::SetNoteExpression {
-                                note,
-                                expression: Some(old),
-                            },
-                        ));
-                    }
-                }
-            }
-            Command::SetNotes { clip, .. } => {
-                let note_ids: Vec<NoteId> = self
-                    .note_clip(*clip)
-                    .map(|clip| clip.notes().iter().map(|note| note.id).collect())
-                    .unwrap_or_default();
-                for note in note_ids {
-                    if let Some(old) = self.production.note_expressions.remove(&note) {
-                        steps.push(step(
-                            Edit::SetNoteExpression {
-                                note,
-                                expression: None,
-                            },
-                            Edit::SetNoteExpression {
-                                note,
-                                expression: Some(old),
-                            },
-                        ));
-                    }
-                }
-            }
-            _ => {}
         }
         steps
     }

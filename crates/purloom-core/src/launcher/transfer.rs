@@ -296,6 +296,166 @@ fn an_unrepresentable_anchor_cannot_replace_the_current_slot_or_spend_an_id() {
 }
 
 #[test]
+fn pooled_note_removals_drop_only_the_expressions_of_removed_rows() {
+    for replace in [false, true] {
+        for from_slot in [false, true] {
+            let mut p = Project::new();
+            let track = p.add_track("keys").unwrap();
+            let slot = LauncherSlot { track, scene: 5 };
+            let src = add_notes(&mut p, track);
+            p.apply(outward(src, slot, true)).unwrap();
+            let local = p.launcher_slots()[&slot].id();
+            let mut h = History::new();
+            let dst = ClipId(
+                h.do_changes(&mut p, back(slot, track, true))
+                    .unwrap()
+                    .created[0],
+            );
+            let other = add_notes(&mut p, track);
+            p.apply(outward(other, LauncherSlot { track, scene: 6 }, true))
+                .unwrap();
+            let members = [src, local, dst];
+            for (i, id) in members.into_iter().enumerate() {
+                p.set_note_expression(note_ids(&p, id)[1], Some(expression((i % 2) as u8)))
+                    .unwrap();
+            }
+            let before = p.production_snapshot();
+            let mut expected = before.clone();
+            for id in members {
+                let ids = note_ids(&p, id);
+                for note in &ids[..if replace { ids.len() } else { 1 }] {
+                    assert!(expected.note_expressions.remove(note).is_some());
+                }
+            }
+            let clip = if from_slot { local } else { src };
+            let command = if replace {
+                Command::SetNotes {
+                    clip,
+                    notes: vec![NewNote {
+                        start: Tick(0),
+                        length: Tick(320),
+                        key: 65,
+                        velocity: 83,
+                    }],
+                }
+            } else {
+                Command::RemoveNotes {
+                    clip,
+                    ids: vec![note_ids(&p, clip)[0]],
+                }
+            };
+            h.do_(&mut p, command).unwrap();
+            assert_eq!(p.production(), &expected);
+            assert_eq!(reopen(&p).production(), &expected);
+            let saved = save_to_string(&p);
+            assert!(h.undo(&mut p).unwrap());
+            assert_eq!(p.production(), &before);
+            validate_project(&p).unwrap();
+            assert!(h.redo(&mut p).unwrap());
+            assert_eq!(save_to_string(&p), saved);
+        }
+    }
+}
+
+#[test]
+fn pooled_note_removal_keeps_the_matching_unison_voice_in_both_directions() {
+    for from_slot in [false, true] {
+        let mut p = Project::new();
+        let track = p.add_track("keys").unwrap();
+        let slot = LauncherSlot { track, scene: 7 };
+        let src = add_notes(&mut p, track);
+        let notes = p.note_clip(src).unwrap().notes();
+        let mut second = notes[1];
+        second.key = notes[0].key;
+        p.apply(Command::EditNotes {
+            clip: src,
+            notes: vec![second],
+        })
+        .unwrap();
+        p.set_note_expression(second.id, Some(expression(1)))
+            .unwrap();
+        p.apply(outward(src, slot, true)).unwrap();
+        let local = p.launcher_slots()[&slot].id();
+        let before = p.snapshot();
+        let mut h = History::new();
+        let clip = if from_slot { local } else { src };
+        let ids = vec![note_ids(&p, clip)[1]];
+        h.do_(&mut p, Command::RemoveNotes { clip, ids }).unwrap();
+        for id in [src, local] {
+            let original = note_ids(&before, id);
+            assert_eq!(note_ids(&p, id), [original[0], original[2]]);
+            assert_eq!(p.note_expression(original[0]), Some(&expression(0)));
+            assert!(p.note_expression(original[1]).is_none());
+        }
+        assert_eq!(reopen(&p), p);
+        assert!(h.undo(&mut p).unwrap());
+        assert_eq!(p, before);
+    }
+}
+
+#[test]
+fn pooled_note_replacement_failure_restores_expressions_and_new_ids() {
+    let mut p = Project::new();
+    let track = p.add_track("keys").unwrap();
+    let slot = LauncherSlot { track, scene: 3 };
+    let src = add_notes(&mut p, track);
+    let mut h = History::new();
+    h.do_(&mut p, outward(src, slot, true)).unwrap();
+    let clip = p.launcher_slots()[&slot].id();
+    p.next_id = u64::MAX - 1;
+    let before = p.snapshot();
+    let history = (h.undo_len(), h.redo_len());
+    let command = Command::SetNotes {
+        clip,
+        notes: vec![NewNote {
+            start: Tick(0),
+            length: Tick(96),
+            key: 61,
+            velocity: 110,
+        }],
+    };
+    assert!(matches!(
+        h.do_(&mut p, command),
+        Err(crate::Error::IdExhausted)
+    ));
+    assert_eq!(p, before);
+    let foreign = note_ids(&p, src)[0];
+    let command = Command::RemoveNotes {
+        clip,
+        ids: vec![foreign],
+    };
+    assert!(matches!(h.do_(&mut p, command), Err(crate::Error::MissingNote(id)) if id == foreign));
+    assert_eq!(p, before);
+    assert_eq!((h.undo_len(), h.redo_len()), history);
+    validate_project(&p).unwrap();
+}
+
+#[test]
+fn pooled_note_clip_removal_clears_only_the_removed_member_with_full_undo() {
+    let mut p = Project::new();
+    let track = p.add_track("keys").unwrap();
+    let slot = LauncherSlot { track, scene: 4 };
+    let src = add_notes(&mut p, track);
+    p.apply(outward(src, slot, true)).unwrap();
+    let before = p.snapshot();
+    let action = Command::RemoveNoteClip { id: src };
+    let mut h = History::new();
+    h.do_(&mut p, action).unwrap();
+    let mut expected = before.production_snapshot();
+    expected.clip_mix.remove(&src);
+    expected.clip_colors.remove(&src);
+    for id in note_ids(&before, src) {
+        expected.note_expressions.remove(&id);
+    }
+    assert_eq!(p.production(), &expected);
+    assert_eq!(reopen(&p).production(), &expected);
+    assert!(h.undo(&mut p).unwrap());
+    assert_eq!(p, before);
+    assert!(h.redo(&mut p).unwrap());
+    assert_eq!(p.production(), &expected);
+}
+
+#[test]
 fn returning_a_linked_slot_with_expressions_reports_id_exhaustion_atomically() {
     let mut p = Project::new();
     let track = p.add_track("keys").unwrap();

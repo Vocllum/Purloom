@@ -1303,6 +1303,32 @@ impl Project {
         })
     }
 
+    fn remove_note_rows_into(&mut self, forward: Edit, steps: &mut Vec<Step>) -> Result<()> {
+        let inverse = self.apply_note_edit(&forward, true)?;
+        let removed = match &inverse {
+            Edit::RestoreNoteClip { clip } => clip.notes(),
+            Edit::RestoreNotes { notes, .. } | Edit::ReplaceNotes { notes, .. } => notes,
+            _ => unreachable!(),
+        };
+        for row in removed {
+            let note = row.id;
+            if let Some(old) = self.production.note_expressions.remove(&note) {
+                steps.push(step(
+                    Edit::SetNoteExpression {
+                        note,
+                        expression: None,
+                    },
+                    Edit::SetNoteExpression {
+                        note,
+                        expression: Some(old),
+                    },
+                ));
+            }
+        }
+        steps.push(step(forward, inverse));
+        Ok(())
+    }
+
     pub(crate) fn apply_note_command_with_pool(&mut self, command: Command) -> Result<Vec<Step>> {
         self.run_atomic_steps(|this, steps| this.note_command_with_pool_inner(command, steps))
     }
@@ -1405,8 +1431,8 @@ impl Project {
                 }
                 self.clear_take_lane_clip_refs_into(id, steps)?;
                 self.unlink_clip_into(id, steps)?;
-                steps.push(self.apply_note_command(Command::RemoveNoteClip { id })?);
-                Ok(())
+                steps.extend(self.clear_clip_production_steps(id));
+                self.remove_note_rows_into(Edit::RemoveNoteClip { id }, steps)
             }
             Command::ResizeNoteClip { id, length } => {
                 let target = self.any_note_clip(id).ok_or(Error::MissingNoteClip(id))?;
@@ -1652,54 +1678,37 @@ impl Project {
             Command::RemoveNotes { clip, ids } => {
                 let primary = self
                     .any_note_clip(clip)
-                    .cloned()
                     .ok_or(Error::MissingNoteClip(clip))?;
                 let id_set: BTreeSet<NoteId> = ids.iter().copied().collect();
-                let mut tuples_to_remove: Vec<(Tick, Tick, u8, u8)> = Vec::new();
-                for note in primary.notes() {
-                    if id_set.contains(&note.id) {
-                        tuples_to_remove.push((note.start, note.length, note.key, note.velocity));
-                    }
-                }
-                let primary_forward = Edit::RemoveNotes {
-                    clip,
-                    ids: ids.clone(),
-                };
-                let primary_inverse = self.apply_note_edit(&primary_forward, true)?;
-                steps.push(Step {
-                    forward: primary_forward,
-                    inverse: primary_inverse,
-                    track: None,
-                });
-                let siblings = self.audio_pool_siblings(clip);
-                for sib in siblings {
+                let signature = |n: &Note| (n.start, n.length, n.key, n.velocity);
+                let selected: Vec<_> = primary
+                    .notes()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| id_set.contains(&note.id))
+                    .map(|(index, note)| (index, signature(note)))
+                    .collect();
+                self.remove_note_rows_into(Edit::RemoveNotes { clip, ids }, steps)?;
+                for sib in self.audio_pool_siblings(clip) {
                     let sib_nc = self.any_note_clip(sib).ok_or(Error::MissingNoteClip(sib))?;
-                    let mut sib_ids = Vec::with_capacity(tuples_to_remove.len());
-                    let mut used = vec![false; sib_nc.notes().len()];
-                    for &target_tuple in &tuples_to_remove {
-                        let idx = sib_nc
+                    let mut sib_ids = Vec::with_capacity(selected.len());
+                    for &(index, expected) in &selected {
+                        let row = sib_nc
                             .notes()
-                            .iter()
-                            .enumerate()
-                            .position(|(i, n)| {
-                                !used[i] && (n.start, n.length, n.key, n.velocity) == target_tuple
-                            })
+                            .get(index)
+                            .filter(|n| signature(n) == expected)
                             .ok_or(Error::InvariantViolation(
                                 InvariantViolation::ClipPoolMismatch,
                             ))?;
-                        used[idx] = true;
-                        sib_ids.push(sib_nc.notes()[idx].id);
+                        sib_ids.push(row.id);
                     }
-                    let forward = Edit::RemoveNotes {
-                        clip: sib,
-                        ids: sib_ids,
-                    };
-                    let inverse = self.apply_note_edit(&forward, true)?;
-                    steps.push(Step {
-                        forward,
-                        inverse,
-                        track: None,
-                    });
+                    self.remove_note_rows_into(
+                        Edit::RemoveNotes {
+                            clip: sib,
+                            ids: sib_ids,
+                        },
+                        steps,
+                    )?;
                 }
                 Ok(())
             }
@@ -1735,16 +1744,13 @@ impl Project {
                         });
                     }
                     rows.sort_unstable_by_key(Note::order);
-                    let forward = Edit::ReplaceNotes {
-                        clip: cid,
-                        notes: rows,
-                    };
-                    let inverse = self.apply_note_edit(&forward, true)?;
-                    steps.push(Step {
-                        forward,
-                        inverse,
-                        track: None,
-                    });
+                    self.remove_note_rows_into(
+                        Edit::ReplaceNotes {
+                            clip: cid,
+                            notes: rows,
+                        },
+                        steps,
+                    )?;
                 }
                 Ok(())
             }
