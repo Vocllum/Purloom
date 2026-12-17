@@ -3051,6 +3051,18 @@ impl Studio {
         applied
     }
 
+    pub(crate) fn whole_track_bounce_span(
+        &self,
+        track: TrackId,
+    ) -> Result<(Tick, Tick), FreezeError> {
+        let view = self
+            .project
+            .tempo_map()
+            .at_rate(self.project.preferred_sample_rate())
+            .map_err(|err| FreezeError::Render(err.to_string()))?;
+        track_audible_span(&self.project, track, &view).ok_or(FreezeError::EmptyTrack(track))
+    }
+
     pub fn bounce_selection_or_track(
         &mut self,
         track: TrackId,
@@ -3066,21 +3078,12 @@ impl Studio {
         let mut min_start = i64::MAX;
         let mut max_end = 0_i64;
         if clips.is_empty() {
-            for clip in self.project.clips_on_track(track) {
-                let end = purloom_engine::playback_clip_end(&self.project, clip.id, None)
-                    .unwrap_or(clip.start);
-                min_start = min_start.min(clip.start.0);
-                max_end = max_end.max(end.0);
-            }
-            for nc in self
-                .project
-                .note_clips()
-                .values()
-                .filter(|nc| nc.track == track)
-            {
-                min_start = min_start.min(nc.start.0);
-                max_end = max_end.max(nc.start.0.saturating_add(nc.length.0));
-            }
+            let (start, end) = match self.whole_track_bounce_span(track) {
+                Ok(span) => span,
+                Err(err) => return Applied::failed(&err),
+            };
+            min_start = start.0;
+            max_end = end.0;
         } else {
             for &id in clips {
                 if let Some(ac) = self.project.audio_clip(id) {

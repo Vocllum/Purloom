@@ -686,3 +686,168 @@ fn two_equal_length_warps_only_reuse_the_same_render() {
     assert_budgeted_neighbor(126_000, 252_000, true);
     assert_budgeted_neighbor(126_000, 252_000, false);
 }
+
+#[test]
+fn whole_track_bounce_omits_the_unused_late_warp_without_cutting_an_active_pick() {
+    auto_span_bounce(true, false);
+}
+
+#[test]
+fn no_selection_bounce_includes_ordinary_warp_beyond_the_last_pick() {
+    auto_span_bounce(false, true);
+}
+
+#[test]
+fn whole_track_bounce_keeps_the_ordinary_neighbor_too() {
+    auto_span_bounce(true, true);
+}
+
+fn auto_span_bounce(track_header: bool, neighbor: bool) {
+    use purloom_app::V2HeadlessApp;
+    use purloom_features::{V2Action, ViewMode};
+    let tmp = TempDir::new("warp-auto-span");
+    let (mut s, track, id) = warped(&tmp.0, 576, true);
+    let other = s.take_lanes(track)[1].source_clip.unwrap();
+    assert!(s.take_lanes(track)[1].active_ranges.is_empty());
+    let to_length = |end| {
+        Some(ClipWarpSpec {
+            mode: WarpStretchMode::RePitch,
+            pins: [(0, 0), (7200, end)]
+                .map(|(source_frame, tick)| WarpPin {
+                    source_frame,
+                    song_tick: Tick(tick),
+                    locked: true,
+                })
+                .to_vec(),
+        })
+    };
+    assert!(
+        s.commit(Command::SetClipWarpSpec {
+            clip: other,
+            warp: to_length(3840)
+        })
+        .changed
+    );
+    let end = if neighbor {
+        let asset = s.project().clips()[&id].asset;
+        let late = s
+            .create_audio_clip(track, asset, Tick(960), 0, 7200)
+            .unwrap();
+        assert!(
+            s.commit(Command::SetClipWarpSpec {
+                clip: late,
+                warp: to_length(960)
+            })
+            .changed
+        );
+        1920
+    } else {
+        576
+    };
+    let expected = hear(s.project(), &tmp.0, SAMPLE_RATE, 0, 25 * end);
+    assert!(expected.iter().take(14400 * 2).any(|x| x.abs() > 0.1));
+    if neighbor {
+        assert!(expected[25 * 2 * 960..].iter().any(|x| x.abs() > 0.1));
+    }
+    let scratch = (!track_header).then(|| {
+        let asset = s.project().clips()[&id].asset;
+        s.create_audio_clip(track, asset, Tick(4800), 0, 7200)
+            .unwrap()
+    });
+    purloom_core::save_atomic(s.project(), tmp.0.join("project.purloom")).unwrap();
+    let mut app = V2HeadlessApp::open_folder(&tmp.0, Services::headless()).unwrap();
+    app.workbench_mut().set_view_mode(ViewMode::Arrange);
+    app.dispatch_actions(&[V2Action::SelectTrack(track.0)]);
+    if let Some(x) = scratch {
+        app.dispatch_actions(&[V2Action::SelectClip(x.0), V2Action::DeleteSelectedClip]);
+        assert!(app.studio().project().audio_clip(x).is_none());
+        assert!(app.vm().effective_selected_clip_ids().is_empty());
+    }
+    let before = purloom_core::save_to_string(app.studio().project());
+    let history = app.studio().history().undo_len();
+    if track_header {
+        use purloom_features::arranger::ID_TRACK_BASE;
+        use purloom_gfx::Point;
+        use purloom_ui_core::{InputEvent, Modifiers, PointerButton, ZLayer};
+        let click = |app: &mut V2HeadlessApp, pos: Point, button: PointerButton, time: f64| {
+            app.tick(
+                1440,
+                960,
+                1.,
+                1. / 60.,
+                &[
+                    InputEvent::PointerMove { pos, time },
+                    InputEvent::PointerDown {
+                        pos,
+                        button,
+                        mods: Modifiers::default(),
+                        time: time + 0.01,
+                    },
+                    InputEvent::PointerUp {
+                        pos,
+                        button,
+                        time: time + 0.03,
+                    },
+                ],
+                time + 0.04,
+            );
+            app.tick(1440, 960, 1., 1. / 60., &[], time + 0.08);
+        };
+        app.tick(1440, 960, 1., 1. / 60., &[], 0.);
+        let center = app
+            .workbench()
+            .hit_stack()
+            .get(ID_TRACK_BASE.child(track.0))
+            .expect("actual track header")
+            .rect
+            .center();
+        click(&mut app, center, PointerButton::Secondary, 0.1);
+        let stack = app.workbench().hit_stack();
+        let mut items: Vec<_> = stack
+            .regions()
+            .iter()
+            .filter(|r| r.layer == ZLayer::Popover)
+            .map(|r| r.rect)
+            .collect();
+        let area = |r: &purloom_gfx::Rect| r.width * r.height;
+        let menu = *items
+            .iter()
+            .max_by(|a, b| area(a).total_cmp(&area(b)))
+            .expect("header menu");
+        items.retain(|r| *r != menu && menu.contains(r.center()));
+        items.sort_by(|a, b| a.y.total_cmp(&b.y));
+        assert_eq!(items.len(), 5);
+        click(&mut app, items[2].center(), PointerButton::Primary, 0.3);
+    } else {
+        app.dispatch_actions(&[V2Action::BounceSelectionOrTrack]);
+    }
+    let project = app.studio().project();
+    let printed = project
+        .clips()
+        .values()
+        .find(|c| c.track != track)
+        .expect("missing whole-track render");
+    let asset = &project.assets()[&printed.asset];
+    let (_, actual) = read_wav_f32(&tmp.0.join(&asset.rel_path));
+    assert_eq!(printed.start, Tick(0));
+    assert_eq!(
+        actual.len() / 2,
+        expected.len() / 2 + 96_000,
+        "automatic bounce chose the wrong audible range"
+    );
+    same(&expected, &actual[..expected.len()], SAMPLE_RATE);
+    assert!(actual[expected.len()..].iter().all(|&v| v == 0.));
+    assert_eq!(s.project().take_lanes(), project.take_lanes());
+    assert_eq!(
+        s.project().clip_warp_spec(other),
+        project.clip_warp_spec(other)
+    );
+    assert_eq!(app.studio().history().undo_len(), history + 1);
+    app.dispatch_actions(&[V2Action::Undo]);
+    assert_eq!(app.studio().history().undo_len(), history);
+    let mut expected: serde_json::Value = serde_json::from_str(&before).unwrap();
+    let after: serde_json::Value =
+        serde_json::from_str(&purloom_core::save_to_string(app.studio().project())).unwrap();
+    expected["next_id"] = (expected["next_id"].as_u64().unwrap() + 3).into();
+    assert_eq!(after, expected);
+}

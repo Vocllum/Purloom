@@ -1678,8 +1678,21 @@ impl V2Controller {
                     self.record_error("请选择要并轨的音频轨或乐器轨");
                     return false;
                 };
-                let (start, end) = comp_or_track_range(&self.studio, tid);
-                (tid, start, end, true)
+                if !replace_on_track
+                    && self.workbench.vm.view_mode == purloom_features::ViewMode::Arrange
+                    && self.studio.project().loop_range().is_none()
+                {
+                    match self.studio.whole_track_bounce_span(tid) {
+                        Ok((start, end)) => (tid, start, end, false),
+                        Err(err) => {
+                            self.record_error(err.to_string());
+                            return false;
+                        }
+                    }
+                } else {
+                    let (start, end) = comp_or_track_range(&self.studio, tid);
+                    (tid, start, end, true)
+                }
             };
         let target = if replace_on_track {
             BounceTarget::ReplaceOnTrack
