@@ -4,7 +4,7 @@ Purloom Studio is a desktop digital audio workstation written in Rust. It brings
 
 ## Project history
 
-Development began in a private repository. This repository preserves the development history starting on **2 November 2026**, including the original author and commit dates, authorship and merge relationships. The repository creation date marks the migration.
+The maintainer recalls planning Purloom around July or August 2026 and starting development in September. The surviving Git history begins on **2 November 2026**. This repository was created in December to bring that private development history into a repository for open-source work. It preserves authorship, author and commit dates, and merge relationships.
 
 We removed internal notes and third-party design references, replaced private addresses and machine names, and made the Windows packaging path portable. These changes generated new commit IDs. Some documentation-only commits now have no file changes. References to earlier commit IDs and pull requests refer to the original private repository.
 
