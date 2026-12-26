@@ -703,7 +703,7 @@ pub mod space {
     pub const S3: f32 = 12.0;
     pub const S4: f32 = 16.0;
     pub const S6: f32 = 24.0;
-    pub const TOPBAR_H: f32 = 48.0;
+    pub const TOPBAR_H: f32 = 60.0;
     pub const FOOTER_H: f32 = 28.0;
     pub const TOOLBAR_H: f32 = 34.0;
     pub const TRACK_ROW_H: f32 = 54.0;

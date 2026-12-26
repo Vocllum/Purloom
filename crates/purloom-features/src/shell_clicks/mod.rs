@@ -23,6 +23,24 @@ pub(super) fn cycle_str(list: &[&str], current: &str) -> String {
 }
 
 impl V2Workbench {
+    pub(crate) fn open_gain_entry(&mut self, id: WidgetId) {
+        if let Some(hit) = self.hits.get(id) {
+            let mut rect = hit.rect;
+            let width = rect.width.max(92.);
+            rect = purloom_gfx::Rect::new(
+                rect.center().x - width / 2.,
+                rect.center().y - 13.,
+                width,
+                26.,
+            );
+            if let Some(session) = self.begin_inline_numeric_edit(id, rect) {
+                self.inline_edit = Some(session);
+                self.input
+                    .set_focus(Some(popover::ID_INLINE_NUMERIC_EDIT), &mut Vec::new());
+            }
+        }
+    }
+
     pub(crate) fn switch_mode(&mut self, mode: ViewMode, actions: &mut Vec<V2Action>) {
         let prev_tid = self.vm.selected_track_id;
         let prev_cid = self.vm.selected_clip_id;
@@ -93,6 +111,15 @@ impl V2Workbench {
                 || id == crate::comping::ID_COMP_SCRUB_XFADE
                 || id == crate::shell::ID_PEEK_XFADE_LEN);
         let is_ctrl_entry = self.input.mods.ctrl || self.input.mods.meta;
+        if button == PointerButton::Primary
+            && self.vm.tracks.iter().any(|tr| {
+                crate::mixer::gain_value_id(id, tr.id)
+                    || (is_ctrl_entry && crate::mixer::gain_control(id, tr.id))
+            })
+        {
+            self.open_gain_entry(id);
+            return;
+        }
         if button == PointerButton::Primary && (is_ctrl_entry || is_field_dblclick) {
             if is_ctrl_entry && self.edit_layer_gain(id) {
                 return;

@@ -255,22 +255,29 @@ pub(crate) fn resolve_context_hint(
     }
     if id == arranger::ID_TOOL_RANGE {
         return Some(
-            ContextHint::new("Arranger", "时间区间工具")
+            ContextHint::new("编排", "时间区间工具")
                 .value("框选轨道时间片段并循环或编辑")
-                .modifiers("Click Select"),
+                .modifiers("单击选择"),
         );
     }
     if id == arranger::ID_LAUNCHER_TOGGLE {
         return Some(
-            ContextHint::new("Arranger", "触发器面板")
+            ContextHint::new("编排", "触发器面板")
                 .value("展开/收起混合触发网格")
                 .modifiers("单击切换"),
+        );
+    }
+    if id == topbar::ID_PROJECT {
+        return Some(
+            ContextHint::new("工程", &vm.project_title)
+                .value(&vm.save_status)
+                .modifiers("打开工程菜单查看完整名称"),
         );
     }
     if id == topbar::ID_MENU {
         return Some(
             ContextHint::new("顶栏", "工程菜单")
-                .value("新建 / 打开 / 保存 / 导入")
+                .value("新建 / 打开 / 保存 / 导入 / 导出 / 布局")
                 .modifiers("Ctrl+N 新建 · Ctrl+O 打开"),
         );
     }
@@ -450,35 +457,31 @@ pub(crate) fn resolve_context_hint(
         );
     }
     if id == footer::ID_VIEW_ARRANGE {
-        return Some(ContextHint::new("View", "编排视图 (Arrange)").modifiers("Click / 1"));
+        return Some(ContextHint::new("视图", "编排").modifiers("单击 / 1"));
     }
     if id == footer::ID_VIEW_MIX {
-        return Some(ContextHint::new("View", "混音台视图 (Mix)").modifiers("Click / 2"));
+        return Some(ContextHint::new("视图", "混音台").modifiers("单击 / 2"));
     }
     if id == footer::ID_VIEW_EDIT {
-        return Some(ContextHint::new("View", "钢琴卷帘视图 (Edit)").modifiers("Click / 3"));
+        return Some(ContextHint::new("视图", "编辑").modifiers("单击 / 3"));
     }
     if id == footer::ID_TOGGLE_COMP {
-        return Some(ContextHint::new("View", "多轨拼接视图 (Comp)").modifiers("Click / 4"));
+        return Some(ContextHint::new("视图", "拼接").modifiers("单击 / 4"));
     }
     if id == footer::ID_TOGGLE_LEFT {
-        return Some(ContextHint::new("Panels", "左侧检查器").modifiers("Click Toggle"));
+        return Some(ContextHint::new("面板", "左侧检查器").modifiers("单击切换"));
     }
     if id == footer::ID_TOGGLE_BOTTOM {
-        return Some(
-            ContextHint::new("Panels", "底部设备 / 片段 / 混音栏").modifiers("Click Toggle"),
-        );
+        return Some(ContextHint::new("面板", "底部设备 / 片段 / 混音栏").modifiers("单击切换"));
     }
     if id == footer::ID_TOGGLE_RIGHT {
-        return Some(ContextHint::new("Panels", "右侧浏览器 / 助手栏").modifiers("Click Toggle"));
+        return Some(ContextHint::new("面板", "右侧浏览器 / 助手栏").modifiers("单击切换"));
     }
     if id == footer::ID_TOGGLE_LAYOUT_EDIT {
-        return Some(ContextHint::new("Panels", "面板布局调整模式").modifiers("Click Toggle"));
+        return Some(ContextHint::new("面板", "面板布局调整模式").modifiers("单击切换"));
     }
     if id == ID_SPLIT_LEFT || id == ID_SPLIT_RIGHT || id == ID_SPLIT_BOTTOM {
-        return Some(
-            ContextHint::new("Layout", "面板分割线").modifiers("Drag Resize · Esc Cancel"),
-        );
+        return Some(ContextHint::new("布局", "面板分割线").modifiers("拖动调整大小 · Esc 取消"));
     }
 
     // --- Toast Dismiss ---
@@ -495,36 +498,32 @@ pub(crate) fn resolve_context_hint(
 
     // --- Arranger Toolbar, Timeline & Smart Clip Zones ---
     if id == arranger::ID_TOOL_PTR {
-        return Some(ContextHint::new("Arranger", "智能指针工具").modifiers("Click Select"));
+        return Some(ContextHint::new("编排", "智能指针工具").modifiers("单击选择"));
     }
     if id == arranger::ID_TOOL_DRAW {
-        return Some(
-            ContextHint::new("Arranger", "绘制片段工具")
-                .modifiers("Click / Drag Timeline Draw Clip"),
-        );
+        return Some(ContextHint::new("编排", "绘制片段工具").modifiers("在时间轴上拖动绘制片段"));
     }
     if id == arranger::ID_TOOL_SLICE {
         return Some(
-            ContextHint::new("Arranger", "切片工具")
-                .modifiers("Click / Drag Clip Split · Shift Unsnapped"),
+            ContextHint::new("编排", "切片工具").modifiers("单击分割 · 按住 Shift 暂停吸附"),
         );
     }
     if id == arranger::ID_SNAP_TOGGLE {
         return Some(
-            ContextHint::new("Arranger", "吸附网格")
+            ContextHint::new("编排", "吸附网格")
                 .value(format!(
                     "{} ({})",
                     vm.snap_label,
                     if vm.arr_snap_enabled { "开" } else { "关" }
                 ))
-                .modifiers("Click Toggle · Shift+Click / RClick Cycle"),
+                .modifiers("单击开关 · Shift+单击或右键切换精度"),
         );
     }
     if id == arranger::ID_GRID_CYCLE {
         return Some(
-            ContextHint::new("Arranger", "时间轴网格")
+            ContextHint::new("编排", "时间轴网格")
                 .value(vm.grid_label.clone())
-                .modifiers("Click Cycle Division"),
+                .modifiers("单击切换网格间距"),
         );
     }
     if id == arranger::ID_SPLIT {
@@ -731,23 +730,23 @@ pub(crate) fn resolve_context_hint(
     }
     if id == arranger::ID_FOLLOW {
         return Some(
-            ContextHint::new("Arranger", "跟随播放头")
+            ContextHint::new("编排", "跟随播放头")
                 .value(if vm.follow_playhead { "开" } else { "关" })
-                .modifiers("Click Toggle"),
+                .modifiers("单击切换"),
         );
     }
     if id == arranger::ID_ZOOM_IN || id == arranger::ID_ZOOM_OUT {
         return Some(
-            ContextHint::new("Arranger", "时间轴缩放")
+            ContextHint::new("编排", "时间轴缩放")
                 .value(format!("{} 小节", vm.visible_bars))
-                .modifiers("Click Step · Ctrl+Scroll Cursor Zoom"),
+                .modifiers("单击缩放 · Ctrl+滚轮按指针位置缩放"),
         );
     }
     if id == arranger::ID_ADD_TRACK {
-        return Some(ContextHint::new("Arranger", "添加轨道").modifiers("Click Track Menu"));
+        return Some(ContextHint::new("编排", "添加轨道").modifiers("单击打开轨道菜单"));
     }
     if id == arranger::ID_DEL_TRACK {
-        return Some(ContextHint::new("Arranger", "删除选中轨道").modifiers("Click Delete"));
+        return Some(ContextHint::new("编排", "删除选中轨道").modifiers("单击删除"));
     }
     if id == arranger::ID_DEL_CLIP {
         return Some(selection_bar_hint(
@@ -758,21 +757,19 @@ pub(crate) fn resolve_context_hint(
     }
     if id == arranger::ID_RULER {
         return Some(
-            ContextHint::new("Arranger", "标尺")
+            ContextHint::new("编排", "标尺")
                 .value(vm.format_playhead_bar_beat())
-                .modifiers("Click/Drag Playhead · Middle-Drag Pan"),
+                .modifiers("单击或拖动播放头 · 中键拖动平移"),
         );
     }
     if id == arranger::ID_MINIMAP {
-        return Some(
-            ContextHint::new("Arranger", "工程缩略图").modifiers("Click / Drag Navigate Timeline"),
-        );
+        return Some(ContextHint::new("编排", "工程缩略图").modifiers("单击或拖动定位时间轴"));
     }
     if id == arranger::ID_TIMELINE || id == arranger::ID_ARR_HEADER_COL {
         return Some(
-            ContextHint::new("Arranger", "编排时间轴")
+            ContextHint::new("编排", "编排时间轴")
                 .value(format!("{} 小节可视", vm.visible_bars))
-                .modifiers("Ctrl+Scroll Zoom · Middle-Drag Pan · Shift+Scroll Horizontal"),
+                .modifiers("Ctrl+滚轮缩放 · 中键拖动平移 · Shift+滚轮横移"),
         );
     }
 
@@ -1155,20 +1152,37 @@ pub(crate) fn resolve_context_hint(
         if id == device_dock::ID_DEV_CHAIN_INSERT_BASE.child(slot_pos as u64) {
             return Some(
                 ContextHint::new(sel_tr_name.to_owned(), "在此位置插入设备")
-                    .value(format!("槽位 #{}", slot_pos + 1))
-                    .modifiers("Click Insert Device"),
+                    .value(
+                        match (
+                            slot_pos.checked_sub(1).and_then(|i| vm.devices.get(i)),
+                            vm.devices.get(slot_pos),
+                        ) {
+                            (Some(prev), Some(next)) => {
+                                format!("{} 与 {} 之间", prev.name, next.name)
+                            }
+                            (None, Some(next)) => format!("{} 之前", next.name),
+                            (Some(prev), None) => format!("{} 之后", prev.name),
+                            (None, None) => "空设备链".to_owned(),
+                        },
+                    )
+                    .modifiers("单击或按 Enter 选择设备"),
             );
         }
     }
 
     // --- Mixer Faders, Pans, Sends, Meters & Track Header Controls ---
     for tr in &vm.tracks {
-        if id == mixer::ID_MIX_FADER_BASE.child(tr.id) || id == arranger::ID_GAIN_BASE.child(tr.id)
-        {
+        if mixer::gain_control(id, tr.id) {
             return Some(
-                ContextHint::new(format!("Mixer / {}", tr.name), "音量推子")
-                    .value(format!("{:.1} dB (Pk {:.1})", tr.gain_db, tr.peak_db))
-                    .modifiers("Drag Fader · Shift Fine · DblClick Type/Reset · RClick Menu"),
+                ContextHint::new(format!("混音台 / {}", tr.name), "音量")
+                    .value(mixer::gain_text(tr.gain_db))
+                    .modifiers(if mixer::gain_value_id(id, tr.id) {
+                        "单击输入 · 拖动或滚轮调节 · Shift 精调"
+                    } else if id == arranger::ID_GAIN_BASE.child(tr.id) {
+                        "上拖或右拖增大 · Shift 精调 · 双击归零 · 回车输入"
+                    } else {
+                        "上下拖动 · Shift 精调 · 双击归零 · 回车输入"
+                    }),
             );
         }
         if id == mixer::ID_MIX_PAN_BASE.child(tr.id) {
@@ -1802,6 +1816,14 @@ impl V2Workbench {
     fn hover_hint_for_widget(&self, id: WidgetId) -> Option<String> {
         if id == footer::ID_TOGGLE_LEFT && self.launcher_in_left_slot {
             return Some("左侧检查器 › 单击切回检查器并收起启动台".to_owned());
+        }
+        for peek in &self.workspace.peeks {
+            if id == peek::ID_PEEK_PREV.child(peek.id) {
+                return Some("设备链 › 上一个设备 · 单击或按 Enter".to_owned());
+            }
+            if id == peek::ID_PEEK_NEXT.child(peek.id) {
+                return Some("设备链 › 下一个设备 · 单击或按 Enter".to_owned());
+            }
         }
         let clip_rect = self.hits.get(id).map(|r| r.rect);
         if id == selection_bar::ID_SELBAR_MORE {

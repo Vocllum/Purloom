@@ -186,3 +186,24 @@ fn browser_effects_filter_ignores_unrelated_media_and_preserves_modulators() {
         .collect::<Vec<_>>();
     assert_eq!(ids, [target]);
 }
+
+#[test]
+fn panel_toggle_keeps_browser_category_query_and_scroll_when_reopened() {
+    let mut wb = catalog();
+    wb.input.set_focus(Some(ID_SEARCH), &mut Vec::new());
+    keys(&mut wb, &[Key::Char('片')]);
+    keys(&mut wb, &[Key::Down; 26]);
+    let scroll = wb.vm.browser_scroll_y;
+    assert!(scroll > 0.);
+    let tab = wb.workspace.right_tab;
+    let toggle = crate::footer::ID_TOGGLE_RIGHT;
+    for open in [false, true] {
+        wb.input.set_focus(Some(toggle), &mut Vec::new());
+        assert!(keys(&mut wb, &[Key::Enter]).is_empty());
+        assert_eq!(wb.workspace.right_open, open);
+        assert_eq!(wb.workspace.right_tab, tab);
+        assert_eq!(wb.vm.browser_category, BrowserCategory::Samples);
+        assert_eq!(wb.vm.browser_query, "片");
+        assert_eq!(wb.vm.browser_scroll_y, scroll);
+    }
+}

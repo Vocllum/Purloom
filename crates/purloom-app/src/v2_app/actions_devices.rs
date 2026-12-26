@@ -19,6 +19,17 @@ use crate::v2_sync;
 use super::{default_view_ctx, ActiveGesture, V2Controller};
 
 impl V2Controller {
+    fn insert_at_gap(&mut self, target: purloom_features::snapshot::DeviceGap, kind: String) {
+        self.finish_active_gesture();
+        if target.track_id != self.workbench.vm.selected_track_id
+            || !target.matches_project(self.studio.project(), self.studio.generation().0)
+        {
+            self.record_error("设备链已变化，请重新选择插入位置");
+            return;
+        }
+        self.insert_device(&kind, Some(target.track_id), Some(target.position));
+    }
+
     fn deletion_target(&self) -> Option<TrackId> {
         match self.workbench.vm.selected_track_id {
             0 => self
@@ -397,15 +408,28 @@ impl V2Controller {
                 let target_hint = (*track_id != 0).then_some(*track_id);
                 let _ = self.insert_device(kind, target_hint, None);
             }
-            V2Action::InsertDeviceAt {
-                track_id,
-                kind,
-                position,
+            V2Action::DropBrowserDevice {
+                target,
+                item_id,
+                entry_key,
             } => {
-                self.finish_active_gesture();
-                let target_hint = (*track_id != 0).then_some(*track_id);
-                let _ = self.insert_device(kind, target_hint, Some(*position));
+                let current = self
+                    .workbench
+                    .vm
+                    .browser_items
+                    .iter()
+                    .any(|it| it.id == *item_id && it.entry_key == *entry_key);
+                let Some(CatalogEntryId::FactoryDevice { kind, version: 1 }) = self
+                    .sync
+                    .browser_catalog_target(*item_id)
+                    .filter(|_| current)
+                else {
+                    self.record_notice("此位置仅支持当前目录中的内置设备，已取消插入");
+                    return;
+                };
+                self.insert_at_gap(*target, kind.clone());
             }
+            V2Action::InsertDeviceAt { target, kind } => self.insert_at_gap(*target, kind.clone()),
             V2Action::SelectDevice(id) => {
                 if self.studio.project().device(DeviceId(*id)).is_some() {
                     self.workbench.vm.selected_device_id = *id;

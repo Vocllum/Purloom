@@ -11,6 +11,7 @@ use crate::tier4::{
 const NOTCH: f32 = 24.0;
 const NOTCH_PX: f32 = 36.0;
 const BETWEEN_CARDS: f32 = 18.0;
+const BEFORE_FIRST_CARD: f32 = 24.;
 const AFTER_LAST_CARD: f32 = 24.0;
 
 fn app_with_devices(count: usize) -> SilentE2eApp {
@@ -46,7 +47,7 @@ fn dock(app: &SilentE2eApp) -> device_dock::DockLayout {
 }
 
 fn scrolled_by(layout: &device_dock::DockLayout) -> f32 {
-    layout.body.x - layout.cards[0].rect.x
+    layout.body.x + BEFORE_FIRST_CARD - layout.cards[0].rect.x
 }
 
 fn natural_content_width(app: &SilentE2eApp) -> f32 {
@@ -55,7 +56,10 @@ fn natural_content_width(app: &SilentE2eApp) -> f32 {
         .iter()
         .map(|dev| device_dock::device_grid_cols(dev) as f32 * device_dock::GRID_CELL_W)
         .sum();
-    cards + BETWEEN_CARDS * devices.len().saturating_sub(1) as f32 + AFTER_LAST_CARD
+    BEFORE_FIRST_CARD
+        + cards
+        + BETWEEN_CARDS * devices.len().saturating_sub(1) as f32
+        + AFTER_LAST_CARD
 }
 
 fn max_scroll(app: &SilentE2eApp) -> f32 {
@@ -656,7 +660,7 @@ fn the_last_card_stays_usable_after_scrolling_to_the_end() {
 fn a_chain_that_fits_has_no_scroll_and_no_scrollbar() {
     let mut app = app_with_devices(2);
     let layout = dock(&app);
-    assert_eq!(layout.cards[0].rect.x, layout.body.x);
+    assert_eq!(layout.cards[0].rect.x, layout.body.x + BEFORE_FIRST_CARD);
     assert_eq!(max_scroll(&app), 0.0);
     let at = header_point(&app);
     app.wheel_at(at, 0.0, -NOTCH);
@@ -1034,4 +1038,162 @@ fn a_two_column_card_still_has_a_readable_name_and_a_preset_menu() {
     assert!(!card.preset_rect.intersects(card.all_params_rect));
     assert!(!card.all_params_rect.intersects(card.graph_toggle_rect));
     assert!(!card.graph_toggle_rect.intersects(card.mod_toggle_rect));
+}
+
+#[test]
+fn chain_gap_inserts_exactly_once_and_cancel_preserves_identity() {
+    for (count, at) in [(2, 1), (2, 0), (2, 2), (0, 0)] {
+        let mut app = app_with_devices(count);
+        if count == 0 && app.hit_stack().get(inspector::ID_ADD_DEVICE).is_some() {
+            app.click_widget(purloom_features::footer::ID_TOGGLE_LEFT);
+        }
+        let devices = |app: &SilentE2eApp| {
+            app.vm()
+                .devices
+                .iter()
+                .map(|dev| dev.id)
+                .collect::<Vec<_>>()
+        };
+        let before = devices(&app);
+        let gap = device_dock::ID_DEV_CHAIN_INSERT_BASE.child(at as u64);
+        let choice = WidgetId::named("shell.popover.item").child(4);
+        app.click_widget(gap);
+        assert!(app.hit_stack().get(choice).is_some());
+        app.press_key(Key::Escape, Modifiers::default());
+        assert!(app.hit_stack().get(choice).is_none());
+        assert_eq!(devices(&app), before);
+        app.click_widget(gap);
+        app.click_widget(choice);
+        let mut expected = before.clone();
+        expected.insert(at, app.vm().selected_device_id);
+        assert_eq!(devices(&app), expected);
+        assert!(app.vm().devices[at].name.contains("EQ"));
+        app.dispatch(&[V2Action::Undo]);
+        assert_eq!(devices(&app), before);
+    }
+}
+
+#[test]
+fn browser_drop_obeys_the_chain_gap_and_rejects_a_stale_target() {
+    use purloom_features::{footer, sidebar};
+    let mut app = app_with_devices(2);
+    let original = app.vm().devices.iter().map(|d| d.id).collect::<Vec<_>>();
+    app.click_widget(sidebar::ID_SEARCH);
+    app.type_text("Chorus");
+    let id = app
+        .vm()
+        .browser_items
+        .iter()
+        .find(|item| item.entry_key == "fx:purloom.chorus:1")
+        .unwrap()
+        .id;
+    app.click_widget(footer::ID_TOGGLE_RIGHT);
+    assert!(app.hit_rect(sidebar::ID_SEARCH).is_none());
+    app.click_widget(footer::ID_TOGGLE_RIGHT);
+    assert_eq!(app.vm().browser_query, "Chorus");
+    let from = app.require_hit(sidebar::ID_ITEM_BASE.child(id)).center();
+    let to = app
+        .require_hit(device_dock::ID_DEV_CHAIN_INSERT_BASE.child(1))
+        .center();
+    let history = app.studio().history().undo_len();
+    let actions = app
+        .drag_from_to(from, to, Modifiers::default())
+        .frame
+        .actions;
+    assert_eq!(app.vm().devices.len(), 3);
+    assert_eq!(app.vm().devices[2].id, original[1]);
+    assert!(app.vm().devices[1].name.contains("Chorus"));
+    assert_eq!(app.studio().history().undo_len(), history + 1);
+    app.dispatch(&actions);
+    assert_eq!(app.studio().history().undo_len(), history + 1);
+    app.dispatch(&[V2Action::Undo]);
+    assert_eq!(
+        app.vm().devices.iter().map(|d| d.id).collect::<Vec<_>>(),
+        original
+    );
+    let track = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.id != app.vm().selected_track_id)
+        .unwrap()
+        .id;
+    app.dispatch(&[V2Action::SelectTrack(track)]);
+    let other = app.vm().devices.clone();
+    app.dispatch(&actions);
+    assert_eq!(app.vm().devices, other);
+    assert_eq!(app.studio().history().undo_len(), history);
+}
+
+#[test]
+fn gain_readouts_edit_the_same_track_and_undo_one_change_at_a_time() {
+    use purloom_features::{arranger, footer, mixer};
+    let mut app = SilentE2eApp::new();
+    let tid = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|tr| app.hit_rect(arranger::ID_GAIN_BASE.child(tr.id)).is_some())
+        .unwrap()
+        .id;
+    let gain = |app: &SilentE2eApp| {
+        app.vm()
+            .tracks
+            .iter()
+            .find(|t| t.id == tid)
+            .unwrap()
+            .gain_db
+    };
+    let before = gain(&app);
+    app.click_widget(arranger::ID_TRACK_BASE.child(tid));
+    app.click_widget(inspector::ID_TAB_TRACK);
+    let field = inspector::ID_INSP_GAIN_BASE.child(tid);
+    app.click_widget(field);
+    app.type_text("-12.3");
+    app.press_key(Key::Enter, Modifiers::default());
+    app.tick();
+    assert!(
+        (gain(&app) + 12.3).abs() < 0.01,
+        "inspector gain {}",
+        gain(&app)
+    );
+    assert_eq!(app.workbench().focused_widget(), Some(field));
+    let stored = app
+        .studio()
+        .project()
+        .track(purloom_core::TrackId(tid))
+        .unwrap()
+        .mix
+        .gain;
+    assert!((stored as f64 - 10f64.powf(-12.3 / 20.)).abs() < 0.0001);
+    app.click_widget(footer::ID_VIEW_MIX);
+    let value = mixer::ID_MIX_GAIN_BASE.child(tid);
+    app.click_widget(value);
+    app.type_text("-31.6");
+    app.press_key(Key::Escape, Modifiers::default());
+    assert_eq!(app.workbench().focused_widget(), Some(value));
+    assert!((gain(&app) + 12.3).abs() < 0.01);
+    app.press_key(
+        Key::Up,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    assert!((gain(&app) + 12.2).abs() < 0.01);
+    let p = app.require_hit(value).center();
+    app.wheel_at(p, 0., -NOTCH);
+    assert!(
+        (gain(&app) + 13.2).abs() < 0.01,
+        "wheel gain {}",
+        gain(&app)
+    );
+    for expected in [-12.2, -12.3, before] {
+        app.dispatch(&[V2Action::Undo]);
+        assert!(
+            (gain(&app) - expected).abs() < 0.01,
+            "undo gain {} expected {expected}",
+            gain(&app)
+        );
+    }
 }

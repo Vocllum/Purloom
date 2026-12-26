@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use purloom_gfx::{Color, Command, LineCapStyle, PathData, Point, Rect, StrokeStyle};
+use purloom_gfx::{Command, LineCapStyle, PathData, Point, Rect, StrokeStyle};
 use purloom_ui_core::{radius, type_scale, InputState, PeekState, TextAlign};
 use purloom_widgets::{
     draw_eq_curve, draw_knob, draw_osc_display, draw_pill_button, draw_scrub_field,
@@ -27,73 +27,59 @@ pub(crate) fn paint_device_peek(
     let pal = ctx.palette;
     let r = layout.rect;
     let tcol = vm.track_color(vm.selected_track_id, ctx.theme);
-    let dev = vm
-        .devices
-        .iter()
-        .find(|d| d.id == dev_id)
-        .or_else(|| vm.selected_device())
-        .or_else(|| vm.devices.first());
-    let dev_idx = dev.and_then(|d| vm.devices.iter().position(|x| x.id == d.id));
+    let dev_idx = vm.devices.iter().position(|d| d.id == dev_id);
+    let dev = dev_idx.map(|i| &vm.devices[i]);
     let tr_name = vm.selected_track().map_or("轨道", |t| t.name.as_str());
-
-    ctx.cmds.push(Command::Circle {
-        center: Point::new(r.x + 16.0, layout.header.center().y),
-        radius: 3.0,
-        color: tcol,
-    });
-    let left_hdr = if let Some(prev) = dev_idx
-        .and_then(|i| i.checked_sub(1))
-        .and_then(|i| vm.devices.get(i))
-    {
-        format!("{tr_name} › {}", prev.name)
-    } else {
-        format!("{tr_name} ›")
-    };
-    ctx.text.draw_label(
-        &left_hdr,
-        &type_scale::SMALL_10_5,
-        Rect::new(r.x + 24.0, r.y, 118.0, layout.header.height),
-        TextAlign::Start,
-        pal.muted,
-        ctx.cmds,
-    );
-    let active_pill = Rect::new(r.x + 136.0, r.y + 6.0, 96.0, 22.0);
-    ctx.cmds.push(Command::RoundedRect {
-        rect: active_pill,
-        radii: [radius::CHIP; 4],
-        fill: pal.ink,
-        border_width: 0.0,
-        border_color: Color::TRANSPARENT,
-    });
-    let active_name = dev.map_or("未选择设备", |d| d.name.as_str());
+    let left = layout.neighbors[0].map_or(r.x + 8., |(_, rect)| rect.right() + 3.);
+    let right = layout.neighbors[1].map_or(layout.promote_btn.x - 4., |(_, rect)| rect.x - 3.);
+    let space = (right - left).max(0.);
+    let name_width = (space * 0.56).max(100.).min(space);
+    if space - name_width > 35. {
+        ctx.cmds.push(Command::Circle {
+            center: Point::new(left + 4., layout.header.center().y),
+            radius: 3.,
+            color: tcol,
+        });
+        ctx.text.draw_label(
+            tr_name,
+            &type_scale::SMALL_10_5,
+            Rect::new(
+                left + 12.,
+                r.y,
+                space - name_width - 16.,
+                layout.header.height,
+            ),
+            TextAlign::Start,
+            pal.sub,
+            ctx.cmds,
+        );
+    }
+    let active_name = dev.map_or("设备已不可用", |d| d.name.as_str());
     ctx.text.draw_label(
         active_name,
         &type_scale::LABEL_12,
-        active_pill,
+        Rect::new(right - name_width, r.y, name_width, layout.header.height),
         TextAlign::Center,
-        pal.on_primary,
+        pal.ink,
         ctx.cmds,
     );
-    let trail: String = dev_idx
-        .map(|idx| {
-            vm.devices
-                .iter()
-                .skip(idx + 1)
-                .take(2)
-                .map(|d| d.name.as_str())
-                .collect::<Vec<_>>()
-                .join("   ")
-        })
-        .unwrap_or_default();
-    if !trail.is_empty() {
-        ctx.text.draw_label(
-            &trail,
-            &type_scale::SMALL_10_5,
-            Rect::new(active_pill.right() + 8.0, r.y, 96.0, layout.header.height),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
+    for ((id, icon), neighbor) in [
+        (super::ID_PEEK_PREV, Icon::ChevronLeft),
+        (super::ID_PEEK_NEXT, Icon::Expand),
+    ]
+    .into_iter()
+    .zip(layout.neighbors)
+    {
+        if let Some((_, button)) = neighbor {
+            draw_pill_button(
+                ctx,
+                button,
+                None,
+                Some(icon),
+                PillVariant::Ghost,
+                WidgetState::from_input(id.child(layout.id), input),
+            );
+        }
     }
 
     draw_pill_button(
@@ -123,7 +109,13 @@ pub(crate) fn paint_device_peek(
 
     let sub_y = layout.header.bottom() + 2.0;
     let sub_lbl = if let Some(d) = dev {
-        format!("• {} ⌄     {}", d.preset, d.subtitle)
+        let position = dev_idx.unwrap_or_default() + 1;
+        format!(
+            "设备 {position}/{}   ·   {}   {}",
+            vm.devices.len(),
+            d.preset,
+            d.subtitle
+        )
     } else {
         "—".to_owned()
     };
@@ -136,7 +128,17 @@ pub(crate) fn paint_device_peek(
         ctx.cmds,
     );
 
-    let body_r = Rect::new(r.x + 14.0, sub_y + 24.0, r.width - 28.0, 126.0);
+    let graph_y = sub_y + 24.;
+    let knob_top = layout
+        .knobs
+        .first()
+        .map_or(r.bottom() - 8., |(_, rect)| rect.y);
+    let body_r = Rect::new(
+        r.x + 14.0,
+        graph_y,
+        r.width - 28.0,
+        (knob_top - graph_y - 6.).clamp(0., 126.),
+    );
     if let Some(d) = dev {
         let accent = if d.enabled { tcol } else { pal.muted };
         let show_eq = matches!(

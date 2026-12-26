@@ -22,7 +22,7 @@ use purloom_gfx::{
 };
 use purloom_ui_core::layout::sty::{self, StyleExt};
 use purloom_ui_core::{
-    type_scale, InputEvent, Key, LayoutTree, Locale, Modifiers, PeekTarget, PointerButton, Side,
+    type_scale, InputEvent, Key, LayoutTree, Locale, Modifiers, PeekTarget, PointerButton,
     TextEngine, ThemeId, ViewPreset, Workspace, WorkspaceMsg, SMALL_TARGET_SLOP,
 };
 
@@ -31,10 +31,10 @@ use crate::harness::{
     assert_selection_bar_complete, backdrop_variant_and_time, body_commands_signature,
     cjk_text_engine, click_arrange_actions_tile, compute_color_picker_rects,
     compute_shell_regions_for_vm, count_blur_layers, describe_windows, ensure_silent_audio_env,
-    fastest_of, load_aluminum_palette, parse_frame_csv, popover_item_center, purloom_exe,
-    read_png_dimensions, repo_root, run_purloom_cli, window_of, windows_until_under,
-    write_test_wav, BarSelection, SilentE2eApp, TempDir, COMPOSE_BATCHES, COMPOSE_FRAMES_PER_BATCH,
-    COMPOSE_WINDOWS, COMPOSE_WINDOW_PAUSE, RENDER_BATCHES,
+    fastest_of, load_aluminum_palette, parse_frame_csv, purloom_exe, read_png_dimensions,
+    repo_root, run_purloom_cli, window_of, windows_until_under, write_test_wav, BarSelection,
+    SilentE2eApp, TempDir, COMPOSE_BATCHES, COMPOSE_FRAMES_PER_BATCH, COMPOSE_WINDOWS,
+    COMPOSE_WINDOW_PAUSE, RENDER_BATCHES,
 };
 
 // ============================================================================
@@ -2289,8 +2289,7 @@ fn t1_f15_topbar_file_export_popovers_and_undo_redo() {
     let menu_r = app.require_hit(topbar::ID_MENU);
     app.click_point(menu_r.center());
     // Item 7 in FileMenu = Undo
-    let undo_item = popover_item_center(menu_r, 214.0, 9, Side::Below, 7, app.win_rect());
-    app.click_point(undo_item);
+    app.click_widget(purloom_ui_core::WidgetId::named("shell.popover.item").child(7));
     assert!((app.vm().bpm - 120.0).abs() < 0.1);
 }
 

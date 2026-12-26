@@ -2216,6 +2216,7 @@ pub fn paint_settings_modal(
         opaque_over_glass: true,
         reduce_transparency: true,
         fill_override: Some(pal.raised),
+        ..FloatGlassOptions::default()
     };
     draw_float_glass(layout.rect, card_opts, pal, ctx.craft, ctx.cmds);
 
@@ -4916,6 +4917,7 @@ pub fn paint_crash_recovery_modal(
         opaque_over_glass: true,
         reduce_transparency: true,
         fill_override: Some(pal.raised),
+        ..FloatGlassOptions::default()
     };
     draw_float_glass(layout.rect, opts, pal, ctx.craft, ctx.cmds);
 

@@ -134,7 +134,7 @@ pub(crate) fn selection_bar_monotonic_budget(toolbar_w: f32) -> f32 {
 
 pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
     let toolbar = Rect::new(rect.x, rect.y, rect.width, TOOLBAR_H);
-    let bh = 22.0;
+    let bh = 24.0;
     let by = toolbar.center().y - bh * 0.5;
     let compact = toolbar.width < TOOLBAR_COMPACT_W;
     let x = toolbar.x + if compact { 8.0 } else { 10.0 };
@@ -149,13 +149,13 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         let snap_btn = Rect::new(sx, by, 44.0, bh);
         let grid_btn = Rect::new(snap_btn.right() + 4.0, by, 51.0, bh);
         let (zoom_in, zoom_out, follow_btn) = if toolbar.width < TOOLBAR_HIDE_ZOOM_LABEL_W {
-            let zoom_in = Rect::new(toolbar.right() - 22.0, by, 20.0, bh);
-            let zoom_out = Rect::new(zoom_in.x - 22.0, by, 20.0, bh);
-            let follow_btn = Rect::new(zoom_out.x - 28.0, by, 24.0, bh);
+            let zoom_in = Rect::new(toolbar.right() - 24.0, by, 24.0, bh);
+            let zoom_out = Rect::new(zoom_in.x - 24.0, by, 24.0, bh);
+            let follow_btn = Rect::new(zoom_out.x - 24.0, by, 24.0, bh);
             (zoom_in, zoom_out, follow_btn)
         } else {
-            let zoom_in = Rect::new(toolbar.right() - 26.0, by, 20.0, bh);
-            let zoom_out = Rect::new(zoom_in.x - 62.0, by, 20.0, bh);
+            let zoom_in = Rect::new(toolbar.right() - 26.0, by, 24.0, bh);
+            let zoom_out = Rect::new(zoom_in.x - 62.0, by, 24.0, bh);
             let follow_btn = Rect::new(zoom_out.x - 48.0, by, 42.0, bh);
             (zoom_in, zoom_out, follow_btn)
         };
@@ -179,8 +179,8 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         let sx = tool_rects[3].right() + 10.0;
         let snap_btn = Rect::new(sx + 24.0, by, 48.0, bh);
         let grid_btn = Rect::new(snap_btn.right() + 30.0, by, 62.0, bh);
-        let zoom_in = Rect::new(toolbar.right() - 30.0, by, 22.0, bh);
-        let zoom_out = Rect::new(zoom_in.x - 70.0, by, 22.0, bh);
+        let zoom_in = Rect::new(toolbar.right() - 30.0, by, 24.0, bh);
+        let zoom_out = Rect::new(zoom_in.x - 70.0, by, 24.0, bh);
         let follow_btn = Rect::new(zoom_out.x - 72.0, by, 64.0, bh);
         let launcher_x = grid_btn.right() + 10.0;
         let launcher_btn = if toolbar.width >= TOOLBAR_LAUNCHER_TEXT_W
@@ -294,7 +294,7 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
                     header.height - 10.0,
                 );
                 let rx = meter.x - 6.0;
-                let gain_pill = Rect::new(rx - 56.0, header.y + 6.0, 56.0, 18.0);
+                let gain_pill = Rect::new(rx - 88.0, header.y + 3.0, 88.0, 25.0);
                 let slots = purloom_widgets::layout_track_msr(
                     Rect::new(rx - 81.0, header.bottom() - 23.0, 81.0, 18.0),
                     true,
@@ -564,7 +564,7 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
                 HitRegion::new(
                     ID_GAIN_BASE.child(row.track_id),
                     r,
-                    Sense::CLICK | Sense::DRAG,
+                    Sense::CLICK | Sense::DRAG | Sense::FOCUS | Sense::SCROLL,
                 )
                 .layer(ZLayer::Base)
                 .cursor(CursorIcon::ResizeEw),

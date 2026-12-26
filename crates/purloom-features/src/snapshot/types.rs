@@ -1279,6 +1279,39 @@ pub enum UnsavedChoice {
     Cancel,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceGap {
+    pub track_id: u64,
+    pub position: usize,
+    generation: u64,
+    left: Option<u64>,
+    right: Option<u64>,
+}
+
+impl DeviceGap {
+    pub fn capture(vm: &StudioViewModel, position: usize) -> Option<Self> {
+        (position <= vm.devices.len() && vm.selected_track_id != 0).then(|| Self {
+            track_id: vm.selected_track_id,
+            generation: vm.audio_edge_scope.0,
+            position,
+            left: position.checked_sub(1).map(|i| vm.devices[i].id),
+            right: vm.devices.get(position).map(|d| d.id),
+        })
+    }
+
+    pub fn matches_project(self, project: &purloom_core::Project, generation: u64) -> bool {
+        generation == self.generation
+            && project
+                .track(purloom_core::TrackId(self.track_id))
+                .is_some_and(|track| {
+                    let ids = &track.devices;
+                    self.position <= ids.len()
+                        && self.position.checked_sub(1).map(|i| ids[i].id.0) == self.left
+                        && ids.get(self.position).map(|device| device.id.0) == self.right
+                })
+    }
+}
+
 /// Actions emitted by `V2Workbench` to mutate the real `Studio` / `Project`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum V2Action {
@@ -1556,9 +1589,8 @@ pub enum V2Action {
         kind: String,
     },
     InsertDeviceAt {
-        track_id: u64,
+        target: DeviceGap,
         kind: String,
-        position: usize,
     },
     SelectDevice(u64),
     ToggleDeviceBypass(u64),
@@ -1592,6 +1624,11 @@ pub enum V2Action {
     SetBrowserQuery(String),
     SetBrowserCategory(BrowserCategory),
     TriggerBrowserItem(u64),
+    DropBrowserDevice {
+        target: DeviceGap,
+        item_id: u64,
+        entry_key: String,
+    },
     InsertBrowserItemAt {
         item_id: u64,
         track_id: u64,

@@ -581,7 +581,7 @@ fn the_host_source_scanner_notices_every_forbidden_word() {
     );
 }
 
-const MIDI_SOURCES: [&str; 2] = ["midi.rs", "live.rs"];
+const MIDI_SOURCES: [&str; 3] = ["midi.rs", "midi/retrospective.rs", "live.rs"];
 
 #[test]
 fn the_midi_sources_follow_the_rules_of_the_host_sources() {
@@ -600,13 +600,18 @@ fn the_midi_sources_follow_the_rules_of_the_host_sources() {
     let source = |file: &str| {
         fs::read_to_string(workspace().join("crates/purloom-engine/src").join(file)).unwrap()
     };
-    assert!(source("midi.rs").contains("pub struct MidiSender"));
-    assert!(source("midi.rs").contains("Producer<MidiEvent>"));
+    let midi = source("midi.rs");
+    assert!(midi.contains("pub struct MidiSender"));
+    assert!(midi.contains("producer: Producer<Ingress>"));
+    assert!(midi.contains("Consumer<Ingress>"));
+    assert!(midi.contains("message: QueuedMidi"));
+    assert!(midi.contains("RingBuffer::new(MIDI_QUEUE_EVENTS)"));
     assert!(source("live.rs").contains("pub enum LiveEvent"));
 }
 
-const AUDIO_SOURCES: [&str; 17] = [
+const AUDIO_SOURCES: [&str; 18] = [
     "arm.rs",
+    "arm/keys.rs",
     "graph/run.rs",
     "graph/params.rs",
     "graph/beats.rs",
@@ -643,7 +648,7 @@ const ALLOCATING: [&str; 14] = [
 ];
 
 const CONSTRUCTION: [(&str, &str); 14] = [
-    ("arm.rs", "new"),
+    ("arm/keys.rs", "new"),
     ("graph/params.rs", "empty"),
     ("graph/params.rs", "new"),
     ("bus.rs", "build"),
@@ -731,6 +736,15 @@ fn the_allocation_scanner_flags_every_banned_call_outside_the_allowed_constructo
             vec![format!("host.rs:2 in fn render: {word}")]
         );
         assert!(allocations_outside_constructors("host.rs", &call("new")).is_empty());
+        assert!(allocations_outside_constructors("arm/keys.rs", &call("new")).is_empty());
+        assert_eq!(
+            allocations_outside_constructors("arm.rs", &call("new")).len(),
+            1
+        );
+        assert_eq!(
+            allocations_outside_constructors("arm/keys.rs", &call("reset")).len(),
+            1
+        );
         assert_eq!(
             allocations_outside_constructors("telemetry.rs", &call("new")).len(),
             1

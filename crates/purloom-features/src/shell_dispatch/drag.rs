@@ -1097,8 +1097,40 @@ impl V2Workbench {
                         .animate_to(ANIM_ARR_OVERSCROLL, 0.0, SpringSpec::scroll_inertia());
                 }
             }
-            ActiveDrag::BrowserItem { item_id, .. } => {
+            ActiveDrag::BrowserItem {
+                item_id,
+                entry_key,
+                scope,
+                track_id,
+                ..
+            } => {
                 if let Some(pos) = end_pos {
+                    if self.vm.audio_edge_scope != scope
+                        || self.vm.selected_track_id != track_id
+                        || !self
+                            .vm
+                            .browser_items
+                            .iter()
+                            .any(|it| it.id == item_id && it.entry_key == entry_key)
+                    {
+                        self.show_notice("轨道或资源已变化，已取消拖放", true);
+                        return;
+                    }
+                    if let Some((position, _)) = dock_l
+                        .as_ref()
+                        .and_then(|dock| crate::device_dock::gap_at_point(dock, pos))
+                    {
+                        if let Some(target) =
+                            crate::snapshot::DeviceGap::capture(&self.vm, position)
+                        {
+                            actions.push(V2Action::DropBrowserDevice {
+                                target,
+                                item_id,
+                                entry_key,
+                            });
+                        }
+                        return;
+                    }
                     if let Some(al) = arr_l {
                         if al.timeline_rect.contains(pos) {
                             let track_id = al
@@ -1158,6 +1190,7 @@ impl V2Workbench {
         arr_l: &Option<ArrangerLayout>,
         pr_l: &Option<PianoRollLayout>,
         comp_l: &Option<CompLayout>,
+        dock_l: &Option<DockLayout>,
         actions: &mut Vec<V2Action>,
     ) {
         let fine = self.input.mods.shift;
@@ -1817,7 +1850,7 @@ impl V2Workbench {
             }) => {
                 let usable = (slot.height - MIXER_FADER_CAP_H).max(1.0);
                 let step = if fine { FINE_SLIDER_MUL } else { 1.0 };
-                let next_norm = (cur_norm - (delta.y / usable) * step).clamp(0.0, 1.0);
+                let next_norm = (cur_norm - (delta.y / usable.max(192.)) * step).clamp(0.0, 1.0);
                 let cap_top = slot.y + (1.0 - next_norm) * usable;
                 let next_grab_y = pos.y - cap_top;
                 let db = fader_norm_to_db(next_norm);
@@ -1847,14 +1880,17 @@ impl V2Workbench {
             }
             Some(ActiveDrag::TrackGain {
                 track_id,
-                slider,
+                vertical,
                 cur_norm,
                 ..
             }) => {
-                let usable = slider.width.max(1.0);
+                if delta.x == 0. && delta.y == 0. {
+                    return;
+                }
+                let vertical = vertical.unwrap_or(delta.y.abs() > delta.x.abs());
+                let motion = if vertical { -delta.y } else { delta.x };
                 let step = if fine { FINE_SLIDER_MUL } else { 1.0 };
-                let next_norm = (cur_norm + (delta.x / usable) * step).clamp(0.0, 1.0);
-                let next_grab_x = pos.x - (slider.x + next_norm * usable);
+                let next_norm = (cur_norm + motion / 240. * step).clamp(0., 1.);
                 let db = fader_norm_to_db(next_norm);
                 if let Some(t) = self.vm.tracks.iter_mut().find(|t| t.id == track_id) {
                     t.gain_db = db;
@@ -1864,13 +1900,13 @@ impl V2Workbench {
                     ));
                 }
                 if let Some(ActiveDrag::TrackGain {
-                    grab_x: gx,
+                    vertical: axis,
                     cur_norm: cn,
                     cur_db: cd,
                     ..
                 }) = &mut self.drag
                 {
-                    *gx = next_grab_x;
+                    *axis = Some(vertical);
                     *cn = next_norm;
                     *cd = db;
                 }
@@ -2278,6 +2314,22 @@ impl V2Workbench {
                 }
             }
             Some(ActiveDrag::BrowserItem { name, .. }) => {
+                if let Some((position, strip)) = dock_l
+                    .as_ref()
+                    .and_then(|dock| crate::device_dock::gap_at_point(dock, pos))
+                {
+                    self.frame_drag_ghost =
+                        Some(Rect::new(strip.center().x - 1.5, strip.y, 3., strip.height));
+                    let track = self
+                        .vm
+                        .selected_track()
+                        .map_or("当前轨道", |t| t.name.as_str());
+                    self.workspace.hover_hint = Some(format!(
+                        "{track} › 第 {} 位 · 放入 {name} · Esc 取消",
+                        position + 1
+                    ));
+                    return;
+                }
                 self.frame_drag_ghost = Some(Rect::new(pos.x - 54.0, pos.y - 12.0, 108.0, 24.0));
                 self.workspace.hover_hint =
                     Some(format!("插入 › {name} · 释放到时间轴或设备栏 / Esc 取消"));

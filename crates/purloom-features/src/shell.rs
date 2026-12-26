@@ -8,6 +8,7 @@ mod dispatch;
 #[path = "track_rename.rs"]
 mod track_rename;
 
+use crate::snapshot::DeviceGap;
 use std::sync::Arc;
 
 use purloom_gfx::{
@@ -183,8 +184,10 @@ pub(crate) enum ActivePopover {
     ExportMenu,
     WavRateMenu,
     AddTrackMenu,
-    AddDeviceMenu,
-    AddDeviceAtSlot(usize),
+    AddDeviceMenu {
+        target: DeviceGap,
+        source: WidgetId,
+    },
     ThemeMenu,
     EngineMenu,
     DevicePresetMenu(u64),
@@ -246,6 +249,7 @@ pub(crate) struct PopoverLayout {
     pub overlay_id: OverlayId,
     pub rect: Rect,
     pub anchor: Rect,
+    pub project: Option<Arc<purloom_ui_core::ShapedText>>,
     pub items: Vec<(Rect, String, String, bool)>,
 }
 
@@ -268,6 +272,8 @@ pub(crate) const FILE_MENU_ITEMS: &[(&str, &str)] = &[
     ("导入 DAWproject...", ""),
     ("撤销", "Ctrl+Z"),
     ("重做", "Ctrl+Shift+Z"),
+    ("导出…", "›"),
+    ("调整面板布局", ""),
 ];
 
 pub(crate) const EXPORT_MENU_ITEMS: &[(&str, &str)] = &[
@@ -285,6 +291,8 @@ pub(crate) const ADD_TRACK_MENU_ITEMS: &[(&str, &str)] = &[
     ("编组轨", ""),
     ("返回轨", ""),
 ];
+
+const DEVICE_MENU_ROWS: usize = 10;
 
 pub(crate) const ADD_DEVICE_MENU_ITEMS: &[(&str, &str)] = &[
     ("Basic Synth", "purloom.basic-synth"),
@@ -363,6 +371,7 @@ pub struct V2Workbench {
     pub(crate) last_palette: Palette,
     pub(crate) next_peek_id: u64,
     pub(crate) known_peeks: Vec<u64>,
+    peek_focus: Vec<(u64, WidgetId)>,
     pub(crate) drag: Option<ActiveDrag>,
     clip_gesture: Option<dispatch::ClipDragSession>,
     clip_hover: Option<(WidgetId, arranger::SmartClipZone, crate::snapshot::EditTool)>,
@@ -434,6 +443,7 @@ impl V2Workbench {
             last_palette: *initial_theme.palette(),
             next_peek_id: 1,
             known_peeks: Vec::new(),
+            peek_focus: Vec::new(),
             drag: None,
             clip_gesture: None,
             clip_hover: None,
@@ -931,6 +941,9 @@ impl V2Workbench {
         self.workspace.update(WorkspaceMsg::OpenPeek(PeekState::new(
             pid, target, anchor_arr,
         )));
+        if let Some(focus) = self.input.focus() {
+            self.peek_focus.push((pid, focus));
+        }
         self.known_peeks.push(pid);
         let key = AnimKey(ANIM_PEEK_BASE ^ pid);
         if self.workspace.reduced_motion {
@@ -1008,10 +1021,23 @@ impl V2Workbench {
         )
     }
 
+    fn close_peek(&mut self, id: u64) {
+        self.workspace.update(WorkspaceMsg::ClosePeek(id));
+        if let Some(&(_, focus)) = self.peek_focus.iter().find(|(pid, _)| *pid == id) {
+            self.input
+                .set_focus(self.hits.get(focus).map(|_| focus), &mut Vec::new());
+        }
+    }
+
     fn sync_peek_springs(&mut self) {
+        self.peek_focus
+            .retain(|(id, _)| self.workspace.peeks.iter().any(|p| p.id == *id));
         let reduced = self.workspace.reduced_motion;
         for p in &self.workspace.peeks {
             if !self.known_peeks.contains(&p.id) {
+                if let Some(focus) = self.input.focus() {
+                    self.peek_focus.push((p.id, focus));
+                }
                 self.known_peeks.push(p.id);
                 let key = AnimKey(ANIM_PEEK_BASE ^ p.id);
                 if reduced {
@@ -1185,7 +1211,14 @@ impl V2Workbench {
                 peek::layout_peek_scaled(p, bounds, &self.vm, st)
             })
             .collect();
+        if let ActivePopover::AddDeviceMenu { target, .. } = self.popover {
+            if DeviceGap::capture(&self.vm, target.position) != Some(target) {
+                self.popover = ActivePopover::None;
+                self.show_notice("设备链已变化，请重新选择插入位置", true);
+            }
+        }
         let mut pop_l = layout_active_popover(
+            &mut self.text,
             self.popover,
             win,
             &top_l,
@@ -1576,7 +1609,7 @@ impl V2Workbench {
             for event in self.input.handle(ev, &self.hits) {
                 match event {
                     UiEvent::Click {
-                        id: topbar::ID_MENU,
+                        id: topbar::ID_MENU | topbar::ID_PROJECT,
                         button: purloom_ui_core::PointerButton::Primary,
                         ..
                     } => {
@@ -1753,6 +1786,7 @@ impl V2Workbench {
                 })
                 .collect();
             pop_l = layout_active_popover(
+                &mut self.text,
                 self.popover,
                 win,
                 &top_l,
@@ -1920,6 +1954,7 @@ impl V2Workbench {
                 PaintCtx::with_palette(theme, &effective_pal, &craft, &mut self.text, &mut cmds)
                     .with_reduce_transparency(self.workspace.reduce_transparency);
 
+            top_l.launcher_in_left_slot = self.launcher_in_left_slot;
             topbar::paint_topbar(
                 &mut ctx,
                 regions.topbar,
@@ -2021,7 +2056,6 @@ impl V2Workbench {
                 }
                 sidebar::paint_sidebar(&mut ctx, r, l, &self.vm, &self.workspace, &self.input);
             }
-            foot_l.launcher_in_left_slot = self.launcher_in_left_slot;
             if toast_rect.is_some_and(|r| foot_l.hint_rect.contains(r.center())) {
                 foot_l.hint_rect = Rect::ZERO;
             }
@@ -2203,7 +2237,7 @@ impl V2Workbench {
         if !overlay.telemetry.is_empty() {
             frame.overlay_warmup = Some(
                 self.text
-                    .overlay_masks("0123456789%.ms…GR- dB—", &type_scale::MONO_10_5),
+                    .overlay_masks("0123456789%.ms…GR- dBTP—∞", &footer::LIVE_DIGITS),
             );
         }
         frame.overlay = overlay;
@@ -2522,6 +2556,7 @@ struct ShellFrameLayouts<'a> {
 
 #[allow(clippy::too_many_arguments)]
 fn layout_active_popover(
+    text: &mut TextEngine,
     popover: ActivePopover,
     win: Rect,
     top_l: &TopBarLayout,
@@ -2540,14 +2575,25 @@ fn layout_active_popover(
             top_l.menu,
             FILE_MENU_ITEMS
                 .iter()
-                .map(|&(l, s)| (l.to_owned(), s.to_owned(), false))
+                .enumerate()
+                .map(|(index, &(l, s))| {
+                    (
+                        l.to_owned(),
+                        s.to_owned(),
+                        index == 10 && ws.layout_edit_mode,
+                    )
+                })
                 .collect(),
-            214.0_f32,
+            (text
+                .measure(&vm.project_title, &type_scale::LABEL_13.with_weight(600))
+                .0
+                + 30.)
+                .clamp(232., 398.),
             Side::Below,
         ),
         ActivePopover::ExportMenu => (
             OVL_EXPORT_MENU,
-            top_l.export,
+            top_l.menu,
             EXPORT_MENU_ITEMS
                 .iter()
                 .map(|&(l, s)| (l.to_owned(), s.to_owned(), false))
@@ -2557,7 +2603,7 @@ fn layout_active_popover(
         ),
         ActivePopover::WavRateMenu => (
             OVL_WAV_RATE_MENU,
-            top_l.export,
+            top_l.menu,
             WAV_MENU_RATES
                 .iter()
                 .map(|&rate| {
@@ -2589,26 +2635,25 @@ fn layout_active_popover(
                 Side::Below,
             )
         }
-        ActivePopover::AddDeviceMenu | ActivePopover::AddDeviceAtSlot(_) => {
-            let (anchor, side) = match popover {
-                ActivePopover::AddDeviceAtSlot(slot_pos) => {
-                    let slot_anchor = dock_l.as_ref().and_then(|dl| {
-                        dl.chain_insert_slots
-                            .iter()
-                            .find(|&&(pos, _)| pos == slot_pos)
-                            .map(|&(_, r)| r)
-                    })?;
-                    (slot_anchor, Side::Above)
-                }
-                _ => (insp_l.as_ref().map(|i| i.add_device)?, Side::Right),
+        ActivePopover::AddDeviceMenu { target, source } => {
+            let (anchor, side) = if source == inspector::ID_ADD_DEVICE {
+                (insp_l.as_ref()?.add_device, Side::Right)
+            } else {
+                let dock = dock_l.as_ref()?;
+                let slot = dock
+                    .chain_insert_slots
+                    .iter()
+                    .find(|(i, _)| *i == target.position)?
+                    .1;
+                (slot, Side::Above)
             };
             let raw_items: Vec<(String, String, bool)> = ADD_DEVICE_MENU_ITEMS
                 .iter()
-                .map(|&(l, s)| (l.to_owned(), s.to_owned(), false))
+                .map(|&(l, _)| (l.to_owned(), String::new(), false))
                 .collect();
             let row_h = 26.0;
             let pad = 6.0;
-            let split = 10_usize.min(raw_items.len());
+            let split = DEVICE_MENU_ROWS.min(raw_items.len());
             let max_rows = split.max(raw_items.len().saturating_sub(split)).max(1);
             let col_w = 198.0;
             let col_gap = 8.0;
@@ -2631,6 +2676,7 @@ fn layout_active_popover(
                 items.push((ir, lbl, sub, active));
             }
             return Some(PopoverLayout {
+                project: None,
                 overlay_id: OVL_ADD_DEVICE_MENU,
                 rect: placed.rect,
                 anchor,
@@ -2877,7 +2923,15 @@ fn layout_active_popover(
     };
     let row_h = 26.0;
     let pad = 6.0;
-    let h = pad * 2.0 + raw_items.len() as f32 * row_h;
+    let project = (overlay_id == OVL_FILE_MENU).then(|| {
+        text.shape_wrapped(
+            &vm.project_title,
+            &type_scale::LABEL_13.with_weight(600),
+            width - 28.,
+        )
+    });
+    let offset = project.as_ref().map_or(0., |name| name.height + 16.);
+    let h = offset + pad * 2.0 + raw_items.len() as f32 * row_h;
     let mut placed = place_popover(anchor, (width, h), win, side, 6.0, 8.0);
     if popover == ActivePopover::SelectionBarMore {
         if let Some(cust_r) = sel_bar_l.as_ref().and_then(|sb| sb.customize_button_rect()) {
@@ -2891,13 +2945,14 @@ fn layout_active_popover(
     for (idx, (lbl, sub, active)) in raw_items.into_iter().enumerate() {
         let ir = Rect::new(
             placed.rect.x + pad,
-            placed.rect.y + pad + idx as f32 * row_h,
+            placed.rect.y + offset + pad + idx as f32 * row_h,
             placed.rect.width - pad * 2.0,
             row_h,
         );
         items.push((ir, lbl, sub, active));
     }
     Some(PopoverLayout {
+        project,
         overlay_id,
         rect: placed.rect,
         anchor,
@@ -2977,6 +3032,11 @@ fn layout_color_picker(anchor: Rect, win: Rect) -> ColorPickerLayout {
 
 impl PopoverLayout {
     fn item_id(&self, index: usize) -> WidgetId {
+        match (self.overlay_id, index) {
+            (OVL_FILE_MENU, 9) => return topbar::ID_EXPORT,
+            (OVL_FILE_MENU, 10) => return footer::ID_TOGGLE_LAYOUT_EDIT,
+            _ => {}
+        }
         let base = if self.overlay_id == OVL_WAV_RATE_MENU {
             ID_WAV_RATE_ITEM_BASE
         } else {
@@ -3048,6 +3108,18 @@ fn paint_popover_menu(
         ..FloatGlassOptions::default()
     };
     draw_float_glass(layout.rect, opts, pal, ctx.craft, ctx.cmds);
+    if let Some(project) = &layout.project {
+        let r = layout.rect;
+        ctx.text
+            .draw(project, Point::new(r.x + 14., r.y + 11.), pal.ink, ctx.cmds);
+        let y = r.y + project.height + 17.;
+        ctx.cmds.push(Command::Line {
+            from: Point::new(r.x + 12., y),
+            to: Point::new(r.right() - 12., y),
+            width: 1.,
+            color: pal.line,
+        });
+    }
     for (idx, (ir, lbl, sub, active)) in layout.items.iter().enumerate() {
         let wid = layout.item_id(idx);
         let hovered = input.hovered() == Some(wid);
@@ -4341,6 +4413,19 @@ impl V2Workbench {
         false
     }
 
+    fn toggle_device_menu(&mut self, source: WidgetId, position: usize) {
+        let Some(target) = DeviceGap::capture(&self.vm, position) else {
+            self.show_notice("请先选择设备轨道", true);
+            return;
+        };
+        let menu = ActivePopover::AddDeviceMenu { target, source };
+        self.popover = if self.popover == menu {
+            ActivePopover::None
+        } else {
+            menu
+        };
+    }
+
     fn try_handle_dock_w2_4_event(
         &mut self,
         ev: UiEvent,
@@ -4367,6 +4452,16 @@ impl V2Workbench {
                 key: Key::Enter,
                 mods,
             } if mods == Default::default() => {
+                if let Some(&(position, _)) = dock
+                    .chain_insert_slots
+                    .iter()
+                    .find(|(i, _)| id == device_dock::ID_DEV_CHAIN_INSERT_BASE.child(*i as u64))
+                {
+                    self.toggle_device_menu(id, position);
+                    self.input
+                        .set_focus(Some(ID_MENU_ITEM_BASE.child(0)), &mut Vec::new());
+                    return true;
+                }
                 if let Some(tab) = device_dock::dock_tab(id) {
                     self.workspace.update(WorkspaceMsg::SetBottomTab(tab));
                     return true;
@@ -4682,11 +4777,7 @@ impl V2Workbench {
                 }
                 for &(slot_pos, _) in &dock.chain_insert_slots {
                     if id == device_dock::ID_DEV_CHAIN_INSERT_BASE.child(slot_pos as u64) {
-                        self.popover = if self.popover == ActivePopover::AddDeviceAtSlot(slot_pos) {
-                            ActivePopover::None
-                        } else {
-                            ActivePopover::AddDeviceAtSlot(slot_pos)
-                        };
+                        self.toggle_device_menu(id, slot_pos);
                         return true;
                     }
                 }
@@ -5432,7 +5523,13 @@ mod w2_4_tests {
             &click_at(insp_l.add_device.center()),
         );
         assert!(out_open.actions.is_empty());
-        assert_eq!(wb.popover, ActivePopover::AddDeviceMenu);
+        assert!(matches!(
+            wb.popover,
+            ActivePopover::AddDeviceMenu {
+                source: inspector::ID_ADD_DEVICE,
+                ..
+            }
+        ));
 
         let rev_idx = ADD_DEVICE_MENU_ITEMS
             .iter()
@@ -5445,7 +5542,7 @@ mod w2_4_tests {
         let out_add = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(rev_pt));
         assert!(matches!(
             out_add.actions.last(),
-            Some(V2Action::AddDevice { kind, .. }) if kind == "purloom.reverb"
+            Some(V2Action::InsertDeviceAt { kind, target }) if kind == "purloom.reverb" && target.position == wb.vm.devices.len()
         ));
     }
 

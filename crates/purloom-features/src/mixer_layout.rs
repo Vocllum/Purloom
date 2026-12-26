@@ -4,7 +4,6 @@ use purloom_widgets::layout_track_msr;
 use super::{ChannelStripLayout, StudioViewModel, TrackKindVm, TrackVm};
 
 pub(super) struct StripMetrics {
-    dense: bool,
     stacked: bool,
     two_rows: bool,
     header: f32,
@@ -18,8 +17,8 @@ pub(super) struct StripMetrics {
 
 impl StripMetrics {
     pub(super) fn new(vm: &StudioViewModel, height: f32, strip_width: f32) -> Self {
-        let dense = height < 154.0;
-        let stacked = height >= 280.0;
+        let dense = height < 176.0;
+        let stacked = height >= 140.0;
         let header = if dense {
             22.0
         } else if vm.mixer_show_io {
@@ -28,13 +27,7 @@ impl StripMetrics {
             24.0
         };
         let row_height = if dense { 24.0 } else { 32.0 };
-        let readout_height = if stacked {
-            38.0
-        } else if dense {
-            18.0
-        } else {
-            20.0
-        };
+        let readout_height = if stacked { 44. } else { 18. };
         let buttons_y = height - if dense { 22.0 } else { 24.0 };
         let available = buttons_y - readout_height;
         let spacing = if dense { 2.0 } else { 4.0 };
@@ -49,7 +42,6 @@ impl StripMetrics {
         let fader_y = base + 20.0 * inserts as f32;
         let two_rows = vm.mixer_show_sends && strip_width < 112.0 && available - fader_y >= 102.0;
         Self {
-            dense,
             stacked,
             two_rows,
             header,
@@ -129,18 +121,17 @@ impl StripMetrics {
             fader_h,
         );
         let meter_rect = Rect::new(r.right() - 16.0, fader_rect.y + 4.0, 10.0, fader_h - 8.0);
-        let num_y = fader_rect.bottom() + if self.dense { 2.0 } else { 4.0 };
-        let inner_w = r.width - 12.0;
+        let num_y = fader_rect.bottom() + if self.stacked { 2.0 } else { 1.0 };
+        let inner_w = r.width - 8.;
         let (db_rect, pk_rect) = if self.stacked {
             (
-                Rect::new(r.x + 6.0, num_y, inner_w, 13.0),
-                Rect::new(r.x + 6.0, num_y + 17.0, inner_w, 13.0),
+                Rect::new(r.x + 4., num_y, inner_w, 22.),
+                Rect::new(r.x + 4., num_y + 26., inner_w, 14.),
             )
         } else {
-            let w = (inner_w - 4.0) * 0.5;
             (
-                Rect::new(r.x + 6.0, num_y, w, 14.0),
-                Rect::new(r.x + 10.0 + w, num_y, w, 14.0),
+                Rect::new(r.x + 4., num_y, 64., 16.),
+                Rect::new(r.x + 72., num_y, inner_w - 68., 16.),
             )
         };
         let msr = layout_track_msr(

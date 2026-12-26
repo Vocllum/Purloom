@@ -109,7 +109,7 @@ pub(crate) fn paint_toolbar(
             layout.launcher_btn,
             lbl,
             Some(Icon::Grid),
-            PillVariant::Neutral,
+            PillVariant::Ghost,
             WidgetState::from_input(ID_LAUNCHER_TOGGLE, input),
         );
     }
@@ -128,7 +128,7 @@ pub(crate) fn paint_toolbar(
         layout.follow_btn,
         follow_lbl,
         follow_icon,
-        PillVariant::Neutral,
+        PillVariant::Ghost,
         WidgetState::from_input(ID_FOLLOW, input).active(vm.follow_playhead),
     );
     draw_pill_button(
@@ -141,7 +141,12 @@ pub(crate) fn paint_toolbar(
     );
     let zoom_lbl_w = (layout.zoom_in.x - layout.zoom_out.right()).max(0.0);
     if zoom_lbl_w >= 28.0 {
-        let z = format!("{} 小节", vm.visible_bars);
+        let long = format!("{} 小节", vm.visible_bars);
+        let z = if ctx.text.measure(&long, &type_scale::MONO_10_5).0 <= zoom_lbl_w {
+            long
+        } else {
+            vm.visible_bars.to_string()
+        };
         ctx.text.draw_label(
             &z,
             &type_scale::MONO_10_5,
@@ -215,7 +220,7 @@ pub(super) fn paint_ruler_and_sections(
         layout.add_track,
         Some("轨道"),
         Some(Icon::Plus),
-        PillVariant::Neutral,
+        PillVariant::Ghost,
         WidgetState::from_input(ID_ADD_TRACK, input),
     );
 

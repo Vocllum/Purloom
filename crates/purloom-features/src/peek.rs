@@ -21,6 +21,8 @@ pub const ID_PEEK_HEADER_BASE: WidgetId = WidgetId::named("peek.header");
 pub const ID_PEEK_PIN_BASE: WidgetId = WidgetId::named("peek.pin");
 pub const ID_PEEK_PROMOTE_BASE: WidgetId = WidgetId::named("peek.promote");
 pub const ID_PEEK_CLOSE_BASE: WidgetId = WidgetId::named("peek.close");
+pub const ID_PEEK_PREV: WidgetId = WidgetId::named("peek.previous");
+pub const ID_PEEK_NEXT: WidgetId = WidgetId::named("peek.next");
 pub const ID_PEEK_KNOB_BASE: WidgetId = WidgetId::named("peek.knob");
 pub const ID_XFADE_CURVE_EQ: WidgetId = WidgetId::named("peek.xfade.eq");
 pub const ID_XFADE_CURVE_LIN: WidgetId = WidgetId::named("peek.xfade.lin");
@@ -35,6 +37,7 @@ pub struct PeekLayout {
     pub pin_btn: Rect,
     pub promote_btn: Rect,
     pub close_btn: Rect,
+    pub neighbors: [Option<(u64, Rect)>; 2],
     pub knobs: Vec<(u64, Rect)>,
     pub xfade_eq: Option<Rect>,
     pub xfade_lin: Option<Rect>,
@@ -142,17 +145,23 @@ pub(crate) fn layout_peek_scaled(
     let pin_btn = Rect::new(close_btn.x - 24.0, rect.y + 7.0, 20.0, 20.0);
     let promote_btn = Rect::new(pin_btn.x - 96.0, rect.y + 6.0, 92.0, 22.0);
 
+    let mut neighbors = [None; 2];
     let mut knobs = Vec::new();
     let (mut xfade_eq, mut xfade_lin, mut xfade_zero) = (None, None, None);
     match peek.target {
         PeekTarget::Device(dev_id) => {
-            if let Some(dev) = vm
-                .devices
-                .iter()
-                .find(|d| d.id == dev_id)
-                .or_else(|| vm.selected_device())
-                .or_else(|| vm.devices.first())
-            {
+            if let Some(index) = vm.devices.iter().position(|d| d.id == dev_id) {
+                let dev = &vm.devices[index];
+                if promote_btn.x - rect.x >= 138. {
+                    let button = |x| Rect::new(x, rect.y + 5., 24., 24.);
+                    neighbors[0] = index
+                        .checked_sub(1)
+                        .map(|i| (vm.devices[i].id, button(rect.x + 6.)));
+                    neighbors[1] = vm
+                        .devices
+                        .get(index + 1)
+                        .map(|d| (d.id, button(promote_btn.x - 28.)));
+                }
                 let count = dev.params.len();
                 if count > 0 {
                     if count <= 8 {
@@ -198,6 +207,7 @@ pub(crate) fn layout_peek_scaled(
         pin_btn,
         promote_btn,
         close_btn,
+        neighbors,
         knobs,
         xfade_eq,
         xfade_lin,
@@ -223,6 +233,18 @@ pub fn register_peek_hits(layout: &PeekLayout, hits: &mut HitStack) {
         .layer(ZLayer::FloatPeek)
         .cursor(CursorIcon::Move),
     );
+    for (id, neighbor) in [ID_PEEK_PREV, ID_PEEK_NEXT]
+        .into_iter()
+        .zip(layout.neighbors)
+    {
+        if let Some((_, rect)) = neighbor {
+            hits.add(
+                HitRegion::new(id.child(layout.id), rect, Sense::CLICK | Sense::FOCUS)
+                    .layer(ZLayer::FloatPeek)
+                    .cursor(CursorIcon::Pointer),
+            );
+        }
+    }
     hits.add(
         HitRegion::new(
             ID_PEEK_PROMOTE_BASE.child(layout.id),
@@ -297,6 +319,15 @@ pub fn paint_peek(
         radius: radius::FLOAT,
         border_color: dark.then_some(ctx.palette.line_strong),
         fill_override: dark.then_some(ctx.palette.raised),
+        min_opacity: if matches!(layout.target, PeekTarget::Device(_)) {
+            if dark {
+                0.95
+            } else {
+                0.94
+            }
+        } else {
+            0.
+        },
         reduce_transparency: ctx.reduce_transparency,
         ..FloatGlassOptions::default()
     };

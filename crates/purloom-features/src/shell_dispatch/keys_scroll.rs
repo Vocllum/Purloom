@@ -154,6 +154,37 @@ impl V2Workbench {
             }
         }
 
+        if let Some(id) = focus.filter(|id| self.hits.get(*id).is_some()) {
+            if self.popover == crate::shell::ActivePopover::None
+                && self.context_menu.is_none()
+                && !mods.alt
+                && !mods.ctrl
+                && !mods.meta
+                && self.drag.is_none()
+            {
+                let step = if mods.shift { 0.1 } else { 1. };
+                let change = match key {
+                    Key::Up | Key::Right => step,
+                    Key::Down | Key::Left => -step,
+                    _ => 0.,
+                };
+                if change != 0. && self.step_gain(id, change, actions) {
+                    return;
+                }
+                if matches!(key, Key::Enter | Key::Delete)
+                    && self
+                        .vm
+                        .tracks
+                        .iter()
+                        .any(|tr| mixer::gain_control(id, tr.id))
+                {
+                    if key == Key::Enter {
+                        self.open_gain_entry(id);
+                    }
+                    return;
+                }
+            }
+        }
         if key == Key::Delete && focus.and_then(device_dock::dock_tab).is_some() {
             return;
         }
@@ -412,7 +443,7 @@ impl V2Workbench {
             } else {
                 delta.y
             };
-            let max_x = (self.vm.tracks.len() as f32 * 96.0).max(0.0);
+            let max_x = (self.vm.tracks.len() as f32 * 149.0).max(0.0);
             self.vm.mixer_scroll_x = (self.vm.mixer_scroll_x - step * 36.0).clamp(0.0, max_x);
             return;
         }
@@ -429,6 +460,32 @@ impl V2Workbench {
         }
     }
 
+    fn step_gain(&mut self, id: WidgetId, change: f32, actions: &mut Vec<V2Action>) -> bool {
+        let Some(track) = self
+            .vm
+            .tracks
+            .iter_mut()
+            .find(|tr| mixer::gain_control(id, tr.id))
+        else {
+            return false;
+        };
+        let next = if track.gain_db <= -59.5 && change > 0. {
+            (-60. + change).max(-59.4)
+        } else {
+            (track.gain_db + change).clamp(-60., 6.)
+        };
+        let db = if next <= -59.5 { -60. } else { next };
+        if db.is_finite() && db != track.gain_db {
+            track.gain_db = db;
+            actions.push(V2Action::SetTrackGainDb {
+                track_id: track.id,
+                db,
+                phase: ControlPhase::End,
+            });
+        }
+        true
+    }
+
     fn handle_param_wheel(
         &mut self,
         id: WidgetId,
@@ -436,6 +493,10 @@ impl V2Workbench {
         fine: bool,
         actions: &mut Vec<V2Action>,
     ) {
+        let step = if fine { 0.1 } else { 1. };
+        if self.step_gain(id, wheel_y / 24. * step, actions) {
+            return;
+        }
         for dev in &mut self.vm.devices {
             if let Some(cont) = dev.container.as_mut() {
                 for layer in &mut cont.layers {

@@ -490,6 +490,9 @@ impl V2Workbench {
             if id == sidebar::ID_ITEM_BASE.child(item.id) {
                 self.drag = Some(ActiveDrag::BrowserItem {
                     item_id: item.id,
+                    entry_key: item.entry_key.clone(),
+                    track_id: self.vm.selected_track_id,
+                    scope: self.vm.audio_edge_scope,
                     name: item.name.clone(),
                 });
                 return;
@@ -645,29 +648,21 @@ impl V2Workbench {
                     });
                     return;
                 }
-                if id == arranger::ID_GAIN_BASE.child(row.track_id) {
-                    if let Some(sr) = row.gain_slider {
-                        let cur_db = self
-                            .vm
-                            .tracks
-                            .iter()
-                            .find(|t| t.id == row.track_id)
-                            .map_or(0.0, |t| t.gain_db);
-                        let cur_norm = db_to_fader_norm(cur_db);
-                        let usable = sr.width.max(1.0);
-                        let grab_x = pos.x - (sr.x + cur_norm * usable);
-                        self.drag = Some(ActiveDrag::TrackGain {
-                            track_id: row.track_id,
-                            slider: sr,
-                            grab_x,
-                            start_db: cur_db,
-                            cur_norm,
-                            cur_db,
-                        });
-                        return;
-                    }
-                }
             }
+        }
+        if let Some(track) =
+            self.vm.tracks.iter().find(|tr| {
+                id == arranger::ID_GAIN_BASE.child(tr.id) || mixer::gain_value_id(id, tr.id)
+            })
+        {
+            self.drag = Some(ActiveDrag::TrackGain {
+                track_id: track.id,
+                vertical: None,
+                start_db: track.gain_db,
+                cur_db: track.gain_db,
+                cur_norm: db_to_fader_norm(track.gain_db),
+            });
+            return;
         }
         if let Some(mx) = dock_l.as_ref().and_then(|d| d.mixer.as_ref()) {
             for st in &mx.strips {

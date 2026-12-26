@@ -561,13 +561,17 @@ pub fn draw_knob_with_zero(
             rect.width,
             readout_h,
         );
-        let readout_c = if pressed || (state.hovered && !state.disabled) {
-            pal.ink
-        } else {
-            pal.sub
-        };
+        let readout_c =
+            if spec.style == KnobStyle::Standard || pressed || (state.hovered && !state.disabled) {
+                pal.ink
+            } else {
+                pal.sub
+            };
         let (base_ro, steps): (TypeStyle, &[f32]) = match spec.style {
-            KnobStyle::Standard => (type_scale::READOUT_11, &[10.5, 10.0, 9.5, 9.0, 8.5]),
+            KnobStyle::Standard => (
+                type_scale::READOUT_11.with_size(13.).with_weight(600),
+                &[12., 11., 10.5, 10.0, 9.5, 9.0, 8.5],
+            ),
             KnobStyle::Mini => (
                 TypeStyle {
                     size: 10.0,

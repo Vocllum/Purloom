@@ -75,6 +75,7 @@ pub const ID_MOD_DOCK_TOGGLE: WidgetId = WidgetId::named("dock.mod.header_toggle
 
 pub const GRID_CELL_W: f32 = 108.0;
 pub const DOCK_CHAIN_GAP: f32 = 18.0;
+pub const DOCK_CHAIN_LEADING_W: f32 = 24.0;
 pub const DOCK_CHAIN_TRAILING_W: f32 = 24.0;
 pub const DOCK_SCROLL_EDGE: f32 = 12.0;
 const DOCK_SCROLLBAR_H: f32 = 5.0;
@@ -758,7 +759,35 @@ pub(crate) fn dock_tab(id: WidgetId) -> Option<BottomTab> {
     }
 }
 
+pub(super) fn gap_at_point(layout: &DockLayout, pos: Point) -> Option<(usize, Rect)> {
+    if layout.collapsed_add_btn.contains(pos) && !layout.collapsed_add_btn.is_empty() {
+        return Some((0, layout.collapsed_add_btn));
+    }
+    if !layout.body.contains(pos) || layout.body.is_empty() {
+        return None;
+    }
+    layout
+        .chain_insert_slots
+        .iter()
+        .find_map(|&(position, rect)| {
+            let strip = Rect::new(
+                rect.x,
+                layout.body.y,
+                rect.width,
+                layout.body.height.min(GRID_LANE_H),
+            );
+            strip.contains(pos).then_some((position, strip))
+        })
+}
+
 pub fn dock_focus_target(layout: &DockLayout, id: WidgetId) -> Option<(Rect, Rect)> {
+    if let Some(&(_, rect)) = layout
+        .chain_insert_slots
+        .iter()
+        .find(|(i, _)| id == ID_DEV_CHAIN_INSERT_BASE.child(*i as u64))
+    {
+        return Some((rect, rect));
+    }
     layout.cards.iter().find_map(|card| {
         let control = card
             .knob_rects
@@ -1157,6 +1186,11 @@ pub fn layout_dock_with_state(
         return DockLayout {
             header: rect,
             collapsed_add_btn,
+            chain_insert_slots: if collapsed_add_btn.is_empty() {
+                Vec::new()
+            } else {
+                vec![(0, collapsed_add_btn)]
+            },
             ..DockLayout::default()
         };
     }
@@ -1261,11 +1295,18 @@ pub fn layout_dock_with_state(
     } else {
         0.0
     };
+    let leading = if trailing_reserve > 0. {
+        DOCK_CHAIN_LEADING_W
+    } else {
+        0.
+    };
     let between_count = vm.devices.len().saturating_sub(1);
     let raw_cols: Vec<usize> = vm.devices.iter().map(device_grid_cols).collect();
     let total_cols: usize = raw_cols.iter().sum();
-    let content_w =
-        total_cols as f32 * GRID_CELL_W + between_step * between_count as f32 + trailing_reserve;
+    let content_w = total_cols as f32 * GRID_CELL_W
+        + between_step * between_count as f32
+        + trailing_reserve
+        + leading;
     let max_scroll_x = (content_w - body.width).max(0.0);
     let scroll_x = if vm.dock_scroll_x.is_finite() {
         vm.dock_scroll_x.clamp(0.0, max_scroll_x)
@@ -1273,11 +1314,15 @@ pub fn layout_dock_with_state(
         0.0
     };
 
-    let mut x = body.x - scroll_x;
+    let mut x = body.x - scroll_x + leading;
     let mut cards_out = Vec::with_capacity(vm.devices.len());
     let mut chain_insert_slots = Vec::new();
-    if vm.devices.is_empty() && show_chain_slots {
-        chain_insert_slots.push((0usize, Rect::new(body.x + 8.0, lane1_cy - 13.0, 26.0, 26.0)));
+    if show_chain_slots {
+        let width = if vm.devices.is_empty() { 96. } else { leading };
+        chain_insert_slots.push((
+            0usize,
+            Rect::new(body.x - scroll_x, lane1_cy - 13., width, 26.),
+        ));
     }
     for (idx, dev) in vm.devices.iter().enumerate() {
         let card_x = x;
@@ -1953,9 +1998,9 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
     if !layout.collapsed_add_btn.is_empty() {
         hits.add(
             HitRegion::new(
-                crate::inspector::ID_ADD_DEVICE,
+                ID_DEV_CHAIN_INSERT_BASE.child(0),
                 layout.collapsed_add_btn,
-                Sense::CLICK,
+                Sense::CLICK | Sense::FOCUS,
             )
             .layer(ZLayer::Base)
             .cursor(CursorIcon::Pointer),
@@ -2430,15 +2475,18 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
     }
     for &(slot_pos, slot_r) in &layout.chain_insert_slots {
         if !slot_r.is_empty() {
-            hits.add(
+            add_focusable(
+                hits,
                 HitRegion::new(
                     ID_DEV_CHAIN_INSERT_BASE.child(slot_pos as u64),
                     slot_r,
-                    Sense::CLICK,
+                    Sense::CLICK | Sense::FOCUS,
                 )
                 .layer(ZLayer::Base)
                 .cursor(CursorIcon::Pointer)
                 .auto_slop(),
+                layout.body,
+                &mut anchors,
             );
         }
     }
@@ -2579,7 +2627,7 @@ pub fn paint_dock_full(
                 Some("+ 添加设备"),
                 None,
                 PillVariant::Neutral,
-                WidgetState::from_input(crate::inspector::ID_ADD_DEVICE, input),
+                WidgetState::from_input(ID_DEV_CHAIN_INSERT_BASE.child(0), input),
             );
         }
         ctx.cmds.push(Command::PopClip);
@@ -2890,24 +2938,28 @@ pub fn paint_dock_full(
                         color: pal.line.with_alpha(0.55),
                     });
                 }
-                draw_well(
-                    slot_r,
-                    radius::CHIP,
-                    Some(if state.hovered {
-                        pal.raised
-                    } else {
-                        pal.sheet_2
-                    }),
-                    pal,
-                    ctx.cmds,
-                );
+                let highlighted = state.hovered || state.focused || state.pressed;
+                if highlighted && !layout.cards.is_empty() {
+                    let x = slot_r.center().x;
+                    ctx.cmds.push(Command::Line {
+                        from: Point::new(x, layout.body.y + 3.),
+                        to: Point::new(x, layout.body.y + layout.body.height.min(GRID_LANE_H) - 3.),
+                        width: 2.,
+                        color: pal.select,
+                    });
+                }
+                let empty = layout.cards.is_empty();
                 draw_pill_button(
                     ctx,
                     slot_r,
-                    None,
+                    empty.then_some("添加设备"),
                     Some(Icon::Plus),
-                    PillVariant::Neutral,
-                    state,
+                    if empty || highlighted {
+                        PillVariant::Neutral
+                    } else {
+                        PillVariant::Ghost
+                    },
+                    state.active(highlighted),
                 );
             }
         }
@@ -4439,9 +4491,15 @@ mod tests {
             vp_r.height
         );
 
-        assert_eq!(dock_l.chain_insert_slots.len(), 2);
-        assert_eq!(dock_l.chain_insert_slots[0].0, 1);
-        assert_eq!(dock_l.chain_insert_slots[1].0, 2);
+        assert_eq!(
+            dock_l
+                .chain_insert_slots
+                .iter()
+                .map(|s| s.0)
+                .collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert!(dock_l.chain_insert_slots[0].1.right() <= dock_l.cards[0].rect.x);
 
         let mut hits = HitStack::new();
         register_dock_hits(&dock_l, &mut hits);

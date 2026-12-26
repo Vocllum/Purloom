@@ -1389,23 +1389,16 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
     app.workbench_mut().vm.key_signature.clear();
     let step = app.tick();
     let r = app.shell_regions();
-    let mut top_l = topbar::layout_topbar(r.topbar);
-    assert!(top_l.bpm_field.width >= 100.0);
+    let top_l = topbar::layout_topbar(r.topbar);
+    let (tempo, signature) = top_l.tempo_and_meter();
     assert!(app.vm().key_signature.is_empty());
-
+    assert!(tempo.right() < signature.x);
     let mut te = TextEngine::bundled_only();
     te.set_scale(app.scale);
-    let sub_style = type_scale::MONO_10_5.with_size(9.5);
-    let w_clean = te.measure("4/4", &sub_style).0;
-    let w_space = te.measure("4/4 ", &sub_style).0;
-    assert!(
-        w_space > w_clean,
-        "expected '4/4 ' ({w_space}) > '4/4' ({w_clean})"
-    );
-
-    // Set bpm_field width strictly between "4/4" and "4/4 " inner width (+12px padding in unified LCD)
-    // so any trailing space triggers shape_truncated ("4/...") while exact "4/4" renders untruncated.
-    top_l.bpm_field.width = 12.0 + (w_clean + w_space) * 0.5;
+    let sub_style = type_scale::TRANSPORT_LCD_17
+        .with_size(if r.topbar.width >= 1280. { 20. } else { 17. })
+        .with_weight(600);
+    assert!(te.measure("4/4 ", &sub_style).0 > te.measure("4/4", &sub_style).0);
     let theme = app.workbench().workspace.theme;
     let craft = ThemeCraft::for_theme(theme);
     let input = InputState::default();
@@ -1423,39 +1416,29 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
     }
 
     let bot = Rect::new(
-        top_l.bpm_field.x + 6.0,
-        top_l.bpm_field.y + 18.0,
-        (top_l.bpm_field.width - 12.0).max(0.0),
-        12.0,
+        signature.x + 4.,
+        signature.center().y - 21.,
+        signature.width - 8.,
+        25.,
     );
+    assert!(!te.shape_line("4/4", &sub_style, Some(bot.width)).truncated);
     let extract_sub_masks = |list: &[GfxCommand], s: f32| -> Vec<(i32, i32, u32, u32)> {
         list.iter()
             .filter_map(|c| match c {
                 GfxCommand::Mask { x, y, mask, .. } => {
                     let lx = *x as f32 / s;
                     let ly = *y as f32 / s;
-                    (lx >= top_l.bpm_field.x - 1.0
-                        && lx <= top_l.bpm_field.right() + 1.0
-                        && ly >= bot.y - 2.0
-                        && ly <= top_l.bpm_field.bottom() + 1.0)
-                        .then_some((*x, *y, mask.width(), mask.height()))
+                    (lx >= signature.x
+                        && lx < signature.right()
+                        && ly >= bot.y - 2.
+                        && ly < bot.bottom())
+                    .then_some((*x, *y, mask.width(), mask.height()))
                 }
                 _ => None,
             })
             .collect()
     };
     let rendered = extract_sub_masks(&cmds, app.scale);
-
-    let mut ref_start_cmds = Vec::new();
-    te.draw_label(
-        "4/4",
-        &sub_style,
-        bot,
-        TextAlign::Start,
-        Color::rgb(255, 255, 255),
-        &mut ref_start_cmds,
-    );
-    let expected_start = extract_sub_masks(&ref_start_cmds, app.scale);
 
     let mut ref_center_cmds = Vec::new();
     te.draw_label(
@@ -1468,10 +1451,14 @@ pub fn assert_bpm_sublabel_no_trailing_space(app: &mut SilentE2eApp) {
     );
     let expected_center = extract_sub_masks(&ref_center_cmds, app.scale);
 
-    assert!(
-        !rendered.is_empty() && (rendered == expected_start || rendered == expected_center),
-        "topbar bpm_sub rendered truncated/trailing-space masks {rendered:?} instead of clean '4/4' ({expected_start:?}); live scene masks={}",
-        extract_sub_masks(step.frame.frame.base.commands(), app.scale).len()
+    assert!(!expected_center.is_empty());
+    assert_eq!(
+        rendered, expected_center,
+        "meter must show the exact centered 4/4 without a trailing space"
+    );
+    assert_eq!(
+        extract_sub_masks(step.frame.frame.base.commands(), app.scale),
+        expected_center
     );
 }
 

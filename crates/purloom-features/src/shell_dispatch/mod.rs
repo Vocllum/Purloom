@@ -13,15 +13,16 @@ mod revert;
 pub(super) use drag::ClipDragSession;
 pub(crate) use drag::{format_param_readout, snap_ticks_from_label};
 
+use crate::{footer, peek, topbar};
 use purloom_gfx::Rect;
-use purloom_ui_core::{UiEvent, WorkspaceMsg};
+use purloom_ui_core::{Key, PointerButton, UiEvent, WorkspaceMsg, ZLayer};
 
 use crate::arranger::ArrangerLayout;
 use crate::comping::CompLayout;
 use crate::device_dock::DockLayout;
 use crate::peek::PeekLayout;
 use crate::piano_roll::{NoteDrawPreview, PianoRollLayout};
-use crate::shell::{ActivePopover, V2Workbench};
+use crate::shell::{ActivePopover, V2Workbench, ADD_DEVICE_MENU_ITEMS, ID_MENU_ITEM_BASE};
 use crate::sidebar::{self, SidebarHits};
 use crate::snapshot::{AutoPointVm, ControlPhase, ExprLaneKind, V2Action};
 
@@ -101,8 +102,7 @@ pub(crate) enum ActiveDrag {
     },
     TrackGain {
         track_id: u64,
-        slider: Rect,
-        grab_x: f32,
+        vertical: Option<bool>,
         start_db: f32,
         cur_norm: f32,
         cur_db: f32,
@@ -204,6 +204,9 @@ pub(crate) enum ActiveDrag {
     },
     BrowserItem {
         item_id: u64,
+        entry_key: String,
+        scope: (u64, u64),
+        track_id: u64,
         name: String,
     },
     Peek {
@@ -301,6 +304,9 @@ impl V2Workbench {
                     } else if self.context_menu.is_some() {
                         self.context_menu = None;
                     } else if self.popover != ActivePopover::None {
+                        if let ActivePopover::AddDeviceMenu { source, .. } = self.popover {
+                            self.input.set_focus(Some(source), &mut Vec::new());
+                        }
                         self.popover = ActivePopover::None;
                     } else if self.vm.color_picker_open {
                         self.vm.color_picker_open = false;
@@ -313,13 +319,83 @@ impl V2Workbench {
                         let mut dummy = Vec::new();
                         self.input.set_focus(None, &mut dummy);
                     } else if let Some(oid) = self.overlays.escape() {
-                        self.workspace.update(WorkspaceMsg::ClosePeek(oid.0));
+                        self.close_peek(oid.0);
                     } else {
                         self.workspace.update(WorkspaceMsg::Escape);
                     }
                 }
                 UiEvent::Key { focus, key, mods } => {
                     let focus = browser_focus.take().or(focus);
+                    let inserting = matches!(self.popover, ActivePopover::AddDeviceMenu { .. });
+                    if key == Key::Enter && mods == Default::default() {
+                        let target = if inserting { self.input.focus() } else { focus };
+                        if let Some(id) = target.filter(|&id| {
+                            let Some(hit) = self.hits.get(id) else {
+                                return false;
+                            };
+                            if self.popover != ActivePopover::None {
+                                return hit.layer == ZLayer::Popover;
+                            }
+                            matches!(
+                                id,
+                                footer::ID_VIEW_ARRANGE
+                                    | footer::ID_VIEW_MIX
+                                    | footer::ID_VIEW_EDIT
+                                    | footer::ID_TOGGLE_COMP
+                                    | footer::ID_TOGGLE_LEFT
+                                    | footer::ID_TOGGLE_BOTTOM
+                                    | footer::ID_TOGGLE_RIGHT
+                                    | topbar::ID_MENU
+                                    | topbar::ID_PROJECT
+                                    | topbar::ID_TOPBAR_COMMAND_BAR
+                                    | topbar::ID_TOPBAR_ACTIONS
+                                    | topbar::ID_ASSISTANT
+                                    | crate::inspector::ID_ADD_DEVICE
+                            ) || peek_ls.iter().any(|p| {
+                                id == peek::ID_PEEK_PREV.child(p.id)
+                                    || id == peek::ID_PEEK_NEXT.child(p.id)
+                            })
+                        }) {
+                            self.handle_click(
+                                id,
+                                PointerButton::Primary,
+                                1,
+                                arr_l,
+                                pr_l,
+                                comp_l,
+                                dock_l,
+                                peek_ls,
+                                actions,
+                            );
+                            continue;
+                        }
+                    }
+                    if inserting {
+                        let count = ADD_DEVICE_MENU_ITEMS.len();
+                        let current = (0..count).find(|&i| {
+                            self.input.focus() == Some(ID_MENU_ITEM_BASE.child(i as u64))
+                        });
+                        let index = match key {
+                            Key::Up => current.map_or(count - 1, |i| (i + count - 1) % count),
+                            Key::Down => current.map_or(0, |i| (i + 1) % count),
+                            Key::Left => {
+                                current.unwrap_or(0).saturating_sub(super::DEVICE_MENU_ROWS)
+                            }
+                            Key::Right => {
+                                (current.unwrap_or(0) + super::DEVICE_MENU_ROWS).min(count - 1)
+                            }
+                            Key::Delete | Key::Enter => continue,
+                            _ => {
+                                self.handle_key_event(focus, key, mods, actions);
+                                continue;
+                            }
+                        };
+                        self.input.set_focus(
+                            Some(ID_MENU_ITEM_BASE.child(index as u64)),
+                            &mut Vec::new(),
+                        );
+                        continue;
+                    }
                     if let (Some(layout), Some(wid)) = (side_l, focus) {
                         if self.handle_browser_key(layout, wid, key, mods, actions) {
                             browser_focus = self.input.focus();
@@ -372,7 +448,7 @@ impl V2Workbench {
                 UiEvent::DragMove {
                     pos, delta, total, ..
                 } => {
-                    self.handle_drag_move(pos, delta, total, arr_l, pr_l, comp_l, actions);
+                    self.handle_drag_move(pos, delta, total, arr_l, pr_l, comp_l, dock_l, actions);
                 }
                 UiEvent::DragEnd { pos, .. } => {
                     self.release_press_spring();
@@ -384,7 +460,14 @@ impl V2Workbench {
                 }
                 UiEvent::Scroll { id, delta, mods } => {
                     if self.drag_active
-                        && matches!(self.drag.as_ref(), Some(ActiveDrag::Knob { .. }))
+                        && matches!(
+                            self.drag.as_ref(),
+                            Some(
+                                ActiveDrag::Knob { .. }
+                                    | ActiveDrag::TrackGain { .. }
+                                    | ActiveDrag::Fader { .. }
+                            )
+                        )
                     {
                         continue;
                     }

@@ -444,52 +444,32 @@ pub(super) fn paint_rows_and_clips(
             }
             if let Some(gr) = row.gain_slider {
                 let g_state = WidgetState::from_input(ID_GAIN_BASE.child(tr.id), input);
-                if g_state.hovered || g_state.pressed {
-                    ctx.cmds.push(Command::RoundedRect {
-                        rect: gr,
-                        radii: [radius::CHIP; 4],
-                        fill: pal.sheet_2.with_alpha(0.75),
-                        border_width: 0.75,
-                        border_color: if g_state.pressed {
-                            pal.select
-                        } else {
-                            pal.line
-                        },
-                    });
-                }
-                let track_bar_y = gr.bottom() - 2.5;
-                ctx.cmds.push(Command::Rect {
-                    rect: Rect::new(gr.x + 4.0, track_bar_y, (gr.width - 6.0).max(0.0), 1.5),
-                    radius: 0.75,
-                    color: pal.line.with_alpha(0.45),
-                });
-                let norm = db_to_fader_norm(tr.gain_db);
-                let fill_w = ((gr.width - 6.0) * norm).clamp(0.0, (gr.width - 6.0).max(0.0));
-                if fill_w > 1.0 {
-                    ctx.cmds.push(Command::Rect {
-                        rect: Rect::new(gr.x + 4.0, track_bar_y, fill_w, 1.5),
-                        radius: 0.75,
-                        color: tcol.with_alpha(0.82),
-                    });
-                }
                 if gr.y >= body_vp.y && gr.bottom() <= body_vp.bottom() {
-                    let db_txt = if tr.gain_db <= -59.5 {
-                        "-∞ dB".to_owned()
+                    crate::mixer::paint_gain(ctx, gr, tr.gain_db, g_state);
+                    let x = gr.x + 6.;
+                    let w = gr.width - 12.;
+                    let y = gr.bottom() - 4.;
+                    let end = x + w * db_to_fader_norm(tr.gain_db);
+                    let accent = if g_state.hovered || g_state.pressed || g_state.focused {
+                        pal.select
                     } else {
-                        format!("{:.1} dB", tr.gain_db)
+                        tcol.mix(pal.ink, 0.26)
                     };
-                    ctx.text.draw_label(
-                        &db_txt,
-                        &type_scale::MONO_10_5.with_size(10.0),
-                        Rect::new(gr.x + 2.0, gr.y, (gr.width - 4.0).max(0.0), gr.height - 3.0),
-                        TextAlign::End,
-                        if g_state.hovered || g_state.pressed {
-                            pal.ink
-                        } else {
-                            pal.sub
-                        },
-                        ctx.cmds,
-                    );
+                    ctx.cmds.push(Command::Rect {
+                        rect: Rect::new(x, y, w, 2.),
+                        radius: 1.,
+                        color: pal.control_track,
+                    });
+                    ctx.cmds.push(Command::Rect {
+                        rect: Rect::new(x, y, end - x, 2.),
+                        radius: 1.,
+                        color: accent,
+                    });
+                    ctx.cmds.push(Command::Circle {
+                        center: Point::new(end, y + 1.),
+                        radius: 2.75,
+                        color: accent,
+                    });
                 }
             }
             if let Some(ar) = row
@@ -1123,11 +1103,12 @@ pub(crate) fn paint_master(ctx: &mut PaintCtx<'_>, layout: &ArrangerLayout, vm: 
     let left = mark.right() + track_identity::GAP;
     let master_name = master_tr.map_or("Master", |t| t.name.as_str());
     let master_route = master_tr.map_or("输出 1–2", |t| t.routing_label.as_str());
-    let master_gain = format!("{:.1}", master_tr.map_or(0.0, |t| t.gain_db));
+    let master_gain = crate::mixer::gain_text(master_tr.map_or(0., |t| t.gain_db));
+    let gain_x = mr.x + TRACK_HEADER_W - 79.;
     ctx.text.draw_label(
         master_name,
-        &type_scale::LABEL_12,
-        Rect::new(left, mr.y, 62.0, mr.height),
+        &type_scale::LABEL_12.with_weight(600),
+        Rect::new(left, mr.y, 56., mr.height),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
@@ -1135,17 +1116,17 @@ pub(crate) fn paint_master(ctx: &mut PaintCtx<'_>, layout: &ArrangerLayout, vm: 
     ctx.text.draw_label(
         master_route,
         &type_scale::CAPTION_10,
-        Rect::new(left + 67.0, mr.y, 70.0, mr.height),
+        Rect::new(left + 58., mr.y, (gain_x - left - 60.).max(0.), mr.height),
         TextAlign::Start,
-        pal.muted,
+        pal.sub,
         ctx.cmds,
     );
     ctx.text.draw_label(
         &master_gain,
-        &type_scale::MONO_10_5,
-        Rect::new(mr.x + TRACK_HEADER_W - 44.0, mr.y, 34.0, mr.height),
+        &type_scale::READOUT_11.with_size(13.).with_weight(600),
+        Rect::new(gain_x, mr.y, 71., mr.height),
         TextAlign::End,
-        pal.sub,
+        pal.ink,
         ctx.cmds,
     );
 

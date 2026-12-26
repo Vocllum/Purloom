@@ -43,6 +43,7 @@ pub const ID_DEVICE_ROW_BASE: WidgetId = WidgetId::named("inspector.device");
 pub const ID_SEND_KNOB_BASE: WidgetId = WidgetId::named("inspector.send");
 pub const ID_INSP_CLIP_OFFSET: WidgetId = WidgetId::named("inspector.clip.source_offset");
 pub const ID_INSP_CLIP_LOOP: WidgetId = WidgetId::named("inspector.clip.loop");
+pub const ID_INSP_GAIN_BASE: WidgetId = WidgetId::named("inspector.track.gain");
 pub const ID_INSP_CLIP_GAIN: WidgetId = WidgetId::named("inspector.clip.gain");
 pub const ID_INSP_CLIP_TRANSPOSE: WidgetId = WidgetId::named("inspector.clip.transpose");
 pub const ID_INSP_QUANTIZE: WidgetId = WidgetId::named("inspector.clip.quantize");
@@ -190,6 +191,7 @@ pub struct InspectorHits {
     pub add_send: Rect,
     pub clip_offset: Rect,
     pub clip_loop: Rect,
+    pub track_gain: Option<(u64, Rect)>,
     pub clip_gain: Rect,
     pub clip_transpose: Rect,
     pub quantize_chip: Rect,
@@ -275,6 +277,7 @@ pub(crate) fn layout_inspector_selection(
     let mut y = card_r.bottom() + 10.0;
     let mut clip_offset = Rect::ZERO;
     let mut clip_loop = Rect::ZERO;
+    let mut track_gain = None;
     let mut clip_gain = Rect::ZERO;
     let mut clip_transpose = Rect::ZERO;
     let mut quantize_chip = Rect::ZERO;
@@ -326,7 +329,11 @@ pub(crate) fn layout_inspector_selection(
         }
         y += clip_height;
     } else {
-        // Track tab header metrics row
+        if summary.tracks.count <= 1 {
+            track_gain = vm
+                .selected_track()
+                .map(|tr| (tr.id, track_fields(rect.x + pad, y + 18., inner_w)[0]));
+        }
         y += 18.0 + 36.0 + 12.0;
     }
 
@@ -398,6 +405,7 @@ pub(crate) fn layout_inspector_selection(
         add_send,
         clip_offset,
         clip_loop,
+        track_gain,
         clip_gain,
         clip_transpose,
         quantize_chip,
@@ -439,6 +447,17 @@ pub fn register_inspector_hits(layout: &InspectorHits, hits: &mut HitStack) {
     );
     hits.push_clip(layout.panels.upper);
     layout.notes.register(hits);
+    if let Some((tid, rect)) = layout.track_gain {
+        hits.add(
+            HitRegion::new(
+                ID_INSP_GAIN_BASE.child(tid),
+                rect,
+                Sense::CLICK | Sense::DRAG | Sense::SCROLL | Sense::FOCUS,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::ResizeNs),
+        );
+    }
     if !layout.swatch_rect.is_empty() {
         hits.add(
             HitRegion::new(
@@ -1056,7 +1075,7 @@ pub fn paint_inspector(
         let db_mix = multi_track && summary.tracks.gain_db.is_mixed;
         let pan_mix = multi_track && summary.tracks.pan.is_mixed;
         let kind_mix = multi_track && summary.tracks.kind_mixed;
-        let db_str = tr.map_or("—".to_owned(), |t| format!("{:+.1} dB", t.gain_db));
+        let db_str = tr.map_or("—".to_owned(), |t| crate::mixer::gain_text(t.gain_db));
         let pan_str = tr.map_or("—".to_owned(), |t| {
             if t.pan.abs() < 0.02 {
                 "C".to_owned()
@@ -1067,17 +1086,49 @@ pub fn paint_inspector(
             }
         });
         let kind_str = tr.map_or("—", |t| t.kind.badge_label());
-        draw_3col_mixed_fields(
-            ctx,
-            rect.x + pad,
-            y,
-            inner_w,
-            [
-                ("音量", db_str.as_str(), db_mix),
-                ("声像", pan_str.as_str(), pan_mix),
-                ("类型", kind_str, kind_mix),
-            ],
-        );
+        let fields = track_fields(rect.x + pad, y, inner_w);
+        for (field, (label, val, mixed)) in fields.into_iter().zip([
+            ("音量", db_str.as_str(), db_mix),
+            ("声像", pan_str.as_str(), pan_mix),
+            ("类型", kind_str, kind_mix),
+        ]) {
+            ctx.text.draw_label(
+                label,
+                &type_scale::LABEL_12,
+                Rect::new(field.x, y, field.width, 15.),
+                TextAlign::Start,
+                pal.sub,
+                ctx.cmds,
+            );
+            if let Some((tid, _)) = layout.track_gain.filter(|(_, r)| *r == field) {
+                if let Some(track) = tr {
+                    crate::mixer::paint_gain(
+                        ctx,
+                        field,
+                        track.gain_db,
+                        WidgetState::from_input(ID_INSP_GAIN_BASE.child(tid), input),
+                    );
+                }
+            } else if mixed {
+                draw_mixed_scrub_field(
+                    ctx,
+                    field,
+                    val,
+                    true,
+                    TextAlign::Start,
+                    WidgetState::NORMAL,
+                );
+            } else {
+                ctx.text.draw_label(
+                    val,
+                    &type_scale::LABEL_12.with_weight(600),
+                    field,
+                    TextAlign::Start,
+                    pal.ink,
+                    ctx.cmds,
+                );
+            }
+        }
         y += 48.0;
     }
 
@@ -1332,35 +1383,19 @@ pub(crate) fn draw_section_header(
     }
 }
 
-fn draw_3col_mixed_fields(
-    ctx: &mut PaintCtx<'_>,
-    x: f32,
-    y: f32,
-    w: f32,
-    cols: [(&str, &str, bool); 3],
-) {
-    let gap = 5.0;
-    let cw = (w - gap * 2.0) / 3.0;
-    let pal = ctx.palette;
-    for (i, &(label, val, is_mixed)) in cols.iter().enumerate() {
-        let cx = x + i as f32 * (cw + gap);
-        ctx.text.draw_label(
-            label,
-            &type_scale::CAPTION_10,
-            Rect::new(cx, y, cw, 13.0),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
-        draw_mixed_scrub_field(
-            ctx,
-            Rect::new(cx, y + 14.0, cw, 20.0),
-            val,
-            is_mixed,
-            TextAlign::Start,
-            WidgetState::NORMAL,
-        );
-    }
+fn track_fields(x: f32, y: f32, w: f32) -> [Rect; 3] {
+    let gain = (w * 0.4).clamp(84., 116.);
+    let pan = ((w - gain - 12.) * 0.42).max(0.);
+    [
+        Rect::new(x, y + 16., gain, 24.),
+        Rect::new(x + gain + 6., y + 16., pan, 24.),
+        Rect::new(
+            x + gain + pan + 12.,
+            y + 16.,
+            (w - gain - pan - 12.).max(0.),
+            24.,
+        ),
+    ]
 }
 
 #[cfg(test)]

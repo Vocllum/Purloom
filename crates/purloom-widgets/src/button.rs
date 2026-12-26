@@ -432,7 +432,7 @@ pub enum TransportKind {
     Loop,
 }
 
-/// Draws a transport button: dark raised Play squircle, Stop, Record red dot, or Loop pill.
+/// Draws a transport key or loop toggle.
 pub fn draw_transport_button(
     ctx: &mut PaintCtx<'_>,
     rect: Rect,
@@ -448,81 +448,57 @@ pub fn draw_transport_button(
     let hovered = state.hovered && !state.disabled;
     let alpha_mul = if state.disabled { 0.45 } else { 1.0 };
     let draw_r = press_rect(rect, pressed);
-    let r = radius::CONTROL.min(draw_r.height * 0.5);
-
+    let r = (draw_r.height * 0.23).min(10.);
+    if kind != TransportKind::Loop {
+        let surface = match kind {
+            TransportKind::Play if active => pal.run,
+            TransportKind::Record if active => pal.record,
+            _ if hovered => pal.raised.mix(pal.select, 0.09),
+            _ => pal.raised,
+        };
+        let fill = if pressed {
+            surface.mix(pal.ink, 0.10)
+        } else {
+            surface
+        };
+        emit_e1_box(
+            ctx,
+            draw_r,
+            r,
+            fill.with_alpha(fill.a * alpha_mul),
+            pal.line_strong.with_alpha(0.58 * alpha_mul),
+            0.8,
+            pressed,
+            !pressed && !state.disabled,
+        );
+    }
+    let center = draw_r.center();
+    let s = (draw_r.height * 0.43).clamp(10., 18.);
     match kind {
         TransportKind::Play => {
-            let base_fill = if active {
-                pal.run
-            } else if hovered {
-                pal.play.mix(pal.raised, 0.1)
-            } else {
-                pal.play
-            };
-            let fill = if pressed {
-                base_fill.mix(pal.ink, 0.12)
-            } else {
-                base_fill
-            };
-            let fg = if active { pal.on_primary } else { pal.play_on };
-            emit_e1_box(
-                ctx,
-                draw_r,
-                r,
-                fill.with_alpha(fill.a * alpha_mul),
-                Color::TRANSPARENT,
-                0.0,
-                pressed,
-                !pressed && !state.disabled,
+            let fg = if active { pal.on_primary } else { pal.run };
+            draw_icon(
+                Icon::Play,
+                Rect::new(center.x - s * 0.42, center.y - s * 0.5, s, s),
+                fg.with_alpha(fg.a * alpha_mul),
+                ctx.cmds,
             );
-            let s = (draw_r.height * 0.48).clamp(10.0, 14.0);
-            let ir = Rect::new(
-                draw_r.center().x - s * 0.46,
-                draw_r.center().y - s * 0.5,
-                s,
-                s,
-            );
-            draw_icon(Icon::Play, ir, fg.with_alpha(fg.a * alpha_mul), ctx.cmds);
         }
         TransportKind::Stop => {
-            let st = state.active(active);
-            draw_pill_button(ctx, rect, None, Some(Icon::Stop), PillVariant::Ghost, st);
+            let side = s * 0.68;
+            ctx.cmds.push(Command::Rect {
+                rect: Rect::new(center.x - side * 0.5, center.y - side * 0.5, side, side),
+                radius: 2.,
+                color: pal.ink.with_alpha(alpha_mul),
+            });
         }
         TransportKind::Record => {
-            if active || hovered || pressed {
-                let bg = pal
-                    .record
-                    .with_alpha((if active || pressed { 0.18 } else { 0.10 }) * alpha_mul);
-                ctx.cmds.push(Command::Circle {
-                    center: draw_r.center(),
-                    radius: draw_r.width.min(draw_r.height) * 0.46,
-                    color: bg,
-                });
-            }
-            let dot_r = (draw_r.width.min(draw_r.height) * 0.22).clamp(3.5, 6.0);
-            let dot_c = if pressed {
-                pal.record.mix(pal.ink, 0.15)
-            } else {
-                pal.record
-            };
+            let fg = if active { pal.on_primary } else { pal.record };
             ctx.cmds.push(Command::Circle {
-                center: draw_r.center(),
-                radius: dot_r,
-                color: dot_c.with_alpha(dot_c.a * alpha_mul),
+                center,
+                radius: s * 0.38,
+                color: fg.with_alpha(alpha_mul),
             });
-            if active {
-                ctx.cmds.push(Command::Outline {
-                    rect: Rect::new(
-                        draw_r.center().x - dot_r - 3.0,
-                        draw_r.center().y - dot_r - 3.0,
-                        (dot_r + 3.0) * 2.0,
-                        (dot_r + 3.0) * 2.0,
-                    ),
-                    radius: dot_r + 3.0,
-                    width: 1.25,
-                    color: pal.record.with_alpha(0.65 * alpha_mul),
-                });
-            }
         }
         TransportKind::Loop => {
             let st = state.active(active);

@@ -20,6 +20,7 @@ use crate::snapshot::{StudioViewModel, TrackKindVm, TrackVm};
 use crate::track_identity::{self, TrackIdentity};
 
 pub const ID_MIX_STRIP_BASE: WidgetId = WidgetId::named("mix.strip");
+pub const ID_MIX_GAIN_BASE: WidgetId = WidgetId::named("mix.gain.value");
 pub const ID_MIX_FADER_BASE: WidgetId = WidgetId::named("mix.fader");
 pub const ID_MIX_FX_BASE: WidgetId = WidgetId::named("mix.fx");
 pub const ID_MIX_ROOM_BASE: WidgetId = WidgetId::named("mix.room");
@@ -151,14 +152,14 @@ pub fn layout_mixer(body: Rect, vm: &StudioViewModel) -> MixerLayout {
 
     let gap = 1.0;
     let master_gap = 6.0;
-    let min_sw = 82.0;
-    let max_sw = 118.0;
+    let min_sw = if body.height < 140. { 120. } else { 104. };
+    let max_sw = 148.0;
 
     let scroll_count = scroll_tracks.len();
     let master_count = master_tracks.len();
 
     let master_w = if master_count > 0 {
-        132.0_f32.min((body.width * 0.30).max(96.0))
+        (body.width * 0.30).clamp(132., 144.)
     } else {
         0.0
     };
@@ -258,18 +259,25 @@ fn register_strip_hits(st: &ChannelStripLayout, hits: &mut HitStack) {
         )
         .layer(ZLayer::Base),
     );
-    let num_y = st.fader_rect.bottom() + 1.0;
-    let num_h = (st.mute_rect.y - SMALL_TARGET_SLOP - num_y).max(0.0);
-    if num_h > 2.0 {
+    if st.track_id != SYNTH_MASTER_TRACK_ID {
         hits.add(
             HitRegion::new(
-                ID_MIX_STRIP_BASE.child(st.track_id),
-                Rect::new(st.rect.x, num_y, st.rect.width, num_h),
-                Sense::CLICK,
+                ID_MIX_GAIN_BASE.child(st.track_id),
+                st.db_rect,
+                Sense::CLICK | Sense::DRAG | Sense::FOCUS | Sense::SCROLL,
             )
-            .layer(ZLayer::Base),
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::ResizeNs),
         );
     }
+    hits.add(
+        HitRegion::new(
+            ID_MIX_STRIP_BASE.child(st.track_id),
+            st.pk_rect,
+            Sense::CLICK,
+        )
+        .layer(ZLayer::Base),
+    );
 
     for &(dev_id, ir) in &st.insert_rects[..usize::from(st.insert_count)] {
         hits.add(
@@ -284,7 +292,7 @@ fn register_strip_hits(st: &ChannelStripLayout, hits: &mut HitStack) {
         HitRegion::new(
             ID_MIX_FADER_BASE.child(st.track_id),
             st.fader_rect,
-            Sense::CLICK | Sense::DRAG | Sense::FOCUS,
+            Sense::CLICK | Sense::DRAG | Sense::FOCUS | Sense::SCROLL,
         )
         .layer(ZLayer::Base)
         .cursor(CursorIcon::ResizeNs),
@@ -411,7 +419,6 @@ pub(crate) fn paint_mixer_with_overlay(
         }
     }
 
-    // Integrated BS.1770 LUFS + True Peak readout folded directly inside the pinned 132px Master strip
     let lr = layout.loudness_rect;
     if !lr.is_empty() {
         draw_well(lr, radius::CHIP, Some(pal.well), pal, ctx.cmds);
@@ -431,7 +438,7 @@ pub(crate) fn paint_mixer_with_overlay(
         } else {
             format!("{:.1}", vm.short_lufs)
         };
-        let tp_txt = if vm.true_peak_db <= -59.5 {
+        let tp_txt = if vm.true_peak_db <= -60. {
             "-inf dBTP".to_owned()
         } else {
             format!("{:.1} dBTP", vm.true_peak_db)
@@ -576,6 +583,68 @@ pub(crate) fn paint_mixer_with_overlay(
             ctx.cmds,
         );
     }
+}
+
+pub(crate) fn gain_value_id(id: WidgetId, tid: u64) -> bool {
+    id == ID_MIX_GAIN_BASE.child(tid) || id == crate::inspector::ID_INSP_GAIN_BASE.child(tid)
+}
+
+pub(crate) fn gain_control(id: WidgetId, tid: u64) -> bool {
+    id == ID_MIX_FADER_BASE.child(tid)
+        || id == crate::arranger::ID_GAIN_BASE.child(tid)
+        || gain_value_id(id, tid)
+}
+
+pub(crate) fn gain_text(db: f32) -> String {
+    if db <= -59.5 {
+        "-∞ dB".to_owned()
+    } else if db.abs() < 0.05 {
+        "0.0 dB".to_owned()
+    } else {
+        format!("{db:+.1} dB")
+    }
+}
+
+pub(crate) fn paint_gain(ctx: &mut PaintCtx<'_>, rect: Rect, db: f32, state: WidgetState) {
+    let pal = ctx.palette;
+    let active = state.pressed || state.focused;
+    ctx.cmds.push(Command::RoundedRect {
+        rect,
+        radii: [5.; 4],
+        fill: if active || state.hovered {
+            pal.raised
+        } else {
+            pal.canvas
+        },
+        border_width: if active { 1.4 } else { 0.8 },
+        border_color: if active { pal.select } else { pal.line_strong },
+    });
+    let size = if rect.height < 18. {
+        12.
+    } else if rect.width >= 110. {
+        16.
+    } else {
+        14.
+    };
+    let style = type_scale::READOUT_11.with_size(size).with_weight(600);
+    let inner = Rect::new(
+        rect.x + 2.,
+        rect.y,
+        rect.width - 4.,
+        if rect.height >= 25. {
+            rect.height - 5.
+        } else {
+            rect.height
+        },
+    );
+    ctx.text.draw_label(
+        &gain_text(db),
+        &style,
+        inner,
+        TextAlign::Center,
+        pal.ink,
+        ctx.cmds,
+    );
 }
 
 fn paint_channel_strip(
@@ -778,74 +847,39 @@ fn paint_channel_strip(
         purloom_widgets::draw_stereo_meter(st.meter_rect, meter_spec, pal, ctx.cmds);
     }
 
-    // Numeric dB + peak readout (strictly disjoint columns or stacked with >= 4px gap)
-    if st.stacked_readout {
-        let db_str = if tr.gain_db <= -59.5 {
-            "-inf dB".to_owned()
-        } else {
-            format!("{:.1} dB", tr.gain_db)
-        };
-        ctx.text.draw_label(
-            &db_str,
-            &type_scale::MONO_10_5,
-            st.db_rect,
-            TextAlign::Center,
-            pal.ink,
-            ctx.cmds,
-        );
-        let pk_str = if tr.mute {
-            "Pk —".to_owned()
-        } else if tr.peak_db <= -59.5 {
-            "Pk -inf".to_owned()
-        } else {
-            format!("Pk {:.1}", tr.peak_db)
-        };
-        ctx.text.draw_label(
-            &pk_str,
-            &type_scale::MONO_10_5.with_size(10.0),
-            st.pk_rect,
-            TextAlign::Center,
-            if clip_l || clip_r {
-                pal.record
-            } else {
-                pal.muted
-            },
-            ctx.cmds,
-        );
+    let mut state = WidgetState::from_input(ID_MIX_GAIN_BASE.child(tr.id), input);
+    state.pressed |= fader_state.pressed;
+    state.hovered |= fader_state.hovered;
+    paint_gain(ctx, st.db_rect, tr.gain_db, state);
+    let peak = if tr.mute {
+        "—".to_owned()
+    } else if tr.peak_db <= -60. {
+        "-∞".to_owned()
     } else {
-        let db_str = if tr.gain_db <= -59.5 {
-            "-inf".to_owned()
+        format!("{:.1}", tr.peak_db)
+    };
+    let label = if st.stacked_readout {
+        format!("峰值  {peak} dB")
+    } else {
+        peak
+    };
+    let style = if st.stacked_readout {
+        type_scale::LABEL_12
+    } else {
+        type_scale::LABEL_12.with_size(11.)
+    };
+    ctx.text.draw_label(
+        &label,
+        &style,
+        st.pk_rect,
+        TextAlign::Center,
+        if clip_l || clip_r {
+            pal.record
         } else {
-            format!("{:.1}", tr.gain_db)
-        };
-        ctx.text.draw_label(
-            &db_str,
-            &type_scale::MONO_10_5,
-            st.db_rect,
-            TextAlign::Start,
-            pal.ink,
-            ctx.cmds,
-        );
-        let pk_str = if tr.mute {
-            "—".to_owned()
-        } else if tr.peak_db <= -59.5 {
-            "-inf".to_owned()
-        } else {
-            format!("{:.1}", tr.peak_db)
-        };
-        ctx.text.draw_label(
-            &pk_str,
-            &type_scale::CAPTION_10,
-            st.pk_rect,
-            TextAlign::End,
-            if clip_l || clip_r {
-                pal.record
-            } else {
-                pal.muted
-            },
-            ctx.cmds,
-        );
-    }
+            pal.sub
+        },
+        ctx.cmds,
+    );
 
     let state = track_identity::msr_state(
         tr,

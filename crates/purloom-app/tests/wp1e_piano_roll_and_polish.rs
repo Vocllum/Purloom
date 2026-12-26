@@ -110,13 +110,27 @@ fn note_count(app: &V2HeadlessApp) -> usize {
         .len()
 }
 
-fn check_grid_edit_under_menu(tool: WidgetId, offset_y: f32, delta: isize) {
+fn check_grid_edit_under_menu(tool: WidgetId, delta: isize) {
     let mut app = piano_with_selection();
     click_widget(&mut app, 960, 600, tool, 0.1);
     let hits = app.workbench().hit_stack();
     let grid = hits.get(piano_roll::ID_PR_GRID).unwrap().rect;
     let more = hits.get(piano_roll::ID_PR_SELBAR_MORE).unwrap().rect;
-    let gap = Point::new(more.right() - 47.0, grid.y + offset_y);
+    let x = more.right() - 47.0;
+    let y = if tool == piano_roll::ID_PR_DRAW {
+        grid.y + 6.5
+    } else {
+        app.vm()
+            .midi_notes
+            .iter()
+            .filter_map(|note| hits.get(piano_roll::ID_PR_NOTE_BASE.child(note.id)))
+            .map(|hit| hit.rect)
+            .filter(|r| r.x <= x && x < r.right())
+            .map(|r| r.center().y)
+            .min_by(f32::total_cmp)
+            .expect("note below the menu gap")
+    };
+    let gap = Point::new(x, y);
     let under = hits.hit(gap, Sense::CLICK).unwrap().id;
     if tool == piano_roll::ID_PR_DRAW {
         assert_eq!(under, piano_roll::ID_PR_GRID);
@@ -145,12 +159,12 @@ fn check_grid_edit_under_menu(tool: WidgetId, offset_y: f32, delta: isize) {
 
 #[test]
 fn piano_menu_gap_blocks_note_drawing() {
-    check_grid_edit_under_menu(piano_roll::ID_PR_DRAW, 6.5, 1);
+    check_grid_edit_under_menu(piano_roll::ID_PR_DRAW, 1);
 }
 
 #[test]
 fn piano_menu_gap_blocks_note_deletion() {
-    check_grid_edit_under_menu(piano_roll::ID_PR_SLICE, 33.5, -1);
+    check_grid_edit_under_menu(piano_roll::ID_PR_SLICE, -1);
 }
 
 #[test]

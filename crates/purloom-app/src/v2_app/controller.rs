@@ -1198,6 +1198,7 @@ impl V2Controller {
             | V2Action::ToggleTrackDeviceBypass { .. }
             | V2Action::AddDevice { .. }
             | V2Action::InsertDeviceAt { .. }
+            | V2Action::DropBrowserDevice { .. }
             | V2Action::SelectDevice(_)
             | V2Action::ToggleDeviceBypass(_)
             | V2Action::OpenDevicePeek(_)

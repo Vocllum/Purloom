@@ -201,6 +201,7 @@ pub(crate) enum NumericEditTarget {
     Groove,
     TrackGain {
         track_id: u64,
+        field: WidgetId,
     },
     TrackPan {
         track_id: u64,
@@ -1160,7 +1161,7 @@ impl V2Workbench {
                     Rect::new(pos.x, pos.y, 1.0, 1.0),
                 ));
             }
-            if id == arranger::ID_GAIN_BASE.child(tr.id) {
+            if id == arranger::ID_GAIN_BASE.child(tr.id) || mixer::gain_value_id(id, tr.id) {
                 return Some((ContextTarget::TrackGain { track_id: tr.id }, hit_rect(id)));
             }
         }
@@ -2210,6 +2211,7 @@ impl V2Workbench {
                 gain_node_id,
             } => device_dock::ID_CONTAINER_LAYER_GAIN_BASE.child((owner_id << 24) ^ gain_node_id),
             NumericEditTarget::LayerParam { cell, .. } => cell.id(),
+            NumericEditTarget::TrackGain { field, .. } => field,
             NumericEditTarget::DeviceParam { field, .. } => {
                 self.workspace.hover_hint = None;
                 field
@@ -2418,11 +2420,12 @@ impl V2Workbench {
             }
         }
         for tr in &self.vm.tracks {
-            if id == mixer::ID_MIX_FADER_BASE.child(tr.id)
-                || id == arranger::ID_GAIN_BASE.child(tr.id)
-            {
+            if mixer::gain_control(id, tr.id) {
                 return Some(InlineNumericSession {
-                    target: NumericEditTarget::TrackGain { track_id: tr.id },
+                    target: NumericEditTarget::TrackGain {
+                        track_id: tr.id,
+                        field: id,
+                    },
                     rect,
                     edit: InlineNumericEdit::new(
                         format!("{:.1} dB", tr.gain_db),
@@ -2638,7 +2641,7 @@ impl V2Workbench {
                 });
                 true
             }
-            NumericEditTarget::TrackGain { track_id } => {
+            NumericEditTarget::TrackGain { track_id, .. } => {
                 let db = parsed.clamp(-60.0, 6.0);
                 if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == *track_id) {
                     tr.gain_db = db;
@@ -3001,27 +3004,21 @@ impl V2Workbench {
                     }
                 }
             }
-            ActivePopover::AddDeviceMenu => {
+            ActivePopover::AddDeviceMenu { target, source } => {
                 for (idx, &(_, kind)) in ADD_DEVICE_MENU_ITEMS.iter().enumerate() {
                     if id == ID_MENU_ITEM_BASE.child(idx as u64) {
                         self.popover = ActivePopover::None;
-                        actions.push(V2Action::AddDevice {
-                            track_id: self.vm.selected_track_id,
-                            kind: kind.to_owned(),
-                        });
-                        return true;
-                    }
-                }
-            }
-            ActivePopover::AddDeviceAtSlot(slot_pos) => {
-                for (idx, &(_, kind)) in ADD_DEVICE_MENU_ITEMS.iter().enumerate() {
-                    if id == ID_MENU_ITEM_BASE.child(idx as u64) {
-                        self.popover = ActivePopover::None;
-                        actions.push(V2Action::InsertDeviceAt {
-                            track_id: self.vm.selected_track_id,
-                            kind: kind.to_owned(),
-                            position: slot_pos,
-                        });
+                        self.input.set_focus(Some(source), &mut Vec::new());
+                        if crate::snapshot::DeviceGap::capture(&self.vm, target.position)
+                            == Some(target)
+                        {
+                            actions.push(V2Action::InsertDeviceAt {
+                                target,
+                                kind: kind.to_owned(),
+                            });
+                        } else {
+                            self.show_notice("设备链已变化，请重新选择插入位置", true);
+                        }
                         return true;
                     }
                 }
@@ -3255,8 +3252,29 @@ impl V2Workbench {
             return true;
         }
         for pl in peek_ls {
+            for (base, neighbor) in [peek::ID_PEEK_PREV, peek::ID_PEEK_NEXT]
+                .into_iter()
+                .zip(pl.neighbors)
+            {
+                if id != base.child(pl.id) {
+                    continue;
+                }
+                if let Some((device, _)) = neighbor {
+                    if let Some(p) = self
+                        .workspace
+                        .peeks
+                        .iter_mut()
+                        .find(|p| p.id == pl.id && p.target == pl.target)
+                    {
+                        p.target = PeekTarget::Device(device);
+                        self.vm.selected_device_id = device;
+                        actions.push(V2Action::SelectDevice(device));
+                    }
+                }
+                return true;
+            }
             if id == peek::ID_PEEK_CLOSE_BASE.child(pl.id) {
-                self.workspace.update(WorkspaceMsg::ClosePeek(pl.id));
+                self.close_peek(pl.id);
                 return true;
             }
             if id == peek::ID_PEEK_PIN_BASE.child(pl.id) {

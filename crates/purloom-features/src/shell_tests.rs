@@ -519,10 +519,12 @@ fn menus_and_shortcuts_emit_project_and_export_actions() {
     ];
     for (idx, exp) in expected_file.into_iter().enumerate() {
         let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(top_l.menu.center()));
-        let item_pt = Point::new(
-            top_l.menu.x + 60.0,
-            top_l.menu.bottom() + 6.0 + 6.0 + idx as f32 * 26.0 + 13.0,
-        );
+        let item_pt = wb
+            .hit_stack()
+            .get(ID_MENU_ITEM_BASE.child(idx as u64))
+            .expect("visible menu item")
+            .rect
+            .center();
         let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(item_pt));
         assert!(
             out.actions.contains(&exp),
@@ -538,11 +540,16 @@ fn menus_and_shortcuts_emit_project_and_export_actions() {
         V2Action::ExportDawproject { path: None },
     ];
     for (idx, exp) in expected_export.into_iter().enumerate() {
-        let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(top_l.export.center()));
-        let item_pt = Point::new(
-            top_l.export.x + 60.0,
-            top_l.export.bottom() + 6.0 + 6.0 + idx as f32 * 26.0 + 13.0,
-        );
+        wb.frame(1440, 900, 1., 0.016, &click_at(top_l.menu.center()));
+        let export = wb.hit_stack().get(topbar::ID_EXPORT).unwrap().rect;
+        wb.frame(1440, 900, 1., 0.016, &click_at(export.center()));
+        assert_eq!(wb.popover, ActivePopover::ExportMenu);
+        let item_pt = wb
+            .hit_stack()
+            .get(ID_MENU_ITEM_BASE.child(idx as u64))
+            .expect("visible menu item")
+            .rect
+            .center();
         let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(item_pt));
         assert!(out.actions.contains(&exp), "missing export item {idx}");
     }
@@ -580,6 +587,8 @@ fn n3y_export_menu_exposes_a_separate_one_shot_rate_submenu() {
     use crate::shell::{ID_WAV_RATE_ITEM_BASE, WAV_MENU_RATES};
     let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
     let _ = wb.frame(960, 600, 1.5, 0.016, &[]);
+    let menu = wb.hit_stack().get(topbar::ID_MENU).unwrap().rect;
+    wb.frame(960, 600, 1.5, 0.016, &click_at(menu.center()));
     let export = wb
         .hit_stack()
         .get(crate::topbar::ID_EXPORT)
@@ -1002,8 +1011,8 @@ fn device_rack_and_browser_search_emit_actions() {
         insp_l.add_device.y + 6.0 + rev_idx as f32 * 26.0 + 13.0,
     );
     let out_add_dev = wb.frame(2600, 900, 1.0, 1.0 / 60.0, &click_at(rev_pt));
-    assert!(out_add_dev.actions.contains(&V2Action::AddDevice {
-        track_id: wb.vm.selected_track_id,
+    assert!(out_add_dev.actions.contains(&V2Action::InsertDeviceAt {
+        target: crate::snapshot::DeviceGap::capture(&wb.vm, wb.vm.devices.len()).unwrap(),
         kind: "purloom.reverb".into(),
     }));
 
@@ -2224,13 +2233,13 @@ fn wave1_desk_gutter_explicit_popovers_and_transient_command_bar() {
     // 1. Paper-on-desk 8px gutter + 48px topbar + 28px footer
     let win = Rect::new(0.0, 0.0, 1920.0, 1080.0);
     let regions = crate::shell::compute_shell_regions_default(win, &wb.workspace);
-    assert!((regions.topbar.height - 48.0).abs() < 0.01);
+    assert!((regions.topbar.height - 60.0).abs() < 0.01);
     assert!((regions.footer.height - 28.0).abs() < 0.01);
     let left = regions.left.expect("left inspector");
     let right = regions.right.expect("right sidebar");
     let bottom = regions.bottom.expect("bottom dock");
     assert!((left.x - 8.0).abs() < 0.01);
-    assert!((left.y - (48.0 + 8.0)).abs() < 0.01);
+    assert!((left.y - (60.0 + 8.0)).abs() < 0.01);
     assert!((regions.center.x - (left.right() + 8.0)).abs() < 0.01);
     assert!((right.x - (regions.center.right() + 8.0)).abs() < 0.01);
     assert!((right.right() - (1920.0 - 8.0)).abs() < 0.01);
@@ -2409,6 +2418,7 @@ fn topbar_and_inspector_auto_mode_sync_without_clobbering_auto_source_or_truncat
     assert_eq!(wb.popover, ActivePopover::TopBarAutoModeMenu);
     let top_l = topbar::layout_topbar(Rect::new(0.0, 0.0, 1440.0, TOPBAR_H));
     let pop_l = super::layout_active_popover(
+        &mut wb.text,
         wb.popover,
         Rect::new(0.0, 0.0, 1440.0, 900.0),
         &top_l,
@@ -3110,7 +3120,7 @@ fn tide_footer_cpu_changes_visible_glyphs_without_invalidating_the_idle_arranger
         let [quiet, busy] = [(&mut low, "19%", pal.run), (&mut high, "88%", pal.record)].map(|(out, label, color)| {
             let commands = out.frame.overlay.to_commands(out.playhead_color);
             let mut expected = Vec::new();
-            wb.text.draw_label(label, &type_scale::MONO_10_5, badge, TextAlign::Start, pal.sub, &mut expected);
+            wb.text.draw_label(label, if compact {&type_scale::MONO_10_5} else {&footer::LIVE_DIGITS}, badge, TextAlign::Start, pal.sub, &mut expected);
             let expected = masks(&expected);
             assert_eq!(expected.len(), 3);
             assert!(masks(&commands).starts_with(&expected), "{width}px missing {label}");
@@ -3204,4 +3214,295 @@ fn tide_scene_takes_the_paint_buffer_without_changing_pixels() {
     assert!(rasterize(&batch)
         .unwrap()
         .pixels_equal(&rasterize(&pushed).unwrap()));
+}
+
+#[test]
+fn studio_controls_keep_the_project_and_transport_visible() {
+    for width in [960, 1024, 1080, 1160, 1280, 1380, 1440, 1920] {
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+        wb.vm.project_title = "钢琴与弦乐的第四个版本 · Winter Session".repeat(4);
+        wb.frame(width, 600, 1., 0.016, &[]);
+        let layout = topbar::layout_topbar(Rect::new(0., 0., width as f32, TOPBAR_H));
+        assert!(layout.title.width >= 48., "project lost at {width}");
+        assert!(
+            layout.lcd_well.x - layout.record.right() <= 10.,
+            "transport separated at {width}"
+        );
+        let play = wb.hit_stack().get(topbar::ID_PLAY).unwrap().rect;
+        for id in [
+            footer::ID_TOGGLE_LEFT,
+            footer::ID_TOGGLE_BOTTOM,
+            footer::ID_TOGGLE_RIGHT,
+        ] {
+            let panel = wb.hit_stack().get(id).unwrap().rect;
+            assert!(panel.y < TOPBAR_H && panel.width >= 24. && panel.height >= 24.);
+            wb.vm.playhead_tick = 123456789.;
+            wb.vm.project_title = "A".into();
+            wb.frame(width, 600, 1., 0.016, &click_at(panel.center()));
+            assert_eq!(wb.hit_stack().get(topbar::ID_PLAY).unwrap().rect, play);
+        }
+        assert!(wb.hit_stack().get(topbar::ID_EXPORT).is_none());
+        wb.frame(width, 600, 1., 0.016, &click_at(layout.menu.center()));
+        assert!(wb.hit_stack().get(topbar::ID_EXPORT).is_some());
+        let edit = wb
+            .hit_stack()
+            .get(footer::ID_TOGGLE_LAYOUT_EDIT)
+            .unwrap()
+            .rect;
+        let before = wb.workspace.layout_edit_mode;
+        wb.frame(width, 600, 1., 0.016, &click_at(edit.center()));
+        assert_ne!(before, wb.workspace.layout_edit_mode);
+        assert_eq!(wb.popover, ActivePopover::None);
+    }
+}
+
+#[test]
+fn quick_controls_keep_distinct_targets_and_one_active_view() {
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    for width in [960, 1280, 1440, 1920] {
+        wb.frame(width, 720, 1., 0.016, &[]);
+        for (id, mode) in [
+            (footer::ID_VIEW_MIX, ViewMode::Mix),
+            (footer::ID_VIEW_EDIT, ViewMode::Edit),
+            (footer::ID_TOGGLE_COMP, ViewMode::Comp),
+            (footer::ID_VIEW_ARRANGE, ViewMode::Arrange),
+        ] {
+            let before = wb.hit_stack().get(topbar::ID_PLAY).unwrap().rect;
+            let r = wb.hit_stack().get(id).unwrap().rect;
+            wb.frame(width, 720, 1., 0.016, &click_at(r.center()));
+            assert_eq!(wb.vm.view_mode, mode);
+            assert_eq!(wb.hit_stack().get(id).unwrap().rect, r);
+            assert_eq!(before, wb.hit_stack().get(topbar::ID_PLAY).unwrap().rect);
+        }
+        for id in [
+            arranger::ID_TOOL_PTR,
+            arranger::ID_TOOL_DRAW,
+            arranger::ID_SNAP_TOGGLE,
+            arranger::ID_GRID_CYCLE,
+            arranger::ID_ZOOM_OUT,
+            arranger::ID_ZOOM_IN,
+        ] {
+            let r = wb.hit_stack().get(id).unwrap().rect;
+            assert!(r.width >= 24. && r.height >= 24., "{id:?}: {r:?}");
+        }
+    }
+}
+
+#[test]
+fn chain_gap_dismisses_stale_menu_when_track_project_or_neighbor_changes() {
+    for change in 0..3 {
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+        wb.workspace.bottom_open = true;
+        wb.workspace.bottom_tab = BottomTab::Devices;
+        wb.frame(1920, 1080, 1., 0.016, &[]);
+        let slot = device_dock::ID_DEV_CHAIN_INSERT_BASE.child(1);
+        let pos = wb.hit_stack().get(slot).unwrap().rect.center();
+        wb.frame(1920, 1080, 1., 0.016, &click_at(pos));
+        let item = ID_MENU_ITEM_BASE.child(4);
+        assert!(wb.hit_stack().get(item).is_some());
+        match change {
+            0 => wb.vm.selected_track_id += 1,
+            1 => {
+                wb.vm.devices.remove(0);
+            }
+            _ => wb.vm.audio_edge_scope.0 += 1,
+        }
+        let out = wb.frame(1920, 1080, 1., 0.016, &[]);
+        assert!(out.actions.is_empty());
+        assert!(wb.hit_stack().get(item).is_none());
+        assert_eq!(wb.popover, ActivePopover::None);
+        assert!(wb.active_toast().is_some());
+    }
+}
+
+#[test]
+fn chain_gap_keyboard_confirmation_and_cancel_return_to_the_gap() {
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    wb.workspace.bottom_open = true;
+    wb.workspace.bottom_tab = BottomTab::Devices;
+    wb.frame(1440, 900, 1., 0.016, &[]);
+    let gap = device_dock::ID_DEV_CHAIN_INSERT_BASE.child(1);
+    wb.input.set_focus(Some(gap), &mut Vec::new());
+    for key in [Key::Enter, Key::Escape, Key::Enter, Key::Down, Key::Enter] {
+        let out = wb.frame(1440, 900, 1., 0.016, &key_ev(key, Modifiers::default()));
+        if key == Key::Escape {
+            assert_eq!(wb.focused_widget(), Some(gap));
+        }
+        if key == Key::Down {
+            assert_eq!(wb.focused_widget(), Some(ID_MENU_ITEM_BASE.child(1)));
+        }
+        if !out.actions.is_empty() {
+            assert!(
+                matches!(&out.actions[..],[V2Action::InsertDeviceAt {kind,..}] if kind=="purloom.wavetable-synth")
+            );
+            return;
+        }
+    }
+    panic!("Enter did not insert the selected menu item");
+}
+
+#[test]
+fn device_peek_navigates_in_place_and_restores_the_mixer_focus() {
+    use purloom_ui_core::WidgetId;
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    wb.workspace.reduced_motion = true;
+    wb.workspace.bottom_tab = BottomTab::Mixer;
+    wb.workspace.bottom_open = true;
+    wb.frame(1440, 900, 1., 0.016, &[]);
+    let source = footer::ID_VIEW_MIX;
+    wb.input.set_focus(Some(source), &mut Vec::new());
+    let start = wb.vm.devices[0].id;
+    let next = wb.vm.devices[1].id;
+    let pid = wb.open_peek_with_anchor(PeekTarget::Device(start), Rect::ZERO);
+    wb.frame(1440, 900, 1., 0.016, &[]);
+    for (id, dest) in [("peek.next", next), ("peek.previous", start)] {
+        let button = wb
+            .hit_stack()
+            .get(WidgetId::named(id).child(pid))
+            .expect("device navigation")
+            .rect;
+        wb.frame(1440, 900, 1., 0.016, &click_at(button.center()));
+        assert_eq!(wb.workspace.peeks.len(), 1);
+        assert_eq!(wb.workspace.peeks[0].target, PeekTarget::Device(dest));
+        assert_eq!(wb.workspace.bottom_tab, BottomTab::Mixer);
+    }
+    wb.frame(
+        1440,
+        900,
+        1.,
+        0.016,
+        &key_ev(Key::Escape, Modifiers::default()),
+    );
+    assert!(wb.workspace.peeks.is_empty());
+    assert_eq!(wb.focused_widget(), Some(source));
+    assert_eq!(wb.workspace.bottom_tab, BottomTab::Mixer);
+}
+
+#[test]
+fn device_peek_never_substitutes_a_different_device_and_blocks_busy_backgrounds() {
+    let vm = crate::snapshot::test_fixture_vm();
+    let area = Rect::new(0., 0., 480., 330.);
+    let missing = purloom_ui_core::PeekState::new(4, PeekTarget::Device(u64::MAX), [0.; 4]);
+    assert!(crate::peek::layout_peek(&missing, area, &vm)
+        .knobs
+        .is_empty());
+    let peek = purloom_ui_core::PeekState::new(5, PeekTarget::Device(vm.devices[0].id), [0.; 4]);
+    let layout = crate::peek::layout_peek(&peek, area, &vm);
+    for (theme, minimum) in [(ThemeId::Day, 0.94), (ThemeId::Night, 0.95)] {
+        let craft = purloom_ui_core::ThemeCraft::for_theme(theme);
+        let mut text = TextEngine::bundled_only();
+        let mut cmds = Vec::new();
+        let mut ctx = purloom_widgets::PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+        crate::peek::paint_peek(
+            &mut ctx,
+            &layout,
+            &peek,
+            &vm,
+            &purloom_ui_core::InputState::new(),
+        );
+        assert!(cmds.iter().any(|cmd|matches!(cmd,purloom_gfx::Command::RoundedRect{rect,fill,..} if *rect==layout.rect && fill.a>=minimum)));
+    }
+}
+
+#[test]
+fn readable_transport_has_three_glazed_keys_and_space_for_the_meter() {
+    for w in 960..=1920 {
+        let l = topbar::layout_topbar(Rect::new(0., 0., w as f32, TOPBAR_H));
+        for r in [l.stop, l.play, l.record] {
+            assert!(r.width >= 36. && r.height >= 36., "{w}: {r:?}");
+        }
+        assert!(l.lcd_well.height >= 44. && l.pos_field.width >= 88.);
+        if w >= 1280 {
+            assert!(l.bpm_field.width >= 164., "{w}: {:?}", l.bpm_field);
+            assert!(l.play.width >= 50.);
+        }
+    }
+}
+
+#[test]
+fn readable_mixer_keeps_full_gain_and_peak_labels_clear_of_the_buttons() {
+    let vm = crate::snapshot::test_fixture_vm();
+    let mut text = TextEngine::new();
+    for h in [114., 128., 154., 178., 203., 218., 264., 394.] {
+        for w in [392., 465., 824.] {
+            let layout = mixer::layout_mixer(Rect::new(0., 0., w, h), &vm);
+            for st in &layout.strips {
+                let size = if h < 140. { 12. } else { 14. };
+                for sample in ["-59.4 dB", "+6.0 dB", "0.0 dB", "-∞ dB"] {
+                    let style = type_scale::READOUT_11.with_size(size).with_weight(600);
+                    assert!(
+                        !text
+                            .shape_line(sample, &style, Some(st.db_rect.width - 4.))
+                            .truncated,
+                        "{w}x{h} {sample}: {:?}",
+                        st.db_rect
+                    );
+                }
+                assert!(st.db_rect.height >= size + 3.);
+                assert!(st.pk_rect.bottom() <= st.mute_rect.y);
+                if h >= 140. {
+                    assert!(st.stacked_readout && st.pk_rect.width >= 80.);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn readable_track_gain_adjusts_in_both_directions_and_has_fine_keyboard_steps() {
+    for (dx, dy) in [(12., 0.), (0., -12.)] {
+        let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+        wb.vm.tracks[1].gain_db = -12.;
+        let tid = wb.vm.tracks[1].id;
+        let id = arranger::ID_GAIN_BASE.child(tid);
+        wb.frame(960, 600, 1., 0.016, &[]);
+        let r = wb.hits.get(id).unwrap().rect;
+        assert!(r.width >= 84. && r.height >= 24., "{r:?}");
+        let p = r.center();
+        wb.frame(
+            960,
+            600,
+            1.,
+            0.016,
+            &drag_events(p, Point::new(p.x + dx, p.y + dy)),
+        );
+        let after = wb.vm.tracks[1].gain_db;
+        assert!((-11.5..=-8.).contains(&after), "{dx} {dy}: {after}");
+        wb.input.set_focus(Some(id), &mut Vec::new());
+        let out = wb.frame(
+            960,
+            600,
+            1.,
+            0.016,
+            &[InputEvent::Key {
+                key: Key::Down,
+                mods: Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            }],
+        );
+        assert!(out.actions.iter().any(|a|matches!(a,V2Action::SetTrackGainDb{track_id,db,phase:ControlPhase::End} if *track_id==tid && (*db-after+0.1).abs()<0.001)),"{:?}",out.actions);
+    }
+}
+
+#[test]
+fn long_project_title_is_readable_from_the_menu_without_losing_the_last_action() {
+    let mut wb = V2Workbench::bundled_for_tests(crate::snapshot::test_fixture_vm());
+    wb.vm.project_title = "钢琴与弦乐 · 秋冬专辑 · Winter Session · 第四版 2026 ".repeat(4);
+    wb.frame(960, 600, 1., 0.016, &[]);
+    let layout = topbar::layout_topbar(Rect::new(0., 0., 960., TOPBAR_H));
+    let r = layout.title;
+    wb.frame(960, 600, 1., 0.016, &click_at(r.center()));
+    assert_eq!(wb.popover, ActivePopover::FileMenu);
+    let first = wb.hits.get(ID_MENU_ITEM_BASE.child(0)).unwrap().rect;
+    let last = wb.hits.get(footer::ID_TOGGLE_LAYOUT_EDIT).unwrap().rect;
+    let name = wb.text.shape_wrapped(
+        &wb.vm.project_title,
+        &type_scale::LABEL_13.with_weight(600),
+        first.width - 16.,
+    );
+    assert!(!name.truncated && name.height >= 32.);
+    assert!(first.y >= layout.menu.bottom() + name.height);
+    assert!(last.bottom() < 600.);
 }

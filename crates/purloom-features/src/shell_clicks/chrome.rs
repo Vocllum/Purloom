@@ -23,7 +23,7 @@ impl V2Workbench {
         click_count: u8,
         actions: &mut Vec<V2Action>,
     ) -> bool {
-        if id == topbar::ID_MENU {
+        if id == topbar::ID_MENU || id == topbar::ID_PROJECT {
             self.popover = if self.popover == ActivePopover::FileMenu {
                 ActivePopover::None
             } else {
@@ -36,11 +36,7 @@ impl V2Workbench {
                 ActivePopover::ExportMenu
             };
         } else if id == inspector::ID_ADD_DEVICE {
-            self.popover = if self.popover == ActivePopover::AddDeviceMenu {
-                ActivePopover::None
-            } else {
-                ActivePopover::AddDeviceMenu
-            };
+            self.toggle_device_menu(id, self.vm.devices.len());
         } else if id == inspector::ID_ADD_SEND {
             actions.push(V2Action::AddSend {
                 track_id: self.vm.selected_track_id,
@@ -202,6 +198,7 @@ impl V2Workbench {
             };
             self.switch_mode(next, actions);
         } else if id == footer::ID_TOGGLE_LAYOUT_EDIT {
+            self.popover = ActivePopover::None;
             self.workspace.update(WorkspaceMsg::ToggleLayoutEdit);
         } else if inspector::handle_panel_click(id, &mut self.workspace, &self.vm) {
             if id != inspector::ID_TAB_TRACK && id != inspector::ID_TAB_INSPECTOR {

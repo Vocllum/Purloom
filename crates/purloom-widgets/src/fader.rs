@@ -111,8 +111,8 @@ pub fn draw_vertical_fader(
         (rect.height - readout_h).max(24.0),
     );
     let cap_h = 10.0;
-    let cap_w = 20.0_f32.min(body.width - 4.0).max(12.0);
-    let slot_w = 4.0;
+    let cap_w = 28.0_f32.min(body.width - 4.0).max(12.0);
+    let slot_w = 6.0;
     let tick_w = if spec.show_ticks { 22.0 } else { 0.0 };
 
     let slot_x = if spec.show_ticks && body.width > tick_w + cap_w {
@@ -144,7 +144,9 @@ pub fn draw_vertical_fader(
             });
             if major {
                 let ink = if at_unity { pal.ink } else { pal.sub };
-                let style = type_scale::CAPTION_10.with_weight(if at_unity { 600 } else { 400 });
+                let style = type_scale::CAPTION_10
+                    .with_size(11.)
+                    .with_weight(if at_unity { 600 } else { 500 });
                 ctx.text.draw_label(
                     label,
                     &style,

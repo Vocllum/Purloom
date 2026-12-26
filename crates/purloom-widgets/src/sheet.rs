@@ -25,6 +25,7 @@ pub struct FloatGlassOptions {
     pub opaque_over_glass: bool,
     pub reduce_transparency: bool,
     pub fill_override: Option<Color>,
+    pub min_opacity: f32,
 }
 
 impl Default for FloatGlassOptions {
@@ -35,6 +36,7 @@ impl Default for FloatGlassOptions {
             opaque_over_glass: false,
             reduce_transparency: false,
             fill_override: None,
+            min_opacity: 0.,
         }
     }
 }
@@ -319,7 +321,7 @@ pub fn draw_float_glass(
         cmds.push(Command::RoundedRect {
             rect,
             radii: [opts.radius; 4],
-            fill: base_fill.with_alpha(alpha),
+            fill: base_fill.with_alpha(alpha.max(opts.min_opacity).min(1.)),
             border_width: 1.0,
             border_color: glass_border,
         });

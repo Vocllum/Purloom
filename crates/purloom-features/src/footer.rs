@@ -1,5 +1,5 @@
 //! 28px Footer bar + `ZLayer::Toast` floating notice stack:
-//! - Left: `Arrange | Mix | Edit` segmented switcher + panel dock toggles
+//! - Left: `Arrange | Mix | Edit` segmented switcher + comp
 //! - Center: segmented dynamic contextual hint (`[Target Path] › [Control] · [Value/Mod] · [Modifiers]`)
 //! - Right: Unified borderless `I1Well` Audio Engine telemetry strip (DSP CPU %, PDC, SampleRate/Buffer)
 //! - Overlay helper: `ToastQueue` + `layout_toast_stack` / `register_toast_stack_hits` / `paint_toast_stack` (`ZLayer::Toast`)
@@ -12,8 +12,8 @@ use purloom_ui_core::{
     Palette, Sense, TextAlign, TextEngine, WidgetId, Workspace, ZLayer, SMALL_TARGET_SLOP,
 };
 use purloom_widgets::{
-    draw_float_glass, draw_icon, draw_pill_button, draw_segmented_control, draw_well,
-    FloatGlassOptions, Icon, PaintCtx, PillVariant, SegmentItem, WidgetState,
+    draw_float_glass, draw_icon, draw_pill_button, draw_well, FloatGlassOptions, Icon, PaintCtx,
+    PillVariant, WidgetState,
 };
 
 use crate::snapshot::{StudioViewModel, ViewMode};
@@ -35,14 +35,7 @@ pub const ID_TOAST_STACK_DISMISS_BASE: WidgetId = WidgetId::named("footer.toast.
 
 #[derive(Clone, Copy, Debug)]
 pub struct FooterLayout {
-    pub launcher_in_left_slot: bool,
-    pub view_seg: Rect,
-    pub view_rects: [Rect; 3],
-    pub toggle_left: Rect,
-    pub toggle_bottom: Rect,
-    pub toggle_right: Rect,
-    pub toggle_comp: Rect,
-    pub toggle_layout_edit: Rect,
+    pub view_rects: [Rect; 4],
     pub hint_rect: Rect,
     pub pass_badge: Option<Rect>,
     pub master_meter: Rect,
@@ -760,8 +753,15 @@ pub fn paint_toast_stack(
     }
 }
 
+const VIEWS: [(WidgetId, ViewMode, &str); 4] = [
+    (ID_VIEW_ARRANGE, ViewMode::Arrange, "编排"),
+    (ID_VIEW_MIX, ViewMode::Mix, "混音台"),
+    (ID_VIEW_EDIT, ViewMode::Edit, "编辑"),
+    (ID_TOGGLE_COMP, ViewMode::Comp, "拼接"),
+];
+
 pub fn layout_footer(rect: Rect, _is_comp: bool) -> FooterLayout {
-    let h = (rect.height - 6.0).clamp(18.0, 22.0);
+    let h = (rect.height - 4.0).clamp(18.0, 24.0);
     let y = rect.center().y - h * 0.5;
     let engine_w = if rect.width >= 960.0 {
         236.0
@@ -770,14 +770,14 @@ pub fn layout_footer(rect: Rect, _is_comp: bool) -> FooterLayout {
     } else {
         100.0
     };
-    let meter_width = if rect.width >= 1120.0 {
-        64.0
+    let meter_width = if rect.width >= 1280.0 {
+        184.0
     } else if rect.width >= 960.0 {
-        36.0
+        68.0
     } else {
         0.0
     };
-    let left_w = 172.0 + 10.0 + 5.0 * 22.0 + 18.0;
+    let left_w = 58.0 * VIEWS.len() as f32;
 
     let mut tree = LayoutTree::new();
     let left_n = tree.leaf(sty::basis(left_w)).expect("footer_left");
@@ -797,25 +797,7 @@ pub fn layout_footer(rect: Rect, _is_comp: bool) -> FooterLayout {
     let hint_rect = tree.rect(mid_n);
     let right_r = tree.rect(right_n);
 
-    let view_seg = Rect::new(left_r.x, y, 172.0, h);
-    let sw = (view_seg.width - 4.0) / 3.0;
-    let view_rects = [
-        Rect::new(view_seg.x + 2.0, view_seg.y + 1.5, sw, h - 3.0),
-        Rect::new(view_seg.x + 2.0 + sw, view_seg.y + 1.5, sw, h - 3.0),
-        Rect::new(view_seg.x + 2.0 + sw * 2.0, view_seg.y + 1.5, sw, h - 3.0),
-    ];
-
-    let mut x = view_seg.right() + 10.0;
-    let btn_w = 22.0;
-    let toggle_left = Rect::new(x, y, btn_w, h);
-    x += btn_w + 2.0;
-    let toggle_bottom = Rect::new(x, y, btn_w, h);
-    x += btn_w + 2.0;
-    let toggle_right = Rect::new(x, y, btn_w, h);
-    x += btn_w + 6.0;
-    let toggle_comp = Rect::new(x, y, btn_w, h);
-    x += btn_w + 2.0;
-    let toggle_layout_edit = Rect::new(x, y, btn_w, h);
+    let view_rects = std::array::from_fn(|i| Rect::new(left_r.x + 58. * i as f32, y, 56., h));
 
     let engine_rect = Rect::new(
         right_r.right() - engine_w - meter_width,
@@ -826,9 +808,9 @@ pub fn layout_footer(rect: Rect, _is_comp: bool) -> FooterLayout {
     let master_meter = if meter_width > 0.0 {
         Rect::new(
             engine_rect.right() + 8.0,
-            rect.center().y - 5.0,
+            rect.center().y - 7.0,
             meter_width - 8.0,
-            10.0,
+            14.0,
         )
     } else {
         Rect::ZERO
@@ -862,14 +844,7 @@ pub fn layout_footer(rect: Rect, _is_comp: bool) -> FooterLayout {
     };
 
     FooterLayout {
-        launcher_in_left_slot: false,
-        view_seg,
         view_rects,
-        toggle_left,
-        toggle_bottom,
-        toggle_right,
-        toggle_comp,
-        toggle_layout_edit,
         hint_rect,
         pass_badge: None,
         engine_rect,
@@ -888,22 +863,9 @@ pub fn register_footer_hits(layout: &FooterLayout, hits: &mut HitStack) {
                 .cursor(CursorIcon::Pointer),
         );
     };
-    let add_small = |id: WidgetId, r: Rect, hits: &mut HitStack| {
-        hits.add(
-            HitRegion::new(id, r, Sense::CLICK | Sense::FOCUS)
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::Pointer)
-                .slop(SMALL_TARGET_SLOP),
-        );
-    };
-    add(ID_VIEW_ARRANGE, layout.view_rects[0], hits);
-    add(ID_VIEW_MIX, layout.view_rects[1], hits);
-    add(ID_VIEW_EDIT, layout.view_rects[2], hits);
-    add_small(ID_TOGGLE_LEFT, layout.toggle_left, hits);
-    add_small(ID_TOGGLE_BOTTOM, layout.toggle_bottom, hits);
-    add_small(ID_TOGGLE_RIGHT, layout.toggle_right, hits);
-    add_small(ID_TOGGLE_COMP, layout.toggle_comp, hits);
-    add_small(ID_TOGGLE_LAYOUT_EDIT, layout.toggle_layout_edit, hits);
+    for ((id, _, _), rect) in VIEWS.into_iter().zip(layout.view_rects) {
+        add(id, rect, hits);
+    }
     add(ID_ENGINE_GEAR, layout.engine_rect, hits);
 }
 
@@ -1084,7 +1046,7 @@ pub fn default_hint_for_vm(vm: &StudioViewModel) -> HintSegments {
                 return HintSegments {
                     target_path: "编排".to_owned(),
                     control_name: t.name.clone(),
-                    value_mod: format!("{:.1} dB", t.gain_db),
+                    value_mod: crate::mixer::gain_text(t.gain_db),
                     is_modulated: false,
                     modifiers: "Space 播放 · Ctrl+滚轮缩放 · Alt+拖拽复制".to_owned(),
                 };
@@ -1102,7 +1064,11 @@ pub fn default_hint_for_vm(vm: &StudioViewModel) -> HintSegments {
                 return HintSegments {
                     target_path: format!("混音台 / {}", t.name),
                     control_name: "推子".to_owned(),
-                    value_mod: format!("{:.1} dB · 峰值 {:.1}", t.gain_db, t.peak_db),
+                    value_mod: format!(
+                        "{} · 峰值 {:.1} dB",
+                        crate::mixer::gain_text(t.gain_db),
+                        t.peak_db
+                    ),
                     is_modulated: false,
                     modifiers: "Shift 精调 · 双击重置 · 右键菜单".to_owned(),
                 };
@@ -1477,7 +1443,7 @@ fn paint_engine_badges(
         let cpu_txt = status.cpu_text();
         ctx.text.draw_label(
             &cpu_txt,
-            &type_scale::MONO_10_5,
+            &LIVE_DIGITS,
             Rect::new(
                 layout.cpu_badge.x + 13.0,
                 layout.cpu_badge.y,
@@ -1488,6 +1454,32 @@ fn paint_engine_badges(
             if eng_hovered { pal.ink } else { pal.sub },
             live,
         );
+
+        if layout.master_meter.width >= 150. {
+            let level = if vm.true_peak_db <= -60. {
+                "-∞ dBTP".to_owned()
+            } else {
+                format!("{:.1} dBTP", vm.true_peak_db)
+            };
+            let value = Rect::new(
+                layout.master_meter.right() - 84.,
+                layout.master_meter.center().y - 9.,
+                84.,
+                18.,
+            );
+            ctx.text.draw_label(
+                &level,
+                &LIVE_DIGITS,
+                value,
+                TextAlign::End,
+                if vm.master_clip_l || vm.master_clip_r {
+                    pal.record
+                } else {
+                    pal.ink
+                },
+                live,
+            );
+        }
 
         // 2. Total PDC latency (ms / smp)
         let pdc_txt = if status.pdc_samples > 0 {
@@ -1583,6 +1575,9 @@ fn paint_engine_badges(
     }
 }
 
+pub(crate) const LIVE_DIGITS: purloom_ui_core::TypeStyle =
+    type_scale::READOUT_11.with_size(12.).with_weight(600);
+
 fn paint_master_meter(
     ctx: &mut PaintCtx<'_>,
     rect: Rect,
@@ -1593,13 +1588,18 @@ fn paint_master_meter(
         return;
     }
     let pal = ctx.palette;
+    let rect = if rect.width >= 150. {
+        Rect::new(rect.x, rect.y, rect.width - 88., rect.height)
+    } else {
+        rect
+    };
     let channels = [
         (vm.master_peak_hold_l, vm.master_clip_l),
         (vm.master_peak_hold_r, vm.master_clip_r),
     ];
     for (row, (peak, clipped)) in channels.into_iter().enumerate() {
-        let y = rect.y + row as f32 * 6.0;
-        let track = Rect::new(rect.x, y, rect.width - 5.0, 4.0);
+        let y = rect.y + row as f32 * 8.0;
+        let track = Rect::new(rect.x, y, rect.width - 5.0, 6.0);
         ctx.cmds.push(Command::Rect {
             rect: track,
             radius: 1.0,
@@ -1665,84 +1665,16 @@ pub(crate) fn paint_footer_layers(
         color: pal.line,
     });
 
-    // Segmented view switcher (D21 standard DAW terms): 编排 | 混音台 | 编辑
-    let items = [
-        SegmentItem::text("编排"),
-        SegmentItem::text("混音台"),
-        SegmentItem::text("编辑"),
-    ];
-    let active_idx = match vm.view_mode {
-        ViewMode::Arrange => 0,
-        ViewMode::Mix => 1,
-        ViewMode::Edit | ViewMode::Comp => 2,
-    };
-    let hovered = [ID_VIEW_ARRANGE, ID_VIEW_MIX, ID_VIEW_EDIT]
-        .iter()
-        .position(|&id| input.hovered() == Some(id));
-    let pressed = [ID_VIEW_ARRANGE, ID_VIEW_MIX, ID_VIEW_EDIT]
-        .iter()
-        .position(|&id| input.is_pressed(id));
-    let _ = draw_segmented_control(
-        ctx,
-        layout.view_seg,
-        &items,
-        active_idx,
-        hovered,
-        pressed,
-        false,
-    );
-
-    // Subtle divider
-    let div_x = layout.view_seg.right() + 7.0;
-    ctx.cmds.push(Command::Line {
-        from: Point::new(div_x, rect.y + 7.0),
-        to: Point::new(div_x, rect.bottom() - 7.0),
-        width: 1.0,
-        color: pal.line,
-    });
-
-    // Panel dock toggles
-    draw_pill_button(
-        ctx,
-        layout.toggle_left,
-        None,
-        Some(Icon::PanelLeft),
-        PillVariant::Ghost,
-        WidgetState::from_input(ID_TOGGLE_LEFT, input)
-            .active(ws.left_open && !layout.launcher_in_left_slot),
-    );
-    draw_pill_button(
-        ctx,
-        layout.toggle_bottom,
-        None,
-        Some(Icon::PanelBottom),
-        PillVariant::Ghost,
-        WidgetState::from_input(ID_TOGGLE_BOTTOM, input).active(ws.bottom_open),
-    );
-    draw_pill_button(
-        ctx,
-        layout.toggle_right,
-        None,
-        Some(Icon::PanelRight),
-        PillVariant::Ghost,
-        WidgetState::from_input(ID_TOGGLE_RIGHT, input).active(ws.right_open),
-    );
-    draw_pill_button(
-        ctx,
-        layout.toggle_comp,
-        None,
-        Some(Icon::Automation),
-        PillVariant::Ghost,
-        WidgetState::from_input(ID_TOGGLE_COMP, input).active(vm.view_mode == ViewMode::Comp),
-    );
-    draw_pill_button(
-        ctx,
-        layout.toggle_layout_edit,
-        None,
-        Some(Icon::LayoutEdit),
-        PillVariant::Ghost,
-        WidgetState::from_input(ID_TOGGLE_LAYOUT_EDIT, input).active(ws.layout_edit_mode),
-    );
+    for ((id, mode, label), target) in VIEWS.into_iter().zip(layout.view_rects) {
+        draw_pill_button(
+            ctx,
+            target,
+            Some(label),
+            None,
+            PillVariant::Ghost,
+            WidgetState::from_input(id, input).active(vm.view_mode == mode),
+        );
+    }
 
     // Center segmented contextual hint
     let segs = workspace_hint(vm, ws);
@@ -1839,7 +1771,7 @@ mod tests {
             for is_comp in [false, true] {
                 let rect = Rect::new(0.0, 868.0, width, FOOTER_H);
                 let layout = layout_footer(rect, is_comp);
-                assert!(layout.toggle_layout_edit.right() < layout.hint_rect.x);
+                assert!(layout.view_rects[3].right() < layout.hint_rect.x);
                 if let Some(pb) = layout.pass_badge {
                     assert!(layout.hint_rect.right() <= pb.x + 0.01);
                     assert!(pb.right() <= layout.engine_rect.x + 0.01);

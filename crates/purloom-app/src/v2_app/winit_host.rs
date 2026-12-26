@@ -1434,6 +1434,7 @@ mod wav_export_tests {
             .unwrap();
         let expected = (map.frame_at(loop_range.end) - map.frame_at(loop_range.start)) as u32;
         let wb = app.controller.workbench_mut();
+        assert!(click_export_menu(wb, purloom_features::topbar::ID_MENU).is_empty());
         assert!(click_export_menu(wb, purloom_features::topbar::ID_EXPORT).is_empty());
         assert!(click_export_menu(wb, WidgetId::named("shell.popover.item").child(3)).is_empty());
         let chosen = click_export_menu(wb, WidgetId::named("shell.export.wav.rate").child(3));
