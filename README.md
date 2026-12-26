@@ -71,6 +71,6 @@ Some repository governance tests refer to design and research documents that rem
 
 ## License
 
-The project license is pending. All rights reserved for project code until the license is finalized.
+Purloom Studio is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). No additional module exceptions apply. Third-party dependencies and fonts retain their own licenses.
 
 Geist and Geist Mono are copyright 2024 The Geist Project Authors. Instrument Serif is copyright 2022 The Instrument Serif Project Authors. The bundled fonts use the [SIL Open Font License 1.1](crates/purloom-ui-core/fonts/OFL.txt).

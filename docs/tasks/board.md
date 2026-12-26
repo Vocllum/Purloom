@@ -21,8 +21,8 @@ cargo test --locked -p purloom-app --test ui_craft_gate
 cargo test --locked -p purloom-app --test e2e_v2_suite -- --test-threads=1
 ```
 
-## Before publication
+## Before distributing binaries
 
-- Resolve the source license and any module exceptions.
+- Include the [source license](../../LICENSE) and provide corresponding source for the distributed version.
 - Complete the third-party notice review, including fonts and plugin interfaces.
 - Separate checks for internal design and research records from checks that a contributor can reproduce with this repository alone.
