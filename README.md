@@ -8,6 +8,29 @@ Development began in a private repository. This repository preserves the develop
 
 We removed internal notes and third-party design references, replaced private addresses and machine names, and made the Windows packaging path portable. These changes generated new commit IDs. Some documentation-only commits now have no file changes. References to earlier commit IDs and pull requests refer to the original private repository.
 
+## Studio preview
+
+Purloom rendered these views of its built-in demo with the `ui-snapshot` command. Select a picture to see it at full resolution.
+
+[![Arrangement with audio clips, MIDI notes and the device chain in the Day theme](docs/screenshots/arrange.png)](docs/screenshots/arrange.png)
+
+| Mixer · Night | Piano roll · Tide | Device graph · Frost |
+| --- | --- | --- |
+| [![Track levels and sends](docs/screenshots/mixer.png)](docs/screenshots/mixer.png) | [![MIDI notes and velocities](docs/screenshots/edit.png)](docs/screenshots/edit.png) | [![Synthesizer routing](docs/screenshots/graph.png)](docs/screenshots/graph.png) |
+
+<details>
+<summary>Reproduce the screenshots</summary>
+
+```sh
+cargo build --locked -p purloom-app --bin purloom
+cargo run --locked -p purloom-app --bin purloom -- ui-snapshot arrange.png --cpu --width 1600 --height 1000 --view arrange --theme day
+cargo run --locked -p purloom-app --bin purloom -- ui-snapshot mixer.png --cpu --width 1600 --height 1000 --view mix --theme night
+cargo run --locked -p purloom-app --bin purloom -- ui-snapshot edit.png --cpu --width 1600 --height 1000 --view edit --theme tide
+cargo run --locked -p purloom-app --bin purloom -- ui-snapshot graph.png --cpu --width 1600 --height 1000 --graph --theme frost
+```
+
+</details>
+
 ## How a song reaches the speakers
 
 The editor records each arrangement change as an undoable command. The engine compiles the project into a processing graph. The graph can run during playback or feed the offline WAV exporter. The plugin host handles CLAP and VST3 plugins, including scanning and worker supervision.
